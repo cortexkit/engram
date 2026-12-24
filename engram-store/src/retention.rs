@@ -321,6 +321,7 @@ fn write_confirmed_state_inner(
         conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)",params![session,s.label,sql_u64(s.end)?])?;
         conn.execute("INSERT INTO session_trim_requests(session_ref,stream,requested_floor) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET requested_floor=MAX(requested_floor,excluded.requested_floor)",params![session,s.label,sql_u64(s.floor)?])?;
     }
+    container_removal::forget(conn, session)?;
     let bytes = serde_json::to_vec(state).map_err(|e| index_error(&e.to_string()))?;
     conn.execute("INSERT INTO session_confirmed_state(session_ref,data) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET data=excluded.data",params![session,bytes])?;
     Ok(())

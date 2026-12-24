@@ -1001,22 +1001,25 @@ fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     // A trim request is applied by the writer, so an idle-released session
     // re-takes its lease first. Any other `Inactive` lease (a handed-off
     // container, for one) goes straight to the store, whose refusal names it.
-    if let Some(row) = store.get_lease_state(session_ref).map_err(storage)? {
-        if crate::idle_released(store, &row).map_err(storage)? {
-            let lane = state.session_lane_for(session_ref);
-            let guard = lane
-                .lock_for_door()
-                .map_err(storage)?
-                .ok_or_else(|| refusal("lease_acquiring"))?;
-            // The trim request exists only after reacquisition. Invalidate the
-            // verified-head receipt now so verification replays the history
-            // affected by this request.
-            store
-                .invalidate_session_history(session_ref)
-                .map_err(storage)?;
-            require_writable_using(state, session_ref, LeaseAccess::Acquire(None), Some(&guard))
-                .map_err(|_| refusal("lease_not_active"))?;
-        }
+    // The same goes for a session whose emptied container was removed.
+    let asleep = match store.get_lease_state(session_ref).map_err(storage)? {
+        Some(row) => crate::idle_released(store, &row).map_err(storage)?,
+        None => store.container_given_up(session_ref).map_err(storage)?,
+    };
+    if asleep {
+        let lane = state.session_lane_for(session_ref);
+        let guard = lane
+            .lock_for_door()
+            .map_err(storage)?
+            .ok_or_else(|| refusal("lease_acquiring"))?;
+        // The trim request exists only after reacquisition. Invalidate the
+        // verified-head receipt now so verification replays the history
+        // affected by this request.
+        store
+            .invalidate_session_history(session_ref)
+            .map_err(storage)?;
+        require_writable_using(state, session_ref, LeaseAccess::Acquire(None), Some(&guard))
+            .map_err(|_| refusal("lease_not_active"))?;
     }
     // Serialize a new trim request with idle release's final local checks.
     let fence = state.session_handoff_fence_for(session_ref);
@@ -1653,6 +1656,9 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
                 if crate::idle_released(store, &row).map_err(storage)? {
                     return offset_reply(state, session_ref, stream, true);
                 }
+            } else if store.container_given_up(session_ref).map_err(storage)? {
+                // Uploading nothing would only create the container again.
+                return offset_reply(state, session_ref, stream, true);
             }
             if !store
                 .session_has_local_state(session_ref)

@@ -115,6 +115,7 @@ fn changes_audited_rows(effect: &Effect) -> bool {
         | Effect::RemoveGenerationFloors { .. }
         | Effect::Head(_, _)
         | Effect::Container(_)
+        | Effect::RemoveContainer { .. }
         | Effect::Index(_, _)
         | Effect::Pin(_)
         | Effect::PinEvent(_)
@@ -1446,6 +1447,16 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             }
             Effect::Head(device,id)=>self.exec("INSERT INTO v3_floors(device,head) VALUES(?,?) ON CONFLICT(device) DO UPDATE SET head=excluded.head",&[blob(device),blob(id)]),
             Effect::Container(c)=>self.put_container(c),
+            Effect::RemoveContainer{session_ref,set_version,indexes}=>{
+                let sets=SetStore::prepared(self.rows);
+                sets.delete_set(OwnerKey::container(*session_ref,*set_version))?;
+                self.exec("DELETE FROM v3_containers WHERE session_ref=?",&[blob(session_ref)])?;
+                for id in indexes {
+                    sets.delete_set(OwnerKey::index(*id))?;
+                    self.exec("DELETE FROM v3_index_sets WHERE index_id=?",&[blob(id)])?;
+                }
+                Ok(())
+            }
             Effect::Index(id,index)=>self.put_index(*id,index),
             Effect::Pin(p)=>{
                 let payload=self.encode_record(owner(132,p.pin_id),p,true)?;

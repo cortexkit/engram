@@ -430,6 +430,14 @@ pub enum Effect {
     },
     Head(Id, Id),
     Container(Container),
+    /// Delete a container with its protected set and the index sets that only
+    /// its head reached. The objects they named stay in R2 and stay charged
+    /// until a sweep finds them unreferenced.
+    RemoveContainer {
+        session_ref: Id,
+        set_version: u32,
+        indexes: Vec<Id>,
+    },
     Index(Id, Index),
     Pin(Pin),
     PinEvent(PinEvent),
@@ -515,6 +523,16 @@ impl MemStore {
                 }
                 Effect::Container(c) => {
                     next.containers.insert(c.session_ref, c);
+                }
+                Effect::RemoveContainer {
+                    session_ref,
+                    indexes,
+                    ..
+                } => {
+                    next.containers.remove(&session_ref);
+                    for id in indexes {
+                        next.indexes.remove(&id);
+                    }
                 }
                 Effect::Index(id, i) => {
                     next.indexes.insert(id, i);

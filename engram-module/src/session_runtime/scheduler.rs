@@ -1000,8 +1000,9 @@ impl EngramState {
             return Ok(IdleSessionRelease::NotReady);
         };
         let term = row.classification_term.unwrap_or(0);
+        let mut remove = false;
         if row.state == LeaseState::Active {
-            let preflight = (|| -> Result<(bool, bool), String> {
+            let preflight = (|| -> Result<(bool, bool, bool), String> {
                 let status = target
                     .session_status(ks.account_id, session_ref)
                     .map_err(|e| format!("{e:?}"))?;
@@ -1020,14 +1021,22 @@ impl EngramState {
                     .lock()
                     .map_err(|e| e.to_string())?
                     .can_release(session_ref, term);
-                Ok((
-                    held && covered && releasable,
-                    status["lastCasWasFold"] == true,
-                ))
+                let ready = held && covered && releasable;
+                let folded = status["lastCasWasFold"] == true;
+                // Ask an unknown Worker only for a container that can go, and
+                // before anything local depends on the answer.
+                let removable = ready
+                    && folded
+                    && store
+                        .container_removable(session_ref, term)
+                        .map_err(|e| e.to_string())?
+                    && session::device_lease::removal::supported(target, ks.account_id)
+                        .map_err(|e| format!("{e:?}"))?;
+                Ok((ready, folded, removable))
             })();
             match preflight {
-                Ok((true, true)) => {}
-                Ok((true, false)) => {
+                Ok((true, true, removable)) => remove = removable,
+                Ok((true, false, _)) => {
                     // A byte-free head may never trigger an ordinary fold.
                     // Demand the same final fold as handoff, then let a later
                     // scheduler tick confirm its publication and settlement.
@@ -1042,7 +1051,7 @@ impl EngramState {
                     }
                     return Ok(IdleSessionRelease::Deferred);
                 }
-                Ok((false, _)) => {
+                Ok((false, _, _)) => {
                     self.restart_session_idle_observation(session_ref)?;
                     return Ok(IdleSessionRelease::Deferred);
                 }
@@ -1063,6 +1072,22 @@ impl EngramState {
         };
         if current.classification_term != row.classification_term || current_end != end {
             return Ok(IdleSessionRelease::NotReady);
+        }
+        if remove
+            && current.state == LeaseState::Active
+            && store
+                .begin_container_removal(session_ref, term)
+                .map_err(|e| e.to_string())?
+        {
+            // A door call for this session needs only the local state from here.
+            drop(_fence);
+            self.session_background
+                .verification
+                .cancel_waiting(session_ref);
+            self.clear_released_session_health(session_ref);
+            self.send_container_removal(target, ks, store, session_ref)
+                .map_err(|e| e.to_string())?;
+            return Ok(IdleSessionRelease::Released);
         }
         if current.state != LeaseState::Inactive {
             if current.state == LeaseState::Active {
@@ -1820,7 +1845,8 @@ impl EngramState {
                 .is_ok_and(|held| !held.is_empty())
         };
         let release_work = scheduler.pending_binding_repairs(store);
-        if !session_work && !bind_work() && release_work.is_none() {
+        let removals = super::container_removal::due(store);
+        if !session_work && !bind_work() && release_work.is_none() && removals.is_empty() {
             self.retain_session_recovery_retries(&[]);
             // Idle sessions still contribute local deferrals and health.
             for row in &rows {
@@ -1926,6 +1952,7 @@ impl EngramState {
         if let Some(batch) = release_work {
             self.release_handed_off_bindings(target, &ks, store, scheduler, batch);
         }
+        self.retry_container_removals(target, &ks, store, removals);
         #[cfg(test)]
         if let Some(before_uploads) = scheduler.before_uploads.take() {
             before_uploads();

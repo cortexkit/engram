@@ -168,6 +168,66 @@ pub fn container_bind(
     Ok(vec![Effect::Container(c)])
 }
 
+/// Delete a container that its bound writer no longer needs. An absent row is
+/// success without an effect, so a request whose reply was lost can be sent
+/// again.
+///
+/// Dropping references needs no event sequence number: only a newly named id
+/// must be protected from a mark taken before it. The objects that this head
+/// kept alive are handled like those that a CAS leaves behind.
+pub fn container_remove(
+    s: &impl Store,
+    session: Id,
+    w: Writer,
+    expected: &Head,
+    gen: u64,
+    now: u64,
+) -> Result<Vec<Effect>> {
+    device_fence(s, w, now)?;
+    if s.container(session)?.is_none() {
+        return Ok(vec![]);
+    }
+    let c = bound(s, session, w, now)?;
+    if c.head != *expected {
+        return Err(Refusal::HeadConflict);
+    }
+    if c.bind_gen != gen {
+        return Err(Refusal::TakenOver);
+    }
+    // An unsettled batch belongs to an upload that expects this container.
+    if s.open_batches()?
+        .iter()
+        .any(|key| key.domain == Domain::Session && key.owner == session)
+    {
+        return Err(Refusal::ClaimBatchConflict);
+    }
+    let mut indexes = BTreeSet::new();
+    if let Some(token) = c.head.token_object_id {
+        let mut error = None;
+        closure::closure(session, &c.set, token.0, |id| match s.index(*id) {
+            Ok(index) => {
+                if index.is_some() {
+                    indexes.insert(*id);
+                }
+                index
+            }
+            Err(e) => {
+                error = Some(e);
+                None
+            }
+        })
+        .map_err(|_| Refusal::SetCorrupt)?;
+        if let Some(e) = error {
+            return Err(e);
+        }
+    }
+    Ok(vec![Effect::RemoveContainer {
+        session_ref: session,
+        set_version: c.set_version,
+        indexes: indexes.into_iter().collect(),
+    }])
+}
+
 pub fn source_admission(s: &impl Store, sources: &[GenerationKey]) -> Result<()> {
     for &key in sources {
         if s.generation_state(key)? != Some(GenerationState::Retained) {

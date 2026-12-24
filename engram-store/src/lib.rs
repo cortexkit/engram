@@ -50,7 +50,9 @@ mod ceremony_scrub;
 mod shared_connection;
 use shared_connection::SharedConnection;
 mod compaction;
+mod container_removal;
 pub use compaction::{Compaction, PageUsage};
+pub use container_removal::PendingContainerRemoval;
 mod enrollment;
 pub use enrollment::*;
 mod generation_skip;
@@ -1393,6 +1395,7 @@ const MIGRATIONS: &[Migration] = &[
     generation_capture::SCOPE_MIGRATION,
     backup_join::MIGRATION,
     hub_cuts::lost::MIGRATION,
+    container_removal::MIGRATION,
 ];
 
 mod backup_wipe;
@@ -12878,6 +12881,8 @@ mod tests {
             .with_conn_fenced(|conn| {
                 seed_every_table(conn)?;
                 conn.execute("UPDATE session_discard_requests SET target=19", [])?;
+                // A clear ends an unfinished removal; a finished one is kept.
+                conn.execute("UPDATE session_container_removals SET pending=0", [])?;
                 // Generic placeholder blobs are not encoded module journals.
                 conn.execute("UPDATE writer_fold_state SET fold_recovery_journal=X''", [])?;
                 // The generic fixture gives every hub child the same cut id.
@@ -12951,6 +12956,7 @@ mod tests {
                 "session_local_authority",
                 "session_local_only_floors",
                 "session_lost_prefixes",
+                "session_container_removals",
                 "session_hub_latches",
                 "session_hub_upload_jobs",
                 "session_hub_object_tokens",

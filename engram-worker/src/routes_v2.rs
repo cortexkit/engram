@@ -598,6 +598,7 @@ async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
         | Route::DeviceLeaseRelease
         | Route::ContainerBind
         | Route::ContainerRelease
+        | Route::ContainerRemove
         | Route::ContainerTake
         | Route::ContainerRead => v3::leases::handle(route, req, rows, account_do).await,
         Route::SessionClaimBatch

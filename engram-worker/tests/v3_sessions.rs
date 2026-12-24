@@ -22,6 +22,9 @@ use engram_worker_harness::{
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "v3_sessions/container_remove.rs"]
+mod container_remove;
+
 const ACCOUNT: [u8; 16] = [0xe2; 16];
 const SESSION: [u8; 16] = [0x33; 16];
 const INSTANCE: [u8; 16] = [0x44; 16];

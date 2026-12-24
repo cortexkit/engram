@@ -1181,6 +1181,7 @@ fn g1a_wipe_gates_routes_fences_writes_and_freezes_due_sweep() {
         "v3.device_lease",
         "v3.container_bind",
         "v3.container_release",
+        "v3.container_remove",
         "v3.container_take",
         "v3.session_claim_batch",
         "v3.session_cas",

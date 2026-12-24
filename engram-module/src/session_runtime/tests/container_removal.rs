@@ -1,0 +1,713 @@
+//! An idle conversation in which everything was discarded: its cloud container
+//! goes away, and nothing on this computer notices.
+use super::fold::fold_scale_worker::stored_closure;
+use super::scheduler::RecoveryClock;
+use crate::test_support::*;
+use crate::*;
+use engram_core::cloud::session_lease::LEASE_TTL_MS;
+use engram_worker_harness::{
+    proxy::{ProxiedRequest, ProxyFault, RecordingProxy},
+    HarnessBindings, V2Credential, WorkerClient, WorkerHarness,
+};
+
+const DAY: u64 = 86_400_000;
+const PAYLOAD: &[u8] = b"a quick question and its answer";
+const REMOVE: &str = "v3.container_remove";
+
+fn operation(request: &ProxiedRequest) -> Option<&str> {
+    request.json_body.as_ref()?["operation"].as_str()
+}
+
+fn is_remove(request: &ProxiedRequest) -> bool {
+    operation(request) == Some(REMOVE)
+}
+
+struct Rig {
+    worker: WorkerHarness,
+    client: WorkerClient,
+    path: PathBuf,
+    state: EngramState,
+    proxy: RecordingProxy,
+    target: cloud::CloudTarget,
+    id: [u8; 16],
+}
+
+impl Rig {
+    fn new(id: [u8; 16]) -> Option<Self> {
+        let (worker, path, state, direct, _) = session_fix_worker_with_bindings(
+            id,
+            HarnessBindings {
+                cloud_plane_version: 3,
+                ..Default::default()
+            },
+        )?;
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        state.settings.test_cloud_url(&proxy.url());
+        let target = cloud::CloudTarget::new(proxy.url(), direct.jwt.clone(), None);
+        target
+            .ensure_worker_token(&state.enrollment().unwrap())
+            .unwrap();
+        let client = worker
+            .client_for_account(state.enrollment().unwrap().account_id)
+            .unwrap();
+        Some(Self {
+            worker,
+            client,
+            path,
+            state,
+            proxy,
+            target,
+            id,
+        })
+    }
+
+    fn store(&self) -> &engram_store::EngramStore {
+        self.state.store.as_ref().unwrap()
+    }
+
+    fn ks(&self) -> keystore::Keystore {
+        self.state.enrollment().unwrap()
+    }
+
+    fn door(&self, method: &str, extra: serde_json::Value) -> serde_json::Value {
+        let mut params = json!({"sessionRef":hex16(&self.id)});
+        for (name, value) in extra.as_object().unwrap() {
+            params[name] = value.clone();
+        }
+        session_door::execute(&self.state, "reserved:mc", method, &params)
+            .unwrap_or_else(|error| error)
+    }
+
+    /// Everything a module can ask about the conversation.
+    fn answers(&self) -> Vec<serde_json::Value> {
+        let end = PAYLOAD.len();
+        vec![
+            self.door("session.offsets", json!({})),
+            self.door("session.cover", json!({})),
+            self.door("session.digest", json!({})),
+            self.door("session.digest", json!({"end":end})),
+            self.door("session.digest", json!({"end":1})),
+            self.door("session.read", json!({"fromOffset":0,"limit":100})),
+            self.door("session.read", json!({"fromOffset":end,"limit":100})),
+            self.door("session.discard", json!({})),
+        ]
+    }
+
+    /// Upload one record, discard it, and let the writer sign that.
+    fn discarded(&self) {
+        session_fix_acquire(&self.state, &self.target, self.id);
+        session_fix_pub(&self.state, self.id, engram_store::LeasePubOk::Ok);
+        door_admit(&self.state, self.id, 0, PAYLOAD).unwrap();
+        session_idle_settle(&self.state, &self.target, self.id);
+        assert_eq!(
+            self.door("session.discard", json!({})),
+            json!({"floor":PAYLOAD.len()})
+        );
+        self.settle();
+    }
+
+    fn settle(&self) {
+        for _ in 0..8 {
+            self.state
+                .drive_session_writer(&self.target, &self.ks(), self.id, false)
+                .unwrap();
+            if !session_trim_pending(self.store(), self.id).unwrap() {
+                session_idle_settle(&self.state, &self.target, self.id);
+                return;
+            }
+        }
+        panic!("the discard was never signed");
+    }
+
+    /// The pass that finds the session idle.
+    fn idle_pass(&self) -> Result<IdleSessionRelease, String> {
+        session_idle_age(&self.state, self.id);
+        let lane = self.state.session_lane_for(self.id);
+        let _lane = lane.lock().unwrap();
+        self.state
+            .release_idle_session(&self.target, &self.ks(), self.id)
+    }
+
+    fn tick(&self) {
+        self.state
+            .session_writer_scheduler_tick(&self.target, &mut SessionWriterScheduler::default());
+    }
+
+    fn container(&self) -> Option<engram_core::cloud::v3::session::Container> {
+        session::device_lease::read(&self.target, self.ks().account_id, self.id)
+            .unwrap()
+            .1
+    }
+
+    fn lease(&self) -> Option<engram_store::LeaseState> {
+        self.store()
+            .get_lease_state(self.id)
+            .unwrap()
+            .map(|row| row.state)
+    }
+
+    fn removal_pending(&self) -> bool {
+        !self
+            .store()
+            .due_container_removals(u64::MAX >> 1, 9)
+            .unwrap()
+            .is_empty()
+    }
+
+    /// Everything after `run` that reached the cloud through the proxy.
+    fn requests(&self, run: impl FnOnce()) -> Vec<ProxiedRequest> {
+        self.proxy.take_requests();
+        run();
+        self.proxy.take_requests()
+    }
+
+    fn restart(self) -> Self {
+        let Self {
+            worker,
+            client,
+            path,
+            state,
+            proxy,
+            target: _,
+            id,
+        } = self;
+        drop(state);
+        let (path, state) = ceremony_test_state_at(path);
+        state.settings.test_cloud_url(&proxy.url());
+        let target = state.cloud_target(&json!({})).unwrap();
+        Self {
+            worker,
+            client,
+            path,
+            state,
+            proxy,
+            target,
+            id,
+        }
+    }
+
+    fn hook(&self, body: serde_json::Value) -> serde_json::Value {
+        let reply = self
+            .client
+            .post_v2(
+                self.ks().account_id,
+                "test-v3",
+                &body,
+                V2Credential::AccountJwt,
+            )
+            .unwrap();
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json().unwrap_or(serde_json::Value::Null)
+    }
+
+    fn sql(&self, sql: &str) -> u64 {
+        self.hook(json!({"operation":"sweep_fixture","data":{
+            "action":"query","sql":format!("SELECT ({sql}) AS n")}}))[0]["n"]
+            .as_u64()
+            .unwrap()
+    }
+
+    fn used(&self) -> u64 {
+        self.sql("SELECT used_bytes FROM v2_registers WHERE id=1")
+    }
+
+    fn stored(&self, object: &[u8; 16]) -> bool {
+        let key = format!("{}/{}", hex16(&self.ks().account_id), hex16(object));
+        self.hook(json!({"operation":"sweep_fixture","data":{"action":"head","key":key}}))["exists"]
+            == true
+    }
+
+    fn sweep(&self, day: u64) {
+        self.hook(json!({"operation":"clock_offset","offset_ms":day * DAY}));
+        for phase in ["Mark", "Scan", "Delete", "Verify"] {
+            let reply = self
+                .client
+                .post_v2(
+                    self.ks().account_id,
+                    "test-v3",
+                    &json!({"operation":"run_sweep_phase","phase":phase}),
+                    V2Credential::AccountJwt,
+                )
+                .unwrap();
+            assert_eq!(reply.status, 200, "{phase}: {}", reply.text());
+        }
+        assert_eq!(self.sql("SELECT halted FROM v2_registers WHERE id=1"), 0);
+    }
+
+    fn close(self) {
+        drop(self.state);
+        std::fs::remove_dir_all(self.path).unwrap();
+    }
+}
+
+macro_rules! rig {
+    ($id:expr) => {{
+        let Some(rig) = Rig::new($id) else {
+            return;
+        };
+        rig
+    }};
+}
+
+fn serial() -> impl Drop {
+    SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[test]
+fn a_discarded_idle_session_leaves_nothing_in_the_cloud_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let rig = rig!(*b"container-remove");
+    let before = rig.used();
+    rig.discarded();
+    let objects = {
+        let (db, _) =
+            engram_worker_harness::open_account_do(rig.worker.persist_dir(), rig.ks().account_id)
+                .unwrap();
+        stored_closure(&db, rig.id)
+    };
+    assert!(objects.iter().all(|object| rig.stored(object)));
+    assert!(rig.used() > before);
+    // What a module hears while the emptied container is still there.
+    let answers = rig.answers();
+    assert_eq!(
+        answers[0],
+        json!({"durableOffset":PAYLOAD.len(),"cloudOffset":PAYLOAD.len(),"cloudBackup":true})
+    );
+
+    let sent = rig.requests(|| {
+        assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+    });
+    // One request finds out that the Worker knows the operation, one removes.
+    assert_eq!(sent.iter().filter(|r| is_remove(r)).count(), 2);
+    assert!(!sent
+        .iter()
+        .any(|r| operation(r) == Some("v3.container_release")));
+    assert_eq!(rig.container(), None);
+    assert_eq!(rig.lease(), None);
+    assert!(!rig.removal_pending());
+    for table in [
+        "v3_containers",
+        "v3_session_headers",
+        "v3_index_sets WHERE finalized=0",
+    ] {
+        assert_eq!(rig.sql(&format!("SELECT COUNT(*) FROM {table}")), 0);
+    }
+
+    let asked = rig.requests(|| assert_eq!(rig.answers(), answers));
+    assert!(asked.is_empty(), "the local answers need no cloud");
+
+    // Finished removals cost a new process nothing, however many there are.
+    let rig = rig.restart();
+    let db = rusqlite::Connection::open(rig.path.join("store.db")).unwrap();
+    for n in 0..400u32 {
+        db.execute(
+            "INSERT INTO session_container_removals(session_ref,pending,token_object_id,floors)
+             VALUES(randomblob(16),0,randomblob(16),?1)",
+            [format!("{{\"reserved:mc\":{n}}}")],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let started = rig.requests(|| {
+        rig.tick();
+        rig.tick();
+    });
+    assert!(started.is_empty(), "{started:?}");
+    assert_eq!(rig.answers(), answers);
+
+    for day in 1..=6 {
+        rig.sweep(day);
+    }
+    assert!(!objects.iter().any(|object| rig.stored(object)));
+    assert_eq!(rig.used(), before);
+    for table in [
+        "v3_containers",
+        "v3_session_headers",
+        "v3_index_sets",
+        "v3_session_indexes",
+        "v3_session_index_chunks",
+        "v3_claim_batches",
+        "v3_set_chunks WHERE substr(owner_key,1,1) IN (x'02',x'03',x'82',x'83',x'11')",
+        "v2_tasks WHERE kind BETWEEN 120 AND 129",
+    ] {
+        assert_eq!(
+            rig.sql(&format!("SELECT COUNT(*) FROM {table}")),
+            0,
+            "{table}"
+        );
+    }
+
+    // A computer of the account that never held the session has no trace of it.
+    let other = ceremony_test_dir();
+    std::fs::create_dir_all(&other).unwrap();
+    for entry in std::fs::read_dir(&rig.path).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        if entry.file_type().unwrap().is_file() && !name.starts_with("store.db") {
+            std::fs::copy(entry.path(), other.join(name)).unwrap();
+        }
+    }
+    let (other, elsewhere) = ceremony_test_state_at(other);
+    elsewhere.settings.test_cloud_url(&rig.proxy.url());
+    let ask = |session: [u8; 16], method: &str, extra: serde_json::Value| {
+        let mut params = json!({"sessionRef":hex16(&session)});
+        for (name, value) in extra.as_object().unwrap() {
+            params[name] = value.clone();
+        }
+        session_door::execute(&elsewhere, "reserved:mc", method, &params)
+            .unwrap_or_else(|error| error)
+    };
+    for (method, extra) in [
+        ("session.offsets", json!({})),
+        ("session.digest", json!({})),
+        ("session.read", json!({"fromOffset":0,"limit":100})),
+        ("session.read", json!({"fromOffset":4,"limit":100})),
+    ] {
+        assert_eq!(
+            ask(rig.id, method, extra.clone()),
+            ask([0xfe; 16], method, extra),
+            "{method}"
+        );
+    }
+    drop(elsewhere);
+    std::fs::remove_dir_all(other).unwrap();
+    rig.close();
+}
+
+/// Offsets go on, the hash chain goes on, and the first copy in the fresh
+/// container starts at the floor.
+#[test]
+fn admit_after_a_removal_continues_the_stream_in_a_fresh_container_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _clock = RecoveryClock;
+    let rig = rig!(*b"container-readmt");
+    let started = session_wall_now_ms();
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x31; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    rig.discarded();
+    assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+    assert_eq!(rig.container(), None);
+
+    let floor = PAYLOAD.len() as u64;
+    let added = b" - and one more";
+    let whole = [PAYLOAD, added.as_slice()].concat();
+    assert_eq!(
+        door_admit(&rig.state, rig.id, 0, added).unwrap_err()["expectedOffset"],
+        floor,
+        "offsets don't start again"
+    );
+    let mut admitted = door_admit(&rig.state, rig.id, floor, added);
+    for _ in 0..4 {
+        if admitted.is_ok() {
+            break;
+        }
+        assert_eq!(
+            admitted.as_ref().unwrap_err()["error"],
+            "lease_acquiring",
+            "{admitted:?}"
+        );
+        rig.tick();
+        admitted = door_admit(&rig.state, rig.id, floor, added);
+    }
+    assert_eq!(
+        admitted.unwrap(),
+        json!({"durableOffset":whole.len(),"cloudOffset":floor})
+    );
+    assert_eq!(rig.lease(), Some(engram_store::LeaseState::Active));
+    assert_eq!(
+        rig.door("session.digest", json!({}))["digest"],
+        hex_bytes(&{
+            use sha2::Digest;
+            sha2::Sha256::digest(&whole)
+        })
+    );
+
+    session_idle_settle(&rig.state, &rig.target, rig.id);
+    assert_eq!(
+        rig.door("session.offsets", json!({}))["cloudOffset"],
+        whole.len()
+    );
+    let signed = rig
+        .store()
+        .session_confirmed_state(rig.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (signed.streams[0].floor, signed.streams[0].end),
+        (floor, whole.len() as u64)
+    );
+    // The container now holds bytes, so the next idle pass only releases it.
+    assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+    assert!(rig.container().unwrap().released);
+
+    // The next process trusts the new container's history.
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x32; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
+    let rig = rig.restart();
+    let end = whole.len() as u64;
+    let mut admitted = door_admit(&rig.state, rig.id, end, b"!");
+    for _ in 0..4 {
+        if admitted.is_ok() {
+            break;
+        }
+        rig.tick();
+        admitted = door_admit(&rig.state, rig.id, end, b"!");
+    }
+    assert_eq!(admitted.unwrap()["durableOffset"], end + 1);
+    assert_eq!(
+        rig.door("session.read", json!({"fromOffset":floor,"limit":100}))["bytes"],
+        hex_bytes(&[added.as_slice(), b"!"].concat())
+    );
+    rig.close();
+}
+
+#[test]
+fn a_restart_before_or_after_the_request_finishes_the_removal_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _clock = RecoveryClock;
+    for landed in [false, true] {
+        let rig = rig!(if landed {
+            *b"container-landed"
+        } else {
+            *b"container-unsent"
+        });
+        let started = session_wall_now_ms();
+        session::device_lease::TEST_INSTANCE_ID.set(Some([0x41; 16]));
+        cloud::SESSION_TEST_NOW_MS.set(Some(started));
+        rig.discarded();
+        let answers = rig.answers();
+        if landed {
+            // The Worker removes the container, but no reply ever arrives.
+            assert!(
+                session::device_lease::removal::supported(&rig.target, rig.ks().account_id)
+                    .unwrap()
+            );
+            rig.proxy.set_fault(Some(Box::new(|request| {
+                is_remove(request).then_some(ProxyFault::DropResponse)
+            })));
+            assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+            rig.proxy.set_fault(None);
+        } else {
+            // The process ends between recording the intent and sending it.
+            let term = rig
+                .store()
+                .get_lease_state(rig.id)
+                .unwrap()
+                .unwrap()
+                .classification_term
+                .unwrap();
+            assert!(rig.store().begin_container_removal(rig.id, term).unwrap());
+        }
+        assert_eq!(rig.container().is_none(), landed);
+        assert!(rig.removal_pending());
+        assert_eq!(rig.answers(), answers);
+
+        session::device_lease::TEST_INSTANCE_ID.set(Some([0x42; 16]));
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 60_000));
+        let rig = rig.restart();
+        rig.tick();
+        assert_eq!(rig.container(), None);
+        assert!(!rig.removal_pending(), "landed={landed}");
+        assert_eq!(rig.lease(), None);
+        assert_eq!(rig.answers(), answers);
+        assert_eq!(rig.state.health_report().2["sessionBackupBlocked"], false);
+        let later = rig.requests(|| rig.tick());
+        assert!(later.is_empty(), "{later:?}");
+        rig.close();
+    }
+}
+
+/// The request never succeeds, and the conversation is used again. `forgotten`
+/// is the same store under a program that doesn't know the recorded removal.
+#[test]
+fn a_bind_after_a_failed_removal_takes_the_old_head_up_again_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _clock = RecoveryClock;
+    for forgotten in [false, true] {
+        let rig = rig!(if forgotten {
+            *b"container-olddmn"
+        } else {
+            *b"container-refusd"
+        });
+        let started = session_wall_now_ms();
+        session::device_lease::TEST_INSTANCE_ID.set(Some([0x51; 16]));
+        cloud::SESSION_TEST_NOW_MS.set(Some(started));
+        rig.discarded();
+        assert!(
+            session::device_lease::removal::supported(&rig.target, rig.ks().account_id).unwrap()
+        );
+        let head = rig.container().unwrap().head;
+        let refuse = || -> engram_worker_harness::proxy::FaultRule {
+            Box::new(|request| is_remove(request).then_some(ProxyFault::Status(409)))
+        };
+        rig.proxy.set_fault(Some(refuse()));
+        assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+        assert!(rig.removal_pending());
+        assert_eq!(rig.state.health_report().2["sessionBackupBlocked"], false);
+
+        let rig = if forgotten {
+            rusqlite::Connection::open(rig.path.join("store.db"))
+                .unwrap()
+                .execute("DELETE FROM session_container_removals", [])
+                .unwrap();
+            session::device_lease::TEST_INSTANCE_ID.set(Some([0x52; 16]));
+            cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
+            rig.restart()
+        } else {
+            rig
+        };
+        let floor = PAYLOAD.len() as u64;
+        let sent = rig.requests(|| {
+            // An admit takes the lease, and the scheduler verifies the head.
+            assert_eq!(
+                door_admit(&rig.state, rig.id, floor, b"more").unwrap_err()["error"],
+                "lease_acquiring"
+            );
+            for _ in 0..4 {
+                if rig.lease() == Some(engram_store::LeaseState::Active) {
+                    break;
+                }
+                rig.tick();
+            }
+        });
+        assert_eq!(
+            rig.lease(),
+            Some(engram_store::LeaseState::Active),
+            "the old head is neither foreign nor rolled back"
+        );
+        assert!(
+            !sent.iter().any(|r| r.method == "PUT"
+                || is_remove(r)
+                || operation(r) == Some("v3.session_cas")),
+            "nothing is uploaded again, and nothing is removed under the new lease"
+        );
+        assert_eq!(rig.container().unwrap().head, head);
+        assert!(!rig.removal_pending());
+        assert_eq!(rig.state.health_report().2["sessionBackupBlocked"], false);
+
+        // Idle again without a new record, the container goes after all.
+        rig.proxy.set_fault(None);
+        session_fix_pub(&rig.state, rig.id, engram_store::LeasePubOk::Ok);
+        rig.settle();
+        assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+        assert_eq!(rig.container(), None);
+        assert!(!rig.removal_pending());
+        rig.close();
+    }
+}
+
+/// Without a new record, the scheduler tries again on its own.
+#[test]
+fn a_removal_whose_device_lease_ended_is_tried_again_later_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _clock = RecoveryClock;
+    let rig = rig!(*b"container-lapsed");
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    rig.discarded();
+    // The device lease ends between the read and the removal.
+    let mut removals = 0;
+    rig.proxy.set_fault(Some(Box::new(move |request| {
+        removals += u32::from(is_remove(request));
+        (is_remove(request) && removals == 2)
+            .then_some(ProxyFault::ForwardAt(started + LEASE_TTL_MS + 1))
+    })));
+    assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+    assert!(rig.container().is_some());
+    assert!(rig.removal_pending());
+
+    let early = rig.requests(|| rig.tick());
+    assert!(early.is_empty(), "the retry waits: {early:?}");
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + 60_000));
+    rig.tick();
+    assert_eq!(rig.container(), None);
+    assert!(!rig.removal_pending());
+    rig.close();
+}
+
+#[test]
+fn an_older_worker_gets_one_ordinary_release_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let rig = rig!(*b"container-oldwrk");
+    rig.discarded();
+    let answers = rig.answers();
+    rig.proxy.set_fault(Some(Box::new(|request| {
+        is_remove(request).then_some(ProxyFault::UnknownOperation)
+    })));
+    let sent = rig.requests(|| {
+        assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+    });
+    let count = |name| {
+        sent.iter()
+            .filter(|request| operation(request) == Some(name))
+            .count()
+    };
+    assert_eq!((count(REMOVE), count("v3.container_release")), (1, 1));
+    assert!(rig.container().unwrap().released);
+    assert_eq!(rig.lease(), Some(engram_store::LeaseState::Inactive));
+    assert!(!rig.removal_pending());
+    assert_eq!(rig.answers(), answers);
+    let later = rig.requests(|| {
+        rig.tick();
+        rig.tick();
+    });
+    assert!(later.is_empty(), "{later:?}");
+    let (_, reason, detail) = rig.state.health_report();
+    assert_eq!(detail["sessionBackupBlocked"], false, "{reason}");
+    rig.close();
+}
+
+/// The Worker is rolled back after it answered that it knows the operation.
+#[test]
+fn a_worker_rolled_back_in_between_gets_one_release_and_a_late_retry_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _clock = RecoveryClock;
+    let rig = rig!(*b"container-rolled");
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    rig.discarded();
+    assert!(session::device_lease::removal::supported(&rig.target, rig.ks().account_id).unwrap());
+    rig.proxy.set_fault(Some(Box::new(|request| {
+        is_remove(request).then_some(ProxyFault::UnknownOperation)
+    })));
+    assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+    assert!(rig.container().unwrap().released);
+    assert!(rig.removal_pending());
+    let later = rig.requests(|| {
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + 5 * 3_600_000));
+        rig.tick();
+    });
+    assert!(later.is_empty(), "{later:?}");
+    assert_eq!(rig.state.health_report().2["sessionBackupBlocked"], false);
+    rig.close();
+}
+
+/// Only an unknown operation means an older Worker. Any other refusal leaves
+/// the lease and the records as they are, and the Worker is asked again.
+#[test]
+fn a_refused_question_does_not_mark_the_worker_as_older_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let rig = rig!(*b"container-asking");
+    rig.discarded();
+    rig.proxy.set_fault(Some(Box::new(|request| {
+        is_remove(request).then_some(ProxyFault::Status(409))
+    })));
+    assert!(rig.idle_pass().is_err());
+    assert_eq!(rig.lease(), Some(engram_store::LeaseState::Active));
+    assert!(!rig.removal_pending());
+    assert!(!rig.container().unwrap().released);
+    rig.proxy.set_fault(None);
+    assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+    assert_eq!(rig.container(), None);
+    rig.close();
+}

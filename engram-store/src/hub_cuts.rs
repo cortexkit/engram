@@ -235,6 +235,7 @@ pub(crate) const KEPT_LOCAL_SESSION_TABLES: &[&str] = &[
     "session_local_authority",
     "session_local_only_floors",
     "session_lost_prefixes",
+    container_removal::TABLE,
     "session_hub_latches",
     "session_hub_upload_jobs",
     "session_hub_object_tokens",
@@ -435,6 +436,7 @@ fn record_dropped_lease_authority(
 pub(crate) fn preserve_local_session_state(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     preserve_local_history(conn, None)?;
     record_dropped_lease_authority(conn, None)?;
+    container_removal::hold_unfinished(conn)?;
     expire_unfinished_handoffs(conn, None)
 }
 
@@ -513,7 +515,7 @@ pub(crate) fn clear_cloud_session_bookkeeping(conn: &rusqlite::Connection) -> ru
 
 /// The tables that record, by conversation, what this computer has in the
 /// cloud or was about to do there.
-fn cloud_session_tables(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn cloud_session_tables(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
     let mut tables = Vec::new();
     for table in module_tables(conn)? {
         if !is_kept_local_session_table(&table)
@@ -2465,7 +2467,7 @@ fn receiver_fence(
     ).optional()
 }
 
-fn hub_writer_refusal(
+pub(crate) fn hub_writer_refusal(
     conn: &rusqlite::Connection,
     session: [u8; 16],
 ) -> rusqlite::Result<Option<&'static str>> {

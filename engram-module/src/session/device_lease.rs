@@ -17,6 +17,8 @@ use engram_core::cloud::v3::{
     session::{Container, Head, Hex, SessionReply, SessionRequest, Uploaded},
 };
 
+pub(crate) mod removal;
+
 type Key = (String, [u8; 16], [u8; 16], [u8; 16]);
 type Registry = HashMap<Key, Arc<Mutex<DeviceLease>>>;
 static LEASES: OnceLock<Mutex<Registry>> = OnceLock::new();

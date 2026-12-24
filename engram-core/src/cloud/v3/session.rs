@@ -110,6 +110,17 @@ pub enum SessionRequest {
         expected_seq: u64,
         expected_bind_gen: u64,
     },
+    /// Delete the container itself, not only this writer's hold on it. The
+    /// sequence and bind generation of a container created again afterwards
+    /// start over, so they can't tell it apart from the removed one. Its head's
+    /// token id and header hash can: they are never used twice.
+    ContainerRemove {
+        session_ref: Hex<16>,
+        term: u64,
+        instance_id: Hex<16>,
+        expected_head: Head,
+        expected_bind_gen: u64,
+    },
     ContainerTake {
         session_ref: Hex<16>,
         term: u64,
@@ -164,6 +175,9 @@ pub enum SessionReply {
         head: Head,
         bind_gen: u64,
     },
+    /// The account has no such container, whether this request deleted it or
+    /// an earlier one whose reply was lost.
+    ContainerRemoved {},
     ContainerTaken {
         head: Head,
         bind_gen: u64,
@@ -182,7 +196,7 @@ mod tests {
         let vectors: serde_json::Value =
             serde_json::from_str(include_str!("session_vectors.json")).unwrap();
         let requests = vectors["requests"].as_array().unwrap();
-        assert_eq!(requests.len(), 6);
+        assert_eq!(requests.len(), 7);
         for value in requests {
             let parsed: SessionRequest = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(parsed).unwrap(), *value);
@@ -191,12 +205,12 @@ mod tests {
             assert!(serde_json::from_value::<SessionRequest>(bad).is_err());
         }
         let replies = vectors["replies"].as_array().unwrap();
-        assert_eq!(replies.len(), 6);
+        assert_eq!(replies.len(), 7);
         for value in replies {
             let parsed: SessionReply = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(parsed).unwrap(), *value);
         }
-        let mut bad = replies[4].clone();
+        let mut bad = replies[5].clone();
         for required in [
             "header_interval",
             "cumulative_archive_index",

@@ -99,7 +99,9 @@ impl EngramStore {
             let end = conn.query_row(
                 "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
                 params![session, stream], |row| row.get::<_, i64>(0)).optional()?.unwrap_or(0) as u64;
-            let cloud = retention::covered_offset(conn, session, stream, seq)?.unwrap_or(0);
+            let cloud = retention::covered_offset(conn, session, stream, seq)?
+                .max(container_removal::covered_floor(conn, session, stream)?)
+                .unwrap_or(0);
             Ok((end, cloud))
         })
     }

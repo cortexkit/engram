@@ -482,6 +482,30 @@ See [`v3/leases.rs`](engram-worker/src/v3/leases.rs#L27-L190) and
   holder's live lease (or explicit force). `container_release` also fences
   sequence/bind generation and increments `bind_gen`, so a delayed release
   cannot release a newer binding.
+- `container_remove` deletes a container instead of releasing it. It has the
+  fence of a CAS (live device lease, holder and term, not released, not handed
+  off) and also names the bind generation and the complete head. The head is
+  compared whole because a container created later starts again at generation 1
+  and sequence 0: the same numbers can return, a token id and header hash can't,
+  so a delayed duplicate never removes a newer container. An open or resolving
+  claim batch refuses it (`claim_batch_conflict`). An absent container is
+  success without a write, which covers a lost reply.
+
+  One transaction deletes the container row, its set chunks, the index sets its
+  head reaches with their chunks and declarations, and its header interval. It
+  touches no R2 object, no quota register and no event sequence: dropping
+  references needs no protection from a running sweep, only naming new ids does.
+  A mark taken before the removal still protects the old head. The objects stay
+  charged until a sweep deletes them, like those a CAS leaves behind: the next
+  completed scan drops the committed claim batches, the one after it first sees
+  the objects unreferenced, and the usual grace follows. Index sets that the
+  head no longer reached go with the next completed scan.
+
+  The Worker can't tell that a session was discarded, because heads are
+  encrypted. The bound writer gains no power by it: it could already replace the
+  head with an empty one. A Worker without this operation answers it like an
+  unknown path, `404` with the text `not found`; every refusal of a known
+  operation is a JSON `code`.
 
 See [`container_bind`](engram-core/src/cloud/v3/decide.rs#L105-L150),
 [`leases.rs`](engram-worker/src/v3/leases.rs#L192-L288), and the daemon's
@@ -559,6 +583,23 @@ a day's writer/renewal ticks with zero requests. This does not stop the process
 scheduler or traffic for other busy containers. See idle release/renewal in
 [`scheduler.rs`](engram-module/src/session_runtime/scheduler.rs#L906-L1180) and
 [`f2_tests.rs`](engram-module/src/session/f2_tests.rs#L724-L761).
+
+The same pass deletes the container instead of releasing it if nothing is left
+in it: in the confirmed signed head every stream's floor equals its end, both
+agree with the local streams, and no record, upload, compaction, cut, handoff or
+receiver fence needs it. The daemon first asks the Worker once per process
+whether it knows the operation, by removing a random reference that doesn't
+exist; only an unknown operation counts as an older Worker, which gets the
+ordinary release and is asked again after six hours. It then records the removal
+and clears the lease and all cloud records of that session in one store
+transaction, and only after that sends the request. Whatever happens to the
+request, the next bind starts from what the cloud has, as after a backup wipe.
+A request that failed is sent again with growing pauses of up to six hours,
+unless the session has a lease again by then. Removed sessions have no lease
+row, so neither a start nor an idle tick asks the cloud about them. See
+[`container_removal.rs`](engram-store/src/container_removal.rs) in the store and
+[`container_removal.rs`](engram-module/src/session_runtime/container_removal.rs)
+in the daemon.
 
 Session `plane_version` 2 is the ordinary fold format (`ESC1`/`ESI1`);
 `plane_version` 3 enables retention-format writes (`ESC2`/`ESI2`) for checkpoint,

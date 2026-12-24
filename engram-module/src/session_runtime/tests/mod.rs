@@ -1,3 +1,4 @@
+mod container_removal;
 mod door;
 pub(crate) mod fold;
 mod format;

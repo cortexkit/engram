@@ -188,6 +188,7 @@ pub(crate) const fn readiness_deferred(route: routes::Route) -> bool {
             | Route::DeviceLeaseRelease
             | Route::ContainerBind
             | Route::ContainerRelease
+            | Route::ContainerRemove
             | Route::ContainerTake
             | Route::ContainerRead
             | Route::SessionClaimBatch

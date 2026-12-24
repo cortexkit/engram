@@ -85,6 +85,19 @@
       "expected_bind_gen": 7
     },
     {
+      "op": "container_remove",
+      "session_ref": "02020202020202020202020202020202",
+      "term": 3,
+      "instance_id": "18181818181818181818181818181818",
+      "expected_head": {
+        "seq": 6,
+        "token_object_id": "16161616161616161616161616161616",
+        "token_digest": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+        "header_hash": "1717171717171717171717171717171717171717171717171717171717171717"
+      },
+      "expected_bind_gen": 7
+    },
+    {
       "op": "container_take",
       "session_ref": "02020202020202020202020202020202",
       "term": 3,
@@ -128,6 +141,9 @@
         "header_hash": "1717171717171717171717171717171717171717171717171717171717171717"
       },
       "bind_gen": 8
+    },
+    {
+      "ok": "container_removed"
     },
     {
       "ok": "container_taken",

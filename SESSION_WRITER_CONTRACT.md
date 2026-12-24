@@ -167,7 +167,9 @@ needed for reconciliation or a fresh attempt. Claim expiry requires fresh
 claims, not replay of expired receipts. The fold's planned closure becomes the
 confirmed local closure only after the candidate is proven accepted. Committed
 head and closure membership protect objects independently of lease expiry;
-releasing or handing off a container does not delete its data.
+releasing or handing off a container does not delete its data. Only
+`container_remove` does, and the writer sends it only for a container in which
+every stream was discarded.
 
 ## Durable pending claim
 
@@ -624,6 +626,26 @@ remove a discarded stream; required header archives remain protected. Local
 reads cannot see the discarded prefix even if a mixed open slab still needs
 its WAL rebuild suffix. The writer prunes that suffix after the slab closes
 or is released.
+
+Once every stream of a session was discarded to its end and the cloud confirmed
+that, the idle pass deletes the session's container instead of releasing it.
+Nothing about it is visible at the door. On this computer `session.offsets`,
+`session.cover`, `session.digest` and `session.read` answer exactly as before,
+without a cloud call: the durable end and the floor stay, and `cloudOffset`
+stays at the end that the cloud had confirmed, because no byte is missing there.
+A backup wipe leaves that answer as it is, since it has nothing of this session
+to remove; while backup is off, `cloudOffset` is zero as always. A later
+`session.admit` at the durable end answers `lease_acquiring` once while a fresh
+container is bound, as after any idle release. Offsets, sequence numbers and the
+running SHA-256 go on, and the first upload signs the old end as its floor. A
+computer that never held the session finds nothing in the account: the session
+is unknown there, like any reference that never existed.
+
+If the request can't be confirmed, the old container may still exist. The
+session is then in the same state on this computer; the next bind verifies the
+old head and takes it up again without uploading anything, and otherwise the
+removal is tried again later. With a Worker that doesn't know the operation, the
+container is released and stays.
 
 ### Shared pre-dispatch refusals
 
@@ -1161,7 +1183,7 @@ an older Worker can shorten an already-issued grant on ordinary session traffic
 without reporting the new deadline to its holder.
 
 Slow uploads run in a separate job. With no busy container the daemon sends
-no renewal; an idle released container makes no cloud requests. At orderly
+no renewal; an idle released or removed container makes no cloud requests. At orderly
 shutdown the daemon closes local admission and makes a bounded, best-effort
 `v3.device_lease_release` with its exact term and instance. The Worker expires
 that grant without deleting the device row or releasing individual bindings.

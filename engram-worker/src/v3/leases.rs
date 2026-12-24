@@ -254,6 +254,9 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         | SessionRequest::ContainerRelease {
             term, instance_id, ..
         }
+        | SessionRequest::ContainerRemove {
+            term, instance_id, ..
+        }
         | SessionRequest::ContainerTake {
             term, instance_id, ..
         } => (*term, instance_id.0),
@@ -309,6 +312,24 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                 head: c.head,
                 bind_gen: c.bind_gen,
             })
+        }
+        SessionRequest::ContainerRemove {
+            session_ref,
+            expected_head,
+            expected_bind_gen,
+            ..
+        } => {
+            let effects = decide::container_remove(
+                &store,
+                session_ref.0,
+                writer,
+                &expected_head,
+                expected_bind_gen,
+                now,
+            )?;
+            store.apply(&effects)?;
+            super::sessions::forget_removed(rows, &effects)?;
+            Ok(SessionReply::ContainerRemoved {})
         }
         SessionRequest::ContainerTake {
             session_ref,

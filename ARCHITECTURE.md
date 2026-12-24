@@ -503,7 +503,10 @@ A first copy with at least 4 MiB of unbacked WAL and nothing uploaded folds
 directly from the WAL, without uploading tails. Pending bytes normally flush
 on a five-minute cadence; cover, session handoff, trim and checkpoint bypass
 the cadence. A backlog permits back-to-back cycles; an idle released container
-makes no requests.
+makes no requests. An idle container in which every stream was discarded is
+deleted instead of released (`session_runtime/container_removal.rs`). The store
+keeps the offsets and the hash chain, so the stream goes on in a fresh container
+if a module writes to it again.
 
 **Cloud.** One five-minute lease per device is fenced by daemon `instance_id`
 and term, rather than one lease per session. A busy device renews every two
@@ -514,8 +517,9 @@ container. Admission also fences on the persisted wall-clock deadline and
 invalidates a grant when wall and monotonic time diverge by more than five
 seconds. The next admit call starts cloud lease recovery without treating the
 process as restarted. `container_bind` is the only creation path, and `bind_gen`
-prevents a delayed release from undoing a newer bind. Claim, CAS, bind, release
-and take all run in the account DO (`v3/leases.rs`, `v3/sessions.rs`). Session
+prevents a delayed release from undoing a newer bind. `container_remove` deletes
+a container's rows for its bound writer; the daily sweep then deletes the objects
+that nothing names any more. Claim, CAS, bind, release, remove and take all run in the account DO (`v3/leases.rs`, `v3/sessions.rs`). Session
 CAS checks upload receipts, raw-set and expanded-closure digests, names the claims and
 installs the new head/set atomically. There is no cross-DO outbox or later
 settlement step. Newly referenced token and index descendants need claims too;

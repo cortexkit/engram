@@ -65,6 +65,8 @@ pub enum ProxyFault {
     /// Answer with this status and a typed `injected_fault` body without
     /// forwarding the request.
     Status(u16),
+    /// Answer as a Worker does that has no such operation, without forwarding.
+    UnknownOperation,
 }
 
 pub type FaultRule = Box<dyn FnMut(&ProxiedRequest) -> Option<ProxyFault> + Send>;
@@ -361,6 +363,12 @@ fn serve_one(
         let body = r#"{"code":"injected_fault"}"#;
         record_response(body.len());
         write_simple(&mut stream, status, "Injected Fault", body);
+        return Ok(());
+    }
+    if record.fault == Some(ProxyFault::UnknownOperation) {
+        let body = "not found";
+        record_response(body.len());
+        write_simple(&mut stream, 404, "Not Found", body);
         return Ok(());
     }
     let method = match reqwest::Method::from_bytes(record.method.as_bytes()) {

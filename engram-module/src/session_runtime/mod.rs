@@ -1,4 +1,5 @@
 pub(crate) mod background;
+mod container_removal;
 pub(crate) mod door;
 pub(crate) mod fold;
 pub(crate) mod lane;

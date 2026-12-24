@@ -35,6 +35,7 @@ pub enum Route {
     DeviceLeaseRelease,
     ContainerBind,
     ContainerRelease,
+    ContainerRemove,
     ContainerTake,
     ContainerRead,
     SessionClaimBatch,
@@ -71,6 +72,7 @@ pub(crate) const fn readiness_refusal(route: Route, ready: bool) -> Option<&'sta
         | Route::DeviceLeaseRelease
         | Route::ContainerBind
         | Route::ContainerRelease
+        | Route::ContainerRemove
         | Route::ContainerTake
         | Route::ContainerRead
         | Route::SessionClaimBatch
@@ -124,6 +126,7 @@ impl Route {
         Self::DeviceLeaseRelease,
         Self::ContainerBind,
         Self::ContainerRelease,
+        Self::ContainerRemove,
         Self::ContainerTake,
         Self::ContainerRead,
         Self::SessionClaimBatch,
@@ -159,6 +162,7 @@ impl Route {
             Self::DeviceLeaseRelease => ("session", "v3.device_lease_release"),
             Self::ContainerBind => ("session", "v3.container_bind"),
             Self::ContainerRelease => ("session", "v3.container_release"),
+            Self::ContainerRemove => ("session", "v3.container_remove"),
             Self::ContainerTake => ("session", "v3.container_take"),
             Self::ContainerRead => ("session", "v3.container_read"),
             Self::SessionClaimBatch => ("session", "v3.session_claim_batch"),
@@ -212,6 +216,7 @@ impl Route {
             | Self::DeviceLeaseRelease
             | Self::ContainerBind
             | Self::ContainerRelease
+            | Self::ContainerRemove
             | Self::ContainerTake
             | Self::ContainerRead
             | Self::SessionClaimBatch
@@ -242,6 +247,7 @@ impl Route {
             | Self::DeviceLeaseRelease
             | Self::ContainerBind
             | Self::ContainerRelease
+            | Self::ContainerRemove
             | Self::ContainerTake
             | Self::ContainerRead
             | Self::SessionClaimBatch
@@ -310,6 +316,8 @@ pub const fn reference_kind(route: Route) -> ReferenceKind {
         | Route::JournalAppend
         | Route::PinRelease
         | Route::Generations
+        // Removal only drops references; the objects stay until a sweep.
+        | Route::ContainerRemove
         | Route::ContainerRead
         | Route::SessionClaimBatch
         | Route::IndexDeclare

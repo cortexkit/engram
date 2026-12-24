@@ -316,6 +316,32 @@ pub(super) fn clear_taken_handoff<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> D
     }
     Ok(())
 }
+/// Delete what this module keeps beside a container that `effects` removed: its
+/// signed header interval and the declarations of its indexes. Declarations
+/// that its head no longer reached stay for `index_cleanup`, which finds them
+/// unreachable after the next completed scan; looking for them here would read
+/// every declaration in the account.
+pub(super) fn forget_removed<B: SqlBackend>(rows: &SqlRows<B>, effects: &[Effect]) -> Decision<()> {
+    for effect in effects {
+        let Effect::RemoveContainer {
+            session_ref,
+            indexes,
+            ..
+        } = effect
+        else {
+            continue;
+        };
+        exec(
+            rows,
+            "DELETE FROM v3_session_headers WHERE session_ref=?",
+            &[blob(session_ref)],
+        )?;
+        for id in indexes {
+            forget_declaration(rows, *id)?;
+        }
+    }
+    Ok(())
+}
 #[derive(Serialize, Deserialize)]
 struct IndexMeta {
     #[serde(default)]
@@ -1050,6 +1076,10 @@ fn remove_index<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<()> {
         "DELETE FROM v3_index_sets WHERE index_id=?",
         &[blob(id)],
     )?;
+    forget_declaration(rows, id)
+}
+
+fn forget_declaration<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<()> {
     exec(
         rows,
         "DELETE FROM v3_session_index_chunks WHERE index_id=?",
