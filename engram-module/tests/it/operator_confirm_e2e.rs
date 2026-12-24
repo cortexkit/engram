@@ -527,7 +527,9 @@ fn decline_revoke_preserves_store_and_disk() {
                     "{text}"
                 );
                 assert!(text.ends_with("(requested by a local program)"), "{text}");
-                assert!(text.contains(&device), "{text}");
+                // This computer's name was never read, so the question shows the
+                // start of its ID.
+                assert!(text.contains("revoke computer 22222222"), "{text}");
                 if let Some(code) = enrolled["recoveryCode"].as_str() {
                     assert!(text.contains("replacement recovery code"), "{text}");
                     assert!(
