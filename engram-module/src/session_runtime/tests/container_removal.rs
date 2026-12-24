@@ -194,20 +194,76 @@ impl Rig {
         }
     }
 
-    /// The same account with an engram store that has never seen a session.
-    fn elsewhere(&self) -> (PathBuf, EngramState) {
-        let other = ceremony_test_dir();
-        std::fs::create_dir_all(&other).unwrap();
+    /// Another computer of the account.
+    fn second_computer(&self) -> Computer {
+        let keys = super::fold::fold_scale_worker::second_device(&self.worker, &self.state);
+        let (path, state) = ceremony_test_state();
+        state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .write_legacy_for_test(&keys);
+        self.computer(path, state)
+    }
+
+    /// This computer's disk again, with `store` as engram's local records or
+    /// without any.
+    fn copy(&self, store: Option<&std::path::Path>) -> Computer {
+        let path = ceremony_test_dir();
         for entry in std::fs::read_dir(&self.path).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().into_string().unwrap();
-            if entry.file_type().unwrap().is_file() && !name.starts_with("store.db") {
-                std::fs::copy(entry.path(), other.join(name)).unwrap();
+            if entry.file_type().unwrap().is_file() && !name.contains(".db") {
+                std::fs::copy(entry.path(), path.join(name)).unwrap();
             }
         }
-        let (other, elsewhere) = ceremony_test_state_at(other);
-        elsewhere.settings.test_cloud_url(&self.proxy.url());
-        (other, elsewhere)
+        if let Some(store) = store {
+            std::fs::copy(store, path.join("store.db")).unwrap();
+        }
+        let (path, state) = ceremony_test_state_at(path);
+        let vault = |state: &EngramState| state.keystore.as_ref().unwrap().test_vault();
+        let keys = vault(&self.state).state().items.clone();
+        vault(&state).state().items = keys;
+        self.computer(path, state)
+    }
+
+    fn computer(&self, path: PathBuf, state: EngramState) -> Computer {
+        state.settings.test_cloud_url(&self.proxy.url());
+        let target = cloud::CloudTarget::new(self.proxy.url(), self.target.jwt.clone(), None);
+        target
+            .ensure_worker_token(&state.enrollment().unwrap())
+            .unwrap();
+        Computer {
+            path,
+            state,
+            target,
+        }
+    }
+
+    /// Continue on the other computer.
+    fn switch(&mut self, other: &mut Computer) {
+        std::mem::swap(&mut self.path, &mut other.path);
+        std::mem::swap(&mut self.state, &mut other.state);
+        std::mem::swap(&mut self.target, &mut other.target);
+    }
+
+    fn snapshot(&self) -> PathBuf {
+        let copy = self.path.join("old.db");
+        rusqlite::Connection::open(self.path.join("store.db"))
+            .unwrap()
+            .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+            .unwrap();
+        copy
+    }
+
+    /// What the cloud alone knows of the session.
+    fn read_from_cloud(&mut self, from: usize) -> serde_json::Value {
+        let mut empty = self.copy(None);
+        self.switch(&mut empty);
+        let read = self.door("session.read", json!({"fromOffset":from,"limit":100}));
+        self.switch(&mut empty);
+        empty.close();
+        read
     }
 
     /// Admit as a module does, which repeats a call that has to wait for a lease.
@@ -275,6 +331,19 @@ impl Rig {
         assert_eq!(self.sql("SELECT halted FROM v2_registers WHERE id=1"), 0);
     }
 
+    fn close(self) {
+        drop(self.state);
+        std::fs::remove_dir_all(self.path).unwrap();
+    }
+}
+
+struct Computer {
+    path: PathBuf,
+    state: EngramState,
+    target: cloud::CloudTarget,
+}
+
+impl Computer {
     fn close(self) {
         drop(self.state);
         std::fs::remove_dir_all(self.path).unwrap();
@@ -382,29 +451,28 @@ fn a_discarded_idle_session_leaves_nothing_in_the_cloud_real_worker() {
     }
 
     // A computer of the account that never held the session has no trace of it.
-    let (other, elsewhere) = rig.elsewhere();
-    let ask = |session: [u8; 16], method: &str, extra: serde_json::Value| {
-        let mut params = json!({"sessionRef":hex16(&session)});
-        for (name, value) in extra.as_object().unwrap() {
-            params[name] = value.clone();
-        }
-        session_door::execute(&elsewhere, "reserved:mc", method, &params)
-            .unwrap_or_else(|error| error)
-    };
+    rig.hook(json!({"operation":"clock_offset","offset_ms":0}));
+    let mut rig = rig;
+    let mut other = rig.second_computer();
+    rig.switch(&mut other);
+    let removed = rig.id;
     for (method, extra) in [
         ("session.offsets", json!({})),
         ("session.digest", json!({})),
         ("session.read", json!({"fromOffset":0,"limit":100})),
         ("session.read", json!({"fromOffset":4,"limit":100})),
     ] {
-        assert_eq!(
-            ask(rig.id, method, extra.clone()),
-            ask([0xfe; 16], method, extra),
-            "{method}"
-        );
+        let answer = rig.door(method, extra.clone());
+        assert_ne!(answer["error"], "unavailable", "{method}");
+        rig.id = [0xfe; 16];
+        assert_eq!(answer, rig.door(method, extra), "{method}");
+        rig.id = removed;
     }
-    drop(elsewhere);
-    std::fs::remove_dir_all(other).unwrap();
+    assert_eq!(
+        rig.door("session.offsets", json!({})),
+        json!({"durableOffset":0,"cloudOffset":0,"cloudBackup":true})
+    );
+    other.close();
     rig.close();
 }
 
@@ -857,98 +925,186 @@ fn a_worker_that_learns_the_operation_removes_what_it_only_released_real_worker(
     rig.close();
 }
 
-/// A chat that comes back with the module's restored data. The restored
-/// computer's own engram store has never seen it.
+/// A chat that comes back with the module's restored data. Engram's own store
+/// is not part of a backup, so it has never seen the session.
 #[test]
 fn a_removed_session_restored_by_its_module_is_a_new_one_real_worker() {
     let _kdf = kdf();
     let _serial = serial();
-    let rig = rig!(*b"container-restor");
+    let mut rig = rig!(*b"container-restor");
     rig.discarded();
     assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
     assert_eq!(rig.container(), None);
 
-    let (path, state) = rig.elsewhere();
-    let target = state.cloud_target(&json!({})).unwrap();
-    let restored = Rig {
-        path,
-        state,
-        target,
-        ..rig
-    };
+    let mut restored = rig.second_computer();
+    rig.switch(&mut restored);
     assert_eq!(
-        restored.door("session.offsets", json!({}))["durableOffset"],
-        0
+        rig.door("session.offsets", json!({})),
+        json!({"durableOffset":0,"cloudOffset":0,"cloudBackup":true})
     );
-    restored.admit(0, PAYLOAD);
-    session_idle_settle(&restored.state, &restored.target, restored.id);
+    rig.admit(0, PAYLOAD);
+    session_idle_settle(&rig.state, &rig.target, rig.id);
     assert_eq!(
-        restored.door("session.offsets", json!({}))["cloudOffset"],
+        rig.door("session.offsets", json!({}))["cloudOffset"],
         PAYLOAD.len()
     );
-    assert_eq!(restored.lease(), Some(engram_store::LeaseState::Active));
-    assert!(restored.container().unwrap().head.seq > 0);
-    restored.assert_healthy();
+    rig.assert_healthy();
+    assert_eq!(rig.read_from_cloud(0)["bytes"], hex_bytes(PAYLOAD));
     restored.close();
-    drop(rig.state);
-    std::fs::remove_dir_all(rig.path).unwrap();
+    rig.close();
 }
 
-/// A copy of the whole disk from before the discard also brings back engram's
-/// own records about a container that no longer exists.
+/// The conversation went on at another computer, which discarded it. The
+/// records here still name the head that is gone.
 #[test]
-fn an_older_engram_store_uploads_a_removed_session_again_real_worker() {
+fn a_new_message_in_a_session_discarded_elsewhere_reaches_the_cloud_real_worker() {
     let _kdf = kdf();
     let _serial = serial();
-    let _clock = RecoveryClock;
-    let rig = rig!(*b"container-oldsto");
-    let started = session_wall_now_ms();
-    session::device_lease::TEST_INSTANCE_ID.set(Some([0x71; 16]));
-    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    let mut rig = rig!(*b"container-movedb");
     session_fix_acquire(&rig.state, &rig.target, rig.id);
     session_fix_pub(&rig.state, rig.id, engram_store::LeasePubOk::Ok);
     door_admit(&rig.state, rig.id, 0, PAYLOAD).unwrap();
     session_idle_settle(&rig.state, &rig.target, rig.id);
-    let old = rig.path.join("old.db");
-    rusqlite::Connection::open(rig.path.join("store.db"))
-        .unwrap()
-        .execute("VACUUM INTO ?1", [old.to_str().unwrap()])
-        .unwrap();
-    rig.door("session.discard", json!({}));
+    assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+    assert!(rig.container().unwrap().released);
+
+    let mut other = rig.second_computer();
+    rig.switch(&mut other);
+    let end = PAYLOAD.len();
+    session_fix_acquire(&rig.state, &rig.target, rig.id);
+    session_fix_pub(&rig.state, rig.id, engram_store::LeasePubOk::Ok);
+    door_admit(&rig.state, rig.id, end as u64, b" elsewhere").unwrap();
+    session_idle_settle(&rig.state, &rig.target, rig.id);
+    assert_eq!(
+        rig.door("session.discard", json!({}))["floor"],
+        end + b" elsewhere".len()
+    );
     rig.settle();
     assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
     assert_eq!(rig.container(), None);
 
-    session::device_lease::TEST_INSTANCE_ID.set(Some([0x72; 16]));
-    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
-    let rig = rig.restart_with(|path| {
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(path.join(format!("store.db{suffix}")));
-        }
-        std::fs::rename(&old, path.join("store.db")).unwrap();
-    });
-    rig.tick();
-    rig.tick();
+    rig.switch(&mut other);
+    rig.admit(end, b" and here");
+    session_idle_settle(&rig.state, &rig.target, rig.id);
+    let whole = [PAYLOAD, b" and here".as_slice()].concat();
+    assert_eq!(
+        rig.door("session.offsets", json!({})),
+        json!({"durableOffset":whole.len(),"cloudOffset":whole.len(),"cloudBackup":true})
+    );
     rig.assert_healthy();
+    assert_eq!(rig.read_from_cloud(0)["bytes"], hex_bytes(&whole));
+    other.close();
+    rig.close();
+}
+
+/// A copy of the whole disk from before the discard brings back engram's own
+/// records about a container that no longer exists. `pruned` is a payload that
+/// was already dropped here, because the cloud had it.
+#[test]
+fn an_older_engram_store_uploads_what_it_still_has_again_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _clock = RecoveryClock;
+    for pruned in [false, true] {
+        let rig = rig!(if pruned {
+            *b"container-oldprn"
+        } else {
+            *b"container-oldsto"
+        });
+        let started = session_wall_now_ms();
+        session::device_lease::TEST_INSTANCE_ID.set(Some([0x71; 16]));
+        cloud::SESSION_TEST_NOW_MS.set(Some(started));
+        session_fix_acquire(&rig.state, &rig.target, rig.id);
+        session_fix_pub(&rig.state, rig.id, engram_store::LeasePubOk::Ok);
+        door_admit(&rig.state, rig.id, 0, PAYLOAD).unwrap();
+        session_idle_settle(&rig.state, &rig.target, rig.id);
+        let old = rig.snapshot();
+        rig.door("session.discard", json!({}));
+        rig.settle();
+        assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
+        assert_eq!(rig.container(), None);
+
+        session::device_lease::TEST_INSTANCE_ID.set(Some([0x72; 16]));
+        cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
+        let mut rig = rig.restart_with(|path| {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(path.join(format!("store.db{suffix}")));
+            }
+            std::fs::rename(&old, path.join("store.db")).unwrap();
+            if pruned {
+                rusqlite::Connection::open(path.join("store.db"))
+                    .unwrap()
+                    .execute("DELETE FROM session_wal_records", [])
+                    .unwrap();
+            }
+        });
+        for _ in 0..4 {
+            rig.tick();
+        }
+        assert_eq!(rig.lease(), Some(engram_store::LeaseState::Active));
+        rig.assert_healthy();
+        let end = PAYLOAD.len();
+        rig.admit(end, b" and more");
+        session_idle_settle(&rig.state, &rig.target, rig.id);
+        let whole = [PAYLOAD, b" and more".as_slice()].concat();
+        assert_eq!(
+            rig.door("session.offsets", json!({}))["cloudOffset"],
+            whole.len()
+        );
+        rig.assert_healthy();
+        let lost = rusqlite::Connection::open(rig.path.join("store.db"))
+            .unwrap()
+            .query_row(
+                "SELECT COALESCE(SUM(lost_through),0) FROM session_lost_prefixes",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        if pruned {
+            assert_eq!(lost, end as i64);
+            assert_eq!(rig.read_from_cloud(0)["error"], "below_floor");
+            assert_eq!(rig.read_from_cloud(end)["bytes"], hex_bytes(b" and more"));
+        } else {
+            assert_eq!(lost, 0);
+            assert_eq!(rig.read_from_cloud(0)["bytes"], hex_bytes(&whole));
+        }
+        rig.close();
+    }
+}
+
+/// A copied disk has the same identity, so nothing but the head tells that its
+/// upload isn't the emptied container that this computer wants removed.
+#[test]
+fn a_newer_head_of_the_same_device_survives_a_recorded_removal_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let mut rig = rig!(*b"container-twinhd");
+    rig.discarded();
+    assert!(session::device_lease::removal::supported(&rig.target, rig.ks().account_id).unwrap());
+    let mut twin = rig.copy(Some(&rig.snapshot()));
+    let term = rig
+        .store()
+        .get_lease_state(rig.id)
+        .unwrap()
+        .unwrap()
+        .classification_term
+        .unwrap();
+    assert!(rig
+        .store()
+        .begin_container_removal(rig.id, engram_store::LeaseState::Active, term)
+        .unwrap());
+
+    let emptied = rig.container().unwrap().head;
+    rig.switch(&mut twin);
     rig.admit(PAYLOAD.len(), b" and more");
     session_idle_settle(&rig.state, &rig.target, rig.id);
-    let whole = [PAYLOAD, b" and more".as_slice()].concat();
-    assert_eq!(
-        rig.door("session.offsets", json!({}))["cloudOffset"],
-        whole.len()
-    );
-    rig.assert_healthy();
+    let newer = rig.container().unwrap().head;
+    assert_ne!(newer, emptied);
 
-    // Another computer gets every byte from the cloud.
-    let (other, elsewhere) = rig.elsewhere();
-    let read = session_door::execute(
-        &elsewhere,
-        "reserved:mc",
-        "session.read",
-        &json!({"sessionRef":hex16(&rig.id),"fromOffset":0,"limit":100}),
-    );
-    assert_eq!(read.unwrap()["bytes"], hex_bytes(&whole));
-    drop(elsewhere);
-    std::fs::remove_dir_all(other).unwrap();
+    rig.switch(&mut twin);
+    rig.tick();
+    assert_eq!(rig.container().unwrap().head, newer);
+    assert!(!rig.removal_pending(), "the removal is called off");
+    twin.close();
     rig.close();
 }

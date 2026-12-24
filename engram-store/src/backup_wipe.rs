@@ -129,6 +129,58 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// What this computer's records say about one conversation in the cloud.
+    pub fn session_cloud_record(
+        &self,
+        session: [u8; 16],
+    ) -> Result<SessionCloudRecord, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| session_cloud_record(conn, session))
+            .map_err(Into::into)
+    }
+
+    /// The cloud has no head for a conversation although `record` names one.
+    /// Clear its cloud records as a wipe does, so that everything held here is
+    /// uploaded again. This computer holds the conversation's empty container.
+    ///
+    /// Returns how many bytes are gone for good: they were dropped here after
+    /// their upload, and no module discarded or trimmed them. Returns None,
+    /// changing nothing, if the records changed since they were read or never
+    /// named a confirmed head.
+    pub fn forget_missing_cloud_copy(
+        &self,
+        record: &SessionCloudRecord,
+    ) -> Result<Option<u64>, EngramStoreError> {
+        let session = record.session;
+        self.with_session_change(Some(session), |conn| {
+            if record.confirmed.is_none() || session_cloud_record(conn, session)? != *record {
+                return Ok(None);
+            }
+            let floors = |conn: &rusqlite::Connection| {
+                conn.prepare("SELECT stream,floor FROM session_stream_floors WHERE session_ref=?1")?
+                    .query_map([session], |row| Ok((row.get(0)?, get_unsigned(row, 1)?)))?
+                    .collect::<rusqlite::Result<std::collections::BTreeMap<String, u64>>>()
+            };
+            let before = floors(conn)?;
+            hub_cuts::clear_cloud_records_of(conn, session, true)?;
+            // A lease that another computer once took is left out above, but
+            // this one has been granted again.
+            conn.execute(
+                "INSERT OR IGNORE INTO session_local_authority(session_ref)
+                 SELECT ?1 WHERE NOT EXISTS(
+                     SELECT 1 FROM session_handed_off WHERE session_ref=?1)",
+                [session],
+            )?;
+            let mut lost = 0;
+            for (stream, floor) in floors(conn)? {
+                if hub_cuts::lost::lost_through(conn, session, &stream)? == Some(floor) {
+                    lost += floor.saturating_sub(before.get(&stream).copied().unwrap_or(0));
+                }
+            }
+            Ok(Some(lost))
+        })
+    }
+
     /// Record a verified signed wipe and clear only what it removed: the
     /// records of `sessions`, and those of every backup if `backups` is set.
     /// Fails, changing nothing, if a conversation's records changed since they

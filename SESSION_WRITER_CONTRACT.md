@@ -652,6 +652,12 @@ from a backup, can admit such a session again. Engram's own store is not part of
 a backup, so the session is unknown there: it starts at offset zero and is
 uploaded as a new one.
 
+A computer that held the session before another one discarded it keeps its own
+records of the stream. A new admission there goes on at its own durable end, and
+everything it still holds is uploaded into a fresh container. A part that it no
+longer holds, and that its module never discarded or trimmed, counts as lost as
+after a backup wipe: reads below that point answer `below_floor`.
+
 ### Shared pre-dispatch refusals
 
 Restore recovery can refuse any participant-door call, including cut methods,

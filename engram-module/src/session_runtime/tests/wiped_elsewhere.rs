@@ -163,11 +163,15 @@ impl Computers {
             .count()
     }
 
-    /// One round of a build that took no notice of wipes.
+    /// One round of a build that took no notice of wipes, nor of a session whose
+    /// head was missing in the cloud.
     fn older_build_round(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        super::super::lease::KEEP_RECORDS_OF_MISSING_HEADS.store(true, Relaxed);
         self.forget_wipes();
         self.tick();
         let _ = self.upload(OLD);
+        super::super::lease::KEEP_RECORDS_OF_MISSING_HEADS.store(false, Relaxed);
     }
 
     /// Let the background work run until the cloud holds `last_seq`.

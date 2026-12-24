@@ -268,7 +268,8 @@ fn a_container_stays_while_anything_still_needs_it() {
         })
         .unwrap();
     });
-    // The head of the last fold doesn't know what tails added to the container.
+    // Uploads since the last fold are in the container, but not in the signed
+    // state that the fold left here.
     keep("a record uploaded after the signed state", &|s| {
         append(s, A, 5, b"new");
         sql(s, "UPDATE writer_upload_watermarks SET uploaded_through=3");
@@ -462,6 +463,52 @@ fn a_released_container_is_found_and_removed_under_the_same_conditions() {
     append(&s, A, 5, b"new");
     lease(&s, inactive, TERM);
     assert!(s.discarded_inactive_containers(None, 9).unwrap().is_empty());
+}
+
+/// Another computer removed the container, or the cloud lost it.
+#[test]
+fn a_missing_cloud_copy_counts_only_bytes_that_nobody_discarded_as_lost() {
+    // A is discarded in the signed head, B is not.
+    for (pruned, lost) in [(false, 0), (true, 6)] {
+        let (_dir, s) = store();
+        lease(&s, LeaseState::Active, TERM);
+        append(&s, A, 0, b"alpha");
+        append(&s, B, 0, b"beta!!");
+        s.discard_session_stream(SESSION, A, true, false).unwrap();
+        let mut state = signed(&[(A, b"alpha"), (B, b"beta!!")], vec![]);
+        state.streams[1].floor = 0;
+        state.streams[1].sha_chaining = RunningSha256::new().chaining_value();
+        state.streams[1].sha_tail = vec![];
+        confirm(&s, &state);
+        if pruned {
+            sql(&s, "DELETE FROM session_wal_records");
+        }
+        let record = s.session_cloud_record(SESSION).unwrap();
+        assert!(record.confirmed.is_some());
+
+        // Records that changed after they were read are kept.
+        s.put_session_cas_intent_v3(SESSION, b"request").unwrap();
+        assert_eq!(s.forget_missing_cloud_copy(&record).unwrap(), None);
+        s.clear_session_cas_intent_v3(SESSION, b"request").unwrap();
+        assert_eq!(s.session_cloud_record(SESSION).unwrap(), record);
+
+        assert_eq!(s.forget_missing_cloud_copy(&record).unwrap(), Some(lost));
+        assert_eq!(s.session_cloud_records().unwrap(), []);
+        assert_eq!(s.locally_held_containers().unwrap(), [SESSION]);
+        // The clear also forgot up to which record the cloud had confirmed.
+        for (stream, end) in [(A, 5), (B, 6)] {
+            let offsets = s.session_stream_offset_snapshot(SESSION, stream, |journal| {
+                assert_eq!(journal, None);
+                Ok(0)
+            });
+            assert_eq!(offsets.unwrap(), (end, 0));
+        }
+        // Nothing is left that names a confirmed head.
+        let record = s.session_cloud_record(SESSION).unwrap();
+        assert_eq!(s.forget_missing_cloud_copy(&record).unwrap(), None);
+        lease(&s, LeaseState::Active, TERM + 1);
+        assert_eq!(append(&s, B, 6, b"more"), 3);
+    }
 }
 
 /// The program before this table reads the same store after a downgrade.

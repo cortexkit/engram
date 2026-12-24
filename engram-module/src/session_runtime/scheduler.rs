@@ -1925,7 +1925,7 @@ impl EngramState {
                     false
                 }
             };
-        let Ok(rows) = store.session_writer_candidates() else {
+        let Ok(mut rows) = store.session_writer_candidates() else {
             return;
         };
         // Share the candidate rows across recovery, dispatch and health.
@@ -1990,14 +1990,16 @@ impl EngramState {
             self.release_handed_off_bindings(target, &ks, store, scheduler, batch);
         }
         self.retry_container_removals(target, &ks, store, removals);
-        // The rows of this tick still name the sessions whose lease is gone now.
-        deferred.extend(self.remove_released_containers(
+        let removed = self.remove_released_containers(
             target,
             &ks,
             store,
             &mut scheduler.released_containers,
             released,
-        ));
+        );
+        // Their leases are gone, so neither the uploads nor health may look for
+        // them any more.
+        rows.retain(|row| !removed.contains(&row.session_ref));
         #[cfg(test)]
         if let Some(before_uploads) = scheduler.before_uploads.take() {
             before_uploads();

@@ -48,6 +48,11 @@ fn log_history_verification(session_ref: [u8; 16], check: HistoryCheck) {
     });
 }
 
+/// Lets a test leave a store as a program did that didn't notice a missing head.
+#[cfg(test)]
+pub(crate) static KEEP_RECORDS_OF_MISSING_HEADS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn now_micros() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -741,6 +746,59 @@ impl EngramState {
         )
     }
 
+    /// The bound container has no head. If the records here name one, another
+    /// computer discarded the conversation and removed its container, or this
+    /// store is an old copy from before that. The records would keep every later
+    /// upload from being confirmed, so drop them and start over with what is
+    /// kept here. Called with the session's upload lane held.
+    fn forget_missing_cloud_copy(
+        &self,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        store: &engram_store::EngramStore,
+        status: &serde_json::Value,
+    ) -> Result<(), (String, String)> {
+        let record = store
+            .session_cloud_record(session_ref)
+            .map_err(store_error)?;
+        if record.confirmed.is_none() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if KEEP_RECORDS_OF_MISSING_HEADS.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let bound_here = status["holder"].as_str().and_then(hex_to_16) == Some(ks.device_pseudonym)
+            && status["unexpired"] == true
+            && status["tokenSeq"] == 0
+            && status["handoffTo"].is_null();
+        let lost = if bound_here {
+            store
+                .forget_missing_cloud_copy(&record)
+                .map_err(store_error)?
+        } else {
+            None
+        };
+        match lost {
+            Some(0) => tracing::info!(
+                session = %hex16(&session_ref),
+                "the cloud has no copy of a session any more; what is kept here is uploaded again"
+            ),
+            Some(lost_bytes) => tracing::warn!(
+                session = %hex16(&session_ref),
+                lost_bytes,
+                "the cloud lost a session, and this computer no longer has all of it either; the \
+                 rest is uploaded again"
+            ),
+            None => {}
+        }
+        SESSION_WRITER_WAKE.notify_one();
+        Err((
+            "lease_acquiring".into(),
+            "the cloud has no head for a session that was uploaded before; binding it again".into(),
+        ))
+    }
+
     fn verify_takeover_with_full_walk_reason(
         &self,
         target: &cloud::CloudTarget,
@@ -793,8 +851,15 @@ impl EngramState {
             Some(&cache),
             ObjectReadCaller::LeaseVerify,
         ) {
-            // An empty session has no existing cloud token or records to verify.
-            Ok(VerifiedSessionHead { token: None, .. }) => true,
+            Ok(VerifiedSessionHead {
+                status,
+                token: None,
+            }) => {
+                self.forget_missing_cloud_copy(ks, session_ref, store, &status)?;
+                // An empty session has no existing cloud token or records to
+                // verify.
+                true
+            }
             Ok(VerifiedSessionHead {
                 status,
                 token: Some((blob, token)),

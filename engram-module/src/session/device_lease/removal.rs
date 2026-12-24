@@ -164,16 +164,14 @@ impl DeviceLease {
                 _ => return Err(invalid("unexpected bind reply")),
             }
         };
-        let seq = container.head.seq;
-        match remove(
-            target,
-            account,
-            session,
-            term,
-            instance,
-            container.head,
-            bind_gen,
-        ) {
+        // Name the head that was found empty, not the one that was just read, so
+        // that the Worker refuses the removal of any other.
+        let expected = Head {
+            token_object_id: Some(Hex(emptied)),
+            ..container.head
+        };
+        let seq = expected.seq;
+        match remove(target, account, session, term, instance, expected, bind_gen) {
             Ok(()) => Ok(Removal::Gone),
             Err(error) if unknown_operation(&error) => {
                 note(target, true);

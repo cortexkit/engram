@@ -604,7 +604,17 @@ comes back to it. The scheduler therefore looks once through the inactive leases
 after each start, and once more when an older Worker's answer expires. The look
 is one indexed local query if there is nothing to remove, and only an idle
 release qualifies: a session that was handed off or lost its lease is left alone.
-A tick starts at most four removals. See
+A tick starts at most four removals.
+
+Another computer of the account can still have records of a head that is gone
+with its container, and so can an old copy of this computer's disk. The check
+after a bind notices it: the container is bound here and has no head, but the
+local records name a confirmed one. It clears the cloud records of that session
+as a backup wipe does, and the scheduler binds it again and uploads everything
+that is kept here. A part that was dropped here after its upload, and that no
+module discarded or trimmed, is lost then. The log says so in a warning with the
+number of bytes; otherwise there is one line at info. A failed or refused read
+never counts as a missing head. See
 [`container_removal.rs`](engram-store/src/container_removal.rs) in the store and
 [`container_removal.rs`](engram-module/src/session_runtime/container_removal.rs)
 in the daemon.
