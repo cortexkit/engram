@@ -12,5 +12,5 @@
   The tests compare the filing exactly and use the served requester envelopes
   for approval, decline, expiry, withdrawal and lost filing replies.
 - `desktop-answers-requester-v1/` has this module's two files from the Approvals
-  corpus of that name (upstream `SHA256SUMS` SHA-256 `7e418136e42e503b7362e2f1f73899cea7136c0314c1facc43c7918e794c1d90`):
+  corpus of that name (upstream `SHA256SUMS` SHA-256 `b2f6aefa318462631f0bc57275657748f82b8d3bbb4d122e46dccb30447e5345`):
   the card answered with yes and with no in Alfonso on the same computer.
