@@ -3,6 +3,7 @@ mod ceremony;
 pub(crate) mod chain;
 pub(crate) mod cloud_target;
 pub(crate) mod device_name;
+pub(crate) mod key_refresh;
 pub(crate) mod lifecycle;
 pub(crate) mod membership;
 pub(crate) mod recovery_move;

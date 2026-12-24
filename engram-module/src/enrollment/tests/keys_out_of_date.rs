@@ -139,8 +139,9 @@ fn verified_missing_bmk_refuses_offline_capture_and_health_explains_why() {
         .unwrap()
         .is_none());
     let report = state.health_report();
-    assert!(format!("{report:?}")
-        .contains("This computer's backup keys are out of date; enroll it again."));
+    assert!(format!("{report:?}").contains(
+        "This computer needs the new backup keys. It gets them from one of your other computers by itself."
+    ));
 }
 
 #[test]

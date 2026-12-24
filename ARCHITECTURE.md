@@ -785,7 +785,7 @@ route and no implemented server reconstruction from R2 mirrors. See
   seals format 1 and returns a replacement legacy code. When `KEY_ROTATE`
   commits, the Worker deletes wrappers no current record names and refunds
   their bytes (clamped at zero, mismatches logged). A computer that loses a
-  key-change race is told to enroll again. The upload is signed by the worker
+  key-change race asks another one for the new keys. The upload is signed by the worker
   token's active roster device, binding its
   account, locator, ciphertext hash and next key epoch. A byte-identical
   retry at the same locator is allowed. Before genesis, the standalone
@@ -800,7 +800,21 @@ route and no implemented server reconstruction from R2 mirrors. See
   verified roster for offline capture. Publication syncs and checks before
   uploading anything; only a known missing genesis allows bootstrap. A local
   interrupted rotation can finish installing its committed BMK from its own
-  journal. Other devices cannot obtain that BMK by syncing and must re-enroll.
+  journal. Any other device gets the key from another computer of the account.
+- **Changed keys.** A device that is on the roster but lacks a committed BMK asks
+  its paired computers with `engram.join_request {request, refreshBlob}`
+  (`engram-core/src/enrollment/refresh.rs`): at once, after each start, and
+  otherwise at most every five minutes per computer, as long as one is connected.
+  The request is signed with its device key and carries a one-time X25519 key. No
+  person is asked: one approved the device before, and the roster says that
+  nobody took that back. The asked computer syncs the chain first, so a stale one
+  or one without the cloud hands over nothing. It answers only a key that is
+  active on that chain and that it isn't removing itself, with every committed
+  BMK, sealed as in an enrollment and signed. The device checks the signature, the
+  answering key and itself against the chain in the answer, that this chain
+  continues its own, and every BMK against its commitment. Then it adds the
+  missing BMKs to the vault and changes nothing else. Neither side stores
+  anything about the request; the one-time key stays in memory.
 - **Unenroll.** After its purge check, the daemon writes an erasure marker,
   deletes the ceremony and operational vault items, unlinks the state file,
   then removes the marker. While the marker remains, startup loads no keys

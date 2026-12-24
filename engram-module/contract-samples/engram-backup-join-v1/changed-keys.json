@@ -1,0 +1,79 @@
+{
+  "account_mismatch": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "account_mismatch",
+      "detail": {
+        "message": "The request belongs to another backup account."
+      },
+      "message": "The request belongs to another backup account."
+    }
+  },
+  "history_mismatch": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "history_mismatch",
+      "detail": {
+        "message": "The two computers know different histories of this backup account."
+      },
+      "message": "The two computers know different histories of this backup account."
+    }
+  },
+  "keys": {
+    "frame": "response",
+    "method": "engram.join_request",
+    "reply": {
+      "result": {
+        "refreshBlob": "sealed-keys",
+        "state": "keys"
+      }
+    }
+  },
+  "not_enrolled": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "not_enrolled",
+      "detail": {
+        "message": "This computer is not in the backup."
+      },
+      "message": "This computer is not in the backup."
+    }
+  },
+  "not_in_backup": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "not_in_backup",
+      "detail": {
+        "message": "The asking computer is not in this backup."
+      },
+      "message": "The asking computer is not in this backup."
+    }
+  },
+  "too_many_requests": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "too_many_requests",
+      "detail": {
+        "message": "This computer has asked for the backup keys too often.",
+        "retryAfterMs": 60000
+      },
+      "message": "This computer has asked for the backup keys too often."
+    }
+  },
+  "unavailable": {
+    "frame": "error",
+    "method": "engram.join_request",
+    "reply": {
+      "code": "unavailable",
+      "detail": {
+        "message": "The backup keys can't be handed over now."
+      },
+      "message": "The backup keys can't be handed over now."
+    }
+  }
+}

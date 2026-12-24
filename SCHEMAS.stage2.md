@@ -232,6 +232,7 @@ entry. No app, phone or local module uses these operations.
 | Operation | Reply (`result`) |
 | --- | --- |
 | `engram.join_request {request, requestBlob}` | Records one request and files or resumes its card. Returns `waiting_for_person` with `expiresAtMs`, `approved` without blobs, or the terminal state. A new request withdraws the computer's older open card. More than three new cards per hour returns `too_many_requests` with `detail.retryAfterMs`. |
+| `engram.join_request {request, refreshBlob}` | For a computer that is in the backup and lacks changed backup keys. Returns `{state: "keys", refreshBlob}` with every backup key sealed for that computer, without a card and without storing the request. Refusals: `not_in_backup` (the asking computer is not on the account's list, or is being removed), `history_mismatch` (the two know different account histories), `not_enrolled` (the asked computer isn't in the backup or lacks keys itself), `account_mismatch`, `too_many_requests` with `detail.retryAfterMs` (once a minute per computer) and `unavailable`, for example while the cloud or the vault can't be reached. An older Engram refuses it with `invalid_request`. |
 | `engram.join_request {request, withdraw:true}` | Returns the resulting state. `approved` means the requester already started collecting the sealed answer; `unavailable` means the withdrawal was not confirmed. |
 | `engram.join_status {}` | Returns `{inBackup: boolean}`. |
 | `engram.join_status {request}` | Returns the original computer's request state, after a look at the answers in Approvals. `waiting_for_person` includes `expiresAtMs`. The first `approved` read starts the ceremony; after it finishes, reads include `challengeBlob` and `approveBlob`. An approval no computer collects within a day becomes `timed_out`. Other states are `declined`, `withdrawn`, `not_found` and `failed` with `code`. A completed answer is retained for seven days. If the request ends before the answer was read, the approver takes the computer off the account list again without changing the keys. |
@@ -1280,7 +1281,10 @@ was removed from the account), `capture_halted`, `paused`,
 `backup_health_degraded`. Publish and capture failures can instead retain
 their classified codes, such as `publish_storage_ceiling_exceeded`,
 `publish_cloud_unreachable`, `publish_cloud_publish_terminal`,
-`stale_publication_base`, or `capture_failed`. The set is open: display the
+`stale_publication_base`, or `capture_failed`. With `keys_out_of_date`, `setup`
+stays `on` and there is nothing to press: the computer gets the changed keys from
+another one by itself, and the sentence names the computer to turn on or to
+update, if one is needed. The set is open: display the
 supplied `sentence` even if the app does not recognize the code.
 
 Reading or watching the overview also makes this computer ask the cloud in the

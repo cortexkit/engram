@@ -80,6 +80,8 @@ struct Fake {
     /// The approvals that were asked to be undone.
     undone: Mutex<Vec<String>>,
     undo_fails: AtomicUsize,
+    keys_given: AtomicUsize,
+    keys_refused: Mutex<Option<Refusal>>,
 }
 
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -99,6 +101,8 @@ impl Fake {
             approval_retry: Default::default(),
             undone: Default::default(),
             undo_fails: Default::default(),
+            keys_given: Default::default(),
+            keys_refused: Default::default(),
         }
     }
 }
@@ -303,12 +307,22 @@ impl Ceremony for Fake {
         }
         Ok(())
     }
+
+    async fn hand_over_keys(&self, blob: &str) -> Result<Zeroizing<String>, Refusal> {
+        assert_eq!(blob, key_request(ACCOUNT));
+        if let Some(refusal) = self.keys_refused.lock().unwrap().clone() {
+            return Err(refusal);
+        }
+        self.keys_given.fetch_add(1, SeqCst);
+        Ok(Zeroizing::new("sealed-keys".into()))
+    }
 }
 
 struct Fixture {
     store: EngramStore,
     double: Fake,
     undo_pause: Mutex<Pause>,
+    key_requests: KeyRequests,
     _directory: tempfile::TempDir,
 }
 
@@ -322,6 +336,7 @@ impl Fixture {
             store,
             double: Fake::new(),
             undo_pause: Default::default(),
+            key_requests: Default::default(),
             _directory: directory,
         }
     }
@@ -333,6 +348,7 @@ impl Fixture {
             ceremony: &self.double,
             now,
             undo_pause: &self.undo_pause,
+            key_requests: &self.key_requests,
         }
     }
 
@@ -385,6 +401,13 @@ impl Fixture {
 
 fn request(account: [u8; 16]) -> String {
     b64url_encode(&EnrollmentRequest::new(account, [2; 32], [3; 32]).encode())
+}
+
+fn key_request(account: [u8; 16]) -> String {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
+    b64url_encode(&engram_core::enrollment::refresh::sign_request(
+        account, &key, [4; 32], [3; 32],
+    ))
 }
 
 async fn sample(method: &str, answer: Answer) -> Value {
@@ -1061,6 +1084,95 @@ async fn backup_join_tells_the_other_computer_about_the_answer_when_it_asks() {
     f.file("r").await.unwrap();
     f.double.cards.lock().unwrap().unavailable = true;
     assert_eq!(f.status("r").await["state"], "waiting_for_person");
+}
+
+#[tokio::test]
+async fn changed_keys_samples_match_management_frames() {
+    let mut replies = std::collections::BTreeMap::new();
+    let ask = |f: Fixture, account| async move {
+        let params = json!({"request": "k", "refreshBlob": key_request(account)});
+        let answer = f.send(REQUEST, params).await;
+        (f, sample(REQUEST, answer).await)
+    };
+    let (f, given) = ask(Fixture::new(), ACCOUNT).await;
+    replies.insert("keys", given);
+    replies.insert("too_many_requests", ask(f, ACCOUNT).await.1);
+    replies.insert("account_mismatch", ask(Fixture::new(), [8; 16]).await.1);
+    let f = Fixture::new();
+    *f.double.account_error.lock().unwrap() = Some("keys_out_of_date");
+    replies.insert("not_enrolled", ask(f, ACCOUNT).await.1);
+    for (code, message) in [
+        (
+            "not_in_backup",
+            "The asking computer is not in this backup.",
+        ),
+        (
+            "history_mismatch",
+            "The two computers know different histories of this backup account.",
+        ),
+        ("unavailable", "The backup keys can't be handed over now."),
+    ] {
+        let f = Fixture::new();
+        *f.double.keys_refused.lock().unwrap() = Some(refusal(code, message));
+        replies.insert(code, ask(f, ACCOUNT).await.1);
+    }
+    super::super::record_samples("changed-keys.json", replies);
+}
+
+#[tokio::test]
+async fn changed_keys_go_to_a_paired_computer_without_a_card() {
+    let f = Fixture::new();
+    let ask = |account| {
+        f.send(
+            REQUEST,
+            json!({"request": "k", "refreshBlob": key_request(account)}),
+        )
+    };
+    assert_eq!(
+        ask([8; 16]).await.unwrap_err().code,
+        "account_mismatch",
+        "another account"
+    );
+    *f.double.account_error.lock().unwrap() = Some("keys_out_of_date");
+    assert_eq!(ask(ACCOUNT).await.unwrap_err().code, "not_enrolled");
+    *f.double.account_error.lock().unwrap() = None;
+    for broken in [
+        json!({"request": "k", "refreshBlob": "AAAA"}),
+        json!({"request": "k", "refreshBlob": key_request(ACCOUNT), "withdraw": true}),
+        json!({"refreshBlob": key_request(ACCOUNT)}),
+    ] {
+        let refused = f.send(REQUEST, broken).await.unwrap_err();
+        assert_eq!(refused.code, "invalid_request");
+    }
+    assert_eq!(f.double.keys_given.load(SeqCst), 0);
+
+    assert_eq!(
+        ask(ACCOUNT).await.unwrap(),
+        json!({"state": "keys", "refreshBlob": "sealed-keys"})
+    );
+    CLOCK.set(NOW + 20_000);
+    let refused = ask(ACCOUNT).await.unwrap_err();
+    assert_eq!(refused.code, "too_many_requests");
+    assert_eq!(refused.detail["retryAfterMs"], 40_000);
+    CLOCK.set(NOW + 60_000);
+    ask(ACCOUNT).await.unwrap();
+    assert_eq!(f.double.keys_given.load(SeqCst), 2);
+    assert!(f.double.cards.lock().unwrap().filed.is_empty(), "no card");
+    assert!(f.store.backup_join_offer("k").unwrap().is_none());
+
+    for (field, value) in [("same_account", json!(false)), ("removed", json!(true))] {
+        let f = Fixture::new();
+        f.double.roster.lock().unwrap()["computers"][0][field] = value;
+        let refused = f
+            .send(
+                REQUEST,
+                json!({"request": "k", "refreshBlob": key_request(ACCOUNT)}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "not_paired", "{field}");
+        assert_eq!(f.double.keys_given.load(SeqCst), 0);
+    }
 }
 
 #[tokio::test]

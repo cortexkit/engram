@@ -367,7 +367,7 @@ async fn remote(
 
 /// Connected Devices names a module of another computer by the fingerprint of
 /// that computer's pairing key.
-async fn call_peer(
+pub(super) async fn call_peer(
     modules: &LiveModules<'_>,
     fingerprint: &str,
     method: &str,
@@ -402,7 +402,7 @@ async fn discover(modules: &LiveModules<'_>) -> Option<Vec<Computer>> {
     )
 }
 
-fn discovery_candidates(
+pub(super) fn discovery_candidates(
     computers: Vec<ListedComputer>,
 ) -> Option<impl Iterator<Item = ListedComputer>> {
     if computers.iter().any(ListedComputer::pairing_unknown) {
@@ -470,7 +470,7 @@ struct Poll<'a> {
 
 // A reply dropped while cancellation holds admission may already carry the
 // sealed transfer. Scrub it even though no caller can collect it.
-struct PeerReply(Value);
+pub(super) struct PeerReply(pub(super) Value);
 
 impl Drop for PeerReply {
     fn drop(&mut self) {

@@ -28,10 +28,11 @@ fn take_string(value: &mut Value, field: &str) -> Option<String> {
     })
 }
 
-// Operator enrollment replies and paired-computer joins carry the same blobs.
+// Operator enrollment replies and paired-computer joins carry the same blobs, and
+// so does an answer to a request for changed keys.
 // Scrub both after their management replies have been serialized.
 pub(crate) fn scrub_reply(value: &mut Value) -> bool {
-    let fields = ["challengeBlob", "approveBlob"];
+    let fields = ["challengeBlob", "approveBlob", "refreshBlob"];
     let mut found = false;
     for field in fields {
         if let Some(mut blob) = take_string(value, field) {
@@ -79,6 +80,8 @@ pub(super) trait Ceremony: Sync {
     async fn approve(&self, challenge_id: &str) -> Result<SealedAnswer, ApprovalError>;
     /// Take the computer that `approve` added off the account's list again.
     async fn undo(&self, request_blob: &str, challenge_id: &str) -> Result<(), Refusal>;
+    /// The backup keys, sealed for the computer that asks for them.
+    async fn hand_over_keys(&self, blob: &str) -> Result<Zeroizing<String>, Refusal>;
 }
 
 #[async_trait::async_trait]
@@ -88,6 +91,8 @@ impl Ceremony for Arc<EngramState> {
             let Some(keys) = state
                 .enrollment_checked()?
                 .filter(|ks| ks.is_cloud_enrollment())
+                // It can't let anybody in if it is off the list itself.
+                .filter(|ks| !state.membership.is_removed(ks.device_pseudonym))
             else {
                 return Ok(None);
             };
@@ -158,6 +163,13 @@ impl Ceremony for Arc<EngramState> {
         let request = decode_request(request_blob)?;
         let id = digest_of(challenge_id).ok_or_else(unavailable)?;
         blocking(self, move |state| state.undo_unanswered_add(&request, id))
+            .await
+            .map_err(|_| unavailable())?
+    }
+
+    async fn hand_over_keys(&self, blob: &str) -> Result<Zeroizing<String>, Refusal> {
+        let blob = blob.to_owned();
+        blocking(self, move |state| state.answer_key_request(&blob))
             .await
             .map_err(|_| unavailable())?
     }

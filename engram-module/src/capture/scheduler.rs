@@ -335,6 +335,13 @@ pub(crate) fn capture_environment(
             hasher.update(b"invalid-explicit-capture-parameters");
         }
     }
+    // Backups that failed for want of a new backup key work once it is here.
+    if let Some(epoch) = state
+        .enrollment()
+        .and_then(|ks| ks.bmks.iter().map(|(epoch, _)| *epoch).max())
+    {
+        hasher.update(&epoch.to_le_bytes());
+    }
     hasher
 }
 

@@ -5,6 +5,7 @@ mod calls;
 mod coordinator;
 mod flow;
 mod join;
+mod key_refresh;
 mod vault;
 
 #[cfg(test)]
@@ -16,3 +17,4 @@ pub(crate) use calls::{
 pub(crate) use coordinator::Setup;
 pub(crate) use coordinator::SetupCoordinator;
 pub(crate) use join::JOIN;
+pub(crate) use key_refresh::{run as refresh_keys, KeyRefresh};

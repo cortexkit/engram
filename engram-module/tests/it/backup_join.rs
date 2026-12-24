@@ -2,6 +2,7 @@
 //! are scripted providers. Real local daemons attest which paired computer or
 //! app is calling Engram.
 
+mod family;
 mod provider;
 
 use super::{backup_enable::project_catalog, cloud_v2, support};
@@ -130,6 +131,8 @@ struct Cards {
     answers: Vec<Value>,
     acked: usize,
     filed: u64,
+    /// The id and the name of the computer that a card has to name.
+    asker: Option<(String, String)>,
 }
 
 impl Cards {
@@ -152,9 +155,13 @@ impl Cards {
         match wire["method"].as_str().unwrap() {
             "consent.request" => {
                 assert_eq!(params["scope"], json!({"operation":"backup.join"}));
-                assert_eq!(params["target"]["label"], "Laptop");
+                let (id, name) = self
+                    .asker
+                    .clone()
+                    .unwrap_or_else(|| (B.into(), "Laptop".into()));
+                assert_eq!(params["target"]["label"], name);
                 assert_eq!(params["require_presence"], true);
-                assert_eq!(params["binding"]["computer"], B);
+                assert_eq!(params["binding"]["computer"], id);
                 assert!(
                     self.pending.is_none(),
                     "a replay must not file a second card"

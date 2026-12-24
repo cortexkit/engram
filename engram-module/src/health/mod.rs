@@ -1570,9 +1570,10 @@ impl EngramState {
                 format!("{credit_notice} {detail}")
             };
         }
+        let missing_keys = self.key_refresh.sentence();
         if snap.keys_out_of_date {
-            detail = format!("{} {detail}", keystore::KEYS_OUT_OF_DATE_MESSAGE);
-            summary_reasons.insert(0, keystore::KEYS_OUT_OF_DATE_MESSAGE.into());
+            detail = format!("{missing_keys} {detail}");
+            summary_reasons.insert(0, missing_keys.clone());
         }
         if removed
             && !summary_reasons
@@ -1671,7 +1672,7 @@ impl EngramState {
         } else if removed {
             Some(("publish_device_not_enrolled", REMOVED_COMPUTER_SENTENCE))
         } else if snap.keys_out_of_date {
-            Some(("keys_out_of_date", keystore::KEYS_OUT_OF_DATE_MESSAGE))
+            Some(("keys_out_of_date", missing_keys.as_str()))
         } else if let Some(failure) = degrading_publish_failure {
             Some((
                 failure.code.as_str(),
@@ -2450,6 +2451,9 @@ impl EngramState {
             plain_file_skips,
             left_out,
         };
+        if snapshot.keys_out_of_date {
+            self.key_refresh.wake();
+        }
         install_health_refresh(
             &self.health_cache,
             prior_publish,

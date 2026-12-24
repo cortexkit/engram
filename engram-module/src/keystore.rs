@@ -357,7 +357,7 @@ impl Keystore {
 }
 
 pub(crate) const KEYS_OUT_OF_DATE_MESSAGE: &str =
-    "This computer's backup keys are out of date; enroll it again.";
+    "This computer needs the new backup keys. It gets them from one of your other computers by itself.";
 
 #[derive(Debug)]
 pub enum KeystoreError {
@@ -1471,6 +1471,38 @@ impl KeystoreFile {
             state.verified_key_epoch = Some(epoch);
             state.roster_devices = roster_devices;
             Ok((true, keys_changed))
+        })
+    }
+
+    /// Add backup keys that another computer of this account sent. The caller
+    /// has checked them against the account's signed history. Nothing else of
+    /// the enrollment changes, and nothing is written if one of them
+    /// contradicts a key that is held here.
+    pub(crate) fn add_received_keys(
+        &self,
+        account_id: [u8; 16],
+        keyset_id: [u8; 16],
+        received: &[(u32, [u8; 32])],
+    ) -> Result<(), KeystoreError> {
+        self.update_keys(|state, keys| {
+            if state.account_id != account_id || state.keyset_id != keyset_id {
+                return Err(KeystoreError::Conflict(
+                    "the received keys belong to another enrollment",
+                ));
+            }
+            let held = keys.bmks.len();
+            for (epoch, bmk) in received {
+                match keys.bmks.iter().find(|(held, _)| held == epoch) {
+                    Some((_, held)) if held != bmk => {
+                        return Err(KeystoreError::Conflict(
+                            "a different backup key is already held for this epoch",
+                        ))
+                    }
+                    Some(_) => {}
+                    None => keys.bmks.push((*epoch, *bmk)),
+                }
+            }
+            Ok((false, keys.bmks.len() > held))
         })
     }
 

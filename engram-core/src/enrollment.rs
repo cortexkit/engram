@@ -13,6 +13,8 @@ use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
+pub mod refresh;
+
 const REQUEST_MAGIC: &[u8; 8] = b"ENRQv002";
 const CHALLENGE_MAGIC: &[u8; 8] = b"ENCHv002";
 const APPROVE_MAGIC: &[u8; 8] = b"ENAPv002";
@@ -41,6 +43,8 @@ pub enum EnrollmentCodecError {
     OverLimit,
     #[error("unsupported enrollment record-pages version")]
     UnsupportedRecordPagesVersion,
+    #[error("unsupported message version")]
+    UnsupportedVersion,
     #[error("enrollment blob authentication failed")]
     Authentication,
     #[error("enrollment account binding failed")]

@@ -129,7 +129,7 @@ pub(super) async fn rpc_error(
     serde_json::from_slice(&frame.body).unwrap()
 }
 
-fn bytes<const N: usize>(value: &Value, field: &str) -> [u8; N] {
+pub(super) fn bytes<const N: usize>(value: &Value, field: &str) -> [u8; N] {
     let values = value[field].as_array().expect("keystore byte array");
     assert_eq!(values.len(), N, "keystore {field} length");
     std::array::from_fn(|index| values[index].as_u64().unwrap() as u8)
@@ -3919,7 +3919,7 @@ fn restore_run_resolves_the_generation_number_against_the_named_device() {
 }
 
 /// The keystore the module under `temp_dir` holds right now.
-fn read_keystore(temp_dir: &std::path::Path) -> Value {
+pub(super) fn read_keystore(temp_dir: &std::path::Path) -> Value {
     serde_json::from_slice(&crate::support::keystore_bytes(
         &temp_dir.join("data/cortexkit/engram/keystore.json"),
     ))

@@ -443,6 +443,7 @@ where
         backup_setup: Default::default(),
         backup_join_incoming: Default::default(),
         membership: Default::default(),
+        key_refresh: Default::default(),
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
         session_lane: Default::default(),
@@ -550,6 +551,7 @@ where
                             background_tasks.push(tokio::spawn(session_scheduler_loop(Arc::clone(&state))));
                             background_tasks.push(tokio::spawn(enrollment::recovery_renewal::run(Arc::clone(&state))));
                             background_tasks.push(tokio::spawn(backup_join::run(Arc::clone(&state))));
+                            background_tasks.push(tokio::spawn(backup_enable::refresh_keys(Arc::clone(&state))));
                         }
                     }
                     frame = &mut read => break frame,
@@ -1491,7 +1493,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: backup_join::REQUEST.into(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Request to use this computer's backups.".into()),
+                    description: Some("Request to use this computer's backups, or the changed backup keys for a computer that uses them already.".into()),
                 },
                 ManagementOperation {
                     name: backup_join::STATUS.into(),

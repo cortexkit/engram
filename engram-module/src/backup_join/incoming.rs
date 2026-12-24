@@ -9,6 +9,7 @@ use crate::{
         now_ms,
         request_keys::{Answer, Refusal as CallRefusal},
     },
+    enrollment::key_refresh::requested_account,
     store_error, EngramState,
 };
 use engram_store::{BackupJoinOffer as Offer, BackupJoinPhase as Phase, EngramStore};
@@ -43,7 +44,12 @@ pub(crate) struct IncomingCoordinator {
     lock: tokio::sync::Mutex<()>,
     wake: tokio::sync::Notify,
     undo_pause: std::sync::Mutex<Pause>,
+    key_requests: KeyRequests,
 }
+
+/// When each computer last asked for changed keys. Such a request is stored
+/// nowhere else, so a restart forgets it.
+type KeyRequests = std::sync::Mutex<std::collections::HashMap<String, u64>>;
 
 /// When to try again to take computers off the list. It starts over with the
 /// process: a restart is a good moment to try.
@@ -116,6 +122,7 @@ struct Incoming<'a> {
     ceremony: &'a dyn Ceremony,
     now: fn() -> u64,
     undo_pause: &'a std::sync::Mutex<Pause>,
+    key_requests: &'a KeyRequests,
 }
 
 impl Incoming<'_> {
@@ -142,6 +149,9 @@ impl Incoming<'_> {
         let params = params.as_object().ok_or_else(invalid_params)?;
         if method == STATUS && params.is_empty() {
             return Ok(json!({"inBackup": self.ready_account().await?.is_some()}));
+        }
+        if method == REQUEST && params.contains_key("refreshBlob") {
+            return self.hand_over_keys(&computer, params).await;
         }
         self.prune()?;
         let id = request_id(params)?;
@@ -246,6 +256,51 @@ impl Incoming<'_> {
         }
         consent::recover_filing(self.modules, self.store, &mut offer, self.now).await?;
         Ok(state_reply(&offer))
+    }
+
+    /// A computer that is in the backup already asks for keys that were made
+    /// without it. It gets no card: a person let it in, and the account's list
+    /// says whether that still holds.
+    async fn hand_over_keys(&self, computer: &Computer, params: &Map<String, Value>) -> Answer {
+        request_id(params)?;
+        let blob = params
+            .get("refreshBlob")
+            .and_then(Value::as_str)
+            .filter(|blob| params.len() == 2 && blob.len() <= 512)
+            .ok_or_else(invalid_params)?;
+        let requested = requested_account(blob)?;
+        let account = self
+            .ready_account()
+            .await?
+            .ok_or_else(|| refusal("not_enrolled", "This computer is not in the backup."))?;
+        if requested != account {
+            return Err(refusal(
+                "account_mismatch",
+                "The request belongs to another backup account.",
+            )
+            .into());
+        }
+        let now = (self.now)();
+        {
+            let mut asked = self.key_requests.lock().unwrap();
+            // A clock that was set back must not stretch the pause.
+            let wait = asked
+                .get(&computer.id)
+                .and_then(|last| now.checked_sub(*last))
+                .and_then(|age| MINUTE_MS.checked_sub(age))
+                .filter(|wait| *wait > 0);
+            if let Some(wait) = wait {
+                let mut error = CallRefusal::new(
+                    "too_many_requests",
+                    "This computer has asked for the backup keys too often.",
+                );
+                error.detail["retryAfterMs"] = json!(wait);
+                return Err(error);
+            }
+            asked.insert(computer.id.clone(), now);
+        }
+        let answer = self.ceremony.hand_over_keys(blob).await?;
+        Ok(json!({"state": "keys", "refreshBlob": &*answer}))
     }
 
     async fn withdraw(&self, offer: &mut Offer) -> Result<(), Refusal> {
@@ -524,6 +579,7 @@ pub(crate) async fn handle(
         ceremony: state,
         now: now_ms,
         undo_pause: &state.backup_join_incoming.undo_pause,
+        key_requests: &state.backup_join_incoming.key_requests,
     }
     .dispatch(computer, method, params)
     .await;
@@ -548,6 +604,7 @@ pub(crate) async fn run(state: Arc<EngramState>) {
         ceremony: &state,
         now: now_ms,
         undo_pause: &state.backup_join_incoming.undo_pause,
+        key_requests: &state.backup_join_incoming.key_requests,
     };
     let mut timer = tokio::time::interval(POLL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

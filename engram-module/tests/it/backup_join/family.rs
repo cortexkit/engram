@@ -1,0 +1,450 @@
+//! Three computers of one person, each with its own daemon, vault and Engram.
+//! They share a real local Worker. Connected Devices between them and Approvals
+//! are scripted, so a test can turn a computer off or let it answer like an
+//! older version.
+
+use super::*;
+use crate::support::{ModuleProcess, TestDaemon};
+use engram_core::enrollment::refresh;
+
+const C: &str = "55555555555555555555555555555555";
+pub(super) const ACCOUNT: [u8; 16] = [0x6b; 16];
+
+/// How a computer answers the others through Connected Devices.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Peer {
+    On,
+    Off,
+    /// It knows how to let a computer join, but not how to hand over keys.
+    Old,
+}
+
+pub(super) struct Computer {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub daemon: TestDaemon,
+    module: Option<ModuleProcess>,
+    direct: (TcpStream, (u16, u32)),
+    app: (TcpStream, (u16, u32)),
+    corr: u64,
+    pub cards: Arc<Mutex<Cards>>,
+    pub peer: Arc<Mutex<Peer>>,
+    files: std::path::PathBuf,
+    _providers: Vec<provider::Provider>,
+    projects: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Computer {
+    fn drop(&mut self) {
+        self.projects.abort();
+    }
+}
+
+/// The scope under which `from` calls another computer.
+fn scope(from: &str) -> String {
+    format!("from-{}", &from[..4])
+}
+
+impl Computer {
+    async fn start(
+        id: &'static str,
+        daemon: TestDaemon,
+        all: &[(
+            &'static str,
+            &'static str,
+            Arc<Mutex<Peer>>,
+            std::path::PathBuf,
+        )],
+    ) -> Self {
+        let (_, name, peer, _) = all.iter().find(|row| row.0 == id).unwrap().clone();
+        let others: Vec<_> = all.iter().filter(|row| row.0 != id).cloned().collect();
+        let mut scopes: Vec<_> = others
+            .iter()
+            .map(|(other, ..)| stamp(&scope(other), "computer", other))
+            .collect();
+        scopes.push(stamp("app", "app", others[0].0));
+        let connection = daemon.connection_file_path.clone();
+        let mut providers = vec![
+            provider::serve(
+                &connection,
+                "callosum",
+                Some(CALLER_NONCE),
+                &["scope-federated/v1"],
+                &[("callosum.computers_read", Query)],
+                scopes,
+                {
+                    let others = others.clone();
+                    move |_| {
+                        let rows: Vec<_> = others
+                            .iter()
+                            .map(|(id, name, peer, _)| {
+                                let mut row = computer(id, name, true, true);
+                                row["connected"] = json!(*peer.lock().unwrap() != Peer::Off);
+                                row
+                            })
+                            .collect();
+                        std::future::ready((
+                            FrameType::Response,
+                            json!({"self": computer(id, name, true, true), "computers": rows}),
+                        ))
+                    }
+                },
+            )
+            .await,
+        ];
+        let cards = Arc::new(Mutex::new(Cards::default()));
+        providers.push(
+            provider::serve(
+                &connection,
+                "cingulate",
+                None,
+                &["card-requester-engram/v1"],
+                &[
+                    ("consent.request", Mutate),
+                    ("consent.get", Query),
+                    ("consent.answers", Query),
+                    ("consent.ack", Mutate),
+                    ("consent.withdraw", Mutate),
+                ],
+                Vec::new(),
+                {
+                    let cards = cards.clone();
+                    move |body| std::future::ready(cards.lock().unwrap().handle(body))
+                },
+            )
+            .await,
+        );
+        for (other, _, peer, path) in others {
+            let relay = move |request: Value| {
+                let (path, peer) = (path.clone(), *peer.lock().unwrap());
+                async move {
+                    if peer == Peer::Off {
+                        return provider::refuse("fed_peer_away");
+                    }
+                    if peer == Peer::Old && request["params"].get("refreshBlob").is_some() {
+                        return provider::refuse("invalid_request");
+                    }
+                    let Ok((mut stream, route)) = peer_route(&path, &scope(id)).await else {
+                        return provider::refuse("fed_peer_away");
+                    };
+                    call(
+                        &mut stream,
+                        route,
+                        2,
+                        request["method"].as_str().unwrap(),
+                        request["params"].clone(),
+                    )
+                    .await
+                }
+            };
+            providers.push(
+                provider::serve(
+                    &connection,
+                    &format!("fed:{}:engram", fingerprint(other)),
+                    None,
+                    &[],
+                    &[(REQUEST, Mutate), (STATUS, Query)],
+                    Vec::new(),
+                    relay,
+                )
+                .await,
+            );
+        }
+        let files = daemon.temp_dir.join("workspace");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join(".engram"), "notes.txt\n").unwrap();
+        std::fs::write(
+            files.join("notes.txt"),
+            format!("The first notes of {name}."),
+        )
+        .unwrap();
+        let projects = project_catalog(
+            &connection,
+            json!({"projects":[{"projectId":"workspace","rootRecords":[{"root":files,"identity":"bound"}]}]}),
+        )
+        .await;
+        let (daemon, module, stream, route) = support::open_route_on(daemon).await;
+        let app = peer_route(&connection, "app").await.unwrap();
+        Self {
+            id,
+            name,
+            daemon,
+            module: Some(module),
+            direct: (stream, route),
+            app,
+            corr: 100,
+            cards,
+            peer,
+            files,
+            _providers: providers,
+            projects,
+        }
+    }
+
+    pub fn set(&self, peer: Peer) {
+        *self.peer.lock().unwrap() = peer;
+    }
+
+    /// Kill Engram without a warning and start it again.
+    pub async fn restart(&mut self) {
+        let (module, stream, route) =
+            support::crash_and_restart_engram_route(&self.daemon, self.module.take().unwrap())
+                .await;
+        self.module = Some(module);
+        self.direct = (stream, route);
+        self.app = peer_route(&self.daemon.connection_file_path, "app")
+            .await
+            .unwrap();
+    }
+
+    pub async fn call(&mut self, method: &str, params: Value) -> Value {
+        self.corr += 1;
+        cloud_v2::rpc(&mut self.direct.0, self.direct.1, self.corr, method, params).await["result"]
+            .take()
+    }
+
+    pub async fn refused(&mut self, method: &str, params: Value) -> Value {
+        self.corr += 1;
+        cloud_v2::rpc_error(&mut self.direct.0, self.direct.1, self.corr, method, params).await
+    }
+
+    pub async fn app(&mut self, method: &str, params: Value) -> (FrameType, Value) {
+        self.corr += 1;
+        call(&mut self.app.0, self.app.1, self.corr, method, params).await
+    }
+
+    pub async fn overview_until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        wait_overview(&mut self.app.0, self.app.1, &mut self.corr, wanted).await
+    }
+
+    pub async fn write_and_back_up(&mut self, text: &str) -> Value {
+        std::fs::write(self.files.join("notes.txt"), text).unwrap();
+        self.call("backup.run", json!({})).await
+    }
+
+    pub fn keystore(&self) -> Value {
+        cloud_v2::read_keystore(&self.daemon.temp_dir)
+    }
+
+    pub fn pseudonym(&self) -> [u8; 16] {
+        cloud_v2::bytes(&self.keystore(), "device_pseudonym")
+    }
+
+    /// The vault's backup keys, as Engram stored them.
+    pub fn vault_keys(&self) -> Option<Value> {
+        let state = self.daemon.vault.state();
+        let item = state.items.get("keys")?;
+        Some(serde_json::from_slice(&item.value).unwrap())
+    }
+
+    pub fn epochs(&self) -> Vec<u64> {
+        self.vault_keys().unwrap()["bmks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| key[0].as_u64().unwrap())
+            .collect()
+    }
+
+    /// Restore one of `device`'s backups here and read the notes in it.
+    pub async fn restored_notes(&mut self, device: [u8; 16], generation: u64) -> String {
+        let target = self.daemon.temp_dir.join(format!("restored-{}", self.corr));
+        self.call(
+            "restore.run",
+            json!({"device": hex(&device), "generation": generation, "targetRoot": target, "confirm": true}),
+        )
+        .await;
+        // The notes are the only file in a backup here. A single project file
+        // is restored under the name of its entry.
+        let files: Vec<_> = std::fs::read_dir(&target)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        std::fs::read_to_string(&files[0]).unwrap()
+    }
+}
+
+pub(super) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Start the three computers. Only the first has backup on.
+async fn start(url: &str, jwt: &str) -> [Computer; 3] {
+    let mut daemons = Vec::new();
+    let mut all = Vec::new();
+    for (id, name) in [(A, "Desk"), (B, "Laptop"), (C, "Mini")] {
+        let supervisor = SupervisorHandle::default();
+        supervisor.set_spawn_nonce("callosum", CALLER_NONCE.into());
+        supervisor.set_reserved_nonce("callosum", CALLER_NONCE.into());
+        let mut daemon = support::start_daemon_for_backup_join(supervisor, id).await;
+        daemon.use_dev_cloud(url);
+        daemon.use_dev_account("http://127.0.0.1:9");
+        daemon.vault.state().backup_tokens = Some(support::stub_vault::BackupTokens {
+            account: engram_core::ulid::encode(ACCOUNT),
+            read: jwt.into(),
+            enable: jwt.into(),
+            expires_at_ms: now_ms() + 3_600_000,
+        });
+        all.push((
+            id,
+            name,
+            Arc::new(Mutex::new(Peer::On)),
+            daemon.connection_file_path.clone(),
+        ));
+        daemons.push((id, daemon));
+    }
+    let mut computers = Vec::new();
+    for (id, daemon) in daemons {
+        computers.push(Computer::start(id, daemon, &all).await);
+    }
+    let mut computers: [Computer; 3] = computers.try_into().ok().unwrap();
+    let enrolled = computers[0]
+        .call(
+            "engram.enroll",
+            json!({"accountJwt":jwt,"quotaBytes":96_u64 * 1024 * 1024 * 1024}),
+        )
+        .await;
+    support::assert_vault_enrolled(&json!({"result": enrolled}));
+    // The first backup creates the account in the cloud, which needs the sign-in.
+    let first = computers[0]
+        .call("backup.run", json!({"accountJwt":jwt}))
+        .await;
+    assert_eq!(first["published"], true, "{first}");
+    computers
+}
+
+/// `joiner` uses the backups of `approver`, whose person allows it.
+pub(super) async fn join(joiner: &mut Computer, approver: &mut Computer, key: &str) {
+    approver.cards.lock().unwrap().asker = Some((joiner.id.into(), joiner.name.into()));
+    let (ty, started) = joiner
+        .app(
+            "engram.backup_join",
+            json!({"requestKey":key, "computer":approver.id}),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Response, "join refused: {started}");
+    joiner
+        .overview_until(|view| view["setup"]["state"] == "waiting_for_person")
+        .await;
+    approver.cards.lock().unwrap().answer("allow");
+    joiner
+        .overview_until(|view| view["setup"]["state"] == "on" && view["state"] == "up_to_date")
+        .await;
+}
+
+/// Run `test` with the three computers and the sign-in token of their account.
+fn with_family<F: std::future::Future<Output = ()>>(test: impl FnOnce([Computer; 3], String) -> F) {
+    let _kdf = support::kdf();
+    let _worker = cloud_v2::serial();
+    let Some(wrangler) = cloud_v2::required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start local Worker");
+    // This client brings its own runtime, so it can't live inside another one.
+    let jwt = worker
+        .client_for_account(ACCOUNT)
+        .unwrap()
+        .account_jwt()
+        .to_owned();
+    let url = worker.base_url();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(4)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let computers = start(&url, &jwt).await;
+            test(computers, jwt).await;
+        });
+}
+
+#[test]
+fn a_computer_that_stayed_gets_the_changed_keys_by_itself_on_the_real_local_worker() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    with_family(|[mut a, mut b, mut c], _| async move {
+        join(&mut b, &mut a, "laptop").await;
+        join(&mut c, &mut a, "mini").await;
+        let filed = a.cards.lock().unwrap().filed;
+        let laptop = b.pseudonym();
+        let second = b.write_and_back_up("Laptop, second").await;
+        assert_eq!(second["published"], true, "{second}");
+
+        // Desk runs an older Engram when its person removes Mini.
+        a.set(Peer::Old);
+        let mini = c.pseudonym();
+        let c_key: [u8; 32] = decode_hex(&c.vault_keys().unwrap()["device_seed"]);
+        let removed = a
+            .call(
+                "engram.revoke",
+                json!({"devicePseudonym": hex(&mini), "confirm": true}),
+            )
+            .await;
+        assert_eq!(removed["rotation"], "landed", "{removed}");
+        assert_eq!(a.epochs(), [0, 1]);
+
+        // Laptop finds out with its next backup.
+        let refused = b.refused("backup.run", json!({})).await;
+        assert_eq!(refused["code"], "keys_out_of_date", "{refused}");
+        let update = b
+            .overview_until(|view| {
+                view["sentence"]
+                    == "This computer needs the new backup keys. Update CortexKit on Desk."
+            })
+            .await;
+        assert_eq!(update["code"], "keys_out_of_date");
+        assert_eq!(update["setup"]["state"], "on", "no button");
+        a.set(Peer::Off);
+        b.overview_until(|view| {
+            view["sentence"]
+                == "This computer needs the new backup keys. It goes on by itself when Desk is on."
+        })
+        .await;
+        assert_eq!(b.epochs(), [0]);
+
+        // Desk is updated and on again, and nobody does anything on Laptop.
+        a.set(Peer::On);
+        b.restart().await;
+        b.overview_until(|view| view["state"] == "up_to_date").await;
+        assert_eq!(b.epochs(), [0, 1]);
+        assert_eq!(b.pseudonym(), laptop, "the same computer as before");
+        let third = b.write_and_back_up("Laptop, third").await;
+        assert_eq!(third["published"], true, "{third}");
+        assert_eq!(
+            third["generation"].as_u64().unwrap(),
+            second["generation"].as_u64().unwrap() + 1,
+            "it continues its own series"
+        );
+        assert_eq!(b.restored_notes(laptop, 2).await, "Laptop, second");
+        assert_eq!(a.cards.lock().unwrap().filed, filed, "no card for the keys");
+
+        // Mini proves that it holds its old key, and gets nothing for it.
+        assert_eq!(c.epochs(), [0]);
+        let head: [u8; 32] = cloud_v2::bytes(&a.keystore(), "control_head");
+        let key = ed25519_dalek::SigningKey::from_bytes(&c_key);
+        let blob =
+            engram_core::jwt::b64url_encode(&refresh::sign_request(ACCOUNT, &key, head, [9; 32]));
+        let (mut stream, route) = peer_route(&a.daemon.connection_file_path, &scope(C))
+            .await
+            .unwrap();
+        let (ty, reply) = call(
+            &mut stream,
+            route,
+            2,
+            REQUEST,
+            json!({"request":"keys", "refreshBlob":blob}),
+        )
+        .await;
+        assert_eq!(ty, FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "not_in_backup");
+        c.refused("backup.run", json!({})).await;
+        c.overview_until(|view| view["sentence"] == "This computer was removed from your backups.")
+            .await;
+    });
+}
+
+pub(super) fn decode_hex(value: &Value) -> [u8; 32] {
+    engram_core::wire_hex::decode(value.as_str().unwrap()).unwrap()
+}
