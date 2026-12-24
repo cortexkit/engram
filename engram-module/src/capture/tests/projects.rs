@@ -62,6 +62,7 @@ fn contents(journal: &engram_core::staging::Journal, id: &str) -> Vec<(String, [
         .collect()
 }
 
+#[cfg(unix)]
 fn digest(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
