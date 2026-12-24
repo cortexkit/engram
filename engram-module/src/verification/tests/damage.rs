@@ -108,3 +108,21 @@ fn the_backup_after_a_failed_check_leaves_the_damage_behind() {
     drop(database);
     drop(worker);
 }
+
+/// One check can meet both. Data that only couldn't be read is still in the
+/// cloud, and uploading it again would cost the person hours on a slow line.
+#[test]
+fn only_the_damaged_objects_of_a_failed_check_are_uploaded_again() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    let failure = |object: u8, kind| json!({"object": hex16(&[object; 16]), "kind": kind});
+    state.back_up_damaged_objects_again(&[
+        failure(1, "cloud_read_error"),
+        failure(2, "integrity"),
+        failure(3, "local_read_error"),
+    ]);
+    let store = state.store.as_ref().unwrap();
+    assert_eq!(store.publication_replan_exclusions().unwrap(), [[2; 16]]);
+    drop(state);
+    std::fs::remove_dir_all(data_home).unwrap();
+}

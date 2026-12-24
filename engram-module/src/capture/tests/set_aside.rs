@@ -319,6 +319,36 @@ fn a_fault_on_our_side_still_fails_the_backup() {
     std::fs::remove_dir_all(data_home).unwrap();
 }
 
+/// If the earlier copy can't be looked up, a new backup would be the first one
+/// without this module, and the person would restore from it one day.
+#[test]
+fn an_unreadable_earlier_backup_ends_the_run_instead_of_dropping_the_module() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    write_fleet_module(&data_home, "alpha", "alpha/tree", 0x11);
+    write_whole_db_module(&data_home, "approvals");
+    state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let before = newest(&state);
+    let database = data_home.join("approvals/store.db");
+    damage(&database);
+    let staged = data_home
+        .join("engram/staging")
+        .join(hex16(&before.pub_id))
+        .join("journal.bin");
+    assert!(staged.exists());
+    std::fs::write(&staged, b"not a journal").unwrap();
+
+    let error = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap_err();
+    assert_eq!(error.0, "carry_forward_unavailable", "{error:?}");
+    assert_eq!(newest(&state).device_seq, before.device_seq);
+    drop(state);
+    std::fs::remove_dir_all(data_home).unwrap();
+}
+
 /// A run that names one module asked for exactly that one, so there is nothing
 /// to set aside.
 #[test]

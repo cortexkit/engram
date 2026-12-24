@@ -315,6 +315,88 @@ mod tests {
         }
     }
 
+    /// The copy's objects are part of the new backup, so they use up its limit
+    /// like captured ones. Uncounted, they would push it over the limit when
+    /// it's too late to leave something else out.
+    #[test]
+    fn an_earlier_copy_counts_towards_the_limit() {
+        struct Copy(Vec<StagedItem>);
+        impl SourceFaults for Copy {
+            fn set_aside(&mut self, _: SourceFault) -> Result<Option<Vec<StagedItem>>, StageError> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+        #[derive(Default)]
+        struct Charged(Vec<(String, usize)>);
+        impl crate::staging::PageDbHeadMaps for Charged {
+            fn head_map(
+                &mut self,
+                _: &str,
+            ) -> Result<
+                Option<(
+                    crate::capture_db::MaterializedPageMap,
+                    crate::staging::HeadMapSource,
+                )>,
+                crate::capture_db::PageMapError,
+            > {
+                Ok(None)
+            }
+            fn record_closure(
+                &mut self,
+                entry_id: &str,
+                items: &[StagedItem],
+            ) -> Result<(), crate::staging::GenerationClosureOverCap> {
+                self.0.push((entry_id.into(), items.len()));
+                Ok(())
+            }
+        }
+
+        let home = std::env::temp_dir().join(format!("engram-copy-counts-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("whole.db"), [7; 8192]).unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/whole","class":"portable","mechanism":"whole-db","path":"whole.db","writer_interaction":"backup-api-live"}
+            ]}"#,
+        )
+        .unwrap();
+        let copy = StagedItem {
+            path: "whole.db".into(),
+            mode: 0o600,
+            raw_len: 0,
+            digest: [0; 32],
+            is_db: true,
+            chunks: Vec::new(),
+            closure_only: Vec::new(),
+        };
+        let mut charged = Charged::default();
+        let journal = crate::staging::Staging {
+            bmk: &[1; 32],
+            chunker_bmk_epoch0: &[1; 32],
+            account_id: [2; 16],
+            keyset_id: [3; 16],
+            key_epoch: 0,
+            dir: home.join("staging"),
+        }
+        .capture_pass_with_faults(
+            &plan,
+            CaptureRoots::new(&home, None),
+            &mut || [4; 16],
+            None,
+            crate::staging::CaptureHoldContext {
+                hold: &mut crate::staging::NoCaptureHold,
+                capture_id: "copy",
+            },
+            &mut charged,
+            crate::staging::CapturePass::All,
+            &mut Copy(vec![copy]),
+        )
+        .unwrap();
+        assert_eq!(journal.entries["m/whole"].len(), 1);
+        assert_eq!(charged.0, [("m/whole".to_string(), 1)]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn a_first_backup_is_sized_by_everything_it_reads() {
         let home = std::env::temp_dir().join(format!("engram-source-bytes-{}", std::process::id()));
