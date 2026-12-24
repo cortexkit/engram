@@ -708,6 +708,49 @@ pub(crate) fn staged_backlog_count(state: &EngramState) -> Option<u64> {
     }
 }
 
+/// Whether so many backups wait to upload that no new one is made.
+///
+/// Waiting backups that are all sealed under a key the account has retired since
+/// (somebody removed a computer) hold nothing back: the cloud takes none of
+/// them, so only a new backup gets past them, and its upload clears them away.
+/// They stay here until then.
+pub(crate) fn backlog_holds_captures(
+    store: &engram_store::EngramStore,
+    ks: Option<&keystore::Keystore>,
+    waiting: u64,
+) -> Result<bool, engram_store::EngramStoreError> {
+    if waiting < BACKPRESSURE_CAPTURE_LIMIT {
+        return Ok(false);
+    }
+    // Without the current key a new backup couldn't be sealed either.
+    let Some(epoch) = ks
+        .filter(|ks| ks.require_current_bmks().is_ok())
+        .and_then(|ks| ks.verified_key_epoch)
+    else {
+        return Ok(true);
+    };
+    Ok(store
+        .list_unpublished_generations()?
+        .iter()
+        .any(|row| row.key_epoch >= epoch))
+}
+
+/// The number of waiting backups and whether they hold back new ones, or `None`
+/// when the store cannot say (logged).
+fn staged_backlog(state: &EngramState) -> Option<(u64, bool)> {
+    let waiting = staged_backlog_count(state)?;
+    let Some(store) = &state.store else {
+        return Some((waiting, false));
+    };
+    match backlog_holds_captures(store, state.enrollment().as_ref(), waiting) {
+        Ok(held) => Some((waiting, held)),
+        Err(error) => {
+            tracing::warn!(error = %error, "could not list the backups that wait to upload");
+            None
+        }
+    }
+}
+
 /// The scheduler's most recent signal sample, as `backup.status` reports it.
 ///
 /// Probes can block for their whole timeout, so a status read must never run
@@ -906,7 +949,7 @@ pub(crate) async fn scheduler_loop_with_params(
         };
         let backlog_state = Arc::clone(&state);
         let staged_backlog =
-            tokio::task::spawn_blocking(move || staged_backlog_count(&backlog_state))
+            tokio::task::spawn_blocking(move || self::staged_backlog(&backlog_state))
                 .await
                 .unwrap_or_else(|join| {
                     tracing::warn!(
@@ -927,11 +970,9 @@ pub(crate) async fn scheduler_loop_with_params(
                 )
                 .await;
             }
-        } else if let Some(staged_backlog) =
-            staged_backlog.filter(|count| *count >= BACKPRESSURE_CAPTURE_LIMIT)
-        {
+        } else if let Some((n_waiting, true)) = staged_backlog {
             tracing::warn!(
-                n_waiting = staged_backlog,
+                n_waiting,
                 "no new backup is made until the waiting backups have uploaded"
             );
             if prepared_capture.is_some() && !drained {

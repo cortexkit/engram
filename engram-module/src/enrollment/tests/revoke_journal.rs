@@ -6,6 +6,8 @@ use engram_core::control::{self, ControlRecord, RecordBody};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+mod waiting_backups;
+
 struct Fixture {
     path: PathBuf,
     state: EngramState,

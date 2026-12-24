@@ -1,0 +1,80 @@
+use super::Fixture;
+use crate::enrollment::recovery_seal::with_test_reply;
+use crate::test_support::{backup_test_source, count_generations_as_full, kdf};
+use crate::*;
+
+const HOUR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Run the scheduler as the daemon does, on virtual time.
+fn schedule(state: &Arc<EngramState>, params: &serde_json::Value, time: std::time::Duration) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let scheduler = tokio::spawn(scheduler_loop_with_params(
+            Arc::clone(state),
+            params.clone(),
+        ));
+        tokio::time::sleep(time).await;
+        assert!(!scheduler.is_finished());
+        scheduler.abort();
+    });
+}
+
+/// Three backups wait on a computer that was offline while somebody removed
+/// another computer. The cloud takes none of them any more, and they must not
+/// keep the one backup away that it would take.
+#[test]
+fn three_waiting_backups_with_a_retired_key_let_a_new_backup_through() {
+    let _kdf = kdf();
+    let mut f = Fixture::new(3);
+    let (source, descriptor) = backup_test_source(&f.path);
+    let params = json!({
+        "workerUrl": f.cloud.url,
+        "descriptorPath": descriptor,
+        "sourceRoot": source,
+        "captureOnly": true,
+    });
+    for _ in 0..3 {
+        f.state.backup_run_management(&params).unwrap();
+    }
+    with_test_reply(super::VAULT_RECOVERY_KEY, || f.revoke()).unwrap();
+    count_generations_as_full(&f.state);
+    let database = f.path.join("store.db");
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE generations SET created_at = created_at - 172800",
+            [],
+        )
+        .unwrap();
+    let ks = f.state.enrollment().unwrap();
+    assert_eq!(ks.verified_key_epoch, Some(1));
+
+    let state = Arc::new(f.state);
+    state.refresh_health_cache();
+    let (_, detail, _) = state.health_report();
+    assert!(!detail.contains("await upload"), "{detail}");
+    schedule(&state, &params, HOUR);
+    let waiting = |state: &EngramState| {
+        let store = state.store.as_ref().unwrap();
+        store
+            .list_unpublished_generations()
+            .unwrap()
+            .iter()
+            .map(|row| (row.device_seq, row.key_epoch))
+            .collect::<Vec<_>>()
+    };
+    // Nothing is deleted before the new backup is safe in the cloud, and a
+    // waiting backup that can upload holds back the next one as before.
+    assert_eq!(waiting(&state), [(1, 0), (2, 0), (3, 0), (4, 1)]);
+    let (_, detail, _) = state.health_report();
+    assert!(
+        detail.contains("Capture halted while 4 backups await upload"),
+        "{detail}"
+    );
+    f.state = Arc::into_inner(state).expect("the scheduler has stopped");
+    f.finish();
+}

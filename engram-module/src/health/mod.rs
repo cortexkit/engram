@@ -716,9 +716,12 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
             "Cloud backup failing: the cloud refused the backup".into()
         }
         "staging_missing" => "Cloud backup failing: local backup files are missing".into(),
-        "stale_dedup_plan" | "stale_publication_base" | "publish_staging_incompatible" => {
-            "Cloud backup retrying: a fresh backup is needed".into()
-        }
+        // `keys_out_of_date` here is about the waiting backup's key. An outdated
+        // key of this computer has a sentence of its own.
+        "stale_dedup_plan"
+        | "stale_publication_base"
+        | "publish_staging_incompatible"
+        | "keys_out_of_date" => "Cloud backup retrying: a fresh backup is needed".into(),
         engram_store::RESERVATION_ENDED_CODE => {
             "Cloud backup starting over: the last upload wasn't finished in time".into()
         }
@@ -2370,7 +2373,13 @@ impl EngramState {
             // itself remains a cache/atomic-only operation under its five-second
             // bound; the environment-dependent failure verdict lives in its own
             // scheduler-written in-memory cache.
-            capture_halted: stats.staged_unpublished >= BACKPRESSURE_CAPTURE_LIMIT,
+            capture_halted: self.store.as_ref().is_some_and(|store| {
+                let keys = enrollment
+                    .as_ref()
+                    .and_then(|enrollment| enrollment.keys.as_ref());
+                // Unreadable counts as held, as it does for the scheduler.
+                backlog_holds_captures(store, keys, stats.staged_unpublished).unwrap_or(true)
+            }),
             capture_failure_count,
             capture_outcome_code,
             disk_space_refusal,
