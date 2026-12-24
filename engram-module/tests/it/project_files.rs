@@ -17,19 +17,30 @@ use tokio::{
     time::{sleep, Instant},
 };
 
-const HARNESS: &str = "engram-test-project-files";
+pub(super) const HARNESS: &str = "engram-test-project-files";
 const WAIT: Duration = Duration::from_secs(30);
 
-struct Daemon {
-    home: PathBuf,
-    connection: PathBuf,
-    _vault: support::stub_vault::StubVault,
+pub(super) struct Daemon {
+    pub(super) home: PathBuf,
+    pub(super) connection: PathBuf,
+    pub(super) vault: support::stub_vault::StubVault,
     task: tokio::task::JoinHandle<Result<(), subc_daemon::bootstrap::BootstrapError>>,
 }
 
 impl Daemon {
     async fn start(worker: &str) -> Self {
+        Self::start_with(worker, &"approve\n".repeat(16), |_| {}).await
+    }
+
+    /// Start with this script for the daemon's questions, after `prepare` put
+    /// files into the new home.
+    pub(super) async fn start_with(
+        worker: &str,
+        script: &str,
+        prepare: impl FnOnce(&Path),
+    ) -> Self {
         let home = support::unique_temp_dir("pf");
+        prepare(&home);
         let config_home = home.join("config");
         support::use_dev_cloud(&config_home, worker);
         let connection = home.join("subc.json");
@@ -71,9 +82,9 @@ impl Daemon {
                 "CARGO_BIN_EXE_ckdev-privacy-trampoline"
             )));
         }
-        let script = home.join("operator.script");
-        fs::write(&script, "approve\n".repeat(16)).unwrap();
-        config.operator_script = Some(script);
+        let answers = home.join("operator.script");
+        fs::write(&answers, script).unwrap();
+        config.operator_script = Some(answers);
         config.operator_events = Some(home.join("operator.events"));
         let task = tokio::spawn(subc_daemon::bootstrap::run_with_config(config));
         let deadline = Instant::now() + WAIT;
@@ -86,16 +97,16 @@ impl Daemon {
         }
         let info = subc_transport::connection_file::read(&connection).unwrap();
         support::record_daemon_start(info.endpoints[0].port, &home);
-        let _vault = support::stub_vault::StubVault::start(&connection).await;
+        let vault = support::stub_vault::StubVault::start(&connection).await;
         Self {
             home,
             connection,
-            _vault,
+            vault,
             task,
         }
     }
 
-    async fn desktop(&self) -> (TcpStream, (u16, u32)) {
+    pub(super) async fn desktop(&self) -> (TcpStream, (u16, u32)) {
         let mut stream = support::connect_consumer(&self.connection).await;
         let deadline = Instant::now() + WAIT;
         for corr in 1.. {
@@ -142,12 +153,16 @@ impl Daemon {
         unreachable!()
     }
 
-    async fn stop(&self) {
+    pub(super) async fn stop(&self) {
+        self.set_enabled(false).await;
+    }
+
+    pub(super) async fn set_enabled(&self, enabled: bool) {
         let mut stream = support::connect_consumer(&self.connection).await;
         let reply = support::control_rpc(
             &mut stream,
             1,
-            json!({"op":"supervisor.set_enabled","module_id":"engram","enabled":false}),
+            json!({"op":"supervisor.set_enabled","module_id":"engram","enabled":enabled}),
         )
         .await;
         assert_eq!(reply.header.ty, FrameType::Response);
@@ -172,7 +187,7 @@ fn git(path: &Path, args: &[&str]) {
         .success());
 }
 
-fn enumeration(root: &Path) -> Value {
+pub(super) fn enumeration(root: &Path) -> Value {
     json!({"projects":[{"projectId":"p","rootRecords":[{"root":root,"identity":"bound"}]}]})
 }
 

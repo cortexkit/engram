@@ -6,6 +6,7 @@ mod coordinator;
 mod flow;
 mod join;
 mod key_refresh;
+mod own_entry;
 mod vault;
 
 #[cfg(test)]
@@ -18,3 +19,4 @@ pub(crate) use coordinator::Setup;
 pub(crate) use coordinator::SetupCoordinator;
 pub(crate) use join::JOIN;
 pub(crate) use key_refresh::{run as refresh_keys, KeyRefresh};
+pub(crate) use own_entry::{shares_its_entry, start as ask_for_own_entry};

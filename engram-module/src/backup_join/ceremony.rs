@@ -54,7 +54,7 @@ pub(super) enum ApprovalError {
     Failed(String),
 }
 
-pub(super) fn is_permanent(code: &str) -> bool {
+pub(crate) fn is_permanent(code: &str) -> bool {
     // Transport, storage and vault failures say nothing about the validity of
     // the request. Retry unless the ceremony rejected the request or the keys.
     matches!(

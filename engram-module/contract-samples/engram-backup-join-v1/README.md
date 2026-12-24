@@ -14,6 +14,8 @@
   every state that the setup page draws for that. `when` is not part of a reply:
   it says when the state comes. A computer that is back in looks like
   `overview_on` in `app.json`.
+- `copied.json` records the same for a computer that shares its entry with
+  another one, after a copied disk or a restored copy. It has `when`, too.
 
 Each sample records the management method, reply frame type and decoded JSON
 body. The app samples exercise the management handlers; the peer samples run

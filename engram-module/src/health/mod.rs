@@ -285,6 +285,15 @@ pub(crate) struct HealthSnapshot {
 }
 
 impl HealthSnapshot {
+    /// This computer stopped backing up because another one uses its entry.
+    fn stopped_as_a_copy(&self) -> bool {
+        self.copied_computer()
+            || self
+                .last_publish_failure
+                .as_ref()
+                .is_some_and(|failure| failure.code == "publish_cloud_equivocation_detected")
+    }
+
     /// The latest capture stopped at a backup that another computer made under
     /// this one's identity.
     fn copied_computer(&self) -> bool {
@@ -1271,6 +1280,12 @@ impl EngramState {
         self.health_report_at(backup_app::now_ms(), None)
     }
 
+    pub(crate) fn stopped_as_a_copy(&self) -> bool {
+        self.health_cache
+            .read()
+            .is_ok_and(|snapshot| snapshot.stopped_as_a_copy())
+    }
+
     pub(crate) fn backup_health_problem_at(
         &self,
         account: [u8; 16],
@@ -1686,6 +1701,10 @@ impl EngramState {
                 failure.code.as_str(),
                 publish_reason.as_deref().unwrap_or(&detail),
             ))
+        } else if snap.copied_computer() {
+            // Not only once the schedule has given up: no later backup from here
+            // can work, either.
+            Some((COPIED_COMPUTER_CODE, COPIED_COMPUTER_SENTENCE))
         } else if capture_backpressured || capture_failure_halted == Some(true) {
             Some((
                 snap.capture_outcome_code
@@ -1693,8 +1712,6 @@ impl EngramState {
                     .unwrap_or("capture_halted"),
                 if metered_hold && capture_failure_halted != Some(true) {
                     backup_app::METERED_SENTENCE
-                } else if capture_failure_halted == Some(true) && snap.copied_computer() {
-                    COPIED_COMPUTER_SENTENCE
                 } else {
                     detail.as_str()
                 },

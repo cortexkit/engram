@@ -30,7 +30,7 @@ const COMPUTER_AWAY: &str = "computer_away";
 pub(super) const VAULT_UNAVAILABLE: &str = "vault_unavailable";
 
 /// The signed history that came with the new keys contradicts this computer's.
-const COMPUTERS_DISAGREE: &str = "computers_disagree";
+pub(super) const COMPUTERS_DISAGREE: &str = "computers_disagree";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,7 +59,7 @@ pub(super) struct WaitingFor {
 // version. A new field needs a default, or that attempt could neither go on nor
 // make room for another one.
 #[derive(Serialize, Deserialize)]
-struct Attempt {
+pub(super) struct Attempt {
     key: String,
     named: Option<String>,
     computer: String,
@@ -76,10 +76,32 @@ struct Attempt {
     #[serde(default)]
     fell_out: Option<State>,
     #[serde(default)]
-    old_id: Option<String>,
+    pub(super) old_id: Option<String>,
+    /// This computer gives itself an entry beside the one it shares. The person
+    /// has confirmed that here, and no other computer takes part.
+    #[serde(default)]
+    own_entry: bool,
 }
 
 impl Attempt {
+    pub(super) fn own_entry(state: &EngramState, key: String) -> Self {
+        Self {
+            key,
+            named: None,
+            computer: String::new(),
+            name: None,
+            started_ms: now_ms(),
+            account: calls::enrolled_account(state),
+            request: None,
+            confirm_by_ms: None,
+            authorized: true,
+            collecting_keys: true,
+            fell_out: Some(State::Copied),
+            old_id: calls::enrolled_id(state),
+            own_entry: true,
+        }
+    }
+
     fn binding(&self) -> Result<RequestKey, Refusal> {
         RequestKey::parse(JOIN, &mut call_params(&self.key, self.named.as_deref()))
     }
@@ -93,7 +115,7 @@ impl Attempt {
 
     /// How far the join has come. `waiting_on` says what it is waiting for
     /// while it is setting up, if that is something a person can help with.
-    fn progress(&self, waiting_on: Option<&'static str>) -> Setup {
+    pub(super) fn progress(&self, waiting_on: Option<&'static str>) -> Setup {
         let mut setup = Setup::new(State::SettingUp);
         if !self.authorized {
             if let Some(deadline) = self.confirm_by_ms {
@@ -113,8 +135,11 @@ impl Attempt {
     /// Where the page goes back to if the attempt ends for `reason`.
     fn ended(&self, mut setup: Setup, state: &EngramState) -> Setup {
         if let Some(home) = self.fell_out.filter(|_| setup.state != State::On) {
-            setup.state = home;
-            setup.alone = calls::way_back(state).is_some_and(|now| now.alone);
+            // That can have changed meanwhile, for example because another
+            // computer removed this one.
+            let now = calls::way_back(state);
+            setup.state = now.as_ref().map_or(home, |now| now.state);
+            setup.alone = now.is_some_and(|now| now.alone);
         }
         setup
     }
@@ -249,10 +274,7 @@ fn start_locked(
         }
         calls::Mode::Off => (),
     }
-    if !(current.state == State::NeedsApproval
-        || current.state.is_way_back()
-        || current.state == State::Off && named.is_some())
-    {
+    if !(current.state.needs_other_computer() || current.state == State::Off && named.is_some()) {
         let code = if named.is_none() && current.state == State::Off && !current.checking {
             "computer_away"
         } else {
@@ -288,6 +310,31 @@ fn start_locked(
             "Enrollment changed while backup join was starting",
         ));
     }
+    require_nothing_pending(&scope)?;
+    let attempt = Attempt {
+        key,
+        named,
+        computer,
+        name: pick.map(|row| row.name.clone()),
+        started_ms: now_ms(),
+        account: None,
+        request: None,
+        confirm_by_ms: None,
+        authorized: false,
+        collecting_keys: false,
+        fell_out: way_back.map(|setup| setup.state),
+        old_id: calls::enrolled_id(state),
+        own_entry: false,
+    };
+    binding.record_pending(
+        &scope,
+        serde_json::to_vec(&attempt).map_err(crate::backup_app::request_keys::storage)?,
+    )?;
+    begin(state, &attempt, false)?;
+    Ok(calls::reply(state.backup_setup.snapshot()))
+}
+
+pub(super) fn require_nothing_pending(scope: &Scope) -> Result<(), Refusal> {
     if scope
         .store
         .pending_enrollment()
@@ -309,26 +356,7 @@ fn start_locked(
             "Recovery or enrollment is pending on this computer",
         ));
     }
-    let attempt = Attempt {
-        key,
-        named,
-        computer,
-        name: pick.map(|row| row.name.clone()),
-        started_ms: now_ms(),
-        account: None,
-        request: None,
-        confirm_by_ms: None,
-        authorized: false,
-        collecting_keys: false,
-        fell_out: way_back.map(|setup| setup.state),
-        old_id: calls::enrolled_id(state),
-    };
-    binding.record_pending(
-        &scope,
-        serde_json::to_vec(&attempt).map_err(crate::backup_app::request_keys::storage)?,
-    )?;
-    begin(state, &attempt, false)?;
-    Ok(calls::reply(state.backup_setup.snapshot()))
+    Ok(())
 }
 
 fn begin(state: &Arc<EngramState>, attempt: &Attempt, recovering: bool) -> Result<(), Refusal> {
@@ -338,13 +366,18 @@ fn begin(state: &Arc<EngramState>, attempt: &Attempt, recovering: bool) -> Resul
         .map_err(|setup| {
             calls::with_setup("already_running", "Backup setup is already running", setup)
         })?;
+    go_on(state, attempt, token);
+    Ok(())
+}
+
+/// Carry on with a recorded attempt in the background.
+pub(super) fn go_on(state: &Arc<EngramState>, attempt: &Attempt, token: CancellationToken) {
     state.backup_setup.transition(attempt.progress(None));
     if attempt.collecting_keys {
         state.backup_setup.mark_uploading();
     }
     let task = tokio::spawn(run(Arc::clone(state), token));
     state.backup_setup.track(task.abort_handle());
-    Ok(())
 }
 
 pub(super) fn resume(state: &Arc<EngramState>) -> bool {
@@ -470,7 +503,7 @@ async fn classify_computer<F: std::future::Future<Output = Answer>>(
     })
 }
 
-fn needs_approval(reason: &'static str) -> Setup {
+pub(super) fn needs_approval(reason: &'static str) -> Setup {
     Setup {
         reason: Some(reason),
         ..Setup::new(State::NeedsApproval)
@@ -618,6 +651,9 @@ async fn step(
                 .transition(attempt.progress(waiting_on_vault(&code)));
             return Ok(None);
         }
+    }
+    if attempt.own_entry {
+        return super::own_entry::step(state, attempt).await;
     }
     if attempt.authorized
         && scope
@@ -864,7 +900,7 @@ fn keep_waiting(
 
 /// The vault of this computer is what a failed local step waits for, for
 /// example because it is locked.
-fn waiting_on_vault(code: &str) -> Option<&'static str> {
+pub(super) fn waiting_on_vault(code: &str) -> Option<&'static str> {
     (code == "keys_unavailable").then_some(VAULT_UNAVAILABLE)
 }
 

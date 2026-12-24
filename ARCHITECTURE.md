@@ -841,6 +841,20 @@ route and no implemented server reconstruction from R2 mirrors. See
   that record says that the backup keys stay as they are, so no other computer
   rotates them. The new state file remembers the old entry until it is off the
   roster.
+- **Two computers with one entry.** After a copied disk, or a store put back
+  from a copy, two devices hold one device key, and publication stops the one
+  whose head the other has passed (`cloud_equivocation_detected`). No other
+  device can tell the two apart, so the stopped one adds itself: the daemon asks
+  the person at that computer first (`backup_enable/own_entry.rs`), then the
+  device runs the join's ceremony with itself as approver. The shared key signs
+  a `ROSTER_ADD` for a new key, and the replacement above installs it. The
+  shared entry, its key and its head stay with the other device. Both have the
+  same conversations, so this one asks by itself only for those with records
+  that aren't uploaded yet, and for any other when somebody writes to it here.
+  Otherwise it would hold idle ones for half an hour, and the other device
+  couldn't write to them. The shared key still works, so in the step that writes
+  the note the device releases the containers and the device lease it holds with
+  it. Then either device can go on with those conversations at once.
 - **Unenroll.** After its purge check, the daemon writes an erasure marker,
   deletes the ceremony and operational vault items, unlinks the state file,
   then removes the marker. While the marker remains, startup loads no keys

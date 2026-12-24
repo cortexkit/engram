@@ -25,7 +25,20 @@ use zeroize::Zeroizing;
 /// long as the computer still has to take that entry off.
 const OLD_ENTRY: &str = "replaced_device_key";
 
+/// Another computer goes on with the identity that this enrollment replaces.
+const SHARED: &str = "replaced_shared_identity";
+
 impl Keystore {
+    pub(crate) fn note_shared_identity(&mut self) {
+        self.unknown.insert(SHARED.into(), true.into());
+    }
+
+    pub(crate) fn replaces_shared_identity(&self) -> bool {
+        self.unknown
+            .get(SHARED)
+            .is_some_and(|shared| *shared == true)
+    }
+
     pub(crate) fn old_entry(&self) -> Option<[u8; 32]> {
         serde_json::from_value(self.unknown.get(OLD_ENTRY)?.clone()).ok()
     }
@@ -48,6 +61,15 @@ impl KeystoreFile {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Whether the replacement that has begun is one of an identity that
+    /// another computer goes on with.
+    pub(crate) fn replaces_shared_identity(&self) -> Result<bool, KeystoreError> {
+        let note = fs::read(self.replacement_path())?;
+        let note: serde_json::Value =
+            serde_json::from_slice(&note).map_err(|_| KeystoreError::Malformed)?;
+        Ok(note[SHARED] == true)
     }
 
     pub(crate) fn require_no_replacement(&self) -> Result<(), KeystoreError> {

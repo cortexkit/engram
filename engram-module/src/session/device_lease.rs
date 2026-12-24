@@ -173,6 +173,41 @@ pub(crate) async fn release_on_shutdown(
     let _ = tokio::time::timeout(budget, release).await;
 }
 
+/// Release everything this process holds in the cloud as `device`, because this
+/// computer goes on under another identity. Otherwise the conversations it had
+/// open would count as another device's until the lease ends, which takes
+/// minutes, or for as long as another computer keeps the same identity.
+///
+/// This only saves time, so it doesn't wait longer than `budget`. The caller
+/// keeps the sessions' lanes, so that nothing binds them again meanwhile.
+pub(crate) fn let_go(target: &CloudTarget, account: [u8; 16], device: [u8; 16], budget: Duration) {
+    let key = (target.base_url.clone(), account, device, instance_id());
+    let lease = LEASES.get().and_then(|leases| {
+        leases
+            .lock()
+            .expect("device lease registry")
+            .get(&key)
+            .cloned()
+    });
+    if let Some(lease) = lease {
+        let target = target.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        let release = std::thread::Builder::new().name("lease release".into());
+        let started = release.spawn(move || {
+            crate::thread_protection::protect_current_thread("lease release");
+            lease
+                .lock()
+                .expect("device lease")
+                .release_all(&target, account);
+            let _ = done.send(());
+        });
+        if started.is_ok() && finished.recv_timeout(budget).is_err() {
+            tracing::info!("the cloud didn't confirm in time that this computer let go of its open conversations");
+        }
+    }
+    forget_account(account, device);
+}
+
 /// A wipe resets the server's device lease as well as its container bindings.
 /// The next bind must not reuse the old term or the cached upload receipts.
 pub(crate) fn forget_account(account: [u8; 16], device: [u8; 16]) {
@@ -843,6 +878,31 @@ impl DeviceLease {
                 .saturating_duration_since(now.instant)
                 .as_millis() as u64,
         ))
+    }
+
+    fn release_all(&mut self, target: &CloudTarget, account: [u8; 16]) {
+        let bound: Vec<_> = self
+            .bindings
+            .iter()
+            .map(|(session, binding)| (*session, binding.term, binding.generation))
+            .collect();
+        for (session, term, generation) in bound {
+            let released = self.release(target, account, session, term, Some(generation));
+            // A refusal is about this one conversation.
+            if !matches!(released, Ok(()) | Err(CloudError::Rejected(..))) {
+                return;
+            }
+        }
+        if let Ok((term, instance)) = self.writer() {
+            // If this fails, the lease ends by itself.
+            let _ = target.v3_session_request(
+                account,
+                &serde_json::json!({
+                    "operation":"v3.device_lease_release", "term":term, "instance_id":Hex(instance)
+                }),
+            );
+        }
+        self.clear();
     }
 
     pub(crate) fn release(

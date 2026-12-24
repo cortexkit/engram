@@ -4,6 +4,9 @@
 
 mod family;
 mod provider;
+// Uses the stand-in for Agents and Projects, which needs Unix.
+#[cfg(unix)]
+mod twins;
 
 use super::{backup_enable::project_catalog, cloud_v2, support};
 use engram_worker_harness::WorkerHarness;

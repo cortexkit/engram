@@ -157,6 +157,13 @@ impl Household {
         append(&mut self.cloud.state.lock().unwrap().chain, signer, body);
     }
 
+    /// Another computer that runs with a copy of B's disk.
+    pub fn copy_of_b(&self) -> Home {
+        let copy = Home::new(Some(&self.cloud));
+        copy.file().install(&self.b.load()).unwrap();
+        copy
+    }
+
     /// Start B again, as Engram does: records without an enrollment go first.
     pub fn restart_b(&mut self) {
         self.b.state = EngramState::default();

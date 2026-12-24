@@ -24,6 +24,7 @@ pub(super) fn attempt() -> Attempt {
         collecting_keys: false,
         fell_out: None,
         old_id: None,
+        own_entry: false,
     }
 }
 

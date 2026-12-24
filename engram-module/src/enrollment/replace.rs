@@ -11,9 +11,14 @@ use super::*;
 use crate::keystore::ceremony::{Ceremonies, CeremonyGuard};
 use crate::keystore::{KeystoreError, KeystoreFile, PersistedState};
 use engram_core::control::{record_hash, ControlRecord, RosterState};
+use engram_core::jwt::b64url_encode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 type Refusal = (String, String);
+
+/// How long a replacement waits for the cloud to release this computer's open
+/// conversations. Nobody can write to them here in that time.
+const LET_GO_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Why this computer needs a new place in the backup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +28,8 @@ pub(crate) enum FellOut {
         /// The account lists no other computer that could let this one in.
         alone: bool,
     },
+    /// Another computer backs up under this one's entry.
+    Copied,
 }
 
 #[derive(Default)]
@@ -41,9 +48,30 @@ pub(super) struct Replaced {
     /// was taken off the list: a computer that is on it and has its keys can't
     /// be made to start over.
     key: Option<[u8; 32]>,
+    /// The old entry belongs to another computer now, and stays on the list.
+    shared: bool,
 }
 
 impl Replaced {
+    /// An enrollment that another computer uses as well. A person has agreed to
+    /// replace it on this one.
+    pub(super) fn shared(ks: &keystore::Keystore) -> Self {
+        Self {
+            state: ks.persisted(),
+            key: None,
+            shared: true,
+        }
+    }
+
+    pub(super) fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    /// This computer's own old entry, if the list still has it. It has to go.
+    pub(super) fn leftover(&self, roster: &RosterState) -> Option<[u8; 32]> {
+        self.entry(roster).filter(|_| !self.shared)
+    }
+
     /// An enrollment that may be replaced only if the account's history shows
     /// that it was taken off the list.
     pub(super) fn if_removed(ks: &keystore::Keystore) -> Self {
@@ -54,6 +82,7 @@ impl Replaced {
                     .verifying_key()
                     .to_bytes(),
             ),
+            shared: false,
         }
     }
 
@@ -87,7 +116,7 @@ impl Replaced {
     }
 
     /// The device key under which the account still lists the old enrollment.
-    pub(super) fn entry(&self, roster: &RosterState) -> Option<[u8; 32]> {
+    fn entry(&self, roster: &RosterState) -> Option<[u8; 32]> {
         roster
             .devices
             .iter()
@@ -125,12 +154,15 @@ impl EngramState {
         if self.membership.is_removed(state.device_pseudonym) {
             return Some(FellOut::Removed);
         }
-        kf.keys_lost().then(|| FellOut::KeysLost {
-            alone: state
-                .roster_devices
-                .iter()
-                .all(|(_, device)| *device == state.device_pseudonym),
-        })
+        if kf.keys_lost() {
+            return Some(FellOut::KeysLost {
+                alone: state
+                    .roster_devices
+                    .iter()
+                    .all(|(_, device)| *device == state.device_pseudonym),
+            });
+        }
+        self.stopped_as_a_copy().then_some(FellOut::Copied)
     }
 
     /// The enrollment here, or the state of one whose keys are gone. That is
@@ -149,6 +181,7 @@ impl EngramState {
                 let lost = recorded.map(|report| Replaced {
                     state: report.state,
                     key: None,
+                    shared: false,
                 });
                 Ok((None, lost))
             }
@@ -183,10 +216,26 @@ impl EngramState {
         let setup_scope = crate::backup_enable::setup_scope(kf);
         ceremonies.hold_replacement(ks).map_err(ceremony_failure)?;
         let mut begun = Ok(());
+        // The key of a shared identity still works. The lease of any other old
+        // identity ends by itself: its key is refused, or it is lost.
+        let releases = ks
+            .replaces_shared_identity()
+            .then(|| self.enrollment_checked().ok().flatten())
+            .flatten()
+            .and_then(|old| Some((self.cloud_worker_target(&json!({}), &old, Some(kf))?, old)))
+            .filter(|(target, old)| target.ensure_worker_token(old).is_ok());
         self.with_session_clear(store, || {
+            if let Some((target, old)) = &releases {
+                crate::session::device_lease::let_go(
+                    target,
+                    old.account_id,
+                    old.device_pseudonym,
+                    LET_GO_WITHIN,
+                );
+            }
             begun = guard.begin_replacement(kf, ks, || {
                 store
-                    .clear_for_replacement(setup_scope)
+                    .clear_for_replacement(setup_scope, kf.replaces_shared_identity()?)
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
                 self.replacement
                     .records_cleared
@@ -212,12 +261,57 @@ impl EngramState {
         Ok(())
     }
 
+    /// Give this computer an entry beside the one it shares with another
+    /// computer, and put it in the place of the enrollment here. The shared key
+    /// signs the new entry, so the caller has asked the person at this computer
+    /// first. Nothing about the shared entry changes. Repeating the call goes on
+    /// where an earlier one stopped.
+    pub(crate) fn make_own_entry(&self) -> Result<(), Refusal> {
+        let account = self
+            .enrollment_checked()?
+            .ok_or(("not_enrolled".into(), "backup is off".into()))?
+            .account_id;
+        let (store, _) = self.store_and_keystore()?;
+        let own = Joining::Own;
+        let request = self.enroll_request_for(&json!({"accountId": hex16(&account)}), own)?;
+        let digest = decode_fixed_blob(&request, "requestDigest")?;
+        let signed = store
+            .enrollment_intent_for_request(digest)
+            .map_err(store_error)?;
+        let (id, challenge) = match signed {
+            // The new entry may be in the history since an earlier call. Only its
+            // own approval can go on from there.
+            Some(intent) => (
+                json!(b64url_encode(&intent.challenge_id)),
+                json!(b64url_encode(&intent.challenge_blob)),
+            ),
+            None => {
+                let blob = json!({"requestBlob": request["requestBlob"]});
+                let mut challenge = self.enroll_challenge_for(&blob, own)?;
+                (
+                    challenge["challengeId"].take(),
+                    challenge["challengeBlob"].take(),
+                )
+            }
+        };
+        let approval = json!({"challengeId": id, "confirm": true});
+        let mut approved = self.enroll_approve_for(&approval, own)?;
+        let mut blobs = json!({
+            "challengeBlob": challenge,
+            "approveBlob": approved["approveBlob"].take(),
+        });
+        let completed = self.enroll_complete_for(&blobs, own);
+        crate::backup_join::scrub_reply(&mut blobs);
+        completed.map(|_| ())
+    }
+
     /// What a replacement still needs once the locks for it are released.
     pub(super) fn after_replacement(&self) {
         // Tried again by the daily check if it doesn't work now.
         let _ = self.take_old_entry_off();
         // Health still names the old identity, and with it the reason why this
         // computer was out.
+        self.update_last_publish_failure(None);
         self.refresh_health_cache();
         SESSION_WRITER_WAKE.notify_one();
     }
@@ -269,7 +363,8 @@ impl EngramState {
             return Ok(());
         }
         let setup_scope = crate::backup_enable::setup_scope(kf);
-        self.with_session_clear(store, || store.clear_for_replacement(setup_scope))?;
+        let shared = kf.replaces_shared_identity().map_err(ceremony_failure)?;
+        self.with_session_clear(store, || store.clear_for_replacement(setup_scope, shared))?;
         self.replacement
             .records_cleared
             .store(true, Ordering::Release);

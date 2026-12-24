@@ -2,12 +2,13 @@
 
 use super::*;
 use crate::{
-    backup_enable::contract_samples::Route,
+    backup_enable::{contract_samples::Route, own_entry},
     cloud::CloudError,
     keystore::vault::VaultError,
-    test_support::{ceremony_test_state_at, desktop_management_bind_frame},
+    operator_confirm,
+    test_support::{ceremony_test_state_at, desktop_management_bind_frame, stop_as_a_copy},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, future};
 
 const OVERVIEW: &str = "backup.overview";
 const DESK: &str = "11111111111111111111111111111111";
@@ -415,6 +416,26 @@ async fn backup_join_is_not_done_while_the_old_enrollment_is_still_here() {
     }
 }
 
+/// A copied computer can be removed before it has an entry of its own. The
+/// shared key can't add one then, so there is nothing to wait for.
+#[tokio::test]
+async fn backup_join_of_a_copied_computer_ends_if_the_shared_entry_was_removed() {
+    for removed in [false, true] {
+        let (_directory, app) = enrolled().await;
+        stop_as_a_copy(&app.state);
+        let mut attempt = Attempt::own_entry(&app.state, "request".into());
+        cloud_says(&app.state, removed);
+        let ended = step_after_restart(&app.state, &mut attempt).await;
+        let Some(ended) = ended else {
+            assert!(!removed);
+            continue;
+        };
+        assert!(removed, "the cloud is only away: {}", json!(ended));
+        assert_eq!(ended.reason, Some("interrupted"));
+        assert!(attempt.ended(ended, &app.state).state == State::Removed);
+    }
+}
+
 /// While the new keys wait for the vault, the computer has no enrollment. It
 /// must not look like one that never had backup.
 #[tokio::test]
@@ -434,4 +455,207 @@ async fn backup_join_and_enable_wait_for_a_replacement_that_has_begun() {
         let refused = app.send(method, params).await;
         assert_eq!(refused["reply"]["code"], "busy", "{method}: {refused}");
     }
+}
+
+/// The daemon's refusal of a question, with the reason it gives.
+fn refused(code: &str, reason: &str) -> operator_confirm::Refusal {
+    let mut body = subc_protocol::ErrorBody::new(code, "refused");
+    body.detail = Some(json!({"reason": reason}));
+    operator_confirm::Refusal::from_daemon(body)
+}
+
+fn copied(reason: &str, key: &str) -> Value {
+    json!({"state":"copied", "reason":reason, "requestKey":key})
+}
+
+/// Every state that the setup page draws for a copied computer.
+#[tokio::test]
+async fn backup_join_copied_samples_match_management_frames() {
+    let mut samples = Samples::default();
+    let (_directory, mut app) = enrolled().await;
+    stop_as_a_copy(&app.state);
+    samples.add(
+        "overview_copied",
+        "Another computer backs up under this one's entry, so this one stopped. The button can be offered.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+    app.state
+        .backup_setup
+        .begin_question("request")
+        .ok()
+        .unwrap();
+    samples.add(
+        "overview_copied_question",
+        "The button was pressed, and this computer asks the person. The call is still open.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+    samples.add(
+        "join_copied_twice",
+        "The app repeats its call while the question is open.",
+        app.send(JOIN, json!({"requestKey":"request"})).await,
+    );
+    samples.add(
+        "join_copied_other_key",
+        "Another press while the question is open.",
+        app.send(JOIN, json!({"requestKey":"different"})).await,
+    );
+    samples.add(
+        "cancel_copied",
+        "The question was withdrawn.",
+        app.send(calls::CANCEL, json!({"requestKey":"request"}))
+            .await,
+    );
+    for (reason, name, when) in [
+        (
+            "declined",
+            "overview_copied_declined",
+            "The person said no.",
+        ),
+        (
+            "timed_out",
+            "overview_copied_timed_out",
+            "Nobody answered in time.",
+        ),
+        (
+            "cancelled",
+            "overview_copied_cancelled",
+            "The question was withdrawn.",
+        ),
+        (
+            "interrupted",
+            "overview_copied_interrupted",
+            "The app closed while the question was open.",
+        ),
+        (
+            "nobody_can_confirm",
+            "overview_copied_nobody_can_confirm",
+            "This computer can't check that it's the person.",
+        ),
+        (
+            "internal",
+            "overview_copied_internal",
+            "Something else failed. The log says what.",
+        ),
+    ] {
+        app.state.backup_setup.finished(Setup {
+            reason: Some(reason),
+            request_key: Some("request".into()),
+            ..Setup::new(State::Copied)
+        });
+        samples.add(name, when, app.send(OVERVIEW, json!({})).await);
+    }
+    let params = json!({"requestKey":"request"});
+    let agreed = own_entry::start(&app.state, params.clone(), |_| future::ready(Ok(()))).await;
+    app.state.backup_setup.stop();
+    assert_eq!(
+        agreed.unwrap()["setup"],
+        json!({"state":"setting_up", "requestKey":"request"})
+    );
+    samples.add(
+        "join_copied",
+        "The person agreed. The rest goes on in the background, with or without the app.",
+        app.send(JOIN, params).await,
+    );
+    crate::backup_join::record_samples("copied.json", samples.0);
+}
+
+#[test]
+fn backup_join_question_for_an_entry_of_its_own_fits() {
+    assert_eq!(
+        operator_confirm::summary(own_entry::QUESTION.into()).unwrap(),
+        own_entry::QUESTION
+    );
+}
+
+#[tokio::test]
+async fn backup_join_changes_nothing_on_a_copied_computer_without_a_yes() {
+    let (directory, mut app) = enrolled().await;
+    stop_as_a_copy(&app.state);
+    let state_file = || std::fs::read(directory.path().join("keystore.json")).unwrap();
+    let vault = app.state.keystore.as_ref().unwrap().test_vault();
+    let (file, keys) = (state_file(), vault.item("keys"));
+    for (refusal, reason) in [
+        (refused("operator_declined", "person"), "declined"),
+        (refused("operator_declined", "backoff"), "declined"),
+        (refused("operator_declined", "route_closed"), "interrupted"),
+        (
+            refused("operator_presence_unavailable", "timeout"),
+            "timed_out",
+        ),
+        (
+            operator_confirm::Refusal::new(
+                "operator_presence_unavailable",
+                operator_confirm::TIMED_OUT,
+            ),
+            "timed_out",
+        ),
+        (
+            refused("operator_presence_unavailable", "provider_error"),
+            "nobody_can_confirm",
+        ),
+    ] {
+        // The same key can ask again, because nothing was recorded.
+        let answer = own_entry::start(&app.state, json!({"requestKey":"request"}), |question| {
+            assert_eq!(question, own_entry::QUESTION);
+            future::ready(Err(refusal))
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer["setup"], copied(reason, "request"));
+        assert!(!app.state.backup_setup.busy());
+        assert!(journal(&app.state).unwrap().is_none());
+        let overview = app.send(OVERVIEW, json!({})).await;
+        assert_eq!(setup_of(&overview), &copied(reason, "request"));
+    }
+    assert_eq!(state_file(), file);
+    assert_eq!(vault.item("keys"), keys);
+    assert!(vault.item("engram.ceremony").is_none());
+}
+
+#[tokio::test]
+async fn backup_join_question_ends_with_the_app_or_with_a_cancel() {
+    let (_directory, mut app) = enrolled().await;
+    stop_as_a_copy(&app.state);
+    let ask = |state: &Arc<EngramState>| {
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            own_entry::start(&state, json!({"requestKey":"request"}), |_| {
+                future::pending()
+            })
+            .await
+        })
+    };
+    let shows = |frame: &Value, wanted: &str| setup_of(frame)["state"] == wanted;
+
+    let call = ask(&app.state);
+    let open = loop {
+        let overview = app.send(OVERVIEW, json!({})).await;
+        if shows(&overview, "waiting_for_person") {
+            break overview;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let open = setup_of(&open);
+    assert_eq!(open["onlyHere"], true, "{open}");
+    assert!(open.get("waitingFor").is_none(), "{open}");
+    assert!(open.get("confirmByMs").is_none(), "{open}");
+    // The app is gone, and with it the call.
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    let overview = app.send(OVERVIEW, json!({})).await;
+    assert_eq!(setup_of(&overview), &copied("interrupted", "request"));
+
+    let call = ask(&app.state);
+    while !app.state.backup_setup.busy() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let cancelled = app
+        .send(calls::CANCEL, json!({"requestKey":"request"}))
+        .await;
+    assert_eq!(setup_of(&cancelled), &copied("cancelled", "request"));
+    assert_eq!(
+        call.await.unwrap().unwrap()["setup"],
+        copied("cancelled", "request")
+    );
+    assert!(journal(&app.state).unwrap().is_none());
 }

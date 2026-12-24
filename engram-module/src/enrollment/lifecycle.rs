@@ -994,7 +994,7 @@ impl EngramState {
             record_opened_copy(kf, &existing, &bootstrap.wrapper_wire)?;
             existing
         } else if let Some(old) = &replaced {
-            if let Some(key) = old.entry(&recovered.roster_after) {
+            if let Some(key) = old.leftover(&recovered.roster_after) {
                 bootstrap.note_old_entry(key);
             }
             let mut ceremonies = ceremony_guard.open(kf).map_err(ceremony_failure)?;

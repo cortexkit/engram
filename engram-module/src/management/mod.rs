@@ -722,7 +722,24 @@ pub(crate) async fn handle_management_request_from(
         };
     }
     if setup_op {
-        let answer = crate::backup_enable::handle(state, method, request.params).await;
+        let asks_here = method == crate::backup_enable::JOIN
+            && jobs::blocking(state, |state| crate::backup_enable::shares_its_entry(state))
+                .await
+                .unwrap_or(false);
+        // Another computer uses the same entry, so nothing may be started from
+        // another computer here.
+        if asks_here && paired {
+            return caller_forbidden().await;
+        }
+        let answer = if asks_here {
+            let _in_flight = InFlightOp::track(state, corr, method);
+            crate::backup_enable::ask_for_own_entry(state, request.params, |summary| {
+                state.operator.confirm(writer, &frame, summary, None)
+            })
+            .await
+        } else {
+            crate::backup_enable::handle(state, method, request.params).await
+        };
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
@@ -1397,6 +1414,34 @@ mod project_desktop_tests {
             ] {
                 assert_eq!(call(&tx, &mut rx, &state, method).await["code"], expected);
             }
+        }
+    }
+
+    /// The computer shares its entry with another one, so the person has to be
+    /// at this computer. An app that is paired from elsewhere can't start it.
+    #[tokio::test]
+    async fn only_an_app_on_a_copied_computer_can_give_it_an_entry_of_its_own() {
+        for (binding, expected) in [
+            // This daemon can't ask, which is the next step after admission.
+            (desktop_management_bind_frame(), "invalid_request"),
+            (
+                paired_bind(FederatedPeerClass::App, None),
+                "caller_forbidden",
+            ),
+        ] {
+            let (path, state) = crate::test_support::ceremony_test_state();
+            crate::test_support::enroll_local_only(&state);
+            crate::test_support::mark_cloud_enrollment(&state);
+            crate::test_support::stop_as_a_copy(&state);
+            let state = Arc::new(state);
+            let (tx, mut rx) = mpsc::channel(2);
+            handle_frame(binding, &tx, &state).await.unwrap();
+            assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+            let refused = call(&tx, &mut rx, &state, crate::backup_enable::JOIN).await;
+            assert_eq!(refused["code"], expected, "{refused}");
+            assert!(!state.backup_setup.busy());
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
         }
     }
 

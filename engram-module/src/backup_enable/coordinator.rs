@@ -35,18 +35,20 @@ pub(super) enum State {
     Removed,
     /// The vault lost this computer's backup keys.
     KeysLost,
+    /// Another computer uses this one's entry in the account.
+    Copied,
     Failed,
 }
 
 impl State {
     /// This computer was in the backup and can get back in.
     pub(super) fn is_way_back(self) -> bool {
-        matches!(self, Self::Removed | Self::KeysLost)
+        matches!(self, Self::Removed | Self::KeysLost | Self::Copied)
     }
 
     /// Another computer can let this one in.
-    fn needs_other_computer(self) -> bool {
-        self == Self::NeedsApproval || self.is_way_back()
+    pub(super) fn needs_other_computer(self) -> bool {
+        matches!(self, Self::NeedsApproval | Self::Removed | Self::KeysLost)
     }
 }
 
@@ -61,6 +63,10 @@ pub(crate) struct Setup {
     /// recovery key helps.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) alone: bool,
+    /// The open question can only be answered on this computer, not on another
+    /// one or on a phone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) only_here: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,6 +93,7 @@ impl Setup {
             state,
             checking: false,
             alone: false,
+            only_here: false,
             reason: None,
             request_key: None,
             quota_bytes: None,
@@ -245,6 +252,37 @@ impl SetupCoordinator {
             .clone_from(&current.setup.first_computer);
         self.broadcast(&mut current, setup);
         Ok(token)
+    }
+
+    /// A question to the person at this computer is open. The daemon ends it
+    /// after a while, but doesn't say when, so there is no deadline to show.
+    pub(super) fn begin_question(&self, key: &str) -> Result<CancellationToken, Setup> {
+        let token = self.begin_join(key, false)?;
+        self.transition(Setup {
+            only_here: true,
+            ..Setup::new(State::WaitingForPerson)
+        });
+        Ok(token)
+    }
+
+    /// Withdraw that question. `None` if none is open. The call that asked ends
+    /// the attempt.
+    pub(super) fn cancel_question(&self, key: Option<&str>) -> Option<Setup> {
+        let current = self.current.lock().unwrap();
+        if !current.setup.only_here {
+            return None;
+        }
+        if key.is_some() && key != current.setup.request_key.as_deref() {
+            return Some(current.setup.clone());
+        }
+        if let Some(token) = &current.active {
+            token.cancel();
+        }
+        Some(Setup {
+            reason: Some("cancelled"),
+            request_key: current.setup.request_key.clone(),
+            ..Setup::new(State::Copied)
+        })
     }
 
     pub(super) fn join_installing(&self) -> bool {

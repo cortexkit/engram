@@ -159,7 +159,7 @@ or `caller_forbidden`.
 when backup is off; their top-level `state` is then `off`. Their `setup` is the
 same object. It is omitted for a local-only enrollment and is just
 `{state:"on"}` for a cloud enrollment, including existing ones, unless the
-computer is `removed` or has its `keys_lost`.
+computer is `removed`, has its `keys_lost` or is `copied`.
 
 | `setup.state` | Meaning |
 | --- | --- |
@@ -173,6 +173,7 @@ computer is `removed` or has its `keys_lost`.
 | `needs_approval` | Another computer started the account's backup. Use approval or total-loss recovery rather than creating a new first record. `firstComputer` may contain `name` and `sinceMs` (Unix milliseconds); omit unknown values. |
 | `removed` | This computer was in the backup and the account no longer lists it. Top level stays `failing` with `publish_device_not_enrolled`. `engram.backup_join` gets it back in. |
 | `keys_lost` | This computer is in the backup, and its Credential Vault answers that it has no backup keys. A vault that is locked, silent or just starting never leads here. Top level is `failing` with `keys_missing`. `engram.backup_join` gets it back in. `alone: true` means that the account lists no other computer, so only the recovery key helps (`engram.recover`). |
+| `copied` | Another computer backs up under this one's entry in the account, after a copied disk or a restored copy, so this one stopped. Top level is `failing` with `cloud_equivocation_detected` or `publish_cloud_equivocation_detected`. `engram.backup_join` gives this computer an entry of its own. |
 | `failed` | Setup could not finish. |
 
 `requestKey` and `quotaBytes` identify the running or last attempt when known.
@@ -240,6 +241,41 @@ checked. Then it is replaced in steps that survive a crash. If the vault locks i
 the middle, setup shows `setting_up` with `vault_unavailable` and goes on by
 itself. Older backups stay in the cloud under the computer's old id, and its new
 backups start a new series.
+
+**A computer that shares its entry with another one** (`copied`) gets an entry of
+its own with the same call, `engram.backup_join {requestKey}`, without `computer`.
+Only an app on that computer can start it; an app that is paired from elsewhere
+gets `caller_forbidden`. The daemon asks the person there ("Verify it's you")
+while the call is open. Meanwhile setup is `waiting_for_person` with
+`onlyHere: true`, because no other computer and no phone can answer. `waitingFor`
+is missing, and so is `confirmByMs`: the daemon ends the question after a while,
+but doesn't say when. After a yes the call returns with `setting_up`, and the rest
+goes on in the background, also if the app closes.
+
+Without a yes nothing is recorded or changed, and setup is `copied` again with
+`reason`: `declined`, `timed_out`, `cancelled`, `interrupted` (the app closed) or
+`nobody_can_confirm`. The same request key can ask again. For 30 seconds after a
+person's no the daemon asks nothing, and a call returns with `declined` at once.
+After a yes, setup can end in `copied` with `computers_disagree` or `internal`, or
+in `removed` with `interrupted` if another computer removed the shared entry.
+
+The entry that both used stays as it is, with its key and its backups. The other
+computer goes on with it and never shows `copied` because of this: only a
+computer whose backup was refused stops. This one starts a new series.
+
+A conversation that both have stays with the one that has it open in the cloud:
+the other one gets `lease_held_elsewhere`, as for any conversation of another
+computer. The new entry asks by itself only for conversations with something from
+here that isn't uploaded yet, and for any other when somebody writes to it here.
+The conversations that this computer had open under the shared entry are released
+in the same step, so that either computer can go on with them at once.
+
+`copied` means that the newest backup under this computer's entry is one that it
+didn't make. A computer that was put back from its own older copy is in the same
+place, also if no second one exists, and the same call helps it and loses nothing.
+So two computers can show `copied` at the same time, for example a copied one and
+the original after it was put back. Each needs its own press: an entry for one of
+them changes nothing for the other.
 
 The paired-computer share `backup-join` exposes only these operations. They
 require a Connected Devices federated `computer` stamp with origin

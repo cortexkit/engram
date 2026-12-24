@@ -61,6 +61,12 @@ fn retire_ended_approvals(
     Ok(retired)
 }
 
+/// What stays when a new enrollment takes the place of the old one.
+struct Replacing {
+    setup_scope: Option<[u8; 16]>,
+    shared: bool,
+}
+
 /// Public transcript of the current request. Its secrets live in the vault.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingEnrollmentRow {
@@ -136,7 +142,7 @@ impl EngramStore {
     /// and the named local-session exceptions survive; the prefix is not
     /// widened to cover module data.
     pub fn clear_for_unenroll(&self) -> Result<(), EngramStoreError> {
-        self.clear_enrollment(false, None)
+        self.clear_enrollment(None)
     }
 
     /// The same clearing for a computer that takes a new place in the account
@@ -147,18 +153,21 @@ impl EngramStore {
     ///
     /// The conversations go on under the new enrollment. This computer asks for
     /// them by itself, except for those that another computer has taken over.
+    /// If the old identity is `shared`, another computer has the same ones
+    /// open. Then it asks only for those with something that isn't uploaded
+    /// yet, and for any other when somebody writes to it here.
     pub fn clear_for_replacement(
         &self,
         setup_scope: Option<[u8; 16]>,
+        shared: bool,
     ) -> Result<(), EngramStoreError> {
-        self.clear_enrollment(true, setup_scope)
+        self.clear_enrollment(Some(Replacing {
+            setup_scope,
+            shared,
+        }))
     }
 
-    fn clear_enrollment(
-        &self,
-        replacing: bool,
-        setup_scope: Option<[u8; 16]>,
-    ) -> Result<(), EngramStoreError> {
+    fn clear_enrollment(&self, replacing: Option<Replacing>) -> Result<(), EngramStoreError> {
         self.with_session_change(None, |conn| {
             let generation: i64 = conn.query_row(
                 "SELECT enrollment_generation FROM generation_seq_watermark WHERE id=1",
@@ -178,10 +187,14 @@ impl EngramStore {
                     tables.push(row.get::<_, String>(0)?);
                 }
             }
-            if replacing {
+            if let Some(replacing) = &replacing {
                 conn.execute(
-                    "DELETE FROM lease_state WHERE loss_cause IS 'foreign_holder'",
-                    [],
+                    "DELETE FROM lease_state WHERE loss_cause IS 'foreign_holder' OR (?1 AND
+                         COALESCE((SELECT MAX(w.seq) FROM session_wal_records w
+                             WHERE w.session_ref=lease_state.session_ref),0)
+                         <= COALESCE((SELECT u.uploaded_through FROM writer_upload_watermarks u
+                             WHERE u.session_ref=lease_state.session_ref),0))",
+                    [replacing.shared],
                 )?;
             }
             hub_cuts::preserve_local_session_state(conn)?;
@@ -194,12 +207,12 @@ impl EngramStore {
                 {
                     continue;
                 }
-                match table.as_str() {
-                    "request_keys" if replacing => conn.execute(
+                match (table.as_str(), &replacing) {
+                    ("request_keys", Some(replacing)) => conn.execute(
                         "DELETE FROM request_keys WHERE account_id IS NOT ?1",
-                        params![setup_scope],
+                        params![replacing.setup_scope],
                     )?,
-                    "pending_recovery_confirm" if replacing => conn.execute(
+                    ("pending_recovery_confirm", Some(_)) => conn.execute(
                         "DELETE FROM pending_recovery_confirm
                          WHERE reset_record IS NULL AND rekey_record IS NULL",
                         [],
@@ -673,6 +686,27 @@ impl EngramStore {
         Ok(())
     }
 
+    /// The approval of this request that is signed already, if there is one.
+    pub fn enrollment_intent_for_request(
+        &self,
+        request_digest: [u8; 32],
+    ) -> Result<Option<EnrollmentIntentRow>, EngramStoreError> {
+        let id = self
+            .inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT challenge_id FROM enrollment_intents
+                     WHERE request_digest=?1 ORDER BY created_at DESC LIMIT 1",
+                    params![request_digest],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+            })?
+            .map(|id| fixed_bytes(id, "intent challenge id"))
+            .transpose()?;
+        id.map_or(Ok(None), |id| self.enrollment_intent(id))
+    }
+
     pub fn enrollment_intent(
         &self,
         challenge_id: [u8; 32],
@@ -865,37 +899,38 @@ mod replacement_tests {
 
     #[test]
     fn a_replacement_leaves_conversations_to_the_computer_that_has_them() {
-        let (directory, store) = filled(None);
-        let own = [
-            conversation(&store, 1, true, false),
-            conversation(&store, 2, false, false),
-        ];
-        let taken = conversation(&store, 3, false, true);
-        store.clear_for_replacement(None).unwrap();
-        // A crash repeats the step.
-        store.clear_for_replacement(None).unwrap();
-        assert_eq!(store.locally_held_containers().unwrap(), own);
-        assert!(store.lease_states().unwrap().is_empty());
-        assert_eq!(store.session_wal_watermark(taken).unwrap(), 1, "it stays");
-        drop(store);
-        std::fs::remove_dir_all(directory).unwrap();
+        for (shared, expected) in [(false, vec![1, 2]), (true, vec![2])] {
+            let (directory, store) = filled(None);
+            conversation(&store, 1, true, false);
+            conversation(&store, 2, false, false);
+            let taken = conversation(&store, 3, false, true);
+            store.clear_for_replacement(None, shared).unwrap();
+            // A crash repeats the step.
+            store.clear_for_replacement(None, shared).unwrap();
+            let expected: Vec<_> = expected.into_iter().map(|id| [id; 16]).collect();
+            assert_eq!(store.locally_held_containers().unwrap(), expected);
+            assert!(store.lease_states().unwrap().is_empty());
+            assert_eq!(store.session_wal_watermark(taken).unwrap(), 1, "it stays");
+            drop(store);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     #[test]
     fn a_replacement_keeps_only_what_is_about_the_replacement_itself() {
         let (directory, store) = filled(Some(vec![7]));
-        store.clear_for_replacement(Some(SETUP)).unwrap();
+        store.clear_for_replacement(Some(SETUP), false).unwrap();
         assert_eq!(requests(&store), [false, true], "the attempt goes on");
         assert!(store.pending_recovery_confirm().unwrap().is_some());
         assert_eq!(store.backup_join_consent_cursor().unwrap(), 0);
         // A crash repeats the step.
-        store.clear_for_replacement(Some(SETUP)).unwrap();
+        store.clear_for_replacement(Some(SETUP), false).unwrap();
         assert_eq!(requests(&store), [false, true]);
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
 
         let (directory, store) = filled(None);
-        store.clear_for_replacement(None).unwrap();
+        store.clear_for_replacement(None, false).unwrap();
         assert_eq!(requests(&store), [false, false]);
         assert!(store.pending_recovery_confirm().unwrap().is_none());
         drop(store);

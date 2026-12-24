@@ -230,6 +230,19 @@ pub(crate) fn management_bind_frame(
     )
 }
 
+/// Let the last upload of this computer have found the backup of another one
+/// that uses the same entry.
+pub(crate) fn stop_as_a_copy(state: &EngramState) {
+    state.health_cache.write().unwrap().last_publish_failure = Some(health::PublishFailure {
+        generation_seq: 1,
+        code: "publish_cloud_equivocation_detected".into(),
+        at: 1_790_000_000,
+        used_bytes: None,
+        quota_bytes: None,
+        ready_at_ms: None,
+    });
+}
+
 pub(crate) fn desktop_management_bind_frame() -> Frame {
     desktop_management_bind_frame_at(9, 3)
 }

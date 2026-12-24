@@ -204,6 +204,34 @@ pub(crate) fn account_id_from_jwt_sub(jwt: &str) -> Result<[u8; 16], (String, St
     ))
 }
 
+/// Who takes part in adding a computer to the account.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joining {
+    /// Operators carry the messages between two computers.
+    Operator,
+    /// An app on the new computer asked another one.
+    App,
+    /// A computer that shares its entry adds itself.
+    Own,
+}
+
+impl Joining {
+    fn open<'a>(
+        self,
+        state: &EngramState,
+        guard: &'a keystore::ceremony::CeremonyGuard,
+        store: &engram_store::EngramStore,
+        kf: &keystore::KeystoreFile,
+        params: &serde_json::Value,
+    ) -> Result<keystore::ceremony::Ceremonies<'a>, (String, String)> {
+        match self {
+            Self::Operator => ceremony::open(state, guard, store, kf, params),
+            // These run as part of the backup setup that keeps operators out.
+            Self::App | Self::Own => ceremony::open_shared(state, guard, store, kf, params),
+        }
+    }
+}
+
 impl EngramState {
     /// `engram.enroll` — the genesis ceremony, local half (see
     /// `ARCHITECTURE.md` "Lifecycle, enrollment, recovery"): mint the
@@ -441,20 +469,20 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.enroll_request_inner(params, false)
+        self.enroll_request_for(params, Joining::Operator)
     }
 
     pub(crate) fn enroll_join_request(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.enroll_request_inner(params, true)
+        self.enroll_request_for(params, Joining::App)
     }
 
-    fn enroll_request_inner(
+    fn enroll_request_for(
         &self,
         params: &serde_json::Value,
-        app_join: bool,
+        joining: Joining,
     ) -> Result<serde_json::Value, (String, String)> {
         let guard = ceremony_lock();
         let store = self
@@ -465,11 +493,7 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let mut ceremonies = if app_join {
-            ceremony::open_shared(self, &guard, store, kf, params)?
-        } else {
-            ceremony::open(self, &guard, store, kf, params)?
-        };
+        let mut ceremonies = joining.open(self, &guard, store, kf, params)?;
         // A computer that fell out asks like a new one. Nothing here changes
         // until the answer proves that its place is gone.
         let asked_before = store
@@ -478,7 +502,11 @@ impl EngramState {
             .is_some_and(|row| {
                 Some(row.account_id) == params["accountId"].as_str().and_then(hex_to_16)
             });
-        let may_ask = app_join && (asked_before || self.fell_out().is_some());
+        let may_ask = match joining {
+            Joining::Operator => false,
+            Joining::App => asked_before || self.fell_out().is_some(),
+            Joining::Own => true,
+        };
         if !may_ask && self.enrollment_checked()?.is_some() {
             return Err((
                 "already_enrolled".into(),
@@ -549,6 +577,14 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.enroll_challenge_for(params, Joining::Operator)
+    }
+
+    fn enroll_challenge_for(
+        &self,
+        params: &serde_json::Value,
+        joining: Joining,
+    ) -> Result<serde_json::Value, (String, String)> {
         let guard = ceremony_lock();
         let store = self
             .store
@@ -558,7 +594,7 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let mut ceremonies = ceremony::open(self, &guard, store, kf, params)?;
+        let mut ceremonies = joining.open(self, &guard, store, kf, params)?;
         let ks = self.enrollment_checked()?.ok_or((
             "not_enrolled".into(),
             "an enrolled device must issue the enrollment challenge".into(),
@@ -649,6 +685,14 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.enroll_approve_for(params, Joining::Operator)
+    }
+
+    fn enroll_approve_for(
+        &self,
+        params: &serde_json::Value,
+        joining: Joining,
+    ) -> Result<serde_json::Value, (String, String)> {
         let guard = ceremony_lock();
         let store = self
             .store
@@ -658,7 +702,7 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let mut ceremonies = ceremony::open(self, &guard, store, kf, params)?;
+        let mut ceremonies = joining.open(self, &guard, store, kf, params)?;
         if params["confirm"].as_bool() != Some(true) {
             return Err((
                 "confirmation_required".into(),
@@ -873,7 +917,11 @@ impl EngramState {
                     "the verified chain does not contain the previously observed ROSTER_ADD".into(),
                 ));
             }
-            let expired = ceremony::approval_now_ms() / 1_000 >= intent.expires_at;
+            // A yes to another computer holds for a short time. A computer that
+            // adds itself only repeats what its own person agreed to, and has
+            // nobody else to ask for a new approval.
+            let expired =
+                joining != Joining::Own && ceremony::approval_now_ms() / 1_000 >= intent.expires_at;
             if placement == IntentPlacement::Displaced {
                 ceremony::retire_approval(store, &mut ceremonies, challenge_id)?;
                 if !expired {
@@ -951,20 +999,20 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.enroll_complete_inner(params, false)
+        self.enroll_complete_for(params, Joining::Operator)
     }
 
     pub(crate) fn enroll_join_complete(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.enroll_complete_inner(params, true)
+        self.enroll_complete_for(params, Joining::App)
     }
 
-    fn enroll_complete_inner(
+    fn enroll_complete_for(
         &self,
         params: &serde_json::Value,
-        app_join: bool,
+        joining: Joining,
     ) -> Result<serde_json::Value, (String, String)> {
         let guard = ceremony_lock();
         let already_enrolled = || {
@@ -983,12 +1031,8 @@ impl EngramState {
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
         // Opening the map sweeps a requester left behind after its row was
         // deleted, before returning already_enrolled for a finished promotion.
-        let mut ceremonies = if app_join {
-            ceremony::open_shared(self, &guard, store, kf, params)?
-        } else {
-            ceremony::open(self, &guard, store, kf, params)?
-        };
-        let (installed, lost) = self.installed_or_lost(app_join)?;
+        let mut ceremonies = joining.open(self, &guard, store, kf, params)?;
+        let (installed, lost) = self.installed_or_lost(joining == Joining::App)?;
         let Some(pending) = store.pending_enrollment().map_err(store_error)? else {
             return Err(if installed.is_some() || lost.is_some() {
                 already_enrolled()
@@ -1013,10 +1057,12 @@ impl EngramState {
             .map_err(ceremony_failure)?;
         let (installed, replaced) = match installed {
             Some(ks) if ks.device_seed != *secrets.device_seed => {
-                if !app_join {
-                    return Err(already_enrolled());
-                }
-                (None, Some(replace::Replaced::if_removed(&ks)))
+                let replaced = match joining {
+                    Joining::Operator => return Err(already_enrolled()),
+                    Joining::App => replace::Replaced::if_removed(&ks),
+                    Joining::Own => replace::Replaced::shared(&ks),
+                };
+                (None, Some(replaced))
             }
             installed => (installed, lost),
         };
@@ -1274,8 +1320,11 @@ impl EngramState {
         if let Some(old) = &replaced {
             // The cloud's history may have grown since the answer was sealed.
             old.check(&cloud_chain, &cloud_roster)?;
-            if let Some(key) = old.entry(&cloud_roster) {
+            if let Some(key) = old.leftover(&cloud_roster) {
                 ks.note_old_entry(key);
+            }
+            if old.is_shared() {
+                ks.note_shared_identity();
             }
             self.replace_enrollment(&guard, &mut ceremonies, &ks)?;
             // Not among the steps that survive a crash: like after a recovery,

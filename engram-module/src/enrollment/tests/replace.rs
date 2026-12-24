@@ -1,7 +1,8 @@
 //! A computer that fell out of the backup gets a new place in it, and only then.
 
-use super::household::{pseudonym, Home, Household, ACCOUNT};
+use super::household::{addition, pseudonym, Home, Household, ACCOUNT};
 use crate::cloud::CloudError;
+use crate::enrollment::ceremony::APPROVAL_CLOCK;
 use crate::enrollment::key_refresh::HISTORY_MISMATCH;
 use crate::enrollment::replace::{self, FellOut, Replaced};
 use crate::enrollment::revoke::{take_off_list, KEYS_STAY, ORDINARY_CONTROL_LIMIT};
@@ -94,6 +95,9 @@ fn remembers(home: &Home) -> bool {
 struct Before {
     state_file: Vec<u8>,
     keys: Option<(u64, Vec<u8>)>,
+    /// The attempt itself adds an entry to the history that this computer
+    /// follows, so its state file may name a newer head.
+    history_grows: bool,
 }
 
 impl Before {
@@ -101,18 +105,37 @@ impl Before {
         Self {
             state_file: home.state_file(),
             keys: home.file().test_vault().item("keys"),
+            history_grows: false,
         }
     }
 
+    fn assert_same_state(&self, state_file: &[u8], what: &str) {
+        if !self.history_grows {
+            return assert_eq!(state_file, self.state_file, "{what}");
+        }
+        let without_history = |bytes: &[u8]| {
+            let mut state: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            for field in ["control_head", "control_seq", "roster_devices"] {
+                state.as_object_mut().unwrap().remove(field).unwrap();
+            }
+            state
+        };
+        assert_eq!(
+            without_history(state_file),
+            without_history(&self.state_file),
+            "{what}"
+        );
+    }
+
     fn assert_unchanged(&self, home: &Home, what: &str) {
-        assert_eq!(home.state_file(), self.state_file, "{what}");
+        self.assert_same_state(&home.state_file(), what);
         assert_eq!(home.file().test_vault().item("keys"), self.keys, "{what}");
         assert!(!home.file().replacement_pending().unwrap(), "{what}");
         assert!(remembers(home), "{what}");
     }
 }
 
-fn assert_new_place(home: &Household, old: &keystore::Keystore, old_file: &[u8], what: &str) {
+fn assert_new_place(home: &Household, old: &keystore::Keystore, before: &Before, what: &str) {
     let b = &home.b;
     b.file().forget_cached_keys();
     let now = b.load();
@@ -122,7 +145,7 @@ fn assert_new_place(home: &Household, old: &keystore::Keystore, old_file: &[u8],
     assert!(!b.file().replacement_pending().unwrap(), "{what}");
     assert!(!remembers(b), "the old identity's records are gone: {what}");
     let aside = b.directory.path().join("keystore.replaced.json");
-    assert_eq!(std::fs::read(aside).unwrap(), old_file, "{what}");
+    before.assert_same_state(&std::fs::read(aside).unwrap(), what);
     assert_eq!(b.state.fell_out(), None, "{what}");
     b.state.reconcile_ceremony_vault().unwrap();
     assert!(
@@ -147,18 +170,18 @@ fn a_removed_computer_gets_a_new_place_and_no_other_key_changes() {
     home.b.state.refresh_health_cache();
     let health = || home.b.state.health_report().1;
     assert!(health().contains("This computer was removed from your backups."));
-    let (old, old_file) = (home.b.load(), home.b.state_file());
+    let (old, before) = (home.b.load(), Before::of(&home.b));
     let staged = home.b.directory.path().join("staging").join("one");
     std::fs::create_dir_all(&staged).unwrap();
     let blobs = let_in(&home.a, &ask(&home.b).unwrap());
-    assert_eq!(home.b.state_file(), old_file, "asking changes nothing");
+    before.assert_unchanged(&home.b, "asking");
     let epochs = home.a.load().bmks.len();
 
     let reply = home.b.state.enroll_join_complete(&blobs).unwrap();
 
     assert_eq!(reply["enrolled"], true, "{reply}");
     assert!(!health().contains("removed"), "{}", health());
-    assert_new_place(&home, &old, &old_file, "removed");
+    assert_new_place(&home, &old, &before, "removed");
     assert!(!staged.exists(), "a staged backup of the old identity");
     assert_eq!(home.b.load().old_entry(), None, "it was off the list");
     assert_eq!(home.a.load().bmks.len(), epochs);
@@ -247,7 +270,7 @@ fn a_vault_that_did_not_keep_the_new_keys_replaces_nothing() {
 
     vault.state().loses_puts_of = None;
     assert!(home.b.state.resume_replacement().unwrap());
-    assert_new_place(&home, &old, &before.state_file, "the vault keeps them now");
+    assert_new_place(&home, &old, &before, "the vault keeps them now");
 }
 
 #[test]
@@ -306,7 +329,7 @@ fn a_locked_silent_or_starting_vault_has_lost_nothing() {
 fn a_computer_that_lost_its_keys_takes_its_old_entry_off_and_no_key_changes() {
     let _slot = kdf();
     let home = Household::new();
-    let (old, old_file) = (home.b.load(), home.b.state_file());
+    let (old, before) = (home.b.load(), Before::of(&home.b));
     let old_key = home.b.signer().verifying_key().to_bytes();
     home.b.file().lose_keys_for_test();
     let blobs = let_in(&home.a, &ask(&home.b).unwrap());
@@ -314,7 +337,7 @@ fn a_computer_that_lost_its_keys_takes_its_old_entry_off_and_no_key_changes() {
     // The cloud can't take the removal now, so it stays noted.
     home.cloud.state.lock().unwrap().refuse_append = true;
     home.b.state.enroll_join_complete(&blobs).unwrap();
-    assert_new_place(&home, &old, &old_file, "lost");
+    assert_new_place(&home, &old, &before, "lost");
     assert_eq!(home.b.load().old_entry(), Some(old_key));
     home.b.state.take_old_entry_off().unwrap_err();
     assert_eq!(home.b.load().old_entry(), Some(old_key));
@@ -433,7 +456,7 @@ fn a_crash_after_any_step_of_a_join_ends_in_the_old_setup_or_in_the_new_one() {
                 home.b.state.enroll_join_complete(&blobs).unwrap();
             }
 
-            assert_new_place(&home, &old, &before.state_file, &what);
+            assert_new_place(&home, &old, &before, &what);
             home.b.state.take_old_entry_off().unwrap();
             assert_eq!(home.b.load().old_entry(), None, "{what}");
             let roster = control::verify_chain(&home.chain()).unwrap();
@@ -490,6 +513,96 @@ fn the_recovery_key_replaces_lost_keys_and_survives_a_crash_after_any_step() {
             let key = other.verifying_key().to_bytes();
             assert!(roster.devices.contains_key(&key), "{what}");
         }
+    }
+}
+
+/// B stopped, because another computer uses its entry. B gets one of its own.
+#[test]
+fn a_copied_computer_gets_an_entry_beside_the_shared_one_in_steps_that_survive_a_crash() {
+    let _slot = kdf();
+    for step in std::iter::once(None).chain(STEPS.map(Some)) {
+        let what = format!("copied, {step:?}");
+        let mut home = Household::new();
+        remember_something(&home.b);
+        crate::test_support::stop_as_a_copy(&home.b.state);
+        assert_eq!(home.b.state.fell_out(), Some(FellOut::Copied));
+        let original = home.copy_of_b();
+        let old = home.b.load();
+        let shared = home.b.signer().verifying_key().to_bytes();
+        let before = Before {
+            history_grows: true,
+            ..Before::of(&home.b)
+        };
+        let chain = home.chain();
+
+        if let Some(step) = step {
+            crash_at(step);
+            home.b.state.make_own_entry().unwrap_err();
+            crash_and_restart(&mut home, step, &before, &what);
+        }
+        if matches!(step, None | Some(CrashPoint::ReplacementKeys)) {
+            home.b.state.make_own_entry().unwrap();
+        }
+
+        assert_new_place(&home, &old, &before, &what);
+        assert_eq!(home.b.load().old_entry(), None, "the entry stays: {what}");
+        home.b.state.take_old_entry_off().unwrap();
+        // One entry more, which the shared key signed, and nothing else.
+        let now = home.chain();
+        assert_eq!(now[..chain.len()], chain[..], "{what}");
+        assert_eq!(now.len(), chain.len() + 1, "{what}");
+        assert_eq!(now.last().unwrap().signer_pubkey, shared, "{what}");
+        let roster = control::verify_chain(&now).unwrap();
+        assert_eq!(roster.key_epoch, 0, "{what}");
+        assert_eq!(
+            roster.devices.get(&shared),
+            Some(&old.device_pseudonym),
+            "{what}"
+        );
+
+        // The other computer goes on as before.
+        original.state.check_membership();
+        assert_eq!(original.state.fell_out(), None, "{what}");
+        assert!(!original.state.lacks_backup_keys(), "{what}");
+        let other = original.load();
+        assert_eq!(other.device_seed, old.device_seed, "{what}");
+        assert_eq!(other.bmks, old.bmks, "{what}");
+        assert_eq!(other.control_seq, chain.len() as u64, "{what}");
+    }
+}
+
+/// The new entry is signed, but it isn't in the history yet when the
+/// connection breaks. Nobody is asked again.
+#[test]
+fn a_signed_entry_of_its_own_gets_into_the_history_later() {
+    let _slot = kdf();
+    for overtaken in [false, true] {
+        let home = Household::new();
+        crate::test_support::stop_as_a_copy(&home.b.state);
+        let shared = home.b.load().device_pseudonym;
+        home.cloud.state.lock().unwrap().refuse_append = true;
+        home.b.state.make_own_entry().unwrap_err();
+        home.cloud.state.lock().unwrap().refuse_append = false;
+        let chain = home.chain();
+        if overtaken {
+            // Another change took its place in the history. A second computer
+            // that shares the entry can do that, too, at the same moment.
+            let another = ed25519_dalek::SigningKey::from_bytes(&[0x74; 32]);
+            home.append(&home.b.signer(), addition(&another));
+            let (code, _) = home.b.state.make_own_entry().unwrap_err();
+            assert!(!crate::backup_join::is_permanent(&code), "{code}");
+            assert_eq!(home.b.load().device_pseudonym, shared);
+            home.b.state.make_own_entry().unwrap();
+        } else {
+            let tomorrow = (now_micros() / 1_000) as i64 + 24 * 60 * 60 * 1_000;
+            APPROVAL_CLOCK.with_borrow_mut(|clock| *clock = Some(Box::new(move || tomorrow)));
+            let made = home.b.state.make_own_entry();
+            APPROVAL_CLOCK.with_borrow_mut(|clock| *clock = None);
+            made.unwrap();
+        }
+        assert_ne!(home.b.load().device_pseudonym, shared);
+        let grown = home.chain().len() - chain.len();
+        assert_eq!(grown, 1 + usize::from(overtaken), "one entry of its own");
     }
 }
 

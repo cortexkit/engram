@@ -143,6 +143,7 @@ pub(super) fn way_back(state: &EngramState) -> Option<Setup> {
             alone,
             ..Setup::new(State::KeysLost)
         },
+        FellOut::Copied => Setup::new(State::Copied),
     })
 }
 
@@ -185,6 +186,9 @@ pub(crate) async fn handle(state: &Arc<EngramState>, method: &str, params: Value
             return super::join::cancel_installing(state, key.as_deref());
         }
         let _admission = state.backup_setup.admission.lock().await;
+        if let Some(setup) = state.backup_setup.cancel_question(key.as_deref()) {
+            return Ok(reply(setup));
+        }
         if state.backup_setup.joining() {
             return super::join::cancel(state, key.as_deref()).await;
         }

@@ -3,7 +3,7 @@ mod consent;
 mod incoming;
 pub(crate) mod ports;
 
-pub(crate) use ceremony::scrub_reply;
+pub(crate) use ceremony::{is_permanent, scrub_reply};
 pub(crate) use incoming::{handle, run, IncomingCoordinator};
 
 use engram_core::wire_hex;

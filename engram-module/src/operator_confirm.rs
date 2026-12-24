@@ -11,6 +11,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{control_flags, ModuleError};
 
+/// The daemon didn't answer at all.
+pub(crate) const TIMED_OUT: &str = "confirmation_timeout";
+
 pub(crate) const REFUSAL_MESSAGE: &str = "operator confirmation refused this operation";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,7 +32,12 @@ impl Refusal {
         }
     }
 
-    fn from_daemon(error: ErrorBody) -> Self {
+    /// Why the daemon refused, in its own words.
+    pub(crate) fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    pub(crate) fn from_daemon(error: ErrorBody) -> Self {
         let code = match error.code.as_str() {
             "operator_declined" => "operator_declined",
             "operator_summary_invalid"
@@ -189,7 +197,7 @@ impl Connection {
         guard.sent = true;
         let reply = tokio::time::timeout_at(deadline, receiver)
             .await
-            .map_err(|_| unavailable("confirmation_timeout"))?
+            .map_err(|_| unavailable(TIMED_OUT))?
             .map_err(|_| unavailable("connection_closed"))?;
         guard.terminal = true;
         match reply.header.ty {

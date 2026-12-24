@@ -806,7 +806,7 @@ fn expect_control_response(
     }
 }
 
-async fn catalog_list(stream: &mut TcpStream, corr: u64) -> Vec<Value> {
+pub(crate) async fn catalog_list(stream: &mut TcpStream, corr: u64) -> Vec<Value> {
     let frame = control_rpc(stream, corr, serde_json::json!({ "op": "catalog.list" })).await;
     let value = expect_control_response(stream, &frame, "catalog.list", String::new);
     value["modules"].as_array().cloned().unwrap_or_default()
