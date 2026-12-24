@@ -104,9 +104,11 @@ fn cloud_https_only_accepts_a_valid_name_and_date_from_a_trusted_authority() {
                 "--exact",
                 "cloud::http::tls_tests::cloud_https_child",
             ])
+            .env_clear()
+            // Windows opens no socket without its own folder.
+            .envs(std::env::var_os("SystemRoot").map(|folder| ("SystemRoot", folder)))
             .env("ENGRAM_TEST_HTTPS_SCENARIO", scenario)
             .env("SSL_CERT_FILE", roots)
-            .env_remove("SSL_CERT_DIR")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
