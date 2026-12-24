@@ -178,7 +178,7 @@ impl Rig {
             id,
         } = self;
         drop(state);
-        session::device_lease::removal::forget_answers();
+        session::device_lease::worker_features::forget_answers();
         change(&path);
         let (path, state) = ceremony_test_state_at(path);
         state.settings.test_cloud_url(&proxy.url());
@@ -907,7 +907,7 @@ fn a_worker_that_learns_the_operation_removes_what_it_only_released_real_worker(
     assert!(quiet.is_empty(), "{quiet:?}");
 
     // Still the old Worker when its answer expires: one question, no change.
-    session::device_lease::removal::forget_answers();
+    session::device_lease::worker_features::forget_answers();
     let asked = rig.requests(|| {
         tick();
         tick();
@@ -916,7 +916,7 @@ fn a_worker_that_learns_the_operation_removes_what_it_only_released_real_worker(
     assert_eq!(rig.lease(), Some(engram_store::LeaseState::Inactive));
 
     rig.proxy.set_fault(None);
-    session::device_lease::removal::forget_answers();
+    session::device_lease::worker_features::forget_answers();
     tick();
     assert_eq!(rig.container(), None);
     assert_eq!(rig.lease(), None);

@@ -17,7 +17,9 @@ use engram_core::cloud::v3::{
     session::{Container, Head, Hex, SessionReply, SessionRequest, Uploaded},
 };
 
+pub(crate) mod moved;
 pub(crate) mod removal;
+pub(crate) mod worker_features;
 
 type Key = (String, [u8; 16], [u8; 16], [u8; 16]);
 type Registry = HashMap<Key, Arc<Mutex<DeviceLease>>>;
@@ -835,7 +837,14 @@ impl DeviceLease {
                 if mode == BindMode::Ordinary && body.contains("taken_over") =>
             {
                 // A non-forced take is admitted only once the previous device's
-                // lease expires. The caller still runs TakeoverVerify afterwards.
+                // lease expires. The previous device can also have released the
+                // container, or said that it gave the conversation away, since
+                // the read above; both raise the generation. The caller still
+                // runs TakeoverVerify afterwards.
+                let current = read(target, account, session)?.1;
+                let (seq, generation) = current
+                    .as_ref()
+                    .map_or((head.seq, generation), |c| (c.head.seq, c.bind_gen));
                 send(
                     target,
                     account,
@@ -843,7 +852,7 @@ impl DeviceLease {
                         session_ref: Hex(session),
                         term: self.term,
                         instance_id: Hex(instance_id()),
-                        expected_seq: head.seq,
+                        expected_seq: seq,
                         expected_bind_gen: generation,
                         force: false,
                     },
@@ -988,12 +997,21 @@ pub(crate) fn read(
     account: [u8; 16],
     session: [u8; 16],
 ) -> Result<(u64, Option<Container>), CloudError> {
+    read_as(target, account, session, false)
+}
+
+fn read_as(
+    target: &CloudTarget,
+    account: [u8; 16],
+    session: [u8; 16],
+    with_moved: bool,
+) -> Result<(u64, Option<Container>), CloudError> {
     match send(
         target,
         account,
         SessionRequest::ContainerRead {
             session_ref: Hex(session),
-            with_moved: false,
+            with_moved,
         },
     )? {
         SessionReply::ContainerRead {
@@ -1001,94 +1019,6 @@ pub(crate) fn read(
             container,
         } => Ok((now_do_ms, container)),
         _ => Err(invalid("unexpected container read reply")),
-    }
-}
-
-pub(crate) enum ObservedRelease {
-    CurrentTermOnly,
-    RebindOlderTerm,
-}
-
-/// Release an observed own binding after the caller has fenced local writes.
-/// A repair may rebind at the current term, but must use the observed head and
-/// generation and must not grant local write admission to the handed-off session.
-pub(crate) fn release_observed(
-    target: &CloudTarget,
-    account: [u8; 16],
-    device: [u8; 16],
-    session: [u8; 16],
-    binding: &Container,
-    reason: &str,
-    mode: ObservedRelease,
-) -> Result<(), CloudError> {
-    if binding.holder_device.0 != device || binding.released || !binding.holder_lease_unexpired {
-        return Err(invalid("release requires a live own container binding"));
-    }
-    if binding.handoff_to.is_some() {
-        return Err(invalid("container already has a cloud handoff recipient"));
-    }
-    let runtime = runtime(target, account, device);
-    let mut lease = runtime
-        .lock()
-        .map_err(|_| invalid("device lease state unavailable"))?;
-    lease.acquire(target, account)?;
-    lease.renew(target, account)?;
-    let (term, instance) = lease.writer()?;
-    let bind_gen = if binding.holder_term == term {
-        binding.bind_gen
-    } else if binding.holder_term < term && matches!(mode, ObservedRelease::RebindOlderTerm) {
-        // The transport retries a lost reply with the same term, instance,
-        // expected head and generation. Do not refresh those values mid-attempt
-        // or fall back to ContainerTake, which can transfer another device's bind.
-        match send(
-            target,
-            account,
-            SessionRequest::ContainerBind {
-                session_ref: Hex(session),
-                term,
-                instance_id: Hex(instance),
-                expected_head: binding.head.clone(),
-                expected_bind_gen: binding.bind_gen,
-            },
-        )? {
-            SessionReply::ContainerBound { bind_gen, .. } => bind_gen,
-            _ => return Err(invalid("unexpected rebind reply")),
-        }
-    } else {
-        return Err(invalid(
-            "release requires a binding at the current device term",
-        ));
-    };
-    if lease.bind_generation(session) == Some(bind_gen) {
-        // A lost success reply must not leave a cached admission grant open.
-        lease.invalidate(session);
-        lease.receipts.clear_session(session);
-        lease.clear_upload_metadata(session);
-    }
-    drop(lease);
-    match send(
-        target,
-        account,
-        SessionRequest::ContainerRelease {
-            session_ref: Hex(session),
-            term,
-            instance_id: Hex(instance),
-            expected_seq: binding.head.seq,
-            expected_bind_gen: bind_gen,
-            moved: false,
-        },
-    )? {
-        SessionReply::ContainerReleased { bind_gen, .. } => {
-            tracing::debug!(
-                session = %crate::hex16(&session),
-                detail = reason,
-                term,
-                bind_gen,
-                "gave up this computer's hold on a session in the cloud"
-            );
-            Ok(())
-        }
-        _ => Err(invalid("unexpected container release reply")),
     }
 }
 

@@ -17,7 +17,7 @@ const PER_TICK: u32 = 4;
 /// six hours. Nobody waits for the result, but it must not be given up either.
 fn retry_delay_ms(failures: u32) -> u64 {
     let first = SESSION_WRITER_INTERVAL.as_millis() as u64;
-    let last = device_lease::removal::UNSUPPORTED_RECHECK.as_millis() as u64;
+    let last = device_lease::worker_features::UNSUPPORTED_RECHECK.as_millis() as u64;
     first
         .saturating_mul(2u64.saturating_pow(failures))
         .min(last)
@@ -233,7 +233,9 @@ impl EngramState {
             }
             Ok(Removal::Unsupported) => store.retry_container_removal(
                 session,
-                now.saturating_add(device_lease::removal::UNSUPPORTED_RECHECK.as_millis() as u64),
+                now.saturating_add(
+                    device_lease::worker_features::UNSUPPORTED_RECHECK.as_millis() as u64,
+                ),
             ),
             Err(error) => {
                 static LIMIT: LogLimit = LogLimit::new();
@@ -279,7 +281,7 @@ impl EngramState {
                 store.retry_container_removal(
                     session,
                     session_recovery_now_ms().saturating_add(
-                        device_lease::removal::UNSUPPORTED_RECHECK.as_millis() as u64,
+                        device_lease::worker_features::UNSUPPORTED_RECHECK.as_millis() as u64,
                     ),
                 )
             } else {

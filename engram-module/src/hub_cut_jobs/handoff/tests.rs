@@ -419,6 +419,7 @@ fn handoff_releases_with_the_current_writer_and_rereads_after_a_fence_refusal() 
         target,
         account: ks.account_id,
         device: ks.device_pseudonym,
+        pending: || true,
     };
     let step = HubHandoffStep {
         cut_id: ID,
@@ -495,8 +496,17 @@ fn hub_handoff_acquires_device_writer_before_releasing_real_worker() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// A Worker from before a container could be marked as moved.
+fn older_worker() -> engram_worker_harness::proxy::FaultRule {
+    Box::new(|request| {
+        let body = request.json_body.as_ref()?;
+        (body["with_moved"] == true || body["moved"] == true)
+            .then_some(engram_worker_harness::proxy::ProxyFault::UnknownMember)
+    })
+}
+
 #[test]
-fn hub_handoff_leaves_older_term_for_scheduler_repair_real_worker() {
+fn with_an_older_worker_the_scheduler_repairs_a_binding_at_an_older_term_real_worker() {
     use crate::{cloud, session_wall_now_ms, test_support::*, SessionWriterScheduler};
     use engram_store::LeaseLossCause;
 
@@ -543,6 +553,7 @@ fn hub_handoff_leaves_older_term_for_scheduler_repair_real_worker() {
         Some(LeaseLossCause::Expired)
     );
     let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
+    proxy.set_fault(Some(older_worker()));
     source.settings.test_cloud_url(&proxy.url());
     let observed = CloudTarget::new(proxy.url(), target.jwt.clone(), None);
     observed.ensure_worker_token(&ks).unwrap();
@@ -569,7 +580,7 @@ fn hub_handoff_leaves_older_term_for_scheduler_repair_real_worker() {
         .collect();
     assert_eq!(
         operations,
-        ["v3.container_read"],
+        ["v3.container_read", "v3.container_read"],
         "Hub must not rebind or release a container at an older term"
     );
     assert_eq!(
@@ -585,8 +596,335 @@ fn hub_handoff_leaves_older_term_for_scheduler_repair_real_worker() {
     assert_eq!(after_repair.holder_term, term);
     assert_eq!(after_repair.bind_gen, before.bind_gen + 2);
     assert!(after_repair.released);
+    let marked = device_lease::moved::read_with_moved(&target, ks.account_id, SESSION);
+    assert_eq!(marked.unwrap().unwrap().moved, Some(false));
+    device_lease::worker_features::forget_answers();
     drop(source);
     std::fs::remove_dir_all(path).unwrap();
     device_lease::TEST_INSTANCE_ID.set(None);
     cloud::SESSION_TEST_NOW_MS.set(None);
+}
+
+/// How the cloud finds the container when the conversation moves away.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Holding {
+    Bound,
+    /// The conversation was quiet for half an hour.
+    IdleReleased,
+    /// The computer slept, or its daemon was started again since.
+    Lapsed,
+}
+
+struct Moving {
+    worker: engram_worker_harness::WorkerHarness,
+    proxy: engram_worker_harness::proxy::RecordingProxy,
+    path: std::path::PathBuf,
+    state: EngramState,
+    target: CloudTarget,
+}
+
+impl Moving {
+    /// A conversation with its latch set, so that the hub handed it over.
+    fn new(holding: Holding) -> Option<Self> {
+        use crate::{cloud, session_wall_now_ms, test_support::*};
+        device_lease::worker_features::forget_answers();
+        let (worker, path, state, direct, _) = session_fix_worker(SESSION)?;
+        let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
+        state.settings.test_cloud_url(&proxy.url());
+        let target = CloudTarget::new(proxy.url(), direct.jwt.clone(), None);
+        let started = session_wall_now_ms();
+        cloud::SESSION_TEST_NOW_MS.set(Some(started));
+        session_fix_acquire(&state, &target, SESSION);
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        seal(&state, ID, &[append(store, A, b"prefix")]).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Driver::default().tick(store, &FixtureHub::default()))
+            .unwrap();
+        match holding {
+            Holding::Bound => {}
+            Holding::IdleReleased => {
+                let mut row = store.get_lease_state(SESSION).unwrap().unwrap();
+                device_lease::runtime(&target, ks.account_id, ks.device_pseudonym)
+                    .lock()
+                    .unwrap()
+                    .release(&target, ks.account_id, SESSION, 1, Some(1))
+                    .unwrap();
+                row.state = LeaseState::Inactive;
+                store.put_lease_state(&row).unwrap();
+            }
+            Holding::Lapsed => {
+                let row = store.get_lease_state(SESSION).unwrap().unwrap();
+                assert!(store
+                    .record_cut_lease_loss(&row, 1, [0; 32], false)
+                    .unwrap());
+                let mut instance = device_lease::instance_id();
+                instance[0] ^= 1;
+                device_lease::TEST_INSTANCE_ID.set(Some(instance));
+                cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
+            }
+        }
+        store.start_hub_source_handoff(ID, true).unwrap();
+        proxy.take_requests();
+        Some(Self {
+            worker,
+            proxy,
+            path,
+            state,
+            target,
+        })
+    }
+
+    fn store(&self) -> &EngramStore {
+        self.state.store.as_ref().unwrap()
+    }
+
+    fn container(&self) -> Container {
+        let ks = self.state.enrollment().unwrap();
+        let direct = CloudTarget::new(self.worker.base_url(), self.target.jwt.clone(), None);
+        direct.ensure_worker_token(&ks).unwrap();
+        device_lease::moved::read_with_moved(&direct, ks.account_id, SESSION)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn operations(&self) -> Vec<String> {
+        self.proxy
+            .take_requests()
+            .into_iter()
+            .filter_map(|r| {
+                let operation = r.json_body?["operation"].as_str()?.to_owned();
+                operation.starts_with("v3.").then_some(operation)
+            })
+            .collect()
+    }
+
+    fn tick(&self) {
+        self.state.session_writer_scheduler_tick(
+            &self.target,
+            &mut crate::SessionWriterScheduler::default(),
+        );
+    }
+
+    fn close(self) {
+        drop(self.state);
+        std::fs::remove_dir_all(self.path).unwrap();
+    }
+}
+
+struct Clock;
+impl Drop for Clock {
+    fn drop(&mut self) {
+        device_lease::TEST_INSTANCE_ID.set(None);
+        crate::cloud::SESSION_TEST_NOW_MS.set(None);
+        device_lease::worker_features::forget_answers();
+    }
+}
+
+#[test]
+fn a_move_is_marked_in_the_cloud_however_the_container_was_held_real_worker() {
+    let _kdf = crate::test_support::kdf();
+    let _serial = crate::test_support::SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _clock = Clock;
+    for holding in [Holding::Bound, Holding::IdleReleased, Holding::Lapsed] {
+        let Some(moving) = Moving::new(holding) else {
+            return;
+        };
+        assert_eq!(moving.container().moved, Some(false));
+        assert_eq!(
+            moving.container().released,
+            holding == Holding::IdleReleased,
+            "{holding:?}"
+        );
+        moving.proxy.take_requests();
+        pass(&moving.state, moving.store()).unwrap();
+        assert_eq!(
+            source_status(moving.store(), ID).unwrap()["handoff"]["state"],
+            "released",
+            "{holding:?}"
+        );
+        let marked = moving.container();
+        assert!(marked.released, "{holding:?}");
+        assert_eq!(marked.moved, Some(true), "{holding:?}");
+
+        // Nothing is left for the repair, and it finds that out once.
+        moving.proxy.take_requests();
+        moving.tick();
+        assert_eq!(moving.operations(), ["v3.container_read"], "{holding:?}");
+        assert_eq!(moving.container().bind_gen, marked.bind_gen);
+        moving.close();
+        drop(Clock);
+    }
+}
+
+/// The program that handed the conversation over didn't know the mark.
+#[test]
+fn the_next_start_marks_what_an_older_program_handed_over_real_worker() {
+    let _kdf = crate::test_support::kdf();
+    let _serial = crate::test_support::SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _clock = Clock;
+    for came_back in [false, true] {
+        let Some(moving) = Moving::new(Holding::IdleReleased) else {
+            return;
+        };
+        moving
+            .store()
+            .record_hub_handoff_result(
+                &moving.store().pending_hub_handoffs().unwrap()[0],
+                Outcome::Released,
+            )
+            .unwrap();
+        assert_eq!(moving.container().moved, Some(false));
+        let path = moving.path.join("store.db");
+        let lift = move || {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "DELETE FROM session_handed_off WHERE session_ref=?1",
+                    [SESSION],
+                )
+                .unwrap();
+        };
+        if came_back {
+            // The way back is accepted while the repair reads the container.
+            let mut lift = Some(lift);
+            moving.proxy.set_fault(Some(Box::new(move |request| {
+                if request.json_body.as_ref()?["operation"] == "v3.container_read" {
+                    if let Some(lift) = lift.take() {
+                        lift();
+                    }
+                }
+                None
+            })));
+        }
+        moving.proxy.take_requests();
+        moving.tick();
+        let operations = moving.operations();
+        let container = moving.container();
+        assert_eq!(container.moved, Some(!came_back));
+        assert_eq!(
+            operations.contains(&"v3.container_release".into()),
+            !came_back,
+            "{operations:?}"
+        );
+        moving.close();
+    }
+}
+
+/// Whether the Worker can mark a container as moved is asked once, not again for
+/// every conversation.
+#[test]
+fn an_older_worker_gets_the_ordinary_release_and_one_question_real_worker() {
+    let _kdf = crate::test_support::kdf();
+    let _serial = crate::test_support::SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _clock = Clock;
+    let Some(moving) = Moving::new(Holding::Bound) else {
+        return;
+    };
+    moving.proxy.set_fault(Some(older_worker()));
+    pass(&moving.state, moving.store()).unwrap();
+    assert_eq!(
+        moving.operations(),
+        [
+            "v3.container_read",
+            "v3.container_read",
+            "v3.container_release"
+        ]
+    );
+    let container = moving.container();
+    assert!(container.released);
+    assert_eq!(container.moved, Some(false));
+    // The direct read above went to the same Worker under another address.
+    moving.tick();
+    assert_eq!(moving.operations(), ["v3.container_read"]);
+    assert_eq!(moving.container().bind_gen, container.bind_gen);
+
+    // The Worker is updated, and its answer from before has expired.
+    moving.proxy.set_fault(None);
+    device_lease::worker_features::forget_answers();
+    moving.tick();
+    assert_eq!(moving.container().moved, Some(true));
+    moving.close();
+}
+
+/// The receiver reads the row, the old computer marks it, and the receiver's
+/// take names the row from before.
+#[test]
+fn a_receiver_takes_the_container_although_it_was_marked_in_between_real_worker() {
+    use crate::test_support::*;
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _clock = Clock;
+    let Some(moving) = Moving::new(Holding::IdleReleased) else {
+        return;
+    };
+    let keys = crate::fold_scale_worker::second_device(&moving.worker, &moving.state);
+    let (path, receiver) = ceremony_test_state();
+    receiver
+        .keystore
+        .as_ref()
+        .unwrap()
+        .write_legacy_for_test(&keys);
+    let target = CloudTarget::new(moving.proxy.url(), moving.target.jwt.clone(), None);
+    target
+        .ensure_worker_token(&receiver.enrollment().unwrap())
+        .unwrap();
+    let direct = CloudTarget::new(moving.worker.base_url(), moving.target.jwt.clone(), None);
+    let ks = moving.state.enrollment().unwrap();
+    direct.ensure_worker_token(&ks).unwrap();
+    let mut mark = Some(move || {
+        let found = device_lease::moved::read_with_moved(&direct, ks.account_id, SESSION)
+            .unwrap()
+            .unwrap();
+        device_lease::moved::give_away(
+            &direct,
+            ks.account_id,
+            ks.device_pseudonym,
+            SESSION,
+            &found,
+            "test",
+            device_lease::moved::ObservedRelease::CurrentTermOnly,
+        )
+        .unwrap();
+    });
+    let mut takes = 0;
+    let (seen, taken) = std::sync::mpsc::channel();
+    moving.proxy.set_fault(Some(Box::new(move |request| {
+        if request.json_body.as_ref()?["operation"] == "v3.container_take" {
+            takes += 1;
+            seen.send(takes).unwrap();
+            if let Some(mark) = mark.take() {
+                mark();
+            }
+        }
+        None
+    })));
+    let mut transport = crate::session::lease_driver::CloudLeaseTransport {
+        target,
+        account_id: keys.account_id,
+        session_ref: SESSION,
+        holder: keys.device_pseudonym,
+    };
+    use crate::session::lease_driver::LeaseTransport;
+    transport.acquire(SESSION, [2; 16], false).unwrap();
+    assert_eq!(taken.try_iter().last(), Some(2), "refused once");
+    let container = moving.container();
+    assert_eq!(container.holder_device.0, keys.device_pseudonym);
+    assert_eq!(container.moved, Some(false));
+    assert_eq!(
+        moving.state.health_report().2["sessionBackupBlocked"],
+        false
+    );
+    drop(receiver);
+    std::fs::remove_dir_all(path).unwrap();
+    moving.close();
 }

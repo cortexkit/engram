@@ -89,40 +89,43 @@ impl RetrySchedule {
 }
 
 /// The handoff can refresh this device's lease to get a current writer, but it
-/// never acquires or rebinds a container. Older bindings are left for scheduler
-/// repair.
+/// never acquires or rebinds a container. With a Worker that can't remember a
+/// move, older bindings are left for scheduler repair.
 trait Binding {
     fn device(&self) -> [u8; 16];
     fn read(&mut self, session: [u8; 16]) -> Result<Option<Container>, ()>;
     fn release(&mut self, session: [u8; 16], binding: &Container) -> Result<(), ()>;
 }
 
-struct CloudBinding {
+struct CloudBinding<P> {
     target: CloudTarget,
     account: [u8; 16],
     device: [u8; 16],
+    /// Whether the conversation still moves away.
+    pending: P,
 }
 
-impl Binding for CloudBinding {
+impl<P: Fn() -> bool> Binding for CloudBinding<P> {
     fn device(&self) -> [u8; 16] {
         self.device
     }
 
     fn read(&mut self, session: [u8; 16]) -> Result<Option<Container>, ()> {
-        device_lease::read(&self.target, self.account, session)
-            .map(|(_, binding)| binding)
-            .map_err(|_| ())
+        device_lease::moved::read_with_moved(&self.target, self.account, session).map_err(|_| ())
     }
 
     fn release(&mut self, session: [u8; 16], binding: &Container) -> Result<(), ()> {
-        device_lease::release_observed(
+        if !(self.pending)() {
+            return Err(());
+        }
+        device_lease::moved::give_away(
             &self.target,
             self.account,
             self.device,
             session,
             binding,
             "hub cut handoff",
-            device_lease::ObservedRelease::CurrentTermOnly,
+            device_lease::moved::ObservedRelease::CurrentTermOnly,
         )
         .map_err(|_| ())
     }
@@ -130,13 +133,17 @@ impl Binding for CloudBinding {
 
 fn release(step: &HubHandoffStep, binding: &mut impl Binding) -> (Outcome, Option<String>) {
     let found = match binding.read(step.session_ref) {
-        Ok(Some(found)) if !found.released && found.holder_lease_unexpired => found,
+        Ok(Some(found)) if device_lease::moved::owes_release(&found, binding.device()) => found,
+        Ok(Some(found))
+            if found.holder_device.0 != binding.device()
+                && !found.released
+                && found.holder_lease_unexpired =>
+        {
+            return (Outcome::TakenOver, None);
+        }
         Ok(_) => return (Outcome::Released, None),
         Err(()) => return (Outcome::Unavailable, None),
     };
-    if found.holder_device.0 != binding.device() {
-        return (Outcome::TakenOver, None);
-    }
     match binding.release(step.session_ref, &found) {
         Ok(()) => (Outcome::Released, None),
         // Includes a moved head or changed binding. The next pass starts with
@@ -260,6 +267,7 @@ fn attempt(
             target,
             account: enrollment.account_id,
             device: enrollment.device_pseudonym,
+            pending: || store.hub_handoff_pending(step).unwrap_or(false),
         },
     ))
 }

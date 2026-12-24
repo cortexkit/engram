@@ -1,14 +1,7 @@
 //! Asking the cloud to delete a container that holds nothing any more.
 
+use super::worker_features::{known, note, Feature};
 use super::*;
-
-/// How long an answer that the Worker doesn't know the operation stays valid.
-/// Workers are updated while daemons keep running.
-pub(crate) const UNSUPPORTED_RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
-
-/// Workers by address, with when they last said that they don't know the
-/// operation (`None` once one has answered it).
-static WORKERS: OnceLock<Mutex<HashMap<String, Option<Instant>>>> = OnceLock::new();
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Removal {
@@ -28,41 +21,8 @@ fn unknown_operation(error: &CloudError) -> bool {
     matches!(error, CloudError::Rejected(404, body) if body.trim() == "not found")
 }
 
-fn note(target: &CloudTarget, unsupported: bool) {
-    WORKERS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            target.base_url.clone(),
-            unsupported.then(GrantTime::now).map(|at| at.instant),
-        );
-}
-
-/// What this process knows about the Worker, without asking it.
-fn known(target: &CloudTarget) -> Option<bool> {
-    let workers = WORKERS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match workers.get(&target.base_url)? {
-        None => Some(true),
-        Some(at) => (at.elapsed() < UNSUPPORTED_RECHECK).then_some(false),
-    }
-}
-
-/// As if the last answers had become too old, or the process had started again.
-#[cfg(test)]
-pub(crate) fn forget_answers() {
-    WORKERS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
-}
-
 pub(crate) fn known_unsupported(target: &CloudTarget) -> bool {
-    known(target) == Some(false)
+    known(target, Feature::ContainerRemove) == Some(false)
 }
 
 /// Whether the Worker can delete containers. Asks it once, by removing a
@@ -70,7 +30,7 @@ pub(crate) fn known_unsupported(target: &CloudTarget) -> bool {
 /// anything. Any other failure than an unknown operation says nothing about
 /// the Worker and is returned as it is.
 pub(crate) fn supported(target: &CloudTarget, account: [u8; 16]) -> Result<bool, CloudError> {
-    if let Some(known) = known(target) {
+    if let Some(known) = known(target, Feature::ContainerRemove) {
         return Ok(known);
     }
     let runtime = target.session_runtime(account)?;
@@ -87,7 +47,7 @@ pub(crate) fn supported(target: &CloudTarget, account: [u8; 16]) -> Result<bool,
         Err(error) if unknown_operation(&error) => false,
         Err(error) => return Err(error),
     };
-    note(target, !supported);
+    note(target, Feature::ContainerRemove, supported);
     Ok(supported)
 }
 
@@ -174,7 +134,7 @@ impl DeviceLease {
         match remove(target, account, session, term, instance, expected, bind_gen) {
             Ok(()) => Ok(Removal::Gone),
             Err(error) if unknown_operation(&error) => {
-                note(target, true);
+                note(target, Feature::ContainerRemove, false);
                 // Give the hold back as every idle session does. If this fails,
                 // the hold ends with the device lease.
                 let _ = send(

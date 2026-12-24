@@ -67,6 +67,9 @@ pub enum ProxyFault {
     Status(u16),
     /// Answer as a Worker does that has no such operation, without forwarding.
     UnknownOperation,
+    /// Answer as a Worker does that doesn't know a member of the request,
+    /// without forwarding.
+    UnknownMember,
 }
 
 pub type FaultRule = Box<dyn FnMut(&ProxiedRequest) -> Option<ProxyFault> + Send>;
@@ -363,6 +366,12 @@ fn serve_one(
         let body = r#"{"code":"injected_fault"}"#;
         record_response(body.len());
         write_simple(&mut stream, status, "Injected Fault", body);
+        return Ok(());
+    }
+    if record.fault == Some(ProxyFault::UnknownMember) {
+        let body = r#"{"code":"invalid_input"}"#;
+        record_response(body.len());
+        write_simple(&mut stream, 400, "Bad Request", body);
         return Ok(());
     }
     if record.fault == Some(ProxyFault::UnknownOperation) {

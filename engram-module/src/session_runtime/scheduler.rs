@@ -1727,8 +1727,8 @@ impl EngramState {
             {
                 continue;
             }
-            let binding = match device_lease::read(target, ks.account_id, id) {
-                Ok((_, binding)) => binding,
+            let binding = match device_lease::moved::read_with_moved(target, ks.account_id, id) {
+                Ok(binding) => binding,
                 Err(error) => {
                     self.log_session_recovery_failure(
                         id,
@@ -1737,24 +1737,28 @@ impl EngramState {
                     continue;
                 }
             };
-            let own = binding.as_ref().is_some_and(|b| {
-                b.holder_device.0 == ks.device_pseudonym && !b.released && b.holder_lease_unexpired
-            });
-            if !own {
-                // Released, absent, lapsed, or bound to another computer:
-                // nothing of this computer's is left to give away.
+            let Some(binding) =
+                binding.filter(|b| device_lease::moved::owes_release(b, ks.device_pseudonym))
+            else {
+                // Absent, bound to another computer, or already known to have
+                // moved: nothing of this computer's is left to give away.
                 scheduler.binding_repair_settled.insert((id, cut_id));
+                continue;
+            };
+            // A return could have been accepted during the read.
+            if !matches!(store.session_cut_fence(id), Ok(Some((current, true))) if current == cut_id)
+            {
                 continue;
             }
             let reason = format!("handed off in cut {}", crate::hex16(&cut_id));
-            match device_lease::release_observed(
+            match device_lease::moved::give_away(
                 target,
                 ks.account_id,
                 ks.device_pseudonym,
                 id,
-                binding.as_ref().unwrap(),
+                &binding,
                 &reason,
-                device_lease::ObservedRelease::RebindOlderTerm,
+                device_lease::moved::ObservedRelease::RebindOlderTerm,
             ) {
                 Ok(()) => {
                     scheduler.binding_repair_settled.insert((id, cut_id));
