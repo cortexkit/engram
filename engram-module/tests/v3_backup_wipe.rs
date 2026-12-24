@@ -337,7 +337,7 @@ fn backup_wipe_then_first_publish_starts_at_rank_one_with_no_source() {
         assert_eq!(wiped["result"]["resumed"], true, "{wiped}");
         let prompts = support::prompt_events(&daemon.operator_events);
         assert_eq!(prompts.len(), prompts_before + 1, "the wipe must ask the person first");
-        assert!(prompts.last().unwrap().to_string().contains("conversation-stream"), "{:?}", prompts.last());
+        assert!(prompts.last().unwrap().to_string().contains("conversation copies"), "{:?}", prompts.last());
         let wipe_acts = proxy
             .take_requests()
             .into_iter()
