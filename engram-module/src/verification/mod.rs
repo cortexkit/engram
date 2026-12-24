@@ -305,7 +305,7 @@ impl EngramState {
         // generation sweep delete, so it holds the run guard like they do: a
         // directory removed mid-read reports objects as failed that are not.
         let _guard = RunGuard::acquire(self, RunKind::Verify)?;
-        self.verify_generation(params, ObjectReadCaller::ManualVerify)
+        self.explain_read(self.verify_generation(params, ObjectReadCaller::ManualVerify))
     }
 
     /// The body of `backup.verify`; the caller holds the run guard.

@@ -90,6 +90,11 @@ fn run(state: &EngramState, params: &Value, account: [u8; 16]) -> Answer {
                 code,
                 detail: json!({"message": message, "retryable": true}),
             },
+            // Their messages are sentences for the person.
+            engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE
+            | engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => {
+                Refusal::new("unavailable", message)
+            }
             "not_enrolled" | "project_not_here" | "nothing_listed" | "unavailable" => {
                 Refusal::new(code, message)
             }

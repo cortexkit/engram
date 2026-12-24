@@ -156,7 +156,15 @@ fn prepare(
         return Ok(Prepared::Resume(pending));
     }
     let cloud = Cloud::connect(state, scope, params)?;
-    let plan = query.plan(&cloud)?;
+    let plan = query.plan(&cloud).map_err(|refusal| {
+        let wipe = (refusal.code == "cloud_read_error")
+            .then(|| crate::backup_wipe::why_unreadable(state, &cloud.ks))
+            .flatten();
+        match wipe {
+            Some(sentence) => Refusal::new(crate::backup_wipe::DELETING_CODE, sentence),
+            None => refusal,
+        }
+    })?;
     let digest = plan.digest(scope.account);
     let answer = if query.dry_run {
         let mut reply = plan.reply(None);

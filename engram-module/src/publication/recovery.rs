@@ -431,7 +431,14 @@ pub(crate) fn publish_phase_error(error: (String, String)) -> (String, String) {
     {
         (code, detail)
     } else {
-        (format!("publish_{code}"), detail)
+        let code = format!("publish_{code}");
+        let detail = match cloud::backup_wipe_ready_at_ms(&detail) {
+            Some(at) if code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => {
+                crate::health::wipe_draining_sentence(Some(at), crate::backup_app::now_ms())
+            }
+            _ => detail,
+        };
+        (code, detail)
     }
 }
 

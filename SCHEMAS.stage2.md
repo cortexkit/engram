@@ -594,6 +594,10 @@ damaged. `detail.object` names the object (32 hex) and `detail.retryable` is
 `true`: run the same call again once the source is reachable. A
 `restore.run` refused this way has changed no live target.
 
+While a backup wipe deletes the account's backups, restores, exports, lists and
+project files refuse with `backup_wipe_in_progress` and a sentence that says
+when new backups start.
+
 After a purge, the data of uploaded backups is gone from this computer, too.
 Restores, exports and lists then refuse with `cloud_purged` and a sentence that
 says so. `backup.run` refuses with `publish_cloud_purged` before it reads

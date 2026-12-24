@@ -219,13 +219,13 @@ fn transfer(
 pub(crate) fn preview(state: &EngramState, params: &Value) -> Result<Value, Error> {
     let request = Request::parse(params)?;
     let page = merge::Page::parse(params)?;
-    let Transfer { report, record, .. } = transfer(
+    let Transfer { report, record, .. } = state.explain_read(transfer(
         state,
         params,
         &request,
         merge::Report::with_page(page),
         None,
-    )?;
+    ))?;
     Ok(report.reply(record.generation))
 }
 
@@ -291,14 +291,15 @@ pub(crate) async fn bring(
             report,
             record,
             _pin,
-        } = transfer(
-            state,
-            &params,
-            &request,
-            merge::Report::default(),
-            Some(&scope),
-        )
-        .map_err(|error| bring_error(error).redact_params(&params))?;
+        } = state
+            .explain_read(transfer(
+                state,
+                &params,
+                &request,
+                merge::Report::default(),
+                Some(&scope),
+            ))
+            .map_err(|error| bring_error(error).redact_params(&params))?;
         let answer = key.commit(&scope, |write, _| {
             write.record_project_file_source(&record)?;
             Ok(Ok(report.reply(record.generation)))

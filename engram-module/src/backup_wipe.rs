@@ -44,9 +44,7 @@ fn cloud_wipe(
                 },
             },
         ),
-        Err(cloud::CloudError::Rejected(409, text)) if text.contains("backup_wipe_in_progress") => {
-            Ok(CloudWipe::Running)
-        }
+        Err(error) if error.is_wipe_in_progress() => Ok(CloudWipe::Running),
         Err(error) => Err(cloud_route_error(error)),
     }
 }
@@ -311,6 +309,38 @@ fn settle(kf: &keystore::KeystoreFile, journal: &engram_store::BackupWipeJournal
             "could not save that a backup wipe is dealt with"
         );
     }
+}
+
+/// The refusal of a read or a change that the cloud doesn't allow while it
+/// deletes the account's backups.
+pub(crate) const DELETING_CODE: &str = "backup_wipe_in_progress";
+pub(crate) const DELETING_SENTENCE: &str =
+    "The backups of this account are being deleted. Try again in a few minutes.";
+
+/// Why no backup can be read, if the reason is a wipe that isn't finished. Asks
+/// the cloud once if it hasn't said so lately; without an answer, the failed
+/// read keeps its own refusal.
+pub(crate) fn why_unreadable(state: &EngramState, ks: &keystore::Keystore) -> Option<String> {
+    let ready_at = || {
+        let now_ms = crate::backup_app::now_ms();
+        let ready_at_ms = state
+            .backup_usage_cache
+            .wipe_ready_at_ms(ks.account_id, now_ms)?;
+        let left = crate::health::time_left_short(ready_at_ms.saturating_sub(now_ms));
+        Some(format!(
+            "The backups of this account are being deleted, so none can be read. New backups \
+             start in {left}."
+        ))
+    };
+    ready_at().or_else(|| {
+        let target = state
+            .cloud_target_for_read(&serde_json::Value::Null)
+            .ok()??;
+        match target.read_usage_state(ks) {
+            Err(error) if error.is_wipe_in_progress() => Some(DELETING_SENTENCE.into()),
+            _ => ready_at(),
+        }
+    })
 }
 
 /// Whether the cloud says that this computer's newest backup is gone as a whole,

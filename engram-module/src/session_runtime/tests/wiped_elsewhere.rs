@@ -715,3 +715,77 @@ fn backups_wait_until_a_wipe_started_here_is_finished_real_worker() {
     this.back_up();
     this.close();
 }
+
+/// Nobody should have to read the cloud's reply to learn why nothing works
+/// while the backups are being deleted.
+#[test]
+fn what_a_person_asks_for_during_a_wipe_is_refused_in_plain_words_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xba) else {
+        return;
+    };
+    this.back_up();
+    let deadline = this
+        .start_wipe()
+        .expect("the uploads just now keep the cloud closed");
+    let target_root = this.home.join("restored");
+    let ask = |method: &str, extra: Value| {
+        let mut params = this.params.clone();
+        let extra = extra.as_object().unwrap().clone();
+        params.as_object_mut().unwrap().extend(extra);
+        dispatch_management_op(&this.state, method, &params).unwrap_err()
+    };
+    let device = hex16(&this.state.enrollment().unwrap().device_pseudonym);
+    for (method, params) in [
+        ("restore.run", json!({"targetRoot": target_root})),
+        ("backup.list", json!({})),
+        ("backup.verify", json!({"source": "cloud"})),
+        (
+            "restore.run",
+            json!({"targetRoot": target_root, "device": device, "generation": 1}),
+        ),
+    ] {
+        assert_eq!(
+            ask(method, params),
+            (
+                "backup_wipe_in_progress".to_string(),
+                format!(
+                    "The backups of this account are being deleted, so none can be read. New \
+                     backups start in {}.",
+                    time_left(deadline)
+                )
+            ),
+            "{method}"
+        );
+    }
+    assert!(!target_root.exists());
+
+    this.finish_wipe(deadline);
+    this.close();
+}
+
+/// A computer without a backup in the cloud finds out only at the upload.
+#[test]
+fn a_first_backup_during_a_wipe_is_refused_in_plain_words_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xbb) else {
+        return;
+    };
+    let deadline = this
+        .start_wipe()
+        .expect("the upload just now keeps the cloud closed");
+    // Only minutes are left, and one can pass during the call.
+    let before = time_left(deadline);
+    let (code, sentence) = this.state.backup_run_management(&this.params).unwrap_err();
+    assert_eq!(code, engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE);
+    assert!(
+        [before, time_left(deadline)].iter().any(|left| sentence
+            == format!(
+                "Cloud backup paused: a backup wipe is finishing; backups resume in {left}"
+            )),
+        "{sentence}"
+    );
+    this.close();
+}

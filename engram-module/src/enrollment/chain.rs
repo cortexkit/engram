@@ -89,6 +89,12 @@ pub(crate) fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
             cloud::purge_cleanup_message(error.purge_cleanup_until_ms()),
         );
     }
+    if error.is_wipe_in_progress() {
+        return (
+            crate::backup_wipe::DELETING_CODE.into(),
+            crate::backup_wipe::DELETING_SENTENCE.into(),
+        );
+    }
     if error.is_storage_ceiling_refusal() {
         return (
             engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED.into(),

@@ -1695,6 +1695,12 @@ impl CloudError {
         matches!(self, Self::Rejected(404, body) if body == "account not found")
     }
 
+    /// The cloud is deleting the account's backups and refuses nearly every
+    /// request until it has deleted all of them.
+    pub fn is_wipe_in_progress(&self) -> bool {
+        matches!(self, Self::Rejected(409, body) if body.contains("backup_wipe_in_progress"))
+    }
+
     /// A completed account wipe still fences re-enrollment while the alarm
     /// removes uploads admitted by receipts issued before the purge.
     pub fn is_purge_followup_pending(&self) -> bool {

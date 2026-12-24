@@ -121,8 +121,8 @@ impl EngramState {
     }
 
     /// The refusal for a read that failed because the account's backups were
-    /// deleted or the cloud no longer lists this computer, and `refusal` for
-    /// every other one.
+    /// deleted, are just being deleted, or because the cloud no longer lists
+    /// this computer. Every other one stays as it is.
     pub(crate) fn explain_read_refusal(
         &self,
         device: Id,
@@ -132,12 +132,21 @@ impl EngramState {
             refusal.0.as_str(),
             "cloud_read_error" | "cloud_unreachable" | "cloud_credential_failed"
         );
-        // After a purge, a backup can also have lost its folder in staging.
-        let unavailable = from_cloud || refusal.0 == "objects_unavailable";
-        if unavailable && self.enrollment().is_some_and(|ks| ks.cloud_purged) {
+        // Deleted backups also look like missing or damaged ones.
+        let unavailable = from_cloud
+            || matches!(
+                refusal.0.as_str(),
+                "objects_unavailable" | "object_corrupt" | "restore_failed" | "restore_pin_failed"
+            );
+        let ks = unavailable.then(|| self.enrollment()).flatten();
+        if ks.as_ref().is_some_and(|ks| ks.cloud_purged) {
             backup_app::backups_deleted()
         } else if from_cloud && self.membership.is_removed(device) {
             backup_app::not_in_backup()
+        } else if let Some(sentence) =
+            ks.and_then(|ks| crate::backup_wipe::why_unreadable(self, &ks))
+        {
+            (crate::backup_wipe::DELETING_CODE.into(), sentence)
         } else {
             refusal
         }
