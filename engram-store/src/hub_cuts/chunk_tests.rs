@@ -305,6 +305,106 @@ fn takeover_move_back_retries_after_discarding_stale_prefix() {
     assert_eq!(state(&db, SESSION).floor, partial.floor);
 }
 
+fn append_all(store: &EngramStore) {
+    let payload = vec![0x91; MIB];
+    for record in 0..RECORDS {
+        store
+            .append_session_record(
+                SESSION,
+                STREAM,
+                Some((record * MIB) as u64),
+                MIB as u64,
+                |at| Ok(encode_record_frame(STREAM, at, &payload).unwrap()),
+            )
+            .unwrap();
+    }
+}
+
+/// Fail the write pass after its first chunk of 16 records.
+fn stop_after_first_chunk(stream: &Stream, store: &EngramStore, id: [u8; 16]) {
+    stream
+        .import(store, id, |pass, at| {
+            if pass == 2 && at == 16 * MIB {
+                return Err(io::Error::other("simulated process loss after commit"));
+            }
+            Ok(())
+        })
+        .expect_err("the import must stop between two chunks");
+}
+
+#[test]
+fn a_whole_stream_returns_whole_where_only_its_rest_was_left() {
+    const KEPT: usize = 13;
+    let (_dir, store, db) = fixture("whole-over-rest");
+    let stream = Stream::new(SESSION, 0, b"", RECORDS, MIB);
+    append_all(&store);
+    // A fold dropped the uploaded payload, and then cloud backup ended.
+    db.execute(
+        "DELETE FROM session_wal_records WHERE seq<=?1",
+        [(RECORDS - KEPT) as i64],
+    )
+    .unwrap();
+    store.clear_for_unenroll().unwrap();
+    let rest = state(&db, SESSION);
+    assert_eq!(rest.floor, Some(((RECORDS - KEPT) * MIB) as u64));
+
+    install(&store, ID, &[stream.item()]);
+    stop_after_first_chunk(&stream, &store, ID);
+    let partial = state(&db, SESSION);
+    assert_eq!(partial.wal, KEPT + 16);
+    assert_eq!(partial.floor, rest.floor, "shown only once it is whole");
+    assert!(stream.import(&store, ID, |_, _| Ok(())).unwrap());
+    assert_complete(&stream, &store, &db, ID);
+    assert_eq!(state(&db, SESSION).floor, None);
+    assert!(!store.session_floor_is_local_only(SESSION, STREAM).unwrap());
+}
+
+#[test]
+fn a_stream_deleted_here_after_it_moved_away_returns_whole() {
+    let (_dir, store, db) = fixture("whole-over-deleted");
+    let stream = Stream::new(SESSION, 0, b"", RECORDS, MIB);
+    append_all(&store);
+    let end = (RECORDS * MIB) as u64;
+    assert_eq!(
+        store
+            .discard_session_stream(SESSION, STREAM, false, false)
+            .unwrap(),
+        end
+    );
+    let deleted = |store: &EngramStore| {
+        while store.prune_session_discard_batch(SESSION, STREAM).unwrap() {}
+        assert_eq!(
+            state(&db, SESSION),
+            State {
+                wal: 0,
+                index: 0,
+                max_end: None,
+                durable: Some(end),
+                floor: Some(end),
+            }
+        );
+    };
+    deleted(&store);
+
+    // An import that is given up leaves nothing behind.
+    install(&store, ID, &[stream.item()]);
+    stop_after_first_chunk(&stream, &store, ID);
+    assert_eq!(state(&db, SESSION).wal, 16);
+    assert!(!store.prune_session_discard_batch(SESSION, STREAM).unwrap());
+    assert_eq!(state(&db, SESSION).wal, 16, "the import holds the stream");
+    store.abort_hub_takeover(ID).unwrap();
+    deleted(&store);
+
+    install(&store, LATER, &[stream.item()]);
+    assert!(stream.import(&store, LATER, |_, _| Ok(())).unwrap());
+    assert_complete(&stream, &store, &db, LATER);
+    assert_eq!(state(&db, SESSION).floor, None);
+    store.accept_hub_takeover(LATER).unwrap();
+    store.release_hub_takeover(LATER).unwrap();
+    assert!(!store.prune_session_discard_batch(SESSION, STREAM).unwrap());
+    assert_eq!(state(&db, SESSION).wal, RECORDS);
+}
+
 #[test]
 fn waiting_end_includes_archive_restore_without_the_lease_marker() {
     let (_dir, store, db) = fixture("waiting-archive-restore");

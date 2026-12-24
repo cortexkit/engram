@@ -949,6 +949,79 @@ async fn move_back_keeps_higher_matching_floor_and_skips_compacted_records() {
 }
 
 #[tokio::test]
+async fn what_comes_back_whole_is_readable_down_to_the_last_signed_floor() {
+    for signed in [None, Some(3)] {
+        let (dir, descriptor, state) = setup();
+        let store = state.store.as_ref().unwrap();
+        let db = db(&descriptor);
+        let hub = Hub::default();
+        append_at(store, A, 1, 0, b"abc");
+        append_at(store, A, 3, 3, b"def");
+        append_at(store, A, 4, 6, b"ghi");
+        if let Some(floor) = signed {
+            let mut running = RunningSha256::new();
+            running.update(b"abc");
+            let state = engram_store::SessionConfirmedState {
+                last_seq: 4,
+                streams: vec![engram_core::commit::SessionStream {
+                    label: A.into(),
+                    floor,
+                    end: 9,
+                    sha_chaining: running.chaining_value(),
+                    sha_tail: running.tail().to_vec(),
+                }],
+                reservations: Default::default(),
+            };
+            db.execute(
+                "INSERT INTO session_confirmed_state(session_ref,data) VALUES(?1,?2)",
+                rusqlite::params![SESSION, serde_json::to_vec(&state).unwrap()],
+            )
+            .unwrap();
+        }
+        // The stream had moved away and was then deleted here.
+        assert_eq!(
+            store
+                .discard_session_stream(SESSION, A, false, false)
+                .unwrap(),
+            9
+        );
+        assert_eq!(count(&db, "session_local_only_floors"), 1);
+        let params = publish_manifest(
+            &hub,
+            ID,
+            vec![item(
+                0,
+                A,
+                b"",
+                &[(1, b"abc"), (3, b"def"), (4, b"ghi")],
+                12,
+            )],
+        )
+        .await;
+        publish(&hub, ID, ObjectIndex::Stream(0), b"abcdefghi").await;
+        command(&state, "cut.takeover", &params).unwrap();
+        drive(&state, &hub, &dir.0).await;
+        assert_eq!(cut_status(&state, &params)["takeover"]["state"], "taken");
+        let floor = signed.unwrap_or(0);
+        let read = read_session(&state, ID, A, floor).unwrap();
+        assert_eq!(read["floor"], floor);
+        let rest = &b"abcdefghi"[usize::try_from(floor).unwrap()..];
+        assert_eq!(read["bytes"], crate::hex_bytes(rest));
+        if signed.is_some() {
+            assert_eq!(
+                read_session(&state, ID, A, 0).unwrap_err()["error"],
+                "below_floor"
+            );
+        }
+        let cut = command(&state, "cut.read", &params).unwrap();
+        assert_eq!(cut["items"][0]["floor"], floor);
+        for table in ["session_local_only_floors", "session_discard_requests"] {
+            assert_eq!(count(&db, table), 0, "{table}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_empty_cut_is_taken_as_soon_as_the_manifest_verifies() {
     let (dir, descriptor, state) = setup();
     let hub = Hub::default();

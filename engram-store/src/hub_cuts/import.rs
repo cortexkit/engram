@@ -117,6 +117,9 @@ struct Fingerprint {
     count: u64,
     max_seq: Option<u64>,
     floor: Option<Floor>,
+    /// The floor in the last signed cloud commit, if the local one above it
+    /// was never signed.
+    signed_below: Option<Option<Floor>>,
     end: Option<u64>,
 }
 
@@ -133,6 +136,9 @@ impl Fingerprint {
             |r| Ok((get_unsigned(r, 0)?, get_optional_unsigned(r, 1)?)),
         )?;
         let floor = retention::floor_state(conn, session, label)?;
+        let signed_below = floor_is_local_only(conn, session, label)?
+            .then(|| retention::signed_floor_state(conn, session, label))
+            .transpose()?;
         let end = conn
             .query_row(
                 "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
@@ -145,6 +151,7 @@ impl Fingerprint {
             count,
             max_seq,
             floor,
+            signed_below,
             end,
         })
     }
@@ -173,8 +180,16 @@ fn history_changed() -> rusqlite::Error {
     index_error("local history changed during hub takeover import")
 }
 
+/// The floor a stream has after the import, if it is lower than the local one.
+struct Reopen {
+    floor: Floor,
+    /// Whether it is the one in the last signed cloud commit.
+    signed: bool,
+}
+
 struct Overlap {
     local_floor: u64,
+    reopen: Option<Reopen>,
     local_end: u64,
     unindexed_prefix: BTreeSet<u64>,
     discard_prefix: bool,
@@ -185,8 +200,27 @@ struct Overlap {
 impl Overlap {
     fn new(item: &HubImportItem<'_>, before: &Fingerprint) -> Self {
         let local_floor = before.floor.as_ref().map_or(0, |f| f.0);
+        // A floor that no cloud commit has signed only says what this computer
+        // had left of the stream: its payload was only in a cloud backup that
+        // ended, or the stream was deleted here after it had moved away. If the
+        // sender has more, the stream is whole again. The history up to the
+        // local floor is still compared with it.
+        let reopen = before.signed_below.as_ref().and_then(|signed| {
+            let reopen = match signed {
+                Some(signed) if signed.0 >= item.floor => Reopen {
+                    floor: signed.clone(),
+                    signed: true,
+                },
+                _ => Reopen {
+                    floor: (item.floor, item.chaining.to_vec(), item.tail.to_vec()),
+                    signed: false,
+                },
+            };
+            (reopen.floor.0 < local_floor).then_some(reopen)
+        });
         Self {
             local_floor,
+            reopen,
             local_end: before.end.unwrap_or(0).max(local_floor),
             unindexed_prefix: BTreeSet::new(),
             discard_prefix: false,
@@ -375,6 +409,12 @@ impl Overlap {
                 delete.execute(params![session, sql_u64(seq)?])?;
             }
         }
+        if self.reopen.is_some() {
+            // Should this import be aborted, a stream that was deleted here
+            // gets rid of the imported records again. The deletion waits while
+            // the import holds the container.
+            retention::restart_discard(conn, session, label)?;
+        }
         let install_floor = item.floor > self.local_floor
             || (self.discard_prefix
                 && before.floor.as_ref().is_some_and(|(_, chaining, tail)| {
@@ -392,6 +432,34 @@ impl Overlap {
             )?;
         }
         Ok(())
+    }
+}
+
+impl Reopen {
+    /// All records are here: show them, and take back a deletion of the stream.
+    fn apply(&self, conn: &rusqlite::Connection, item: &HubImportItem<'_>) -> rusqlite::Result<()> {
+        let session = item.session_ref;
+        let label = item.stream;
+        let (floor, chaining, tail) = &self.floor;
+        if *floor == 0 && !self.signed {
+            conn.execute(
+                "DELETE FROM session_stream_floors WHERE session_ref=?1 AND stream=?2",
+                params![session, label],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE session_stream_floors SET floor=?3,sha_chaining=?4,sha_tail=?5
+                 WHERE session_ref=?1 AND stream=?2",
+                params![session, label, sql_u64(*floor)?, chaining, tail],
+            )?;
+        }
+        if *floor == 0 || self.signed {
+            conn.execute(
+                "DELETE FROM session_local_only_floors WHERE session_ref=?1 AND stream=?2",
+                params![session, label],
+            )?;
+        }
+        retention::forget_discard(conn, session, label)
     }
 }
 
@@ -466,12 +534,14 @@ pub(super) fn abort_imported_sessions(
     for ((item, &imported), partial) in job.items.iter().zip(&job.imported).zip(partial) {
         if partial {
             // The receiver keeps a read-only copy on abort. Publish only the
-            // actual end, never the unreceived end from the manifest.
+            // actual end, never the unreceived end from the manifest. A stream
+            // that was cut off or deleted here keeps its old end, which can be
+            // above what arrived.
             conn.execute(
                 "INSERT INTO session_stream_offsets(session_ref,stream,end_offset)
                  SELECT ?1,?2,MAX(end_offset) FROM session_record_index WHERE session_ref=?1 AND stream=?2
                  HAVING COUNT(*)>0
-                 ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset",
+                 ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)",
                 params![item.session_ref, item.stream],
             )?;
         }
@@ -618,8 +688,15 @@ impl EngramStore {
                     overlap.apply_prefix(conn, item, &expected)?;
                     conn.execute("UPDATE session_hub_takeover_streams SET started=1 WHERE cut_id=?1 AND object_index=?2", params![id, sql_u64(item.index)?])?;
                 }
-                let wrote = write_chunk(conn, item, overlap.local_floor, &records)?;
+                let floor = overlap
+                    .reopen
+                    .as_ref()
+                    .map_or(overlap.local_floor, |reopen| reopen.floor.0);
+                let wrote = write_chunk(conn, item, floor, &records)?;
                 if last {
+                    if let Some(reopen) = &overlap.reopen {
+                        reopen.apply(conn, item)?;
+                    }
                     publish_stream(conn, id, item, name)?;
                 } else {
                     expected = Fingerprint::read(conn, item)?;

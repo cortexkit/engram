@@ -14,6 +14,38 @@ pub(crate) const DISCARD_MIGRATION: Migration = Migration {
 
 const PRUNE_BATCH: u32 = 64;
 
+/// Let the clean-up of a deleted stream, if there is one, start over.
+pub(crate) fn restart_discard(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE session_discard_requests SET prune_cursor=1 WHERE session_ref=?1 AND stream=?2",
+        params![session, stream],
+    )?;
+    Ok(())
+}
+
+/// Take back a stream's deletion and its trims that no cloud commit has signed.
+pub(crate) fn forget_discard(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM session_discard_requests WHERE session_ref=?1 AND stream=?2",
+        params![session, stream],
+    )?;
+    let signed = committed_floor(conn, session, stream)?.unwrap_or(0);
+    conn.execute(
+        "UPDATE session_trim_requests SET requested_floor=MIN(requested_floor,?3)
+         WHERE session_ref=?1 AND stream=?2",
+        params![session, stream, sql_u64(signed)?],
+    )?;
+    Ok(())
+}
+
 pub(super) fn cloud_target(
     conn: &rusqlite::Connection,
     session: [u8; 16],

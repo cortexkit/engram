@@ -4,7 +4,7 @@
 use super::*;
 
 mod discard;
-pub(crate) use discard::{DISCARDS_TABLE, DISCARD_MIGRATION};
+pub(crate) use discard::{forget_discard, restart_discard, DISCARDS_TABLE, DISCARD_MIGRATION};
 
 pub(crate) const RETENTION_MIGRATION: Migration = Migration {
     version: 54,
@@ -153,6 +153,17 @@ fn committed_floor(
             .map(|s| s.floor));
     }
     Ok(floor)
+}
+
+/// The stream's floor in the last signed cloud commit, with its running hash.
+pub(crate) fn signed_floor_state(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<Option<IndexedState>> {
+    Ok(confirmed_state(conn, session)?
+        .and_then(|state| state.streams.into_iter().find(|s| s.label == stream))
+        .map(|s| (s.floor, s.sha_chaining.to_vec(), s.sha_tail)))
 }
 
 pub(crate) fn indexed_state(
