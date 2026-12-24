@@ -61,9 +61,30 @@ fixture contention and shared-runtime database interference.
 
 The full-test workflow uses a different concurrency group from CI and cannot
 cancel CI. A failed full-test run stays red and observable but is not a
-train/deploy prerequisite. The release
-script builds and stages the binary with hardened-runtime signing, strip checks,
-LC_UUID output and checksum sidecars.
+train/deploy prerequisite.
+
+## macOS release archives
+
+`ck-engram-darwin-arm64.zip` contains `CortexKit.app` (`io.cortexkit.projects`),
+with `ck-engram` in `Contents/MacOS` and the third-party notices in
+`Contents/Resources`. macOS permission prompts show **CortexKit** and explain why
+it needs access. The CortexKit installer must support installing the whole app,
+not just the program. Linux and Windows keep their existing ZIP layout.
+
+The release workflow pins the shared `macos-module-app` action. It signs the
+app with Developer ID and the hardened runtime, notarizes it and staples the
+ticket to the app. Before artifact upload, the action's check mode verifies the
+finished ZIP and `.sha256` against our Apple team, whose id stands in the
+workflow. The release scripts still verify the version,
+full commit, build paths and notice texts, and assemble the same release manifest.
+
+Use the Release workflow's manual dispatch on the branch to build and check all
+targets without publishing. It still uses the Developer ID and App Store
+Connect credentials to notarize the macOS app. For a local macOS rehearsal,
+`scripts/release/rehearse.sh <output-dir> darwin-arm64` uses the same pinned
+packager with an ad hoc signature and no notarization. Run it on an Apple
+Silicon Mac with Python 3.11 or newer. Its archive is for testing only, not for
+distribution.
 
 ## The Windows runner
 

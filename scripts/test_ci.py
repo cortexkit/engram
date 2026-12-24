@@ -19,6 +19,27 @@ def workflow(name):
 
 
 class CiTests(unittest.TestCase):
+    def test_manual_release_notarizes_and_cleans_up_without_publishing(self):
+        release = workflow("release.yml")
+        self.assertIn("workflow_dispatch", release.get(True, release.get("on")))
+        jobs = release["jobs"]
+        steps = jobs["build"]["steps"]
+        app = next(step for step in steps if step.get("id") == "app")
+        self.assertEqual(app["if"], "runner.os == 'macOS'")
+        self.assertEqual(app["with"]["api-key-path"], "${{ runner.temp }}/notary-key.p8")
+        self.assertEqual(app["with"]["api-key-id"], "${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}")
+        self.assertEqual(app["with"]["api-issuer-id"], "${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}")
+        cleanup = next(step for step in steps if step.get("name") == "Remove signing credentials")
+        self.assertEqual(cleanup["if"], "always() && runner.os == 'macOS'")
+        self.assertGreater(steps.index(cleanup), steps.index(app))
+        self.assertEqual(jobs["publish"]["if"], "github.event_name == 'push' && github.ref_type == 'tag'")
+
+    def test_release_uploads_only_the_archive_and_checksum_for_each_target(self):
+        steps = workflow("release.yml")["jobs"]["build"]["steps"]
+        upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+        archive = "target/release-assets/ck-engram-${{ matrix.target }}.zip"
+        self.assertEqual(upload["with"]["path"].splitlines(), [archive, f"{archive}.sha256"])
+
     def test_only_fast_workflow_gates_trains(self):
         ci = workflow("ci.yml")
         self.assertEqual(set(ci["jobs"]), {"preflight", "lint", "tests"})

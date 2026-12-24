@@ -89,17 +89,39 @@ for target in "$@"; do
         notices=target/THIRD-PARTY-NOTICES.md
         "$python" scripts/release/third_party_notices.py generate --target "$rust_target" \
             --output "$notices"
-        verify_flags=()
+        asset="ck-engram-$target.zip"
+        asset_dir=$output
         if [[ "$target" == darwin-* ]]; then
-            bash scripts/release/macos-sign-notarize.sh --ad-hoc "$release_dir" "$output" "$target" "$notices"
-            verify_flags=(--ad-hoc)
+            for name in "$asset" "$asset.sha256"; do
+                if [[ -e "$output/$name" || -L "$output/$name" ]]; then
+                    echo "refusing to overwrite $output/$name" >&2
+                    exit 1
+                fi
+            done
+            # Keep the loose .app out of the rehearsal's release asset inventory.
+            scratch=$(mktemp -d "$output/.macos-app.XXXXXXXX")
+            trap 'rm -rf "$scratch"' EXIT
+            pin=43dd56f680310f2eef22b11b272d2497ef17caf0
+            step=.github/actions/macos-module-app
+            git -C "$scratch" init --quiet
+            GIT_ALLOW_PROTOCOL=file:https git -C "$scratch" fetch --quiet --depth 1 \
+                "${CORTEXKIT_COMMONS_REPOSITORY:-https://github.com/cortexkit/commons}" "$pin"
+            git -C "$scratch" -c core.autocrlf=false checkout --quiet "$pin" -- "$step"
+            app_script="$scratch/$step/module_app.py"
+            asset_dir="$scratch/assets"
+            "$python" -B "$app_script" build --module-id engram --identity ad-hoc --version "$version" \
+                --program "$release_dir/ck-engram" --notices "$notices" --output "$asset_dir"
         else
             "$python" scripts/release/assets.py pack "$release_dir" "$output" "$target" --notices "$notices"
         fi
-        "$python" scripts/release/assets.py verify-target "$output" "$target" "$version" "$revision" \
-            ${verify_flags[@]+"${verify_flags[@]}"}
+        "$python" scripts/release/assets.py verify-target "$asset_dir" "$target" "$version" "$revision"
         "$python" scripts/release/third_party_notices.py check --target "$rust_target" \
-            --archive "$output/ck-engram-$target.zip"
+            --archive "$asset_dir/$asset"
+        if [[ "$target" == darwin-* ]]; then
+            "$python" -B "$app_script" check --module-id engram --team-id ad-hoc --notarized false \
+                --version "$version" --notices "$notices" --archive "$asset_dir/$asset"
+            mv "$asset_dir/$asset" "$asset_dir/$asset.sha256" "$output/"
+        fi
     )
 done
 

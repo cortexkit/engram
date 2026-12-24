@@ -73,6 +73,7 @@ def run(args):
         if args.mode == "generate":
             command += ["--output", from_root(args.output)]
         else:
+            # The pinned checker reads notices at the ZIP root or inside an app's Resources.
             command += ["--archive", from_root(args.archive)]
         subprocess.run(command, cwd=ROOT, check=True)
 

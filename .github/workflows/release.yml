@@ -14,10 +14,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The oldest public core whose hub removes the files of a finished move when
-  # engram asks for it. With an older one they stay for seven days. A tagged
-  # release without this value is refused; a manual run works without it.
-  ENGRAM_REQUIRES_CORE: '0.25.19'
+  # The oldest core that can install the Mac app. Its hub also removes the files
+  # of a finished move when engram asks for it. A tagged release without this
+  # value is refused; a manual run works without it.
+  ENGRAM_REQUIRES_CORE: '0.25.36'
 
 jobs:
   verify:
@@ -185,20 +185,29 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
           rm -f "$CERTIFICATE_PATH"
 
-      - name: Sign, package and notarize the macOS archive
+      - name: Write the App Store Connect key
         if: runner.os == 'macOS'
         env:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
-          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
-          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: |
           : "${APP_STORE_CONNECT_API_KEY:?missing App Store Connect API key}"
-          export APP_STORE_CONNECT_API_KEY_PATH="$RUNNER_TEMP/notary-key.p8"
           umask 077
-          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$APP_STORE_CONNECT_API_KEY_PATH"
-          unset APP_STORE_CONNECT_API_KEY
-          bash scripts/release/macos-sign-notarize.sh "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET" \
-            target/THIRD-PARTY-NOTICES.md
+          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$RUNNER_TEMP/notary-key.p8"
+
+      - name: Build, sign and notarize the macOS app
+        if: runner.os == 'macOS'
+        id: app
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        with:
+          mode: build
+          module-id: engram
+          program: ${{ env.RELEASE_DIR }}/ck-engram
+          version: ${{ env.RELEASE_VERSION }}
+          notices: target/THIRD-PARTY-NOTICES.md
+          output: target/release-assets
+          api-key-path: ${{ runner.temp }}/notary-key.p8
+          api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
 
       - name: Remove signing credentials
         if: always() && runner.os == 'macOS'
@@ -220,13 +229,27 @@ jobs:
           python scripts/release/third_party_notices.py check --target "$RUST_TARGET" \
             --archive "target/release-assets/ck-engram-$RELEASE_TARGET.zip"
 
-      - name: Verify the packaged binary and checksum the final ZIP
+      - name: Verify the packaged binary and the final ZIP checksum
         run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
+
+      - name: Check the finished macOS app ZIP
+        if: runner.os == 'macOS'
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        with:
+          mode: check
+          module-id: engram
+          archive: ${{ steps.app.outputs.archive }}
+          version: ${{ env.RELEASE_VERSION }}
+          notices: target/THIRD-PARTY-NOTICES.md
+          team-id: 5R5846NBPW
+          notarized: 'true'
 
       - uses: actions/upload-artifact@v4
         with:
           name: build-${{ matrix.target }}
-          path: target/release-assets/
+          path: |
+            target/release-assets/ck-engram-${{ matrix.target }}.zip
+            target/release-assets/ck-engram-${{ matrix.target }}.zip.sha256
           if-no-files-found: error
 
   oldest-macos:
@@ -247,14 +270,14 @@ jobs:
           set -euo pipefail
           sw_vers
           shasum -a 256 --check ck-engram-darwin-arm64.zip.sha256
-          unzip -q ck-engram-darwin-arm64.zip
-          program=$(find . -type f -name ck-engram)
-          # A browser marks what it downloads, and macOS then asks Apple about the
-          # program before its first start.
-          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$program"
-          codesign --verify --strict --verbose=2 "$program"
-          # A plain program can't carry Apple's ticket, so this asks for it online.
-          codesign --test-requirement='=notarized' --check-notarization --verify --verbose=2 "$program"
+          ditto -x -k ck-engram-darwin-arm64.zip .
+          app=CortexKit.app
+          program=$app/Contents/MacOS/ck-engram
+          # A browser marks what it downloads, and macOS then judges the app
+          # before its first start.
+          xattr -r -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$app"
+          xcrun stapler validate "$app"
+          spctl --assess --type execute --verbose=2 "$app"
           "$program" --version | grep -F "${RELEASE_REVISION:0:8}"
           "$program" --manifest | python3 -c 'import json, sys; json.load(sys.stdin)'
 

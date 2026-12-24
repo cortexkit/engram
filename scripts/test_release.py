@@ -1,7 +1,7 @@
 """Exercise the release scripts and workflow without compiling Rust or using the network.
 
-Every test works in a scratch Git repository with stand-ins for cargo, readelf,
-codesign and gh, and checks what the scripts refuse. Needs Python 3.11 or newer.
+The scripts run in scratch Git repositories with stand-ins for cargo, readelf
+and gh. Needs Python 3.11 or newer.
 """
 
 import contextlib
@@ -212,13 +212,31 @@ class ArchiveTest(ScratchRepository):
     def pack(self, target="linux-x64"):
         return self.assets("pack", self.source, self.built, target, "--notices", self.notices)
 
-    def verify(self, **env):
-        return self.assets("verify-target", self.built, "linux-x64", VERSION, self.revision, **env)
+    def pack_mac_app(self, *, notarized=True):
+        # A signed executable that was detached from its app would not start on macOS.
+        program = self.source / "app-program"
+        _, _, script = self.program.read_text(encoding="utf-8").partition("\n")
+        executable(program, 'test -f "$(dirname "$0")/../Info.plist" || exit 91\n' + script)
+        path = self.archive("darwin-arm64")
+        path.parent.mkdir(exist_ok=True)
+        with ZipFile(path, "x") as archive:
+            archive.writestr("CortexKit.app/", "")
+            archive.write(program, "CortexKit.app/Contents/MacOS/ck-engram")
+            archive.writestr("CortexKit.app/Contents/Info.plist", "info plist")
+            archive.write(self.notices, "CortexKit.app/Contents/Resources/THIRD-PARTY-NOTICES.md")
+            archive.writestr("CortexKit.app/Contents/Resources/CortexKit.icns", "icon")
+            archive.writestr("CortexKit.app/Contents/_CodeSignature/CodeResources", "signature")
+            if notarized:
+                archive.writestr("CortexKit.app/Contents/CodeResources", "ticket")
+        path.with_suffix(".zip.sha256").write_bytes(assets.checksum(path))
+
+    def verify(self, target="linux-x64", **env):
+        return self.assets("verify-target", self.built, target, VERSION, self.revision, **env)
 
     def pack_all(self):
-        # Only the Linux archive can be run here. The others get their checksum
-        # the way verify-target writes it.
-        for target in assets.TARGETS:
+        self.pack_mac_app()
+        # The plain archives get their checksum the way verify-target writes it.
+        for target in assets.PLAIN_TARGETS:
             result = self.pack(target)
             self.assertEqual(result.returncode, 0, result.stderr)
             path = self.archive(target)
@@ -235,6 +253,54 @@ class ArchiveTest(ScratchRepository):
         with ZipFile(self.archive()) as archive:
             self.assertEqual(archive.namelist(), ["ck-engram", "THIRD-PARTY-NOTICES.md"])
         self.assertEqual(self.archive().with_suffix(".zip.sha256").read_bytes(), assets.checksum(self.archive()))
+
+    def test_macos_program_is_verified_inside_its_app(self):
+        target = "darwin-arm64"
+        for notarized in (True, False):
+            with self.subTest(notarized=notarized):
+                self.pack_mac_app(notarized=notarized)
+                result = self.verify(target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"full commit {self.revision}", result.stdout)
+                self.archive(target).unlink()
+
+    def test_macos_zip_cannot_hold_a_plain_program(self):
+        self.pack_all()
+        target = "darwin-arm64"
+        path = self.archive(target)
+        with ZipFile(path, "w") as archive:
+            archive.write(self.program, "ck-engram")
+            archive.write(self.notices, "THIRD-PARTY-NOTICES.md")
+        path.with_suffix(".zip.sha256").write_bytes(assets.checksum(path))
+        self.assertRefused(self.verify(target), "expected only CortexKit.app")
+        self.assertRefused(self.assemble("--dry-run"), "expected only CortexKit.app")
+
+    def test_macos_zip_rejects_an_extra_file_even_inside_the_app(self):
+        self.pack_mac_app()
+        path = self.archive("darwin-arm64")
+        with ZipFile(path, "a") as archive:
+            archive.writestr("CortexKit.app/Contents/Resources/extra.txt", "unexpected")
+        path.with_suffix(".zip.sha256").write_bytes(assets.checksum(path))
+        self.assertRefused(self.verify("darwin-arm64"), "unexpected or invalid entry")
+
+    def test_macos_check_does_not_replace_an_incorrect_checksum(self):
+        self.pack_mac_app()
+        sidecar = self.archive("darwin-arm64").with_suffix(".zip.sha256")
+        sidecar.write_bytes(b"incorrect\n")
+        self.assertRefused(self.verify("darwin-arm64"), "checksum does not match the ZIP")
+        self.assertEqual(sidecar.read_bytes(), b"incorrect\n")
+
+    def test_macos_app_rejects_wrong_commit_and_leaked_paths(self):
+        target = "darwin-arm64"
+        other_commit = self.revision[:-1] + ("1" if self.revision[-1] == "0" else "0")
+        program(self.program, self.revision, manifest_revision=other_commit)
+        self.pack_mac_app()
+        self.assertRefused(self.verify(target), "--manifest names commit")
+        self.archive(target).unlink()
+        program(self.program, self.revision)
+        self.notices.write_text(f"license {self.root}/target/licenses.md", encoding="utf-8")
+        self.pack_mac_app()
+        self.assertRefused(self.verify(target), "contains a path under the source checkout")
 
     def test_missing_or_empty_license_texts_are_refused(self):
         self.notices.unlink()
@@ -385,39 +451,6 @@ class ArchiveTest(ScratchRepository):
         self.assertRefused(self.assemble("--dry-run"), "checksum does not match the ZIP")
 
 
-class MacSigningTest(ScratchRepository):
-    def setUp(self):
-        super().setUp()
-        self.calls = self.base / "calls"
-        for tool in ("codesign", "xcrun"):
-            executable(self.tools / tool, f'echo "{tool} $*" >> "$CALLS"\n')
-        executable(self.tools / "security", "echo '  1) 0123 \"Apple Development: Someone\"'\n")
-        program(self.base / "build/ck-engram", self.revision)
-        (self.base / "notices.md").write_text("license texts\n", encoding="utf-8")
-
-    def sign(self, *flags, **env):
-        return self.run_script("bash", "scripts/release/macos-sign-notarize.sh", *flags, self.base / "build",
-                               self.base / "assets", "darwin-arm64", self.base / "notices.md",
-                               CALLS=str(self.calls), **env)
-
-    def test_missing_credentials_never_fall_back_to_an_ad_hoc_signature(self):
-        self.assertRefused(self.sign(), "App Store Connect API key path is required")
-        key = self.base / "key"
-        key.write_text("not a key", encoding="utf-8")
-        self.assertRefused(self.sign(APP_STORE_CONNECT_API_KEY_PATH=str(key), APP_STORE_CONNECT_API_KEY_ID="id",
-                                     APP_STORE_CONNECT_API_ISSUER_ID="issuer"),
-                           "exactly one valid Developer ID Application")
-        self.assertFalse(self.calls.exists())
-
-    def test_ad_hoc_signature_is_announced_and_refused_on_github(self):
-        self.assertRefused(self.sign("--ad-hoc", GITHUB_ACTIONS="true"), "refused on GitHub")
-        self.assertFalse(self.calls.exists())
-        result = self.sign("--ad-hoc")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("AD HOC SIGNED", result.stdout)
-        self.assertIn("codesign --force --sign - --identifier ck-engram --options runtime", self.calls.read_text())
-
-
 class LinuxToolsTest(ScratchRepository):
     def test_a_download_with_another_checksum_is_refused(self):
         executable(self.tools / "uname", "echo x86_64\n")
@@ -512,7 +545,26 @@ class WorkflowTest(ScratchRepository):
         self.assertEqual(jobs["publish"]["if"], "github.event_name == 'push' && github.ref_type == 'tag'")
         self.assertEqual(jobs["publish"]["needs"], ["verify", "assemble"])
         self.assertRegex(self.workflow["env"]["ENGRAM_REQUIRES_CORE"], r"^\d+\.\d+\.\d+$")
-        self.assertNotIn("--ad-hoc", self.text)
+
+    def test_macos_build_and_final_gate_use_the_same_pinned_shared_action(self):
+        steps = self.workflow["jobs"]["build"]["steps"]
+        action = "cortexkit/commons/.github/actions/macos-module-app@"
+        app_steps = [step for step in steps if step.get("uses", "").startswith(action)]
+        self.assertEqual([step["with"]["mode"] for step in app_steps], ["build", "check"])
+        build, check = app_steps
+        self.assertRegex(build["uses"].removeprefix(action), r"\A[0-9a-f]{40}\Z")
+        self.assertEqual(check["uses"], build["uses"])
+        self.assertEqual(steps[-2], check)
+        self.assertTrue(steps[-1]["uses"].startswith("actions/upload-artifact@"))
+        for step in app_steps:
+            self.assertEqual(step["with"]["module-id"], "engram")
+            self.assertEqual(step["if"], "runner.os == 'macOS'")
+        self.assertEqual(check["with"]["archive"], "${{ steps.app.outputs.archive }}")
+        self.assertEqual(check["with"]["notarized"], "true")
+        self.assertEqual(check["with"]["team-id"], "5R5846NBPW")
+        self.assertNotIn("identity", build["with"])
+        rehearsal = (ROOT / "scripts/release/rehearse.sh").read_text(encoding="utf-8")
+        self.assertIn(f"pin={build['uses'].removeprefix(action)}\n", rehearsal)
 
     def test_the_tag_must_equal_the_crate_version(self):
         executable(self.tools / "cargo", f"""echo '{json.dumps({"packages": [
