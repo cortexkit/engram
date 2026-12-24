@@ -408,11 +408,20 @@ fn a_copied_computer_is_named_as_the_reason_that_backups_stopped() {
     assert!(!detail.contains("Capture halted"), "{detail}");
     let summary = summary.unwrap();
     assert!(summary.starts_with(whole), "{summary}");
-    // What the overview shows.
-    assert_eq!(
-        state.backup_health_problem_at([7; 16], true, NOW * 1000, None),
-        Some(json!({"code": "cloud_equivocation_detected", "sentence": COPIED_COMPUTER_SENTENCE}))
-    );
+    // What the overview shows, already after the first refusal: no later backup
+    // from here can work, either.
+    for failures in [3, 1] {
+        state.health_cache.write().unwrap().capture_failure_count = failures;
+        state.record_capture_failure_gate_evaluation(failures == 3);
+        assert_eq!(
+            state.backup_health_problem_at([7; 16], true, NOW * 1000, None),
+            Some(json!({
+                "code": "cloud_equivocation_detected",
+                "sentence": COPIED_COMPUTER_SENTENCE
+            })),
+            "after {failures}"
+        );
+    }
 
     // The same refusal can come from an upload, and it is kept in the history.
     for (code, publishing) in [
