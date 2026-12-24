@@ -2227,6 +2227,12 @@ pub const NOTHING_TO_CAPTURE_CODE: &str = "nothing_to_capture";
 /// does not converge and reports it as a failure under its own code.
 pub const STALE_DEDUP_PLAN_CODE: &str = "stale_dedup_plan";
 
+/// An unfinished upload lost its place in the cloud, because the computer was
+/// off or offline for too long. The staged generation was retired, and the
+/// next capture uploads everything again. Neither the capture nor the dedup map
+/// did anything wrong, so this counts like `STALE_DEDUP_PLAN_CODE`: no strike.
+pub const RESERVATION_ENDED_CODE: &str = "publish_reservation_ended";
+
 /// Logical capture I/O measured without adding reads to the capture path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureAttemptCost {
@@ -3459,6 +3465,7 @@ impl EngramStore {
             // read outage also has not completed a fresh capture.
             let idle = outcome_code == Some(NOTHING_TO_CAPTURE_CODE)
                 || outcome_code == Some(STALE_DEDUP_PLAN_CODE)
+                || outcome_code == Some(RESERVATION_ENDED_CODE)
                 || outcome_code == Some(TRANSIENT_DEDUP_READ_CODE);
             let failed = failed && !idle;
             let carry_streak = idle && previous_streak > 0;

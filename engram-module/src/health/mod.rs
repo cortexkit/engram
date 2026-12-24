@@ -712,6 +712,9 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
         "stale_dedup_plan" | "stale_publication_base" | "publish_staging_incompatible" => {
             "Cloud backup retrying: a fresh backup is needed".into()
         }
+        engram_store::RESERVATION_ENDED_CODE => {
+            "Cloud backup starting over: the last upload wasn't finished in time".into()
+        }
         "publish_reservation_expired" | "publish_reservation_refresh_failed" => {
             "Cloud backup retrying: the upload reservation expired".into()
         }
@@ -1137,6 +1140,8 @@ pub(crate) fn capture_outcome_class(code: &str) -> &'static str {
         // failure gate on the re-capture that repairs it. A sequence that
         // does not converge ends as stale_dedup_plan_degraded, which does.
         engram_store::STALE_DEDUP_PLAN_CODE => "transient",
+        // An unfinished upload lost its place in the cloud and starts over.
+        engram_store::RESERVATION_ENDED_CODE => "transient",
         // A caller sent a malformed request. Nothing about the box is wrong.
         "invalid_request" => "caller",
         // Configuration, not failure: the module cannot capture until an

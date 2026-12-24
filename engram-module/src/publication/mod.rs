@@ -207,7 +207,7 @@ pub(crate) async fn drain_staged_backlog(
                         "reading the cloud storage use stopped unexpectedly"
                     );
                 }
-                if code != "stale_dedup_plan" {
+                if code != "stale_dedup_plan" && code != engram_store::RESERVATION_ENDED_CODE {
                     break;
                 }
             }
@@ -1091,7 +1091,7 @@ impl EngramState {
                         code,
                         &condemned_object_ids,
                     )?;
-                    return Err(("stale_dedup_plan".into(), detail));
+                    return Err((engram_store::RESERVATION_ENDED_CODE.into(), detail));
                 }
                 let mut next_pub_id = [0u8; 16];
                 getrandom::getrandom(&mut next_pub_id).map_err(|error| {

@@ -326,6 +326,27 @@ fn a_backup_that_waits_for_a_week_keeps_what_it_uploaded() {
 }
 
 #[test]
+fn an_upload_that_ran_out_of_time_never_counts_as_a_stale_dedup_map() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xc9) else { return };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    proxy.set_fault(Some(Box::new(|request| {
+        (request.method == "PUT").then_some(ProxyFault::ClaimExpired)
+    })));
+    for run in 0..=crate::publication::recovery::MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS {
+        f.write_module(200_001 + run as usize);
+        let (code, _) = f.run(json!({ "workerUrl": proxy.url() })).unwrap_err();
+        assert_eq!(code, engram_store::RESERVATION_ENDED_CODE, "run {run}");
+    }
+    let attempt = f.store().capture_attempt().unwrap().unwrap();
+    assert_eq!(attempt.consecutive_failures, 0);
+
+    proxy.set_fault(None);
+    let reply = f.run(json!({ "workerUrl": proxy.url() })).unwrap();
+    assert_eq!(reply["published"], true);
+}
+
+#[test]
 fn backing_up_one_module_uploads_the_waiting_full_backup_first() {
     let _guards = serial();
     let Some(f) = Fixture::new(0xc3) else { return };

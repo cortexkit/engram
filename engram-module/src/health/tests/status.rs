@@ -1543,6 +1543,25 @@ fn reuse_not_in_source_replans_the_refused_id_and_is_named_in_status() {
     let status = state.status(&json!({}));
     assert_eq!(status["captureAttempt"]["code"], "stale_dedup_plan");
     assert_eq!(status["captureAttempt"]["class"], "transient");
+
+    // An upload that ran out of time isn't a failure either, but says so.
+    store
+        .record_capture_attempt_with_cost(
+            Some(engram_store::RESERVATION_ENDED_CODE),
+            None,
+            None,
+            None,
+            engram_store::CaptureCaller::Scheduler,
+        )
+        .unwrap();
+    let latched = store.capture_attempt().unwrap().unwrap();
+    assert_eq!(latched.consecutive_failures, 2);
+    let status = state.status(&json!({}));
+    assert_eq!(status["captureAttempt"]["class"], "transient");
+    assert_eq!(
+        crate::health::backup_run_failure_sentence(engram_store::RESERVATION_ENDED_CODE, 0, true),
+        "Cloud backup starting over: the last upload wasn't finished in time"
+    );
     drop(state);
     let _ = std::fs::remove_dir_all(path);
 }

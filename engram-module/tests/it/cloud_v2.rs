@@ -351,7 +351,7 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
         recovery_params,
     )
     .await;
-    assert_eq!(replan["code"], "stale_dedup_plan", "{replan}");
+    assert_eq!(replan["code"], "publish_reservation_ended", "{replan}");
     assert!(
         replan["message"]
             .as_str()

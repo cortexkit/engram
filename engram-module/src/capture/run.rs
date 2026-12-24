@@ -2150,6 +2150,22 @@ impl EngramState {
                     project,
                 );
             }
+            Err((code, _))
+                if code == engram_store::RESERVATION_ENDED_CODE
+                    && stale_dedup_retry_available(params) =>
+            {
+                // The staged generation is gone, so capture again. The dedup map
+                // isn't stale, so this doesn't count as a repair of it below.
+                let mut retry = params.clone();
+                retry["staleDedupRetry"] = json!(true);
+                return self.backup_run_selected_inner(
+                    &retry,
+                    capture_cost,
+                    manifest_upload_limit,
+                    caller,
+                    project,
+                );
+            }
             Err((code, message))
                 if code == "stale_dedup_plan" && stale_dedup_retry_available(params) =>
             {
