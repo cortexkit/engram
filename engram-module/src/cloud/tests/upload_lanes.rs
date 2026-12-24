@@ -981,6 +981,7 @@ fn send_one_object_per_lane(target: &CloudTarget) -> (usize, Result<(), CloudErr
     let mut confirmed = 0;
     let result = UploadLanes::new(
         target,
+        &super::super::cut_off::CutOffClient::new().unwrap(),
         &directory.0.join("staging"),
         (MANIFEST_ID, Bytes::new()),
         UploadPolicy::current(),
@@ -991,7 +992,7 @@ fn send_one_object_per_lane(target: &CloudTarget) -> (usize, Result<(), CloudErr
             confirmed += 1;
             Ok(())
         },
-        || false,
+        super::super::upload_lanes::Pause::default,
     );
     (confirmed, result.map(|_| ()))
 }

@@ -1100,6 +1100,7 @@ fn backup_app_contract_samples_match_production_replies() {
         &client,
         account,
     ));
+    paused_upload_replies(&runtime, &mut samples);
     runtime.block_on(quota_replies(&mut route, &mut samples));
     runtime.block_on(left_out_replies(&mut route, &mut samples, account));
     runtime.block_on(credit_replies(&mut route, &mut samples, account));
@@ -1458,6 +1459,98 @@ async fn removed_computer_replies(
             "action":"sql", "sql":format!("DELETE FROM {table} WHERE device=x'{computer}'"),
         }}));
     }
+}
+
+/// A pause while a backup uploads: first the upload still ends, then it waits.
+fn paused_upload_replies(runtime: &tokio::runtime::Runtime, samples: &mut Samples<'_>) {
+    let (path, state) =
+        crate::enrollment::recovery_seal::with_test_reply(VAULT_RECOVERY_KEY, || {
+            test_support::publish_staleness_fixture(Some(3_600), 1)
+        });
+    test_support::mark_cloud_enrollment(&state);
+    state.settings.test_cloud_url("http://offline.invalid");
+    let account = state.enrollment().unwrap().account_id;
+    let store = state.store.clone().unwrap();
+    let waiting = store.list_unpublished_generations().unwrap().remove(0);
+    store
+        .put_publication_sources(waiting.pub_id, b"[]")
+        .unwrap();
+    store
+        .put_publication_reservation(&engram_store::PublicationReservationRow {
+            pub_id: waiting.pub_id,
+            bytes: 1,
+            expires_at: super::now_ms() + 86_400_000,
+        })
+        .unwrap();
+    store.mark_publication_reserved(waiting.pub_id).unwrap();
+    let mut route = Route::new(state);
+    let state = Arc::clone(&route.state);
+    let guard = RunGuard::acquire(&state, crate::RunKind::Backup).unwrap();
+    let activity = state.backup_activity.start(account, false);
+    activity_totals(&state);
+    let uploading = state.begin_upload();
+    let mut unsaved = Samples {
+        root: samples.root,
+        ids: BTreeMap::new(),
+        replies: BTreeMap::new(),
+    };
+    runtime.block_on(route.call(
+        &mut unsaved,
+        "pause",
+        "backup.pause",
+        json!({"requestKey":"pause"}),
+        None,
+    ));
+    let ending = runtime.block_on(route.call(
+        samples,
+        "overview-paused-upload-ending",
+        "backup.overview",
+        json!({}),
+        None,
+    ));
+    assert_eq!(ending["result"]["state"], "paused");
+    assert_eq!(ending["result"]["progress"]["phase"], "uploading");
+    drop((uploading, activity, guard));
+    let waits = runtime.block_on(route.call(
+        samples,
+        "overview-paused-upload-waits",
+        "backup.overview",
+        json!({}),
+        None,
+    ));
+    assert_eq!(waits["result"]["sentence"], ending["result"]["sentence"]);
+    let at = super::now_ms();
+    super::history::record(
+        &store,
+        account,
+        engram_store::BackupRun {
+            started_at_ms: at,
+            ended_at_ms: at,
+            trigger: engram_store::BackupRunTrigger::Capture(
+                engram_store::GenerationTrigger::Scheduled,
+            ),
+            outcome: engram_store::BackupRunOutcome::Staged,
+            generation: Some(3),
+            bytes_uploaded: 4_194_304,
+            objects_uploaded: 7,
+            code: Some(super::STEPPED_ASIDE_CODE.into()),
+            reason: Some(super::UPLOAD_PAUSED_SENTENCE.into()),
+        },
+    );
+    runtime.block_on(route.call(
+        samples,
+        "history-upload-paused",
+        "backup.history",
+        json!({"limit":1}),
+        None,
+    ));
+    drop((route, state, store));
+    fs::remove_dir_all(path).unwrap();
+}
+
+fn activity_totals(state: &EngramState) {
+    let objects = [([1; 16], 3_000_000), ([2; 16], 1_000_000)];
+    state.backup_activity.upload_totals(objects.into_iter());
 }
 
 async fn quota_replies(route: &mut Route, samples: &mut Samples<'_>) {

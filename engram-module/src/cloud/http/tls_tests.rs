@@ -9,6 +9,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig, ServerConnection, StreamOwned};
 
 use super::{client_builder, CloudTarget};
+use crate::cloud::cut_off::CutOffClient;
 use crate::https::{client_config, CERTIFICATE_UNVERIFIED_CODE, CERTIFICATE_UNVERIFIED_MESSAGE};
 use rustls::crypto::aws_lc_rs;
 
@@ -138,11 +139,12 @@ fn cloud_https_child() {
         return;
     }
 
-    let (address, server) = start_server(if scenario == "expired" {
+    let certificate = if scenario == "expired" {
         EXPIRED_DER
     } else {
         SERVER_DER
-    });
+    };
+    let (address, server) = start_server(certificate);
     let host = if scenario == "wrong-name" {
         "127.0.0.1"
     } else {
@@ -152,13 +154,33 @@ fn cloud_https_child() {
         .get(format!("https://{host}:{}", address.port()))
         .send();
     let alpn = server.join().unwrap();
+
+    // Uploads have a client of their own, which has to judge the same way.
+    let (address, server) = start_server(certificate);
+    let uploads = CutOffClient::new().unwrap();
+    let upload = uploads
+        .send(
+            uploads
+                .client()
+                .get(format!("https://{host}:{}", address.port())),
+        )
+        .unwrap();
+    assert_eq!(server.join().unwrap(), alpn);
+
     match scenario.as_str() {
         "trusted" => {
+            assert_eq!(upload.unwrap().status, 200);
             assert_eq!(reply.unwrap().text().unwrap(), "ok");
             assert_eq!(alpn.as_deref(), Some(b"http/1.1".as_slice()));
             assert!(cortexkit_tls::used_computer_list());
         }
         "wrong-name" | "expired" => {
+            assert!(matches!(
+                upload.map(|reply| reply.status),
+                Err(super::AttemptError::Answered(
+                    super::CloudError::CertificateUnverified
+                ))
+            ));
             assert!(matches!(
                 super::classify_send_error(reply.unwrap_err()),
                 super::AttemptError::Answered(super::CloudError::CertificateUnverified)

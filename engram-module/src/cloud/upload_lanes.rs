@@ -9,6 +9,7 @@
 //! caller, so the store is never touched by a lane. A lane makes one attempt at
 //! one object at a time and holds only that object's body.
 
+use super::cut_off::{cut_off_due, CutOffClient};
 use super::reservation_extension::reservation_now_ms;
 use super::*;
 use std::collections::HashMap;
@@ -87,6 +88,19 @@ pub(super) enum Sent {
     Paused,
 }
 
+/// The caller's answer to whether to go on uploading.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Pause {
+    /// Start nothing new, and let what is in flight finish.
+    pub(super) now: bool,
+    /// The upload was asked to stop at this time. That pauses too, and after a
+    /// while it cuts off what is still in flight.
+    pub(super) stop_since: Option<Instant>,
+}
+
+/// How often the coordinator asks for a pause while it waits for a lane.
+const ASK_EVERY: Duration = Duration::from_millis(250);
+
 /// The upload lanes of one publish.
 pub(super) struct UploadLanes<'a> {
     lane: Lane<'a>,
@@ -148,6 +162,7 @@ impl LaneLimit {
 /// What every lane needs to upload an object. Shared, and never changed.
 struct Lane<'a> {
     target: &'a CloudTarget,
+    wire: &'a CutOffClient,
     staging_dir: &'a std::path::Path,
     /// The manifest's authenticated bytes. They are uploaded as they were
     /// checked, not read from staging again.
@@ -173,6 +188,9 @@ enum LaneError {
     /// The PUT timed out or its connection was lost. On a slow uplink this
     /// means too many lanes.
     LinkLost(String),
+    /// The upload was asked to stop and this PUT took too long to finish. It
+    /// says nothing about the uplink, and the object is sent another time.
+    CutOff,
     /// Anything else, including the edge reporting that a connection behind it
     /// was lost, which says nothing about this computer's uplink.
     Other(AttemptError),
@@ -206,6 +224,7 @@ struct Waiting {
 impl<'a> UploadLanes<'a> {
     pub(super) fn new(
         target: &'a CloudTarget,
+        wire: &'a CutOffClient,
         staging_dir: &'a std::path::Path,
         manifest: ([u8; 16], Bytes),
         policy: UploadPolicy,
@@ -213,6 +232,7 @@ impl<'a> UploadLanes<'a> {
         Self {
             lane: Lane {
                 target,
+                wire,
                 staging_dir,
                 manifest,
                 one_lane_timeout: policy.one_lane_timeout,
@@ -231,13 +251,13 @@ impl<'a> UploadLanes<'a> {
     /// returned in preference to a lost connection, so a caller never retries a
     /// publish that the edge has refused.
     ///
-    /// `pause` is asked on this thread after every upload. Once it says yes, no
-    /// new attempt starts, and the call returns when nothing is in flight.
+    /// `pause` is asked on this thread several times a second. Once it says yes,
+    /// no new attempt starts, and the call returns when nothing is in flight.
     pub(super) fn send(
         &mut self,
         batch: &[PendingUpload<'_>],
         confirmed: impl FnMut(ConfirmedUpload<'_>) -> Result<(), CloudError>,
-        pause: impl FnMut() -> bool,
+        pause: impl FnMut() -> Pause,
     ) -> Result<Sent, CloudError> {
         if batch.is_empty() {
             return Ok(Sent::Everything);
@@ -286,6 +306,7 @@ impl<'a> UploadLanes<'a> {
             // The coordinator owns `jobs`: returning drops it, which ends the lanes.
             Coordinator {
                 batch,
+                wire: lane.wire,
                 limit,
                 confirmed,
                 pause,
@@ -306,6 +327,7 @@ type LaneOutcome =
 
 struct Coordinator<'a, F, P> {
     batch: &'a [PendingUpload<'a>],
+    wire: &'a CutOffClient,
     limit: &'a mut LaneLimit,
     confirmed: F,
     pause: P,
@@ -323,7 +345,7 @@ struct Coordinator<'a, F, P> {
 impl<F, P> Coordinator<'_, F, P>
 where
     F: FnMut(ConfirmedUpload<'_>) -> Result<(), CloudError>,
-    P: FnMut() -> bool,
+    P: FnMut() -> Pause,
 {
     fn run(
         mut self,
@@ -332,7 +354,11 @@ where
     ) -> Result<Sent, CloudError> {
         let stopped = || CloudError::Http("the upload lanes stopped".into());
         loop {
-            self.paused = self.paused || (self.pause)();
+            let pause = (self.pause)();
+            self.paused |= pause.now || pause.stop_since.is_some();
+            if cut_off_due(pause.stop_since) {
+                self.wire.cut_off();
+            }
             while self.failure.is_none() && !self.paused {
                 let Some(index) = self.next_object() else {
                     break;
@@ -349,14 +375,12 @@ where
                     None => Ok(Sent::Everything),
                 };
             }
-            let (attempt, outcome) = match self.next_retry_at() {
-                Some(at) => {
-                    match finished.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        result => result.map_err(|_| stopped())?,
-                    }
-                }
-                None => finished.recv().map_err(|_| stopped())?,
+            let wait = self.next_retry_at().map_or(ASK_EVERY, |at| {
+                at.saturating_duration_since(Instant::now()).min(ASK_EVERY)
+            });
+            let (attempt, outcome) = match finished.recv_timeout(wait) {
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                result => result.map_err(|_| stopped())?,
             };
             self.in_flight
                 .retain(|running| running.index != attempt.index);
@@ -489,6 +513,15 @@ where
             }
         };
         let tries = self.tries.entry(attempt.index).or_default();
+        if matches!(error, LaneError::CutOff) {
+            // Not stored as far as is known, so the batch isn't finished.
+            self.waiting.push(Waiting {
+                index: attempt.index,
+                ready_at: Instant::now(),
+                charged: tries.budget.attempts,
+            });
+            return;
+        }
         tries.transport_loss |= matches!(
             &error,
             LaneError::LinkLost(_) | LaneError::Other(AttemptError::Transport(_))
@@ -509,6 +542,7 @@ where
                     &mut admit_retry,
                 )
                 .map_err(|error| error.into_upload_error(&what)),
+            LaneError::CutOff => unreachable!("returned above"),
             LaneError::Other(error) => tries
                 .budget
                 .charge(&what, error, true, &mut admit_retry)
@@ -559,7 +593,7 @@ impl Lane<'_> {
             return Err(expired_upload_receipt(upload.claim_expires_at, now).into());
         }
         let request = self
-            .target
+            .wire
             .client()
             .put(format!(
                 "{}/o/{}",
@@ -577,10 +611,14 @@ impl Lane<'_> {
                 &upload.claim_header,
             )
             .body(wire);
-        let reply = send_and_read(request).map_err(|error| match error {
-            AttemptError::Transport(detail) => LaneError::LinkLost(detail),
-            error => LaneError::Other(error),
-        })?;
+        let reply =
+            self.wire
+                .send(request)
+                .ok_or(LaneError::CutOff)?
+                .map_err(|error| match error {
+                    AttemptError::Transport(detail) => LaneError::LinkLost(detail),
+                    error => LaneError::Other(error),
+                })?;
         let reply = refuse_edge_loss(reply)?;
         if reply.status != 200 {
             let text = reply.error_text();

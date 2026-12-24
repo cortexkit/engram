@@ -1064,10 +1064,20 @@ impl EngramState {
                 },
             );
             if matches!(result, Err(cloud::CloudError::SteppedAside)) {
-                tracing::info!("an upload stopped to make way for a request; it continues later");
+                let paused = self.upload_is_paused();
+                if paused {
+                    tracing::info!("an upload stopped because backups were paused");
+                    // The pause may already be over by now, and the scheduler
+                    // should then go on with this upload at once.
+                    self.backup_activity.pause_changed.notify_one();
+                } else {
+                    tracing::info!(
+                        "an upload stopped to make way for a request; it continues later"
+                    );
+                }
                 return Err((
                     backup_app::STEPPED_ASIDE_CODE.into(),
-                    backup_app::STEPPED_ASIDE_SENTENCE.into(),
+                    backup_app::stepped_aside_sentence(paused).into(),
                 ));
             }
             if let Some(detail) = result.as_ref().err().and_then(cloud::credit_refusal) {

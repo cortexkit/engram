@@ -178,7 +178,7 @@ pub(crate) fn completed(
             trigger,
             BackupRunOutcome::Staged,
             Some(super::STEPPED_ASIDE_CODE.into()),
-            Some(super::STEPPED_ASIDE_SENTENCE.into()),
+            reply["detail"].as_str().map(Into::into),
         ),
         Ok(_) => {
             let (code, reason) = if params["captureOnly"] == true {

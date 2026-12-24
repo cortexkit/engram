@@ -137,7 +137,7 @@ async fn stream(
             Err(error) => return Err(error),
         };
         if previous.as_ref() != Some(&value) {
-            if !boundary && value.1["state"] == "backing_up" && Instant::now() < next_progress {
+            if !boundary && value.1["progress"].is_object() && Instant::now() < next_progress {
                 // A clock or enrollment tick can arrive before the progress
                 // deadline. Leave a change pending for the rate-limited arm.
                 state.backup_activity.notify();

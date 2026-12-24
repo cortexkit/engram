@@ -2195,15 +2195,15 @@ impl EngramState {
         // attempt's outcome for its whole duration.
         note_capture_phase(store, "publishing");
         let mut credit_pause = None;
-        let mut stepped_aside = false;
+        let mut stepped_aside = None;
         let cloud_result = match self.publish_generation(params, &generation) {
             Ok(result) => result,
             Err((code, sentence)) if code == crate::backup_app::credit::PAUSED => {
                 credit_pause = Some(sentence);
                 None
             }
-            Err((code, _)) if code == crate::backup_app::STEPPED_ASIDE_CODE => {
-                stepped_aside = true;
+            Err((code, sentence)) if code == crate::backup_app::STEPPED_ASIDE_CODE => {
+                stepped_aside = Some(sentence);
                 None
             }
             Err((code, _))
@@ -2394,10 +2394,8 @@ impl EngramState {
             "skipped": skipped,
             "pageDb": page_db,
             "filetree": filetree,
-            "detail": if let Some(sentence) = &credit_pause {
+            "detail": if let Some(sentence) = credit_pause.as_ref().or(stepped_aside.as_ref()) {
                 sentence.as_str()
-            } else if stepped_aside {
-                crate::backup_app::STEPPED_ASIDE_SENTENCE
             } else if published {
                 "captured, committed, and published to the cloud plane"
             } else if params["captureOnly"].as_bool() == Some(true) {
@@ -2408,7 +2406,7 @@ impl EngramState {
                 "captured + committed locally; run backup.publish after configuring cloud credentials"
             },
         });
-        if stepped_aside {
+        if stepped_aside.is_some() {
             reply["uploadSteppedAside"] = json!(true);
         }
         Ok(reply)

@@ -540,12 +540,12 @@ fn a_waiting_request_gets_the_slot_before_anything_else() {
     let state = Arc::new(state);
     let upload = RunGuard::acquire(&state, RunKind::Backup).unwrap();
     let uploading = state.begin_upload();
-    assert!(!state.upload_must_step_aside(), "nobody has asked");
+    assert!(state.upload_must_step_aside().is_none(), "nobody has asked");
     let waiting = {
         let state = Arc::clone(&state);
         std::thread::spawn(move || RunGuard::acquire_over_upload(&state, RunKind::Restore))
     };
-    while !state.upload_must_step_aside() {
+    while state.upload_must_step_aside().is_none() {
         assert!(!waiting.is_finished(), "the request didn't ask");
         std::thread::yield_now();
     }
@@ -581,7 +581,7 @@ fn everything_but_an_upload_answers_busy_at_once() {
         assert_eq!(refusal.err().unwrap().0, "busy");
         assert!(asked.elapsed() < std::time::Duration::from_secs(2));
         assert!(RunGuard::check_available_over_upload(state).is_err());
-        assert!(!state.upload_must_step_aside());
+        assert!(state.upload_must_step_aside().is_none());
     };
     let reading = RunGuard::acquire(&state, RunKind::Backup).unwrap();
     refused_at_once(&state);
@@ -597,6 +597,64 @@ fn everything_but_an_upload_answers_busy_at_once() {
     let restore = RunGuard::acquire_over_upload(&state, RunKind::Restore).unwrap();
     refused_at_once(&state);
     drop(restore);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Pausing is an event: it stops the upload that runs now, also one that has
+/// not begun, and nothing that starts later.
+#[test]
+fn a_pause_stops_only_the_run_that_was_in_the_slot() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, account) = enrolled_local_state();
+    let pause = |until_at_ms| {
+        let started_at_ms = crate::backup_app::now_ms();
+        let store = state.store.as_ref().unwrap();
+        store
+            .with_backup_app_write(account, |write| {
+                write.clear_pause()?;
+                write.put_pause(engram_store::BackupPause {
+                    started_at_ms,
+                    until_at_ms,
+                })
+            })
+            .unwrap();
+        state.pause_running_upload();
+    };
+    let stops = || state.upload_must_step_aside().is_some();
+
+    pause(None);
+    let by_hand = RunGuard::acquire(&state, RunKind::Backup).unwrap();
+    let uploading = state.begin_upload();
+    assert!(!stops(), "an earlier pause doesn't stop it");
+    pause(None);
+    assert!(stops(), "pressing pause again does");
+    drop(uploading);
+    drop(by_hand);
+
+    let reading = RunGuard::acquire(&state, RunKind::Backup).unwrap();
+    pause(None);
+    assert!(!stops(), "there is no upload yet");
+    let uploading = state.begin_upload();
+    assert!(stops(), "its upload waits for the end of the pause");
+    drop(uploading);
+    drop(reading);
+
+    let reading = RunGuard::acquire(&state, RunKind::Backup).unwrap();
+    pause(Some(crate::backup_app::now_ms() + 1));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    drop(state.begin_upload());
+    assert!(!stops(), "the pause was over before the upload began");
+    drop(reading);
+
+    let project = RunGuard::acquire(&state, RunKind::Backup).unwrap();
+    project.keep_slot();
+    let uploading = state.begin_upload();
+    pause(None);
+    assert!(!stops(), "a person waits for this project's copy");
+    assert!(!state.upload_is_paused());
+    drop(uploading);
+    drop(project);
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }

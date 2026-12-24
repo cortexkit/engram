@@ -20,6 +20,7 @@ use tokio_util::bytes::Bytes;
 
 mod backup_setup;
 pub(crate) use backup_setup::WriteVerdict;
+mod cut_off;
 mod device_auth;
 pub(crate) use device_auth::WorkerTokenCache;
 mod device_name;
@@ -2216,8 +2217,18 @@ fn send_and_read(request: reqwest::blocking::RequestBuilder) -> Result<HttpReply
     let response = request.send().map_err(classify_send_error)?;
     let status = response.status().as_u16();
     let headers = response.headers().clone();
-    let body = match response.bytes() {
-        Ok(body) => body.to_vec(),
+    let body = response.bytes().map(|body| body.to_vec());
+    read_reply(status, headers, body)
+}
+
+/// Judge a reply whose status arrived, by whether its body did too.
+fn read_reply(
+    status: u16,
+    headers: reqwest::header::HeaderMap,
+    body: reqwest::Result<Vec<u8>>,
+) -> Result<HttpReply, AttemptError> {
+    let body = match body {
+        Ok(body) => body,
         // An error status is a verdict even when its body is cut off.
         Err(_) if !(200..300).contains(&status) => Vec::new(),
         Err(error) => {
@@ -3360,7 +3371,8 @@ mod tests {
         target: &CloudTarget,
         claim_expires_at: u64,
     ) -> Result<u32, CloudError> {
-        use super::upload_lanes::{PendingUpload, UploadLanes, UploadPolicy};
+        use super::cut_off::CutOffClient;
+        use super::upload_lanes::{Pause, PendingUpload, UploadLanes, UploadPolicy};
         let wire = Bytes::from_static(b"wire");
         let claim = client_ops::PublishClaim {
             object_id: [0xA1; 16],
@@ -3371,6 +3383,7 @@ mod tests {
         let mut retries = None;
         UploadLanes::new(
             target,
+            &CutOffClient::new()?,
             std::path::Path::new("unused-staging"),
             (claim.object_id, wire),
             UploadPolicy::current(),
@@ -3385,7 +3398,7 @@ mod tests {
                 retries = Some(confirmed.retries);
                 Ok(())
             },
-            || false,
+            Pause::default,
         )?;
         Ok(retries.expect("a sent object is confirmed"))
     }

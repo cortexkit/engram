@@ -497,6 +497,27 @@
         }
       }
     },
+    "history-upload-paused": {
+      "frame": "response",
+      "method": "backup.history",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "bytesUploaded": 4194304,
+              "code": "upload_stepped_aside",
+              "endedAt": 1800000001000,
+              "generation": 3,
+              "objectsUploaded": 7,
+              "outcome": "staged",
+              "reason": "The upload stopped because you paused backups. It goes on when the pause ends.",
+              "startedAt": 1800000000000,
+              "trigger": "scheduled"
+            }
+          ]
+        }
+      }
+    },
     "history-upload-stepped-aside": {
       "frame": "response",
       "method": "backup.history",
@@ -728,6 +749,48 @@
           "sentence": "Cloud backup is paused: add credit to your CortexKit account. Your backups are deleted on 2030-02-20 unless credit is added.",
           "state": "out_of_credit",
           "usedBytes": 25019
+        }
+      }
+    },
+    "overview-paused-upload-ending": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "paused",
+          "lastBackupAt": 1800000000000,
+          "paused": {},
+          "progress": {
+            "bytesToUpload": 4000000,
+            "bytesUploaded": 0,
+            "objectsToUpload": 2,
+            "objectsUploaded": 0,
+            "phase": "uploading",
+            "startedAt": 1800000000000
+          },
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "Backups are paused until you resume them. The backup that was uploading goes on after that.",
+          "state": "paused"
+        }
+      }
+    },
+    "overview-paused-upload-waits": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "paused",
+          "lastBackupAt": 1800000000000,
+          "paused": {},
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "Backups are paused until you resume them. The backup that was uploading goes on after that.",
+          "state": "paused"
         }
       }
     },

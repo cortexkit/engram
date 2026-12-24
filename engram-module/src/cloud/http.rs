@@ -4,6 +4,8 @@ use reqwest::blocking::{Client, ClientBuilder};
 
 use super::{AttemptError, CloudError, CloudTarget, CLOUD_REQUEST_TIMEOUT_MS};
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub(super) fn client_builder() -> ClientBuilder {
     Client::builder().use_preconfigured_tls(crate::https::client_config())
 }
@@ -28,6 +30,15 @@ pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
     }
 }
 
+/// The same client for requests that can be cut off (see `cut_off`).
+pub(super) fn upload_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .use_preconfigured_tls(crate::https::client_config())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS))
+        .build()
+}
+
 impl CloudTarget {
     pub(super) fn client(&self) -> Client {
         self.client
@@ -35,7 +46,7 @@ impl CloudTarget {
                 client_builder()
                     // Bound connection and pool checkout independently of the
                     // request timeout so a stalled connection cannot block publish.
-                    .connect_timeout(Duration::from_secs(20))
+                    .connect_timeout(CONNECT_TIMEOUT)
                     .timeout(Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS))
                     // A connection that disappears without a TCP close or reset
                     // (e.g. during host sleep) only fails at timeout. Reqwest

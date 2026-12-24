@@ -95,6 +95,10 @@ pub(crate) async fn handle(
             Ok(Ok(json!({"paused": paused_member(until)})))
         });
         if answer.is_ok() {
+            if method == PAUSE {
+                state.pause_running_upload();
+            }
+            state.backup_activity.pause_changed.notify_one();
             state.refresh_health_cache();
             state.backup_activity.notify();
         }

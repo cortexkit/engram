@@ -61,10 +61,20 @@ pub(crate) fn not_in_backup() -> Refusal {
 }
 
 pub(crate) const NO_CLOUD_CODE: &str = "publish_cloud_not_configured";
-/// An upload that stopped to make way for a person's request.
+/// An upload that stopped to make way for a person's request or for a pause.
 pub(crate) const STEPPED_ASIDE_CODE: &str = "upload_stepped_aside";
 pub(crate) const STEPPED_ASIDE_SENTENCE: &str =
     "The upload paused for something you asked for. It continues by itself.";
+pub(crate) const UPLOAD_PAUSED_SENTENCE: &str =
+    "The upload stopped because you paused backups. It goes on when the pause ends.";
+
+pub(crate) fn stepped_aside_sentence(paused: bool) -> &'static str {
+    if paused {
+        UPLOAD_PAUSED_SENTENCE
+    } else {
+        STEPPED_ASIDE_SENTENCE
+    }
+}
 pub(crate) const NO_CLOUD_SENTENCE: &str = "This computer isn't set up for cloud backup.";
 
 /// Why nothing uploads while the network is metered and the setting that would
@@ -89,6 +99,8 @@ pub(crate) fn recovery_key_status(ks: Option<&crate::keystore::PersistedState>) 
 mod contract_samples;
 #[cfg(test)]
 mod list_computers_tests;
+#[cfg(test)]
+mod pause_tests;
 #[cfg(test)]
 mod scheduling_tests;
 #[cfg(test)]

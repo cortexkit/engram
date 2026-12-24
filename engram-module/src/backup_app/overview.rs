@@ -5,12 +5,34 @@ use serde_json::{json, Value};
 
 const BEHIND_MS: u64 = 36 * engram_core::scheduler::HOURLY_MS;
 
+/// A backup that waits for the end of a pause.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeldUpload {
+    /// Part of it is in the cloud.
+    Begun,
+    /// It is still being read, or none of it has been uploaded.
+    NotBegun,
+}
+
+impl HeldUpload {
+    fn sentence(self) -> &'static str {
+        match self {
+            Self::Begun => "The backup that was uploading goes on after that.",
+            Self::NotBegun => "The newest backup is uploaded after that.",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct OverviewInputs {
     pub(super) now_ms: u64,
     pub(super) progress: Option<Value>,
     pub(super) health_problem: Option<Value>,
     pub(super) pause: Option<BackupPause>,
+    /// Backups were paused while the running backup was already working. A
+    /// backup that somebody starts during a pause isn't held by it.
+    pub(super) run_paused: bool,
+    pub(super) held_upload: Option<HeldUpload>,
     pub(super) credit: Option<super::credit::Reading>,
     /// A staged backup waits because the network is metered.
     pub(super) metered_hold: bool,
@@ -21,8 +43,25 @@ pub(super) struct OverviewInputs {
 impl OverviewInputs {
     pub(super) fn render(self) -> Value {
         let out_of_credit = self.credit.is_some_and(|credit| credit.status.exhausted());
+        // Such a run stops within a minute, or goes on only because somebody
+        // waits for its answer; backups as a whole are paused already.
+        let stopping = self.pause.is_some()
+            && (self.run_paused
+                || self
+                    .progress
+                    .as_ref()
+                    .zip(self.pause)
+                    .is_some_and(|(progress, pause)| {
+                        progress["startedAt"]
+                            .as_u64()
+                            .is_some_and(|at| at < pause.started_at_ms)
+                    }));
         let state = if self.progress.is_some() {
-            "backing_up"
+            if stopping {
+                "paused"
+            } else {
+                "backing_up"
+            }
         } else if self.health_problem.is_some() {
             "failing"
         } else if out_of_credit {
@@ -40,6 +79,10 @@ impl OverviewInputs {
         let mut reply = json!({"state": state});
         if let Some(progress) = self.progress {
             reply["progress"] = progress;
+            if let Some(pause) = self.pause.filter(|_| stopping) {
+                reply["code"] = json!("paused");
+                reply["sentence"] = json!(paused_sentence(pause, self.now_ms, self.held_upload));
+            }
         } else if let Some(problem) = &self.health_problem {
             reply["code"] = problem["code"].clone();
             reply["sentence"] = problem["sentence"].clone();
@@ -50,7 +93,7 @@ impl OverviewInputs {
             }
         } else if let Some(pause) = self.pause {
             reply["code"] = json!("paused");
-            reply["sentence"] = json!(super::pause::health(pause, self.now_ms).1);
+            reply["sentence"] = json!(paused_sentence(pause, self.now_ms, self.held_upload));
         } else if self.metered_hold {
             reply["code"] = json!("network_metered");
             reply["sentence"] = json!(super::METERED_SENTENCE);
@@ -73,7 +116,34 @@ impl OverviewInputs {
     }
 }
 
+fn paused_sentence(pause: BackupPause, now_ms: u64, held: Option<HeldUpload>) -> String {
+    let paused = super::pause::health(pause, now_ms).1;
+    match held {
+        Some(held) => format!("{paused} {}", held.sentence()),
+        None => paused,
+    }
+}
+
 impl EngramState {
+    /// What the overview says about a backup that a pause holds back.
+    fn held_upload(
+        &self,
+        store: &engram_store::EngramStore,
+        run_paused: bool,
+    ) -> Result<Option<HeldUpload>, Refusal> {
+        let begun = !store
+            .waiting_publication_reservations()
+            .map_err(crate::store_error)?
+            .is_empty();
+        Ok(if begun {
+            Some(HeldUpload::Begun)
+        } else if run_paused || self.waiting_full_backup()?.is_some() {
+            Some(HeldUpload::NotBegun)
+        } else {
+            None
+        })
+    }
+
     /// Gather local inputs without network I/O or claiming the backup run slot.
     pub(super) fn backup_overview_inputs(
         &self,
@@ -103,9 +173,19 @@ impl EngramState {
             last_capture_at,
             backup_hour,
         ));
+        let run_paused = pause.is_some() && progress.is_some() && self.upload_is_paused();
+        // A run that the pause doesn't hold uploads now, not later.
+        let held_upload =
+            if pause.is_some() && cloud_configured && (progress.is_none() || run_paused) {
+                self.held_upload(store, run_paused)?
+            } else {
+                None
+            };
         Ok(OverviewInputs {
             now_ms,
             progress,
+            run_paused,
+            held_upload,
             health_problem: self.backup_health_problem_at(account, cloud_configured, now_ms, pause),
             pause,
             credit: self.backup_usage_cache.credit.latest(account),

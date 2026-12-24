@@ -98,6 +98,12 @@ While one computer with your backups still runs, you don't need recovery: use it
 
 Run `ck health engram --verbose`. Its summary is one line, such as "Backed up 3 hours ago.", followed by detail. The sentences you may see are listed under [Troubleshooting](#troubleshooting).
 
+### Pause backups
+
+Pause backups in the CortexKit desktop app, until a time you choose or until you resume them. A backup that is uploading stops within a minute, also one you started yourself. What it has uploaded is kept. A backup that is still reading your data finishes reading and waits. When the pause ends, the upload goes on at once from where it stopped.
+
+You can still start a backup yourself during a pause. Copying a project's files that you asked for goes on, and conversations are saved as usual.
+
 ### Restore
 
 Choose a backup, or use the newest uploaded one, and choose what to restore. A trial run prepares the restore without changing anything and needs no confirmation. A real restore needs the person at the computer to confirm.

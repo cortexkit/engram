@@ -1,7 +1,7 @@
 use super::reservation_extension::{
     is_head_conflict, receipts_outlast_an_extension, reservation_now_ms, ExtensionTimer,
 };
-use super::upload_lanes::{PendingUpload, Sent, UploadLanes, UploadPolicy};
+use super::upload_lanes::{Pause, PendingUpload, Sent, UploadLanes, UploadPolicy};
 use super::*;
 
 type RefreshPublishControlHead<'a> = dyn Fn() -> Result<Option<[u8; 32]>, CloudError> + 'a;
@@ -41,8 +41,9 @@ pub(crate) struct PublishArgs<'a> {
     /// Fetch and verify a new control head, returning none if the staged
     /// publication can no longer use the current backup key.
     pub refresh_control_head: Option<&'a RefreshPublishControlHead<'a>>,
-    /// Whether the upload must stop to make way for a person's request.
-    pub step_aside: Option<&'a dyn Fn() -> bool>,
+    /// Since when the upload has been asked to stop, by a person's request that
+    /// waits for it or by a pause.
+    pub step_aside: Option<cut_off::StepAside<'a>>,
 }
 
 /// Publish on the module's blocking pool.
@@ -146,9 +147,17 @@ impl CloudTarget {
             return Ok((publish_success_response(p.rank, counts), p.journal_cursor));
         }
         (p.authenticate_manifest)(&manifest_wire)?;
+        let asked_to_stop = || p.step_aside.and_then(|asked| asked());
+        if asked_to_stop().is_some() {
+            return Err(CloudError::SteppedAside);
+        }
+        let wire = cut_off::CutOffClient::new()?;
+        // Set for the one request that must not be cut off: once the commit is
+        // on its way, its answer decides whether this backup is in the cloud.
+        let committing = std::cell::Cell::new(false);
         let url = format!("{}/a/{}/publish", self.base_url, hex(&p.account_id));
         let once = |body: Bytes, binary: bool| -> Result<Reply, AttemptError> {
-            let mut request = self.client().post(&url).bearer_auth(self.bearer()?);
+            let mut request = wire.client().post(&url).bearer_auth(self.bearer()?);
             request = if binary {
                 request
                     .header("content-type", "application/octet-stream")
@@ -160,7 +169,12 @@ impl CloudTarget {
                 request.header("content-type", "application/json")
             };
             let at = std::time::Instant::now();
-            let exchanged = exchange(request.body(body));
+            let exchanged = wire
+                .send_unless_stopped(request.body(body), || {
+                    asked_to_stop().filter(|_| !committing.get())
+                })
+                .unwrap_or_else(|| Err(CloudError::SteppedAside.into()))
+                .and_then(refuse_edge_loss);
             if commit_started.get() {
                 commit_requests.set(commit_requests.get() + 1);
                 commit_pages.set(commit_pages.get() + u64::from(binary));
@@ -372,6 +386,7 @@ impl CloudTarget {
         }
         let mut lanes = UploadLanes::new(
             self,
+            &wire,
             &p.staging_dir,
             (p.new_head.object_id, manifest_wire),
             policy,
@@ -386,9 +401,8 @@ impl CloudTarget {
             Reply::Claimed { .. } => Err(CloudError::Http("claim receipt count differs".into())),
             _ => Err(CloudError::Http("invalid claim reply".into())),
         };
-        let step_aside = || p.step_aside.is_some_and(|asked| asked());
         for (seq, batch) in claims.chunks(V3_PUBLISH_CLAIM_CAP).enumerate() {
-            if step_aside() {
+            if asked_to_stop().is_some() {
                 return Err(CloudError::SteppedAside);
             }
             let seq = seq as u64;
@@ -507,12 +521,15 @@ impl CloudTarget {
                         }
                         Ok(())
                     },
-                    || timer.due() || step_aside(),
+                    || Pause {
+                        stop_since: asked_to_stop(),
+                        now: timer.due(),
+                    },
                 )?;
                 if sent == Sent::Everything {
                     break;
                 }
-                if step_aside() {
+                if asked_to_stop().is_some() {
                     return Err(CloudError::SteppedAside);
                 }
                 if timer.answered(&extend(&reservation)) {
@@ -603,6 +620,7 @@ impl CloudTarget {
             Ok(true)
         };
         'stage: loop {
+            committing.set(false);
             let pages = stream
                 .chunks(publication::PAGE_MAX - publication::PAGE_HEADER)
                 .enumerate()
@@ -663,6 +681,7 @@ impl CloudTarget {
                 manifest_id: Hex(p.new_head.object_id),
                 head_hash: Hex(p.commit_hash),
             })?;
+            committing.set(true);
             match fenced_write("v3 commit", || once(commit.clone(), false), head_landing)
                 .map_err(|e| e.with_publish_candidates(p.reused_object_ids.clone()))
             {

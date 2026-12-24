@@ -7,6 +7,9 @@ pub(crate) struct BackupActivity {
     current: Mutex<Option<Progress>>,
     changes: watch::Sender<u64>,
     transitions: broadcast::Sender<Transition>,
+    /// Backups were paused or resumed, or an upload stopped for a pause. The
+    /// scheduler listens, so that it goes on as soon as a pause is over.
+    pub(crate) pause_changed: tokio::sync::Notify,
 }
 
 impl Default for BackupActivity {
@@ -15,6 +18,7 @@ impl Default for BackupActivity {
             current: Mutex::default(),
             changes: watch::Sender::default(),
             transitions: broadcast::channel(16).0,
+            pause_changed: tokio::sync::Notify::new(),
         }
     }
 }

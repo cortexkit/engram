@@ -824,6 +824,52 @@ impl SignalsSnapshot {
     }
 }
 
+/// Waits for the scheduler's next look. The end of a pause brings it forward:
+/// an upload that waited for it goes on then, not up to five minutes later.
+async fn until_next_look(state: &Arc<EngramState>, every: std::time::Duration) {
+    let next = tokio::time::Instant::now() + every;
+    let pause = || {
+        let state = Arc::clone(state);
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let (store, ks) = state.store.as_ref().zip(state.enrollment())?;
+                store
+                    .backup_pause(ks.account_id, backup_app::now_ms())
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+    };
+    loop {
+        let ends = pause().await.and_then(|pause| pause.until_at_ms);
+        let ended = async {
+            match ends {
+                Some(at) => {
+                    let left = at.saturating_sub(backup_app::now_ms());
+                    tokio::time::sleep(std::time::Duration::from_millis(left)).await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep_until(next) => return,
+            () = ended => break,
+            () = state.backup_activity.pause_changed.notified() => {
+                if pause().await.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    // The upload that the pause stopped may still be ending.
+    while state.upload_must_step_aside().is_some() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 pub(crate) async fn scheduler_loop(state: Arc<EngramState>) {
     scheduler_loop_with_params(state, json!({})).await;
 }
@@ -838,7 +884,7 @@ pub(crate) async fn scheduler_loop_with_params(
     signals::start_network_cost_monitor();
     let mut last_ceremony_cleanup = tokio::time::Instant::now();
     loop {
-        tokio::time::sleep(SAMPLE_EVERY).await;
+        until_next_look(&state, SAMPLE_EVERY).await;
         state
             .reconcile_ceremony_vault_on_tick(
                 &mut last_ceremony_cleanup,

@@ -818,12 +818,16 @@ action result.
   turned on it is `off`, with a `sentence` and the
   [`setup`](#first-computer-backup-setup) object, unless an unfinished restore
   makes it `failing`. Otherwise the first applicable state wins:
-  `backing_up` while a capture or upload runs (including a manual one while
-  paused); `failing` for a degraded backup check; `out_of_credit` for a prepaid
+  `backing_up` while a capture or upload runs (including a manual one that was
+  started while paused); `paused` while a run goes on that was working when
+  backups were paused; `failing` for a degraded backup check; `out_of_credit` for a prepaid
   account that ran out of credit; `paused` for an active local pause;
   `behind` when no full backup has published in the last 36 hours; otherwise
   `up_to_date`. `failing` has `code` and `sentence` from backup health, while
-  `paused` has `code: "paused"` and a plain pause sentence. `out_of_credit` has
+  `paused` has `code: "paused"` and a plain pause sentence. If a backup waits
+  for the end of the pause, a second sentence says so: "The backup that was
+  uploading goes on after that.", or "The newest backup is uploaded after
+  that." if none of it has been uploaded. `out_of_credit` has
   `code: "out_of_credit"` and a notice (not a health error) with the deletion
   date in local time. If the cloud has already deleted the backups, the notice
   gives the deletion date until this computer next publishes successfully.
@@ -842,7 +846,8 @@ action result.
   omitted while paused, out of credit, or failing. `usedBytes`, `limitBytes` and `fullBy` are
   available only after a successful cloud usage read for this account, and
   `fullBy` only when the forecast can compute it. A usage reading less than
-  ten minutes old can be reused. `progress` is present while backing up.
+  ten minutes old can be reused. `progress` is present while backing up, and
+  beside `paused` until the running backup has stopped.
   `backing_up`, `behind` and `up_to_date` can come without a `sentence`; every
   other state has one, and so will states added later, so an app can show it
   for a state it does not know.
@@ -1172,8 +1177,9 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
 - **An upload makes way.** `restore.run`, `restore.start`, both exports,
   bringing project files, deleting restore points, `engram.revoke`,
   `engram.unenroll`, `engram.purge` and a backup wipe don't have to wait for the
-  end of an upload. The upload finishes the objects in flight and stops, which
-  can delay the reply by up to a minute; after that the request refuses `busy`.
+  end of an upload. The upload starts nothing new and stops. Objects in flight
+  have 30 seconds to finish and are then cut off, so the reply can take up to a
+  minute; after that the request refuses `busy`.
   Any other run refuses `busy` at once: a backup that is still reading the
   modules, a `backup.project_run`, and another of these requests. The stopped
   upload continues on the scheduler's next look without sending a confirmed
@@ -1214,9 +1220,21 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
 - **`backup.pause {requestKey, until?}`** returns `{paused:{until?}}`.
   Omit `until` to pause until resumed; a given time must be in the next 30 days
   or the request refuses `invalid_request`. A pause survives restart and
-  blocks scheduled captures, staged uploads and scheduled verification, but
-  does not stop work already running or block a manual `backup.run`. The
-  scheduler clears an expired pause on its next sample. Re-pausing retains
+  blocks scheduled captures, staged uploads and scheduled verification.
+  Pausing also stops the upload that runs at that moment, scheduled or manual,
+  within a minute, the same way as for a restore: confirmed objects stay
+  confirmed, and an object that was cut off is sent again later, which the edge
+  answers with the receipt it already has if the first one arrived. A backup
+  that still reads the modules finishes reading and stays staged. The stopped
+  run is no failure (see "An upload makes way" above); its `detail` and the
+  `reason` in the history say that it goes on when the pause ends.
+  Pausing is an event: it doesn't stop a `backup.run` or `backup.publish` that
+  somebody starts during the pause, unless they pause again. A
+  `backup.project_run` goes on, because a person waits for its answer, and
+  conversations are saved as usual. During the pause the scheduler keeps the
+  cloud's place for the stopped upload. When the pause ends, by time or by
+  `backup.resume`, the scheduler looks at once and goes on with the upload. It
+  clears an expired pause then. Re-pausing retains
   the original pause start. Health reports the local-time pause sentence and
   degrades after seven days with the number of days paused.
 - **`backup.resume {requestKey}`** clears the pause and returns `{}`.

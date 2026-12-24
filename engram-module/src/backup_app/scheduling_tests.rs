@@ -49,7 +49,7 @@ async fn next(rx: &mut mpsc::Receiver<Frame>, ty: FrameType) -> (u64, Value) {
     )
 }
 
-async fn approve_action(
+pub(super) async fn approve_action(
     state: &Arc<EngramState>,
     tx: &mpsc::Sender<Frame>,
     rx: &mut mpsc::Receiver<Frame>,

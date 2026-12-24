@@ -73,7 +73,8 @@ pub(crate) struct RunGuard {
 }
 
 /// How long a person's request waits for an upload to step aside. The uploads
-/// in flight finish first; on a slow line that takes most of a minute.
+/// in flight may finish for half of that before they are cut off; the rest is
+/// for what the stopped run still has to save.
 const STEP_ASIDE_LIMIT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 10 } else { 60 });
 
@@ -91,6 +92,10 @@ pub(crate) struct ActiveRun {
     kind: RunKind,
     read_target: Option<([u8; 16], [u8; 16], u64)>,
     upload: Upload,
+    /// Backups were paused while this run was in the slot. Pausing is an event:
+    /// a run that starts later doesn't have this set, so a backup that somebody
+    /// starts during a pause uploads as usual.
+    paused: bool,
 }
 
 /// Whether a run can give up the slot. Only an upload can: it continues later
@@ -102,8 +107,9 @@ enum Upload {
     /// A person waits for this run's answer, so its upload doesn't step aside.
     KeepsSlot,
     Sending,
-    /// Somebody waits. The upload stops soon; the run ends a moment later.
-    SteppingAside,
+    /// Somebody waits, or paused backups, since this time. The upload stops
+    /// soon; the run ends a moment later.
+    SteppingAside(std::time::Instant),
 }
 
 /// A request's place in line for the slot.
@@ -123,8 +129,10 @@ impl InLine<'_> {
             // It ended since the last look.
             None => {}
             Some(run) => match run.upload {
-                Upload::Sending => run.upload = Upload::SteppingAside,
-                Upload::SteppingAside => {}
+                Upload::Sending => {
+                    run.upload = Upload::SteppingAside(std::time::Instant::now());
+                }
+                Upload::SteppingAside(_) => {}
                 Upload::No | Upload::KeepsSlot => return false,
             },
         }
@@ -190,7 +198,7 @@ impl RunGuard {
             .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?
             .run;
         Self::check(
-            run.filter(|run| !matches!(run.upload, Upload::Sending | Upload::SteppingAside)),
+            run.filter(|run| !matches!(run.upload, Upload::Sending | Upload::SteppingAside(_))),
         )
     }
 
@@ -314,6 +322,7 @@ impl RunGuard {
             kind,
             read_target: None,
             upload: Upload::No,
+            paused: false,
         });
         active_run.store(kind.metric_code(), std::sync::atomic::Ordering::Release);
         Ok(Self {
@@ -668,24 +677,64 @@ pub(crate) fn keys_can_load_later(error: &keystore::KeystoreError) -> bool {
 }
 
 impl EngramState {
-    /// From here on, the run in the slot uploads.
+    /// From here on, the run in the slot uploads. If backups were paused while
+    /// it still read the data, its upload waits for the end of the pause.
     pub(crate) fn begin_upload(&self) -> Uploading<'_> {
+        let pause_is_over = self.upload_is_paused() && !self.pause_is_on();
         if let Ok(mut slot) = self.run_slot.lock() {
             if let Some(run) = slot.run.as_mut() {
                 if run.upload == Upload::No {
-                    run.upload = Upload::Sending;
+                    // Read under the lock: somebody can pause since the look above.
+                    run.paused &= !pause_is_over;
+                    run.upload = if run.paused {
+                        Upload::SteppingAside(std::time::Instant::now())
+                    } else {
+                        Upload::Sending
+                    };
                 }
             }
         }
         Uploading(&self.run_slot)
     }
 
-    /// Whether a person's request waits for the running upload to stop.
-    pub(crate) fn upload_must_step_aside(&self) -> bool {
-        self.run_slot.lock().is_ok_and(|slot| {
-            slot.run
-                .is_some_and(|run| run.upload == Upload::SteppingAside)
-        })
+    /// Backups were just paused: the upload of the run in the slot steps aside,
+    /// now or as soon as it would begin. A project's copy that a person waits
+    /// for goes on.
+    pub(crate) fn pause_running_upload(&self) {
+        if let Ok(mut slot) = self.run_slot.lock() {
+            if let Some(run) = slot.run.as_mut() {
+                run.paused = run.upload != Upload::KeepsSlot;
+                if run.upload == Upload::Sending {
+                    run.upload = Upload::SteppingAside(std::time::Instant::now());
+                }
+            }
+        }
+    }
+
+    /// Whether backups were paused while the run in the slot was working.
+    pub(crate) fn upload_is_paused(&self) -> bool {
+        self.run_slot
+            .lock()
+            .is_ok_and(|slot| slot.run.is_some_and(|run| run.paused))
+    }
+
+    fn pause_is_on(&self) -> bool {
+        self.store
+            .as_ref()
+            .zip(self.enrollment())
+            .is_some_and(|(store, ks)| {
+                let now = backup_app::now_ms();
+                matches!(store.backup_pause(ks.account_id, now), Ok(Some(_)))
+            })
+    }
+
+    /// Since when the running upload has been asked to stop, by a person's
+    /// request that waits for it or by a pause.
+    pub(crate) fn upload_must_step_aside(&self) -> Option<std::time::Instant> {
+        match self.run_slot.lock().ok()?.run?.upload {
+            Upload::SteppingAside(since) => Some(since),
+            Upload::No | Upload::KeepsSlot | Upload::Sending => None,
+        }
     }
 
     /// Called by a restore, export or verify while it holds the run slot, once
