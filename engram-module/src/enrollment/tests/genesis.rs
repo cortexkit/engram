@@ -4,15 +4,6 @@ use crate::*;
 fn cloud_enrollment_requires_per_call_account_jwt_unless_local_only() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state) = crate::test_support::ceremony_test_state();
-    let config_path = config::default_path().unwrap();
-    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &config_path,
-        json!({"workerUrl": "https://worker.example", "jwtPath": config_path.parent()}).to_string(),
-    )
-    .unwrap();
-    settings::config_files(&state.settings, &config_path);
-    std::fs::remove_file(config_path).unwrap();
     let error = state
         .enroll(&json!({"localOnly": false, "quotaBytes": 1024}))
         .expect_err("cloud enrollment must require a fresh accountJwt parameter");

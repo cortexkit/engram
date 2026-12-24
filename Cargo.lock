@@ -1036,7 +1036,6 @@ dependencies = [
  "sha2",
  "subc-client-rs",
  "subc-daemon",
- "subc-jsonc",
  "subc-os",
  "subc-protocol",
  "subc-transport",

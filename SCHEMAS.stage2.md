@@ -416,23 +416,20 @@ daemon's settings snapshot and applies new deliveries without a restart. On
 older daemons that do not support settings delivery, Engram reads the file
 once at startup.
 
-Startup converts a recognized old file in place before sending the daemon
-declaration or reading the file on an older daemon. Conversion preserves comments
-and removes the retired keys `jwtPath`, `workspaceRoots`, `workerUrl` and
-`restoreKinds`, whatever their values; a file holding only retired keys becomes
-`{}`.
-It saves the original bytes owner-only in Engram's module data directory with
-a UTC-stamped `engram.jsonc.pre-settings-conversion-*` name. Replacement is
-atomic and keeps the user file's permissions. An unrecognized or unwritable
-file is left alone and reported in health without preventing startup.
+Engram never writes or replaces the settings file and keeps no backup copies of
+it. With settings delivery, Engram declares the file path to the daemon and
+applies the daemon's reviewed snapshot; without settings delivery, Engram
+reads the file once at startup. A malformed or invalid file is left unchanged
+and reported without preventing startup.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `meteredUploadOptin` | `false` | Allow scheduled uploads on metered networks. |
+| `backupHour` | unset | Preferred local hour (`0`–`23`) to start a scheduled backup; unset runs every 24 hours. |
 
-Managed settings refuse unknown keys, `null`, and each retired key by name.
-The fallback reader warns that `jwtPath`, `workerUrl` and `restoreKinds` are
-ignored, and refuses `workspaceRoots`, which tracked `.engram` files replaced.
+Only `meteredUploadOptin` and `backupHour` are settings. Managed settings
+refuse unknown keys and `null`; the startup file reader refuses unknown keys.
+Both refuse the file rather than dropping a key from it, and name the key.
 An invalid delivery is reported by Engram without replacing the last usable
 settings. The daemon reports invalid edits it does not deliver.
 

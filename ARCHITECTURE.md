@@ -129,10 +129,9 @@ Worker.
   renewal and uploads mint short-lived worker tokens from the enrolled device
   key. Human-present enrollment, unsigned quota changes and recovery receive a
   fresh `accountJwt` per call. Enrollment with `localOnly:true` uses neither a
-  cloud account nor an account token. Startup conversion drops the removed
-  `jwtPath`, `workerUrl` and `restoreKinds` keys from the user's settings file;
-  the legacy file reader ignores them with a warning, and managed settings
-  refuse them.
+  cloud account nor an account token. Engram never writes its settings file.
+  Managed settings and the startup file reader used without settings delivery
+  both refuse unknown setting names, naming the key, rather than dropping them.
 - **Reference admission uses edge upload receipts, not per-object R2 HEADs.**
   A claim receipt permits a PUT; the upload receipt returned after storage or
   verification of an identical stored binding proves that upload to commit or

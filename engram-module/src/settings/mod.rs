@@ -1,10 +1,8 @@
 //! Engram's user settings. Managed delivery uses the last usable snapshot;
 //! older daemons without settings delivery use a single startup file read.
 
-mod conversion;
 #[cfg(test)]
 mod docs_tests;
-mod migration;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -28,11 +26,6 @@ pub(crate) const ENABLE_MANAGED_SETTINGS: bool = true;
 
 const SCHEMA_JSON: &str = include_str!("schema.json");
 const FIELDS: [&str; 2] = ["/backupHour", "/meteredUploadOptin"];
-const JWT_REMOVED: &str = "jwtPath is ignored; the account token file can be deleted";
-const ROOTS_REMOVED: &str = "workspaceRoots removed: repos now declare backups in .engram files";
-const RESTORE_KINDS_REMOVED: &str = "restoreKinds removed: restore steps are no longer configured";
-const WORKER_URL_REMOVED: &str =
-    "workerUrl removed: a cloud-enrolled computer uses the built-in cloud address";
 
 fn schema_json() -> Value {
     serde_json::from_str(SCHEMA_JSON).expect("embedded Engram settings must be JSON")
@@ -209,19 +202,11 @@ fn config_review(module: &str, request: ConfigReviewRequest) -> ConfigReviewRepl
     }
 }
 
-/// Diagnose the user layer without performing the on-disk startup conversion.
+/// Diagnose the user layer with the managed settings review.
 /// The returned pointer identifies a setting, never its value or a parse error.
 pub(crate) fn doctor_validate_user_file(bytes: &[u8], path: &str) -> Result<(), String> {
     use subc_protocol::config::{ConfigLayer, ConfigLayerSnapshot};
 
-    let value = config::parse_jsonc(bytes).map_err(|_| String::new())?;
-    // Conversion validates the in-memory result against the managed schema
-    // and semantic validator before it returns any edits.
-    if migration::convert(&value).is_ok() {
-        return Ok(());
-    }
-    // The converter intentionally discards the reason on refusal; use the
-    // managed review to retain its setting pointer, not its diagnostic text.
     let module = crate::DEFAULT_MODULE_ID;
     let snapshot = ConfigLayerSnapshot::file(module, ConfigLayer::User, path, Some(bytes.to_vec()));
     review(module, ConfigReviewRequest::new(0, vec![snapshot], None))
@@ -240,7 +225,6 @@ fn review(
     request: ConfigReviewRequest,
 ) -> Result<Vec<FieldChange>, Vec<ConfigReviewRefusal>> {
     let mut layers = Vec::new();
-    let mut migration_refusals = Vec::new();
     for snapshot in request.layers {
         let layer = snapshot
             .layer
@@ -251,22 +235,7 @@ fn review(
         };
         let value = config::parse_jsonc(&bytes)
             .map_err(|error| vec![refusal("value_invalid", "", reason(error))])?;
-        // Startup conversion drops these from the user file; a file that
-        // still names one is refused with the reason, not as an unknown key.
-        for (key, message) in [
-            ("/jwtPath", JWT_REMOVED),
-            ("/workspaceRoots", ROOTS_REMOVED),
-            ("/restoreKinds", RESTORE_KINDS_REMOVED),
-            ("/workerUrl", WORKER_URL_REMOVED),
-        ] {
-            if value.pointer(key).is_some() {
-                migration_refusals.push(refusal("value_invalid", key, message));
-            }
-        }
         layers.push(LayerValue::new(layer, value));
-    }
-    if !migration_refusals.is_empty() {
-        return Err(migration_refusals);
     }
     let tuple = schema()
         .review_tuple(&layers, &ValidationContext::new(module, None))

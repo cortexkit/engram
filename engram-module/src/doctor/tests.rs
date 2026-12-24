@@ -156,20 +156,48 @@ fn doctor_detects_unfinished_erase_and_restore_work() {
 }
 
 #[test]
-fn doctor_uses_the_settings_validator_and_does_not_convert_the_file() {
+fn doctor_validates_settings_without_rewriting_the_file() {
     let env = Sandbox::new();
     let file = env.homes.config.join("engram.jsonc");
-    let legacy = b"{/* supported old settings */\"jwtPath\":\"token-file\",\"backupHour\":4}";
-    fs::write(&file, legacy).unwrap();
-    assert!(!has(&env.check(Mode::Quick), "settings.invalid"));
-    assert!(fs::read(&file).unwrap() == legacy);
+
+    let removed_key = b"{/* comment */\"jwtPath\":\"token-file\",\"backupHour\":4}";
+    fs::write(&file, removed_key).unwrap();
+    let finding = env.finding("settings.invalid");
+    assert!(finding
+        .evidence()
+        .iter()
+        .any(|e| e.value() == &EvidenceValue::Ref("/jwtPath".into())));
+    assert_eq!(fs::read(&file).unwrap(), removed_key);
+
+    let worker_url = br#"{"workerUrl":"https://old.example"}"#;
+    fs::write(&file, worker_url).unwrap();
+    let finding = env.finding("settings.invalid");
+    assert!(finding
+        .evidence()
+        .iter()
+        .any(|e| e.value() == &EvidenceValue::Ref("/workerUrl".into())));
+    assert_eq!(fs::read(&file).unwrap(), worker_url);
+
     fs::write(&file, br#"{"backupHour":24}"#).unwrap();
     let finding = env.finding("settings.invalid");
     assert!(finding
         .evidence()
         .iter()
         .any(|e| e.value() == &EvidenceValue::Ref("/backupHour".into())));
-    fs::write(&file, br#"{"backupHour":4}"#).unwrap();
+
+    fs::write(&file, br#"{"mystery":true}"#).unwrap();
+    let finding = env.finding("settings.invalid");
+    assert!(finding
+        .evidence()
+        .iter()
+        .any(|e| e.value() == &EvidenceValue::Ref("/mystery".into())));
+
+    let broken = b"{ not json";
+    fs::write(&file, broken).unwrap();
+    assert!(has(&env.check(Mode::Quick), "settings.invalid"));
+    assert_eq!(fs::read(&file).unwrap(), broken);
+
+    fs::write(&file, b"{/* comment */\"backupHour\":4}").unwrap();
     assert!(!has(&env.check(Mode::Quick), "settings.invalid"));
 }
 

@@ -9,13 +9,6 @@ pub struct EngramConfig {
     pub backup_hour: Option<u8>,
 }
 
-/// The startup reader's warnings for removed settings that older files may
-/// still carry. Startup conversion normally drops them from the file first.
-pub(crate) const RESTORE_KINDS_IGNORED: &str =
-    "restoreKinds is ignored; restore steps are no longer configured";
-pub(crate) const WORKER_URL_IGNORED: &str =
-    "workerUrl is ignored; a cloud-enrolled computer uses the built-in cloud address";
-
 #[derive(Debug)]
 pub enum ConfigError {
     // Payloads surface through Debug formatting in the loud error
@@ -31,18 +24,6 @@ pub enum ConfigError {
 /// Strip // and /* */ comments (JSONC per fleet convention) outside
 /// strings, then parse strictly — unknown keys fail loud.
 pub fn load(path: &Path) -> Result<Option<EngramConfig>, ConfigError> {
-    load_with_warning(path, |message| {
-        tracing::warn!(
-            detail = message,
-            "a setting in the settings file is no longer used"
-        )
-    })
-}
-
-fn load_with_warning(
-    path: &Path,
-    mut warn: impl FnMut(&str),
-) -> Result<Option<EngramConfig>, ConfigError> {
     // Only a file that is genuinely absent means defaults. `Path::exists`
     // answers false for ANY stat failure, so a config behind a directory this
     // process cannot search read as absent and silently became defaults.
@@ -59,26 +40,12 @@ fn load_with_warning(
     let mut cfg = EngramConfig::default();
     for (k, val) in obj {
         match k.as_str() {
-            "workerUrl" => {
-                warn(WORKER_URL_IGNORED);
-            }
-            "jwtPath" => {
-                warn("jwtPath is ignored; the account token file can be deleted");
-            }
             "meteredUploadOptin" => {
                 cfg.metered_upload_optin = val.as_bool().ok_or_else(|| {
                     ConfigError::Malformed("meteredUploadOptin must be a boolean".into())
                 })?;
             }
             "backupHour" => cfg.backup_hour = Some(parse_backup_hour(val)?),
-            "restoreKinds" => {
-                warn(RESTORE_KINDS_IGNORED);
-            }
-            "workspaceRoots" => {
-                return Err(ConfigError::Malformed(
-                    "workspaceRoots removed: repos now declare backups in .engram files".into(),
-                ));
-            }
             other => return Err(ConfigError::UnknownKey(other.to_string())),
         }
     }
@@ -371,60 +338,31 @@ mod tests {
     }
 
     #[test]
-    fn deprecated_jwt_path_loads_with_one_warning_and_is_ignored() {
-        let p = tmp(
-            "deprecated-jwt.jsonc",
-            r#"{"backupHour": 3, "jwtPath":"/missing/account.jwt"}"#,
-        );
-        let mut warnings = Vec::new();
-        let cfg = load_with_warning(&p, |message| warnings.push(message.to_string()))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            cfg,
-            EngramConfig {
-                backup_hour: Some(3),
-                ..Default::default()
+    fn removed_keys_are_refused_as_unknown_keys() {
+        for (key, body) in [
+            (
+                "jwtPath",
+                r#"{"backupHour": 3, "jwtPath": "/missing/account.jwt"}"#,
+            ),
+            (
+                "workerUrl",
+                r#"{"workerUrl": "https://old-cloud.example", "meteredUploadOptin": false}"#,
+            ),
+            (
+                "restoreKinds",
+                r#"{"meteredUploadOptin": true, "restoreKinds": []}"#,
+            ),
+            ("workspaceRoots", r#"{"workspaceRoots": ["/tmp/repos"]}"#),
+            ("workspaceRoots", r#"{"workspaceRoots": null}"#),
+        ] {
+            let path = tmp("removed-key.jsonc", body);
+            let error = load(&path).expect_err("a removed key must refuse loading");
+            std::fs::remove_file(path).unwrap();
+            match error {
+                ConfigError::UnknownKey(named) => assert_eq!(named, key, "{body}"),
+                other => panic!("expected unknown key {key} for {body}, got {other:?}"),
             }
-        );
-        assert_eq!(
-            warnings,
-            ["jwtPath is ignored; the account token file can be deleted"]
-        );
-        std::fs::remove_file(p).unwrap();
-    }
-
-    /// A daemon without settings delivery reads the file directly. A file
-    /// that still names the removed cloud address loads, with a warning, and
-    /// the address is not used: only enrollment decides the cloud target.
-    #[test]
-    fn removed_worker_url_loads_with_one_warning_and_is_ignored() {
-        let p = tmp(
-            "removed-worker-url.jsonc",
-            r#"{"workerUrl": "https://old-cloud.example", "meteredUploadOptin": false}"#,
-        );
-        let mut warnings = Vec::new();
-        let cfg = load_with_warning(&p, |message| warnings.push(message.to_string()))
-            .unwrap()
-            .unwrap();
-        assert_eq!(cfg, EngramConfig::default());
-        assert_eq!(warnings, [WORKER_URL_IGNORED]);
-        std::fs::remove_file(p).unwrap();
-    }
-
-    #[test]
-    fn removed_restore_kinds_loads_with_one_warning_and_is_ignored() {
-        let p = tmp(
-            "removed-restore-kinds.jsonc",
-            r#"{"meteredUploadOptin": true, "restoreKinds": []}"#,
-        );
-        let mut warnings = Vec::new();
-        let cfg = load_with_warning(&p, |message| warnings.push(message.to_string()))
-            .unwrap()
-            .unwrap();
-        assert!(cfg.metered_upload_optin);
-        assert_eq!(warnings, [RESTORE_KINDS_IGNORED]);
-        std::fs::remove_file(p).unwrap();
+        }
     }
 
     #[test]
@@ -474,7 +412,7 @@ mod tests {
     fn a_key_named_twice_is_refused_at_any_depth() {
         for body in [
             r#"{"backupHour": 1, "backupHour": 2}"#,
-            r#"{"restoreKinds": [{"kind": "a", "kind": "b"}]}"#,
+            r#"{"extra": [{"kind": "a", "kind": "b"}]}"#,
         ] {
             let p = tmp("dup.jsonc", body);
             assert!(
@@ -493,21 +431,5 @@ mod tests {
         );
         assert!(matches!(load(&p), Err(ConfigError::Malformed(_))));
         std::fs::remove_file(p).unwrap();
-    }
-
-    #[test]
-    fn workspace_roots_refuses_with_declaration_migration_message() {
-        for body in [
-            r#"{"workspaceRoots":[]}"#,
-            r#"{"workspaceRoots":["/tmp/repos"]}"#,
-            r#"{"workspaceRoots":null}"#,
-        ] {
-            let path = tmp("removed-workspace-roots", body);
-            let error = load(&path).expect_err("workspaceRoots must refuse loading");
-            let message = format!("{error:?}");
-            assert!(message
-                .contains("workspaceRoots removed: repos now declare backups in .engram files"));
-            std::fs::remove_file(path).unwrap();
-        }
     }
 }

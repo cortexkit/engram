@@ -81,7 +81,7 @@ async fn the_module_logs_levels_texts_and_fields_to_its_log_file_only() {
     assert!(
         settings
             .body
-            .starts_with(&format!("{SETTINGS} detail=\"settings conversion refused")),
+            .starts_with(&format!("{SETTINGS} detail=\"reading ")),
         "{}",
         settings.body
     );
@@ -130,7 +130,7 @@ async fn a_public_report_keeps_the_texts_and_drops_private_data() {
     let (daemon, _module, log) = start().await;
     let tail = log.lines().join("\n");
     let home = daemon.temp_dir.display().to_string();
-    for private in [PERSON, REPOSITORY, &home, "conversion refused"] {
+    for private in [PERSON, REPOSITORY, &home, "Malformed"] {
         assert!(tail.contains(private), "{private} was not planted: {tail}");
     }
 
@@ -152,7 +152,7 @@ async fn a_public_report_keeps_the_texts_and_drops_private_data() {
         .with_log_tails(&tails);
     let bytes = build_report(&context, &input).unwrap();
     let report = String::from_utf8(bytes).unwrap();
-    for private in [PERSON, REPOSITORY, &home, "conversion refused"] {
+    for private in [PERSON, REPOSITORY, &home, "Malformed"] {
         assert!(!report.contains(private), "{private} is public: {report}");
     }
 

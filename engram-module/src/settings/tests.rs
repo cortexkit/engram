@@ -136,53 +136,55 @@ fn review_with_base(
 }
 
 #[test]
-fn review_refuses_invalid_shapes_and_legacy_keys_by_name() {
-    for (value, path, reason) in [
-        (json!({"jwtPath":null}), "/jwtPath", JWT_REMOVED),
-        (
-            json!({"workspaceRoots":[]}),
-            "/workspaceRoots",
-            ROOTS_REMOVED,
-        ),
+fn review_refuses_invalid_shapes_and_unknown_keys_by_name() {
+    // Removed setting names get exactly the refusal an unknown key gets, with
+    // the key named in the pointer, rather than a special rule or silent drop.
+    let unknown = review_value(json!({"workerURL":"https://example.com"}));
+    assert!(unknown.fields.is_empty());
+    assert_eq!(unknown.refusals.len(), 1, "{:?}", unknown.refusals);
+    assert_eq!(unknown.refusals[0].code, "value_invalid");
+    assert_eq!(unknown.refusals[0].paths, ["/workerURL"]);
+    assert!(unknown.refusals[0]
+        .reasons
+        .iter()
+        .any(|why| why.contains("declared schema")));
+
+    for (value, path) in [
+        (json!({"jwtPath":null}), "/jwtPath"),
+        (json!({"jwtPath":"retired.jwt"}), "/jwtPath"),
+        (json!({"workspaceRoots":[]}), "/workspaceRoots"),
         (
             json!({"restoreKinds":{"session":[{"module":"broca"}]}}),
             "/restoreKinds",
-            RESTORE_KINDS_REMOVED,
         ),
-        (
-            json!({"restoreKinds":[]}),
-            "/restoreKinds",
-            RESTORE_KINDS_REMOVED,
-        ),
-        (
-            json!({"workerUrl":"https://worker.example"}),
-            "/workerUrl",
-            WORKER_URL_REMOVED,
-        ),
-        (json!({"workerUrl":""}), "/workerUrl", WORKER_URL_REMOVED),
-        (
-            json!({"workerURL":"https://example.com"}),
-            "/workerURL",
-            "declared schema",
-        ),
-        (
-            json!({"meteredUploadOptin":1}),
-            "/meteredUploadOptin",
-            "declared schema",
-        ),
+        (json!({"restoreKinds":[]}), "/restoreKinds"),
+        (json!({"workerUrl":"https://worker.example"}), "/workerUrl"),
+        (json!({"workerUrl":""}), "/workerUrl"),
+        (json!({"workerURL":"https://example.com"}), "/workerURL"),
     ] {
         let reply = review_value(value.clone());
         assert!(reply.fields.is_empty(), "{value}");
-        assert!(
-            reply
-                .refusals
-                .iter()
-                .any(|item| item.paths == [path]
-                    && item.reasons.iter().any(|why| why.contains(reason))),
-            "{value}: {:?}",
-            reply.refusals
+        assert_eq!(reply.refusals.len(), 1, "{value}: {:?}", reply.refusals);
+        let refusal = &reply.refusals[0];
+        assert_eq!(refusal.code, unknown.refusals[0].code, "{value}");
+        assert_eq!(refusal.paths, [path], "{value}");
+        assert_eq!(
+            refusal.reasons, unknown.refusals[0].reasons,
+            "{value} must be refused like any unknown key"
         );
     }
+
+    let wrong_type = review_value(json!({"meteredUploadOptin":1}));
+    assert!(wrong_type.fields.is_empty());
+    assert!(wrong_type
+        .refusals
+        .iter()
+        .any(|item| item.paths == ["/meteredUploadOptin"]
+            && item
+                .reasons
+                .iter()
+                .any(|why| why.contains("declared schema"))));
+
     let workspace = review_with_base(
         ConfigLayer::Workspace,
         Some(br#"{"meteredUploadOptin":true}"#.to_vec()),
@@ -284,8 +286,46 @@ fn every_declared_default_passes_live_review() {
     }
 }
 
+#[test]
+fn doctor_validate_user_file_uses_managed_review_alone() {
+    assert_eq!(
+        doctor_validate_user_file(
+            b"{ // a comment\n  \"backupHour\": 4, \"meteredUploadOptin\": true }\n",
+            "/isolated/engram.jsonc",
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        doctor_validate_user_file(b"{}", "/isolated/engram.jsonc"),
+        Ok(())
+    );
+    // A file that does not parse reports an invalid setting without a pointer.
+    for broken in [&b"{ not json"[..], &b"{\"backupHour\":"[..]] {
+        assert_eq!(
+            doctor_validate_user_file(broken, "/isolated/engram.jsonc"),
+            Err(String::new())
+        );
+    }
+    assert_eq!(
+        doctor_validate_user_file(br#"{"backupHour":24}"#, "/isolated/engram.jsonc"),
+        Err("/backupHour".to_owned())
+    );
+    for (body, pointer) in [
+        (&br#"{"unknownSetting":true}"#[..], "/unknownSetting"),
+        (&br#"{"jwtPath":"retired.jwt"}"#[..], "/jwtPath"),
+        (&br#"{"workspaceRoots":[]}"#[..], "/workspaceRoots"),
+        (&br#"{"restoreKinds":[]}"#[..], "/restoreKinds"),
+        (&br#"{"workerUrl":"https://old.example"}"#[..], "/workerUrl"),
+    ] {
+        assert_eq!(
+            doctor_validate_user_file(body, "/isolated/engram.jsonc"),
+            Err(pointer.to_owned())
+        );
+    }
+}
+
 #[tokio::test]
-async fn apply_updates_call_sites_despite_conversion_refusal_and_keeps_last_good() {
+async fn apply_updates_call_sites_and_keeps_last_good_on_refusal() {
     let root = crate::test_support::short_test_dir("managed");
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("engram.jsonc");
@@ -354,7 +394,7 @@ async fn old_daemon_loads_the_file_once_but_managed_refusal_does_not() {
     let (writer, mut outgoing) = mpsc::channel(4);
     let session = Session::new(MODULE.into(), PROTOCOL_VERSION, &[]);
     assert!(session
-        .start_in_data_dir(Arc::clone(&state), writer, Some(&path), &root.join("data"),)
+        .start_with_paths(Arc::clone(&state), writer, Some(&path))
         .is_none());
     assert!(outgoing.try_recv().is_err());
     let mut rig = Rig::managed(&path);
@@ -436,11 +476,10 @@ fn relative_managed_path_is_refused_as_needing_attention() {
     );
 
     assert!(session
-        .start_in_data_dir(
+        .start_with_paths(
             Arc::clone(&state),
             writer,
             Some(Path::new("relative/engram.jsonc")),
-            Path::new("unused-data"),
         )
         .is_none());
 
@@ -507,103 +546,198 @@ async fn a_lost_settings_get_retries_without_another_push() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Both settings paths leave `engram.jsonc` byte-identical, un-rewritten, and
+/// without new files beside it or in the module data directory.
 #[tokio::test]
-async fn old_jsonc_converts_once_before_declaration_and_keeps_a_private_backup() {
-    let root = crate::test_support::short_test_dir("convert-once");
-    let config_dir = root.join("config");
-    let data_dir = root.join("data/cortexkit/engram");
-    let path = config_dir.join("engram.jsonc");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    let original = concat!(
-        "{\r\n",
-        "  // keep the root comment\r\n",
-        "  \"workerUrl\": \"https://worker.example\",\r\n",
-        "  \"backupHour\": 4, /* keep the hour comment */\r\n",
-        "  \"restoreKinds\": {\r\n",
-        "    \"session\": [{\"module\": \"broca\"}]\r\n",
-        "  },\r\n",
-        "  \"jwtPath\": \"retired.jwt\"\r\n",
-        "}\r\n"
-    );
-    std::fs::write(&path, original).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-    }
+async fn start_with_paths_leaves_user_file_bytes_and_folders_unchanged() {
+    for managed in [false, true] {
+        for (label, original, expected_ok) in [
+            (
+                "valid",
+                "{\r\n  // keep this comment\r\n  \"backupHour\": 4, /* and this */\r\n  \"meteredUploadOptin\": true\r\n}\r\n",
+                true,
+            ),
+            ("broken", "{\n  // truncated\n  \"backupHour\": ", false),
+            (
+                "unknown-key",
+                "{\n  \"backupHour\": 4,\n  \"mysterySetting\": 1\n}\n",
+                false,
+            ),
+            (
+                "removed-key",
+                "{\n  \"workerUrl\": \"https://old.example\",\n  \"backupHour\": 4\n}\n",
+                false,
+            ),
+        ] {
+            let root = crate::test_support::short_test_dir(&format!(
+                "no-write-{}-{label}",
+                if managed { "managed" } else { "startup" }
+            ));
+            let config_dir = root.join("config");
+            let path = config_dir.join("engram.jsonc");
+            std::fs::create_dir_all(&config_dir).unwrap();
+            std::fs::write(&path, original.as_bytes()).unwrap();
+            #[cfg(unix)]
+            let mode_before = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+                0o640
+            };
+            let mtime_before = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let dir_mtime_before = std::fs::metadata(&config_dir).unwrap().modified().unwrap();
+            let entries_before = folder_entries(&root);
+            std::thread::sleep(Duration::from_millis(20));
 
-    let mut first = Rig::managed_at(&path, &data_dir);
-    let declaration = first.next().await;
-    let declaration: ConfigDeclareRequest = serde_json::from_slice(&declaration.body).unwrap();
-    assert_eq!(Path::new(&declaration.user_file), path);
-    let converted = std::fs::read(&path).unwrap();
-    assert_ne!(
-        converted,
-        original.as_bytes(),
-        "the file must already be converted when the daemon receives config.declare"
-    );
-    let text = std::str::from_utf8(&converted).unwrap();
-    assert!(text.contains("// keep the root comment"));
-    assert!(text.contains("/* keep the hour comment */"));
-    assert!(text.contains("\r\n"));
-    let value = config::parse_jsonc(&converted).unwrap();
-    assert_eq!(value, json!({"backupHour": 4}));
-    first.finish().await;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o640,
-            "conversion preserves the user file's mode"
-        );
-    }
+            let state = new_state();
+            let (writer, mut outgoing) = mpsc::channel(8);
+            let capabilities = if managed {
+                vec![CONFIG_GATE_CAPABILITY.to_owned()]
+            } else {
+                Vec::new()
+            };
+            let session = Session::new(MODULE.into(), PROTOCOL_VERSION, &capabilities);
+            let task = session.start_with_paths(Arc::clone(&state), writer.clone(), Some(&path));
 
-    let backups = || {
-        std::fs::read_dir(&data_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("engram.jsonc.pre-settings-conversion-")
-            })
-            .collect::<Vec<_>>()
-    };
-    let first_backups = backups();
-    assert_eq!(first_backups.len(), 1);
-    assert_eq!(
-        std::fs::read(&first_backups[0]).unwrap(),
-        original.as_bytes()
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&first_backups[0])
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-    }
-    #[cfg(windows)]
-    cortexkit_lease::test_support::assert_owner_only(&first_backups[0], false, true);
+            if managed {
+                let task = task.expect("managed start spawns the session task");
+                let declare = tokio::time::timeout(Duration::from_secs(2), outgoing.recv())
+                    .await
+                    .expect("config.declare timed out")
+                    .expect("outgoing channel open");
+                let declare_body: Value = serde_json::from_slice(&declare.body).unwrap();
+                assert_eq!(declare_body["op"], "config.declare");
+                // The file is untouched already when the daemon is asked to
+                // review it.
+                assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes(), "{label}");
 
-    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-    let mut second = Rig::managed_at(&path, &data_dir);
-    let _declaration = second.next().await;
-    second.finish().await;
-    assert_eq!(std::fs::read(&path).unwrap(), converted);
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().modified().unwrap(),
-        modified
-    );
-    assert_eq!(backups(), first_backups);
-    std::fs::remove_dir_all(root).unwrap();
+                if expected_ok {
+                    send_control(
+                        &session,
+                        &writer,
+                        declare.header.corr,
+                        FrameType::Response,
+                        json!({"op":"config.declare"}),
+                    );
+                    let get = tokio::time::timeout(Duration::from_secs(2), outgoing.recv())
+                        .await
+                        .expect("config.get timed out")
+                        .expect("outgoing channel open");
+                    assert_eq!(get.body, br#"{"op":"config.get"}"#);
+                    send_control(
+                        &session,
+                        &writer,
+                        get.header.corr,
+                        FrameType::Response,
+                        json!({"op":"config.get", "active":view(0, ConfigStatus::Active, Some(4))}),
+                    );
+                    wait_until(|| state.settings.get().is_ok()).await;
+                } else {
+                    send_control(
+                        &session,
+                        &writer,
+                        declare.header.corr,
+                        FrameType::Error,
+                        json!({"code":"config_refused","message":"test daemon refused settings"}),
+                    );
+                    wait_until(|| state.settings.error().is_some()).await;
+                }
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                assert!(task.is_none(), "startup read does not spawn a task");
+                if expected_ok {
+                    let loaded = state.settings.get().unwrap();
+                    assert_eq!(loaded.backup_hour, Some(4));
+                    assert!(loaded.metered_upload_optin);
+                    assert!(state.settings.error().is_none());
+                } else {
+                    let error = state.settings.error().expect("invalid file is refused");
+                    if label == "unknown-key" {
+                        assert!(error.contains("mysterySetting"), "{error}");
+                    } else if label == "removed-key" {
+                        assert!(error.contains("workerUrl"), "{error}");
+                    }
+                }
+            }
+
+            let context = format!("{label} (managed={managed})");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                original.as_bytes(),
+                "{context}: file bytes changed"
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().modified().unwrap(),
+                mtime_before,
+                "{context}: file mtime changed"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    mode_before,
+                    "{context}: file permissions changed"
+                );
+            }
+            assert_eq!(
+                folder_entries(&root),
+                entries_before,
+                "{context}: folder contents changed"
+            );
+            assert_eq!(
+                std::fs::metadata(&config_dir).unwrap().modified().unwrap(),
+                dir_mtime_before,
+                "{context}: settings directory mtime changed"
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+}
+
+fn folder_entries(root: &Path) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            out.push(path.strip_prefix(root).unwrap().to_path_buf());
+            if path.is_dir() {
+                walk(&path, root, out);
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    walk(root, root, &mut entries);
+    entries.sort();
+    entries
+}
+
+fn send_control(
+    session: &Session,
+    writer: &mpsc::Sender<Frame>,
+    corr: u64,
+    ty: FrameType,
+    body: Value,
+) {
+    let frame = Frame::build(
+        ty,
+        crate::control_flags(),
+        0,
+        0,
+        corr,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap();
+    assert!(session.handle(&frame, writer));
+}
+
+async fn wait_until(mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("condition timed out");
 }
 
 // subc-client-rs 0.41.4, src/config/tests.rs:
@@ -635,7 +769,7 @@ async fn review_is_routed_while_declaration_is_outstanding() {
     let body: Value = serde_json::from_slice(&reply.body).unwrap();
     assert_eq!(
         body,
-        json!({"op":"config.review", "fields":[], "refusals":[{"code":"value_invalid", "paths":["/jwtPath"], "reasons":[JWT_REMOVED]}]})
+        json!({"op":"config.review", "fields":[], "refusals":[{"code":"value_invalid", "paths":["/jwtPath"], "reasons":["setting does not match the declared schema or layer"]}]})
     );
     rig.finish().await;
 }
@@ -665,10 +799,6 @@ struct Rig {
 
 impl Rig {
     fn managed(path: &Path) -> Self {
-        Self::managed_at(path, &path.parent().unwrap().join("data"))
-    }
-
-    fn managed_at(path: &Path, data_dir: &Path) -> Self {
         let state = new_state();
         let session = Session::new(
             MODULE.into(),
@@ -677,7 +807,7 @@ impl Rig {
         );
         let (writer, outgoing) = mpsc::channel(8);
         let task = session
-            .start_in_data_dir(Arc::clone(&state), writer.clone(), Some(path), data_dir)
+            .start_with_paths(Arc::clone(&state), writer.clone(), Some(path))
             .unwrap();
         Self {
             state,

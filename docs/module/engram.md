@@ -249,6 +249,8 @@ You can change these settings in the CortexKit desktop app's Settings screen, or
 
 Every setting applies live, with no restart. If a change is invalid, Backup and Restore keeps using the last valid settings and reports the problem in its health summary.
 
+Backup and Restore never rewrites this file or makes a backup copy of it. If the file names a setting it doesn't know, Backup and Restore refuses the file and names the unknown key.
+
 ### `/meteredUploadOptin`
 
 Whether scheduled uploads may run on a metered network, such as a phone hotspot. When it's off, backups are made on this computer and wait to upload until you're on an unmetered network. After three waiting backups, no new ones are made until those have uploaded. This setting applies on macOS, Linux and Windows. If the system doesn't report the network cost, Backup and Restore treats it as unmetered.
