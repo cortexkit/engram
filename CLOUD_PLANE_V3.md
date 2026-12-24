@@ -98,7 +98,9 @@ implementation is [`v3/publish.rs`](engram-worker/src/v3/publish.rs).
 1. **Reserve** (`v3.reserve`) names the publication, byte allotment, expiry and
    source generations. Sources must be `Retained` at admission. A reservation
    charges the allotment against quota and refuses an expiry beyond 48 hours
-   with `reservation_too_long`. Exact retries are idempotent. See
+   with `reservation_too_long`. The daemon asks for 48 hours less ten minutes,
+   so that a computer whose clock runs ahead isn't refused. Exact retries are
+   idempotent. See
    `source_admission` and `reserve` in
    [`decide.rs`](engram-core/src/cloud/v3/decide.rs#L152-L184).
 2. **Claim new objects** (`v3.claim_batch`). A batch is keyed by

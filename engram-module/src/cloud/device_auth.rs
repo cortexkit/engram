@@ -13,6 +13,9 @@ const RECOVERY_RENEW_CONTROL_READER: u32 = 2;
 const CONTROL_READER_RESOURCE_TAG: &[u8; 13] = b"controlReader";
 const LEGACY_RESOURCE_ID: [u8; 32] = [0; 32];
 
+/// How long a signed sign-in request stays valid.
+pub(super) const SIGNED_LIFETIME_MS: u64 = 120_000;
+
 fn control_reader_resource_id() -> [u8; 32] {
     let mut id = [0; 32];
     id[..13].copy_from_slice(CONTROL_READER_RESOURCE_TAG);
@@ -202,7 +205,7 @@ impl CloudTarget {
                 &op_body,
                 idempotency,
                 Self::nonce(),
-                now_ms().saturating_add(120_000),
+                now_ms().saturating_add(SIGNED_LIFETIME_MS),
                 creds.control_head,
                 creds.account_generation,
             ));

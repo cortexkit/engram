@@ -589,10 +589,25 @@ pub struct WireRefOwned {
 /// available, so one hour is charged to the minimum 168 commit requests.
 const MEASURED_PUBLISH_CEILING_MS: u64 = 60 * 60 * 1_000;
 
-/// Preserve the old twelve-hour minimum for small publications, but never
-/// hold abandoned publication bytes against quota longer than two days.
-const PUBLICATION_RESERVATION_MIN_TTL_MS: u64 = 12 * 60 * 60 * 1_000;
-const PUBLICATION_RESERVATION_MAX_TTL_MS: u64 = 48 * 60 * 60 * 1_000;
+/// The Worker compares a reservation's expiry with its own clock and refuses one
+/// beyond `MAX_RESERVATION_MS`. The expiry comes from this computer's clock, so
+/// asking for the whole maximum would fail on every computer that runs slightly
+/// ahead.
+const PUBLICATION_RESERVATION_CLOCK_MARGIN_MS: u64 = 10 * 60 * 1_000;
+
+/// Every publication reserves for as long as the Worker allows. An upload that
+/// outlives its reservation starts again from nothing, and the time it needs
+/// depends on the upload speed of the network connection and on how long the
+/// computer sleeps, neither of which is known here. The cost is that an
+/// abandoned reservation holds its bytes against the storage limit for up to two
+/// days.
+const PUBLICATION_RESERVATION_TTL_MS: u64 =
+    engram_core::cloud::v3::decide::MAX_RESERVATION_MS - PUBLICATION_RESERVATION_CLOCK_MARGIN_MS;
+const _: () = assert!(
+    PUBLICATION_RESERVATION_CLOCK_MARGIN_MS
+        > engram_core::cloud::gateway::MAX_ENVELOPE_WINDOW_MS - device_auth::SIGNED_LIFETIME_MS,
+    "a computer whose clock is close enough to sign in must also be able to reserve"
+);
 const V3_PUBLISH_CLAIM_CAP: usize = 4_096;
 /// Double the whole-publication work estimate to allow for variable upload
 /// throughput without making the resume admission estimate optimistic.
@@ -662,22 +677,19 @@ const fn publication_replay_required_ms(unconfirmed_objects: u64, head_pages: u6
 /// Refuse impossible estimates before writing a reservation or claiming bytes.
 fn publication_reservation_lifetime_ms(objects: u64, pages: u64) -> Result<u64, CloudError> {
     let estimate_ms = publication_replay_required_ms(objects, pages);
-    let lifetime_ms = estimate_ms
-        .saturating_mul(PUBLICATION_RESERVATION_SAFETY_FACTOR)
-        .max(PUBLICATION_RESERVATION_MIN_TTL_MS);
-    if lifetime_ms > PUBLICATION_RESERVATION_MAX_TTL_MS {
+    let needed_ms = estimate_ms.saturating_mul(PUBLICATION_RESERVATION_SAFETY_FACTOR);
+    if needed_ms > PUBLICATION_RESERVATION_TTL_MS {
         return Err(CloudError::PublishRefusal(PublishRefusal {
             kind: PublishRefusalKind::Terminal,
             status: 400,
             code: "reservation_lifetime_exceeds_ceiling".into(),
             detail: format!(
-                "publication requires {estimate_ms}ms for {objects} object PUTs and {pages} commit pages; lifetime {lifetime_ms}ms exceeds {}ms ceiling",
-                PUBLICATION_RESERVATION_MAX_TTL_MS
+                "publication requires {estimate_ms}ms for {objects} object PUTs and {pages} commit pages; lifetime {needed_ms}ms exceeds {PUBLICATION_RESERVATION_TTL_MS}ms ceiling"
             ),
             candidate_object_ids: Vec::new(),
         }));
     }
-    Ok(lifetime_ms)
+    Ok(PUBLICATION_RESERVATION_TTL_MS)
 }
 
 pub fn purge_cleanup_message(cleanup_until_ms: Option<u64>) -> String {
@@ -693,11 +705,11 @@ pub fn purge_cleanup_message(cleanup_until_ms: Option<u64>) -> String {
             deadline.format("%H:%M UTC on %-d %b")
         );
     }
-    // Older Workers omit the checkpoint's deadline. Use the 48-hour ceiling
-    // PUBLICATION_RESERVATION_MAX_TTL_MS, not the usual 12-hour minimum, plus
-    // MAX_EDGE_UPLOAD_MS. Round to hours for the explicitly approximate wording.
-    let bound_ms =
-        PUBLICATION_RESERVATION_MAX_TTL_MS + engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS;
+    // Older Workers omit the checkpoint's deadline. Use the longest reservation
+    // the Worker accepts plus MAX_EDGE_UPLOAD_MS. Round to hours for the
+    // explicitly approximate wording.
+    let bound_ms = engram_core::cloud::v3::decide::MAX_RESERVATION_MS
+        + engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS;
     let hours = (bound_ms + 30 * 60_000) / (60 * 60_000);
     format!(
         "Cloud cleanup from the purge finishes within about {hours} hours; re-enabling backup works after that."
@@ -3880,12 +3892,29 @@ mod tests {
         assert_eq!(pages, 7);
         let required = publication_replay_required_ms(MAX_CLOSURE, pages);
         let lifetime = publication_reservation_lifetime_ms(MAX_CLOSURE, pages).unwrap();
-        assert!(
-            required > PUBLICATION_RESERVATION_MIN_TTL_MS,
-            "required {required}ms for {MAX_CLOSURE} serial PUTs"
-        );
         assert_eq!(required, 59_009_181);
-        assert!(lifetime > required && lifetime <= PUBLICATION_RESERVATION_MAX_TTL_MS);
+        assert!(lifetime >= required * PUBLICATION_RESERVATION_SAFETY_FACTOR);
+    }
+
+    #[test]
+    fn every_reservation_lasts_two_days_on_any_clock_that_can_sign_in() {
+        use engram_core::cloud::{gateway::MAX_ENVELOPE_WINDOW_MS, v3::decide::MAX_RESERVATION_MS};
+        const HOUR_MS: u64 = 60 * 60 * 1_000;
+
+        // The Worker refuses a sign-in whose expiry is further ahead than this,
+        // and the daemon always signs with the same lifetime.
+        let furthest_ahead = MAX_ENVELOPE_WINDOW_MS - super::device_auth::SIGNED_LIFETIME_MS;
+        for (objects, pages) in [(1, 1), (5_700, 1), (22_000, 3), (65_536, 7)] {
+            let lifetime = publication_reservation_lifetime_ms(objects, pages).unwrap();
+            assert!(
+                lifetime >= 47 * HOUR_MS,
+                "{objects} objects get only {lifetime} ms"
+            );
+            assert!(
+                lifetime + furthest_ahead < MAX_RESERVATION_MS,
+                "a clock {furthest_ahead} ms ahead is refused for {objects} objects"
+            );
+        }
     }
 
     #[test]
@@ -3896,9 +3925,7 @@ mod tests {
         let pages = 512;
         let estimate = publication_replay_required_ms(objects, pages);
         let lifetime = publication_reservation_lifetime_ms(objects, pages).unwrap();
-        assert!(estimate > PUBLICATION_RESERVATION_MIN_TTL_MS);
         assert!(lifetime > estimate);
-        assert!(lifetime <= PUBLICATION_RESERVATION_MAX_TTL_MS);
         assert!(publication_replay_required_ms(objects - 1, pages) < estimate);
         let now = 1_000;
         assert!(replayable_publication_reservation(
@@ -3924,10 +3951,7 @@ mod tests {
         };
         assert_eq!(refusal.code, "reservation_lifetime_exceeds_ceiling");
         assert_eq!(refusal.kind, PublishRefusalKind::Terminal);
-        assert_eq!(
-            publication_reservation_lifetime_ms(1, 1).unwrap(),
-            PUBLICATION_RESERVATION_MIN_TTL_MS
-        );
+        assert!(publication_reservation_lifetime_ms(1, 1).is_ok());
     }
 
     /// Read one HTTP/1.1 request and return its method, path and body.
