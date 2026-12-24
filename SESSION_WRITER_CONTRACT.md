@@ -442,7 +442,10 @@ pruned locally. Reads below that floor still refuse `below_floor`. A backup
 wipe leaves this computer enrolled: engram rebinds and re-uploads its locally
 held sessions to the emptied account without waiting for another admission.
 This is the same whether this device or another one ran the wipe.
-After unenroll, history below the local floor is gone from this computer.
+After any of the three, history below the local floor is gone from this computer.
+A hub or archive `cut.seal` that includes such a stream refuses
+`cut_history_lost`, unless the module had trimmed or discarded that part itself.
+Back in the same account, the first history check opens the part again.
 
 Door `session.digest {sessionRef, end?}` returns
 `{end, digest, floor, midstate: {chaining, tail}}` for the daemon-attested
@@ -843,7 +846,9 @@ Agents and Projects calls `archive.protection {}` on the source's session door. 
 the daemon-attested `reserved:entorhinal` caller is admitted. No parameters
 are accepted. The reply is `{protection: "account_keys"}` when the source has
 cloud backup and its current backup keys, or
-`{protection: "password_required"}` when it has no cloud backup. A remote
+`{protection: "password_required"}` when it has no cloud backup or its backup
+account was purged: the purge removed the cloud's recovery copy of the account's
+keys, so a file under them would be lost with this computer. A remote
 archive requires `account_keys`. This check only reads local enrollment and
 key state; it makes no cloud calls and does not change the store. The answer
 is point-in-time: `cut.seal` checks again, and its own

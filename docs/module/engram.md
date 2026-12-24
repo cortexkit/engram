@@ -62,6 +62,8 @@ Fonso archive files use the same history. Archiving writes one encrypted `.ckage
 
 Without cloud backup, Backup and Restore makes no daily backups, not even on this computer. Session history is still saved here, Fonsos can still move between computers, and you can still write and restore archive files. On a computer without a cloud backup account, archive files are protected by a password you enter.
 
+With cloud backup on, this computer keeps the older part of a long conversation only in the cloud. If cloud backup then ends here, because the backups were deleted or this computer left the account, that part is gone. The conversation goes on working, but a Fonso with such a conversation can't be moved or archived any more. Move or archive it before you end cloud backup.
+
 ## How to use it
 
 ### Turn on cloud backup
@@ -111,6 +113,8 @@ When a restore replaces files, it keeps the originals for seven days unless you 
 The Alfonso desktop app lists your Fonso archive files. It can also copy, import and delete them. Each file shows whether this computer can open it. A file you have restored before is marked, and you can still restore it again.
 
 Archive files are not part of the cloud backup. To keep one safe from losing this computer, save a copy somewhere else.
+
+A file written with cloud backup on opens with the backup account's keys and asks for no password. After you purge the account, only computers that still have its keys can open such a file, and nobody can once they have left the account. Both questions tell you how many of these files are on this computer. Archives written after the purge ask for a password.
 
 ## Features
 
@@ -177,7 +181,7 @@ These actions ask the person at the computer to confirm before they start:
 
 Checking status, running a backup, checking a backup and normal session saving need no confirmation.
 
-If another computer removed this one, sign in with the backup account again before leaving locally. Backup and Restore verifies the removal before it asks you to confirm local erasure. This does not purge the backup account or remove local session history. If this computer is still enrolled, signing in alone does not permit the erasure.
+If another computer removed this one, sign in with the backup account again before leaving locally. Backup and Restore verifies the removal before it asks you to confirm local erasure. This does not purge the backup account. Conversations go on working here, but the older part of long ones was only in the cloud. If this computer is still enrolled, signing in alone does not permit the erasure.
 
 An export prefers the account's current encrypted recovery copy even for an older backup. If the cloud's recovery copy can't be read and a usable local one exists, it can use that copy instead. The backup's data still comes from the cloud. Check the recovery copy listed in the export result rather than assuming it matches the date or keys of the backup you selected.
 

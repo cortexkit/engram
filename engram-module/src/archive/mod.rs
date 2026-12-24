@@ -32,8 +32,24 @@ fn backs_up_to_cloud(state: &PersistedState) -> bool {
     state.cloud_account || state.cloud_quota_bytes.is_some()
 }
 
-/// Listing, ticket issuance and restore identify the backup account even if
-/// its keys cannot currently be read. A new seal must also check key readiness.
+/// Whether a new archive is protected by the backup account's keys instead of a
+/// password. A purge removed the cloud's recovery copy of those keys, so a file
+/// protected by them would be lost once this computer leaves the account.
+fn seals_with_account_keys(state: &PersistedState) -> bool {
+    backs_up_to_cloud(state) && !state.cloud_purged
+}
+
+/// The same question while the keys may be unreadable: `archive.list` and
+/// `archive.ticket` answer it without them.
+pub(crate) fn new_archives_use_account_keys(state: &EngramState) -> Result<bool, String> {
+    Ok(state
+        .reporting_enrollment(false)?
+        .is_some_and(|enrollment| seals_with_account_keys(&enrollment.state)))
+}
+
+/// Listing and restore identify the backup account even if its keys cannot
+/// currently be read, and also after a purge: the keys still open the files
+/// they protect. A new seal must also check key readiness.
 pub(crate) fn cloud_backup_account(state: &EngramState) -> Result<Option<[u8; 16]>, String> {
     Ok(state
         .reporting_enrollment(false)?
@@ -46,7 +62,7 @@ pub(crate) fn archive_seal_account(state: &EngramState) -> Result<Option<[u8; 16
         return Ok(None);
     };
     let Some(keys) = keystore
-        .load_read_only(backs_up_to_cloud)
+        .load_read_only(seals_with_account_keys)
         .map_err(|error| enrollment_load_failure(error).1)?
     else {
         return Ok(None);

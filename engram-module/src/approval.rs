@@ -670,6 +670,29 @@ fn enrollment_guard(
     Ok(Some(guard))
 }
 
+/// What a purge takes away besides the backups: the cloud's recovery copy of the
+/// keys that archive files are protected by, and the only copy of the older part
+/// of long conversations.
+pub(crate) fn purge_effect(state: &EngramState) -> Result<String, Refusal> {
+    let enrollment = state
+        .reporting_enrollment(false)
+        .map_err(|message| ("unavailable".into(), message))?;
+    let files = match enrollment {
+        Some(enrollment) => {
+            crate::archive::ops::files_of_account(state, enrollment.state.account_id)?
+        }
+        None => 0,
+    };
+    let archives = match files {
+        0 => String::new(),
+        files => format!(
+            "; {} can't be opened once this computer leaves the account",
+            enrollment::unenroll::archive_files(files)
+        ),
+    };
+    Ok(format!("permanently purge the backup account and all cloud backups{archives}; long conversations can't be moved or archived afterwards"))
+}
+
 fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<String>, Refusal> {
     let lifecycle = enrollment_guard(state, method)?;
     let effect = match method {
@@ -691,7 +714,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
                 "confirmPhrase",
                 "delete my cloud backups permanently",
             )?;
-            "permanently purge the backup account and all cloud backups".into()
+            purge_effect(state)?
         }
         BACKUP_WIPE_OP => {
             let fresh = optional_bool(params, "fresh")?;

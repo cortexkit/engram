@@ -11,7 +11,7 @@ use engram_store::archives::ArchiveRecord;
 use engram_store::{EngramStore, EngramStoreError};
 use serde_json::{json, Value};
 
-use super::{cleanup, cloud_backup_account};
+use super::{cleanup, cloud_backup_account, new_archives_use_account_keys};
 use crate::enrollment::chain::{hex16, hex32, hex_bytes};
 use crate::keystore::Keystore;
 use crate::session_door::ARCHIVE_MANAGEMENT_REFUSALS;
@@ -105,10 +105,27 @@ fn list_label<'a>(
     Ok(opened.manifest().label.clone())
 }
 
+/// How many finished archives on this computer only the keys of `account` open.
+pub(crate) fn files_of_account(state: &EngramState, account: Id) -> Result<u64> {
+    let (store, data_dir) = storage(state)?;
+    let belongs = |record: &ArchiveRecord| {
+        let path = cleanup::Paths::new(&data_dir, record.archive_id).published;
+        open_sized_file(&path, record.size)
+            .ok()
+            .and_then(|file| ArchiveReader::read_header(file, Some(record.archive_id)).ok())
+            .is_some_and(|reader| {
+                matches!(reader.header().protection,
+                    Protection::AccountKeys { account_id, .. } if account_id == account)
+            })
+    };
+    let records = store.archive_records().map_err(internal)?;
+    Ok(records.iter().filter(|record| belongs(record)).count() as u64)
+}
+
 pub(crate) fn list(state: &EngramState) -> Result<Value> {
     let (store, data_dir) = storage(state)?;
     let backup_account = cloud_backup_account(state).map_err(internal)?;
-    let protection = if backup_account.is_some() {
+    let protection = if new_archives_use_account_keys(state).map_err(internal)? {
         "account_keys"
     } else {
         "password"

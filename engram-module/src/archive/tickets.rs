@@ -226,12 +226,13 @@ fn derive(params: PasswordParams, password: Option<Zeroizing<String>>) -> Result
 
 fn prepare<R: Read + Seek>(
     request: Request,
+    uses_account_keys: impl FnOnce() -> Result<bool>,
     has_backup: impl FnOnce() -> Result<bool>,
     open_restore: impl FnOnce(Id) -> Result<R>,
 ) -> Result<(TicketKey, Option<ArchiveLabel>)> {
     match request.purpose {
         Purpose::Archive => {
-            if has_backup()? {
+            if uses_account_keys()? {
                 return Err(Refusal::ProtectionUnavailable);
             }
             let mut salt = [0; 16];
@@ -291,6 +292,7 @@ pub(crate) async fn handle(
             let purpose = request.purpose;
             let (key, label) = prepare(
                 request,
+                || super::new_archives_use_account_keys(&state).map_err(|_| Refusal::Unavailable),
                 || {
                     super::cloud_backup_account(&state)
                         .map(|account| account.is_some())
@@ -632,8 +634,18 @@ mod tests {
             .unwrap();
         let (_, reply) = local_ticket(&state, request.clone()).await;
         assert_eq!(reply["code"], "invalid_request");
-        let (_, reply) = local_ticket(&state, json!({"purpose": "archive"})).await;
+        let archive = json!({"purpose": "archive", "password": TEST_PASSWORD});
+        let (_, reply) = local_ticket(&state, archive.clone()).await;
         assert_eq!(reply["code"], "archive_protection_unavailable");
+        // A purge took the recovery copy of the account's keys, so a new
+        // archive needs a password. The old file still opens without one.
+        let accounts = state.keystore.as_ref().unwrap();
+        accounts.mark_cloud_purged().unwrap();
+        let (ty, _) = local_ticket(&state, archive).await;
+        assert_eq!(ty, FrameType::Response);
+        state.archive_tickets.entries.lock().unwrap().clear();
+        let (_, reply) = local_ticket(&state, request.clone()).await;
+        assert_eq!(reply["code"], "invalid_request");
 
         std::fs::write(&path, &ACCOUNT_FILE[..30]).unwrap();
         let (_, reply) = local_ticket(&state, request).await;

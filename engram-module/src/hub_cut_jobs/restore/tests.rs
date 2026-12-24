@@ -424,6 +424,83 @@ async fn account_restore_resumes_at_the_archive_epoch_after_restart() {
     assert_archived_read(&reopened, B, LONGER, ARCHIVE);
 }
 
+#[tokio::test]
+async fn after_a_purge_archives_take_a_password_and_both_questions_count_the_old_ones() {
+    let _slot = test_support::kdf();
+    let (dir, state) = setup();
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.enroll_for_test();
+    let account_id = [0xaa; 16];
+    accounts.mark_cloud_account(account_id).unwrap();
+    let keys = state.enrollment_checked().unwrap().unwrap();
+    let (epoch, bmk) = keys.write_key().unwrap();
+    let sealed = |account_id| {
+        archive_bytes(
+            ARCHIVE,
+            SealProtection::AccountKeys(AccountKey {
+                account_id,
+                epoch,
+                master_key: &bmk,
+            }),
+        )
+    };
+    let protection = || {
+        let door =
+            |method| session_door::execute(&state, "reserved:entorhinal", method, &json!({}));
+        let list = crate::archive::ops::list(&state).unwrap();
+        (
+            door("archive.protection").unwrap()["protection"].take(),
+            list["protection"].clone(),
+        )
+    };
+    let unenroll = || {
+        let params = json!({"confirmPhrase":"delete my local engram enrollment"});
+        crate::approval::prepare(&state, "engram.unenroll", &params)
+            .unwrap()
+            .unwrap()
+    };
+    let purge = || crate::approval::purge_effect(&state).unwrap();
+    assert!(!purge().contains("archive file"), "{}", purge());
+    // One file of this account; the others open without its keys, or never here.
+    import_copy(&dir.0, ARCHIVE, &sealed(account_id), "account_keys");
+    import_copy(&dir.0, OTHER, &password_archive(OTHER), "password");
+    assert_eq!(protection(), (json!("account_keys"), json!("account_keys")));
+    assert_eq!(
+        purge(),
+        "permanently purge the backup account and all cloud backups; 1 archive file here can't be \
+         opened once this computer leaves the account; long conversations can't be moved or \
+         archived afterwards"
+    );
+
+    accounts.mark_cloud_purged().unwrap();
+    assert_eq!(
+        protection(),
+        (json!("password_required"), json!("password"))
+    );
+    let prompt = unenroll();
+    assert!(
+        prompt
+            .contains("1 archive file here can't be opened and long conversations can't be moved"),
+        "{prompt}"
+    );
+    let seal = |ticket: Option<&Value>| {
+        let mut params =
+            json!({"cutId":crate::hex16(&[0x55; 16]),"items":[],"archive":{"label":label()}});
+        if let Some(ticket) = ticket {
+            params["archive"]["ticket"] = ticket.clone();
+        }
+        call(&state, "cut.seal", &params)
+    };
+    assert_eq!(
+        seal(None).unwrap_err()["error"],
+        "archive_protection_unavailable"
+    );
+    let ticket = issue(&state, Purpose::Archive, WRAP_KEY);
+    assert_eq!(seal(Some(&ticket)).unwrap()["archive"]["state"], "writing");
+    // The keys are still here, so the older file still opens.
+    call(&state, "cut.takeover", &request(RESTORE, ARCHIVE, None)).unwrap();
+}
+
 /// A computer that has restored the first of two streams of an archive sealed
 /// with its account's keys.
 async fn half_restored_account_archive() -> (TestDirectory, EngramState, Value) {

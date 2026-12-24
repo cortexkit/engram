@@ -11,6 +11,28 @@ pub(crate) struct UnenrollPlan {
     /// Generations staged on this computer and not yet uploaded, which
     /// unenrolling deletes with the rest of the staging folder.
     staged_unpublished: u64,
+    /// Archive files on this computer that open only with the keys of the
+    /// purged account, which unenrolling erases. Zero while the account lives:
+    /// its other computers can open them.
+    lost_archives: u64,
+}
+
+/// A count for a question, which has little room.
+fn count(value: u64) -> String {
+    if value > 999 {
+        "999+".into()
+    } else {
+        value.to_string()
+    }
+}
+
+/// The number of archive files here that a purge or an unenroll makes
+/// unreadable, for its question.
+pub(crate) fn archive_files(files: u64) -> String {
+    match files {
+        1 => "1 archive file here".into(),
+        files => format!("{} archive files here", count(files)),
+    }
 }
 
 impl UnenrollPlan {
@@ -23,21 +45,28 @@ impl UnenrollPlan {
             // The interrupted unenroll already cleared the store and the
             // staging folder before it wrote the erasure marker.
             staged_unpublished: 0,
+            lost_archives: 0,
         }
     }
 
-    /// The confirmation prompt. It names the staged backups that unenrolling
-    /// deletes, which are the only copy of work that has not reached the cloud.
+    /// The confirmation prompt. It names what is gone afterwards: archive files
+    /// that nobody can open any more, the older part of long conversations, of
+    /// which only the cloud has a copy, and the staged backups that have not
+    /// reached the cloud.
     pub(crate) fn description(&self) -> String {
         let staged = match self.staged_unpublished {
             0 => "any staged backups".to_owned(),
             1 => "its 1 staged backup".to_owned(),
-            count => format!("its {count} staged backups"),
+            staged => format!("its {} staged backups", count(staged)),
         };
         if self.account_stays_live {
-            format!("remove this computer's local engram enrollment and delete {staged} not yet uploaded; the account stays live and local session data is kept")
+            format!("remove this computer's backup enrollment, after which long conversations can't be moved or archived from here; delete {staged} not yet uploaded; the account stays live")
         } else {
-            format!("erase this computer's local engram enrollment and keys and delete {staged} not yet uploaded; local session data is kept")
+            let archives = match self.lost_archives {
+                0 => String::new(),
+                files => format!("{} can't be opened and ", archive_files(files)),
+            };
+            format!("erase this computer's backup enrollment and keys, after which {archives}long conversations can't be moved or archived; delete {staged} not yet uploaded")
         }
     }
 
@@ -123,12 +152,18 @@ impl EngramState {
             .ok_or(("no_storage".into(), "no managed storage".into()))?
             .unpublished_count()
             .map_err(store_error)?;
+        let lost_archives = if enrollment.cloud_purged {
+            crate::archive::ops::files_of_account(self, enrollment.account_id)?
+        } else {
+            0
+        };
         Ok(UnenrollPlan {
             account_id: enrollment.account_id,
             keyset_id: enrollment.keyset_id,
             device: Some(enrollment.device_pseudonym),
             account_stays_live: !enrollment.cloud_purged,
             staged_unpublished,
+            lost_archives,
         })
     }
 
@@ -156,7 +191,7 @@ mod tests {
     use super::*;
 
     /// Every unenroll prompt must pass the daemon's check of at most 200
-    /// characters, including the largest staged count.
+    /// characters, including the largest counts.
     #[test]
     fn every_unenroll_prompt_fits_the_confirmation_limit() {
         let marker = ErasureMarker {
@@ -166,18 +201,35 @@ mod tests {
         let mut plans = vec![UnenrollPlan::resuming(&marker)];
         for account_stays_live in [true, false] {
             for staged_unpublished in [0, 1, 2, u64::MAX] {
-                plans.push(UnenrollPlan {
-                    account_id: [1; 16],
-                    keyset_id: [2; 16],
-                    device: Some([3; 16]),
-                    account_stays_live,
-                    staged_unpublished,
-                });
+                for lost_archives in [0, 1, 2, u64::MAX] {
+                    plans.push(UnenrollPlan {
+                        account_id: [1; 16],
+                        keyset_id: [2; 16],
+                        device: Some([3; 16]),
+                        account_stays_live,
+                        staged_unpublished,
+                        lost_archives,
+                    });
+                }
             }
         }
         for plan in plans {
             let prompt = plan.description();
             assert!(prompt.contains("not yet uploaded"), "{prompt}");
+            assert!(
+                prompt.contains("long conversations can't be moved"),
+                "{prompt}"
+            );
+            let archives = match (plan.account_stays_live, plan.lost_archives) {
+                (true, _) | (_, 0) => None,
+                (_, 1) => Some("after which 1 archive file here can't be opened"),
+                (_, 2) => Some("after which 2 archive files here can't be opened"),
+                _ => Some("after which 999+ archive files here can't be opened"),
+            };
+            match archives {
+                Some(archives) => assert!(prompt.contains(archives), "{prompt}"),
+                None => assert!(!prompt.contains("archive file"), "{prompt}"),
+            }
             crate::operator_confirm::summary(prompt.clone()).unwrap_or_else(|refusal| {
                 panic!("{prompt:?} ({} chars): {refusal:?}", prompt.len())
             });

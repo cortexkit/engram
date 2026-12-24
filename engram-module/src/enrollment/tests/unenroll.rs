@@ -76,7 +76,8 @@ fn removed_device_can_unenroll_and_request_to_rejoin_real_worker() {
     let prepared = crate::approval::prepare_call(&b, UNENROLL_OP, &params).unwrap();
     let prompt = prepared.summary.unwrap();
     assert!(
-        prompt.contains("account stays live") && prompt.contains("local session data"),
+        prompt.contains("account stays live")
+            && prompt.contains("long conversations can't be moved or archived from here"),
         "{prompt}"
     );
     b.unenroll_prepared(&params, prepared.unenroll.as_ref())

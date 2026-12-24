@@ -1332,7 +1332,8 @@ participants: [{module, format}]}`. Supplying the wrong password refuses
 `archive_unreadable` with `detail.reason: "password"`.
 
 In `archive.list`, the envelope's `protection` is the kind this computer
-would write (`account_keys` or `password`). Rows are ordered by `createdAt`
+would write (`account_keys` or `password`; after a purge `password`, although
+older account-key files still open here). Rows are ordered by `createdAt`
 (Unix milliseconds) descending and then by `archiveId` ascending. Only a
 published archive has a row. A readable account-key row has `locked: false`
 and `label`; a locked row has no label and a `reason` of `password`,
