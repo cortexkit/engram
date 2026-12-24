@@ -548,8 +548,11 @@ partially. Reads never acquire, check or wait on a lease.
 
 With retention enabled, an unbound read below its stream's committed floor
 refuses `below_floor`, carrying `floor` in `detail`. Local reads use the
-confirmed-state mirror; cloud reads take the floor and replay from one
+confirmed-state mirror; cloud reads take the floor and the records from one
 authenticated commit snapshot, never a possibly missing or stale local mirror.
+A cloud read fetches the commit, its indexes, the slabs that the signed index
+places in the range, and every tail. Only a range in slabs whose index entries
+carry no summary still replays the whole history.
 Missing local WAL sequences contribute no bytes and do not themselves cause
 an error.
 

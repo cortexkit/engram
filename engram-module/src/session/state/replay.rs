@@ -2,16 +2,16 @@ use super::*;
 use engram_core::commit::{SessionIndexEntryV2, SessionSlabSummary, SessionStream};
 use std::collections::BTreeMap;
 
-struct Replay<'a, F> {
-    seq: u64,
-    offsets: BTreeMap<String, u64>,
-    streams: Option<&'a [SessionStream]>,
-    folded_limit: Option<u64>,
-    visit: F,
+pub(super) struct Replay<'a, F> {
+    pub(super) seq: u64,
+    pub(super) offsets: BTreeMap<String, u64>,
+    pub(super) streams: Option<&'a [SessionStream]>,
+    pub(super) folded_limit: Option<u64>,
+    pub(super) visit: F,
 }
 
 impl<F: FnMut(u64, super::super::records::Record) -> Result<(), String>> Replay<'_, F> {
-    fn slab(
+    pub(super) fn slab(
         &mut self,
         raw: &[u8],
         first: Option<u64>,

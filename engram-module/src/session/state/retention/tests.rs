@@ -1129,3 +1129,137 @@ fn compaction_keeps_terminal_sequence_when_no_open_slab_can_anchor_it() {
     assert!(step.commit_ref.is_none());
     assert!(f.replay().unwrap().is_empty());
 }
+
+/// Read a range the way a page does: the bytes and the stream's cloud end, and
+/// how many objects had to be fetched for it.
+fn read_stream(
+    f: &Fixture,
+    label: &str,
+    range: std::ops::Range<u64>,
+) -> (Result<(Vec<u8>, u64), String>, usize) {
+    let commit = read_authenticated_commit(
+        &f.server.target,
+        &f.ks,
+        f.body.folded_commit.as_ref().unwrap(),
+        None,
+        crate::ObjectReadCaller::Other,
+    )
+    .unwrap();
+    f.server.requests.lock().unwrap().clear();
+    let mut bytes = Vec::new();
+    let end = visit_stream_range(
+        &f.server.target,
+        &f.ks,
+        &f.body,
+        Some(&commit),
+        label,
+        range.clone(),
+        None,
+        crate::ObjectReadCaller::Other,
+        |r| {
+            if r.stream == label {
+                let at = |offset: u64| (offset.max(r.offset) - r.offset) as usize;
+                bytes.extend_from_slice(
+                    &r.bytes[at(range.start).min(r.bytes.len())..at(range.end).min(r.bytes.len())],
+                );
+            }
+        },
+    );
+    (
+        end.map(|end| (bytes, end)),
+        f.server.requests.lock().unwrap().len(),
+    )
+}
+
+#[test]
+fn range_read_replays_only_for_bytes_in_slabs_without_summaries() {
+    let mut f = Fixture::new();
+    let mut s = state(vec![stream("S".into(), 6), stream("T".into(), 4)]);
+    let legacy = [
+        f.slab(&[record("S", 0, b"ab")], None, &s.streams),
+        f.slab(&[record("T", 0, b"t")], None, &s.streams),
+    ];
+    let known = [
+        f.slab(&[record("S", 2, b"cd")], Some(3), &s.streams),
+        f.slab(&[record("S", 4, b"e")], Some(4), &s.streams),
+    ];
+    let closed = f.leaf(legacy.to_vec(), true);
+    s.history.open_super_index = Some(f.super_index(vec![closed]));
+    s.history.open_leaf = Some(f.leaf(known.to_vec(), false));
+    s.history.open_slab = Some(
+        f.slab(
+            &[record("T", 1, b"uvw"), record("S", 5, b"f")],
+            None,
+            &s.streams,
+        )
+        .obj,
+    );
+    s.history.retention_floor = 5;
+    s.history.folded_seq = 6;
+    f.install(&s);
+    let ok = |bytes: &[u8], end| Ok((bytes.to_vec(), end));
+    // Three index objects, then the slabs.
+    assert_eq!(read_stream(&f, "S", 2..4), (ok(b"cd", 6), 4));
+    assert_eq!(read_stream(&f, "S", 3..5), (ok(b"de", 6), 5));
+    assert_eq!(read_stream(&f, "S", 4..9), (ok(b"ef", 6), 5));
+    // The empty range between two pages needs no slab at all.
+    assert_eq!(read_stream(&f, "S", 3..3), (ok(b"", 6), 3));
+    // Bytes in the old slabs, or a stream whose share of them is unknown, take
+    // the commit, the index and every slab once more.
+    assert_eq!(read_stream(&f, "S", 0..3), (ok(b"abc", 6), 3 + 9));
+    assert_eq!(read_stream(&f, "T", 2..4), (ok(b"vw", 4), 3 + 9));
+}
+
+#[test]
+fn range_read_refuses_what_a_replay_refuses() {
+    let mut f = Fixture::new();
+    let mut s = state(vec![stream("S".into(), 6), stream("T".into(), 1)]);
+    let first = f.slab(&[record("S", 0, b"ab")], Some(1), &s.streams);
+    let second = f.slab(&[record("S", 2, b"cd")], Some(2), &s.streams);
+    let third = f.slab(
+        &[record("S", 4, b"ef"), record("T", 0, b"t")],
+        Some(3),
+        &s.streams,
+    );
+    s.history.folded_seq = 4;
+    s.history.retention_floor = 5;
+    let mut check = |entries: Vec<SessionIndexEntryV2>, s: &SessionCommitV2, range, code: &str| {
+        let mut s = s.clone();
+        s.history.open_leaf = Some(f.leaf(entries, false));
+        f.install(&s);
+        assert_eq!(f.replay().unwrap_err(), code, "replay");
+        assert_eq!(read_stream(&f, "S", range).0.unwrap_err(), code, "range");
+    };
+    check(
+        vec![first.clone(), third.clone()],
+        &s,
+        0..1,
+        "session stream offset is discontinuous",
+    );
+    check(
+        vec![first.clone(), second.clone()],
+        &s,
+        0..1,
+        "session_stream_signed_end_mismatch",
+    );
+    check(
+        vec![second.clone(), first.clone(), third.clone()],
+        &s,
+        0..1,
+        "session stream offset is discontinuous",
+    );
+    // An index can't vouch for a slab that holds something else.
+    let mut lying = second.clone();
+    lying.obj = f.slab(&[record("S", 2, b"c")], None, &s.streams).obj;
+    let mut check = |entries: Vec<SessionIndexEntryV2>, range, code: &str| {
+        s.history.open_leaf = Some(f.leaf(entries, false));
+        f.install(&s);
+        assert_eq!(f.replay().unwrap_err(), code, "replay");
+        assert_eq!(read_stream(&f, "S", range).0.unwrap_err(), code, "range");
+    };
+    check(
+        vec![first, lying, third],
+        3..4,
+        "session_summary_ranges_invalid",
+    );
+}

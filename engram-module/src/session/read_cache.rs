@@ -50,6 +50,11 @@ impl ReadCache {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_cap(self, cap: u64) -> Self {
+        Self { cap, ..self }
+    }
+
     fn path(&self, id: [u8; 16]) -> PathBuf {
         self.root
             .join(format!("{}{}", self.prefix, crate::hex16(&id)))

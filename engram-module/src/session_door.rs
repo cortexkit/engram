@@ -881,6 +881,9 @@ thread_local! {
     /// session with no cloud head).
     static TEST_CLOUD: std::cell::RefCell<Option<TestCloud>> =
         const { std::cell::RefCell::new(None) };
+    /// Replaces the read cache's byte limit for reads from `TEST_CLOUD`.
+    static TEST_READ_CACHE_CAP: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The cloud target this device would probe, or `None` when no cloud is
@@ -1868,10 +1871,14 @@ struct CloudHead {
 fn cloud_head(state: &EngramState, session_ref: [u8; 16]) -> Result<Option<CloudHead>> {
     #[cfg(test)]
     if let Some((target, ks, body)) = TEST_CLOUD.with(|c| c.borrow().as_ref().map(|c| c())) {
+        let mut cache = read_cache(state, &ks, session_ref).map_err(route_error)?;
+        if let Some(cap) = TEST_READ_CACHE_CAP.get() {
+            cache = cache.with_cap(cap);
+        }
         return Ok(body.map(|body| CloudHead {
             target,
             ks,
-            cache: None,
+            cache: Some(cache),
             body,
         }));
     }
@@ -1932,10 +1939,10 @@ fn read_range(
         || (from > end && checked_enrollment(state)?.is_some())
     {
         if let Some(head) = cloud_head(state, session_ref)? {
-            // The floor check and the replay both use this one
-            // commit: `visit_records` reads the same reference again, and
-            // authenticating it against the token's commit hash makes it the
-            // same snapshot.
+            // The floor check and the read both use this one commit. If the
+            // read has to replay the history, `visit_records` reads the same
+            // reference again, and authenticating it against the token's
+            // commit hash makes it the same snapshot.
             let commit = head
                 .body
                 .folded_commit
@@ -1959,19 +1966,19 @@ fn read_range(
             };
             floor.refuse_below(from)?;
             let mut cloud_bytes = Vec::new();
-            let ends = session::state::visit_records(
+            let cloud_end = session::state::visit_stream_range(
                 &head.target,
                 &head.ks,
                 &head.body,
+                commit.as_ref(),
+                stream,
+                from..from.saturating_add(limit as u64),
                 head.cache.as_ref(),
                 crate::ObjectReadCaller::SessionRead,
-                |_, record| {
-                    copy_range(&record, stream, from, limit, &mut cloud_bytes);
-                    Ok(())
-                },
+                |record| copy_range(record, stream, from, limit, &mut cloud_bytes),
             )
             .map_err(storage)?;
-            end = end.max(ends.get(stream).copied().unwrap_or(0));
+            end = end.max(cloud_end);
             // Reads without a cut ID can include offline appends.
             copy_held_wal(
                 store,
@@ -2090,6 +2097,7 @@ mod tests {
     mod offsets_watch_tests {
         include!("session_door/offsets_watch_tests.rs");
     }
+    mod range_read;
     use super::*;
     fn local_fixture() -> (session::TestDirectory, EngramState) {
         let mut id = [0; 16];

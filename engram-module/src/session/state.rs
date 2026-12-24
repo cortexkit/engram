@@ -21,7 +21,9 @@ pub const SESSION_ARCHIVE_OBJECT_TYPE: ObjectType = ObjectType::TokenHeaderArchi
 
 mod folded_range;
 mod replay;
+mod stream_range;
 pub(crate) use folded_range::FoldedRange;
+pub(crate) use stream_range::visit_stream_range;
 // Some planner items are used only by tests.
 #[allow(dead_code)]
 pub mod retention;
@@ -506,7 +508,8 @@ pub fn read_records(
 }
 
 /// Walk authenticated slabs in index order with at most one slab in memory.
-/// Both byte-range reads and takeover import use this path and the same cache.
+/// Takeover import uses this path, and a byte-range read of history whose index
+/// can't show where the range is.
 pub fn visit_records(
     target: &CloudTarget,
     ks: &Keystore,
