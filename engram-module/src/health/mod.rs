@@ -92,7 +92,7 @@ impl SessionBackupStatus {
             .chain(progress.uploading.keys())
             .chain(&progress.renewal_errors)
             .chain(progress.recovery_retries.keys())
-            .chain(&progress.upload_errors)
+            .chain(progress.upload_errors.keys())
             .chain(progress.waiting_for_room.keys())
             .chain(self.blocked.keys())
             .collect();
@@ -115,7 +115,7 @@ impl SessionBackupStatus {
                 Parked
             } else if progress.waiting_for_worker.contains(id) && retry_expired(id) {
                 WaitingForWorker
-            } else if progress.upload_errors.contains(id) {
+            } else if progress.upload_errors.contains_key(id) {
                 UploadError
             } else if progress.renewal_errors.contains(id) || retry_expired(id) {
                 RenewalError
@@ -224,6 +224,8 @@ pub(crate) struct HealthSnapshot {
     pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
     pub(crate) session_backup: SessionBackupStatus,
     pub(crate) session_phases: std::collections::BTreeMap<SessionBackupPhase, usize>,
+    /// The proxy's fault that kept a session's upload from the cloud.
+    pub(crate) session_upload_fault: Option<crate::https::ProxyFault>,
     pub(crate) local_sessions_only: bool,
     pub(crate) enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
@@ -713,6 +715,13 @@ fn waiting_for_worker_sentence(count: usize) -> String {
     )
 }
 
+/// The proxy stops every upload alike, so its fault is what a person has to know,
+/// also if another session failed for a different reason.
+fn session_upload_sentence(snap: &HealthSnapshot) -> &'static str {
+    snap.session_upload_fault
+        .map_or(SESSION_UPLOAD_HEALTH_SUMMARY, |fault| fault.message())
+}
+
 /// Session errors outrank routine recovery, but serious backup conditions
 /// outrank recovery waits. Raw progress adds errors hidden by phase precedence.
 fn session_summary_reasons(snap: &HealthSnapshot) -> (Vec<String>, Vec<String>) {
@@ -733,7 +742,7 @@ fn session_summary_reasons(snap: &HealthSnapshot) -> (Vec<String>, Vec<String>) 
     for (phase, reason) in [
         (
             SessionBackupPhase::UploadError,
-            SESSION_UPLOAD_HEALTH_SUMMARY,
+            session_upload_sentence(snap),
         ),
         (
             SessionBackupPhase::RenewalError,
@@ -1461,6 +1470,7 @@ impl EngramState {
         if snap.local_sessions_only {
             snap.session_backup = SessionBackupStatus::default();
             snap.session_phases.clear();
+            snap.session_upload_fault = None;
             snap.session_history_errors.clear();
         } else {
             let progress = self.session_progress_health.lock().ok();
@@ -1492,7 +1502,12 @@ impl EngramState {
             // error cannot be mistaken for normal recovery.
             let counts =
                 |id: &[u8; 16]| !is_held_elsewhere(id) && !snap.session_backup.is_parked(id);
-            let upload_failed = progress.upload_errors.iter().any(counts);
+            let upload_failed = progress.upload_errors.keys().any(counts);
+            snap.session_upload_fault = progress
+                .upload_errors
+                .iter()
+                .filter(|(id, _)| counts(id))
+                .find_map(|(_, fault)| *fault);
             let renewal_failed = progress.renewal_errors.iter().any(counts)
                 || progress.recovery_retries.keys().any(|id| {
                     counts(id) && retry_expired(id) && !progress.waiting_for_worker.contains(id)
@@ -1500,7 +1515,7 @@ impl EngramState {
             let renewal_overdue = snap.session_backup.blocked.iter().any(actionable_overdue);
             session_non_recovery_problem = upload_failed || renewal_failed || renewal_overdue;
             if upload_failed {
-                raw_session_problems.push(SESSION_UPLOAD_HEALTH_SUMMARY.into());
+                raw_session_problems.push(session_upload_sentence(&snap).into());
             }
             if renewal_failed {
                 raw_session_problems.push(SESSION_RENEWAL_HEALTH_SUMMARY.into());
@@ -2581,6 +2596,7 @@ impl EngramState {
             session_history_errors: self.session_history_errors(),
             session_backup: self.session_backup_status(),
             session_phases: Default::default(),
+            session_upload_fault: None,
             local_sessions_only,
             enrolled: enrollment.is_some(),
             keystore_error,

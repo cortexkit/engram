@@ -382,3 +382,105 @@ fn real_worker_rechecks_the_binding_and_replays_a_lost_reply_across_restart() {
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn a_deletion_names_the_proxy_that_kept_it_from_the_cloud() {
+    use crate::https::test_proxy::{refusing_proxy, run_child, server};
+    let (server, proxy) = (server(), refusing_proxy("403 Forbidden"));
+    run_child(
+        "backup_app::delete_restore_points::tests::deletes_behind_a_proxy",
+        server.address,
+        &[("HTTPS_PROXY", &proxy.proxy_url("http")), ("HOME", "/tmp")],
+    );
+}
+
+#[test]
+#[ignore = "runs in a child process with a proxy"]
+fn deletes_behind_a_proxy() {
+    use crate::https::{test_proxy::server_url, ProxyFault};
+    let seal_key = crate::enrollment::recovery_seal::RecoverySealKey {
+        id: [1; 16],
+        key: zeroize::Zeroizing::new([1; 32]),
+    };
+    let mut ks =
+        crate::enrollment::recovery_seal::vault_genesis([0x96; 16], Some(10_000_000), seal_key)
+            .unwrap();
+    ks.cloud_account = true;
+    let (path, state) = test_support::ceremony_test_state();
+    let _home = crate::session::TestDirectory(path);
+    state.keystore.as_ref().unwrap().write_legacy_for_test(&ks);
+    state.settings.test_cloud_url(&server_url());
+    let state = with_operator(state);
+    let fault = ProxyFault::Refused;
+
+    // The preview, as an app gets it.
+    let shown = runtime().block_on(async {
+        let ask = json!({"computer":hex16(&ks.device_pseudonym), "olderThan":0,
+            "dryRun":true, "requestKey":"preview"});
+        let call = Call::route(&state, ask, false).await;
+        call.reply(FrameType::Error).await
+    });
+    assert_eq!(shown["code"], fault.code(), "{shown}");
+    assert_eq!(shown["message"], fault.message(), "{shown}");
+
+    // The proxy gets in the way later: while the deletion is signed or sent.
+    let plan = || -> Plan {
+        serde_json::from_value(json!({
+            "device":ks.device_pseudonym, "account_generation":ks.account_generation,
+            "points":[{"rank":1, "manifest":([2_u8; 16]), "new_bytes":null, "captured_at":1}],
+            "keep":[], "remaining":0, "estimate":null,
+        }))
+        .unwrap()
+    };
+    let signer = ks.device_pseudonym;
+    let cloud = || {
+        let target = state.cloud_target_for_publish(&json!({})).unwrap().unwrap();
+        // The sign-in fails as well. The target keeps what it signs in with, so its
+        // next request tries again, like one whose sign-in ran out.
+        assert!(target.ensure_worker_token(&ks).is_err());
+        let ks = state.enrollment().unwrap();
+        Cloud { target, ks }
+    };
+    let names_the_proxy = |refusal: Refusal, code: &str, sentence: &str| {
+        // The code stays until the refusal leaves, because retries go by it.
+        assert_eq!(refusal.code, code);
+        let message = refusal.detail["message"].as_str().unwrap().to_owned();
+        assert_eq!(message, fault.mark(sentence));
+        let named = crate::https::name_proxy_fault((refusal.code, message));
+        assert_eq!(named, (fault.code().into(), fault.message().into()));
+    };
+    names_the_proxy(
+        cloud().sign(&plan(), signer).unwrap_err(),
+        "cloud_read_error",
+        "Your backup's history could not be read.",
+    );
+    let request = RequestKey::parse(OPERATION, &mut json!({"requestKey":"delete"})).unwrap();
+    let scope = Scope::read(&state).unwrap();
+    let record = engram_core::control::sign_record(
+        ks.control_head,
+        ks.control_seq + 1,
+        &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+        RecordBody::Lifecycle(LifecycleAct::DeleteGenerations {
+            device: signer,
+            ranks: plan().ranks(),
+        }),
+    );
+    let journal = Journal {
+        plan: plan(),
+        signer,
+        wire: engram_core::control::record_to_bytes(&record),
+    };
+    let pending = request.record_pending(&scope, journal.encode()).unwrap();
+    let guard =
+        RunGuard::acquire_for_deletion(&state, scope.account, signer, &journal.plan.ranks())
+            .unwrap();
+    names_the_proxy(
+        post(&state, &request, &scope, guard, cloud(), pending, journal).unwrap_err(),
+        "cloud_unreachable",
+        "The cloud did not confirm the deletion; retry the same requestKey.",
+    );
+    assert!(
+        request.pending(&scope).unwrap().is_some(),
+        "the same request key goes on with the signed deletion"
+    );
+}

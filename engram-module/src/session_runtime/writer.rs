@@ -363,10 +363,14 @@ impl EngramState {
             .as_ref()
             .is_err_and(|(code, _)| code == crate::backup_app::credit::PAUSED);
         if let Ok(mut progress) = self.session_progress_health.lock() {
-            if result.is_err() && !credit_paused {
-                progress.upload_errors.insert(session_ref);
-            } else {
-                progress.upload_errors.remove(&session_ref);
+            match &result {
+                Err((_, reason)) if !credit_paused => {
+                    let fault = crate::https::ProxyFault::marked_in(reason);
+                    progress.upload_errors.insert(session_ref, fault);
+                }
+                _ => {
+                    progress.upload_errors.remove(&session_ref);
+                }
             }
         }
         if let Err((code, reason)) = &result {

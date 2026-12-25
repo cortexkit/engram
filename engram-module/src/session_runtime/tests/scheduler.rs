@@ -3671,7 +3671,7 @@ fn check_restart_flush_retry(persistent_fault: bool) {
             .lock()
             .unwrap()
             .upload_errors
-            .contains(&id)
+            .contains_key(&id)
     };
     assert!(upload_failed());
     let first_log = state

@@ -591,7 +591,7 @@ fn normal_recovery_starting_up_with_upload_error_stays_degraded() {
         .lock()
         .unwrap()
         .upload_errors
-        .insert([0x51; 16]);
+        .insert([0x51; 16], None);
 
     let (status, detail, _, summary) = state.health_report_with_summary();
     assert_eq!(status, HealthStatus::Degraded, "{detail}");
@@ -732,7 +732,7 @@ fn session_upload_detail_names_untracked_progress_errors() {
         .lock()
         .unwrap()
         .upload_errors
-        .insert([3; 16]);
+        .insert([3; 16], None);
 
     let (status, detail, metrics, summary) = state.health_report_with_summary();
     assert_eq!(status, HealthStatus::Degraded, "{detail}");
@@ -1358,4 +1358,99 @@ fn no_failed_upload_claims_to_be_retried_during_a_pause() {
         let paused = crate::health::paused_failure_sentence(code).unwrap();
         assert!(!paused.contains("retrying"), "{code}: {paused}");
     }
+}
+
+#[test]
+fn a_failed_session_upload_names_the_proxy_that_was_the_reason() {
+    use crate::https::ProxyFault;
+
+    let state = EngramState::default();
+    state.refresh_health_cache();
+    let failed = |id, fault| {
+        state
+            .session_progress_health
+            .lock()
+            .unwrap()
+            .upload_errors
+            .insert([id; 16], fault)
+    };
+    let shown = || {
+        let (status, _, _, summary) = state.health_report_with_summary();
+        assert_eq!(status, HealthStatus::Degraded);
+        assert_plain_health_summary(&summary).to_owned()
+    };
+    failed(1, None);
+    assert_eq!(shown(), SESSION_UPLOAD_HEALTH_SUMMARY);
+    failed(2, Some(ProxyFault::SignIn));
+    assert_eq!(shown(), ProxyFault::SignIn.message());
+    // Another computer has that conversation now, so its failure doesn't count.
+    state
+        .session_progress_health
+        .lock()
+        .unwrap()
+        .held_elsewhere
+        .insert([2; 16]);
+    assert_eq!(shown(), SESSION_UPLOAD_HEALTH_SUMMARY);
+}
+
+#[test]
+fn a_session_upload_behind_a_proxy_ends_in_its_sentence() {
+    use crate::https::test_proxy::{refusing_proxy, run_child, server};
+    let (server, proxy) = (server(), refusing_proxy("403 Forbidden"));
+    run_child(
+        "health_detail_tests::uploads_a_session_behind_a_proxy",
+        server.address,
+        &[("HTTPS_PROXY", &proxy.proxy_url("http")), ("HOME", "/tmp")],
+    );
+}
+
+#[test]
+#[ignore = "runs in a child process with a proxy"]
+fn uploads_a_session_behind_a_proxy() {
+    use crate::https::{test_proxy::server_url, ProxyFault};
+    use engram_store::{LeasePubOk, LeaseRow, LeaseState};
+
+    let (path, state) = crate::test_support::ceremony_test_state();
+    let _dir = crate::session::TestDirectory(path);
+    crate::test_support::enroll_local_only(&state);
+    crate::test_support::mark_cloud_enrollment(&state);
+    state.settings.test_cloud_url(&server_url());
+    let ks = state.enrollment().unwrap();
+    let session = [7; 16];
+    let store = state.store.as_ref().unwrap();
+    store
+        .put_lease_state(&LeaseRow {
+            session_ref: session,
+            state: LeaseState::Active,
+            classification_term: Some(1),
+            classification_token_hash: None,
+            classification_cloud_durable: None,
+            last_token_hash: None,
+            acquire_id: None,
+            ack_through_seq: 0,
+            pub_ok: LeasePubOk::Ok,
+            renewal_deadline_unix_ms: None,
+        })
+        .unwrap();
+    store.append_session_wal(session, b"pending bytes").unwrap();
+    let target = state
+        .cloud_target_for_publish(&serde_json::json!({}))
+        .unwrap()
+        .unwrap();
+    // The sign-in fails as well. The target keeps what it signs in with, so its
+    // next request tries again, like one whose sign-in ran out.
+    assert!(target.ensure_worker_token(&ks).is_err());
+    let refused = state
+        .drive_session_writer(&target, &ks, session, false)
+        .err()
+        .expect("the proxy keeps the upload from the cloud");
+    state.refresh_health_cache();
+    // The other problem is that this computer has no backup yet.
+    let (_, _, _, summary) = state.health_report_with_summary();
+    let proxy = ProxyFault::Refused.message().trim_end_matches('.');
+    assert_eq!(
+        summary,
+        Some(format!("{proxy}; and 1 other problem.")),
+        "{refused:?}"
+    );
 }

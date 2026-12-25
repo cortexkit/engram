@@ -15,6 +15,17 @@ use plan::{Plan, Query, Selector};
 
 pub(crate) const OPERATION: &str = "backup.delete_restore_points";
 
+/// The cloud could not be read, said without the error but with the proxy if that
+/// was the reason.
+fn unreadable(error: &impl std::fmt::Debug, sentence: &str) -> Refusal {
+    Refusal::new(
+        "cloud_read_error",
+        crate::https::read_failure(error, sentence),
+    )
+}
+
+const HISTORY_UNREADABLE: &str = "Your backup's history could not be read.";
+
 fn invalid(message: impl Into<String>) -> Refusal {
     Refusal::new("invalid_request", message)
 }
@@ -36,9 +47,8 @@ impl Cloud {
                 .ok_or_else(super::not_enrolled)
         };
         let ks = enrollment()?;
-        crate::ensure_worker_token_resyncing(&target, &ks, state.keystore.as_ref()).map_err(
-            |_| Refusal::new("cloud_read_error", "The cloud account could not be read."),
-        )?;
+        crate::ensure_worker_token_resyncing(&target, &ks, state.keystore.as_ref())
+            .map_err(|error| unreadable(&error, "The cloud account could not be read."))?;
         Ok(Self {
             target,
             ks: enrollment()?,
@@ -61,9 +71,7 @@ impl Cloud {
                     ranks: plan.ranks(),
                 },
             )
-            .map_err(|_| {
-                Refusal::new("cloud_read_error", "The control chain could not be read.")
-            })?;
+            .map_err(|error| unreadable(&error, HISTORY_UNREADABLE))?;
         // The signed record binds the current parent as well as the approved
         // pairs. A change after this recheck is fenced by the Worker transaction.
         plan.recheck(self)?;
@@ -273,9 +281,8 @@ fn post(
                             "The control head changed again; retry the same requestKey.",
                         ));
                     }
-                    sync_chain(&cloud.target, &cloud.ks, kf).map_err(|_| {
-                        Refusal::new("cloud_read_error", "The control chain could not be read.")
-                    })?;
+                    sync_chain(&cloud.target, &cloud.ks, kf)
+                        .map_err(|error| unreadable(&error, HISTORY_UNREADABLE))?;
                     cloud.ks = state
                         .enrollment_checked()?
                         .filter(|ks| ks.account_id == scope.account)
@@ -294,15 +301,16 @@ fn post(
                     pending.journal = next;
                     replaced = true;
                 }
-                Err(error) => {
-                    match worker_refusal(&error) {
-                        Some(refusal) => return Ok(Err(refusal)),
-                        None => return Err(Refusal::new(
-                            "cloud_unreachable",
+                Err(error) => match worker_refusal(&error) {
+                    Some(refusal) => return Ok(Err(refusal)),
+                    None => return Err(Refusal::new(
+                        "cloud_unreachable",
+                        crate::https::read_failure(
+                            &error,
                             "The cloud did not confirm the deletion; retry the same requestKey.",
-                        )),
-                    }
-                }
+                        ),
+                    )),
+                },
             }
         }
     })();
