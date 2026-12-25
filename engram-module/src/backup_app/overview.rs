@@ -281,8 +281,8 @@ impl EngramState {
         } else {
             (self.cloud_configured(params), cached, None)
         };
-        // The first look at the health after a start knows nothing about the keys, because
-        // the vault can't be asked that early. Without this the page would say for a
+        // The backup keys are in the Credential Vault, which can't be asked yet at the
+        // first look at the health after a start. Without this the page would say for a
         // moment that everything is up to date.
         let lacks_keys = !ks.cloud_purged && ks.require_current_bmks().is_err();
         let cache = &self.health_cache;
