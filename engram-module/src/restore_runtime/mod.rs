@@ -723,7 +723,7 @@ impl EngramState {
             Some(requested) => requested.scope(
                 entries,
                 &mut targets,
-                target_root.is_none(),
+                target_root.map(std::path::Path::new),
                 &database_names,
             )?,
             None => (entries, ScopedPaths::default()),

@@ -141,7 +141,7 @@ impl PrivateTarget {
             Some(requested) => requested.scope(
                 entries,
                 &mut targets,
-                false,
+                Some(&absent),
                 &DatabaseRestoreNames::default(),
             )?,
             None => (entries, ScopedPaths::default()),

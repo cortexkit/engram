@@ -401,9 +401,18 @@ fn run_bounded(
 // Check ancestors as well as the leaf: an ordinary-looking checkout below a
 // linked parent would otherwise escape the registered original-path boundary.
 pub(crate) fn path_metadata(path: &Path) -> Result<Option<fs::Metadata>, (Cause, String)> {
-    let mut current = PathBuf::new();
+    path_metadata_inside(Path::new(""), path)
+}
+
+/// The same for a path inside `root`, a folder that a person chose. Links on the
+/// way to that folder are fine, for example `/home` on some Linux systems.
+pub(crate) fn path_metadata_inside(
+    root: &Path,
+    path: &Path,
+) -> Result<Option<fs::Metadata>, (Cause, String)> {
+    let mut current = root.to_path_buf();
     let mut last = None;
-    for part in path.components() {
+    for part in path.strip_prefix(root).unwrap_or(path).components() {
         current.push(part);
         match fs::symlink_metadata(&current) {
             Ok(meta) if engram_core::native_paths::is_link(&meta) => {

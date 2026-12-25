@@ -127,6 +127,8 @@ fn native_reply(body: &[u8], declared: &mut std::collections::BTreeSet<String>) 
 }
 
 fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    // On macOS, a connection takes this over from the listener.
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap();

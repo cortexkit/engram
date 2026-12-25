@@ -119,7 +119,7 @@ impl RestoreSelection {
         &self,
         entries: Vec<Entry>,
         targets: &mut BTreeMap<String, PathBuf>,
-        original_location: bool,
+        target_root: Option<&Path>,
         database_names: &DatabaseRestoreNames,
     ) -> Result<(Vec<Entry>, ScopedPaths), Refusal> {
         // Check the original manifest spelling before dropping prefixes or
@@ -204,7 +204,7 @@ impl RestoreSelection {
                 {
                     continue;
                 }
-                let target = if original_location
+                let target = if target_root.is_none()
                     && file
                     && engram_core::repo_backup::file_basename(&entry.entry_id).is_some()
                 {
@@ -212,7 +212,7 @@ impl RestoreSelection {
                 } else {
                     base.join(child)
                 };
-                crate::repos::path_metadata(&target)
+                crate::repos::path_metadata_inside(target_root.unwrap_or(Path::new("")), &target)
                     .map_err(|(_, message)| ("restore_failed".into(), message))?;
                 // Reuse the engine's persisted file/directory swap shape;
                 // the key is private to the journal, not a manifest ID.

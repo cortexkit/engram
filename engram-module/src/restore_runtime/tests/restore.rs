@@ -582,6 +582,41 @@ fn restoring_a_database_by_its_file_path_leaves_no_old_log_beside_it() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// `/home` is a link on some Linux systems, and `/var` on macOS.
+#[cfg(unix)]
+#[test]
+fn a_file_goes_into_a_folder_behind_a_link_but_never_through_one_inside_it() {
+    use std::os::unix::fs::symlink;
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let source = home.join("plain-source");
+    std::fs::create_dir_all(source.join("tree")).unwrap();
+    std::fs::write(source.join("tree/notes"), b"backed up").unwrap();
+    let (generation, root, file) =
+        restored_single_file(&home, &state, &source.join("tree"), "filetree");
+    let link = home.join("link");
+    symlink(&home, &link).unwrap();
+    let restore = || {
+        std::fs::write(&file, b"changed").unwrap();
+        state.restore_run(&json!({
+            "generation": generation, "targetRoot": link.join(root.file_name().unwrap()),
+            "paths": ["single/data/notes"], "overwrite": true,
+        }))
+    };
+    restore().unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"backed up");
+
+    let folder = file.parent().unwrap();
+    let elsewhere = home.join("elsewhere");
+    std::fs::rename(folder, &elsewhere).unwrap();
+    symlink(&elsewhere, folder).unwrap();
+    let refusal = restore().unwrap_err();
+    assert!(refusal.1.contains("repo_symlink_refused"), "{refusal:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"changed");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn restoring_an_ordinary_file_by_its_path_only_writes_that_file() {
     let _kdf_slot = kdf();
