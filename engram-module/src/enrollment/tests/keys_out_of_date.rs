@@ -142,6 +142,13 @@ fn verified_missing_bmk_refuses_offline_capture_and_health_explains_why() {
     assert!(format!("{report:?}").contains(
         "This computer needs the new backup keys. It gets them from one of your other computers by itself."
     ));
+
+    // The page says it too right after a start, when the health doesn't know it yet.
+    state.settings.test_cloud_url("http://127.0.0.1:9");
+    state.refresh_startup_health_cache();
+    assert!(!state.health_cache.read().unwrap().keys_out_of_date);
+    let page = state.backup_overview(&json!({})).unwrap();
+    assert_eq!(page["code"], "keys_out_of_date", "{page}");
 }
 
 #[test]

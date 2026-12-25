@@ -281,6 +281,15 @@ impl EngramState {
         } else {
             (self.cloud_configured(params), cached, None)
         };
+        // The first look at the health after a start knows nothing about the keys, because
+        // the vault can't be asked that early. Without this the page would say for a
+        // moment that everything is up to date.
+        let lacks_keys = !ks.cloud_purged && ks.require_current_bmks().is_err();
+        let cache = &self.health_cache;
+        let is_known = cache.read().is_ok_and(|health| health.keys_out_of_date);
+        if lacks_keys && !is_known {
+            self.refresh_health_cache();
+        }
         let mut inputs = self.backup_overview_inputs(ks.account_id, configured, now_ms)?;
         if let Some(code) = error {
             inputs.health_problem.get_or_insert_with(
