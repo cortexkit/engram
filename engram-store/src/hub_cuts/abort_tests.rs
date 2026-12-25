@@ -433,57 +433,75 @@ fn an_import_without_a_saved_end_is_not_writable_after_an_abort() {
 
 /// The import brought back a part that was trimmed here and in the cloud. The
 /// cloud's copy can't take that part back, so the chat has to be compared and bound
-/// anew before anything more is uploaded.
+/// anew before anything more is uploaded. One that lives elsewhere isn't taken back.
 #[test]
 fn a_writable_chat_is_bound_anew_if_its_trimmed_part_came_back() {
-    let dir = TestStore::new("abort-signed-floor");
-    let store = open(&dir);
-    written(&store, A, 0, b"trimmed");
-    written(&store, A, 7, b"kept");
-    store
-        .put_lease_state(&crate::LeaseRow {
-            session_ref: SESSION,
-            state: crate::LeaseState::Active,
-            classification_term: Some(1),
-            classification_token_hash: Some([0; 32]),
-            classification_cloud_durable: Some(true),
-            last_token_hash: None,
-            acquire_id: None,
-            pub_ok: crate::LeasePubOk::Ok,
-            renewal_deadline_unix_ms: None,
-            ack_through_seq: 0,
-        })
-        .unwrap();
-    store.clear_session_local_authority(SESSION).unwrap();
-    let mut floor = RunningSha256::new();
-    floor.update(b"trimmed");
-    let signed = SessionConfirmedState {
-        last_seq: 2,
-        streams: vec![engram_core::commit::SessionStream {
-            label: A.into(),
-            floor: 7,
-            end: 11,
-            sha_chaining: floor.chaining_value(),
-            sha_tail: floor.tail().to_vec(),
-        }],
-        reservations: Default::default(),
-    };
-    store
-        .with_conn_fenced(|conn| {
-            retention::write_confirmed_state(conn, SESSION, &signed)?;
-            conn.execute("DELETE FROM session_wal_records WHERE seq=1", [])?;
-            conn.execute("DELETE FROM session_record_index WHERE seq=1", [])
-        })
-        .unwrap();
-    let start = || store.session_stream_read_floor(SESSION, A).unwrap();
-    assert_eq!(start().map(|(floor, _)| floor), Some(7));
+    for handed_off in [false, true] {
+        let dir = TestStore::new(&format!("abort-signed-floor-{handed_off}"));
+        let store = open(&dir);
+        written(&store, A, 0, b"trimmed");
+        written(&store, A, 7, b"kept");
+        store
+            .put_lease_state(&crate::LeaseRow {
+                session_ref: SESSION,
+                state: crate::LeaseState::Active,
+                classification_term: Some(1),
+                classification_token_hash: Some([0; 32]),
+                classification_cloud_durable: Some(true),
+                last_token_hash: None,
+                acquire_id: None,
+                pub_ok: crate::LeasePubOk::Ok,
+                renewal_deadline_unix_ms: None,
+                ack_through_seq: 0,
+            })
+            .unwrap();
+        store.clear_session_local_authority(SESSION).unwrap();
+        let mut floor = RunningSha256::new();
+        floor.update(b"trimmed");
+        let signed = SessionConfirmedState {
+            last_seq: 2,
+            streams: vec![engram_core::commit::SessionStream {
+                label: A.into(),
+                floor: 7,
+                end: 11,
+                sha_chaining: floor.chaining_value(),
+                sha_tail: floor.tail().to_vec(),
+            }],
+            reservations: Default::default(),
+        };
+        store
+            .with_conn_fenced(|conn| {
+                retention::write_confirmed_state(conn, SESSION, &signed)?;
+                conn.execute("DELETE FROM session_wal_records WHERE seq=1", [])?;
+                conn.execute("DELETE FROM session_record_index WHERE seq=1", [])
+            })
+            .unwrap();
+        if handed_off {
+            for table in ["session_handed_off", "session_hub_latches"] {
+                database(&dir)
+                    .execute(
+                        &format!("INSERT INTO {table}(session_ref,cut_id) VALUES(?1,?2)"),
+                        params![SESSION, EARLIER],
+                    )
+                    .unwrap();
+            }
+        }
+        let start = || store.session_stream_read_floor(SESSION, A).unwrap();
+        assert_eq!(start().map(|(floor, _)| floor), Some(7));
 
-    let a = Sealed::new(A, 0, &[(1, b"trimmed"), (2, b"kept")], 2);
-    install(&store, FIRST, &[&a]);
-    assert!(a.import(&store, FIRST).unwrap());
-    store.abort_hub_takeover(FIRST).unwrap();
-    assert_eq!(start().map_or(0, |(floor, _)| floor), 0);
-    assert!(store.get_lease_state(SESSION).unwrap().is_none());
-    assert_eq!(store.locally_held_containers().unwrap(), [SESSION]);
-    assert_eq!(written(&store, A, 11, b"next"), 3);
+        let a = Sealed::new(A, 0, &[(1, b"trimmed"), (2, b"kept")], 2);
+        install(&store, FIRST, &[&a]);
+        assert!(a.import(&store, FIRST).unwrap());
+        store.abort_hub_takeover(FIRST).unwrap();
+        assert_eq!(start().map_or(0, |(floor, _)| floor), 0);
+        if handed_off {
+            assert_fenced(&store, EARLIER);
+            assert!(store.get_lease_state(SESSION).unwrap().is_some());
+            assert!(store.locally_held_containers().unwrap().is_empty());
+            continue;
+        }
+        assert!(store.get_lease_state(SESSION).unwrap().is_none());
+        assert_eq!(store.locally_held_containers().unwrap(), [SESSION]);
+        assert_eq!(written(&store, A, 11, b"next"), 3);
+    }
 }
