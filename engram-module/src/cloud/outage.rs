@@ -1,14 +1,15 @@
 use super::CloudError;
 
 impl CloudError {
-    /// Whether the cloud gave no verdict: no reply arrived, the server failed, or
-    /// it wants a newer sign-in, which the next attempt gets by itself.
+    /// Whether the cloud gave no verdict: no reply arrived, the server failed or
+    /// was too busy, or it wants a newer sign-in, which the next attempt gets by
+    /// itself.
     ///
     /// The schedule stops making backups after three failures that somebody has to
     /// deal with. An outage passes without that, so it isn't one of them.
     pub(crate) fn is_outage(&self) -> bool {
         matches!(self, Self::Unanswered(_) | Self::UploadTransport { .. })
-            || matches!(self.http_status(), Some(401 | 500..=599))
+            || matches!(self.http_status(), Some(401 | 408 | 429 | 500..=599))
             || self.is_stale_head_mint_refusal()
     }
 
@@ -42,6 +43,8 @@ mod tests {
             },
             refused(401, "invalid token"),
             refused(409, r#"{"code":"device_auth_account_mismatch"}"#),
+            refused(408, "timeout"),
+            refused(429, "too many requests"),
             refused(500, "failed"),
             refused(503, "unavailable"),
             publish(401, "invalid token"),
