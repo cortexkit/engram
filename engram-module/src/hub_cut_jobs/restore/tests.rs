@@ -588,8 +588,13 @@ async fn an_account_restore_goes_on_with_the_keys_of_an_earlier_setup() {
         }
         let takeover = || call(&state, "cut.status", &params).unwrap()["takeover"].take();
         assert_ne!(takeover()["state"], "failed", "it waits for the vault");
-        accounts.test_vault().state().unreachable = None;
-        accounts.retry_keys();
+        if new_setup {
+            // After an outage, the setup waits by the real clock before it asks
+            // the vault again. This test only moves the virtual one.
+            accounts.end_vault_outage();
+        } else {
+            accounts.test_vault().state().unreachable = None;
+        }
         for _ in 0..600 {
             tokio::time::advance(Duration::from_secs(1)).await;
             drive(&state, &dir.0, u64::MAX).await;

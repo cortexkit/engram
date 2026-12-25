@@ -318,6 +318,29 @@ fn only_an_unenroll_after_a_purge_erases_earlier_keys() {
     assert_eq!(kept(), 0);
 }
 
+/// The question before leaving an account that lives on names no archive files,
+/// so no key that one of them needs may go.
+#[test]
+fn unenrolling_from_an_account_that_lives_on_keeps_earlier_keys() {
+    let _slot = kdf();
+    let home = Household::new();
+    let b = &home.b;
+    let ks = b.load();
+    b.file().mark_cloud_purged().unwrap();
+    b.state.set_old_setup_aside().unwrap();
+    b.file().install(&ks).unwrap();
+    let kept = b.file().earlier_keys().unwrap().len();
+    assert_eq!(kept, 1);
+
+    home.a_removes(&b.signer());
+    let mut params = unenroll();
+    params["accountJwt"] = json!("fixture-account-jwt");
+    params["workerUrl"] = json!(home.cloud.url);
+    b.state.unenroll(&params).unwrap();
+    assert!(b.file().load().unwrap().is_none());
+    assert_eq!(b.file().earlier_keys().unwrap().len(), kept);
+}
+
 /// A computer that lost its keys can't sign in, so it asks without a signature
 /// whether its account is there. Only the two answers for a gone account count.
 #[test]
