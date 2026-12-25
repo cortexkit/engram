@@ -229,9 +229,38 @@ jobs:
           path: target/release-assets/
           if-no-files-found: error
 
+  oldest-macos:
+    name: Start the program on macOS 15
+    needs: [verify, build]
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-darwin-arm64
+          path: package
+      - name: Start it like a fresh download
+        working-directory: package
+        env:
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+        run: |
+          set -euo pipefail
+          sw_vers
+          shasum -a 256 --check ck-engram-darwin-arm64.zip.sha256
+          unzip -q ck-engram-darwin-arm64.zip
+          program=$(find . -type f -name ck-engram)
+          # A browser marks what it downloads, and macOS then asks Apple about the
+          # program before its first start.
+          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$program"
+          codesign --verify --strict --verbose=2 "$program"
+          # A plain program can't carry Apple's ticket, so this asks for it online.
+          codesign --test-requirement='=notarized' --check-notarization --verify --verbose=2 "$program"
+          "$program" --version | grep -F "${RELEASE_REVISION:0:8}"
+          "$program" --manifest | python3 -c 'import json, sys; json.load(sys.stdin)'
+
   assemble:
     name: Verify all assets and generate the release manifest
-    needs: [verify, build]
+    needs: [verify, build, oldest-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
