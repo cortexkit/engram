@@ -17,7 +17,7 @@ env:
   # The oldest core that can install the Mac app. Its hub also removes the files
   # of a finished move when engram asks for it. A tagged release without this
   # value is refused; a manual run works without it.
-  ENGRAM_REQUIRES_CORE: '0.25.36'
+  ENGRAM_REQUIRES_CORE: '0.25.37'
 
 jobs:
   verify:
