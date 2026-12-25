@@ -33,6 +33,7 @@ pub(crate) mod erasure;
 mod keys_item;
 #[cfg(test)]
 pub(crate) mod memory_vault;
+pub(crate) mod owed_change;
 pub(crate) mod replacement;
 mod retry;
 mod roster_additions;

@@ -390,16 +390,8 @@ pub(crate) fn degraded_rotation_blocker(
     chain: &[engram_core::control::ControlRecord],
     locally_journaled: &[[u8; 32]],
 ) -> Option<serde_json::Value> {
-    use engram_core::control::{record_to_bytes, RecordBody};
-    let revoke = chain
-        .iter()
-        .rev()
-        .take_while(|record| !matches!(record.body, RecordBody::KeyRotate { .. }))
-        .find(|record| {
-            matches!(record.body, RecordBody::RosterRevoke { reason_class, .. }
-                if reason_class != super::revoke::KEYS_STAY)
-                && !locally_journaled.contains(blake3::hash(&record_to_bytes(record)).as_bytes())
-        })?;
+    let revoke = super::key_change::owed_removals(chain)
+        .find(|record| !locally_journaled.contains(&super::key_change::digest(record)))?;
     Some(json!({
         "name": "revocation_rotation_required",
         "severity": "loud",
@@ -485,6 +477,16 @@ type VerifiedChain = (
     engram_core::control::RosterState,
 );
 
+/// When the person said yes to a removal.
+enum Answer<'a> {
+    /// Just now, to this question. `None` if the caller asked nobody.
+    Now(Option<&'a crate::approval::RevokePlan>),
+    /// When the removal began. This run goes on with it in the background, and
+    /// may do only what that answer still covers. `owed` if the history is
+    /// known to wait for the key change.
+    Earlier { owed: bool },
+}
+
 impl EngramState {
     /// Refuse a key change that would lock the recovery copy to a recovery key
     /// the account has moved on from. This computer's record of the copy can be
@@ -538,9 +540,24 @@ impl EngramState {
         params: &serde_json::Value,
         approved: Option<&crate::approval::RevokePlan>,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.remove_computer(params, Answer::Now(approved))
+    }
+
+    /// Go on with the removal in the journal without asking anybody again. This
+    /// refuses if the removal never reached the account's history, or if the
+    /// person would have to agree to something else by now.
+    pub(super) fn resume_removal(&self, owed: bool) -> Result<serde_json::Value, (String, String)> {
+        self.remove_computer(&json!({"confirm": true}), Answer::Earlier { owed })
+    }
+
+    fn remove_computer(
+        &self,
+        params: &serde_json::Value,
+        answer: Answer<'_>,
+    ) -> Result<serde_json::Value, (String, String)> {
         use super::revoke::{
-            prepare_revoke, read_revoke_chain, reconcile_revoke_error, resume_revoke,
-            still_seals_a_copy,
+            committed_revoke, prepare_revoke, read_revoke_chain, reconcile_revoke_error,
+            resume_revoke, still_seals_a_copy,
         };
 
         if params["confirm"].as_bool() != Some(true) {
@@ -551,11 +568,16 @@ impl EngramState {
         }
         // Capture and publish must not keep using an epoch while a revoke retires it.
         // A backup whose upload steps aside for this is made again under the new key.
-        let _guard = RunGuard::acquire_over_upload(self, RunKind::Lifecycle)?;
+        let _guard = match answer {
+            // Only a look at how far the removal got. No upload has to stop for it.
+            Answer::Earlier { owed: false } => RunGuard::acquire(self, RunKind::Lifecycle)?,
+            _ => RunGuard::acquire_over_upload(self, RunKind::Lifecycle)?,
+        };
         use crate::approval::RevokePlan;
         let mut plan = crate::approval::prepare_revoke(self, params)?;
-        let check_plan = |plan: &RevokePlan| {
-            approved.map_or(Ok(()), |approved| approved.require_unchanged(plan))
+        let check_plan = |plan: &RevokePlan| match answer {
+            Answer::Now(Some(approved)) => approved.require_unchanged(plan),
+            Answer::Now(None) | Answer::Earlier { .. } => Ok(()),
         };
         let store = self
             .store
@@ -583,6 +605,7 @@ impl EngramState {
             // recognised in the account's history by what its seed derives.
             let renewal = plan
                 .new_key()
+                .filter(|_| matches!(answer, Answer::Now(_)))
                 .map(|recovery_key_id| {
                     let mut derivation_seed = [0; 32];
                     fill_random(&mut derivation_seed)?;
@@ -607,9 +630,26 @@ impl EngramState {
             let mut ks = ks;
             let mut verified = read_revoke_chain(&target, &ks).map_err(reconcile_revoke_error)?;
             let mut key = None;
-            if !journal.decline_rotation
-                && still_seals_a_copy(&ks, store, &journal, (&verified.0, &verified.1))?
-            {
+            let still_seals = !journal.decline_rotation
+                && still_seals_a_copy(&ks, store, &journal, (&verified.0, &verified.1))?;
+            if matches!(answer, Answer::Earlier { .. }) {
+                let wal = store.rotation_wal().map_err(store_error)?;
+                let reached = super::key_change::Reached {
+                    removal: committed_revoke(&verified.0, &journal).is_some(),
+                    key_change: wal.is_some_and(|wal| {
+                        verified.0.iter().any(|record| {
+                            engram_core::control::record_to_bytes(record) == wal.control_record
+                        })
+                    }),
+                    still_seals,
+                };
+                super::key_change::require_earlier_answer(
+                    &journal,
+                    plan.new_key().is_some(),
+                    reached,
+                )?;
+            }
+            if still_seals {
                 if journal.recovery_key_id.is_some() {
                     let vault = self.recovery_seal_key()?.id;
                     (ks, verified) =
@@ -654,6 +694,10 @@ impl EngramState {
                 journal,
                 (verified, key, renewal),
             );
+        }
+        if matches!(answer, Answer::Earlier { .. }) {
+            // Another call finished it a moment ago.
+            return Ok(json!({"revoked": true, "complete": true}));
         }
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
             check_plan(&plan)?;
@@ -715,6 +759,32 @@ impl EngramState {
         ))?;
         let ks = sync_cloud(self, &target, kf)?;
         let verified = read_revoke_chain(&target, &ks)?;
+        // The computer may be off the list already, with the key change still
+        // owed. The same call then finishes that.
+        let owed = if plan.declines_key_change() {
+            None
+        } else {
+            self.owed_removal(store, &verified.0, &verified.1, pseudonym)?
+        };
+        let finished = |key_epoch: u32| {
+            json!({
+                "revoked": true,
+                "rotation": "landed",
+                "keyEpoch": key_epoch,
+                "complete": true,
+            })
+        };
+        let listed = verified.1.devices.values().any(|id| *id == pseudonym);
+        let asked = match answer {
+            Answer::Now(Some(approved)) => approved,
+            _ => &plan,
+        };
+        if asked.finishes_removal_of(pseudonym) && owed.is_none() && !listed {
+            // Another computer changed the keys while the question was open.
+            return Ok(finished(verified.1.key_epoch));
+        }
+        plan.note_owed_removal(owed.map(super::key_change::digest));
+        let owed = owed.cloned();
         require_verified_roster_bmks(&ks, kf, &verified.1)?;
         let key = plan.resolve_seal(self, || {
             super::recovery_seal::current_frame(&target, &verified.0, &verified.1)
@@ -751,15 +821,20 @@ impl EngramState {
                 "The pending removal changed; please retry".into(),
             ));
         };
-        let journal = prepare_revoke(
-            params,
-            &ks,
-            store,
-            &verified.0,
-            &verified.1,
-            (pseudonym, seal),
-        )?;
-        resume_revoke(
+        let journal = match (&owed, seal) {
+            (Some(removal), Some(seal)) => {
+                super::key_change::begin(&ks, store, (&verified.0, &verified.1), removal, seal)?
+            }
+            _ => prepare_revoke(
+                params,
+                &ks,
+                store,
+                &verified.0,
+                &verified.1,
+                (pseudonym, seal),
+            )?,
+        };
+        let done = resume_revoke(
             self,
             &ks,
             kf,
@@ -767,7 +842,22 @@ impl EngramState {
             &target,
             journal,
             (verified, key, None),
-        )
+        );
+        match done {
+            // The other computer's key change is as good as one from here. This
+            // computer gets the new keys by itself, like every other one.
+            Err((code, _))
+                if owed.is_some()
+                    && matches!(code.as_str(), "rotation_conflict" | "keys_out_of_date")
+                    && store.revoke_journal().map_err(store_error)?.is_none() =>
+            {
+                let known = self.enrollment_checked()?;
+                Ok(finished(
+                    known.and_then(|ks| ks.verified_key_epoch).unwrap_or(0),
+                ))
+            }
+            done => done,
+        }
     }
 
     /// The recovery copy for a pending removal's rotation to `epoch`.
@@ -864,6 +954,8 @@ impl EngramState {
             Option<RecoveryRenewalJournal>,
         ),
     ) -> Result<serde_json::Value, (String, String)> {
+        // From now on every look at the history says that the keys have to change.
+        super::key_change::observe(kf, ks.account_id, chain);
         let derivation_seed = journal.derivation_seed.ok_or((
             "revoke_journal_invalid".into(),
             "the revoke did not record a rotation derivation input".into(),
@@ -1007,6 +1099,7 @@ impl EngramState {
     ) -> Result<serde_json::Value, (String, String)> {
         use engram_core::control::{record_from_bytes, record_to_bytes, sign_record};
         let (mut chain, mut roster) = super::revoke::read_revoke_chain(target, ks)?;
+        super::key_change::observe(kf, ks.account_id, &chain);
         let mut landed = chain
             .iter()
             .any(|record| engram_core::control::record_to_bytes(record) == wal.control_record);
@@ -1130,6 +1223,7 @@ impl EngramState {
                     format!("KEY_ROTATE chain readback failed after send ({append_error:?}): {code}: {detail}"),
                 )
             })?;
+            super::key_change::observe(kf, ks.account_id, &chain);
             landed = chain.iter().any(|record| {
                 engram_core::control::record_to_bytes(record) == material.control_record
             });

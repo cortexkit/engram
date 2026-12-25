@@ -9,6 +9,7 @@ mod custody;
 mod device_names;
 mod genesis;
 mod household;
+mod key_change;
 mod key_refresh;
 mod keys_out_of_date;
 mod lifecycle;

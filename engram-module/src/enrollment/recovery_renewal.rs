@@ -89,6 +89,9 @@ pub(crate) async fn run(state: Arc<EngramState>) {
                     tomorrow"
                 );
             }
+            // The schedule does the same later. At a start, a removal that a
+            // crash interrupted goes on at once.
+            state.finish_owed_key_change();
             state.refresh_health_cache();
             result
         })
@@ -252,6 +255,7 @@ pub(super) fn check(
     {
         crate::SESSION_WRITER_WAKE.notify_one();
     }
+    super::key_change::observe(kf, ks.account_id, &chain);
     let frame = cache_copy(target, kf, store, &ks, &chain, &roster)?;
     let Some(copy_id) = frame.recovery_key_id else {
         return Ok(());

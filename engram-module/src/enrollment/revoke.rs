@@ -7,10 +7,11 @@ use engram_store::{EngramStore, RevokeJournal};
 
 pub(super) const ORDINARY_CONTROL_LIMIT: usize = 4_088;
 
-/// The reason in a signed removal that needs no key change, because it takes
-/// the keys from nobody: the entry's computer never received them, or it has
-/// another entry on the list by now. A caller of `engram.revoke` can't choose
-/// this reason.
+/// The reason in a signed removal that needs no key change. Either it takes the
+/// keys from nobody: the entry's computer never received them, or it has another
+/// entry on the list by now. Or the person declined the change. Without this
+/// reason, every other computer takes the change for one that is still owed. A
+/// caller of `engram.revoke` can only choose it by declining.
 pub(super) const KEYS_STAY: u8 = u8::MAX;
 
 type Refusal = (String, String);
@@ -96,12 +97,16 @@ pub(super) fn prepare_revoke(
             "a remaining device cannot revoke itself".into(),
         ));
     }
-    let reason_class = params["reasonClass"]
-        .as_u64()
-        .unwrap_or(1)
-        .min(u64::from(KEYS_STAY - 1)) as u8;
-    let wire = revoke_wire(roster, &signer, revoked_pubkey, reason_class);
     let decline_rotation = params["declineRotation"].as_bool() == Some(true);
+    let reason_class = if decline_rotation {
+        KEYS_STAY
+    } else {
+        params["reasonClass"]
+            .as_u64()
+            .unwrap_or(1)
+            .min(u64::from(KEYS_STAY - 1)) as u8
+    };
+    let wire = revoke_wire(roster, &signer, revoked_pubkey, reason_class);
     let derivation_seed = if decline_rotation {
         None
     } else {
@@ -125,7 +130,7 @@ pub(super) fn prepare_revoke(
     Ok(journal)
 }
 
-fn committed_revoke<'a>(
+pub(super) fn committed_revoke<'a>(
     chain: &[ControlRecord],
     journal: &'a RevokeJournal,
 ) -> Option<(u64, &'a [u8])> {
@@ -192,7 +197,11 @@ fn next_revoke_attempt(
             "revoke journal has no signed ROSTER_REVOKE".into(),
         ));
     };
-    let wire = if parent == roster.head && seq == roster.head_seq + 1 {
+    // An earlier version didn't write into the record that the person declined
+    // the key change. Only one of the two records can land.
+    let says_so = !journal.decline_rotation || reason_class == KEYS_STAY;
+    let reason_class = if says_so { reason_class } else { KEYS_STAY };
+    let wire = if says_so && parent == roster.head && seq == roster.head_seq + 1 {
         journal.attempts.last().unwrap().clone()
     } else {
         let wire = revoke_wire(roster, signer, revoked_pubkey, reason_class);

@@ -794,6 +794,11 @@ route and no implemented server reconstruction from R2 mirrors. See
   the outcome is unknown. New revokes check capacity before journalling; a
   journalled revoke refused in a capacity race remains blocked and visible in
   health. Only an unfinished, non-declined local revoke uses the rotation reserve.
+  If the rotation doesn't get through, the chain itself says so: a revoke without
+  the "keys stay" reason and without a later `KEY_ROTATE`. Each device notes in
+  its keystore state when it first saw that. The device with the journal resumes
+  by itself; after 24 hours any other one with all BMKs and the recovery key of
+  the current wrapper rotates with a journal for the same revoke record.
   Before appending the revoke, the daemon uploads the next epoch's recovery
   wrapper; a full wrapper table refuses the revoke as `recovery_copy_limit`
   with nothing appended. Rotation's own upload of the same bytes is then a

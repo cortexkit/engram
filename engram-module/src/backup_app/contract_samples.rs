@@ -1100,6 +1100,7 @@ fn backup_app_contract_samples_match_production_replies() {
         &client,
         account,
     ));
+    runtime.block_on(owed_key_change_replies(&mut route, &mut samples, account));
     paused_upload_replies(&runtime, &mut samples);
     damaged_database_replies(&runtime, &mut samples);
     runtime.block_on(quota_replies(&mut route, &mut samples));
@@ -1460,6 +1461,55 @@ async fn removed_computer_replies(
             "action":"sql", "sql":format!("DELETE FROM {table} WHERE device=x'{computer}'"),
         }}));
     }
+}
+
+/// A computer was removed, and the backup keys haven't changed since: once while
+/// that finishes by itself, and once when a person has to repeat the removal.
+async fn owed_key_change_replies(route: &mut Route, samples: &mut Samples<'_>, account: [u8; 16]) {
+    const GONE: [u8; 16] = [0x66; 16];
+    let state = Arc::clone(&route.state);
+    let note = |owed: &[([u8; 32], [u8; 16])], needs_person| {
+        tokio::task::block_in_place(|| {
+            let kf = state.keystore.as_ref().unwrap();
+            let since = super::now_ms() - 20 * 60_000;
+            kf.note_owed_removals(account, owed, since).unwrap();
+            state.key_change.set_needs_person(needs_person);
+            state.refresh_health_cache();
+        })
+    };
+    note(&[([0x69; 32], GONE)], false);
+    let overview = route
+        .call(
+            samples,
+            "overview-key-change-owed",
+            "backup.overview",
+            json!({}),
+            None,
+        )
+        .await;
+    assert_eq!(overview["result"]["code"], "key_change_owed");
+    note(&[([0x69; 32], GONE)], true);
+    route
+        .call(
+            samples,
+            "overview-key-change-needs-person",
+            "backup.overview",
+            json!({}),
+            None,
+        )
+        .await;
+    let computers = route
+        .call(
+            samples,
+            "computers-key-change-needs-person",
+            "backup.computers",
+            json!({}),
+            None,
+        )
+        .await;
+    let rows = computers["result"]["items"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["keyChangeOwed"] == true));
+    note(&[], false);
 }
 
 /// A pause while a backup uploads: first the upload still ends, then it waits.

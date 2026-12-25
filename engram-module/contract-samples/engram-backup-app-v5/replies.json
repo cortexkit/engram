@@ -125,6 +125,43 @@
         }
       }
     },
+    "computers-key-change-needs-person": {
+      "frame": "response",
+      "method": "backup.computers",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "addedAt": 1799999940000,
+              "computer": "00000000000000000000000000000001",
+              "lastBackupAt": 1800000000000,
+              "lastGeneration": 2,
+              "machine": null,
+              "name": "Example computer",
+              "restorePoints": 1,
+              "state": "up_to_date",
+              "thisComputer": true
+            },
+            {
+              "addedAt": 1799999940000,
+              "computer": "22222222222222222222222222222222",
+              "machine": "0123456789abcdef0123456789abcdef",
+              "name": "Example peer",
+              "restorePoints": 0,
+              "state": "behind",
+              "thisComputer": false
+            },
+            {
+              "computer": "66666666666666666666666666666666",
+              "keyChangeOwed": true,
+              "machine": null,
+              "removed": true,
+              "thisComputer": false
+            }
+          ]
+        }
+      }
+    },
     "computers-with-names": {
       "frame": "response",
       "method": "backup.computers",
@@ -607,6 +644,42 @@
           },
           "sentence": "Your cloud backups were deleted on 2030-02-20 because your account ran out of credit. Add credit to start backing up again.",
           "state": "out_of_credit",
+          "usedBytes": 25019
+        }
+      }
+    },
+    "overview-key-change-needs-person": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "key_change_owed",
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "A computer was removed from the backup, but the backup keys haven't changed yet. Remove that computer once more to finish it.",
+          "state": "failing",
+          "usedBytes": 25019
+        }
+      }
+    },
+    "overview-key-change-owed": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "key_change_owed",
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "A computer was removed from the backup, but the backup keys haven't changed yet. This finishes by itself.",
+          "state": "failing",
           "usedBytes": 25019
         }
       }

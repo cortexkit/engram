@@ -691,6 +691,10 @@ fn competing_revoke_reports_already_revoked_without_rotating() {
     assert_eq!(f.revoke().unwrap_err().0, "already_revoked");
     assert!(f.journal().is_none());
     assert_eq!(f.cloud.state.lock().unwrap().sent.len(), 1);
+    // The other computer hasn't changed the keys yet. Repeating the call does
+    // that, and then the computer is an unknown one.
+    assert_eq!(f.revoke().unwrap()["rotation"], "landed");
+    assert_eq!(f.cloud.state.lock().unwrap().sent.len(), 2);
     assert_eq!(f.revoke().unwrap_err().0, "device_not_found");
     f.finish();
 }
@@ -1081,14 +1085,31 @@ fn a_caller_cannot_use_the_reason_that_needs_no_key_change() {
     let _slot = kdf();
     let mut f = Fixture::new(3);
     f.params["reasonClass"] = json!(255);
-    f.params["declineRotation"] = json!(true);
-    f.revoke().unwrap();
+    f.cloud.state.lock().unwrap().refuse_rotation = true;
+    assert_eq!(f.revoke().unwrap_err().0, "rotation_not_committed");
     let cloud = f.cloud.state.lock().unwrap();
     let removal = cloud.chain.last().unwrap();
     assert!(matches!(removal.body, RecordBody::RosterRevoke { .. }));
     // The removed computer may hold the keys, so another computer has to say
     // that they still need to change.
     assert!(degraded_rotation_blocker(&cloud.chain, &[]).is_some());
+    drop(cloud);
+    f.finish();
+
+    // Only a person who declines the change does, and the record says so.
+    // Otherwise every other computer would take it for one that broke off.
+    let mut f = Fixture::new(3);
+    f.params["declineRotation"] = json!(true);
+    f.revoke().unwrap();
+    let cloud = f.cloud.state.lock().unwrap();
+    assert!(matches!(
+        cloud.chain.last().unwrap().body,
+        RecordBody::RosterRevoke {
+            reason_class: 255,
+            ..
+        }
+    ));
+    assert!(degraded_rotation_blocker(&cloud.chain, &[]).is_none());
     drop(cloud);
     f.finish();
 }

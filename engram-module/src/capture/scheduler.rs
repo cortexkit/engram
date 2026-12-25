@@ -917,6 +917,9 @@ pub(crate) async fn scheduler_loop_with_params(
                     state.look_for_a_gone_account();
                     return None;
                 }
+                // A pause holds backups back, but not the key change that a
+                // removal still owes.
+                state.finish_owed_key_change();
                 // A pause must not cost what is uploaded already, either.
                 state.extend_waiting_reservations(&scheduler_params);
                 let now_ms = backup_app::now_ms();

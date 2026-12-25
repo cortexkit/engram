@@ -66,6 +66,9 @@ pub(crate) enum RevokePlan {
         target: String,
         decline_rotation: bool,
         journal: Option<[u8; 32]>,
+        /// The computer is off the list already, by this signed removal, and
+        /// only the key change is missing. Another computer may have begun it.
+        owed: Option<[u8; 32]>,
         seal: Option<SealPlan>,
         /// `None` when this computer has not read the current recovery copy
         /// yet, so it cannot tell whether the copy still uses the old code.
@@ -87,11 +90,14 @@ impl RevokePlan {
                 target,
                 decline_rotation,
                 journal,
+                owed,
                 seal,
                 moves_recovery,
                 change,
             } => {
-                let effect = if journal.is_some() {
+                let effect = if owed.is_some() {
+                    "finish removing computer"
+                } else if journal.is_some() {
                     "resume removing computer"
                 } else {
                     "remove computer"
@@ -143,6 +149,7 @@ impl RevokePlan {
                     target,
                     decline_rotation,
                     journal,
+                    owed,
                     seal,
                     moves_recovery: None,
                     change,
@@ -151,16 +158,18 @@ impl RevokePlan {
                     target: current_target,
                     decline_rotation: current_decline,
                     journal: current_journal,
+                    owed: current_owed,
                     seal: current_seal,
                     moves_recovery: _,
                     change: current_change,
                 },
             ) => {
-                (target, decline_rotation, journal, seal, change)
+                (target, decline_rotation, journal, owed, seal, change)
                     == (
                         current_target,
                         current_decline,
                         current_journal,
+                        current_owed,
                         current_seal,
                         current_change,
                     )
@@ -210,6 +219,7 @@ pub(crate) fn prepare_revoke(state: &EngramState, params: &Value) -> Result<Revo
                 target,
                 decline_rotation: journal.decline_rotation,
                 journal: Some(journal.id),
+                owed: None,
                 seal: (!journal.decline_rotation)
                     .then(|| SealPlan::from_journal(journal.seal_format, journal.recovery_key_id))
                     .transpose()?,
@@ -244,10 +254,17 @@ pub(crate) fn prepare_revoke(state: &EngramState, params: &Value) -> Result<Revo
             return Ok(RevokePlan::ShowRecoveryCode(pending.code_hash));
         }
     }
+    let target = supplied.ok_or_else(|| invalid("devicePseudonym must be 32 hex chars"))?;
+    let decline_rotation = optional_bool(params, "declineRotation")?;
+    let owed = match hex_to_16(&target) {
+        Some(device) if !decline_rotation => state.noted_owed_removal(device)?,
+        _ => None,
+    };
     Ok(RevokePlan::Remove {
-        target: supplied.ok_or_else(|| invalid("devicePseudonym must be 32 hex chars"))?,
-        decline_rotation: optional_bool(params, "declineRotation")?,
+        target,
+        decline_rotation,
         journal: None,
+        owed,
         seal: None,
         moves_recovery: Some(false),
         change: None,
@@ -274,6 +291,28 @@ impl RevokePlan {
                     matches!(copy, CopySeal::Vault(_)).then(|| KeyChange::Moved(vault()))
                 }
             };
+        }
+    }
+
+    pub(crate) fn declines_key_change(&self) -> bool {
+        matches!(
+            self,
+            Self::Remove {
+                decline_rotation: true,
+                ..
+            }
+        )
+    }
+
+    /// Whether `device` is off the list, and only the key change is missing.
+    pub(crate) fn finishes_removal_of(&self, device: [u8; 16]) -> bool {
+        matches!(self, Self::Remove { owed: Some(_), target, .. } if *target == hex16(&device))
+    }
+
+    /// Note what the account's history says about the computer now.
+    pub(crate) fn note_owed_removal(&mut self, removal: Option<[u8; 32]>) {
+        if let Self::Remove { owed, .. } = self {
+            *owed = removal;
         }
     }
 
@@ -1304,7 +1343,7 @@ mod tests {
         );
         let vault = SealPlan::Vault([1; 16]);
         let mut shapes = Vec::new();
-        for journal in [None, Some([4; 32])] {
+        for (journal, owed) in [(None, None), (Some([4; 32]), None), (None, Some([5; 32]))] {
             for (seal, moves_recovery, change) in [
                 (Some(SealPlan::Code), Some(false), None),
                 (Some(vault), Some(false), None),
@@ -1325,6 +1364,7 @@ mod tests {
                     target: hex16(&target),
                     decline_rotation: false,
                     journal,
+                    owed,
                     seal,
                     moves_recovery,
                     change,

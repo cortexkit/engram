@@ -346,6 +346,7 @@ pub(crate) fn sync_chain_settling_with_cause(
     {
         SESSION_WRITER_WAKE.notify_one();
     }
+    super::key_change::observe(kf, ks.account_id, &chain);
     let wrapper_ct_hash = super::recovery_seal::named_copy_hash(&chain, &roster);
     let wrapper_changed = ks.wrapper_locator != roster.wrapper_locator
         || wrapper_ct_hash.is_some_and(|hash| *blake3::hash(&ks.wrapper_wire).as_bytes() != hash);

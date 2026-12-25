@@ -167,6 +167,26 @@ impl EngramState {
             }
             items.push(item);
         }
+        // A person has to repeat this removal, so the app needs a row to do it
+        // with, also when the computer is off the list already.
+        let repeat = self
+            .owed_key_change(&ks.persisted())
+            .filter(|change| change.needs_person && change.is_news(now));
+        if let Some(change) = repeat {
+            let computer = hex16(&change.device);
+            if let Some(row) = items.iter_mut().find(|row| row["computer"] == computer) {
+                row["keyChangeOwed"] = json!(true);
+            } else {
+                let mut row = json!({
+                    "computer": computer, "thisComputer": false, "machine": null,
+                    "removed": true, "keyChangeOwed": true,
+                });
+                if let Some(name) = device_name::known(&change.device) {
+                    row["name"] = json!(name);
+                }
+                items.push(row);
+            }
+        }
         Ok(json!({"items": items}))
     }
 }

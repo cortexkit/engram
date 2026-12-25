@@ -77,6 +77,8 @@ fn marker_matches(kf: &KeystoreFile, ks: &Keystore, epoch: u32, name: &str) -> b
 /// ID belongs to one computer of one account, so entries can't get mixed up.
 static KNOWN_NAMES: Mutex<BTreeMap<[u8; 16], String>> = Mutex::new(BTreeMap::new());
 
+/// The name of `device`, if this process has read it so far. The cloud drops the
+/// name of a removed computer, so this may be the only place that knows it.
 pub(crate) fn known(device: &[u8; 16]) -> Option<String> {
     KNOWN_NAMES
         .lock()
@@ -86,16 +88,20 @@ pub(crate) fn known(device: &[u8; 16]) -> Option<String> {
 }
 
 /// How a question names `device`, in at most `limit` characters: by its name
-/// if that is known, otherwise by the start of its ID. If another computer has
-/// the same name, both appear, because the name alone could mean either.
+/// if that is known, otherwise by the start of its ID.
 pub(crate) fn in_words(device: &[u8; 16], limit: usize) -> String {
+    known_in_words(device, limit).unwrap_or_else(|| crate::hex16(device)[..8].to_owned())
+}
+
+/// `in_words` for a computer whose name is known. If another computer has the
+/// same name, the start of the ID appears as well, because the name alone could
+/// mean either.
+pub(crate) fn known_in_words(device: &[u8; 16], limit: usize) -> Option<String> {
     let short = crate::hex16(device)[..8].to_owned();
     let names = KNOWN_NAMES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(name) = names.get(device) else {
-        return short;
-    };
+    let name = names.get(device)?;
     let shared = names
         .iter()
         .any(|(other, theirs)| other != device && theirs == name);
@@ -106,7 +112,7 @@ pub(crate) fn in_words(device: &[u8; 16], limit: usize) -> String {
     };
     let taken = SUMMARY_LIMIT.saturating_sub(limit) + width(&id);
     let [name] = quoted_to_fit(taken, [name]);
-    name + &id
+    Some(name + &id)
 }
 
 fn open_metadata(ks: &Keystore, record: &DeviceNameRecord) -> Option<ComputerMetadata> {

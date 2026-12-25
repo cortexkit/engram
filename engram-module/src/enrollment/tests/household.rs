@@ -27,6 +27,15 @@ impl Home {
         Self { directory, state }
     }
 
+    /// Start again, as Engram does: records without an enrollment go first.
+    fn restart(&mut self, cloud: &TestCloud) {
+        self.state = EngramState::default();
+        let (_, state) = ceremony_test_state_at(self.directory.path().to_owned());
+        state.settings.test_cloud_url(&cloud.url);
+        state.clear_replaced_records().unwrap();
+        self.state = state;
+    }
+
     pub fn file(&self) -> &keystore::KeystoreFile {
         self.state.keystore.as_ref().unwrap()
     }
@@ -186,13 +195,12 @@ impl Household {
         copy
     }
 
-    /// Start B again, as Engram does: records without an enrollment go first.
+    pub fn restart_a(&mut self) {
+        self.a.restart(&self.cloud);
+    }
+
     pub fn restart_b(&mut self) {
-        self.b.state = EngramState::default();
-        let (_, state) = ceremony_test_state_at(self.b.directory.path().to_owned());
-        state.settings.test_cloud_url(&self.cloud.url);
-        state.clear_replaced_records().unwrap();
-        self.b.state = state;
+        self.b.restart(&self.cloud);
     }
 
     /// The person removes a computer on A, which changes the backup keys.

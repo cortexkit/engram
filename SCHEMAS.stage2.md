@@ -432,6 +432,43 @@ as `revoke_changed`, and the next confirmation says what changed. If the old
 rotation had already landed before the move, the call finishes it and returns
 no `recoveryCode`, because that code no longer opens anything.
 
+### A key change that broke off
+
+The removal and the key change are two records in the account's signed history.
+If the second one doesn't get through, the account owes the key change: its
+history has a removal that isn't marked as "the keys stay" (`reasonClass` 255),
+and no rotation after it. Only `declineRotation:true` and a computer that takes
+its own earlier entry off write that mark; a `reasonClass` of 255 in the request
+is lowered to 254. A removal that an earlier version wrote with
+`declineRotation:true` has no mark. The computer that wrote it knows, but for
+every other one it is an owed change.
+
+The change finishes without another question:
+
+- The computer that began goes on at its next start, and then at the schedule's
+  looks every five minutes. After a failure it waits 30 seconds, doubled each
+  time up to six hours. It does so only if the removal is in the history and the
+  question would still be the same. It waits for a person if the vault has
+  another recovery key by now, or if the removal began with the old recovery
+  code, because only the reply shows the new one. A removal that never reached
+  the history isn't repeated without a person.
+- Every other computer on the list changes the keys once 24 hours have passed
+  since it first saw the removal, by its own clock. It needs all current backup
+  keys, and its vault's recovery key has to be the one that locks the account's
+  recovery copy. From 4,088 entries in the history on, only the computer that
+  signed the removal still has room for the change.
+
+While a change is owed, every computer that isn't at work on it signs in to the
+cloud once an hour, to learn that another one has made it.
+
+The cloud takes the first key change. A computer that was slower gets the new
+keys from another one, as after any removal. A pause doesn't hold the change
+back. After a purge nothing starts.
+
+`engram.revoke` for a computer that is off the list, while its key change is
+owed, finishes that instead of refusing `device_not_found`. The question then
+begins with "finish removing computer".
+
 An installed legacy rotation that still awaits confirmation reports
 `rotation:"landed"`, `complete:false` and `recoveryConfirmationRequired:true`.
 `engram.recovery_confirm` takes `recoveryCode` only for pending legacy state;
@@ -1141,7 +1178,14 @@ action result.
   without those being deleted or about to expire. It always comes from the
   cloud read, for this computer too. Unknown summaries are
   omitted. A removed computer isn't listed here; its restore points are in
-  `backup.list` until they are deleted. For a known summary, `state` is `up_to_date` if the last backup
+  `backup.list` until they are deleted. The exception is a removal that a person
+  has to repeat, because the backup keys haven't changed for ten minutes and
+  this computer can't finish that by itself: then the list has the row
+  `{computer, thisComputer:false, machine:null, removed:true, keyChangeOwed:true}`,
+  with `name` if this process has read it before. It is no member of the backup.
+  `engram.revoke` for it finishes the removal, and the row is gone once the keys
+  have changed. If the unfinished removal is of a computer that is still on the
+  list, its ordinary row has `keyChangeOwed:true`. For a known summary, `state` is `up_to_date` if the last backup
   is under 36 hours old, otherwise `behind` (including no backup). For this
   computer, `lastBackupAt` and `state` count only full backups. The cloud does
   not record which backups are full, so another computer's row counts any.
@@ -1459,7 +1503,7 @@ sentence. Named health codes include `cloud_config_invalid`,
 `publish_cloud_not_configured`, `restore_recovery_pending`,
 `keystore_unreadable`, `keys_unavailable`, `keystore_vault_conflict`,
 `keys_missing`, `keys_out_of_date`, `publish_device_not_enrolled` (this computer
-was removed from the account), `capture_halted`, `paused`,
+was removed from the account), `key_change_owed`, `capture_halted`, `paused`,
 `publish_stale`, `verify_failed`, `store_failed`, and
 `backup_health_degraded`. Publish and capture failures can instead retain
 their classified codes, such as `publish_storage_ceiling_exceeded`,
@@ -1467,7 +1511,10 @@ their classified codes, such as `publish_storage_ceiling_exceeded`,
 `stale_publication_base`, or `capture_failed`. With `keys_out_of_date`, `setup`
 stays `on` and there is nothing to press: the computer gets the changed keys from
 another one by itself, and the sentence names the computer to turn on or to
-update, if one is needed. The set is open: display the
+update, if one is needed. With `key_change_owed`, a computer was removed more
+than ten minutes ago and the backup keys haven't changed since. Backups go on.
+The sentence says whether that finishes by itself or which computer to remove
+once more; in the second case `backup.computers` has a row for it. The set is open: display the
 supplied `sentence` even if the app does not recognize the code.
 
 Reading or watching the overview also makes this computer ask the cloud in the

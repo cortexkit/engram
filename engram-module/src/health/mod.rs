@@ -222,6 +222,8 @@ pub(crate) struct HealthSnapshot {
     pub(crate) keys_out_of_date: bool,
     /// The backup account doesn't exist any more.
     pub(crate) account_gone: bool,
+    /// A computer was removed, and the backup keys haven't changed since.
+    pub(crate) key_change_owed: Option<crate::enrollment::key_change::OwedKeyChange>,
     pub(crate) staged: u64,
     pub(crate) staged_unpublished: u64,
     pub(crate) last_published: Option<u64>,
@@ -586,6 +588,8 @@ fn clean_health_summary_text(text: &str) -> String {
         backup_app::METERED_SENTENCE,
         COPIED_COMPUTER_SENTENCE,
         ACCOUNT_GONE_SENTENCE,
+        // The end of the sentence depends on who has to act.
+        "the backup keys haven't changed yet. ",
     ]
     .map(|sentence| sentence.trim_end_matches('.'));
     let mut filtered = String::with_capacity(text.len());
@@ -1406,6 +1410,10 @@ impl EngramState {
         let removed = snap
             .device
             .is_some_and(|device| self.membership.is_removed(device));
+        let key_change_owed = snap
+            .key_change_owed
+            .filter(|change| !removed && change.is_news(now_ms))
+            .map(|change| change.sentence());
         let mut session_non_recovery_problem = false;
         let mut raw_session_problems = Vec::new();
         if snap.local_sessions_only {
@@ -1577,6 +1585,7 @@ impl EngramState {
             && !snap.keys_out_of_date
             && !removed
             && !snap.account_gone
+            && key_change_owed.is_none()
             && key_failure.is_none()
             && !journal_large
             && snap.session_history_errors.is_empty()
@@ -1661,6 +1670,10 @@ impl EngramState {
                 summary_reasons.insert(0, credit_notice.clone());
                 format!("{credit_notice} {detail}")
             };
+        }
+        if let Some(sentence) = &key_change_owed {
+            detail = format!("{sentence} {detail}");
+            summary_reasons.insert(0, sentence.clone());
         }
         let missing_keys = self.key_refresh.sentence();
         if snap.keys_out_of_date {
@@ -1826,6 +1839,8 @@ impl EngramState {
             Some(("verify_failed", detail.as_str()))
         } else if store_unreadable {
             Some(("store_failed", detail.as_str()))
+        } else if let Some(sentence) = &key_change_owed {
+            Some((crate::enrollment::key_change::CODE, sentence.as_str()))
         } else if sweep_halted.is_some()
             || journal_large
             || !snap.descriptor_rejections.is_empty()
@@ -2543,6 +2558,9 @@ impl EngramState {
             account_gone: enrollment
                 .as_ref()
                 .is_some_and(|enrollment| enrollment.state.cloud_purged),
+            key_change_owed: enrollment
+                .as_ref()
+                .and_then(|enrollment| self.owed_key_change(&enrollment.state)),
             staged: stats.staged,
             staged_unpublished: stats.staged_unpublished,
             last_published: stats.last_published,

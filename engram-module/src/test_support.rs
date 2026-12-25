@@ -2411,6 +2411,7 @@ pub(crate) fn ceremony_test_state_at(
             backup_setup: Default::default(),
             backup_join_incoming: Default::default(),
             membership: Default::default(),
+            key_change: Default::default(),
             key_refresh: Default::default(),
             replacement: Default::default(),
             capture_failure_gate: Default::default(),
