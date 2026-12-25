@@ -1,6 +1,7 @@
 use crate::backup_app::{
     jobs,
     request_keys::{Answer, Refusal, RequestKey, Scope},
+    ACCOUNT_GONE_CODE, ACCOUNT_GONE_SENTENCE,
 };
 use crate::publication::waiting::WAITING_BACKUP_CODE;
 use crate::{capture_environment_token, hex_bytes, hex_decode, repos, EngramState};
@@ -21,6 +22,9 @@ pub(super) struct ProjectCapture<'a> {
 pub(crate) async fn handle(state: &Arc<EngramState>, mut params: Value) -> Answer {
     let request = RequestKey::parse(OPERATION, &mut params)?;
     let scope = jobs::blocking(state, |state| {
+        if state.setup_of_a_gone_account().is_some() {
+            return Err(Refusal::new(ACCOUNT_GONE_CODE, ACCOUNT_GONE_SENTENCE));
+        }
         state
             .enrollment_checked()?
             .filter(|ks| ks.is_cloud_enrollment() && !ks.cloud_purged)

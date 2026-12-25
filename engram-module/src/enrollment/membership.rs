@@ -223,6 +223,18 @@ impl EngramState {
         }
     }
 
+    /// Find out whether the account was deleted while something read a backup. The
+    /// sign-in for that read is still good for a while, so the read itself only
+    /// finds nothing where the data was. Without an answer nothing is known.
+    fn ask_after_damage(&self) {
+        let Ok(Some(ks)) = self.enrollment_checked() else {
+            return;
+        };
+        if ks.is_cloud_enrollment() && !ks.cloud_purged {
+            let _ = self.is_unlisted(&Value::Null, &ks);
+        }
+    }
+
     /// `explain_read_refusal` for the result of an operation as a whole.
     pub(crate) fn explain_read<T>(
         &self,
@@ -247,11 +259,14 @@ impl EngramState {
             "cloud_read_error" | "cloud_unreachable" | "cloud_credential_failed"
         );
         // Deleted backups also look like missing or damaged ones.
-        let unavailable = from_cloud
-            || matches!(
-                refusal.0.as_str(),
-                "objects_unavailable" | "object_corrupt" | "restore_failed" | "restore_pin_failed"
-            );
+        let looks_damaged = matches!(
+            refusal.0.as_str(),
+            "objects_unavailable" | "object_corrupt" | "restore_failed" | "restore_pin_failed"
+        );
+        if looks_damaged {
+            self.ask_after_damage();
+        }
+        let unavailable = from_cloud || looks_damaged;
         let ks = unavailable.then(|| self.enrollment()).flatten();
         if (unavailable || refusal.0 == "gateway_refused")
             && self

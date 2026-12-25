@@ -482,6 +482,12 @@ pub(crate) fn classify_publish_recovery(
             detail: format!("{error:?}"),
         };
     }
+    if error.is_account_gone_refusal() {
+        return PublishRecoveryAction::Terminal {
+            code: crate::backup_app::PURGED_CODE.into(),
+            detail: crate::backup_app::PURGED_SENTENCE.into(),
+        };
+    }
     let cloud::CloudError::PublishRefusal(refusal) = error else {
         return PublishRecoveryAction::Terminal {
             code: "cloud_publish_failed".into(),

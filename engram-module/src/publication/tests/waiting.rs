@@ -485,3 +485,134 @@ fn a_project_run_does_not_count_as_the_nightly_backup() {
     assert_eq!(computers["items"][0]["state"], "behind");
     assert_eq!(computers["items"][0]["lastGeneration"], 4);
 }
+
+impl Fixture {
+    /// The same computer with an account that a test can have deleted.
+    fn with_erasable_account(marker: u8) -> Option<(Self, RecordingProxy)> {
+        let mut f = Self::new(marker)?;
+        for name in ["account-erase-test", "account-erase-enabled"] {
+            std::fs::write(f.worker.persist_dir().join(name), "").unwrap();
+        }
+        f.worker.restart().unwrap();
+        let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+        f.params["workerUrl"] = json!(proxy.url());
+        f.state.settings.test_cloud_url(&proxy.url());
+        Some((f, proxy))
+    }
+
+    /// The account service has the account deleted when the second object goes
+    /// over the line.
+    fn erase_in_the_middle(&self, proxy: &RecordingProxy, method: &'static str) {
+        let url = format!("{}/__account-erase-test/erase", self.worker.base_url());
+        let account = self.state.enrollment().unwrap().account_id;
+        let order = json!({
+            "account_id": engram_core::ulid::encode(account),
+            "deletion_id": engram_core::ulid::encode([0x72; 16]),
+            "started_at_ms": 0,
+        });
+        let mut objects = 0;
+        proxy.set_fault(Some(Box::new(move |request| {
+            if request.method == method && request.path.starts_with("/o/") {
+                objects += 1;
+                if objects == 2 {
+                    let client = engram_worker_harness::local_http_client().build().unwrap();
+                    let deleted = client
+                        .post(&url)
+                        .header("content-type", "application/json")
+                        .body(order.to_string())
+                        .send()
+                        .unwrap();
+                    assert_eq!(deleted.status(), 200);
+                }
+            }
+            None
+        })));
+    }
+
+    fn assert_the_page_says_that_the_account_is_gone(&self) {
+        self.state.refresh_health_cache();
+        let page = self.state.backup_overview(&json!({})).unwrap();
+        assert_eq!(page["code"], backup_app::ACCOUNT_GONE_CODE, "{page}");
+        assert_eq!(page["sentence"], backup_app::ACCOUNT_GONE_SENTENCE);
+    }
+
+    /// Restore the uploaded backup from the cloud.
+    fn restore_uploaded(&self, name: &str) -> Result<Value, (String, String)> {
+        let data = self.state.keystore.as_ref().unwrap().data_dir();
+        let _ = std::fs::remove_dir_all(data.join("staging"));
+        let target = self.home.join(name);
+        self.state
+            .restore_run(&self.with(json!({"generation": 1, "targetRoot": target})))
+    }
+}
+
+/// How often the cloud was asked about this computer's place.
+fn asked_about_its_place(proxy: &RecordingProxy) -> usize {
+    let requests = proxy.take_requests();
+    requests
+        .iter()
+        .filter(|request| request.path.ends_with("/sync-challenge"))
+        .count()
+}
+
+#[test]
+fn an_upload_says_that_the_account_was_deleted_in_the_middle() {
+    let _guards = serial();
+    let Some((f, proxy)) = Fixture::with_erasable_account(0xd1) else {
+        return;
+    };
+    f.erase_in_the_middle(&proxy, "PUT");
+    let (code, detail) = f.state.backup_publish(&f.params).unwrap_err();
+    assert!(code.ends_with("cloud_purged"), "{code}: {detail}");
+    assert_eq!(detail, backup_app::PURGED_SENTENCE);
+    f.assert_the_page_says_that_the_account_is_gone();
+    let project = f.project_run("after").unwrap_err();
+    assert_eq!(project.code, backup_app::ACCOUNT_GONE_CODE);
+    assert_eq!(
+        project.detail["message"],
+        backup_app::ACCOUNT_GONE_SENTENCE,
+        "the same as the page"
+    );
+}
+
+#[test]
+fn a_restore_says_that_the_account_was_deleted_in_the_middle() {
+    let _guards = serial();
+    let Some((f, proxy)) = Fixture::with_erasable_account(0xd3) else {
+        return;
+    };
+    f.erase_in_the_middle(&proxy, "GET");
+    proxy.take_requests();
+    let refused = f.restore_uploaded("restored").unwrap_err();
+    assert_eq!(refused, backup_app::backups_deleted());
+    assert_eq!(asked_about_its_place(&proxy), 1);
+    f.assert_the_page_says_that_the_account_is_gone();
+}
+
+/// The account is there, or nobody can say so. Then the backup is damaged as far
+/// as anybody knows.
+#[test]
+fn a_damaged_backup_stays_damaged_unless_the_account_is_gone() {
+    let _guards = serial();
+    let Some((f, proxy)) = Fixture::with_erasable_account(0xd4) else {
+        return;
+    };
+    for reachable in [true, false] {
+        let mut objects = 0;
+        proxy.set_fault(Some(Box::new(move |request| {
+            if request.path.ends_with("/sync-challenge") && !reachable {
+                return Some(ProxyFault::DropRequest);
+            }
+            objects += usize::from(request.method == "GET" && request.path.starts_with("/o/"));
+            (objects > 1 && request.path.starts_with("/o/")).then_some(ProxyFault::Status(404))
+        })));
+        proxy.take_requests();
+        let (code, detail) = f
+            .restore_uploaded(&format!("reachable-{reachable}"))
+            .unwrap_err();
+        assert_eq!(code, "object_corrupt", "{detail}");
+        let asked = asked_about_its_place(&proxy);
+        assert!(asked >= 1 && (asked == 1 || !reachable), "{asked}");
+        assert!(f.state.setup_of_a_gone_account().is_none());
+    }
+}

@@ -1156,7 +1156,9 @@ outside those folders forward from this computer's newest published generation.
 Git checkouts still require a tracked `.engram` list. A folder outside Git uses
 its `.engram` list if present and otherwise backs up the whole folder. Only this
 on-request backup captures an unlisted folder outside Git; the nightly backup
-takes a folder, Git or not, only through its `.engram` list.
+takes a folder, Git or not, only through its `.engram` list. Once the backup
+account is gone, the request is refused with `account_gone` and says the same as
+`backup.overview` with that code.
 
 If this computer's last full backup is still waiting to upload, it uploads
 first and the project backup then builds on it. Both appear in `backup.history`:

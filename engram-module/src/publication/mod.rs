@@ -1082,6 +1082,15 @@ impl EngramState {
             if let Some(detail) = result.as_ref().err().and_then(cloud::credit_refusal) {
                 return Err((backup_app::credit::PAUSED.into(), detail.sentence()));
             }
+            if let Some(gone) = result
+                .as_ref()
+                .err()
+                .filter(|error| error.is_account_gone_refusal())
+            {
+                // The next sign-in can be a while off, and until this is known, the
+                // page would say something else.
+                self.membership.observe(ks.device_pseudonym, Some(gone));
+            }
             let recovery = result
                 .as_ref()
                 .err()

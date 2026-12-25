@@ -1703,9 +1703,16 @@ impl CloudError {
     /// knows no such account. Other answers with the same status, for example
     /// from a server in between, don't say that.
     pub fn is_account_gone_refusal(&self) -> bool {
-        self.is_sync_account_missing()
-            || matches!(self, Self::Rejected(403, body)
-                if typed_refusal_code(body).as_deref() == Some("account_deleted"))
+        let (status, body) = match self {
+            Self::Rejected(status, body) => (*status, body),
+            Self::PublishRefusal(refusal) => (refusal.status, &refusal.detail),
+            _ => return false,
+        };
+        match status {
+            404 => body == ACCOUNT_NOT_FOUND,
+            403 => typed_refusal_code(body).as_deref() == Some("account_deleted"),
+            _ => false,
+        }
     }
 
     pub fn is_sync_account_missing(&self) -> bool {
