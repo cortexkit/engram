@@ -51,9 +51,15 @@ impl Reader {
         indexed: HubFrameRange<'_>,
         take: Range<u64>,
     ) -> Result<Vec<u8>, Error> {
-        store.read_hub_source_frame(session, stream, indexed, take, |missing| {
+        let frame = store.read_hub_source_frame(session, stream, indexed, take, |missing| {
             self.fetch(state.ok_or(Error::Gone)?, session, stream, missing)
-        })
+        });
+        // The cloud backup can end after the seal, and with it the only copy of
+        // the older part. A person can understand that, unlike a missing range.
+        if matches!(frame, Err(Error::Gone)) && store.session_history_is_lost(session, stream)? {
+            return Err(Error::Lost);
+        }
+        frame
     }
 
     fn fetch(
@@ -139,7 +145,8 @@ fn fold_error(error: FoldReadError) -> Error {
 
 pub(super) fn door_error(error: Error) -> Value {
     match error {
-        Error::Gone => serde_json::json!({"error":"cut_range_not_local"}),
+        // The computer that reads a sealed cut doesn't act on the reason.
+        Error::Gone | Error::Lost => serde_json::json!({"error":"cut_range_not_local"}),
         Error::Untrusted => {
             let mut refusal = serde_json::json!({"error":"cut_history_untrusted"});
             crate::cut_ops::add_sentence(&mut refusal, "cut_history_untrusted");

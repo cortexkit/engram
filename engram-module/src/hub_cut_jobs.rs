@@ -483,6 +483,7 @@ impl From<HubSourceReadError> for UploadStop {
         let step = "source read";
         match error {
             HubSourceReadError::Gone => Self::failed("cut_range_not_local", step, error),
+            HubSourceReadError::Lost => Self::failed("cut_history_lost", step, error),
             HubSourceReadError::Untrusted => Self::failed("cut_history_untrusted", step, error),
             HubSourceReadError::Mismatch => Self::failed("cut_digest_mismatch", step, error),
             // These messages may contain cloud response bodies; log only the error class.
@@ -517,7 +518,7 @@ fn manifest_items(store: &EngramStore, row: &CutRow) -> UploadResult<Vec<Manifes
                 .map_err(UploadStop::unavailable(step))?
                 .ok_or_else(|| {
                     UploadStop::failed(
-                        "cut_range_not_local",
+                        gone_code(store, item),
                         step,
                         "frozen range missing from index",
                     )
@@ -525,6 +526,14 @@ fn manifest_items(store: &EngramStore, row: &CutRow) -> UploadResult<Vec<Manifes
             Ok(manifest_item(range, index, item))
         })
         .collect()
+}
+
+/// Why the index has no complete range for a sealed stream any more.
+fn gone_code(store: &EngramStore, item: &engram_core::cut::CutItem) -> &'static str {
+    match store.session_history_is_lost(item.session_ref, &item.stream) {
+        Ok(true) => "cut_history_lost",
+        _ => "cut_range_not_local",
+    }
 }
 
 /// The manifest row for one cut item, from its verified source range.

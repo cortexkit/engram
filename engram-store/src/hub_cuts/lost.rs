@@ -170,6 +170,19 @@ pub(crate) fn reopen_from_start(
 }
 
 impl EngramStore {
+    /// Whether the older part of the stream was only in a cloud backup that has
+    /// ended on this computer.
+    pub fn session_history_is_lost(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+    ) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| lost_through(conn, session, stream))
+            .map(|lost| lost.is_some())
+            .map_err(Into::into)
+    }
+
     /// See `reopen_from_start`.
     pub fn reopen_lost_session_streams(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
         self.with_session_change(Some(session), |conn| reopen_from_start(conn, session))

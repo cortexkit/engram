@@ -1459,3 +1459,20 @@ async fn archives_wait_for_a_cleanup_that_is_retried_by_itself() {
     assert!(!detail.contains(CLEANUP_SENTENCE));
     writer.abort();
 }
+
+#[test]
+fn an_archive_says_why_the_history_is_gone() {
+    use crate::hub_cut_jobs::UploadStop;
+    use engram_store::hub_cuts::HubSourceReadError as Error;
+    let outcome = |failure: Failure| failure.outcome().0;
+    for (error, code) in [
+        (Error::Gone, "cut_range_not_local"),
+        (Error::Lost, "cut_history_lost"),
+    ] {
+        let missing = UploadStop::failed(code, "manifest", "no range");
+        assert_eq!(outcome(Failure::index(missing)), code);
+        assert_eq!(outcome(Failure::io("write")(io::Error::other(error))), code);
+    }
+    let other = UploadStop::failed("cut_digest_mismatch", "manifest", "other");
+    assert_eq!(outcome(Failure::index(other)), "verify_failed");
+}

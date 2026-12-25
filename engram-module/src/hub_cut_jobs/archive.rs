@@ -495,6 +495,17 @@ enum Failure {
 }
 
 impl Failure {
+    /// The index has no complete range for a sealed stream any more.
+    fn index(error: super::UploadStop) -> Self {
+        match error {
+            super::UploadStop::Failed {
+                code: code @ ("cut_range_not_local" | "cut_history_lost"),
+                ..
+            } => Self::Source(code),
+            _ => Self::Verify("write"),
+        }
+    }
+
     fn io(detail: &'static str) -> impl FnOnce(io::Error) -> Self {
         move |error| {
             if let Some(source) = error.get_ref().and_then(|error| {
@@ -503,6 +514,7 @@ impl Failure {
                 use engram_store::hub_cuts::HubSourceReadError;
                 match source {
                     HubSourceReadError::Gone => Self::Source("cut_range_not_local"),
+                    HubSourceReadError::Lost => Self::Source("cut_history_lost"),
                     HubSourceReadError::Untrusted => Self::Source("cut_history_untrusted"),
                     HubSourceReadError::Mismatch => Self::Source("cut_digest_mismatch"),
                     HubSourceReadError::Unavailable(message) => Self::Retry(message.clone()),
@@ -670,13 +682,7 @@ impl Attempt {
         hooks: WriteHooks<impl FnOnce(&File) -> io::Result<()>, impl FnOnce(&Path)>,
     ) -> Result<Option<VerifiedFile>, Failure> {
         let id = self.id;
-        let items = manifest_items(store, &source.row).map_err(|error| match error {
-            super::UploadStop::Failed {
-                code: "cut_range_not_local",
-                ..
-            } => Failure::Source("cut_range_not_local"),
-            _ => Failure::Verify("write"),
-        })?;
+        let items = manifest_items(store, &source.row).map_err(Failure::index)?;
         let keys = Keys::for_write(state, id, source.job.protection)?;
         let label =
             serde_json::from_str(&source.job.label_json).map_err(|_| Failure::Verify("write"))?;

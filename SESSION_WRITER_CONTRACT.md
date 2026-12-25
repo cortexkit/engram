@@ -1007,6 +1007,7 @@ history leaves the job `writing` and is retried by the writer.
 | `verify_failed` | The write or read-back failed; `detail` names `write`, `fsync`, `publish` or `read_back`. Abort the cut. |
 | `interrupted` | A restart lost the password ticket, or the account-key job no longer has the admitting account (`detail: "account"`). Abort the cut. |
 | `cut_range_not_local` | The frozen range is unavailable from both the WAL and eligible cloud history. Abort the cut. |
+| `cut_history_lost` | Cloud backup ended on this computer after the seal, and the older part of a stream was only there; `message` is the sentence to show the person. Abort the cut. |
 | `cut_history_untrusted` | The signed cloud history that holds part of the frozen range failed its check; `message` is the sentence to show the person. Abort the cut. |
 | `cut_digest_mismatch` | A source record disagrees with the verified index for the frozen range. Abort the cut. |
 
@@ -1153,6 +1154,7 @@ can include its original code as `detail.vaultCode`.
 | Job | Code | Class | Meaning | Caller action |
 | --- | --- | --- | --- | --- |
 | Source upload | `cut_range_not_local` | Stop | The frozen range is unavailable from both the WAL and eligible cloud history. | Call `cut.abort`; do not reseal. |
+| Source upload | `cut_history_lost` | Stop | Cloud backup ended on this computer after the seal, and the older part of a stream was only there. `failure.message` is the sentence to show the person. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_history_untrusted` | Stop | The signed cloud history that holds part of the frozen range failed its check. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_digest_mismatch` | Stop | A source record disagrees with the verified index for the frozen range. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_store_full` | Retry | The cut fits in the hub store by itself but the store does not have enough free space now. If files of the cut's own earlier attempt are still on the hub, the upload waits about a minute for them before it fails. | Call `cut.abort`, then wait before sealing with a new cut ID. |

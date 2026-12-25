@@ -1666,6 +1666,10 @@ impl EngramStore {
 pub enum HubSourceReadError {
     #[error("source range is no longer available locally or in the cloud")]
     Gone,
+    /// `Gone` for a known reason. The store itself can't tell; its caller asks
+    /// `session_history_is_lost`.
+    #[error("the source range was only in a cloud backup that has ended")]
+    Lost,
     #[error("the session's signed cloud history failed its check")]
     Untrusted,
     #[error("source record disagrees with the frozen index")]
