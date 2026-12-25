@@ -1297,3 +1297,72 @@ async fn stream_damage_is_detected_during_import_and_manifest_hash_is_pinned() {
         })
     );
 }
+
+/// A chat that is in use here is restored from an archive, and Agents and Projects
+/// gives the restore up. The chat goes on as if nothing had happened.
+#[tokio::test]
+async fn an_aborted_restore_leaves_a_chat_in_use_writable() {
+    // Unchanged since the archive, gone on in the second stream, or not here.
+    for (here, went_on) in [(true, false), (true, true), (false, false)] {
+        let case = format!("here={here} went_on={went_on}");
+        let (dir, state) = setup();
+        let door = |stream: &str, method: &str, params: Value| {
+            let mut request = json!({"sessionRef":crate::hex16(&SESSION)});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(params.as_object().unwrap().clone());
+            session_door::execute(&state, stream, method, &request)
+        };
+        let write = |stream: &str, from: usize, bytes: &[u8]| {
+            door(
+                stream,
+                "session.admit",
+                json!({"fromOffset":from,"bytes":crate::hex_bytes(bytes)}),
+            )
+        };
+        if here {
+            write(A, 0, PAYLOAD).unwrap();
+            write(B, 0, LONGER).unwrap();
+        }
+        if went_on {
+            write(B, LONGER.len(), b" and more").unwrap();
+        }
+        import_copy(&dir.0, ARCHIVE, &password_archive(ARCHIVE), "password");
+        let restore = |cut_id| {
+            let ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
+            let params = request(cut_id, ARCHIVE, Some(&ticket));
+            call(&state, "cut.takeover", &params).unwrap();
+            params
+        };
+        for cut_id in [RESTORE, OTHER] {
+            let params = restore(cut_id);
+            drive(&state, &dir.0, u64::MAX).await;
+            let takeover = call(&state, "cut.status", &params).unwrap()["takeover"].take();
+            if went_on {
+                assert_eq!(takeover["code"], "cut_import_conflict", "{case}");
+            } else {
+                assert_eq!(takeover["state"], "taken", "{case}");
+            }
+            assert_eq!(
+                write(A, PAYLOAD.len(), b"!").unwrap_err()["error"],
+                "cut_pending_handoff",
+                "{case}"
+            );
+            call(&state, "cut.abort", &params).unwrap();
+        }
+        let written = write(A, PAYLOAD.len(), b" goes on");
+        if here {
+            written.unwrap_or_else(|refused| panic!("{case}: {refused}"));
+            let read = door(A, "session.read", json!({"fromOffset":0,"limit":100})).unwrap();
+            let whole = [PAYLOAD, b" goes on"].concat();
+            assert_eq!(read["bytes"], crate::hex_bytes(&whole), "{case}");
+        } else {
+            assert_eq!(
+                written.unwrap_err()["error"],
+                "container_handed_off",
+                "{case}"
+            );
+        }
+    }
+}

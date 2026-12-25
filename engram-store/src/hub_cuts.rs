@@ -165,6 +165,16 @@ pub(crate) const CHUNKED_IMPORT_MIGRATION: Migration = Migration {
     statements: "ALTER TABLE session_hub_takeover_streams ADD COLUMN started INTEGER NOT NULL DEFAULT 0 CHECK(started IN (0,1));",
 };
 
+pub(crate) const IMPORT_START_MIGRATION: Migration = Migration {
+    version: 91,
+    statements: "
+    -- How far a stream reached on this computer when its import began: 0 if only
+    -- other streams of its session were here. NULL if nothing of the session was
+    -- here, or if a version without this column began the import.
+    ALTER TABLE session_hub_takeover_streams ADD COLUMN end_before INTEGER
+        CHECK(end_before IS NULL OR end_before>=0);",
+};
+
 pub(crate) const SEALED_KEY_SCHEME_MIGRATION: Migration = Migration {
     version: 76,
     statements: r#"
@@ -2824,7 +2834,8 @@ impl EngramStore {
                 }
                 HubTakeoverPhase::Importing | HubTakeoverPhase::Taken => {}
             }
-            for session in import::abort_imported_sessions(conn, &job)? {
+            let imported = import::abort_imported_sessions(conn, &job)?;
+            for &session in &imported.extended {
                 if conn.execute(
                     "INSERT OR IGNORE INTO session_hub_latches(session_ref,cut_id) VALUES(?1,?2)",
                     params![session, id],
@@ -2842,7 +2853,18 @@ impl EngramStore {
                 "UPDATE session_hub_takeover_jobs SET phase='aborted' WHERE cut_id=?1",
                 params![id],
             )?;
-            drop_receiver_protections(conn, id)
+            drop_receiver_protections(conn, id)?;
+            for &session in &imported.unextended {
+                // The import can have brought back a part that was trimmed here and
+                // in the cloud. A session that may be written again must then compare
+                // itself with the cloud's copy first, as after an accepted import.
+                if hub_writer_refusal(conn, session)?.is_none()
+                    && import::floors_below_cloud(conn, session)?
+                {
+                    clear_cloud_records_of(conn, session, true)?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -2871,8 +2893,13 @@ impl EngramStore {
                 HubTakeoverPhase::Taken => {}
             }
             let sessions = job.items.iter().map(|item| item.session_ref).collect::<BTreeSet<_>>();
+            let row = cut_load(conn, id)?.ok_or_else(|| index_error("missing takeover cut"))?;
             let mut lifted = Vec::new();
             for session in sessions {
+                // The import left this out for streams that were whole here.
+                if let Some(&head) = row.hub_seq_heads.get(&cut_hex(&session)) {
+                    raise_sequence_floor(conn, session, head)?;
+                }
                 // The returned container no longer needs the old source job
                 // to confirm release of its lease.
                 conn.execute(
@@ -3145,6 +3172,8 @@ fn io_import_error(error: std::io::Error) -> rusqlite::Error {
     }
 }
 
+#[cfg(test)]
+mod abort_tests;
 #[cfg(test)]
 mod chunk_tests;
 #[cfg(test)]

@@ -1403,6 +1403,7 @@ const MIGRATIONS: &[Migration] = &[
     backup_join::PAIRED_THROUGH_MIGRATION,
     restored_authors::MIGRATION,
     retention::MODULE_TRIMS_MIGRATION,
+    hub_cuts::IMPORT_START_MIGRATION,
 ];
 
 mod backup_wipe;

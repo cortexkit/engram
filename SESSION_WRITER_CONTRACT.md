@@ -931,7 +931,14 @@ cloud lease. Agents and Projects must complete receiver `cut.accept` before star
 source `cut.handoff`; Engram does not coordinate that ordering between hosts.
 Accepting a later cut that lifts an old source latch settles that source
 handoff as `released`. Before accept, receiver `cut.abort` clears the fence
-and keeps already imported data without making it writable. Source abort is available
+and keeps already imported data. A session that the import extended does not
+become writable: a stream was imported, or begun, that was not here before or
+ended earlier than in the cut. Only accepting a later cut or restore of the
+session lifts that. A session whose begun streams were all here up to the cut's
+end keeps the state it had before the takeover. So a chat that was in use here
+can still be written after an aborted restore, also if the import refused
+`cut_import_conflict` because the chat went on, and one that was handed off
+before stays handed off. Source abort is available
 before handoff; once latched, the source remains handed off.
 
 Source `cut.handoff` durably latches the containers before returning the

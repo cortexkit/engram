@@ -123,6 +123,11 @@ struct Fingerprint {
 }
 
 impl Fingerprint {
+    /// Whether this computer has records of the session, or had some.
+    fn session_known(&self) -> bool {
+        self.head > 0 || self.end.is_some() || self.floor.is_some()
+    }
+
     fn read(conn: &rusqlite::Connection, item: &HubImportItem<'_>) -> rusqlite::Result<Self> {
         let session = item.session_ref;
         let label = item.stream;
@@ -515,7 +520,17 @@ fn publish_stream(
          ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset",
         params![item.session_ref, item.stream, sql_u64(item.end_offset)?],
     )?;
-    raise_sequence_floor(conn, item.session_ref, item.seq_head)?;
+    // The source can have gone further in another stream. If the import is aborted
+    // before it gets there, a session that stays writable must not skip sequences,
+    // because uploads need them without a gap. Accepting raises the floor in any case.
+    let was_whole: bool = conn.query_row(
+        "SELECT COALESCE(end_before>=?3,0) FROM session_hub_takeover_streams WHERE cut_id=?1 AND object_index=?2",
+        params![id, sql_u64(item.index)?, sql_u64(item.end_offset)?],
+        |r| r.get(0),
+    )?;
+    if !was_whole {
+        raise_sequence_floor(conn, item.session_ref, item.seq_head)?;
+    }
     lost::forget(conn, item.session_ref, item.stream)?;
     if let Some(name) = name {
         record_receipt(conn, id, name)?;
@@ -531,18 +546,32 @@ fn publish_stream(
     Ok(())
 }
 
+/// The sessions of an aborted import, of which at least one stream was begun.
+#[derive(Default)]
+pub(super) struct AbortedSessions {
+    /// A stream was missing or shorter here before. What is here now can be half a
+    /// session, so it must not become writable.
+    pub(super) extended: BTreeSet<[u8; 16]>,
+    /// Every begun stream already reached its end here. They stay as they were.
+    pub(super) unextended: BTreeSet<[u8; 16]>,
+}
+
 pub(super) fn abort_imported_sessions(
     conn: &rusqlite::Connection,
     job: &HubTakeover,
-) -> rusqlite::Result<BTreeSet<[u8; 16]>> {
+) -> rusqlite::Result<AbortedSessions> {
     let mut streams = conn.prepare(
-        "SELECT state='pending' AND started=1 FROM session_hub_takeover_streams WHERE cut_id=?1 ORDER BY object_index",
+        "SELECT state='pending' AND started=1,end_before FROM session_hub_takeover_streams WHERE cut_id=?1 ORDER BY object_index",
     )?;
-    let partial = streams
-        .query_map(params![job.id], |r| r.get::<_, bool>(0))?
+    let streams = streams
+        .query_map(params![job.id], |r| {
+            Ok((r.get::<_, bool>(0)?, get_optional_unsigned::<u64>(r, 1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut sessions = BTreeSet::new();
-    for ((item, &imported), partial) in job.items.iter().zip(&job.imported).zip(partial) {
+    let mut sessions = AbortedSessions::default();
+    for ((item, &imported), (partial, end_before)) in
+        job.items.iter().zip(&job.imported).zip(streams)
+    {
         if partial {
             // The receiver keeps a read-only copy on abort. Publish only the
             // actual end, never the unreceived end from the manifest. A stream
@@ -557,9 +586,16 @@ pub(super) fn abort_imported_sessions(
             )?;
         }
         if imported || partial {
-            sessions.insert(item.session_ref);
+            if end_before.is_some_and(|end| end >= item.end_offset) {
+                sessions.unextended.insert(item.session_ref);
+            } else {
+                sessions.extended.insert(item.session_ref);
+            }
         }
     }
+    sessions
+        .unextended
+        .retain(|session| !sessions.extended.contains(session));
     Ok(sessions)
 }
 
@@ -697,7 +733,18 @@ impl EngramStore {
                 }
                 if first {
                     overlap.apply_prefix(conn, item, &expected)?;
-                    conn.execute("UPDATE session_hub_takeover_streams SET started=1 WHERE cut_id=?1 AND object_index=?2", params![id, sql_u64(item.index)?])?;
+                    // An import that goes on after an interruption keeps the end from
+                    // its first start, because its own records are here by now.
+                    let end = expected
+                        .session_known()
+                        .then(|| sql_u64(overlap.local_end))
+                        .transpose()?;
+                    conn.execute(
+                        "UPDATE session_hub_takeover_streams
+                         SET end_before=CASE WHEN started=0 THEN ?3 ELSE end_before END,started=1
+                         WHERE cut_id=?1 AND object_index=?2",
+                        params![id, sql_u64(item.index)?, end],
+                    )?;
                 }
                 let floor = overlap.local_floor.min(item.floor);
                 let wrote = write_chunk(conn, item, floor, &records)?;
