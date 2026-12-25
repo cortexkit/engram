@@ -6,7 +6,7 @@ Backup and Restore keeps an encrypted backup of your CortexKit data and helps yo
 
 ### Daily backups of module data
 
-Each module tells Backup and Restore which of its data to back up. Backup and Restore reads that data while the modules keep running. By default, a new backup is due once the last capture is 24 hours old. Set a preferred local time with [`backupHour`](#backuphour). The backup gives way when you use the computer. Data a module marks as rebuildable or device-only is left out. Backup and Restore's own database is rebuildable, so it is not backed up.
+Each module tells Backup and Restore which of its data to back up. Backup and Restore reads that data while the modules keep running. By default, a new backup is due once the last capture is 24 hours old. What was made after it, such as a new chat, isn't in the backup until the next one. Set a preferred local time with [`backupHour`](#backuphour). The backup gives way when you use the computer. Data a module marks as rebuildable or device-only is left out. Backup and Restore's own database is rebuildable, so it is not backed up.
 
 If a module's backup list is rejected, or its data can't be read, the new backup carries that module's earlier copy, and every other module is backed up as usual. Health names it, so you know that its newest data isn't in the backup. The databases of a module that is switched off are backed up as the module left them.
 
@@ -40,7 +40,15 @@ A listed path that doesn't exist is noted at backup time. A missing checkout is 
 
 ### Restoring beside your live data
 
-A restore never writes module data over the live copy. It places the restored files beside the live data, and the module that owns them imports them.
+A restore never writes module data over the live copy. It puts the restored files into a folder that you choose, and the modules go on with the data they have.
+
+**This version doesn't put a module's restored data back into use for you.** Some modules have a command for it. Stop the module, run its command on the restored file, and start the module again. For the chats of Third-Party Harnesses on macOS or Linux:
+
+```sh
+ck module stop thalamus-harness
+~/.local/share/cortexkit/bin/ck-thalamus-harness restore-install <the restored store.db> --from-backup
+ck module start thalamus-harness
+```
 
 Project files can go back to their original checkout, if Fonsos and Projects still lists it, or to a folder you choose.
 
