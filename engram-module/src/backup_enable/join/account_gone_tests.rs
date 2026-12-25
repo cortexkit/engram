@@ -134,7 +134,7 @@ async fn backup_enable_account_gone_samples_match_management_frames() {
         app.send(OVERVIEW, json!({})).await,
     );
     app.state.backup_setup.transition(Setup {
-        confirm_by_ms: Some(1_797_930_290_000),
+        confirm_by_ms: std::num::NonZeroU64::new(1_797_930_290_000),
         ..Setup::new(State::WaitingForPerson)
     });
     samples.add(

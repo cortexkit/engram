@@ -271,6 +271,35 @@ async fn backup_join_way_back_samples_match_management_frames() {
     crate::backup_join::record_samples("way-back.json", samples.0);
 }
 
+/// The other computer takes only three requests per hour that nobody allows.
+#[tokio::test]
+async fn backup_join_asked_too_often_samples_match_management_frames() {
+    let mut samples = Samples::default();
+    let (_directory, mut app) = enrolled().await;
+    cloud_says(&app.state, true);
+    app.send(OVERVIEW, json!({})).await;
+    other_computers_answer(&app.state);
+    start_join(&mut app, "request").await;
+    let (scope, mut pending, mut attempt) = journal(&app.state).unwrap().unwrap();
+    attempt.retry_at_ms = Some(1_790_003_600_000);
+    advance(&scope, &mut pending, &attempt).unwrap();
+    app.state
+        .backup_setup
+        .transition(attempt.progress(Some(ASKED_TOO_OFTEN)));
+    samples.add(
+        "overview_asked_too_often",
+        "The other computer takes no request before retryAtMs, because three in the last hour weren't allowed. Then this one goes on by itself.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+    samples.add(
+        "cancel_asked_too_often",
+        "Cancel works while it waits.",
+        app.send(calls::CANCEL, json!({"requestKey":"request"}))
+            .await,
+    );
+    crate::backup_join::record_samples("asked-too-often.json", samples.0);
+}
+
 #[tokio::test]
 async fn backup_enable_way_back_samples_match_management_frames() {
     let mut samples = Samples::default();
@@ -366,7 +395,10 @@ async fn backup_join_that_ends_without_success_goes_back_to_where_it_came_from()
 }
 
 /// Take one step of an attempt that is recorded, as after a restart.
-async fn step_after_restart(state: &Arc<EngramState>, attempt: &mut Attempt) -> Option<Setup> {
+pub(super) async fn step_after_restart(
+    state: &Arc<EngramState>,
+    attempt: &mut Attempt,
+) -> Option<Setup> {
     let scope = calls::ledger(state).unwrap();
     let mut pending = attempt
         .binding()

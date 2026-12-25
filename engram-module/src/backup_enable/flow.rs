@@ -1,6 +1,6 @@
 //! Settle first-computer enrollment without a caller-controlled credential.
 
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 use engram_core::jwt::b64url_encode;
 use engram_store::LogLimit;
@@ -321,7 +321,7 @@ async fn confirmed_write(
                     cancel,
                     || {
                         state.backup_setup.transition(Setup {
-                            confirm_by_ms: Some(
+                            confirm_by_ms: NonZeroU64::new(
                                 now_ms().saturating_add(vault::QUESTION_OPEN_FOR.as_secs() * 1000),
                             ),
                             ..Setup::new(State::WaitingForPerson)

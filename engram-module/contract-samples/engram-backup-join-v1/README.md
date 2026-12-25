@@ -16,6 +16,8 @@
   `overview_on` in `app.json`.
 - `copied.json` records the same for a computer that shares its entry with
   another one, after a copied disk or a restored copy. It has `when`, too.
+- `asked-too-often.json` records the wait for a computer that takes no request
+  for now, because three in the last hour weren't allowed. It has `when`, too.
 - `introduced-card.json` records the approval card that is filed for a computer
   that another of the person's computers introduced. It has the fact
   `Paired through`.

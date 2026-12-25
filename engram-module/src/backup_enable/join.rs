@@ -9,7 +9,7 @@ use crate::{
         request_keys::{Answer, Refusal, RequestKey, Scope},
     },
     backup_join::{
-        ports::{ListedComputer, LiveModules, Modules},
+        ports::{ListedComputer, LiveModules, Modules, RETRY_AFTER_MS},
         REQUEST, STATUS,
     },
     enrollment::{
@@ -21,15 +21,22 @@ use crate::{
 use engram_store::{BackupRequestPending, BackupRequestUpdate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroU64, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const JOIN: &str = "engram.backup_join";
 const DAY_MS: u64 = 86_400_000;
+const HOUR_MS: u64 = 3_600_000;
+const MINUTE_MS: u64 = 60_000;
 const FAST_MS: u64 = 120_000;
+
+/// The longest that the call which starts a join looks for a computer itself.
+const LOOK_LIMIT: Duration = Duration::from_secs(12);
 
 // What a join that is setting up can wait for.
 const COMPUTER_AWAY: &str = "computer_away";
+/// The other computer takes only a few requests per hour that nobody allows.
+const ASKED_TOO_OFTEN: &str = "asked_too_often";
 pub(super) const VAULT_UNAVAILABLE: &str = "vault_unavailable";
 
 /// The signed history that came with the new keys contradicts this computer's.
@@ -84,6 +91,10 @@ pub(super) struct Attempt {
     /// has confirmed that here, and no other computer takes part.
     #[serde(default)]
     own_entry: bool,
+    /// The other computer refused the request because of too many before it, and
+    /// takes the next one at this time.
+    #[serde(default)]
+    retry_at_ms: Option<u64>,
 }
 
 impl Attempt {
@@ -102,6 +113,7 @@ impl Attempt {
             fell_out: Some(State::Copied),
             old_id: calls::enrolled_id(state),
             own_entry: true,
+            retry_at_ms: None,
         }
     }
 
@@ -123,7 +135,7 @@ impl Attempt {
         if !self.authorized {
             if let Some(deadline) = self.confirm_by_ms {
                 setup.state = State::WaitingForPerson;
-                setup.confirm_by_ms = Some(deadline);
+                setup.confirm_by_ms = NonZeroU64::new(deadline);
                 setup.waiting_for = Some(Box::new(WaitingFor {
                     name: self.name.clone().unwrap_or_else(|| "Computer".into()),
                 }));
@@ -131,6 +143,9 @@ impl Attempt {
         }
         if setup.state == State::SettingUp {
             setup.reason = waiting_on;
+            if waiting_on == Some(ASKED_TOO_OFTEN) {
+                setup.retry_at_ms = self.retry_at_ms.and_then(NonZeroU64::new);
+            }
         }
         self.setup(setup)
     }
@@ -152,15 +167,40 @@ impl Attempt {
         setup
     }
 
+    fn ends_at_ms(&self) -> u64 {
+        self.confirm_by_ms
+            .unwrap_or(self.started_ms)
+            .saturating_add(DAY_MS)
+    }
+
     fn expired(&self) -> bool {
-        now_ms()
-            >= self
-                .confirm_by_ms
-                .unwrap_or(self.started_ms)
-                .saturating_add(DAY_MS)
+        now_ms() >= self.ends_at_ms()
+    }
+
+    /// How long the other computer still takes no request. That is an hour at
+    /// most, so after a clock that was put back it counts as over.
+    fn pause(&self) -> Option<Duration> {
+        let left = self.retry_at_ms?.checked_sub(now_ms())?;
+        (1..=HOUR_MS)
+            .contains(&left)
+            .then(|| Duration::from_millis(left))
+    }
+
+    /// The other computer takes the next request in `wait_ms`. `false` if this
+    /// attempt ends before that.
+    fn put_off(&mut self, wait_ms: Option<u64>) -> bool {
+        let wait = wait_ms.unwrap_or(MINUTE_MS).clamp(1_000, HOUR_MS);
+        let retry_at = now_ms().saturating_add(wait);
+        self.retry_at_ms = Some(retry_at);
+        retry_at < self.ends_at_ms()
     }
 
     fn poll(&self) -> Duration {
+        if let Some(pause) = self.pause() {
+            // Nobody is asked before that. But a timer stands still while the
+            // computer sleeps, so look at the clock in between.
+            return pause.min(Duration::from_secs(30));
+        }
         // A person who has just answered the card on the other computer looks
         // here for what happens next.
         let card_is_open = self.confirm_by_ms.is_some() && !self.authorized;
@@ -208,7 +248,7 @@ fn advance(
     Ok(())
 }
 
-pub(super) async fn start(state: &Arc<EngramState>, mut params: Value) -> Answer {
+pub(super) async fn start(state: &Arc<EngramState>, params: Value) -> Answer {
     let invalid = || {
         Refusal::new(
             "invalid_request",
@@ -232,13 +272,28 @@ pub(super) async fn start(state: &Arc<EngramState>, mut params: Value) -> Answer
                 .ok_or_else(invalid)
         })
         .transpose()?;
-    let key = params["requestKey"]
-        .as_str()
-        .ok_or_else(invalid)?
-        .to_owned();
-    let binding = RequestKey::parse(JOIN, &mut params)?;
-    let _admission = state.backup_setup.admission.lock().await;
-    jobs::blocking(state, move |state| start_locked(state, binding, key, named)).await?
+    let key = params["requestKey"].as_str().ok_or_else(invalid)?;
+    let admit = || async {
+        let binding = RequestKey::parse(JOIN, &mut params.clone())?;
+        let (key, named) = (key.to_owned(), named.clone());
+        let _admission = state.backup_setup.admission.lock().await;
+        jobs::blocking(state, move |state| start_locked(state, binding, key, named)).await?
+    };
+    let refusal = match admit().await {
+        Err(refusal) if refusal.code == COMPUTER_AWAY => refusal,
+        answer => return answer,
+    };
+    if !state.backup_setup.snapshot().state.needs_other_computer() {
+        return Err(refusal);
+    }
+    // The page's list can be missing or old, for example right after another
+    // attempt ended. Look before saying that no computer is ready.
+    let modules = LiveModules::new(state);
+    let Ok(Some(computers)) = tokio::time::timeout(LOOK_LIMIT, discover(&modules)).await else {
+        return Err(refusal);
+    };
+    state.backup_setup.finish_computers_read(Some(computers));
+    admit().await
 }
 
 fn start_locked(
@@ -284,7 +339,7 @@ fn start_locked(
     }
     if !(current.state.needs_other_computer() || current.state == State::Off && named.is_some()) {
         let code = if named.is_none() && current.state == State::Off && !current.checking {
-            "computer_away"
+            COMPUTER_AWAY
         } else {
             "not_ready"
         };
@@ -304,7 +359,7 @@ fn start_locked(
         .or_else(|| pick.map(|row| row.id.clone()))
         .ok_or_else(|| {
             calls::with_setup(
-                "computer_away",
+                COMPUTER_AWAY,
                 "None of your paired computers is ready to share its backup",
                 current.clone(),
             )
@@ -333,6 +388,7 @@ fn start_locked(
         fell_out: way_back.map(|setup| setup.state),
         old_id: calls::enrolled_id(state),
         own_entry: false,
+        retry_at_ms: None,
     };
     binding.record_pending(
         &scope,
@@ -372,7 +428,8 @@ fn begin(state: &Arc<EngramState>, attempt: &Attempt, recovering: bool) -> Resul
 
 /// Carry on with a recorded attempt in the background.
 pub(super) fn go_on(state: &Arc<EngramState>, attempt: &Attempt, token: CancellationToken) {
-    state.backup_setup.transition(attempt.progress(None));
+    let waiting_on = attempt.pause().map(|_| ASKED_TOO_OFTEN);
+    state.backup_setup.transition(attempt.progress(waiting_on));
     if attempt.collecting_keys {
         state.backup_setup.mark_uploading();
     }
@@ -438,9 +495,8 @@ pub(super) async fn call_peer(
     params: Value,
 ) -> Result<Value, Refusal> {
     let mut wire = modules
-        .call(&format!("fed:{fingerprint}:engram"), method, params)
-        .await
-        .map_err(Refusal::from)?;
+        .call_with_detail(&format!("fed:{fingerprint}:engram"), method, params)
+        .await?;
     wire.get_mut("result").map(Value::take).ok_or_else(|| {
         Refusal::new(
             "unavailable",
@@ -706,6 +762,9 @@ async fn step(
         )
         .await?
     } else if first_call {
+        if attempt.pause().is_some() {
+            return Ok(keep_waiting(state, attempt, Some(ASKED_TOO_OFTEN)));
+        }
         if let Some(file) = state
             .keystore
             .as_ref()
@@ -834,6 +893,13 @@ async fn step(
 
     let mut received = match result {
         Ok(reply) => reply,
+        Err(error) if first_call && error.code == "too_many_requests" => {
+            if !attempt.put_off(error.detail[RETRY_AFTER_MS].as_u64()) {
+                return Ok(Some(needs_approval("timed_out")));
+            }
+            advance(scope, pending, attempt)?;
+            return Ok(keep_waiting(state, attempt, Some(ASKED_TOO_OFTEN)));
+        }
         Err(error) => {
             return Ok(match error.code.as_str() {
                 "not_paired" | "caller_forbidden" => Some(needs_approval("not_paired")),
@@ -855,6 +921,7 @@ async fn step(
     match reply["state"].as_str() {
         Some("waiting_for_person") if !attempt.authorized => {
             attempt.confirm_by_ms = Some(reply["expiresAtMs"].as_u64().ok_or_else(internal)?);
+            attempt.retry_at_ms = None;
             advance(scope, pending, attempt)?;
             state.backup_setup.transition(attempt.progress(None));
             Ok(None)

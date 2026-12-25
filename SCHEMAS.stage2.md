@@ -219,34 +219,40 @@ one billion bytes stored for 730 hours; usage charges are additional.
 
 ## Add a second computer from the app
 
-Capability: `engram-backup-join/v1`. `engram.backup_join {requestKey, computer?}`
-uses the same app admission, request-key replay and `{setup}` reply as
-`engram.backup_enable`. It starts in `needs_approval`, `removed` or `keys_lost`,
-or in `off` when the app names a paired computer by its machine id. Without an id, Engram picks the first
-`ready` computer. If none is ready, it refuses `computer_away` without starting.
-`engram.backup_enable_cancel {requestKey?}` also cancels a join. It tries to
-withdraw the request for at most 10 seconds. If the other computer confirms
-that it started the enrollment ceremony, it refuses cancellation with
-`too_late`. Otherwise the target erases the attempt's keys, returns
-`needs_approval` with `cancelled`, and allows another attempt immediately.
-An unconfirmed withdrawal is retried in the background without blocking setup.
+Capability: `engram-backup-join/v1`. `engram.backup_join {requestKey,
+computer?}` uses the same app admission, request-key replay and `{setup}` reply
+as `engram.backup_enable`. It starts in `needs_approval`, `removed` or
+`keys_lost`, or in `off` when the app names a paired computer by its machine id.
+Without an id, Engram picks the first `ready` computer. If the list has none,
+the call looks for the computers itself, for at most 12 seconds, and then
+refuses `computer_away` without starting. `engram.backup_enable_cancel
+{requestKey?}` also cancels a join. It tries to withdraw the request for at most
+10 seconds. If the other computer confirms that it started the enrollment
+ceremony, it refuses cancellation with `too_late`. Otherwise the target erases
+the attempt's keys, returns `needs_approval` with `cancelled`, and allows
+another attempt immediately. An unconfirmed withdrawal is retried in the
+background without blocking setup.
 
-While `needs_approval`, `removed` or `keys_lost`, `setup.computers` lists paired same-account computers:
-`[{id, name, state, lastSeenMs?}]`. A computer counts as paired if a person
-verified it (`verified_by_person`) or if another of the person's computers
-introduced it (`introduced_by`), as Connected Devices reports it. A missing list
-means the computers are not known yet; an empty list means no eligible computer was found. `ready` means
-the computer answered that it is enrolled; `away` means it is not connected;
-`unavailable` means it is paired but could not answer about backup. Only
-`away` includes a known `lastSeenMs`. The list refreshes in the background;
-overview does not wait for it. An active join shows `setting_up`, then `waiting_for_person` with
-`waitingFor: {name}` and `confirmByMs` from the card, then `setting_up` again
-after approval while keys are installed. As long as the card is open, this
-computer asks for the answer every five seconds. While it is `setting_up`, setup may
-carry the reason it is waiting: `computer_away` for the other computer, or
-`vault_unavailable` for this computer's vault, for example because it is locked.
-It goes on by itself when that is over. On success setup
-becomes `on`. Otherwise it returns to `needs_approval` with a reason: `declined`,
+While `needs_approval`, `removed` or `keys_lost`, `setup.computers` lists paired
+same-account computers: `[{id, name, state, lastSeenMs?}]`. A computer counts as
+paired if a person verified it (`verified_by_person`) or if another of the
+person's computers introduced it (`introduced_by`), as Connected Devices reports
+it. A missing list means the computers are not known yet; an empty list means no
+eligible computer was found. `ready` means the computer answered that it is
+enrolled; `away` means it is not connected; `unavailable` means it is paired but
+could not answer about backup. Only `away` includes a known `lastSeenMs`. The
+list refreshes in the background; overview does not wait for it. An active join
+shows `setting_up`, then `waiting_for_person` with `waitingFor: {name}` and
+`confirmByMs` from the card, then `setting_up` again after approval while keys
+are installed. As long as the card is open, this computer asks for the answer
+every five seconds. While it is `setting_up`, setup may carry the reason it is
+waiting: `computer_away` for the other computer, `vault_unavailable` for this
+computer's vault, for example because it is locked, or `asked_too_often`,
+because the other computer takes only three requests per hour that nobody
+allows. That one comes with `retryAtMs`, the time (Unix milliseconds) at which
+this computer asks again. It asks nobody before that. Setup goes on by itself
+when the wait is over, and can be cancelled meanwhile. On success setup becomes
+`on`. Otherwise it returns to `needs_approval` with a reason: `declined`,
 `timed_out`, `cancelled`, `not_paired`, `interrupted`, `update_required`,
 `cloud_unavailable`, `vault_unavailable` or `internal`.
 
@@ -323,7 +329,7 @@ records how Engram files such a card.
 
 | Operation | Reply (`result`) |
 | --- | --- |
-| `engram.join_request {request, requestBlob}` | Records one request and files or resumes its card. Returns `waiting_for_person` with `expiresAtMs`, `approved` without blobs, or the terminal state. A new request withdraws the computer's older open card. More than three new cards per hour returns `too_many_requests` with `detail.retryAfterMs`. |
+| `engram.join_request {request, requestBlob}` | Records one request and files or resumes its card. Returns `waiting_for_person` with `expiresAtMs`, `approved` without blobs, or the terminal state. A new request withdraws the computer's older open card. More than three new cards per hour that nobody allows returns `too_many_requests` with `detail.retryAfterMs`; a request that a person allowed doesn't count. |
 | `engram.join_request {request, refreshBlob}` | For a computer that is in the backup and lacks changed backup keys. Returns `{state: "keys", refreshBlob}` with every backup key sealed for that computer, without a card and without storing the request. Refusals: `not_in_backup` (the asking computer is not on the account's list, or is being removed), `history_mismatch` (the two know different account histories), `not_enrolled` (the asked computer isn't in the backup or lacks keys itself), `account_mismatch`, `too_many_requests` with `detail.retryAfterMs` (once a minute per computer) and `unavailable`, for example while the cloud or the vault can't be reached. An older Engram refuses it with `invalid_request`. |
 | `engram.join_request {request, withdraw:true}` | Returns the resulting state. `approved` means the requester already started collecting the sealed answer; `unavailable` means the withdrawal was not confirmed. |
 | `engram.join_status {}` | Returns `{inBackup: boolean}`. |

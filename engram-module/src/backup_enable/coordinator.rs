@@ -74,7 +74,11 @@ pub(crate) struct Setup {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) quota_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) confirm_by_ms: Option<u64>,
+    pub(super) confirm_by_ms: Option<NonZeroU64>,
+    /// When this computer goes on by itself, because the other one doesn't take
+    /// a request before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) retry_at_ms: Option<NonZeroU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cleanup_until_ms: Option<NonZeroU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,6 +102,7 @@ impl Setup {
             request_key: None,
             quota_bytes: None,
             confirm_by_ms: None,
+            retry_at_ms: None,
             cleanup_until_ms: None,
             first_computer: None,
             offer: None,
@@ -505,6 +510,9 @@ impl SetupCoordinator {
         current.uploading = false;
         current.recovering = false;
         current.joining = false;
+        // The end of an attempt doesn't say which computers can help with the
+        // next one.
+        current.join_read_at = None;
         self.broadcast(&mut current, setup);
     }
 
@@ -603,6 +611,22 @@ mod tests {
         tokio::time::advance(Duration::from_secs(300)).await;
         assert!(coordinator.start_read());
         assert!(!coordinator.snapshot().checking);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_computers_that_can_help_are_read_at_once_after_an_attempt() {
+        let coordinator = SetupCoordinator::default();
+        coordinator.transition(Setup::new(State::NeedsApproval));
+        assert!(coordinator.start_computers_read());
+        coordinator.finish_computers_read(Some(Vec::new()));
+        assert!(!coordinator.start_computers_read(), "it has just looked");
+        assert!(coordinator.begin_join("key", false).is_ok());
+        coordinator.finished(Setup {
+            reason: Some("declined"),
+            ..Setup::new(State::NeedsApproval)
+        });
+        assert!(coordinator.snapshot().computers.is_none());
+        assert!(coordinator.start_computers_read());
     }
 
     #[tokio::test(start_paused = true)]

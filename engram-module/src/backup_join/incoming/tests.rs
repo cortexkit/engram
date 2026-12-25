@@ -584,6 +584,8 @@ async fn backup_join_peer_samples_match_management_frames() {
         "status_withdrawn",
         sample(STATUS, f.send(STATUS, json!({"request":"withdraw"})).await).await,
     );
+    // The first one was allowed, so it takes one more that wasn't.
+    f.file("third").await.unwrap();
     replies.insert(
         "request_rate_limited",
         sample(REQUEST, f.file("fourth").await).await,
@@ -821,6 +823,40 @@ async fn backup_join_rate_limits_new_cards_without_withdrawing_the_current_card(
     assert_eq!(f.status("three").await["state"], "waiting_for_person");
     CLOCK.set(NOW + HOUR_MS);
     assert_eq!(f.file("four").await.unwrap()["state"], "waiting_for_person");
+}
+
+/// A person who said yes wasn't flooded with cards, whatever came of it. Three
+/// that nobody allowed are the limit.
+#[tokio::test]
+async fn backup_join_requests_that_a_person_allowed_do_not_count_for_the_limit() {
+    let f = Fixture::new();
+    f.seal("allowed").await;
+    for id in ["one", "two", "three"] {
+        assert_eq!(f.file(id).await.unwrap()["state"], "waiting_for_person");
+        f.double.cards.lock().unwrap().answer("deny", None, None);
+        f.tick().await;
+        assert_eq!(f.status(id).await["state"], "declined");
+    }
+    let refusal = f.file("four").await.unwrap_err();
+    assert_eq!(refusal.code, "too_many_requests");
+    let mut two = f.store.backup_join_offer("two").unwrap().unwrap();
+    for phase in [
+        Phase::Authorized,
+        Phase::Approving,
+        Phase::Approved,
+        Phase::Failed,
+    ] {
+        two.phase = phase;
+        save(&f.store, &two).unwrap();
+        let limit = f.store.backup_join_rate_start(PEER, NOW - HOUR_MS).unwrap();
+        assert_eq!(limit, None);
+    }
+    for phase in [Phase::Pending, Phase::TimedOut, Phase::Withdrawn] {
+        two.phase = phase;
+        save(&f.store, &two).unwrap();
+        let limit = f.store.backup_join_rate_start(PEER, NOW - HOUR_MS).unwrap();
+        assert_eq!(limit, Some(NOW));
+    }
 }
 
 #[tokio::test]

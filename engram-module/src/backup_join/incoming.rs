@@ -1,7 +1,7 @@
 use super::{
     ceremony::{check_request, is_permanent, ApprovalError, Ceremony},
     consent,
-    ports::{refusal, unavailable, LiveModules, Modules, Refusal},
+    ports::{refusal, unavailable, LiveModules, Modules, Refusal, RETRY_AFTER_MS},
     Computer, DAY_MS, REQUEST, RETENTION_MS, STATUS,
 };
 use crate::{
@@ -209,7 +209,7 @@ impl Incoming<'_> {
                 "too_many_requests",
                 "This computer has asked to join too often.",
             );
-            error.detail["retryAfterMs"] = json!(first.saturating_add(HOUR_MS).saturating_sub(now));
+            error.detail[RETRY_AFTER_MS] = json!(first.saturating_add(HOUR_MS).saturating_sub(now));
             return Err(error);
         }
         if let Some(mut older) = self
@@ -296,7 +296,7 @@ impl Incoming<'_> {
                     "too_many_requests",
                     "This computer has asked for the backup keys too often.",
                 );
-                error.detail["retryAfterMs"] = json!(wait);
+                error.detail[RETRY_AFTER_MS] = json!(wait);
                 return Err(error);
             }
             asked.insert(computer.id.clone(), now);

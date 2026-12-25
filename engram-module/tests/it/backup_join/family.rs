@@ -599,6 +599,67 @@ fn a_removed_computer_gets_back_with_the_button_on_the_real_local_worker() {
     });
 }
 
+/// Three cards in an hour that nobody allows are the limit. The next request
+/// waits, and the page says until when.
+#[test]
+fn a_computer_that_asked_too_often_waits_and_says_so_on_the_real_local_worker() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    with_family(|[mut a, mut b, _c], _| async move {
+        // This one is allowed, so it doesn't count.
+        join(&mut b, &mut a, "laptop").await;
+        remove(&mut a, &mut b).await;
+        b.overview_until(|view| view["setup"]["computers"][0]["state"] == "ready")
+            .await;
+        for key in ["first", "second", "third"] {
+            // The app names no computer. Right after a no, the call has to find
+            // Desk by itself.
+            let press = json!({"requestKey": key});
+            let (ty, started) = b.app("engram.backup_join", press).await;
+            assert_eq!(ty, FrameType::Response, "{key}: {started}");
+            b.overview_until(|view| view["setup"]["state"] == "waiting_for_person")
+                .await;
+            a.cards.lock().unwrap().answer("deny");
+            b.overview_until(|view| {
+                view["setup"]["reason"] == "declined" && view["setup"]["requestKey"] == key
+            })
+            .await;
+        }
+
+        let pressed = now_ms();
+        let press = json!({"requestKey": "fourth"});
+        assert_eq!(
+            b.app("engram.backup_join", press).await.0,
+            FrameType::Response
+        );
+        let too_often = |view: &Value| view["setup"]["reason"] == "asked_too_often";
+        let waiting = b.overview_until(too_often).await["setup"].clone();
+        assert_eq!(waiting["state"], "setting_up");
+        let retry_at = waiting["retryAtMs"].as_u64().unwrap();
+        assert!((pressed..=now_ms() + 3_600_000).contains(&retry_at));
+        let asked = b.asked.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        b.restart().await;
+        let after = b.overview_until(too_often).await["setup"].clone();
+        assert_eq!(after["retryAtMs"], retry_at);
+        assert_eq!(b.asked.load(Ordering::SeqCst), asked, "nobody was asked");
+
+        let (ty, _) = b
+            .app(
+                "engram.backup_enable_cancel",
+                json!({"requestKey": "fourth"}),
+            )
+            .await;
+        assert_eq!(ty, FrameType::Response);
+        let ended = b
+            .overview_until(|view| view["setup"]["reason"] == "cancelled")
+            .await;
+        assert_eq!(ended["setup"]["state"], "removed");
+        assert!(ended["setup"].get("retryAtMs").is_none(), "{ended}");
+    });
+}
+
 #[test]
 fn a_computer_that_lost_its_keys_gets_back_with_the_button_on_the_real_local_worker() {
     if support::run_as_ckdev_test() {

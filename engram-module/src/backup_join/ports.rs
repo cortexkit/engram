@@ -1,5 +1,5 @@
 use super::Computer;
-use crate::{hub_keys, EngramState};
+use crate::{backup_app::request_keys::Refusal as CallRefusal, hub_keys, EngramState};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, SubcConsumer};
@@ -12,6 +12,10 @@ pub(crate) type Refusal = (String, String);
 pub(super) fn refusal(code: &str, message: &str) -> Refusal {
     (code.into(), message.into())
 }
+
+const REFUSED: &str = "A module refused the backup join operation.";
+/// The detail of a refusal that says how long to wait before asking again.
+pub(crate) const RETRY_AFTER_MS: &str = "retryAfterMs";
 
 pub(super) fn unavailable() -> Refusal {
     refusal("unavailable", "Backup join is temporarily unavailable.")
@@ -164,19 +168,39 @@ impl<'a> LiveModules<'a> {
         method: &str,
         params: Value,
     ) -> Result<Value, Refusal> {
+        let called = self.call_with_detail(target, method, params).await;
+        called.map_err(|error| {
+            let message = error.detail["message"].as_str().unwrap_or(REFUSED).into();
+            (error.code, message)
+        })
+    }
+
+    /// The same with the time after which the module may be asked again, as
+    /// `retryAfterMs`, if its refusal names one.
+    pub(crate) async fn call_with_detail(
+        &self,
+        target: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, CallRefusal> {
         let body = serde_json::to_vec(&json!({"method": method, "params": params}))
             .map_err(|_| unavailable())?;
         let bytes = hub_keys::call(self.consumer().await?, target, body)
             .await
             .map_err(|error| match error {
-                // Read only the refusal code; upstream messages may include inputs.
-                CallError::Module(error) => (
-                    error.code,
-                    "A module refused the backup join operation.".into(),
-                ),
-                _ => unavailable(),
+                // Read only the refusal code and this number; upstream messages
+                // may include inputs.
+                CallError::Module(error) => {
+                    let mut refused = CallRefusal::new(error.code, REFUSED);
+                    let detail = error.detail.unwrap_or_default();
+                    if let Some(wait) = detail[RETRY_AFTER_MS].as_u64() {
+                        refused.detail[RETRY_AFTER_MS] = json!(wait);
+                    }
+                    refused
+                }
+                _ => unavailable().into(),
             })?;
-        serde_json::from_slice(&Zeroizing::new(bytes)).map_err(|_| unavailable())
+        serde_json::from_slice(&Zeroizing::new(bytes)).map_err(|_| unavailable().into())
     }
 }
 

@@ -25,6 +25,7 @@ pub(super) fn attempt() -> Attempt {
         fell_out: None,
         old_id: None,
         own_entry: false,
+        retry_at_ms: None,
     }
 }
 
@@ -186,6 +187,59 @@ fn backup_join_asks_every_five_seconds_as_long_as_the_card_is_open() {
     assert_eq!(attempt.poll(), Duration::from_secs(5));
     attempt.authorized = true;
     assert_eq!(attempt.poll(), Duration::from_secs(30));
+}
+
+#[test]
+fn backup_join_says_until_when_the_other_computer_takes_no_request() {
+    let mut attempt = attempt();
+    assert!(attempt.put_off(Some(600_000)));
+    assert_eq!(attempt.poll(), Duration::from_secs(30));
+    assert_eq!(
+        calls::reply(attempt.progress(Some(ASKED_TOO_OFTEN))),
+        json!({"setup":{"state":"setting_up", "reason":"asked_too_often",
+        "requestKey":"attempt", "retryAtMs":attempt.retry_at_ms}})
+    );
+    assert_eq!(
+        calls::reply(attempt.progress(Some(COMPUTER_AWAY))),
+        json!({"setup":{"state":"setting_up", "reason":"computer_away", "requestKey":"attempt"}})
+    );
+    assert!(attempt.put_off(Some(8_000)));
+    let next = attempt.poll();
+    assert!(
+        (6..=8).contains(&next.as_millis().div_ceil(1_000)),
+        "{next:?}"
+    );
+    // An answer without a time, and one that nobody can mean.
+    assert!(attempt.put_off(None));
+    assert!(attempt.pause().unwrap() <= Duration::from_secs(60));
+    assert!(attempt.put_off(Some(u64::MAX)));
+    assert!(attempt.pause().unwrap() <= Duration::from_secs(3_600));
+
+    attempt.retry_at_ms = Some(now_ms() - 1);
+    assert_eq!(attempt.poll(), Duration::from_secs(5));
+    // The clock was put back.
+    attempt.retry_at_ms = Some(now_ms() + 2 * HOUR_MS);
+    assert_eq!(attempt.pause(), None);
+
+    // Five minutes are left of the day that an attempt lasts.
+    attempt.started_ms = now_ms() - DAY_MS + 300_000;
+    assert!(attempt.put_off(Some(60_000)));
+    assert!(!attempt.put_off(Some(600_000)));
+}
+
+#[tokio::test]
+async fn backup_join_asks_nobody_while_the_other_computer_takes_no_request() {
+    for (wait, reason) in [(600_000, Some(ASKED_TOO_OFTEN)), (0, None)] {
+        let (_directory, state) = fixture();
+        let mut attempt = attempt();
+        attempt.retry_at_ms = Some(now_ms() + wait);
+        let ended = way_back_tests::step_after_restart(&state, &mut attempt).await;
+        assert!(ended.is_none());
+        let shown = state.backup_setup.snapshot();
+        assert!(shown.state == State::SettingUp);
+        // Without the pause it gets as far as asking for the list of computers.
+        assert_eq!(shown.reason, reason);
+    }
 }
 
 #[tokio::test]
