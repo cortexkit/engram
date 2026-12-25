@@ -395,6 +395,51 @@
       }
     }
   },
+  "overview_setting_up_cloud_proxy_refused": {
+    "frame": "response",
+    "method": "backup.overview",
+    "reply": {
+      "result": {
+        "sentence": "Backup is off on this computer.",
+        "setup": {
+          "reason": "cloud_proxy_refused",
+          "requestKey": "approved-request",
+          "state": "setting_up"
+        },
+        "state": "off"
+      }
+    }
+  },
+  "overview_setting_up_cloud_proxy_sign_in": {
+    "frame": "response",
+    "method": "backup.overview",
+    "reply": {
+      "result": {
+        "sentence": "Backup is off on this computer.",
+        "setup": {
+          "reason": "cloud_proxy_sign_in",
+          "requestKey": "approved-request",
+          "state": "setting_up"
+        },
+        "state": "off"
+      }
+    }
+  },
+  "overview_setting_up_cloud_proxy_unreachable": {
+    "frame": "response",
+    "method": "backup.overview",
+    "reply": {
+      "result": {
+        "sentence": "Backup is off on this computer.",
+        "setup": {
+          "reason": "cloud_proxy_unreachable",
+          "requestKey": "approved-request",
+          "state": "setting_up"
+        },
+        "state": "off"
+      }
+    }
+  },
   "overview_setting_up_vault_unavailable": {
     "frame": "response",
     "method": "backup.overview",

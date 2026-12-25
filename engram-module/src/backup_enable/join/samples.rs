@@ -175,6 +175,26 @@ async fn backup_join_app_samples_match_management_frames() {
         "overview_setting_up_vault_unavailable",
         app.send(OVERVIEW, json!({})).await,
     );
+    for (fault, sample) in [
+        (
+            ProxyFault::Unreachable,
+            "overview_setting_up_cloud_proxy_unreachable",
+        ),
+        (
+            ProxyFault::Refused,
+            "overview_setting_up_cloud_proxy_refused",
+        ),
+        (
+            ProxyFault::SignIn,
+            "overview_setting_up_cloud_proxy_sign_in",
+        ),
+    ] {
+        let failure = ("cloud_unreachable".into(), fault.mark("no tunnel"));
+        app.state
+            .backup_setup
+            .transition(attempt.progress(waiting_on(&failure)));
+        replies.insert(sample, app.send(OVERVIEW, json!({})).await);
+    }
     for (reason, sample) in [
         ("declined", "overview_declined"),
         ("timed_out", "overview_timed_out"),

@@ -16,6 +16,7 @@ use crate::{
         account_gone::{ceremony_pending, ACCOUNT_EXISTS},
         key_refresh::HISTORY_MISMATCH,
     },
+    https::{proxy_fault_behind, ProxyFault},
     EngramState,
 };
 use engram_store::{BackupRequestPending, BackupRequestUpdate};
@@ -701,10 +702,10 @@ async fn step(
     if attempt.authorized {
         // The new keys may still have to replace the old ones.
         let resumed = jobs::blocking(state, |state| state.resume_replacement()).await?;
-        if let Err((code, _)) = resumed {
+        if let Err(failure) = resumed {
             state
                 .backup_setup
-                .transition(attempt.progress(waiting_on_vault(&code)));
+                .transition(attempt.progress(waiting_on(&failure)));
             return Ok(None);
         }
     }
@@ -730,10 +731,10 @@ async fn step(
             Err((code, _)) if code == "keys_missing" && calls::way_back(state).is_some() => {
                 return Ok(Some(needs_approval("interrupted")))
             }
-            Err((code, _)) => {
+            Err(failure) => {
                 state
                     .backup_setup
-                    .transition(attempt.progress(waiting_on_vault(&code)));
+                    .transition(attempt.progress(waiting_on(&failure)));
                 return Ok(None);
             }
         };
@@ -835,11 +836,11 @@ async fn step(
                 }
             }
         }
-        if let Err((code, _)) = jobs::blocking(state, |state| state.make_room_for_a_join()).await? {
-            return Ok(if code == ACCOUNT_EXISTS {
+        if let Err(failure) = jobs::blocking(state, |state| state.make_room_for_a_join()).await? {
+            return Ok(if failure.0 == ACCOUNT_EXISTS {
                 Some(needs_approval("interrupted"))
             } else {
-                keep_waiting(state, attempt, waiting_on_vault(&code))
+                keep_waiting(state, attempt, waiting_on(&failure))
             });
         }
         let account = attempt
@@ -863,7 +864,7 @@ async fn step(
             {
                 return Ok(Some(needs_approval("internal")));
             }
-            Err((code, _)) => return Ok(keep_waiting(state, attempt, waiting_on_vault(&code))),
+            Err(failure) => return Ok(keep_waiting(state, attempt, waiting_on(&failure))),
         };
         let request = wire["requestDigest"].as_str().ok_or_else(internal)?;
         if attempt.request.as_deref() != Some(request) {
@@ -972,10 +973,13 @@ fn keep_waiting(
     None
 }
 
-/// The vault of this computer is what a failed local step waits for, for
-/// example because it is locked.
-pub(super) fn waiting_on_vault(code: &str) -> Option<&'static str> {
-    (code == "keys_unavailable").then_some(VAULT_UNAVAILABLE)
+/// What a failed step of this computer waits for, if a person can help with it:
+/// its vault, for example because it is locked, or the proxy in its settings.
+pub(super) fn waiting_on((code, detail): &(String, String)) -> Option<&'static str> {
+    if code == "keys_unavailable" {
+        return Some(VAULT_UNAVAILABLE);
+    }
+    proxy_fault_behind(code, detail).map(ProxyFault::code)
 }
 
 /// Install the keys from the other computer's answer. `None` means to try
@@ -1013,10 +1017,10 @@ async fn install_keys(
         {
             Ok(Some(needs_approval("internal")))
         }
-        Err((code, _)) => {
+        Err(failure) => {
             state
                 .backup_setup
-                .transition(attempt.progress(waiting_on_vault(&code)));
+                .transition(attempt.progress(waiting_on(&failure)));
             Ok(None)
         }
     }

@@ -232,10 +232,10 @@ pub(super) async fn step(
         Err((code, _)) if code == crate::enrollment::key_refresh::HISTORY_MISMATCH => {
             Some(join::needs_approval(join::COMPUTERS_DISAGREE))
         }
-        Err((code, _)) => {
+        Err(failure) => {
             state
                 .backup_setup
-                .transition(attempt.progress(join::waiting_on_vault(&code)));
+                .transition(attempt.progress(join::waiting_on(&failure)));
             None
         }
     })

@@ -249,9 +249,12 @@ shows `setting_up`, then `waiting_for_person` with `waitingFor: {name}` and
 are installed. As long as the card is open, this computer asks for the answer
 every five seconds. While it is `setting_up`, setup may carry the reason it is
 waiting: `computer_away` for the other computer, `vault_unavailable` for this
-computer's vault, for example because it is locked, or `asked_too_often`,
+computer's vault, for example because it is locked, `cloud_proxy_unreachable`,
+`cloud_proxy_refused` or `cloud_proxy_sign_in` for the proxy in this computer's
+network settings (as in `failed` when backup is turned on), or `asked_too_often`,
 because the other computer takes only three requests per hour that nobody
-allows. That one comes with `retryAtMs`, the time (Unix milliseconds) at which
+allows. The proxy can be in the way before the other computer is asked, if an old
+setup has to make room first, and after the approval. `asked_too_often` comes with `retryAtMs`, the time (Unix milliseconds) at which
 this computer asks again. It asks nobody before that. Setup goes on by itself
 when the wait is over, and can be cancelled meanwhile. On success setup becomes
 `on`. Otherwise it returns to `needs_approval` with a reason: `declined`,

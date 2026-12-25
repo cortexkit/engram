@@ -52,7 +52,7 @@ fn device(app: &Route) -> [u8; 16] {
 
 /// The cloud says that the account doesn't exist. A read about the account that
 /// the person is signed in to now is on its way, and never answers.
-async fn gone() -> (tempfile::TempDir, Route) {
+pub(super) async fn gone() -> (tempfile::TempDir, Route) {
     let (directory, app) = enrolled().await;
     let refusal = CloudError::Rejected(403, r#"{"code":"account_deleted"}"#.into());
     app.state.membership.observe(device(&app), Some(&refusal));

@@ -566,72 +566,155 @@ async fn backup_join_computer_discovery_obeys_connected_devices_and_only_shows_l
     }
 }
 
-#[tokio::test]
-async fn backup_join_names_a_locked_vault_while_it_waits_and_finishes_once_it_opens() {
-    use crate::{
-        enrollment::tests::test_cloud::TestCloud, keystore::vault::VaultError,
-        test_support::enrolled_local_state,
-    };
-    use engram_core::{control, enrollment::EnrollmentRequest, jwt::b64url_decode};
+/// A join whose answer has arrived, with the cloud and the answer's blobs. Its keys
+/// aren't installed yet.
+struct Answered {
+    _directory: tempfile::TempDir,
+    approver_path: std::path::PathBuf,
+    state: Arc<EngramState>,
+    cloud: crate::enrollment::tests::test_cloud::TestCloud,
+    attempt: Attempt,
+    blobs: Value,
+}
 
-    let slot = crate::test_support::kdf();
-    let (approver_path, approver, account) = enrolled_local_state();
-    drop(slot);
-    let (_directory, state) = fixture();
-    let requested = jobs::blocking(&state, move |state| {
-        state.enroll_request(&json!({"accountId":crate::hex16(&account)}))
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    let wire = b64url_decode(requested["requestBlob"].as_str().unwrap()).unwrap();
-    let genesis = approver.enrollment().unwrap().genesis_wire.clone();
-    let cloud = TestCloud::start(
-        vec![control::record_from_bytes(&genesis).unwrap()],
-        Some(
-            EnrollmentRequest::decode(&wire)
-                .unwrap()
-                .initiator_signing_public,
-        ),
-    );
-    state.settings.test_cloud_url(&cloud.url);
-    let url = cloud.url.clone();
-    let blobs = tokio::task::spawn_blocking(move || {
-        let challenge = approver.enroll_challenge(&requested).unwrap();
-        let mut reply = approver
-            .enroll_approve(&json!({
-                "challengeId":challenge["challengeId"], "confirm":true, "workerUrl":url,
-            }))
-            .unwrap();
-        json!({"challengeBlob":challenge["challengeBlob"], "approveBlob":reply["approveBlob"].take()})
-    })
-    .await
-    .unwrap();
+impl Drop for Answered {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.approver_path);
+    }
+}
 
-    let attempt = Attempt {
-        account: Some(account),
-        authorized: true,
-        collecting_keys: true,
-        ..attempt()
-    };
-    assert!(state.backup_setup.begin_join(&attempt.key, false).is_ok());
-    let vault = state.keystore.as_ref().unwrap().test_vault();
-    vault.state().refuse_all = Some(VaultError::Unavailable("locked".into()));
-    assert!(install_keys(&state, &attempt, blobs.clone())
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(
-        json!(state.backup_setup.snapshot()),
-        json!({"state":"setting_up", "reason":"vault_unavailable", "requestKey":"attempt"})
-    );
-    vault.state().refuse_all = None;
-    let setup = install_keys(&state, &attempt, blobs)
+impl Answered {
+    async fn new() -> Self {
+        use crate::{enrollment::tests::test_cloud::TestCloud, test_support::enrolled_local_state};
+        use engram_core::{control, enrollment::EnrollmentRequest, jwt::b64url_decode};
+
+        let slot = crate::test_support::kdf();
+        let (approver_path, approver, account) = enrolled_local_state();
+        drop(slot);
+        let (directory, state) = fixture();
+        let requested = jobs::blocking(&state, move |state| {
+            state.enroll_request(&json!({"accountId":crate::hex16(&account)}))
+        })
         .await
         .unwrap()
         .unwrap();
-    assert!(setup.state == State::On);
-    let _ = std::fs::remove_dir_all(approver_path);
+        let wire = b64url_decode(requested["requestBlob"].as_str().unwrap()).unwrap();
+        let genesis = approver.enrollment().unwrap().genesis_wire.clone();
+        let cloud = TestCloud::start(
+            vec![control::record_from_bytes(&genesis).unwrap()],
+            Some(
+                EnrollmentRequest::decode(&wire)
+                    .unwrap()
+                    .initiator_signing_public,
+            ),
+        );
+        state.settings.test_cloud_url(&cloud.url);
+        let url = cloud.url.clone();
+        let blobs = tokio::task::spawn_blocking(move || {
+            let challenge = approver.enroll_challenge(&requested).unwrap();
+            let mut reply = approver
+                .enroll_approve(&json!({
+                    "challengeId":challenge["challengeId"], "confirm":true, "workerUrl":url,
+                }))
+                .unwrap();
+            json!({"challengeBlob":challenge["challengeBlob"], "approveBlob":reply["approveBlob"].take()})
+        })
+        .await
+        .unwrap();
+        let attempt = Attempt {
+            account: Some(account),
+            authorized: true,
+            collecting_keys: true,
+            ..attempt()
+        };
+        assert!(state.backup_setup.begin_join(&attempt.key, false).is_ok());
+        Self {
+            _directory: directory,
+            approver_path,
+            state,
+            cloud,
+            attempt,
+            blobs,
+        }
+    }
+
+    /// Try to install the keys. A try that fails says why on the page.
+    async fn install(&self) -> Option<Setup> {
+        install_keys(&self.state, &self.attempt, self.blobs.clone())
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn backup_join_names_a_locked_vault_while_it_waits_and_finishes_once_it_opens() {
+    let join = Answered::new().await;
+    let vault = join.state.keystore.as_ref().unwrap().test_vault();
+    vault.state().refuse_all = Some(crate::keystore::vault::VaultError::Unavailable(
+        "locked".into(),
+    ));
+    assert!(join.install().await.is_none());
+    assert_eq!(
+        json!(join.state.backup_setup.snapshot()),
+        json!({"state":"setting_up", "reason":"vault_unavailable", "requestKey":"attempt"})
+    );
+    vault.state().refuse_all = None;
+    assert!(join.install().await.unwrap().state == State::On);
+}
+
+#[test]
+fn backup_join_names_the_proxy_while_it_waits() {
+    use crate::https::test_proxy::{refusing_proxy, run_child, server, EXPECTED_CODE};
+    for (status, code) in [
+        ("403 Forbidden", "cloud_proxy_refused"),
+        ("407 Proxy Authentication Required", "cloud_proxy_sign_in"),
+    ] {
+        let (server, proxy) = (server(), refusing_proxy(status));
+        run_child(
+            "backup_enable::join::tests::joins_behind_a_proxy",
+            server.address,
+            &[
+                ("HTTPS_PROXY", &proxy.proxy_url("http")),
+                ("HOME", "/tmp"),
+                (EXPECTED_CODE, code),
+            ],
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "runs in a child process with a proxy"]
+async fn joins_behind_a_proxy() {
+    use crate::https::test_proxy::{server_url, EXPECTED_CODE};
+    let code = std::env::var(EXPECTED_CODE).unwrap();
+
+    // Before the other computer is asked, the cloud has to say once more that the
+    // account of the old setup is gone.
+    let (_directory, app) = account_gone_tests::gone().await;
+    app.state.settings.test_cloud_url(&server_url());
+    let failure = jobs::blocking(&app.state, |state| state.make_room_for_a_join())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(waiting_on(&failure), Some(code.as_str()), "{failure:?}");
+
+    // The answer has arrived, and the keys are checked against the cloud.
+    let join = Answered::new().await;
+    join.state.settings.test_cloud_url(&server_url());
+    assert!(join.install().await.is_none());
+    assert_eq!(
+        json!(join.state.backup_setup.snapshot()),
+        json!({"state":"setting_up", "reason":code, "requestKey":"attempt"})
+    );
+    // An ordinary outage has no reason that a person could help with.
+    join.state
+        .settings
+        .test_cloud_url(crate::test_support::UNREACHABLE_WORKER_URL);
+    assert!(join.install().await.is_none());
+    assert_eq!(join.state.backup_setup.snapshot().reason, None);
+
+    join.state.settings.test_cloud_url(&join.cloud.url);
+    assert!(join.install().await.unwrap().state == State::On);
 }
 
 #[tokio::test]
