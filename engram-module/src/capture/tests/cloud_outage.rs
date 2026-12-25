@@ -145,6 +145,21 @@ fn after_offline_runs_the_next_backup_comes_at_its_usual_time() {
     let (_, health, _) = f.state.health_report();
     assert!(!health.contains("capture failures"), "{health}");
 
+    // The outage before it doesn't excuse a failure on this computer.
+    let unreadable = json!({
+        "descriptorPath": f.home.join("missing-catalog.json"),
+        "sourceRoot": f.home,
+        "captureOnly": true,
+    });
+    let environment = capture_environment_token(&f.state, &unreadable);
+    let scheduler = engram_store::CaptureCaller::Scheduler;
+    let failure = f
+        .state
+        .backup_run(&unreadable, scheduler, environment)
+        .unwrap_err();
+    assert_eq!(failure.0, "capture_failed");
+    assert_eq!(f.streak(), 1);
+
     f.proxy.set_fault(None);
     f.tick();
     assert_eq!(f.waiting(), 0, "{:?}", f.attempt());
@@ -205,17 +220,13 @@ const STEPS: [(&str, &str); 9] = [
 fn an_outage_at_any_step_leaves_the_count_as_it_was_and_a_refusal_adds_to_it() {
     let _guards = serial();
     let Some(f) = Fixture::new(0xb3) else { return };
-    for (method, part) in STEPS {
-        for (fault, streak) in [
-            (ProxyFault::DropRequest, 2),
-            (ProxyFault::Status(503), 2),
-            (ProxyFault::Status(400), 3),
-        ] {
+    // Each run takes seconds, so the steps take turns with the two kinds of outage.
+    let outages = [ProxyFault::DropRequest, ProxyFault::Status(503)];
+    for ((method, part), outage) in STEPS.into_iter().zip(outages.into_iter().cycle()) {
+        for (fault, streak) in [(outage, 2), (ProxyFault::Status(400), 3)] {
             let refused_sign_in = part == "/auth" && fault == ProxyFault::Status(400);
-            if refused_sign_in {
-                // Such a backup only stays here, without an attempt to upload it.
-                continue;
-            }
+            // Such a backup works and stays here, without an attempt to upload it.
+            let streak = if refused_sign_in { 0 } else { streak };
             let environment = capture_environment_token(&f.state, &f.params);
             for _ in 0..2 {
                 f.store()

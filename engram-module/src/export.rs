@@ -1234,6 +1234,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_recovery_copy_without_an_answer_from_the_cloud_is_unavailable() {
+        let lost = cloud::CloudError::Unanswered("reset".into());
+        assert!(wrapper_cloud_unavailable(&lost));
+        let gone = cloud::CloudError::Rejected(404, "gone".into());
+        assert!(!wrapper_cloud_unavailable(&gone));
+    }
+
+    #[test]
     fn manifest_sha256_uses_the_standard_digest() {
         assert_eq!(
             hex(&sha256(b"abc")),

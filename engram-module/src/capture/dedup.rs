@@ -621,6 +621,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_base_without_an_answer_from_the_cloud_is_unread_and_not_damaged() {
+        let lost = cloud::CloudError::Unanswered("reset".into());
+        assert!(read_unavailable(&lost));
+        assert!(!read_unavailable(&cloud::CloudError::CasNotLanded));
+    }
+
+    #[test]
     fn rebuild_only_looks_up_missing_lengths_once_per_object() {
         use engram_core::dedup::{DedupMap, MapRow, MemberRow};
 

@@ -1992,6 +1992,15 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
+    #[test]
+    fn a_request_without_an_answer_is_no_refusal() {
+        let lost = crate::cloud::CloudError::Unanswered("reset".into());
+        assert_eq!(
+            cloud_transport_error(lost),
+            TransportError::Unavailable("reset".into())
+        );
+    }
+
     struct RecordingTransport {
         store: Arc<Mutex<Vec<String>>>,
         holder: [u8; 16],

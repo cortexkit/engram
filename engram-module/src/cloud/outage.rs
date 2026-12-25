@@ -27,7 +27,9 @@ impl CloudError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud::classify_publish_refusal;
+    use crate::cloud::{
+        classify_publish_refusal, fenced_write_bounded, settle_by_readback, AttemptError, Landing,
+    };
 
     #[test]
     fn only_a_missing_verdict_is_an_outage() {
@@ -67,5 +69,27 @@ mod tests {
         ] {
             assert!(!error.is_outage(), "{error:?}");
         }
+    }
+
+    #[test]
+    fn a_write_and_the_look_at_its_effect_are_an_outage_only_if_neither_got_a_verdict() {
+        let lost_write = |look: fn() -> Result<Landing, CloudError>| {
+            let write = || Err::<(), _>(AttemptError::Transport("reset".into()));
+            let error = fenced_write_bounded("a write", 1, write, look).unwrap_err();
+            error.is_outage()
+        };
+        assert!(lost_write(|| Ok(Landing::NotLanded)));
+        assert!(lost_write(|| Err(CloudError::Unanswered("reset".into()))));
+        assert!(!lost_write(|| Err(CloudError::Rejected(403, "no".into()))));
+
+        let both_failed = |write, look| {
+            let failed = |status| Err::<(), _>(CloudError::Rejected(status, "failed".into()));
+            settle_by_readback("a write", "a look", failed(write), failed(look), |()| false)
+                .unwrap_err()
+                .is_outage()
+        };
+        assert!(both_failed(503, 503));
+        assert!(!both_failed(400, 503));
+        assert!(!both_failed(503, 400));
     }
 }
