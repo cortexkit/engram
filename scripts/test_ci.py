@@ -54,17 +54,26 @@ class CiTests(unittest.TestCase):
         self.assertIn('"$SUITE" full', json.dumps(full).replace('\\"', '"'))
 
     def test_matrix_has_every_part_once_for_each_split_suite(self):
-        rows = workflow("ci.yml")["jobs"]["tests"]["strategy"]["matrix"]["include"]
-        for suite in {row["suite"] for row in rows}:
-            with self.subTest(suite=suite):
-                jobs = [row for row in rows if row["suite"] == suite]
-                if suite in ("module-unit", "module-it", "module-targets"):
-                    self.assertGreater(len(jobs), 1)
-                    self.assertCountEqual([row["part"] for row in jobs],
-                                          [f"{i}/{len(jobs)}" for i in range(1, len(jobs) + 1)])
-                else:
-                    self.assertEqual(len(jobs), 1)
-                    self.assertNotIn("part", jobs[0])
+        for filename in ("ci.yml", "macos-15.yml"):
+            rows = workflow(filename)["jobs"]["tests"]["strategy"]["matrix"]["include"]
+            for suite in {row["suite"] for row in rows}:
+                with self.subTest(filename=filename, suite=suite):
+                    jobs = [row for row in rows if row["suite"] == suite]
+                    if suite in ("module-unit", "module-it", "module-targets"):
+                        self.assertGreater(len(jobs), 1)
+                        self.assertCountEqual([row["part"] for row in jobs],
+                                              [f"{i}/{len(jobs)}" for i in range(1, len(jobs) + 1)])
+                    else:
+                        self.assertEqual(len(jobs), 1)
+                        self.assertNotIn("part", jobs[0])
+
+    def test_the_oldest_macos_runs_the_parts_that_run_on_a_mac(self):
+        mac = workflow("macos-15.yml")
+        self.assertEqual(set(mac.get(True, mac.get("on"))), {"schedule", "workflow_dispatch"})
+        job = mac["jobs"]["tests"]
+        self.assertEqual(job["runs-on"], "macos-15")
+        self.assertEqual({row["suite"] for row in job["strategy"]["matrix"]["include"]},
+                         {"core", "store", "module-unit", "module-it"})
 
     def test_every_build_job_has_rust_cache_and_runtime_has_npm_cache(self):
         for filename in ("ci.yml", "full-tests.yml"):

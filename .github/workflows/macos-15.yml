@@ -1,0 +1,49 @@
+name: Tests on macOS 15 (non-gating)
+
+# Most people run engram on a Mac, and this is the oldest macOS we support. Linux
+# doesn't show what differs there, such as linked system folders and sockets.
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: macos-15-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  ENGRAM_ALLOW_WORKER_RUNTIME_SKIP: '0'
+
+jobs:
+  tests:
+    name: ${{ matrix.suite }} ${{ matrix.part }}
+    runs-on: macos-15
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {suite: core, runtime: 'false'}
+          - {suite: store, runtime: 'false'}
+          - {suite: module-unit, part: 1/4, runtime: 'true'}
+          - {suite: module-unit, part: 2/4, runtime: 'true'}
+          - {suite: module-unit, part: 3/4, runtime: 'true'}
+          - {suite: module-unit, part: 4/4, runtime: 'true'}
+          - {suite: module-it, part: 1/4, runtime: 'true'}
+          - {suite: module-it, part: 2/4, runtime: 'true'}
+          - {suite: module-it, part: 3/4, runtime: 'true'}
+          - {suite: module-it, part: 4/4, runtime: 'true'}
+    defaults:
+      run:
+        working-directory: engram
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: engram
+      - uses: ./engram/.github/actions/setup-ci
+        with:
+          cache-key: macos-15-${{ matrix.suite }}
+          runtime: ${{ matrix.runtime }}
+      - name: Tests
+        run: bash scripts/ci-tests.sh ${{ matrix.suite }} fast ${{ matrix.part }}

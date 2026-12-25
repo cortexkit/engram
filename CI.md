@@ -63,6 +63,10 @@ The full-test workflow uses a different concurrency group from CI and cannot
 cancel CI. A failed full-test run stays red and observable but is not a
 train/deploy prerequisite.
 
+`macos-15.yml` runs the tests of the program itself (core, store, module) every
+night on macOS 15, the oldest macOS we support. It doesn't gate anything either.
+Before a release, look at its last run.
+
 ## macOS release archives
 
 `ck-engram-darwin-arm64.zip` contains `CortexKit.app` (`io.cortexkit.projects`),
