@@ -39,6 +39,10 @@ TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 STORE = "store.db"
 # The documentation site needs the page that matches the installed version.
 PAGE = "module-engram.md"
+MANIFEST = "release-manifest.json"
+# What a release carries beside the archives.
+PUBLISHED_BESIDE = {PAGE, f"{PAGE}.sha256", MANIFEST}
+WORKFLOW = ".github/workflows/release.yml"
 
 
 def archive_path(directory, target):
@@ -309,19 +313,22 @@ def store_schema(directory, targets):
     return int(schema)
 
 
-def assemble(args):
-    validate_revision(args.revision)
-    floor = core_floor(args.dry_run)
-    if args.without and not args.dry_run:
-        raise ValueError("--without is only for a rehearsal: a release needs every archive")
-    targets = [target for target in TARGETS if target not in args.without]
-    archives = [archive_path(args.directory, target) for target in targets]
-    files = {path.name for path in archives} | {f"{path.name}.sha256" for path in archives}
-    actual = {path.name for path in args.directory.iterdir()}
-    if actual != files:
-        raise ValueError(f"wrong asset inventory: missing {sorted(files - actual)}; unexpected {sorted(actual - files)}")
-    args.output.mkdir(parents=True)
-    for target, path in zip(targets, archives):
+def check_inventory(directory, expected):
+    actual = {path.name for path in directory.iterdir()}
+    if actual != expected:
+        raise ValueError(f"wrong inventory: missing {sorted(expected - actual)}; unexpected {sorted(actual - expected)}")
+
+
+def archive_files(targets):
+    names = {archive_path(Path(), target).name for target in targets}
+    return names | {f"{name}.sha256" for name in names}
+
+
+def check_archives(directory, targets):
+    """Return each target's archive and checksum file after checking both."""
+    checked = []
+    for target in targets:
+        path = archive_path(directory, target)
         sidecar = path.with_suffix(".zip.sha256")
         if sidecar.read_bytes() != checksum(path):
             raise ValueError(f"{sidecar.name}: checksum does not match the ZIP")
@@ -329,24 +336,90 @@ def assemble(args):
             archive_member(archive, target)
             if archive.testzip() is not None:
                 raise ValueError(f"{path.name}: ZIP integrity check failed")
-        shutil.copyfile(path, args.output / path.name)
-        shutil.copyfile(sidecar, args.output / sidecar.name)
-    attach_page(args.page, args.output)
+        checked += [path, sidecar]
+    return checked
 
+
+def release_manifest(directory, targets, revision, floor):
+    """What CortexKit's installer reads before it installs this release."""
     manifest: dict[str, object] = {
-        "binaries": {BINARY: {"reports": reported_commit(args.revision)}},
-        "stores": {STORE: store_schema(args.directory, targets)},
+        "binaries": {BINARY: {"reports": reported_commit(revision)}},
+        "stores": {STORE: store_schema(directory, targets)},
     }
     if floor is not None:
         manifest["requires_core"] = floor
-    (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    expected = files | {PAGE, f"{PAGE}.sha256", "release-manifest.json"}
-    prepared = {path.name for path in args.output.iterdir()}
-    if prepared != expected:
-        raise ValueError(f"wrong release inventory: missing {sorted(expected - prepared)}; unexpected {sorted(prepared - expected)}")
-    print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(prepared)} files in {args.output}")
+    return json.dumps(manifest, indent=2) + "\n"
+
+
+def assemble(args):
+    validate_revision(args.revision)
+    floor = core_floor(args.dry_run)
+    if args.without and not args.dry_run:
+        raise ValueError("--without is only for a rehearsal: a release needs every archive")
+    targets = [target for target in TARGETS if target not in args.without]
+    check_inventory(args.directory, archive_files(targets))
+    checked = check_archives(args.directory, targets)
+    manifest = release_manifest(args.directory, targets, args.revision, floor)
+    args.output.mkdir(parents=True)
+    for path in checked:
+        shutil.copyfile(path, args.output / path.name)
+    attach_page(args.page, args.output)
+    (args.output / MANIFEST).write_text(manifest, encoding="utf-8")
+    check_inventory(args.output, archive_files(targets) | PUBLISHED_BESIDE)
+    print(f"Verified {len(targets)} ZIPs and sidecars; prepared the release in {args.output}")
     if args.without:
         print(f"REHEARSAL: built without {', '.join(args.without)}")
+
+
+def check_release(args):
+    """Check that a finished folder holds this commit's release and nothing else."""
+    validate_revision(args.revision)
+    check_inventory(args.directory, archive_files(TARGETS) | PUBLISHED_BESIDE)
+    checked = check_archives(args.directory, TARGETS)
+    page = args.directory / PAGE
+    if page.read_bytes() != args.page.read_bytes():
+        raise ValueError(f"{PAGE}: differs from {args.page} at {args.revision}")
+    if (args.directory / f"{PAGE}.sha256").read_bytes() != checksum(page):
+        raise ValueError(f"{PAGE}.sha256: checksum does not match the page")
+    manifest = args.directory / MANIFEST
+    expected = release_manifest(args.directory, TARGETS, args.revision, core_floor(dry_run=False))
+    if manifest.read_text(encoding="utf-8") != expected:
+        raise ValueError(f"{MANIFEST}: isn't the manifest of {args.revision}")
+    for path in [manifest, *checked[::2]]:
+        print(checksum(path).decode("ascii"), end="")
+
+
+def github(path):
+    return json.loads(subprocess.run(["gh", "api", path], check=True, stdout=subprocess.PIPE).stdout)
+
+
+def tested_run(args):
+    """Print the id of the one run that made this commit's packages.
+
+    People install and test the packages of a run that was started by hand, and a
+    tag publishes exactly those. With two such runs nobody could tell which files
+    were tested, so that stops the release.
+    """
+    validate_revision(args.revision)
+    repository = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions"
+    artifacts = github(f"{repository}/artifacts?name=release-assets&per_page=100")["artifacts"]
+    ids = {
+        artifact["workflow_run"]["id"]
+        for artifact in artifacts
+        if not artifact["expired"] and artifact["workflow_run"]["head_sha"] == args.revision
+    }
+    runs = []
+    for run_id in sorted(ids):
+        run = github(f"{repository}/runs/{run_id}")
+        kind = (run["event"], run["conclusion"], run["path"].partition("@")[0])
+        if kind == ("workflow_dispatch", "success", WORKFLOW):
+            runs.append(run_id)
+    if not runs:
+        raise ValueError(f"no finished run made packages from {args.revision}; "
+                         "start this workflow by hand and test its files first")
+    if len(runs) > 1:
+        raise ValueError(f"runs {runs} all made packages from {args.revision}; delete those whose files weren't tested")
+    print(runs[0])
 
 
 def attach_page(source, output):
@@ -385,6 +458,12 @@ def main():
     assembly.add_argument("--without", action="append", default=[], choices=TARGETS,
                           help="rehearse without this target's archive (needs --dry-run)")
     commands.add_parser("check-floor")
+    finished = commands.add_parser("check-release", help="check a finished release folder against a commit")
+    finished.add_argument("directory", type=Path)
+    finished.add_argument("revision")
+    finished.add_argument("--page", type=Path, required=True)
+    tested = commands.add_parser("tested-run", help="print the workflow run whose packages a tag publishes")
+    tested.add_argument("revision")
     args = parser.parse_args()
     try:
         if args.command == "check-binary":
@@ -401,7 +480,11 @@ def main():
             assemble(args)
         elif args.command == "check-floor":
             print(f"requires_core: {core_floor(dry_run=False)}")
-    except (BadZipFile, OSError, ValueError, subprocess.SubprocessError) as error:
+        elif args.command == "check-release":
+            check_release(args)
+        elif args.command == "tested-run":
+            tested_run(args)
+    except (BadZipFile, KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"release assets: {error}\n")
 
 

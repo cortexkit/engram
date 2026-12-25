@@ -19,7 +19,7 @@ def workflow(name):
 
 
 class CiTests(unittest.TestCase):
-    def test_manual_release_notarizes_and_cleans_up_without_publishing(self):
+    def test_the_package_build_notarizes_and_cleans_up(self):
         release = workflow("release.yml")
         self.assertIn("workflow_dispatch", release.get(True, release.get("on")))
         jobs = release["jobs"]
@@ -32,7 +32,6 @@ class CiTests(unittest.TestCase):
         cleanup = next(step for step in steps if step.get("name") == "Remove signing credentials")
         self.assertEqual(cleanup["if"], "always() && runner.os == 'macOS'")
         self.assertGreater(steps.index(cleanup), steps.index(app))
-        self.assertEqual(jobs["publish"]["if"], "github.event_name == 'push' && github.ref_type == 'tag'")
 
     def test_release_uploads_only_the_archive_and_checksum_for_each_target(self):
         steps = workflow("release.yml")["jobs"]["build"]["steps"]

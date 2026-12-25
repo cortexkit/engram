@@ -1,15 +1,18 @@
 # Engram
 
 > [!WARNING]
-> **Alpha.** Engram is in early development and is not yet released for general use.
-> Breaking changes will happen between versions, including changes to its settings,
-> stored data and interfaces. Pin an exact version if you depend on it.
+> **Alpha.** Backup and Restore is part of the CortexKit alpha, which is open to
+> everybody. It works, but expect rough edges and changes between versions.
 
 Engram is the encrypted backup module for CortexKit. A local daemon module
 (`ck-engram`) captures the data other CortexKit modules declare, encrypts every
 object on the computer before it leaves, and publishes nightly backups to a
 cloud service that never holds the keys. It also stores Fonsos' session
 streams, so a Fonso can be moved from one computer to another.
+
+**Install:** it comes with CortexKit. On macOS and Linux:
+`curl -fsSL https://cortexkit.io/install | bash`. On Windows, in PowerShell:
+`irm https://cortexkit.io/install/win | iex`.
 
 Where to read next:
 
@@ -40,8 +43,12 @@ a runtime; `ck-engram.exe`'s import tables show what the final link requires.
 
 ## Releases
 
-Pushing a tag `v<version>` runs `.github/workflows/release.yml`, which builds one
-archive for each of darwin-arm64, linux-x64, linux-arm64, windows-x64 and
+A version is built once. Starting `.github/workflows/release.yml` by hand on a
+commit makes its packages and publishes nothing, so that people can install and
+test them. Pushing the tag `v<version>` on the same commit builds nothing and
+publishes exactly those files.
+
+The packages are one archive for each of darwin-arm64, linux-x64, linux-arm64, windows-x64 and
 windows-arm64. Each `ck-engram-<target>.zip` holds the program and
 `THIRD-PARTY-NOTICES.md`, our own license and the license texts of everything in it. The release
 also carries a `.sha256` file per archive, the module page and
@@ -65,12 +72,16 @@ A tag is published only when all of this holds:
   build machine, and passes its system's check: at most glibc 2.28 on Linux, no
   Visual C++ runtime imports on Windows, a notarized Developer ID signature with
   the hardened runtime on macOS.
-- The files downloaded back from the draft release equal the ones that were built.
+- Exactly one successful run by hand made packages from this commit. With two,
+  nobody could tell which files were tested; delete the run whose files weren't.
+- The files downloaded back from the draft release equal the ones of that run.
 
 The Linux arm64 program contains one glibc start-up file under the LGPL. That is
 why its notices point to engram's public source.
 
-A manual run of the workflow does the same without publishing.
+To try the publishing part, start the workflow by hand with `rehearse_publishing`
+on a commit that has its packages. It does what a tag does up to the draft
+release, then deletes the draft.
 
 To build archives by hand, commit first and run this on the system you build
 for (Git Bash on Windows):

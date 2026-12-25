@@ -1,10 +1,17 @@
 name: Release
 
+# A version is built once. A run started by hand on its commit makes the final
+# packages and publishes nothing: people install and test those files. Pushing
+# the tag `vX.Y.Z` on the same commit builds nothing and publishes exactly them.
 on:
   push:
     tags: ['v*']
-  # A manual run builds, signs and verifies without writing to GitHub Releases.
   workflow_dispatch:
+    inputs:
+      rehearse_publishing:
+        description: Do what a tag does with the packages of an earlier run on this commit, up to a draft release, and delete that draft
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,9 +21,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The oldest core that can install the Mac app. Its hub also removes the files
-  # of a finished move when engram asks for it. A tagged release without this
-  # value is refused; a manual run works without it.
+  # The oldest core that can install the Mac app. When a Fonso has moved to another
+  # computer, its hub also removes the files of the move when engram asks for it.
+  # Packages without this value can't be published.
   ENGRAM_REQUIRES_CORE: '0.25.37'
 
 jobs:
@@ -56,8 +63,8 @@ jobs:
           fi
           printf 'revision=%s\nversion=%s\n' "$revision" "$version" >> "$GITHUB_OUTPUT"
 
-      - name: Require a core floor and green push CI for a publishable tag
-        if: github.event_name == 'push'
+      - name: Require a core floor and green push CI before publishing
+        if: github.event_name == 'push' || inputs.rehearse_publishing
         shell: bash
         env:
           REVISION: ${{ steps.source.outputs.revision }}
@@ -99,6 +106,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
+    if: github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing
     needs: verify
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -303,15 +311,11 @@ jobs:
         env:
           RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
         run: |
-          flags=()
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            flags+=(--dry-run)
-          fi
           python3 scripts/release/assets.py assemble built-assets release-assets "$RELEASE_REVISION" \
-            --page docs/module/engram.md "${flags[@]}"
+            --page docs/module/engram.md
 
-      # Every CortexKit module's release has the same title and text. For a tag,
-      # the step also refuses a documentation address that doesn't answer.
+      # Every CortexKit module's release has the same title and text. The publish
+      # job writes them again; here they show early that they can be written.
       - name: Write the release's title and text
         uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
         with:
@@ -335,38 +339,83 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Verify uploaded draft and publish release
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [verify, assemble]
+    name: Publish the tested packages
+    if: github.event_name == 'push' && github.ref_type == 'tag' || inputs.rehearse_publishing
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: write
+    env:
+      RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+
+      - name: Find the run whose packages were tested
+        id: tested
+        run: |
+          run=$(python3 scripts/release/assets.py tested-run "$RELEASE_REVISION")
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "The packages are those of run $run." >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/download-artifact@v4
         with:
           name: release-assets
           path: release-assets
+          run-id: ${{ steps.tested.outputs.run }}
+          github-token: ${{ github.token }}
 
-      - uses: actions/download-artifact@v4
+      - name: Check the packages against this commit
+        run: python3 scripts/release/assets.py check-release release-assets "$RELEASE_REVISION" --page docs/module/engram.md
+
+      # For a tag, this step also refuses a documentation address that doesn't answer.
+      - name: Write the release's title and text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
         with:
-          name: release-text
-          path: release-text
+          module-id: engram
+          version: ${{ needs.verify.outputs.version }}
+          page: docs/module/engram.md
+          manifest: release-assets/release-manifest.json
+          first-version: 0.1.0
+          changes: .cortexkit/release-notes/v${{ needs.verify.outputs.version }}.md
 
       - name: Upload to a draft, verify remote bytes, then publish
         shell: bash
         env:
-          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          REHEARSAL: ${{ inputs.rehearse_publishing || false }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release-assets/* --draft --verify-tag \
+          name="$GITHUB_REF_NAME"
+          flags=(--verify-tag)
+          if [[ "$REHEARSAL" == true ]]; then
+            # A draft makes no tag, and nobody outside the project sees it.
+            name="rehearsal-$GITHUB_RUN_ID"
+            flags=(--target "$RELEASE_REVISION")
+            trap 'gh release delete "$name" --yes' EXIT
+          # A run that stopped halfway leaves its draft behind.
+          elif draft=$(gh release view "$name" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$draft" != true ]]; then
+              echo "::error::$name is published already"
+              exit 1
+            fi
+            gh release delete "$name" --yes
+          fi
+          gh release create "$name" release-assets/* --draft "${flags[@]}" \
             --title "$(cat release-text/title.txt)" --notes-file release-text/text.md
-          gh release download "$GITHUB_REF_NAME" --pattern '*' --dir draft-assets
+          gh release download "$name" --pattern '*' --dir draft-assets
           diff -r release-assets draft-assets
-          tag_revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$REHEARSAL" == true ]]; then
+            echo "The rehearsal ends here; its draft is deleted." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          tag_revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$name" --jq .sha)
           if [[ "$tag_revision" != "$RELEASE_REVISION" ]]; then
-            echo "::error::tag $GITHUB_REF_NAME no longer refers to $RELEASE_REVISION; leaving the release as a draft"
+            echo "::error::tag $name no longer refers to $RELEASE_REVISION; leaving the release as a draft"
             exit 1
           fi
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+          gh release edit "$name" --draft=false --latest

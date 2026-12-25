@@ -447,6 +447,60 @@ class ArchiveTest(ScratchRepository):
         self.archive(own).with_suffix(".zip.sha256").unlink()
         self.assertRefused(self.assemble("--dry-run", "--without", own), f"assembling needs the {own} archive")
 
+    def test_a_tag_publishes_only_the_finished_folder_of_its_own_commit(self):
+        floor = {"ENGRAM_REQUIRES_CORE": "0.25.0"}
+        self.pack_all()
+
+        def check(revision=self.revision, **env):
+            return self.assets("check-release", self.output, revision, "--page", self.page, **{**floor, **env})
+
+        def changed(name, content):
+            path = self.output / name
+            original = path.read_bytes() if path.exists() else None
+            path.write_bytes(content)
+            result = check()
+            path.unlink() if original is None else path.write_bytes(original)
+            return result
+
+        self.assertEqual(self.assemble(**floor).returncode, 0)
+        result = check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(assets.checksum(self.output / "ck-engram-linux-x64.zip").decode(), result.stdout)
+        self.assertRefused(check("f" * 40), "isn't the manifest of")
+        self.assertRefused(check(ENGRAM_REQUIRES_CORE="0.25.1"), "isn't the manifest of")
+        self.assertRefused(check(ENGRAM_REQUIRES_CORE=""), "ENGRAM_REQUIRES_CORE must be set")
+        self.assertRefused(changed("ck-engram-linux-x64.zip", b"other"), "checksum does not match the ZIP")
+        self.assertRefused(changed("module-engram.md", b"# Another page\n"), "module-engram.md: differs")
+        self.assertRefused(changed("module-engram.md.sha256", b"other"), "checksum does not match the page")
+        self.assertRefused(changed("DESIGN.md", b"internal"), "unexpected ['DESIGN.md']")
+        (self.output / "ck-engram-windows-x64.zip").unlink()
+        self.assertRefused(check(), "missing ['ck-engram-windows-x64.zip']")
+
+    def test_the_packages_come_from_the_one_run_by_hand_on_the_commit(self):
+        executable(self.tools / "gh", """[ "$1" = api ] || exit 90
+case "$2" in
+  */artifacts*) cat "$MOCK/artifacts.json" ;;
+  *) cat "$MOCK/${2##*/}.json" ;;
+esac
+""")
+
+        def find(*runs):
+            listed = []
+            for number, change in enumerate(runs, 1):
+                run = {"event": "workflow_dispatch", "conclusion": "success", "sha": self.revision, "expired": False,
+                       "path": ".github/workflows/release.yml", **change}
+                listed.append({"expired": run["expired"], "workflow_run": {"id": number, "head_sha": run["sha"]}})
+                (self.base / f"{number}.json").write_text(json.dumps(run))
+            (self.base / "artifacts.json").write_text(json.dumps({"artifacts": listed}))
+            return self.assets("tested-run", self.revision, MOCK=str(self.base), GITHUB_REPOSITORY="cortexkit/engram")
+
+        others = ({"sha": "f" * 40}, {"expired": True}, {"event": "push"}, {"conclusion": "failure"},
+                  {"path": ".github/workflows/ci.yml"})
+        result = find(*others, {})
+        self.assertEqual((result.returncode, result.stdout), (0, f"{len(others) + 1}\n"), result.stderr)
+        self.assertRefused(find(*others), "no finished run made packages")
+        self.assertRefused(find({}, {}), "runs [1, 2] all made packages")
+
     def test_a_changed_byte_is_refused(self):
         self.pack_all()
         content = bytearray(self.archive().read_bytes())
@@ -545,10 +599,13 @@ class WorkflowTest(ScratchRepository):
         rows = self.workflow["jobs"]["build"]["strategy"]["matrix"]["include"]
         self.assertEqual([row["target"] for row in rows], list(assets.TARGETS))
 
-    def test_only_a_tag_publishes(self):
+    def test_a_run_by_hand_builds_and_a_tag_publishes_without_building(self):
         jobs = self.workflow["jobs"]
-        self.assertEqual(jobs["publish"]["if"], "github.event_name == 'push' && github.ref_type == 'tag'")
-        self.assertEqual(jobs["publish"]["needs"], ["verify", "assemble"])
+        self.assertEqual(jobs["build"]["if"], "github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing")
+        self.assertEqual(jobs["publish"]["if"],
+                         "github.event_name == 'push' && github.ref_type == 'tag' || inputs.rehearse_publishing")
+        self.assertEqual(jobs["publish"]["needs"], "verify")
+        self.assertIs(self.workflow[True]["workflow_dispatch"]["inputs"]["rehearse_publishing"]["default"], False)
         self.assertRegex(self.workflow["env"]["ENGRAM_REQUIRES_CORE"], r"^\d+\.\d+\.\d+$")
 
     def test_macos_build_and_final_gate_use_the_same_pinned_shared_action(self):
@@ -586,6 +643,51 @@ class WorkflowTest(ScratchRepository):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(output.read_text(), f"revision={self.revision}\nversion={VERSION}\n")
 
+    def test_publishing_compares_what_github_stored_and_a_rehearsal_deletes_its_draft(self):
+        executable(self.tools / "gh", """echo "$*" >> "$CALLS"
+case "$1 $2" in
+  'release view') [ -n "$MOCK_DRAFT" ] || exit 1; echo "$MOCK_DRAFT" ;;
+  'release download') mkdir draft-assets && cp release-assets/* draft-assets/ && [ -z "$MOCK_DAMAGE" ] || echo x > draft-assets/a ;;
+  'api '*) echo "$MOCK_TAG" ;;
+esac
+""")
+        script = self.workflow["jobs"]["publish"]["steps"][-1]["run"]
+        for folder, name in (("release-assets", "a"), ("release-text", "title.txt")):
+            (self.root / folder).mkdir()
+            (self.root / folder / name).write_text("text")
+        calls = self.base / "calls"
+
+        def publish(**env):
+            calls.unlink(missing_ok=True)
+            shutil.rmtree(self.root / "draft-assets", ignore_errors=True)
+            result = self.run_script("bash", "-e", "-c", script, **{
+                "GITHUB_REF_NAME": "v1.2.3", "GITHUB_RUN_ID": "7", "GITHUB_REPOSITORY": "cortexkit/engram",
+                "GITHUB_STEP_SUMMARY": str(self.base / "summary"), "RELEASE_REVISION": self.revision,
+                "REHEARSAL": "false", "MOCK_DRAFT": "", "MOCK_DAMAGE": "", "MOCK_TAG": self.revision,
+                "CALLS": str(calls), **env})
+            return result, calls.read_text()
+
+        public = "release edit v1.2.3 --draft=false"
+        result, made = publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("release create v1.2.3 release-assets/a --draft --verify-tag", made)
+        self.assertIn(public, made)
+        for env in ({"MOCK_DAMAGE": "1"}, {"MOCK_TAG": "f" * 40}, {"MOCK_DRAFT": "false"}):
+            with self.subTest(env=env):
+                result, made = publish(**env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn(public, made)
+        result, made = publish(MOCK_DRAFT="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(made.index("release delete v1.2.3"), made.index("release create v1.2.3"))
+        for damage, expected in (("", 0), ("1", 1)):
+            with self.subTest(damage=damage):
+                result, made = publish(REHEARSAL="true", MOCK_DAMAGE=damage)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertIn("release create rehearsal-7", made)
+                self.assertTrue(made.endswith("release delete rehearsal-7 --yes\n"), made)
+                self.assertNotIn("--draft=false", made)
+
     @unittest.skipUnless(shutil.which("jq"), "gh's --jq filters need jq to run here")
     def test_a_tag_needs_a_core_floor_the_main_branch_and_every_ci_job(self):
         executable(self.tools / "python3", f'exec {sys.executable} "$@"\n')
@@ -600,7 +702,7 @@ jq -r "$2" "$file"
 
         def check(listed=green, floor="0.25.0"):
             jobs.write_text(json.dumps({"status": "completed", "conclusion": "success", "jobs": listed}))
-            return self.run_step("Require a core floor and green push CI for a publishable tag", REVISION=self.revision,
+            return self.run_step("Require a core floor and green push CI before publishing", REVISION=self.revision,
                                  ENGRAM_REQUIRES_CORE=floor, GITHUB_REPOSITORY="cortexkit/engram",
                                  MOCK_RUNS=str(runs), MOCK_JOBS=str(jobs))
 
