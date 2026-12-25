@@ -2549,6 +2549,8 @@ fn receipt_ancestry_is_saved_when_a_session_is_fetched_from_the_cloud_real_worke
             cloud::CloudTarget::new(target.base_url.clone(), target.jwt.clone(), None);
         fetched.ensure_worker_token(&keys).unwrap();
         let store = other.store.as_ref().unwrap();
+        let first = state.enrollment().unwrap().device_pseudonym;
+        goes_on_for(&other, first);
         assert_eq!(
             door_admit(&other, id, 0, b"b").unwrap_err()["error"],
             "lease_acquiring"

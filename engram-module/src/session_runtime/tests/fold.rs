@@ -102,6 +102,9 @@ fn session_v3_f1_competing_creators_expired_takeover_and_delayed_release_real_wo
         .lock()
         .unwrap()
         .expire_for_test();
+    // It never wrote to the session, so it only asks for the lease if it goes on
+    // for the other computer.
+    goes_on_for(&state, other.device_pseudonym);
     let refused = session_door::require_writable_lease(&state, session, Some(current)).unwrap_err();
     assert_eq!(refused["error"], "lease_held_elsewhere", "{refused}");
     assert_eq!(
