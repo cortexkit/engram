@@ -381,15 +381,6 @@ fn the_recovery_key_adds_nothing_unless_everything_fits() {
     std::fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
     refused(&home, &recovery(&home), HISTORY_MISMATCH);
     std::fs::write(&path, &good).unwrap();
-
-    // It was removed since it last looked.
-    home.append(&home.a.signer(), removal(&home.b.signer()));
-    refused(&home, &recovery(&home), "not_in_backup");
-
-    // The backup started again, so the cloud shows another keyset.
-    let home = keys_changed();
-    home.a_starts_again();
-    refused(&home, &recovery(&home), HISTORY_MISMATCH);
 }
 
 /// The yes covers only what the question named. Nothing else happens under it, also
@@ -444,11 +435,27 @@ fn a_recovery_does_only_what_the_person_was_asked_about() {
     home.b.state.add_answered_keys(&request, &answer).unwrap();
     refused(&home, &missing, "recovery_changed");
 
-    // Another computer takes this one off the list while the question is open.
-    let home = keys_changed();
-    let missing = ask(&home);
-    home.append(&home.a.signer(), removal(&home.b.signer()));
-    refused(&home, &missing, "not_in_backup");
-    home.b.state.check_membership();
-    refused(&home, &missing, "not_in_backup");
+    // Another computer takes this one off the list while the question is open, or
+    // starts the backup again. The next question is about a new device key.
+    for started_again in [false, true] {
+        let home = keys_changed();
+        let missing = ask(&home);
+        assert!(names_keys(&missing));
+        if started_again {
+            home.a_starts_again();
+        } else {
+            home.append(&home.a.signer(), removal(&home.b.signer()));
+        }
+        refused(&home, &missing, "recovery_changed");
+        let new_key = ask(&home);
+        assert!(!names_keys(&new_key));
+        let old = home.b.load().device_pseudonym;
+        let reply = home
+            .b
+            .state
+            .recover_prepared(&recovery(&home), new_key.recovery)
+            .unwrap();
+        assert_eq!(reply["complete"], true, "{reply}");
+        assert_ne!(home.b.load().device_pseudonym, old);
+    }
 }

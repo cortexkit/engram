@@ -318,8 +318,9 @@ fn only_an_unenroll_after_a_purge_erases_earlier_keys() {
     assert_eq!(kept(), 0);
 }
 
-/// The question before leaving an account that lives on names no archive files,
-/// so no key that one of them needs may go.
+/// Before this computer leaves an account that lives on, the person isn't told of
+/// any archive file that won't open afterwards. So the keys of earlier setups,
+/// which such files can need, have to stay.
 #[test]
 fn unenrolling_from_an_account_that_lives_on_keeps_earlier_keys() {
     let _slot = kdf();

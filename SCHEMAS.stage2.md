@@ -446,19 +446,24 @@ when this computer's vault key changed from the key that matched the copy.
 
 `engram.recover` takes `accountId`, `accountJwt` and exactly one of `derivedKey`
 (32 bytes, unpadded base64url) or `recoveryCode` (unmoved format 1 only).
-Recovery uses the built-in cloud address. After the computer's check it
-opens the verified chain's current copy, appends the reset and rekey, and
-returns `complete:true` only after installing this computer's operational
-key. If the reply is lost, retry with the same input. It never stores the
-derived key. On a computer that is enrolled already it refuses
-`already_enrolled`, unless the enrollment belongs to the same account and the
-vault has lost its keys: then it replaces that enrollment. While the vault may
-still be starting it answers `busy`. An enrollment in the same account that lacks
-changed backup keys is the other exception: then the call adds the missing keys
-and changes nothing else. There is no new device key and no entry in the account's
-history, and `recoveredEpochs` lists only the added keys. It refuses
-`history_mismatch` if the cloud's history doesn't continue the one this computer
-knows, and `not_in_backup` if the account no longer lists it. See the [vault recovery samples](engram-module/contract-samples/engram-recover-vault-key-v1/README.md).
+Recovery uses the built-in cloud address. After the computer's check it opens
+the verified chain's current copy, appends the reset and rekey, and returns
+`complete:true` only after installing this computer's operational key. If the
+reply is lost, retry with the same input. It never stores the derived key. On a
+computer that is enrolled already it refuses `already_enrolled`, except in three
+cases, all in the same account. If the vault has lost the keys, it replaces the
+enrollment. While the vault may still be starting it answers `busy`. If the
+account no longer lists this computer, because it was removed or because the
+backup was deleted and started again, it replaces the enrollment, too. For that
+the cloud has to say so during the call, the signed history has to fit, and the
+credential has to open the current copy; otherwise nothing changes. The old
+backup keys are kept for archive files if the backup started again. If the
+enrollment lacks changed backup keys, the call adds the missing keys and changes
+nothing else. There is no new device key and no entry in the account's history,
+and `recoveredEpochs` lists only the added keys. The call refuses
+`history_mismatch` if the cloud's history doesn't fit the one this computer
+knows. See the [vault recovery
+samples](engram-module/contract-samples/engram-recover-vault-key-v1/README.md).
 
 | Refusal code | Operation | Meaning |
 | --- | --- | --- |
@@ -471,7 +476,7 @@ knows, and `not_in_backup` if the account no longer lists it. See the [vault rec
 | `wrapper_missing` | rotation or renewal append | The Worker does not hold the recovery copy that the record names. Nothing landed. The daemon uploads the copy again and sends the same record once more; a later call or check goes on from there. |
 | `wrapper_hash_mismatch` | rotation or renewal append | The stored copy is not the one the record was signed for. Nothing landed. |
 | `recovery_input_mismatch` | `engram.recover` | The credential kind does not match the current copy's format. Nothing is written. |
-| `recovery_changed` | `engram.recover` | The question named a new device key, and the computer now only lacks keys, or the other way round. Nothing changed. Ask for a new confirmation. |
+| `recovery_changed` | `engram.recover` | The question named a new device key, and the computer now only lacks keys, or the other way round, for example because it was removed meanwhile. Nothing changed. Ask for a new confirmation. |
 | `recovery_key_wrong` | `engram.recover` | The supplied credential did not open the current copy. Nothing is written. |
 | `recovery_epoch_advanced` | `engram.recover` | Another computer changed the account keys while recovery ran. Recovery stops before it installs older keys under the newer roster. Add this computer from that computer through normal enrollment; the unfinished recovery entry can be removed from there. |
 | `recovery_reset_conflict` | `engram.recover` | Another record occupied the sequence saved for the proposed reset, or the reset landed but its bootstrap device is no longer active. If verified history proves the proposed reset did not land and another record took its place, Engram can retire its saved reset request. An ambiguous read is not proof. |

@@ -7,7 +7,8 @@
 //! or the vault itself says that the keys are gone: the cloud's word alone
 //! only offers the way back. If the account's backup was deleted and started
 //! again, no history can prove that. Then it takes a person's yes on a computer
-//! that is in the new one, and the old backup keys are kept.
+//! that is in the new one, or the recovery key that opens it, and the old backup
+//! keys are kept.
 
 use super::*;
 use crate::keystore::ceremony::{Ceremonies, CeremonyGuard};
@@ -121,8 +122,9 @@ impl Replaced {
         ))
     }
 
-    /// The same for the history in the answer to a join, which a person allowed
-    /// on another computer. It may also be the one of a backup that started again
+    /// The same for a history that comes with a proof that the person wants in: a
+    /// person allowed the join on another computer, or the recovery key opens the
+    /// copy that the history names. It may also be the one of a backup that started again
     /// in this account after the old one was deleted. Such a history can't
     /// continue the one known here, and it has another keyset. The backup keys
     /// here are kept in that case (see `keystore::earlier_keys`), so nothing is

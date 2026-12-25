@@ -299,9 +299,11 @@ fn a_computer_gets_into_a_backup_that_started_again_in_its_account() {
     }
 }
 
-/// Such a history counts only as the answer that a person allowed.
+/// A history with another keyset can come from a backup that started again, but
+/// it doesn't prove that. A key refresh asks no person, so it never accepts one. A
+/// join doesn't either, if the history lists the key that this computer has.
 #[test]
-fn a_history_with_another_keyset_counts_only_in_an_allowed_answer() {
+fn a_history_with_another_keyset_is_not_enough_by_itself() {
     let _slot = kdf();
     let home = Household::new();
     remember_something(&home.b);
@@ -328,15 +330,6 @@ fn a_history_with_another_keyset_counts_only_in_an_allowed_answer() {
     let refused = home.b.state.enroll_join_complete(&blobs).unwrap_err();
     assert_eq!(refused.0, HISTORY_MISMATCH);
     before.assert_unchanged(&home.b, "the old key is on the new list");
-
-    // The recovery key opens the new backup, but only the cloud says that it is
-    // this account's.
-    let home = b_lost_its_keys();
-    home.a_starts_again();
-    let before = Before::of(&home.b);
-    let refused = home.b.state.recover(&recovery(&home)).unwrap_err();
-    assert_eq!(refused.0, HISTORY_MISMATCH);
-    before.assert_unchanged(&home.b, "the cloud alone");
 }
 
 #[test]
@@ -770,6 +763,193 @@ fn the_recovery_key_replaces_lost_keys_and_survives_a_crash_after_any_step() {
             assert!(roster.devices.contains_key(&key), "{what}");
         }
     }
+}
+
+/// Nobody is left who could let this computer in, but the person has the recovery
+/// key: after a removal, and after another computer started the backup again.
+#[test]
+fn the_recovery_key_gives_a_computer_without_a_place_a_new_one_after_a_crash_at_any_step() {
+    let _slot = kdf();
+    for started_again in [false, true] {
+        for lost in [false, true] {
+            for step in std::iter::once(None).chain(STEPS.map(Some)) {
+                let what = format!("started again: {started_again}, lost: {lost}, {step:?}");
+                let mut home = Household::new();
+                remember_something(&home.b);
+                let old = home.b.load();
+                if started_again {
+                    home.a_starts_again();
+                } else {
+                    home.a_removes(&home.b.signer());
+                }
+                if lost {
+                    home.b.file().lose_keys_for_test();
+                }
+                let before = Before::of(&home.b);
+
+                if let Some(step) = step {
+                    crash_at(step);
+                    home.b.state.recover(&recovery(&home)).unwrap_err();
+                    crash_and_restart(&mut home, step, &before, &what);
+                }
+                let reply = home.b.state.recover(&recovery(&home)).unwrap();
+                assert_eq!(reply["complete"], true, "{what}: {reply}");
+
+                assert_new_place(&home, &old, &before, &what);
+                assert_eq!(home.b.load().old_entry(), None, "{what}");
+                let roster = control::verify_chain(&home.chain()).unwrap();
+                assert!(
+                    !roster
+                        .devices
+                        .values()
+                        .any(|id| *id == old.device_pseudonym),
+                    "{what}"
+                );
+                let other = home.a.signer().verifying_key().to_bytes();
+                assert!(roster.devices.contains_key(&other), "{what}");
+                // Nobody else has the keys of a backup that was deleted.
+                let earlier = home.b.file().earlier_keys().unwrap();
+                assert_eq!(earlier.len(), usize::from(started_again && !lost), "{what}");
+                if let Some(earlier) = earlier.first() {
+                    assert_eq!(earlier.bmk(0), Some(&old.bmks[0].1), "{what}");
+                }
+                let again = home.b.state.recover(&recovery(&home)).unwrap();
+                assert_eq!(again["devicePseudonym"], reply["devicePseudonym"], "{what}");
+            }
+        }
+    }
+}
+
+/// The recovery key alone replaces nothing. The cloud has to say now that this
+/// computer has no place, and the signed history has to fit.
+#[test]
+fn a_recovery_replaces_nothing_without_the_right_key_and_the_clouds_word() {
+    use super::test_cloud::SyncFault;
+    let _slot = kdf();
+    for started_again in [false, true] {
+        let home = Household::new();
+        remember_something(&home.b);
+        if started_again {
+            home.a_starts_again();
+        } else {
+            home.a_removes(&home.b.signer());
+        }
+        home.b.state.check_membership();
+        assert_eq!(home.b.state.fell_out(), Some(FellOut::Removed));
+        let before = Before::of(&home.b);
+        let nothing_happens = |params: &serde_json::Value, code: Option<&str>, what: &str| {
+            let chain = home.chain();
+            let refused = home.b.state.recover(params).unwrap_err();
+            assert!(
+                code.is_none_or(|code| refused.0 == code),
+                "{what}: {refused:?}"
+            );
+            before.assert_unchanged(&home.b, what);
+            assert_eq!(home.chain(), chain, "{what}");
+            let store = home.b.state.store.as_ref().unwrap();
+            assert!(
+                store.pending_recovery_confirm().unwrap().is_none(),
+                "{what}"
+            );
+        };
+        let mut wrong_key = recovery(&home);
+        wrong_key["derivedKey"] = json!(b64url_encode(&[2; 32]));
+        nothing_happens(&wrong_key, Some("recovery_key_wrong"), "another key");
+
+        // Its history can still be read, and this computer remembers that it was
+        // removed. Neither is the cloud's word for now.
+        let says = |fault| {
+            let mut cloud = home.cloud.state.lock().unwrap();
+            cloud.judge_by_key = false;
+            cloud.sync_fault = Some(fault);
+        };
+        for (fault, what) in [
+            (SyncFault::Transport, "silent"),
+            (SyncFault::Auth, "another refusal"),
+            (SyncFault::RouteMissing, "a server in between"),
+            (SyncFault::Malformed, "nonsense"),
+        ] {
+            says(fault);
+            nothing_happens(&recovery(&home), None, what);
+        }
+
+        // The cloud says so, but the history lists the old key.
+        let old_key_again = RecordBody::RosterAdd {
+            new_pubkey: home.b.signer().verifying_key().to_bytes(),
+            device_pseudonym: [0x44; 16],
+            ts: 3,
+        };
+        home.append(&home.a.signer(), old_key_again);
+        says(SyncFault::NotEnrolled);
+        nothing_happens(&recovery(&home), Some(HISTORY_MISMATCH), "it is listed");
+    }
+
+    // The word alone, about a computer that was never removed.
+    let home = Household::new();
+    remember_something(&home.b);
+    let before = Before::of(&home.b);
+    {
+        let mut cloud = home.cloud.state.lock().unwrap();
+        cloud.judge_by_key = false;
+        cloud.sync_fault = Some(SyncFault::NotEnrolled);
+    }
+    let refused = home.b.state.recover(&recovery(&home)).unwrap_err();
+    assert_eq!(refused.0, HISTORY_MISMATCH);
+    before.assert_unchanged(&home.b, "the cloud's word alone");
+}
+
+/// The same with the cloud that people use, and with the code of an account that
+/// has no recovery key from the vault yet.
+#[test]
+fn a_removed_computer_recovers_with_the_code_real_worker() {
+    let _slot = kdf();
+    let account = [0xCA; 16];
+    let Some((worker, _path, a, _)) = super::wrapper_signed::enrolled_worker(account) else {
+        return;
+    };
+    let url = worker.base_url();
+    let (_other_path, b) = crate::test_support::ceremony_test_state();
+    b.settings.test_cloud_url(&url);
+    let request = b
+        .enroll_request(&json!({"accountId": hex16(&account)}))
+        .unwrap();
+    let challenge = a
+        .enroll_challenge(&json!({"requestBlob": request["requestBlob"]}))
+        .unwrap();
+    let approval = a
+        .enroll_approve(&json!({
+            "confirm": true, "challengeId": challenge["challengeId"], "workerUrl": url,
+        }))
+        .unwrap();
+    b.enroll_complete(&json!({
+        "challengeBlob": challenge["challengeBlob"], "approveBlob": approval["approveBlob"],
+        "workerUrl": url,
+    }))
+    .unwrap();
+    let old = b.enrollment().unwrap();
+    let client = worker.client_for_account(account).unwrap();
+    let removed = a
+        .revoke(&json!({
+            "confirm": true, "devicePseudonym": approval["devicePseudonym"], "workerUrl": url,
+        }))
+        .unwrap();
+    assert_eq!(removed["rotation"], "landed", "{removed}");
+    let recovery = json!({
+        "accountId": hex16(&account), "accountJwt": client.account_jwt(),
+        "recoveryCode": removed["recoveryCode"], "workerUrl": url,
+    });
+
+    let reply = b.recover(&recovery).unwrap();
+    assert_eq!(reply["complete"], true, "{reply}");
+    let now = b.enrollment().unwrap();
+    assert_ne!(now.device_pseudonym, old.device_pseudonym);
+    let epochs = |ks: &keystore::Keystore| ks.bmks.iter().map(|key| key.0).collect::<Vec<_>>();
+    assert_eq!((epochs(&old), epochs(&now)), (vec![0], vec![0, 1]));
+    let target = b.cloud_worker_target(&json!({}), &now, b.keystore.as_ref());
+    assert!(
+        target.unwrap().sync_state(&now).is_ok(),
+        "it is on the list"
+    );
 }
 
 /// B stopped, because another computer uses its entry. B gets one of its own.

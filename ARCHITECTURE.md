@@ -774,14 +774,17 @@ route and no implemented server reconstruction from R2 mirrors. See
   blocked while the rekey is pending. If another computer rotates keys during
   recovery, recovery stops with `recovery_epoch_advanced`; add this computer
   through normal enrollment instead. On a computer that is enrolled in the same
-  account it goes on in two cases. If the vault lost the keys, it replaces the
-  enrollment as below. If the enrollment lacks a committed backup key, because the only
-  computers with the new keys are lost, it makes the same checks as a key refresh
-  ("Changed keys" below), takes the missing keys from the recovery copy, and
-  appends nothing. The vault caller then uses `restore.run`
-  with `privateTarget: true` and selected vault entries. Engram pins the empty,
-  daemon-owned 0700 target directory by descriptor and verifies the files before
-  reporting success.
+  account it goes on in three cases. If the vault lost the keys, or if the
+  account no longer lists the device, it replaces the enrollment as below. The
+  second needs a fresh `device_not_enrolled` for the device's own signed
+  request, and a history that shows the removal or has another keyset; opening
+  the current copy is the proof that a person's approval is for a join. If the
+  enrollment lacks a committed backup key, because the only computers with the
+  new keys are lost, it makes the same checks as a key refresh ("Changed keys"
+  below), takes the missing keys from the recovery copy, and appends nothing.
+  The vault caller then uses `restore.run` with `privateTarget: true` and
+  selected vault entries. Engram pins the empty, daemon-owned 0700 target
+  directory by descriptor and verifies the files before reporting success.
 - **Revoke.** `engram.revoke` removes a device and rotates the keyset; the new
   BMK and recovery secret are derived from a journalled non-secret input and
   the device signing secret in the vault. The daemon journals the signed

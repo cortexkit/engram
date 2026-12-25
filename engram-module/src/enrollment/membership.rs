@@ -8,7 +8,7 @@
 
 use super::ensure_worker_token_resyncing;
 use crate::cloud::CloudError;
-use crate::keystore::{KeystoreError, KeystoreFile};
+use crate::keystore::{Keystore, KeystoreError, KeystoreFile};
 use crate::state::enrollment_load_failure;
 use crate::{backup_app, EngramState};
 use serde_json::Value;
@@ -203,6 +203,24 @@ impl EngramState {
             _ => {}
         }
         Ok(Some(asked))
+    }
+
+    /// Whether the account no longer lists this computer, by the cloud's word for
+    /// it now. A sign-in that still counts would answer for the past.
+    pub(super) fn is_unlisted(
+        &self,
+        params: &Value,
+        ks: &Keystore,
+    ) -> Result<bool, (String, String)> {
+        let target = self.cloud_target_for_read(params)?.ok_or_else(|| {
+            let detail = "This computer has no cloud address.";
+            ("cloud_unreachable".to_owned(), detail.to_owned())
+        })?;
+        match target.with_account_gone(false).sync_state(ks) {
+            Ok(_) => Ok(false),
+            Err(refusal) if refusal.is_device_not_enrolled_refusal() => Ok(true),
+            Err(error) => Err(super::cloud_route_error(error)),
+        }
     }
 
     /// `explain_read_refusal` for the result of an operation as a whole.

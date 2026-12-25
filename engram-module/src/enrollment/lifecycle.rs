@@ -1,3 +1,4 @@
+use super::replace::Replaced;
 use super::rotation::RecoveryRekeyMode;
 use crate::keystore::erasure::erasure_failure;
 use crate::keystore::{ceremony::lock as ceremony_lock, ceremony_failure};
@@ -633,7 +634,10 @@ impl EngramState {
     /// position, so response-loss retries and fresh machines reproduce it.
     ///
     /// A computer of this account that only lacks changed backup keys gets those
-    /// and nothing else. `approved` is what the question to the person named, and
+    /// and nothing else. One that the account no longer lists gets a new entry, as
+    /// a join would give it, and its old enrollment makes room for that: here the
+    /// recovery key is the proof, and not a person on another computer.
+    /// `approved` is what the question to the person named, and
     /// nothing else happens under that yes.
     pub(crate) fn recover_prepared(
         &self,
@@ -680,8 +684,8 @@ impl EngramState {
         // An enrollment whose keys the vault has lost is worth nothing any
         // more. The recovered one takes its place. A vault that is locked or
         // doesn't answer has lost nothing.
-        let mut outdated = None;
-        let replaced = match existing.map(|_| kf.load()) {
+        let mut installed = None;
+        let mut replaced = match existing.map(|_| kf.load()) {
             Some(Err(keystore::KeystoreError::KeysMissing)) => {
                 if !kf.keys_lost() {
                     return Err((
@@ -692,12 +696,12 @@ impl EngramState {
                 self.installed_or_lost(true)?.1
             }
             Some(Ok(ks)) => {
-                outdated = ks.filter(|ks| ks.require_current_bmks().is_err());
+                installed = ks;
                 None
             }
             _ => None,
         };
-        let existing = existing.filter(|_| replaced.is_none());
+        let mut existing = existing.filter(|_| replaced.is_none());
 
         let pending_confirmation = store.pending_recovery_confirm().map_err(store_error)?;
         if pending_confirmation.as_ref().is_some_and(|pending| {
@@ -726,8 +730,36 @@ impl EngramState {
         let pending_rekey = pending_confirmation
             .as_ref()
             .and_then(|row| row.rekey_record.clone());
-        // A recovery that has begun has to be finished first.
-        let outdated = outdated.filter(|_| pending_reset.is_none() && pending_rekey.is_none());
+        let made_here = pending_reset
+            .as_ref()
+            .and_then(|(reset, _)| match reset.body {
+                RecordBody::RecoveryReset {
+                    device_pseudonym, ..
+                } => Some(device_pseudonym),
+                _ => None,
+            });
+        // The enrollment from before this recovery. One that an unfinished
+        // recovery has installed goes on below.
+        let earlier = installed
+            .filter(|ks| pending_rekey.is_none() && made_here != Some(ks.device_pseudonym));
+        let mut outdated = None;
+        let mut has_its_place = false;
+        if let Some(ks) = &earlier {
+            let lacks_keys = pending_reset.is_none() && ks.require_current_bmks().is_err();
+            // Without its first record, it can come from a finished recovery that
+            // is only being repeated. The history will tell.
+            let repeated = pending_reset.is_none() && ks.genesis_wire.is_empty();
+            if lacks_keys || !repeated {
+                if self.is_unlisted(params, ks)? {
+                    replaced = Some(Replaced::if_removed(ks));
+                    existing = None;
+                } else if lacks_keys {
+                    outdated = Some(ks);
+                } else {
+                    has_its_place = true;
+                }
+            }
+        }
         let effect = match &outdated {
             Some(_) => RecoveryEffect::MissingKeys,
             None => RecoveryEffect::NewDeviceKey,
@@ -740,7 +772,10 @@ impl EngramState {
                     .into(),
             ));
         }
-        if let Some(ks) = &outdated {
+        if has_its_place {
+            return Err(already_enrolled());
+        }
+        if let Some(ks) = outdated {
             let reply = self.recover_missing_keys(&target, kf, ks, &input)?;
             drop(ceremony_guard);
             self.refresh_health_cache();
@@ -748,10 +783,6 @@ impl EngramState {
             SESSION_WRITER_WAKE.notify_one();
             return Ok(reply);
         }
-        if pending_reset.is_none() && existing.is_some_and(|state| !state.genesis_wire.is_empty()) {
-            return Err(already_enrolled());
-        }
-
         // This machine is not on the roster, so it has no device key to mint a
         // worker token with. Until its RECOVERY_RESET lands, the account JWT is
         // its only credential: the chain read and the reset append use it.
@@ -768,19 +799,27 @@ impl EngramState {
                 "the recovery history belongs to another account".into(),
             ));
         }
+        let completed_key = existing
+            .filter(|_| pending_reset.is_none())
+            .and_then(|state| completed_recovery_key(&chain, &roster, state));
+        if completed_key.is_none() && pending_reset.is_none() {
+            if let Some(ks) = earlier.as_ref().filter(|_| existing.is_some()) {
+                if !self.is_unlisted(params, ks)? {
+                    return Err(already_enrolled());
+                }
+                replaced = Some(Replaced::if_removed(ks));
+                existing = None;
+            }
+        }
         if let Some(old) = &replaced {
-            old.check(&chain, &roster)?;
+            // Whether the key belongs to this account's backup shows when it opens
+            // the copy that this history names. Nothing changes before that.
+            old.check_answer(&chain, &roster)?;
         }
         let can_retire = existing.is_none() && pending_rekey.is_none();
         let displaced = pending_reset
             .as_ref()
             .filter(|(reset, wire)| can_retire && reset_displaced(&chain, reset, wire));
-        let completed_key = match existing.filter(|_| pending_reset.is_none()) {
-            Some(state) => {
-                Some(completed_recovery_key(&chain, &roster, state).ok_or_else(already_enrolled)?)
-            }
-            None => None,
-        };
         let wrapper_wire = target
             .get_wrapper(&roster.wrapper_locator)
             .map_err(cloud_route_error)?
@@ -811,9 +850,10 @@ impl EngramState {
         )
         .map_err(recovery_open_refusal)?;
         drop(input);
-        let existing_keystore = match kf.load() {
-            Err(keystore::KeystoreError::KeysMissing) if replaced.is_some() => None,
-            loaded => loaded.map_err(crate::keystore::ceremony_failure)?,
+        let existing_keystore = if replaced.is_some() {
+            None
+        } else {
+            kf.load().map_err(crate::keystore::ceremony_failure)?
         };
         if let Some(operational_pubkey) = completed_key {
             let ks = existing_keystore
@@ -1116,7 +1156,10 @@ impl EngramState {
             .store
             .as_ref()
             .and_then(|store| store.pending_recovery_confirm().ok().flatten());
-        if known.is_some_and(|ks| ks.require_current_bmks().is_err())
+        let gets_keys = |ks: keystore::Keystore| {
+            ks.require_current_bmks().is_err() && !self.membership.is_removed(ks.device_pseudonym)
+        };
+        if known.is_some_and(gets_keys)
             && !pending.as_ref().is_some_and(super::has_recovery_witness)
         {
             RecoveryEffect::MissingKeys
