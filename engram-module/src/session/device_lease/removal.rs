@@ -1,14 +1,15 @@
-//! Asking the cloud to delete a container that holds nothing any more.
+//! Asking the cloud to delete a container that holds nothing any more, or whose
+//! conversation gets a new one.
 
-use super::worker_features::{known, note, Feature};
+use super::worker_features::{known, known_within, note, Feature, WAITING_RECHECK};
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Removal {
     /// The account has no such container any more.
     Gone,
-    /// The container isn't the one that this computer found empty: another
-    /// computer holds it, or it has another head.
+    /// The container isn't the one that this computer gave up: another computer
+    /// holds it, or it has another head.
     NotOurs,
     /// The Worker doesn't know the operation. The container was released.
     Unsupported,
@@ -30,9 +31,22 @@ pub(crate) fn known_unsupported(target: &CloudTarget) -> bool {
 /// anything. Any other failure than an unknown operation says nothing about
 /// the Worker and is returned as it is.
 pub(crate) fn supported(target: &CloudTarget, account: [u8; 16]) -> Result<bool, CloudError> {
-    if let Some(known) = known(target, Feature::ContainerRemove) {
-        return Ok(known);
+    match known(target, Feature::ContainerRemove) {
+        Some(known) => Ok(known),
+        None => ask(target, account),
     }
+}
+
+/// Like `supported`, for a conversation that waits for the answer: a Worker
+/// that has learnt the operation is noticed within minutes.
+pub(crate) fn supported_now(target: &CloudTarget, account: [u8; 16]) -> Result<bool, CloudError> {
+    match known_within(target, Feature::ContainerRemove, WAITING_RECHECK) {
+        Some(known) => Ok(known),
+        None => ask(target, account),
+    }
+}
+
+fn ask(target: &CloudTarget, account: [u8; 16]) -> Result<bool, CloudError> {
     let runtime = target.session_runtime(account)?;
     let mut lease = runtime
         .lock()
@@ -77,7 +91,7 @@ fn remove(
 }
 
 impl DeviceLease {
-    /// Delete the container whose head is the token `emptied`. The caller has
+    /// Delete the container whose head is the token `given_up`. The caller has
     /// recorded that intent, holds the session's upload lane and no longer has
     /// a lease for it, so nothing is written there meanwhile.
     ///
@@ -89,7 +103,7 @@ impl DeviceLease {
         target: &CloudTarget,
         account: [u8; 16],
         session: [u8; 16],
-        emptied: [u8; 16],
+        given_up: [u8; 16],
     ) -> Result<Removal, CloudError> {
         self.acquire(target, account)?;
         self.renew(target, account)?;
@@ -102,7 +116,7 @@ impl DeviceLease {
         };
         if self.device() != Some(container.holder_device.0)
             || container.handoff_to.is_some()
-            || container.head.token_object_id != Some(Hex(emptied))
+            || container.head.token_object_id != Some(Hex(given_up))
         {
             return Ok(Removal::NotOurs);
         }
@@ -124,10 +138,10 @@ impl DeviceLease {
                 _ => return Err(invalid("unexpected bind reply")),
             }
         };
-        // Name the head that was found empty, not the one that was just read, so
+        // Name the head that was given up, not the one that was just read, so
         // that the Worker refuses the removal of any other.
         let expected = Head {
-            token_object_id: Some(Hex(emptied)),
+            token_object_id: Some(Hex(given_up)),
             ..container.head
         };
         let seq = expected.seq;

@@ -712,6 +712,20 @@ never counts as a missing head. See
 [`container_removal.rs`](engram-module/src/session_runtime/container_removal.rs)
 in the daemon.
 
+A takeover also asks the cloud to remove a container that has less of a session
+than this computer. The floors of a container never go down, so a history that
+starts earlier can't go into it. The removal names exactly the head that was
+compared,
+and it is recorded in the same store transaction that forgets the cloud records
+of the session. The session stays held here, and nobody binds it before the
+request was answered: a failure is tried again within a minute, because nobody
+can write to the session meanwhile. The next bind makes the first copy. See
+[The most complete copy wins](SESSION_WRITER_CONTRACT.md#the-most-complete-copy-wins),
+[`container_replacement.rs`](engram-store/src/container_replacement.rs) in the
+store and
+[`container_replacement.rs`](engram-module/src/session_runtime/container_replacement.rs)
+in the daemon.
+
 Session `plane_version` 2 is the ordinary fold format (`ESC1`/`ESI1`);
 `plane_version` 3 enables retention-format writes (`ESC2`/`ESI2`) for checkpoint,
 trim and compaction. These are session data formats/capabilities, not a

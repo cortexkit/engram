@@ -154,6 +154,13 @@ pub(crate) struct VerifiedSessionExtension {
     pub(crate) streams: Vec<engram_store::SessionHistoryStream>,
 }
 
+/// A cloud head whose records agree with the local ones, as far as both exist.
+pub(crate) struct ComparedSessionHistory {
+    pub(crate) cloud: VerifiedSessionExtension,
+    /// The head has records that are missing here.
+    pub(crate) behind: bool,
+}
+
 /// The cloud head as a receipt, for a head that this computer may write after
 /// without reading the history again once it has read it. The signer can be
 /// another computer: a conversation that moved here keeps its last head until
@@ -327,7 +334,7 @@ pub(crate) fn verify_local_session_extension(
     session_ref: [u8; 16],
     token: &engram_core::cloud::token::SignedToken,
     cache: &session::read_cache::ReadCache,
-) -> Result<Option<VerifiedSessionExtension>, (String, String)> {
+) -> Result<ComparedSessionHistory, (String, String)> {
     use engram_core::session_index::RunningSha256;
     use std::collections::BTreeMap;
 
@@ -469,12 +476,9 @@ pub(crate) fn verify_local_session_extension(
             return Err(takeover_mismatch("local suffix reuses a cloud sequence"));
         }
     }
-    if heads
+    let behind = heads
         .iter()
-        .any(|(label, head)| local_ends.get(label).copied().unwrap_or(0) < *head)
-    {
-        return Ok(None);
-    }
+        .any(|(label, head)| local_ends.get(label).copied().unwrap_or(0) < *head);
     let streams = heads
         .into_iter()
         .map(|(label, end)| {
@@ -500,13 +504,51 @@ pub(crate) fn verify_local_session_extension(
             }
         })
         .collect();
-    Ok(Some(VerifiedSessionExtension {
-        state: retention
-            .as_ref()
-            .map(|state| confirmed_session_state(state, token.body.last_seq)),
-        last_seq: token.body.last_seq,
-        streams,
-    }))
+    Ok(ComparedSessionHistory {
+        cloud: VerifiedSessionExtension {
+            state: retention
+                .as_ref()
+                .map(|state| confirmed_session_state(state, token.body.last_seq)),
+            last_seq: token.body.last_seq,
+            streams,
+        },
+        behind,
+    })
+}
+
+/// Add the records that only the cloud has to a history here that starts
+/// earlier, without adopting the cloud's floors or noting anything about its
+/// copy: that copy is about to be replaced. An interrupted import only leaves a
+/// longer history behind.
+pub(crate) fn import_above_local_history(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+    token: &engram_core::cloud::token::SignedToken,
+    cache: &session::read_cache::ReadCache,
+    before_write: &mut dyn FnMut(bool) -> Result<Option<serde_json::Value>, (String, String)>,
+) -> Result<(), (String, String)> {
+    let offsets = session::state::visit_records(
+        target,
+        ks,
+        &token.body,
+        Some(cache),
+        ObjectReadCaller::LeaseVerify,
+        |seq, record| {
+            #[cfg(test)]
+            before_takeover_record();
+            before_write(false).map_err(|(_, detail)| detail)?;
+            store
+                .import_session_record(session_ref, seq, &session::records::encode(&record)?)
+                .map_err(|error| error.to_string())
+        },
+    )
+    .map_err(takeover_mismatch)?;
+    before_write(true)?;
+    store
+        .import_session_stream_offsets(session_ref, &offsets)
+        .map_err(store_error)
 }
 
 /// Import immutable authenticated records, fencing every local write batch.
@@ -549,12 +591,13 @@ pub(crate) fn import_verified_session_head(
         .invalidate_session_history(session_ref)
         .map_err(store_error)?;
     if let Some(state) = &retention {
-        store
+        let lost_bytes = store
             .put_takeover_confirmed_state(
                 session_ref,
                 &confirmed_session_state(state, token.body.last_seq),
             )
             .map_err(store_error)?;
+        EngramState::log_lost_records(session_ref, lost_bytes);
     } else {
         store
             .reopen_lost_session_streams(session_ref)

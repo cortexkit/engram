@@ -13,6 +13,9 @@ pub(super) enum Feature {
     Moved,
 }
 
+/// The same for a conversation that can't go on before the Worker knows it.
+pub(crate) const WAITING_RECHECK: Duration = Duration::from_secs(2 * 60);
+
 /// When a Worker last said that it doesn't know a feature, or `None` once it
 /// has answered a request for it.
 type Answers = HashMap<(String, Feature), Option<Instant>>;
@@ -32,9 +35,14 @@ pub(super) fn note(target: &CloudTarget, feature: Feature, supported: bool) {
 
 /// The Worker's last answer, unless there is none or it is too old.
 pub(super) fn known(target: &CloudTarget, feature: Feature) -> Option<bool> {
+    known_within(target, feature, UNSUPPORTED_RECHECK)
+}
+
+/// Like `known`, for a caller to whom a "no" is worth asking again after `age`.
+pub(super) fn known_within(target: &CloudTarget, feature: Feature, age: Duration) -> Option<bool> {
     match answers().get(&(target.base_url.clone(), feature))? {
         None => Some(true),
-        Some(at) => (at.elapsed() < UNSUPPORTED_RECHECK).then_some(false),
+        Some(at) => (at.elapsed() < age).then_some(false),
     }
 }
 
@@ -42,4 +50,12 @@ pub(super) fn known(target: &CloudTarget, feature: Feature) -> Option<bool> {
 #[cfg(test)]
 pub(crate) fn forget_answers() {
     answers().clear();
+}
+
+/// As if the Worker had given its last answers `by` earlier.
+#[cfg(test)]
+pub(crate) fn age_answers(by: Duration) {
+    for at in answers().values_mut().flatten() {
+        *at = at.checked_sub(by).expect("the machine runs long enough");
+    }
 }

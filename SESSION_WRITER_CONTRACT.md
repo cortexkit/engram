@@ -168,8 +168,9 @@ claims, not replay of expired receipts. The fold's planned closure becomes the
 confirmed local closure only after the candidate is proven accepted. Committed
 head and closure membership protect objects independently of lease expiry;
 releasing or handing off a container does not delete its data. Only
-`container_remove` does, and the writer sends it only for a container in which
-every stream was discarded.
+`container_remove` does. The writer sends it for a container in which every
+stream was discarded, and for one that it replaces because this computer has a
+[more complete copy](#the-most-complete-copy-wins).
 
 ## Durable pending claim
 
@@ -657,6 +658,44 @@ records of the stream. A new admission there goes on at its own durable end, and
 everything it still holds is uploaded into a fresh container. A part that it no
 longer holds, and that its module never discarded or trimmed, counts as lost as
 after a backup wipe: reads below that point answer `below_floor`.
+
+#### The most complete copy wins
+
+A floor in the cloud can also mean that the computer which made the first copy
+of a new container had dropped the older part after an earlier upload. Records
+on a computer go only if its own module trimmed or discarded them, or if the
+cloud's copy has them. So a takeover compares the two copies once their common
+records have been found equal, and before the lease opens for writing.
+
+The container is replaced by a new one, and everything that is here is uploaded
+as its first copy, if all of this is true:
+
+- For every stream, the floor here is not above the cloud's, the end here is not
+  below the cloud's, and the payload of every record in between is here. Records
+  that only the cloud has are imported first.
+- At least one stream has records here below the cloud's floor, and no module on
+  this computer asked to trim or discard that far.
+- The cloud's head reserves no cut.
+
+A stream that was trimmed here starts in the new container where it was trimmed.
+Meanwhile `session.admit` answers `lease_acquiring`, and reads of the local
+records go on. A move or an archive that is being made here makes the takeover
+wait. So does a Worker that can't delete containers: the older part stays here,
+the Worker is asked again every few minutes, and health says after ten minutes
+that new messages aren't saved until the backup service is updated.
+
+If the copies can't be joined, or each one lacks something, the cloud's copy
+stays. What that hides here is noted like a part that a backup wipe deleted: a
+hub or archive `cut.seal` refuses `cut_history_lost`, and the log has one warning
+with the number of bytes.
+
+Another computer that knew the old container finds one whose signed headers don't
+lead to the head in its records, or whose floors or ends went down. It forgets
+its cloud records of that session and compares its history with the new
+container. A part that was lost there is readable again if the new container has
+it, but not what a module on that computer had trimmed or discarded. A trim that
+another computer had signed can come back into the cloud this way if this
+computer still has the records; the next trim removes them.
 
 #### Where a conversation lives
 

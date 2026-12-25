@@ -54,6 +54,8 @@ mod container_removal;
 mod restored_authors;
 pub use compaction::{Compaction, PageUsage};
 pub use container_removal::PendingContainerRemoval;
+mod container_replacement;
+pub use container_replacement::{ComparedCloudCopy, CopyComparison};
 mod enrollment;
 pub use enrollment::*;
 mod generation_skip;
@@ -1400,6 +1402,7 @@ const MIGRATIONS: &[Migration] = &[
     project_files::MACHINE_MIGRATION,
     backup_join::PAIRED_THROUGH_MIGRATION,
     restored_authors::MIGRATION,
+    retention::MODULE_TRIMS_MIGRATION,
 ];
 
 mod backup_wipe;
@@ -12970,6 +12973,7 @@ mod tests {
                 "session_local_only_floors",
                 "session_lost_prefixes",
                 "session_container_removals",
+                "session_module_trims",
                 "session_hub_latches",
                 "session_hub_upload_jobs",
                 "session_hub_object_tokens",

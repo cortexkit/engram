@@ -373,6 +373,8 @@ pub(crate) struct SessionProgressHealth {
     pub(crate) recovery_retries: std::collections::BTreeMap<[u8; 16], tokio::time::Instant>,
     pub(crate) upload_errors: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) previous_lease_waits: std::collections::BTreeSet<[u8; 16]>,
+    /// Sessions whose cloud copy a Worker that knows how has to replace first.
+    pub(crate) waiting_for_worker: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) held_elsewhere: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) verifying: std::collections::BTreeMap<[u8; 16], usize>,
     pub(crate) uploading: std::collections::BTreeMap<[u8; 16], usize>,

@@ -40,6 +40,7 @@ pub(crate) enum SessionBackupPhase {
     RenewalError,
     UploadError,
     Parked,
+    WaitingForWorker,
 }
 
 impl SessionBackupPhase {
@@ -58,6 +59,10 @@ impl SessionBackupPhase {
             Self::Parked => (
                 "with a failed history check; new messages there aren't saved for moves and backup",
                 "failed check",
+            ),
+            Self::WaitingForWorker => (
+                "waiting for an update of the backup service; new messages there aren't saved for moves and backup",
+                "waiting for the service",
             ),
         }
     }
@@ -99,6 +104,8 @@ impl SessionBackupStatus {
             } else if self.is_parked(id) {
                 // Its last attempt also left an error that says less.
                 Parked
+            } else if progress.waiting_for_worker.contains(id) && retry_expired(id) {
+                WaitingForWorker
             } else if progress.upload_errors.contains(id) {
                 UploadError
             } else if progress.renewal_errors.contains(id) || retry_expired(id) {
@@ -672,15 +679,29 @@ pub(crate) fn render_health_summary(reasons: Vec<String>) -> String {
     health_summary_sentence(&candidate)
 }
 
-/// The conversations whose history failed its check. Nothing is lost: the
-/// program that writes a conversation keeps its own copy.
-fn parked_sessions_sentence(count: usize) -> String {
-    let conversations = if count == 1 {
+fn conversations(count: usize) -> String {
+    if count == 1 {
         "1 conversation".into()
     } else {
         format!("{count} conversations")
-    };
-    format!("New messages in {conversations} aren't saved for moves and backup.")
+    }
+}
+
+/// The conversations whose history failed its check. Nothing is lost: the
+/// program that writes a conversation keeps its own copy.
+fn parked_sessions_sentence(count: usize) -> String {
+    format!(
+        "New messages in {} aren't saved for moves and backup.",
+        conversations(count)
+    )
+}
+
+/// Conversations that this computer has more of than the cloud.
+fn waiting_for_worker_sentence(count: usize) -> String {
+    format!(
+        "New messages in {} aren't saved until the backup service is updated.",
+        conversations(count)
+    )
 }
 
 /// Session errors outrank routine recovery, but serious backup conditions
@@ -693,6 +714,12 @@ fn session_summary_reasons(snap: &HealthSnapshot) -> (Vec<String>, Vec<String>) 
     }
     if let Some(count) = snap.session_phases.get(&SessionBackupPhase::Parked) {
         problems.push(parked_sessions_sentence(*count));
+    }
+    if let Some(count) = snap
+        .session_phases
+        .get(&SessionBackupPhase::WaitingForWorker)
+    {
+        problems.push(waiting_for_worker_sentence(*count));
     }
     for (phase, reason) in [
         (
@@ -1457,10 +1484,9 @@ impl EngramState {
                 |id: &[u8; 16]| !is_held_elsewhere(id) && !snap.session_backup.is_parked(id);
             let upload_failed = progress.upload_errors.iter().any(counts);
             let renewal_failed = progress.renewal_errors.iter().any(counts)
-                || progress
-                    .recovery_retries
-                    .keys()
-                    .any(|id| counts(id) && retry_expired(id));
+                || progress.recovery_retries.keys().any(|id| {
+                    counts(id) && retry_expired(id) && !progress.waiting_for_worker.contains(id)
+                });
             let renewal_overdue = snap.session_backup.blocked.iter().any(actionable_overdue);
             session_non_recovery_problem = upload_failed || renewal_failed || renewal_overdue;
             if upload_failed {

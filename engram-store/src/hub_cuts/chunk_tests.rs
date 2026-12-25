@@ -497,6 +497,16 @@ fn a_stream_returns_as_sealed_over_a_floor_that_the_cloud_has_signed() {
             "{case}"
         );
 
+        let trims_above = |floor: usize| {
+            db.query_row(
+                "SELECT COUNT(*) FROM session_module_trims WHERE session_ref=?1 AND floor>?2",
+                params![SESSION, (floor * LEN) as i64],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(trims_above(sealed), i64::from(signed == COUNT), "{case}");
+
         let mut stream = Stream::new(SESSION, 0, &vec![0x91; sealed * LEN], COUNT - sealed, LEN);
         for record in &mut stream.records {
             record.0 += sealed as u64;
@@ -530,6 +540,7 @@ fn a_stream_returns_as_sealed_over_a_floor_that_the_cloud_has_signed() {
             floor,
             "nothing trims it again: {case}"
         );
+        assert_eq!(trims_above(sealed), 0, "nor another copy: {case}");
 
         store.accept_hub_takeover(ID).unwrap();
         store.release_hub_takeover(ID).unwrap();

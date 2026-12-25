@@ -5,6 +5,7 @@ mod format;
 mod key_failures;
 mod later_enrollment;
 mod lifecycle_clear;
+mod more_complete_copy;
 mod one_home;
 mod renewal;
 mod scheduler;

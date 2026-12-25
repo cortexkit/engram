@@ -4,7 +4,12 @@
 use super::*;
 
 mod discard;
+mod module_trims;
 pub(crate) use discard::{forget_discard, restart_discard, DISCARDS_TABLE, DISCARD_MIGRATION};
+pub(crate) use module_trims::{
+    forget_module_trim, record_module_trim, reopen_at_module_trim, MODULE_TRIMS_MIGRATION,
+    MODULE_TRIMS_TABLE,
+};
 
 pub(crate) const RETENTION_MIGRATION: Migration = Migration {
     version: 54,
@@ -304,13 +309,29 @@ fn write_confirmed_state_inner(
         // caller has compared the histories: the part is readable from the
         // cloud again.
         let found = local_only && lost == Some(local_floor);
+        if found && reopen_at_module_trim(conn, session, &s.label, s.floor)? {
+            super::hub_cuts::lost::forget(conn, session, &s.label)?;
+            conn.execute("UPDATE session_stream_offsets SET end_offset=MAX(end_offset,?3) WHERE session_ref=?1 AND stream=?2",params![session,s.label,sql_u64(s.end)?])?;
+            request_floor(conn, session, &s.label, s.floor)?;
+            continue;
+        }
         let keep_local = (local_only || preserve_floors) && local_floor > s.floor && !found;
         // The first copy in another account starts where the lost part ends.
         if !keep_local && lost.is_some_and(|lost| lost != s.floor) {
             super::hub_cuts::lost::forget(conn, session, &s.label)?;
         }
         if !keep_local {
+            let requested: Option<u64> = conn
+                .query_row(
+                    "SELECT requested_floor FROM session_trim_requests WHERE session_ref=?1 AND stream=?2",
+                    params![session, s.label],
+                    |row| get_unsigned(row, 0),
+                )
+                .optional()?;
             conn.execute("INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail", params![session,s.label,sql_u64(s.floor)?,s.sha_chaining,s.sha_tail])?;
+            if s.floor > local_floor && requested.is_some_and(|requested| requested >= s.floor) {
+                record_module_trim(conn, session, &s.label)?;
+            }
             if local_only {
                 conn.execute(
                     "DELETE FROM session_local_only_floors WHERE session_ref=?1 AND stream=?2",
@@ -325,6 +346,26 @@ fn write_confirmed_state_inner(
     let bytes = serde_json::to_vec(state).map_err(|e| index_error(&e.to_string()))?;
     conn.execute("INSERT INTO session_confirmed_state(session_ref,data) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET data=excluded.data",params![session,bytes])?;
     Ok(())
+}
+
+/// `write_confirmed_state_inner` for a takeover. What the adopted floors hide
+/// here is noted as lost, unless a module here had asked to trim that far.
+/// Returns how many bytes that is.
+fn adopt_confirmed_state(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    state: &SessionConfirmedState,
+    preserve_floors: bool,
+) -> rusqlite::Result<u64> {
+    // Read this first: the trim requests are raised to the cloud's floors.
+    let below = container_replacement::held_below(conn, session, state)?;
+    write_confirmed_state_inner(conn, session, state, preserve_floors)?;
+    let mut lost = 0;
+    for (stream, floor, bytes) in below {
+        super::hub_cuts::lost::record_adopted_floor(conn, session, &stream, floor)?;
+        lost += bytes;
+    }
+    Ok(lost)
 }
 
 /// Local trim protection for trim admission, compaction and local pruning.
@@ -815,19 +856,35 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// Whether `state` can be a later head of the container whose head was
+    /// confirmed here last. Floors and ends never go down in one container.
+    pub fn continues_confirmed_state(
+        &self,
+        session: [u8; 16],
+        state: Option<&SessionConfirmedState>,
+    ) -> Result<bool, EngramStoreError> {
+        Ok(match (self.session_confirmed_state(session)?, state) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(old), Some(new)) => validate_successor(new, &old).is_ok(),
+        })
+    }
+
     /// Persist an authenticated takeover snapshot before activating the lease or
-    /// importing its suffix. Checkpoints are deliberately not imported.
+    /// importing its suffix. Checkpoints are deliberately not imported. Returns
+    /// how many bytes held here the cloud's floors hide, see
+    /// `adopt_confirmed_state`.
     pub fn put_takeover_confirmed_state(
         &self,
         session: [u8; 16],
         state: &SessionConfirmedState,
-    ) -> Result<(), EngramStoreError> {
+    ) -> Result<u64, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
             let lease: Option<String> = conn.query_row("SELECT state FROM lease_state WHERE session_ref=?1",params![session],|r|r.get(0)).optional()?;
             if lease.as_deref()!=Some("takeover_verify") { return Err(store_conflict("lease_not_takeover_verify")); }
-            write_confirmed_state(conn,session,state)?;
+            let lost=adopt_confirmed_state(conn,session,state,false)?;
             conn.execute("INSERT INTO writer_fold_state(session_ref,compaction_cursor) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET compaction_cursor=excluded.compaction_cursor",params![session,if state.streams.iter().any(|s|s.floor>0) {Some(1i64)} else {None}])?;
-            Ok(())
+            Ok(lost)
         })
     }
 
@@ -882,7 +939,7 @@ impl EngramStore {
                 session_verified_head::eligible(conn, session).unwrap_or(false).then_some(receipt)
             } else { None };
             if let Some(state) = state {
-                write_confirmed_state_inner(conn, session, state, true)?;
+                adopt_confirmed_state(conn, session, state, true)?;
                 conn.execute(
                     "INSERT INTO writer_fold_state(session_ref,compaction_cursor) VALUES(?1,?2)
                      ON CONFLICT(session_ref) DO UPDATE SET compaction_cursor=excluded.compaction_cursor",

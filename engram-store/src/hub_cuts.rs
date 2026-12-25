@@ -236,6 +236,7 @@ pub(crate) const KEPT_LOCAL_SESSION_TABLES: &[&str] = &[
     "session_local_only_floors",
     "session_lost_prefixes",
     container_removal::TABLE,
+    retention::MODULE_TRIMS_TABLE,
     "session_hub_latches",
     "session_hub_upload_jobs",
     "session_hub_object_tokens",

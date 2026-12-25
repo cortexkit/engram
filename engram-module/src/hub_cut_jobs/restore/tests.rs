@@ -750,6 +750,182 @@ fn pruned_cloud_prefix_can_be_archived_and_restored_real_worker() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// The chat was deleted and the cloud has signed that. Its container is still
+/// there, for good if another stream in it lives on. A restore from the archive
+/// brings the whole chat back, here and in the cloud, on the computer that
+/// deleted it and on one that never had it.
+#[test]
+fn a_restore_after_a_signed_deletion_stays_whole_real_worker() {
+    use crate::{test_support::*, IdleSessionRelease, ObjectReadCaller};
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (other_lives, elsewhere) in [(false, false), (true, false), (true, true)] {
+        let case = format!("the other stream lives={other_lives} elsewhere={elsewhere}");
+        let Some((worker, path, source, target, _)) = session_fix_worker_with_bindings(
+            SESSION,
+            engram_worker_harness::HarnessBindings {
+                cloud_plane_version: 3,
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
+        let source_dir = TestDirectory(path);
+        source.settings.test_cloud_url(&worker.base_url());
+        session_fix_acquire(&source, &target, SESSION);
+        session_fix_pub(&source, SESSION, engram_store::LeasePubOk::Ok);
+        append(store(&source), A, PAYLOAD);
+        append(store(&source), B, LONGER);
+        session_idle_settle(&source, &target, SESSION);
+        let door = |state: &EngramState, stream: &str, method: &str, params: Value| {
+            let mut request = json!({"sessionRef":crate::hex16(&SESSION)});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(params.as_object().unwrap().clone());
+            session_door::execute(state, stream, method, &request)
+        };
+        for stream in [A, B].into_iter().take(if other_lives { 1 } else { 2 }) {
+            door(&source, stream, "session.discard", json!({})).unwrap();
+        }
+        let ks = source.enrollment().unwrap();
+        for _ in 0..8 {
+            source
+                .drive_session_writer(&target, &ks, SESSION, false)
+                .unwrap();
+        }
+        assert!(
+            !crate::session_trim_pending(store(&source), SESSION).unwrap(),
+            "{case}"
+        );
+        session_idle_settle(&source, &target, SESSION);
+        let deleted = store(&source)
+            .session_confirmed_state(SESSION)
+            .unwrap()
+            .unwrap();
+        assert_eq!(deleted.streams[0].floor, PAYLOAD.len() as u64, "{case}");
+
+        // Where the chat is restored.
+        let (dir, state) = if elsewhere {
+            session_idle_age(&source, SESSION);
+            assert_eq!(
+                source.release_idle_session(&target, &ks, SESSION).unwrap(),
+                IdleSessionRelease::Released
+            );
+            let keys = crate::fold_scale_worker::second_device(&worker, &source);
+            let (dir, state) = setup();
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .write_legacy_for_test(&keys);
+            state.settings.test_cloud_url(&worker.base_url());
+            target
+                .ensure_worker_token(&state.enrollment().unwrap())
+                .unwrap();
+            drop(source);
+            drop(source_dir);
+            (dir, state)
+        } else {
+            (source_dir, source)
+        };
+        import_copy(&dir.0, ARCHIVE, &password_archive(ARCHIVE), "password");
+        let ticket = {
+            // The ticket's timer needs a runtime.
+            let _runtime = runtime.enter();
+            issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY)
+        };
+        let restore = request(RESTORE, ARCHIVE, Some(&ticket));
+        call(&state, "cut.takeover", &restore).unwrap();
+        runtime.block_on(drive(&state, &dir.0, u64::MAX));
+        assert_eq!(
+            call(&state, "cut.status", &restore).unwrap()["takeover"]["state"],
+            "taken",
+            "{case}"
+        );
+        for (stream, content) in [(A, PAYLOAD), (B, LONGER)] {
+            assert_archived_read(&state, stream, content, ARCHIVE);
+        }
+        let whole = |added: &[u8]| {
+            for (stream, content) in [(A, [PAYLOAD, added].concat()), (B, LONGER.to_vec())] {
+                let read = door(
+                    &state,
+                    stream,
+                    "session.read",
+                    json!({"fromOffset":0,"limit":200}),
+                );
+                assert_eq!(
+                    read.unwrap()["bytes"],
+                    crate::hex_bytes(&content),
+                    "{case} {stream}"
+                );
+            }
+        };
+        call(&state, "cut.accept", &restore).unwrap();
+        whole(b"");
+        // The background work can come before the release of the cut.
+        let tick = || {
+            state.session_writer_scheduler_tick(
+                &target,
+                &mut crate::SessionWriterScheduler::default(),
+            )
+        };
+        tick();
+        whole(b"");
+        call(&state, "cut.release", &restore).unwrap();
+        for _ in 0..8 {
+            tick();
+        }
+        let row = store(&state).get_lease_state(SESSION).unwrap().unwrap();
+        assert_eq!(row.state, engram_store::LeaseState::Active, "{case}");
+        whole(b"");
+        session_fix_pub(&state, SESSION, engram_store::LeasePubOk::Ok);
+        let added = b" and what came later";
+        door(
+            &state,
+            A,
+            "session.admit",
+            json!({"fromOffset":PAYLOAD.len(),"bytes":crate::hex_bytes(added)}),
+        )
+        .unwrap();
+        session_idle_settle(&state, &target, SESSION);
+        whole(added);
+        let ks = state.enrollment().unwrap();
+        let (_, token) =
+            crate::read_current_session_token(&target, &ks, SESSION, ObjectReadCaller::Other)
+                .unwrap()
+                .unwrap();
+        let mut in_cloud = std::collections::BTreeMap::<String, Vec<u8>>::new();
+        crate::session::state::visit_records(
+            &target,
+            &ks,
+            &token.body,
+            None,
+            ObjectReadCaller::Other,
+            |_, record| {
+                let bytes = in_cloud.entry(record.stream).or_default();
+                assert_eq!(record.offset, bytes.len() as u64, "{case}: from the start");
+                bytes.extend(record.bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            in_cloud.into_values().collect::<Vec<_>>(),
+            [[PAYLOAD, added.as_slice()].concat(), LONGER.to_vec()],
+            "{case}"
+        );
+        drop(state);
+        drop(dir);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn password_restore_restart_refuses_reads_and_accept_until_abort() {
     let (dir, state) = setup();

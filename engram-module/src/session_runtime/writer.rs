@@ -1414,6 +1414,7 @@ impl EngramState {
         let VerifiedSessionHead {
             status,
             token: current,
+            ..
         } = current;
         let term = status["term"].as_u64().ok_or((
             "writer_cloud_failed".into(),

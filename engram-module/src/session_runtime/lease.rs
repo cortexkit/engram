@@ -852,6 +852,7 @@ impl EngramState {
         let mut extension = None;
         let mut history_receipt = None;
         let mut exact_receipt = None;
+        let mut lost_bytes = 0;
         let verified = match read_verified_session_head(
             target,
             ks,
@@ -863,6 +864,7 @@ impl EngramState {
             Ok(VerifiedSessionHead {
                 status,
                 token: None,
+                ..
             }) => {
                 self.forget_missing_cloud_copy(ks, session_ref, store, &status)?;
                 // An empty session has no existing cloud token or records to
@@ -872,6 +874,7 @@ impl EngramState {
             Ok(VerifiedSessionHead {
                 status,
                 token: Some((blob, token)),
+                ancestry,
             }) => {
                 // The read above has checked who signed the token.
                 if token.body.session_ref == session_ref {
@@ -900,9 +903,26 @@ impl EngramState {
                             hook();
                         }
                     });
+                    let known_container = self.require_known_container(
+                        ks,
+                        store,
+                        session_ref,
+                        &ancestry_status,
+                        (&blob, &token, &ancestry),
+                    )?;
                     let identity = (token.body.token_seq, blob.object_id, blob.object_b3());
                     let mut fence =
                         TakeoverImportFence::new(store, target, ks, session_ref, Some(identity));
+                    let mut before_write = |force| {
+                        fence.check(force)?;
+                        #[cfg(test)]
+                        TAKEOVER_VERIFY_WRITE_AUTHORITY.with(|hook| {
+                            if let Some(hook) = hook.borrow_mut().as_mut() {
+                                hook();
+                            }
+                        });
+                        Ok(force.then(|| fence.status.clone().unwrap()))
+                    };
                     let head = history_head(target, ks, &blob, &token, &ancestry_status);
                     let exact = if allow_exact {
                         head.clone().and_then(|head| {
@@ -925,7 +945,7 @@ impl EngramState {
                                 crate::state::SessionPhase::Verifying,
                             );
                             log_history_verification(session_ref, HistoryCheck::Whole(reason));
-                            let verified = verify_local_session_extension(
+                            let compared = verify_local_session_extension(
                                 store,
                                 target,
                                 ks,
@@ -933,6 +953,59 @@ impl EngramState {
                                 &token,
                                 &cache,
                             )?;
+                            // A computer that never wrote here can only tell
+                            // another container by floors or ends that went down.
+                            if !known_container
+                                && !store
+                                    .continues_confirmed_state(
+                                        session_ref,
+                                        compared.cloud.state.as_ref(),
+                                    )
+                                    .map_err(store_error)?
+                            {
+                                return Err(self.forget_replaced_cloud_copy(
+                                    ks,
+                                    store,
+                                    session_ref,
+                                    &ancestry_status,
+                                )?);
+                            }
+                            if let Some(state) = &compared.cloud.state {
+                                let ends = compared
+                                    .cloud
+                                    .streams
+                                    .iter()
+                                    .map(|stream| (stream.label.clone(), stream.end))
+                                    .collect();
+                                let lost = self.settle_copies(
+                                    target,
+                                    ks,
+                                    store,
+                                    session_ref,
+                                    &engram_store::ComparedCloudCopy {
+                                        token_object_id: blob.object_id,
+                                        last_seq: compared.cloud.last_seq,
+                                        state,
+                                        ends: &ends,
+                                    },
+                                    compared.behind,
+                                    &mut before_write,
+                                    |before_write| {
+                                        import_above_local_history(
+                                            store,
+                                            target,
+                                            ks,
+                                            session_ref,
+                                            &token,
+                                            &cache,
+                                            before_write,
+                                        )
+                                    },
+                                )?;
+                                // An import notes and logs the loss itself.
+                                lost_bytes = if compared.behind { 0 } else { lost };
+                            }
+                            let verified = (!compared.behind).then_some(compared.cloud);
                             if let (Ok(mut head), Some(verified)) =
                                 (head.clone(), verified.as_ref())
                             {
@@ -941,16 +1014,6 @@ impl EngramState {
                             }
                             verified
                         }
-                    };
-                    let mut before_write = |force| {
-                        fence.check(force)?;
-                        #[cfg(test)]
-                        TAKEOVER_VERIFY_WRITE_AUTHORITY.with(|hook| {
-                            if let Some(hook) = hook.borrow_mut().as_mut() {
-                                hook();
-                            }
-                        });
-                        Ok(force.then(|| fence.status.clone().unwrap()))
                     };
                     if extension.is_some() {
                         save_takeover_binding(
@@ -1123,6 +1186,7 @@ impl EngramState {
                 "local history proof changed before activation".into(),
             ));
         }
+        Self::log_lost_records(session_ref, lost_bytes);
         if exact_receipt.is_some() {
             log_history_verification(session_ref, HistoryCheck::Newest);
         }
@@ -1131,6 +1195,7 @@ impl EngramState {
             progress.renewal_errors.remove(&session_ref);
             progress.recovery_retries.remove(&session_ref);
             progress.held_elsewhere.remove(&session_ref);
+            progress.waiting_for_worker.remove(&session_ref);
         }
         Ok(())
     }

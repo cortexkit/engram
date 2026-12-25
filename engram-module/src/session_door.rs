@@ -1191,6 +1191,15 @@ fn writable_using(
     if store.backup_wipe_unfinished().map_err(storage)? {
         return Err(refusal("lease_acquiring"));
     }
+    if store
+        .container_replacement_pending(session_ref)
+        .map_err(storage)?
+    {
+        // The scheduler deletes the old container first. Binding it now would
+        // only find that copy again.
+        crate::SESSION_WRITER_WAKE.notify_one();
+        return Err(refusal("lease_acquiring"));
+    }
     if let Some(guard) = door_lane.filter(|_| lease == LeaseState::TakeoverVerify) {
         // The scheduler discovers persisted verification work on restart,
         // including sessions that still need this process to bind the lease.

@@ -207,6 +207,7 @@ impl EngramStore {
                 "INSERT OR IGNORE INTO session_local_only_floors(session_ref,stream) VALUES(?1,?2)",
                 params![session, stream],
             )?;
+            record_module_trim(conn, session, stream)?;
             conn.execute(
                 "INSERT INTO session_discard_requests(session_ref,stream,target,prune_cursor)
                  VALUES(?1,?2,?3,1) ON CONFLICT(session_ref,stream) DO UPDATE SET

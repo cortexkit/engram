@@ -1010,7 +1010,9 @@ pub(crate) fn verified_session_headers_cached(
     .map_err(TokenReadError::into_message)
 }
 
-pub(crate) fn verified_session_head_header(
+/// The session's signed headers from its head back to `anchor`, which a
+/// verified-head receipt already proves, or to its first one.
+pub(crate) fn verified_session_ancestry(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
@@ -1018,7 +1020,7 @@ pub(crate) fn verified_session_head_header(
     anchor: Option<(u64, [u8; 32])>,
     cache: Option<&session::read_cache::ReadCache>,
     caller: ObjectReadCaller,
-) -> Result<Option<engram_core::cloud::token::AncestryHeader>, TokenReadError> {
+) -> Result<Vec<engram_core::cloud::token::AncestryHeader>, TokenReadError> {
     walk_session_headers(
         target,
         ks,
@@ -1028,7 +1030,20 @@ pub(crate) fn verified_session_head_header(
         cache,
         caller,
     )
-    .map(|headers| headers.into_iter().next())
+}
+
+#[cfg(test)]
+pub(crate) fn verified_session_head_header(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+    status: &serde_json::Value,
+    anchor: Option<(u64, [u8; 32])>,
+    cache: Option<&session::read_cache::ReadCache>,
+    caller: ObjectReadCaller,
+) -> Result<Option<engram_core::cloud::token::AncestryHeader>, TokenReadError> {
+    verified_session_ancestry(target, ks, session_ref, status, anchor, cache, caller)
+        .map(|headers| headers.into_iter().next())
 }
 
 enum AncestryStop {

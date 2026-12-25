@@ -450,6 +450,7 @@ fn reopen_stream(
         },
         params![session, label],
     )?;
+    retention::forget_module_trim(conn, session, label, item.floor)?;
     retention::forget_discard(conn, session, label, item.floor)
 }
 

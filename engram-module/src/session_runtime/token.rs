@@ -89,6 +89,9 @@ type SessionToken = (
 pub(crate) struct VerifiedSessionHead {
     pub(crate) status: serde_json::Value,
     pub(crate) token: Option<SessionToken>,
+    /// The signed headers that were read to verify the token, newest first. They
+    /// end before the head of this computer's own receipt, if they reach it.
+    pub(crate) ancestry: Vec<engram_core::cloud::token::AncestryHeader>,
 }
 
 impl VerifiedSessionHead {
@@ -125,6 +128,7 @@ pub(crate) fn read_verified_session_head(
             return Ok(VerifiedSessionHead {
                 status: value,
                 token: None,
+                ancestry: Vec::new(),
             });
         };
         let cached = cache.get(object_id).map_err(Unavailable)?;
@@ -154,6 +158,7 @@ pub(crate) fn read_verified_session_head(
             return Ok(VerifiedSessionHead {
                 status: value,
                 token: None,
+                ancestry: Vec::new(),
             });
         };
         let bytes = cloud::hex_decode_public(encoded)
@@ -202,6 +207,7 @@ pub(crate) fn read_verified_session_head(
     )?;
     let receipt = store.and_then(|store| store.session_history_receipt(session_ref).ok().flatten());
     let head_seq = status["tokenSeq"].as_u64();
+    let mut ancestry = Vec::new();
     if !receipt
         .as_ref()
         .is_some_and(|receipt| receipt_matches_token(receipt, &status, &blob, &token))
@@ -215,7 +221,7 @@ pub(crate) fn read_verified_session_head(
         let anchor = receipt
             .filter(|receipt| head_seq.is_some_and(|seq| receipt.token_seq < seq))
             .map(|receipt| (receipt.token_seq, receipt.header_hash));
-        let head = verified_session_head_header(
+        ancestry = verified_session_ancestry(
             target,
             ks,
             session_ref,
@@ -223,9 +229,11 @@ pub(crate) fn read_verified_session_head(
             anchor,
             cache,
             ancestry_caller,
-        )?
-        .ok_or_else(|| Untrusted("signed token header missing".into()))?;
-        verify_v3_token_bytes(&blob, &token, &head).map_err(Untrusted)?;
+        )?;
+        let head = ancestry
+            .first()
+            .ok_or_else(|| Untrusted("signed token header missing".into()))?;
+        verify_v3_token_bytes(&blob, &token, head).map_err(Untrusted)?;
     }
     if !was_cached {
         if let Some(cache) = cache {
@@ -235,6 +243,7 @@ pub(crate) fn read_verified_session_head(
     Ok(VerifiedSessionHead {
         status,
         token: Some((blob, token)),
+        ancestry,
     })
 }
 

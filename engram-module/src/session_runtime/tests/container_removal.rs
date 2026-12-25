@@ -14,11 +14,11 @@ const DAY: u64 = 86_400_000;
 const PAYLOAD: &[u8] = b"a quick question and its answer";
 const REMOVE: &str = "v3.container_remove";
 
-fn operation(request: &ProxiedRequest) -> Option<&str> {
+pub(super) fn operation(request: &ProxiedRequest) -> Option<&str> {
     request.json_body.as_ref()?["operation"].as_str()
 }
 
-fn is_remove(request: &ProxiedRequest) -> bool {
+pub(super) fn is_remove(request: &ProxiedRequest) -> bool {
     operation(request) == Some(REMOVE)
 }
 
@@ -106,7 +106,7 @@ impl Rig {
         self.settle();
     }
 
-    fn settle(&self) {
+    pub(super) fn settle(&self) {
         for _ in 0..8 {
             self.state
                 .drive_session_writer(&self.target, &self.ks(), self.id, false)
@@ -146,7 +146,7 @@ impl Rig {
             .map(|row| row.state)
     }
 
-    fn removal_pending(&self) -> bool {
+    pub(super) fn removal_pending(&self) -> bool {
         !self
             .store()
             .due_container_removals(u64::MAX >> 1, 9)
@@ -257,7 +257,7 @@ impl Rig {
     }
 
     /// What the cloud alone knows of the session.
-    fn read_from_cloud(&mut self, from: usize) -> serde_json::Value {
+    pub(super) fn read_from_cloud(&mut self, from: usize) -> serde_json::Value {
         let mut empty = self.copy(None);
         self.switch(&mut empty);
         let read = self.door("session.read", json!({"fromOffset":from,"limit":100}));
@@ -359,7 +359,7 @@ macro_rules! rig {
     }};
 }
 
-fn serial() -> impl Drop {
+pub(super) fn serial() -> impl Drop {
     SESSION_FIX_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -814,7 +814,7 @@ fn a_refused_question_does_not_mark_the_worker_as_older_real_worker() {
     rig.close();
 }
 
-fn unknown_operation() -> engram_worker_harness::proxy::FaultRule {
+pub(super) fn unknown_operation() -> engram_worker_harness::proxy::FaultRule {
     Box::new(|request| is_remove(request).then_some(ProxyFault::UnknownOperation))
 }
 

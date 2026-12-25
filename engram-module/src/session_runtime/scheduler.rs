@@ -1211,6 +1211,13 @@ impl EngramState {
                 scheduler.hub_retry_delay_ms.remove(&session);
                 continue;
             }
+            // Its old container has to go first. A bind would take that one up.
+            if store
+                .container_replacement_pending(session)
+                .map_err(store_error)?
+            {
+                continue;
+            }
             let active = || {
                 store
                     .get_lease_state(session)
@@ -1532,7 +1539,13 @@ impl EngramState {
             _ => self.complete_recovery_verify(target, &ks, session, store),
         };
         if let Err((code, detail)) = result {
-            self.log_session_recovery_failure(session, &format!("verification: {code}: {detail}"));
+            let reason = format!("verification: {code}: {detail}");
+            if code == "lease_acquiring" {
+                // Nothing failed: the session has to be bound or checked again.
+                self.log_session_recovery_retry(session, &reason);
+            } else {
+                self.log_session_recovery_failure(session, &reason);
+            }
             if queued.is_some_and(|job| {
                 store.get_lease_state(session).is_ok_and(|row| {
                     !row.is_some_and(|row| door_verification_applies(job, store, &row))

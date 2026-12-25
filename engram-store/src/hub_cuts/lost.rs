@@ -72,6 +72,24 @@ pub(super) fn record(
     Ok(())
 }
 
+/// A takeover adopted a cloud floor over records that were held here, although
+/// no module here had asked for that.
+pub(crate) fn record_adopted_floor(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+    floor: u64,
+) -> rusqlite::Result<()> {
+    if ready(conn)? {
+        conn.execute(
+            "INSERT INTO session_lost_prefixes(session_ref,stream,lost_through) VALUES(?1,?2,?3)
+             ON CONFLICT(session_ref,stream) DO UPDATE SET lost_through=excluded.lost_through",
+            params![session, stream, sql_u64(floor)?],
+        )?;
+    }
+    Ok(())
+}
+
 /// Where the lost part of the stream ends, if it has one.
 pub(crate) fn lost_through(
     conn: &rusqlite::Connection,
@@ -114,6 +132,19 @@ pub(crate) fn reopen_from_start(
 ) -> rusqlite::Result<()> {
     if !ready(conn)? {
         return Ok(());
+    }
+    let lost: Vec<String> = conn
+        .prepare(
+            "SELECT p.stream FROM session_lost_prefixes p
+             JOIN session_stream_floors f USING(session_ref,stream)
+             WHERE p.session_ref=?1 AND p.lost_through=f.floor",
+        )?
+        .query_map([session], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for stream in lost {
+        if retention::reopen_at_module_trim(conn, session, &stream, 0)? {
+            forget(conn, session, &stream)?;
+        }
     }
     conn.execute(
         "DELETE FROM session_stream_floors WHERE session_ref=?1

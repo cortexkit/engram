@@ -1,0 +1,539 @@
+use super::*;
+use crate::tests::{descriptor_at, store, store_dir};
+use crate::{LeasePubOk, LeaseRow, LeaseState, SessionRecordAppend, MIGRATIONS};
+use engram_core::{commit::SessionStream, session_index::RunningSha256};
+
+const SESSION: [u8; 16] = [0x61; 16];
+const TOKEN: [u8; 16] = [0x62; 16];
+const A: &str = "reserved:a";
+const B: &str = "reserved:b";
+const TERM: u64 = 3;
+/// Every record in these tests has this length.
+const LEN: u64 = 10;
+
+fn lease(s: &EngramStore, state: LeaseState, term: u64) {
+    s.put_lease_state(&LeaseRow {
+        session_ref: SESSION,
+        state,
+        classification_term: Some(term),
+        classification_token_hash: Some([0; 32]),
+        classification_cloud_durable: Some(true),
+        last_token_hash: None,
+        acquire_id: None,
+        pub_ok: LeasePubOk::Ok,
+        renewal_deadline_unix_ms: None,
+        ack_through_seq: 0,
+    })
+    .unwrap();
+}
+
+/// The `n`th record of a stream.
+fn payload(stream: &str, n: u64) -> Vec<u8> {
+    let mut bytes = stream.as_bytes()[9..10].repeat(LEN as usize);
+    bytes[0] = n as u8;
+    bytes
+}
+
+fn append(s: &EngramStore, stream: &str, n: u64) -> u64 {
+    let bytes = payload(stream, n);
+    let appended = s
+        .append_session_record(SESSION, stream, Some(n * LEN), LEN, |offset| {
+            engram_core::session_index::encode_record_frame(stream, offset, &bytes)
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let SessionRecordAppend::Appended { seq, .. } = appended else {
+        panic!("append refused: {appended:?}")
+    };
+    seq
+}
+
+fn sha(stream: &str, records: u64) -> RunningSha256 {
+    let mut running = RunningSha256::new();
+    for n in 0..records {
+        running.update(&payload(stream, n));
+    }
+    running
+}
+
+/// A cloud copy that has, by stream, the records from a floor up to an end.
+struct Cloud {
+    state: SessionConfirmedState,
+    ends: BTreeMap<String, u64>,
+}
+
+fn cloud(streams: &[(&str, u64, u64)]) -> Cloud {
+    Cloud {
+        state: SessionConfirmedState {
+            last_seq: 8,
+            streams: streams
+                .iter()
+                .map(|(label, floor, end)| {
+                    let state = sha(label, *floor);
+                    SessionStream {
+                        label: (*label).into(),
+                        floor: floor * LEN,
+                        end: end * LEN,
+                        sha_chaining: state.chaining_value(),
+                        sha_tail: state.tail().to_vec(),
+                    }
+                })
+                .collect(),
+            reservations: vec![],
+        },
+        ends: streams
+            .iter()
+            .map(|(label, _, end)| ((*label).to_owned(), end * LEN))
+            .collect(),
+    }
+}
+
+impl Cloud {
+    fn compared(&self) -> ComparedCloudCopy<'_> {
+        ComparedCloudCopy {
+            token_object_id: TOKEN,
+            last_seq: self.state.last_seq,
+            state: &self.state,
+            ends: &self.ends,
+        }
+    }
+}
+
+fn compared(s: &EngramStore, cloud: &Cloud, behind: bool) -> CopyComparison {
+    s.compare_session_copies(SESSION, &cloud.compared(), behind)
+        .unwrap()
+}
+
+/// Four records of each stream, taking turns, during a takeover.
+fn verifying(s: &EngramStore) {
+    lease(s, LeaseState::Active, TERM);
+    for n in 0..4 {
+        append(s, A, n);
+        append(s, B, n);
+    }
+    lease(s, LeaseState::TakeoverVerify, TERM);
+}
+
+fn sql(s: &EngramStore, statement: &str) {
+    s.with_conn_fenced(|conn| conn.execute_batch(statement))
+        .unwrap();
+}
+
+fn floor(s: &EngramStore, stream: &str) -> u64 {
+    s.session_stream_read_floor(SESSION, stream)
+        .unwrap()
+        .map_or(0, |(floor, _)| floor / LEN)
+}
+
+fn lost(s: &EngramStore, stream: &str) -> Option<u64> {
+    s.inner
+        .with_conn(|conn| hub_cuts::lost::lost_through(conn, SESSION, stream))
+        .unwrap()
+        .map(|through| through / LEN)
+}
+
+fn trim(s: &EngramStore, stream: &str, records: u64) {
+    s.with_conn_fenced(|conn| {
+        conn.execute(
+            "INSERT INTO session_trim_requests(session_ref,stream,requested_floor) VALUES(?1,?2,?3)",
+            params![SESSION, stream, sql_u64(records * LEN)?],
+        )
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_more_complete_history_replaces_the_container_and_keeps_every_record() {
+    let (_dir, s) = store();
+    verifying(&s);
+    let mut cloud = cloud(&[(A, 2, 4), (B, 0, 4)]);
+    // The cloud once had records that are nowhere any more.
+    cloud.state.last_seq = 11;
+    assert_eq!(compared(&s, &cloud, false), CopyComparison::Here);
+    for (state, term) in [
+        (LeaseState::TakeoverVerify, TERM + 1),
+        (LeaseState::Active, TERM),
+        (LeaseState::Inactive, TERM),
+    ] {
+        lease(&s, state, term);
+        assert!(!s
+            .begin_container_replacement(SESSION, TERM, &cloud.compared())
+            .unwrap());
+        assert!(s.get_lease_state(SESSION).unwrap().is_some());
+    }
+    lease(&s, LeaseState::TakeoverVerify, TERM);
+    assert!(s
+        .begin_container_replacement(SESSION, TERM, &cloud.compared())
+        .unwrap());
+
+    assert_eq!((floor(&s, A), floor(&s, B)), (0, 0));
+    assert_eq!(s.session_wal_held_range(SESSION).unwrap(), Some((1, 8)));
+    assert_eq!(s.session_cloud_records().unwrap(), []);
+    assert_eq!(s.locally_held_containers().unwrap(), [SESSION]);
+    assert!(s.container_replacement_pending(SESSION).unwrap());
+    let due = s.due_container_removals(0, 9).unwrap();
+    assert_eq!((due.len(), due[0].token_object_id), (1, TOKEN));
+    // Nothing of it is in the cloud until it is uploaded again.
+    assert_eq!(
+        s.session_stream_offset_snapshot(SESSION, A, |_| Ok(0))
+            .unwrap(),
+        (4 * LEN, 0)
+    );
+    assert!(!s.container_given_up(SESSION).unwrap());
+
+    s.finish_container_removal(SESSION).unwrap();
+    assert!(!s.container_replacement_pending(SESSION).unwrap());
+    lease(&s, LeaseState::Active, TERM + 1);
+    // Another computer can still hold a record with any number of the old copy.
+    assert_eq!(append(&s, A, 4), 12, "sequence numbers go on");
+}
+
+#[test]
+fn a_container_stays_unless_everything_in_it_is_here_too() {
+    let cases: [(&str, Cloud, &str, CopyComparison); 9] = [
+        (
+            "the same floors",
+            cloud(&[(A, 0, 4), (B, 0, 4)]),
+            "",
+            CopyComparison::Cloud,
+        ),
+        (
+            "records only in the cloud",
+            cloud(&[(A, 2, 5), (B, 0, 4)]),
+            "",
+            CopyComparison::Kept { lost_bytes: 20 },
+        ),
+        (
+            "a stream only in the cloud",
+            cloud(&[(A, 2, 4), (B, 0, 4), ("reserved:c", 0, 1)]),
+            "",
+            CopyComparison::Kept { lost_bytes: 20 },
+        ),
+        (
+            "copies with a gap between them",
+            cloud(&[(A, 6, 9), (B, 0, 4)]),
+            "",
+            CopyComparison::Kept { lost_bytes: 40 },
+        ),
+        (
+            "an older part of the other stream only in the cloud",
+            cloud(&[(A, 2, 4), (B, 0, 4)]),
+            "INSERT INTO session_stream_floors SELECT session_ref,stream,end_offset,sha_chaining,sha_tail
+               FROM session_record_index WHERE seq=2;",
+            CopyComparison::Kept { lost_bytes: 20 },
+        ),
+        (
+            "an index row without its payload",
+            cloud(&[(A, 2, 4), (B, 0, 4)]),
+            "DELETE FROM session_wal_records WHERE seq=6;",
+            CopyComparison::Kept { lost_bytes: 20 },
+        ),
+        (
+            "only index rows below the floor",
+            cloud(&[(A, 2, 4), (B, 0, 4)]),
+            "DELETE FROM session_wal_records WHERE seq<=3;",
+            CopyComparison::Cloud,
+        ),
+        (
+            "a trim that this computer asked for",
+            cloud(&[(A, 2, 4), (B, 0, 4)]),
+            "INSERT INTO session_trim_requests SELECT session_ref,'reserved:a',20 FROM lease_state;",
+            CopyComparison::Cloud,
+        ),
+        (
+            "a move that needs the session as it is",
+            cloud(&[(A, 2, 4), (B, 0, 4)]),
+            "INSERT INTO session_cuts(cut_id,data) VALUES(zeroblob(16),x'');
+             INSERT INTO session_handed_off SELECT session_ref,zeroblob(16) FROM lease_state;",
+            CopyComparison::CutPending,
+        ),
+    ];
+    for (why, cloud, change, expected) in cases {
+        let (_dir, s) = store();
+        verifying(&s);
+        sql(&s, change);
+        assert_eq!(compared(&s, &cloud, false), expected, "{why}");
+        assert!(
+            !s.begin_container_replacement(SESSION, TERM, &cloud.compared())
+                .unwrap(),
+            "{why}"
+        );
+        assert!(s.get_lease_state(SESSION).unwrap().is_some(), "{why}");
+        assert!(s.due_container_removals(0, 9).unwrap().is_empty(), "{why}");
+    }
+
+    // A cut in the cloud's head keeps that copy, too.
+    let (_dir, s) = store();
+    verifying(&s);
+    let mut reserved = cloud(&[(A, 2, 4), (B, 0, 4)]);
+    reserved.state.reservations = vec![[7; 16]];
+    assert_eq!(
+        compared(&s, &reserved, false),
+        CopyComparison::Kept { lost_bytes: 20 }
+    );
+}
+
+#[test]
+fn a_trimmed_stream_starts_at_its_trim_in_the_new_container() {
+    // The trim reaches further than the cloud's floor, exactly to it, or less far.
+    for (trimmed, cloud_floor) in [(3, 2), (2, 2), (1, 2)] {
+        let (_dir, s) = store();
+        verifying(&s);
+        trim(&s, B, trimmed);
+        let cloud = cloud(&[(A, 2, 4), (B, cloud_floor, 4)]);
+        assert_eq!(compared(&s, &cloud, false), CopyComparison::Here);
+        assert!(s
+            .begin_container_replacement(SESSION, TERM, &cloud.compared())
+            .unwrap());
+        assert_eq!((floor(&s, A), floor(&s, B)), (0, trimmed));
+        assert_eq!((lost(&s, A), lost(&s, B)), (None, None));
+        assert_eq!(
+            s.session_stream_read_floor(SESSION, B)
+                .unwrap()
+                .unwrap()
+                .1
+                .sha_chaining,
+            sha(B, trimmed).chaining_value()
+        );
+    }
+}
+
+/// The records that only the cloud has are added without its floors.
+#[test]
+fn an_import_before_a_replacement_keeps_the_floors_here() {
+    let (_dir, s) = store();
+    verifying(&s);
+    let cloud = cloud(&[(A, 2, 5), (B, 1, 4), ("reserved:c", 3, 3)]);
+    assert_eq!(compared(&s, &cloud, true), CopyComparison::Here);
+    assert!(s
+        .begin_import_below_cloud_floors(SESSION, &cloud.compared())
+        .unwrap());
+    assert_eq!((floor(&s, A), floor(&s, B)), (0, 0));
+    assert_eq!(floor(&s, "reserved:c"), 3, "there is nothing older of it");
+    assert_eq!(s.session_confirmed_state(SESSION).unwrap(), None);
+    assert!(!s
+        .begin_container_replacement(SESSION, TERM, &cloud.compared())
+        .unwrap());
+    let raw = engram_core::session_index::encode_record_frame(A, 4 * LEN, &payload(A, 4)).unwrap();
+    s.import_session_record(SESSION, 9, &raw).unwrap();
+    assert!(s
+        .begin_container_replacement(SESSION, TERM, &cloud.compared())
+        .unwrap());
+    assert_eq!(
+        s.session_stream_digest(SESSION, A, 5 * LEN)
+            .unwrap()
+            .unwrap()
+            .digest,
+        sha(A, 5).finish()
+    );
+
+    // A gap can't be closed by an import.
+    let (_dir, s) = store();
+    verifying(&s);
+    let apart = self::cloud(&[(A, 6, 9), (B, 0, 4)]);
+    assert_eq!(
+        compared(&s, &apart, true),
+        CopyComparison::Kept { lost_bytes: 40 }
+    );
+    assert!(!s
+        .begin_import_below_cloud_floors(SESSION, &apart.compared())
+        .unwrap());
+}
+
+#[test]
+fn a_floor_adopted_over_records_here_is_noted_as_lost_unless_they_were_trimmed() {
+    for behind in [false, true] {
+        for trimmed in [false, true] {
+            let (_dir, s) = store();
+            verifying(&s);
+            if trimmed {
+                trim(&s, A, 2);
+            }
+            // The gap in the other stream keeps the cloud's copy.
+            let cloud = cloud(&[(A, 2, 4), (B, 6, 9)]);
+            if behind {
+                assert_eq!(
+                    s.put_takeover_confirmed_state(SESSION, &cloud.state)
+                        .unwrap(),
+                    if trimmed { 40 } else { 60 }
+                );
+            } else {
+                s.finish_verified_takeover(
+                    SESSION,
+                    TERM,
+                    Some(&cloud.state),
+                    Some(8),
+                    LeasePubOk::Ok,
+                )
+                .unwrap();
+            }
+            let case = format!("behind={behind} trimmed={trimmed}");
+            assert_eq!((floor(&s, A), floor(&s, B)), (2, 6), "{case}");
+            assert_eq!(lost(&s, A), (!trimmed).then_some(2), "{case}");
+            assert_eq!(lost(&s, B), Some(6), "{case}");
+            // Only once: the next takeover finds nothing below the floors.
+            assert_eq!(compared(&s, &cloud, false), CopyComparison::Cloud, "{case}");
+        }
+    }
+}
+
+/// A part that was only in the cloud comes back with a more complete copy, but
+/// not the part before it that this computer's own module trimmed or deleted.
+#[test]
+fn a_lost_part_comes_back_without_what_was_trimmed_here() {
+    for (floors_signed, deleted) in [(true, false), (false, false), (true, true)] {
+        let (_dir, s) = store();
+        lease(&s, LeaseState::Active, TERM);
+        for n in 0..4 {
+            append(&s, A, n);
+            append(&s, B, n);
+            if deleted && n == 0 {
+                assert_eq!(
+                    s.discard_session_stream(SESSION, A, true, false).unwrap(),
+                    LEN
+                );
+            }
+        }
+        if !deleted {
+            trim(&s, A, 1);
+        }
+        let signed = cloud(&[(A, 1, 4), (B, 0, 4)]).state;
+        s.with_conn_fenced(|conn| retention::write_confirmed_state(conn, SESSION, &signed))
+            .unwrap();
+        // A fold dropped the uploaded payload, and then the copy was given up.
+        sql(&s, "DELETE FROM session_wal_records WHERE seq<=5");
+        s.clear_for_unenroll().unwrap();
+        assert_eq!((floor(&s, A), lost(&s, A)), (3, Some(3)));
+        assert_eq!((floor(&s, B), lost(&s, B)), (2, Some(2)));
+
+        lease(&s, LeaseState::TakeoverVerify, TERM + 1);
+        let whole = cloud(&[(A, 0, 4), (B, 0, 4)]).state;
+        s.finish_verified_takeover(
+            SESSION,
+            TERM + 1,
+            floors_signed.then_some(&whole),
+            Some(8),
+            LeasePubOk::Ok,
+        )
+        .unwrap();
+        assert_eq!((floor(&s, A), lost(&s, A)), (1, None));
+        assert_eq!((floor(&s, B), lost(&s, B)), (0, None));
+        assert_eq!(
+            s.session_stream_read_floor(SESSION, A)
+                .unwrap()
+                .unwrap()
+                .1
+                .sha_chaining,
+            sha(A, 1).chaining_value()
+        );
+    }
+}
+
+#[test]
+fn the_store_step_takes_floors_that_a_module_asked_for_and_no_lost_ones() {
+    let directory = store_dir();
+    let descriptor = descriptor_at(&directory);
+    let previous = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < 90)];
+    let old = EngramStore::open_with_chain(&descriptor, previous).unwrap();
+    lease(&old, LeaseState::Active, TERM);
+    for n in 0..4 {
+        append(&old, A, n);
+        append(&old, B, n);
+    }
+    trim(&old, A, 1);
+    let signed = cloud(&[(A, 1, 4), (B, 2, 4)]).state;
+    old.with_conn_fenced(|conn| retention::write_confirmed_state(conn, SESSION, &signed))
+        .unwrap();
+    sql(
+        &old,
+        "INSERT INTO session_lost_prefixes SELECT session_ref,'reserved:b',20 FROM lease_state",
+    );
+    drop(old);
+    let s = EngramStore::open(&descriptor).unwrap();
+    let trims: Vec<(String, u64)> = s
+        .inner
+        .with_conn(|conn| {
+            conn.prepare("SELECT stream,floor FROM session_module_trims")?
+                .query_map([], |row| Ok((row.get(0)?, get_unsigned(row, 1)?)))?
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(trims, [(A.to_owned(), LEN)]);
+    drop(s);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A program that doesn't compare the copies opens the same store after a
+/// downgrade.
+#[test]
+fn the_previous_program_goes_on_during_a_replacement() {
+    let previous = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < 90)];
+    let directory = store_dir();
+    let descriptor = descriptor_at(&directory);
+    let s = EngramStore::open(&descriptor).unwrap();
+    verifying(&s);
+    let cloud = cloud(&[(A, 2, 4), (B, 0, 4)]);
+    assert!(s
+        .begin_container_replacement(SESSION, TERM, &cloud.compared())
+        .unwrap());
+    drop(s);
+
+    let old = EngramStore::open_with_chain(&descriptor, previous).unwrap();
+    // It binds every held session and only then looks at removals.
+    assert_eq!(old.locally_held_containers().unwrap(), [SESSION]);
+    lease(&old, LeaseState::Active, TERM + 1);
+    assert_eq!(old.claim_container_removal(SESSION).unwrap(), None);
+    old.clear_session_local_authority(SESSION).unwrap();
+    assert_eq!(append(&old, A, 4), 9);
+    drop(old);
+
+    let s = EngramStore::open(&descriptor).unwrap();
+    assert!(!s.container_replacement_pending(SESSION).unwrap());
+    assert_eq!((floor(&s, A), floor(&s, B)), (0, 0));
+    drop(s);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Backup ends, or is wiped, while the old container still waits for its removal.
+#[test]
+fn a_clear_during_a_replacement_keeps_the_session_here() {
+    let (_dir, s) = store();
+    verifying(&s);
+    let cloud = cloud(&[(A, 2, 4), (B, 0, 4)]);
+    assert!(s
+        .begin_container_replacement(SESSION, TERM, &cloud.compared())
+        .unwrap());
+    s.clear_for_unenroll().unwrap();
+    assert!(!s.container_replacement_pending(SESSION).unwrap());
+    assert!(s
+        .due_container_removals(u64::MAX >> 1, 9)
+        .unwrap()
+        .is_empty());
+    assert_eq!(s.locally_held_containers().unwrap(), [SESSION]);
+    assert_eq!((floor(&s, A), floor(&s, B)), (0, 0));
+}
+
+/// How a computer that only read a session notices that its container was replaced.
+#[test]
+fn a_head_with_less_than_the_known_one_belongs_to_another_container() {
+    let (_dir, s) = store();
+    let known = cloud(&[(A, 2, 4), (B, 1, 4)]);
+    let continues = |other: Option<&Cloud>| {
+        s.continues_confirmed_state(SESSION, other.map(|cloud| &cloud.state))
+            .unwrap()
+    };
+    assert!(continues(Some(&known)) && continues(None), "nothing known");
+    verifying(&s);
+    s.put_takeover_confirmed_state(SESSION, &known.state)
+        .unwrap();
+    for (streams, same) in [
+        (&[(A, 2, 4), (B, 1, 4)][..], true),
+        (&[(A, 3, 6), (B, 1, 5), ("reserved:c", 0, 1)], true),
+        (&[(A, 0, 4), (B, 1, 4)], false),
+        (&[(A, 2, 4), (B, 1, 3)], false),
+        (&[(A, 2, 4)], false),
+    ] {
+        assert_eq!(continues(Some(&cloud(streams))), same, "{streams:?}");
+    }
+    assert!(!continues(None), "a head without floors came before it");
+}
