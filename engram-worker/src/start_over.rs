@@ -1,0 +1,288 @@
+//! Look at an account's backup, and delete it by hand so that the person can
+//! turn on backup again. This is for a backup that no computer can open any
+//! more, so no computer is left that could sign its purge.
+//!
+//! There is no second way to delete here. `start_over` commits the same state
+//! that a signed purge commits, and the account's alarm goes on from there as
+//! it does for a purge whose computer never asks for a page.
+use super::{
+    account_erase, cleanup_control, purge_lifecycle, routes_v2, rows_sql, EngramAccountDo,
+};
+use purge_lifecycle::{Followup, STARTED_OVER};
+use rows_sql::{RowsError, SqlBackend, SqlRows, R};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+use worker::{Error, Result};
+
+fn failed(error: RowsError) -> Error {
+    Error::RustError(error.to_string())
+}
+
+/// What the account object holds, as far as deleting it by hand is concerned.
+enum Found {
+    Refused(&'static str),
+    /// An earlier `start_over` is still deleting the backup with this first record.
+    Running {
+        genesis: String,
+        reply: Value,
+    },
+    Backup(Genesis),
+}
+
+struct Genesis {
+    hash: String,
+    /// By the clock of the computer that began the backup.
+    began_at_ms: u64,
+}
+
+fn genesis<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<Genesis>> {
+    use engram_core::control::{record_from_bytes, record_hash, RecordBody};
+    #[derive(Deserialize)]
+    struct First {
+        #[serde(with = "serde_bytes")]
+        wire: Vec<u8>,
+    }
+    let first = rows
+        .counting()
+        .query_typed::<First>("SELECT wire FROM v2_control_chain WHERE seq=0", &[])
+        .map_err(RowsError::Storage)?;
+    let Some(first) = first.first() else {
+        return Ok(None);
+    };
+    let record = record_from_bytes(&first.wire)
+        .ok_or_else(|| RowsError::Storage("stored_control_chain_invalid".into()))?;
+    let RecordBody::Genesis { ts, .. } = &record.body else {
+        return Err(RowsError::Storage("stored_control_chain_invalid".into()));
+    };
+    Ok(Some(Genesis {
+        hash: crate::hex(&record_hash(&record)),
+        // Control records count in microseconds.
+        began_at_ms: ts / 1_000,
+    }))
+}
+
+fn running(genesis: &str, followup: Option<&Followup>) -> Value {
+    let (step, until) = match followup {
+        None => ("objects", None),
+        // Usage that the account service has not confirmed yet.
+        Some(f) if f.wipe.is_none() => ("usage", None),
+        Some(f) if !f.ready => ("rows", Some(f.deadline)),
+        Some(f) => ("late_uploads", Some(f.deadline)),
+    };
+    json!({
+        "ok": true,
+        "state": "running",
+        "genesis": genesis,
+        "step": step,
+        "late_uploads_until_ms": until,
+    })
+}
+
+fn find<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    followup: Option<&Followup>,
+    frozen: bool,
+    started_over: Option<String>,
+) -> R<Found> {
+    if account_erase::record(rows)?.is_some() {
+        return Ok(Found::Refused("account_deleted"));
+    }
+    if let Some(genesis) = followup
+        .and_then(|f| f.started_over.clone())
+        .or(started_over)
+    {
+        let reply = running(&genesis, followup);
+        return Ok(Found::Running { genesis, reply });
+    }
+    if let Some(code) = cleanup_control::removal(rows, followup.is_some() || frozen)? {
+        return Ok(Found::Refused(code));
+    }
+    // A wipe also has a time in which it waits for late uploads.
+    if crate::v3::wipe::unfinished(rows)? {
+        return Ok(Found::Refused("backup_wipe_running"));
+    }
+    Ok(match genesis(rows)? {
+        Some(genesis) => Found::Backup(genesis),
+        None => Found::Refused("unknown_account"),
+    })
+}
+
+/// What a maintainer compares with the person's own account of their computers
+/// and backups. The names of the computers are sealed, so their ids have to do.
+fn describe<B: SqlBackend>(rows: &SqlRows<B>, genesis: &Genesis) -> R<Value> {
+    #[derive(Deserialize)]
+    struct Seen {
+        #[serde(with = "serde_bytes")]
+        device: Vec<u8>,
+        at: u64,
+    }
+    #[derive(Deserialize)]
+    struct Number {
+        n: i64,
+    }
+    // An account that was only ever used in the older format may lack the tables.
+    fn existing<B: SqlBackend, T: for<'de> Deserialize<'de>>(
+        rows: &SqlRows<B>,
+        sql: &str,
+    ) -> R<Vec<T>> {
+        match rows.counting().query_typed::<T>(sql, &[]) {
+            Ok(found) => Ok(found.into_iter().map(|row| row.into_inner()).collect()),
+            Err(error) if error.contains("no such table") => Ok(Vec::new()),
+            Err(error) => Err(RowsError::Storage(error)),
+        }
+    }
+    let seen = |sql| -> R<BTreeMap<Vec<u8>, u64>> {
+        Ok(existing::<_, Seen>(rows, sql)?
+            .into_iter()
+            .map(|row| (row.device, row.at))
+            .collect())
+    };
+    let number = |sql| -> R<i64> {
+        Ok(existing::<_, Number>(rows, sql)?
+            .first()
+            .map_or(0, |row| row.n))
+    };
+    let backups =
+        seen("SELECT device,MAX(published_at) AS at FROM v3_generations GROUP BY device")?;
+    // The session lease is the only trace of a visit that is stored per
+    // computer. One that never opened a conversation has none.
+    let contacts = seen("SELECT device,renewed_at AS at FROM v3_device_leases")?;
+    let computers: Vec<Value> = routes_v2::verified_roster(rows)?
+        .devices
+        .values()
+        .map(|device| {
+            json!({
+                "device": crate::hex(device),
+                "newest_backup_at_ms": backups.get(device.as_slice()),
+                "last_contact_at_ms": contacts.get(device.as_slice()),
+            })
+        })
+        .collect();
+    // Backups in the older format aren't counted, so their number is unknown.
+    let current = rows.read_account_state()?.v3_ready;
+    let count = |sql| current.then(|| number(sql)).transpose();
+    Ok(json!({
+        "ok": true,
+        "state": "present",
+        "genesis": genesis.hash,
+        "began_at_ms": genesis.began_at_ms,
+        "computers": computers,
+        "backups": count("SELECT COUNT(*) AS n FROM v3_generations")?,
+        "sessions": count("SELECT COUNT(*) AS n FROM v3_containers")?,
+        "used_bytes": number("SELECT used_bytes AS n FROM v2_registers WHERE id=1")?,
+    }))
+}
+
+fn refused(code: &str) -> Value {
+    json!({"ok": false, "code": code})
+}
+
+impl EngramAccountDo {
+    fn start_over_rows(&self) -> SqlRows<impl SqlBackend + 'static> {
+        #[cfg(target_arch = "wasm32")]
+        let backend = Arc::new(self.worker_sql.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        let backend = Arc::new(rows_sql::MockSqlBackend::new());
+        let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
+        SqlRows::new(rows_sql::CountingSql::new(backend, counters))
+    }
+
+    /// The rows are read after the last await in here. A caller that awaits
+    /// before it acts on the answer has to check it again.
+    async fn find_backup<B: SqlBackend>(&self, rows: &SqlRows<B>) -> Result<Found> {
+        let started_over = crate::do_rows::storage(&self.state)
+            .get::<String>(STARTED_OVER)
+            .await?;
+        let (followup, frozen) = self.purge_runtime_state().await?;
+        find(rows, followup.as_ref(), frozen, started_over).map_err(failed)
+    }
+
+    pub(super) async fn show_backup(&self) -> Result<Value> {
+        let rows = self.start_over_rows();
+        match self.find_backup(&rows).await? {
+            Found::Refused(code) => Ok(refused(code)),
+            Found::Running { reply, .. } => Ok(reply),
+            Found::Backup(genesis) => describe(&rows, &genesis).map_err(failed),
+        }
+    }
+
+    pub(super) async fn start_over(&self, account: String, expected: String) -> Result<Value> {
+        let rows = self.start_over_rows();
+        let answer = |found| match found {
+            Found::Refused(code) => Some(refused(code)),
+            Found::Running { genesis, reply } if genesis == expected => Some(reply),
+            Found::Backup(genesis) if genesis.hash == expected => None,
+            Found::Running { .. } | Found::Backup(_) => Some(refused("genesis_changed")),
+        };
+        if let Some(reply) = answer(self.find_backup(&rows).await?) {
+            return Ok(reply);
+        }
+        // The deadline for late uploads is read from columns that an account
+        // may still lack if nothing has woken it since they were added.
+        self.ensure_claim_schema()?;
+        // As for a signed purge: arm before the commit, so that a restart right
+        // after it can't leave a purge that nobody continues.
+        self.purge_signed.set(true);
+        let committed = match self.arm_purge_retry().await {
+            Ok(()) => {
+                self.commit_start_over(&rows, account, expected.clone())
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if !matches!(committed, Ok(true)) {
+            // A computer may have signed a purge meanwhile, which needs the flag.
+            let purging = rows.account_removal().map_err(failed)?;
+            self.purge_signed
+                .set(purging.is_some_and(|removal| removal.purging));
+        }
+        if committed? {
+            worker::console_log!("backup_start_over genesis={expected}");
+            // A signed purge gives its computer a minute to ask for the pages.
+            // Nobody asks here.
+            crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
+        }
+        answer(self.find_backup(&rows).await?)
+            .ok_or_else(|| Error::RustError("start over was not committed".into()))
+    }
+
+    /// Commit what a signed `PurgeRequest` commits, except for its record. False
+    /// if the account changed after the caller looked at it.
+    async fn commit_start_over<B: SqlBackend + 'static>(
+        &self,
+        rows: &SqlRows<B>,
+        account: String,
+        expected: String,
+    ) -> Result<bool> {
+        let committed = Rc::new(RefCell::new(false));
+        let outcome = Rc::clone(&committed);
+        let page = rows.fork();
+        crate::do_rows::storage(&self.state)
+            .transaction(move |txn| async move {
+                let removal = txn
+                    .get_multiple(vec!["purge_followup", "purge_usage_frozen", STARTED_OVER])
+                    .await?;
+                if removal.size() != 0 {
+                    return Ok(());
+                }
+                match find(&page, None, false, None).map_err(failed)? {
+                    Found::Backup(genesis) if genesis.hash == expected => {}
+                    _ => return Ok(()),
+                }
+                // The alarm finds the account's objects by this id. An idle
+                // account from before it was stored may not have it.
+                page.record_account_identity(&account).map_err(failed)?;
+                page.counting()
+                    .exec_direct("UPDATE v2_registers SET purging=1 WHERE id=1", &[])
+                    .map_err(Error::RustError)?;
+                purge_lifecycle::preserve_receipt_deadline(&page).map_err(failed)?;
+                txn.put(STARTED_OVER, expected).await?;
+                *outcome.borrow_mut() = true;
+                Ok(())
+            })
+            .await?;
+        let committed = *committed.borrow();
+        Ok(committed)
+    }
+}

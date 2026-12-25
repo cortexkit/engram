@@ -16,6 +16,12 @@ const RETRY_MS: i64 = 60_000;
 /// deletion, so after this the purge goes on and those facts are lost.
 const LEDGER_WAIT_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
+/// Set together with the account's `purging` flag if a maintainer started this
+/// purge (`start_over`) and not a computer that signed it. The value is the hash
+/// of the backup's first record. The row wipe deletes this key; `Followup` takes
+/// the value over before that.
+pub(super) const STARTED_OVER: &str = "purge_started_over";
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Followup {
     pub account: String,
@@ -30,6 +36,9 @@ pub(super) struct Followup {
     pub wrappers_only: bool,
     #[serde(default)]
     pub erase_objects: bool,
+    /// The value of `STARTED_OVER`, if a maintainer started this purge.
+    #[serde(default)]
+    pub started_over: Option<String>,
 }
 
 impl Followup {
@@ -43,6 +52,7 @@ impl Followup {
             candidates: Vec::new(),
             wrappers_only: false,
             erase_objects: false,
+            started_over: None,
         }
     }
 }
@@ -161,6 +171,9 @@ impl EngramAccountDo {
 
     async fn arm_purge_fence(&self, account: &str) -> Result<()> {
         let account = account.to_owned();
+        let started_over = crate::do_rows::storage(&self.state)
+            .get::<String>(STARTED_OVER)
+            .await?;
         crate::do_rows::storage(&self.state)
             .transaction(move |txn| async move {
                 if !txn
@@ -170,7 +183,10 @@ impl EngramAccountDo {
                 {
                     txn.put(
                         "purge_followup",
-                        Followup::new(account, Date::now().as_millis() + 1),
+                        Followup {
+                            started_over,
+                            ..Followup::new(account, Date::now().as_millis() + 1)
+                        },
                     )
                     .await?;
                 }
@@ -345,6 +361,7 @@ impl EngramAccountDo {
                 "purge_followup",
                 Followup {
                     wipe: Some(rows_sql::purge_rows::WipeProgress::default()),
+                    started_over: prior.and_then(|f| f.started_over),
                     ..Followup::new(account.to_owned(), deadline)
                 },
             )

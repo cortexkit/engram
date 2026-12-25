@@ -16,6 +16,8 @@ mod purge_lifecycle;
 pub(crate) mod routes_v2;
 #[path = "rows_sql.rs"]
 pub mod rows_sql;
+#[path = "start_over.rs"]
+mod start_over;
 
 use rows_sql::AccountRows;
 

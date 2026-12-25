@@ -1,6 +1,7 @@
-# Used only by scripts/cleanup-control.mjs, never deployed. The remote binding
-# gives that script the deployed Worker's CleanupControl service, with the
-# signed-in developer's own access to the Cloudflare account.
+# Used only by scripts/cleanup-control.mjs and scripts/start-backup-over.mjs,
+# never deployed. The remote binding gives them the deployed Worker's
+# CleanupControl service, with the signed-in developer's own access to the
+# Cloudflare account.
 name = "engram-cleanup-control"
 compatibility_date = "2026-07-01"
 

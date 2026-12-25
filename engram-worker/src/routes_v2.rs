@@ -130,6 +130,12 @@ fn verified_fold(
             .map(|(fold, _)| fold),
     }
 }
+
+/// The computers on the account's signed list, and what else its records say.
+pub(super) fn verified_roster(rows: &impl rows_sql::AccountRows) -> rows_sql::R<RosterState> {
+    verified_fold(rows, None).map(|fold| fold.state().clone())
+}
+
 fn require_enrolled(rows: &impl rows_sql::AccountRows, device: &[u8; 16]) -> rows_sql::R<()> {
     if rows.roster()?.devices.contains(device) {
         Ok(())

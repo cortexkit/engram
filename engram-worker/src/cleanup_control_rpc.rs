@@ -1,6 +1,7 @@
 //! The `CleanupControl` service: look at an account's daily cleanup and lift a
-//! halt. It has no public route; the JavaScript entrypoint hands calls to the
-//! bridge below, which asks the account object.
+//! halt, look at its backup and delete one that nobody can open any more. It has
+//! no public route; the JavaScript entrypoint hands calls to the bridge below,
+//! which asks the account object.
 use serde::{Deserialize, Serialize};
 
 pub(crate) const PATH: &str = "/internal/cleanup-control";
@@ -12,6 +13,12 @@ pub(crate) enum Call {
     Resume {
         expected_reason: String,
         expected_since_ms: Option<u64>,
+    },
+    Backup,
+    StartOver {
+        /// The account object can't derive its account from its own name.
+        account: String,
+        expected_genesis: String,
     },
 }
 
@@ -25,7 +32,7 @@ mod bridge {
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct ShowRequest {
+    struct AccountRequest {
         account_id: String,
     }
 
@@ -40,6 +47,13 @@ mod bridge {
         expected_since_ms: Option<u64>,
     }
 
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StartOverRequest {
+        account_id: String,
+        expected_genesis: String,
+    }
+
     // worker-build attaches free functions to the default entrypoint. A static
     // method on an unexported bridge class is reachable only from our JS shim.
     #[wasm_bindgen]
@@ -49,17 +63,42 @@ mod bridge {
     impl CleanupControlRpc {
         pub fn show(request: JsValue, env: Env) -> Promise {
             future_to_promise(async move {
-                let request: ShowRequest = parse(&request)?;
-                answer(&request.account_id, Call::Show, &env).await
+                let request: AccountRequest = parse(&request)?;
+                answer(&request.account_id, |_| Call::Show, &env).await
             })
         }
 
         pub fn resume(request: JsValue, env: Env) -> Promise {
             future_to_promise(async move {
                 let request: ResumeRequest = parse(&request)?;
-                let call = Call::Resume {
+                let call = |_| Call::Resume {
                     expected_reason: request.expected_reason,
                     expected_since_ms: request.expected_since_ms,
+                };
+                answer(&request.account_id, call, &env).await
+            })
+        }
+
+        pub fn backup(request: JsValue, env: Env) -> Promise {
+            future_to_promise(async move {
+                let request: AccountRequest = parse(&request)?;
+                answer(&request.account_id, |_| Call::Backup, &env).await
+            })
+        }
+
+        pub fn start_over(request: JsValue, env: Env) -> Promise {
+            future_to_promise(async move {
+                let request: StartOverRequest = parse(&request)?;
+                let expected_genesis = request.expected_genesis;
+                // Only the spelling that `backup` answers with can match.
+                if crate::decode_hex::<32>(&expected_genesis)
+                    .is_none_or(|hash| crate::hex(&hash) != expected_genesis)
+                {
+                    return Err(invalid());
+                }
+                let call = |account| Call::StartOver {
+                    account,
+                    expected_genesis,
                 };
                 answer(&request.account_id, call, &env).await
             })
@@ -77,13 +116,14 @@ mod bridge {
 
     async fn answer(
         account_id: &str,
-        call: Call,
+        call: impl FnOnce(String) -> Call,
         env: &Env,
     ) -> std::result::Result<JsValue, JsValue> {
         let account = Some(account_id)
             .filter(|id| id.len() == 26)
             .and_then(crate::auth::account_hex_from_sub)
             .ok_or_else(invalid)?;
+        let call = call(account.clone());
         let reply = dispatch(&account, &call, env)
             .await
             .map_err(|error| JsError::new(&error.to_string()))?;

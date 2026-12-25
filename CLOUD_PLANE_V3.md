@@ -430,9 +430,10 @@ Two more words are reported the same way although nothing is halted:
 `not_completed`, no sweep got through all its phases for 72 hours. There is
 nothing to lift for them; they end when a sweep completes or the figures add up.
 
-`CleanupControl` is a named service entrypoint with two methods and no public
-route. Whoever can bind a service in the Worker's Cloudflare account can call
-it; there is no further switch or secret.
+`CleanupControl` is a named service entrypoint without a public route. Whoever
+can bind a service in the Worker's Cloudflare account can call it; there is no
+further switch or secret. Two of its methods are for a halt; the other two are
+described in [the next section](#when-nobody-can-open-a-backup-any-more).
 
 - `show({account_id})` only reads. It answers with the halt or one of the two
   other words (or null), used and charged bytes, the quota, the number of
@@ -457,6 +458,72 @@ sweep halts again before it deletes the affected objects.
 From a developer's computer that is signed in to Wrangler,
 `node scripts/cleanup-control.mjs <account id>` shows the account, and
 `--execute` also lifts the halt it has just shown.
+
+### When nobody can open a backup any more
+
+A person whose computers are all gone and who has no recovery key can't open
+the backup of their account, and can't start a new one either: a new computer
+shows `needs_approval`, and no computer is left that could agree. A maintainer
+can delete that backup by hand, so that the account can begin again.
+
+**What gets lost**, for good: everything in the account's cloud backup, with the
+conversations and the recovery copy. Nobody can bring it back.
+
+**What has to be proved first:**
+
+1. The person signs in to the account and asks for the deletion in writing.
+2. The number of computers and the times of their last backups match what the
+   person says. The cloud can't read the names of the computers. Their ids are
+   what `devicePseudonym` in `engram.status` shows on a computer.
+3. No computer of the list has made a backup or been in contact in the last
+   days. Otherwise that computer is the way in: it can approve the new one.
+4. The person has looked for the recovery key. With it, `engram.recover` opens
+   the backup and nothing has to be deleted.
+
+**How:** from a developer's computer that is signed in to Wrangler,
+`node scripts/start-backup-over.mjs <account id>` shows the backup and changes
+nothing. `node scripts/start-backup-over.mjs <account id> <first record>
+--execute` deletes it, where `<first record>` is the hash that the first call
+printed. The script waits up to a minute and then says how to look again.
+
+Two methods of `CleanupControl` do this:
+
+- `backup({account_id})` only reads. It answers with the hash of the first
+  record (`genesis`) and its time by the clock of the computer that made it, the
+  number of backups and sessions (null for an account in the older format), the
+  used bytes, and the computers on the signed list. Each has its id, the time of
+  its newest backup, and the time of its last session lease. That lease is the
+  only contact stored per computer; one that never opened a conversation has
+  none.
+- `start_over({account_id, expected_genesis})` deletes that backup and no other.
+  It answers `genesis_changed` if the account has another first record, so a
+  repeated call can't delete the backup that the person has started since.
+
+`start_over` commits what a signed purge commits: the `purging` flag and the time
+until which an upload that was allowed before can still arrive. The account's
+alarm does the rest, on the path that finishes
+[a signed purge](#full-account-purge-is-different) whose computer is gone. Until
+it is done, both methods answer `running` with the current step: `objects`,
+`usage`, `rows` or `late_uploads`. Then they answer `unknown_account`, every
+other request gets `account not found`, and a new first record is accepted.
+Nothing permanent is left behind, unlike after an account erasure.
+
+It mostly takes seconds. The `usage` step waits until the account service has
+taken the last usage, 30 days at most. The `late_uploads` step ends
+three minutes after the last upload permission has expired. After that, a new
+computer can go on showing `needs_approval` for up to three hours, because the
+account service counts on the cloud's last hourly report for that long.
+
+Both methods refuse an account that is erased or being erased
+(`account_deleted`), one with a purge that a computer signed
+(`account_purging`), and one with a backup wipe that hasn't finished
+(`backup_wipe_running`).
+
+**What other computers of the account see:** one that turns up later stops
+backing up, and nothing on it is deleted. The cloud answers it `account not
+found`, and `device_not_enrolled` once a new backup exists. It can join that one
+with a person's yes, as any computer that was removed. Its earlier backups are
+gone all the same, which is one more reason for the third check above.
 
 ## Device-leased sessions
 

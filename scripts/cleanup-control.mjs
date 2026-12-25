@@ -75,7 +75,8 @@ export async function run(args, connect, out) {
   return 0;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+/** Runs a script's `run` with the methods it needs of the deployed service. */
+export async function main(name, run, methods) {
   let proxy;
   const connect = async () => {
     const require = createRequire(new URL("../engram-worker/package.json", import.meta.url));
@@ -86,17 +87,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const binding = proxy.env.CLEANUP_CONTROL;
     // Never return the binding itself from an async function: `await` would
     // ask it for `then`, and it takes any name for a method of the service.
-    return {
-      show: (request) => binding.show(request),
-      resume: (request) => binding.resume(request),
-    };
+    return Object.fromEntries(methods.map((method) => [method, (request) => binding[method](request)]));
   };
   try {
     process.exitCode = await run(process.argv.slice(2), connect, console.log);
   } catch (error) {
-    console.error(`cleanup-control failed: ${error?.message ?? error}`);
+    console.error(`${name} failed: ${error?.message ?? error}`);
     process.exitCode = 1;
   } finally {
     await proxy?.dispose();
   }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await main("cleanup-control", run, ["show", "resume"]);
 }

@@ -12,8 +12,8 @@ fn failed(error: rows_sql::RowsError) -> Error {
     Error::RustError(error.to_string())
 }
 
-/// Why this account has no daily cleanup to look at or resume, if so.
-fn refusal<B: rows_sql::SqlBackend>(
+/// Whether the account is gone or on its way out.
+pub(super) fn removal<B: rows_sql::SqlBackend>(
     rows: &rows_sql::SqlRows<B>,
     purging: bool,
 ) -> rows_sql::R<Option<&'static str>> {
@@ -27,16 +27,42 @@ fn refusal<B: rows_sql::SqlBackend>(
         None => Some("unknown_account"),
         Some(removal) if removal.purging => Some("account_purging"),
         Some(removal) if removal.backup_wiping => Some("backup_wipe_running"),
-        // The registers of an account whose figures don't add up can be
-        // unreadable as a whole. It must be shown all the same.
-        Some(_) if !rows.read_account_state()?.v3_ready => Some("backup_wipe_required"),
         Some(_) => None,
     })
 }
 
+/// Why this account has no daily cleanup to look at or resume, if so.
+fn refusal<B: rows_sql::SqlBackend>(
+    rows: &rows_sql::SqlRows<B>,
+    purging: bool,
+) -> rows_sql::R<Option<&'static str>> {
+    if let Some(code) = removal(rows, purging)? {
+        return Ok(Some(code));
+    }
+    // The registers of an account whose figures don't add up can be
+    // unreadable as a whole. It must be shown all the same.
+    Ok((!rows.read_account_state()?.v3_ready).then_some("backup_wipe_required"))
+}
+
 impl EngramAccountDo {
     pub(super) async fn accept_cleanup_control(&self, req: &mut Request) -> Result<Response> {
-        let call: Call = req.json().await?;
+        let resume = match req.json::<Call>().await? {
+            Call::Show => None,
+            Call::Resume {
+                expected_reason,
+                expected_since_ms,
+            } => Some(Halt {
+                reason: expected_reason,
+                since_ms: expected_since_ms,
+            }),
+            Call::Backup => return Response::from_json(&self.show_backup().await?),
+            Call::StartOver {
+                account,
+                expected_genesis,
+            } => {
+                return Response::from_json(&self.start_over(account, expected_genesis).await?);
+            }
+        };
         let (followup, frozen) = self.purge_runtime_state().await?;
         let purging = followup.is_some() || frozen;
         let now = self.maintenance_now();
@@ -55,15 +81,7 @@ impl EngramAccountDo {
                 if let Some(code) = refusal(&rows, purging)? {
                     return Ok(json!({"ok": false, "code": code}));
                 }
-                if let Call::Resume {
-                    expected_reason,
-                    expected_since_ms,
-                } = call
-                {
-                    let expected = Halt {
-                        reason: expected_reason,
-                        since_ms: expected_since_ms,
-                    };
+                if let Some(expected) = resume {
                     if !sweep::resume(&rows, &expected, now)? {
                         return Ok(json!({
                             "ok": false,

@@ -124,7 +124,7 @@ async function eraseFixture(request, env, operation) {
       return json({ type: error.name, code: error.message }, 409);
     }
   }
-  if (operation === "cleanup-show" || operation === "cleanup-resume") {
+  if (/^cleanup-(show|resume|backup|start_over)$/.test(operation)) {
     try {
       return json(await env.CLEANUP_CONTROL[operation.slice("cleanup-".length)](await request.json()));
     } catch (error) {
