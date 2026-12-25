@@ -237,6 +237,12 @@ def check_no_build_paths(name, content, folders=None):
                 raise ValueError(f"{name}: contains a path under {label}: .../{rest}")
 
 
+def check_windows_name(name, content):
+    """The Task Manager and the firewall's question show this name of the program."""
+    if "Backup and Restore".encode("utf-16-le") not in content:
+        raise ValueError(f"{name}: Windows would show no name for this program")
+
+
 def verify_target(args):
     validate_revision(args.revision)
     path = archive_path(args.directory, args.target)
@@ -250,6 +256,8 @@ def verify_target(args):
             check_no_build_paths(entry.filename, content)
             if entry == member:
                 check_no_home_folder(entry.filename, content)
+                if args.target.startswith("windows-"):
+                    check_windows_name(entry.filename, content)
         executable = extract_program(archive, member, scratch)
         if args.target.startswith("linux-"):
             subprocess.run(["bash", str(ROOT / "scripts/check-release-binaries.sh"), str(executable)], check=True)

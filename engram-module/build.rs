@@ -6,11 +6,20 @@
 //! Both stay unset when git is unavailable (a source tarball, a vendored
 //! copy), and the module then declares the commit absent with a reason rather
 //! than a placeholder that two unidentified builds would share.
+//!
+//! It also gives the Windows program the name that people see in the Task
+//! Manager and in the firewall's question.
 
+use cortexkit_windows_program_info::{embed, module_name, Program};
 use std::path::Path;
 use std::process::Command;
 
 fn main() {
+    embed(&Program {
+        file: "ck-engram",
+        description: module_name("engram"),
+        version: env!("CARGO_PKG_VERSION"),
+    });
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let workspace = Path::new(&manifest_dir).join("..");
     // HEAD and the branch ref move on a commit, checkout or fast-forward, and

@@ -390,6 +390,11 @@ class ArchiveTest(ScratchRepository):
                 self.archive().unlink()
         assets.check_no_home_folder("ck-engram", b"https://example.com/users/someone/ and /cargo/registry/src/")
 
+    def test_a_windows_program_without_a_name_is_refused(self):
+        assets.check_windows_name("ck-engram.exe", b"MZ" + "Backup and Restore".encode("utf-16-le"))
+        with self.assertRaisesRegex(ValueError, "would show no name"):
+            assets.check_windows_name("ck-engram.exe", b"MZ Backup and Restore")
+
     def test_a_complete_release_is_assembled(self):
         self.pack_all()
         result = self.assemble(ENGRAM_REQUIRES_CORE="0.25.0")
