@@ -152,13 +152,13 @@ fn start_again_in(new_account: [u8; 16]) {
             started["result"]["setup"]["state"], "setting_up",
             "{started}"
         );
-        let on = a
-            .overview_until(|view| {
-                assert_ne!(view["setup"]["state"], "failed", "{view}");
-                view["setup"]["state"] == "on" && view["lastBackupAt"].is_u64()
-            })
-            .await;
-        assert_eq!(on["state"], "up_to_date", "{on}");
+        a.overview_until(|view| {
+            assert_ne!(view["setup"]["state"], "failed", "{view}");
+            view["setup"]["state"] == "on"
+                && view["lastBackupAt"].is_u64()
+                && view["state"] == "up_to_date"
+        })
+        .await;
         assert_eq!(service.exchanges(), 1, "one yes is enough");
 
         // Laptop uses it.
