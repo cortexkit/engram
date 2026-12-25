@@ -242,7 +242,17 @@ pub(crate) fn dev_cloud_env(config_home: &Path) -> (String, String) {
 pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    std::env::temp_dir().join(format!("{label}-{}-{n}", process::id()))
+    temp_root().join(format!("{label}-{}-{n}", process::id()))
+}
+
+/// The computer's temporary folder. On macOS its usual path goes through a link,
+/// and engram backs up no project whose path does.
+pub(crate) fn temp_root() -> PathBuf {
+    let root = std::env::temp_dir();
+    // On Windows, the resolved path has a form that few programs take.
+    #[cfg(unix)]
+    let root = root.canonicalize().unwrap_or(root);
+    root
 }
 
 pub(crate) struct TestDaemon {
@@ -666,7 +676,7 @@ pub(crate) async fn control_rpc(
     corr: u64,
     body: Value,
 ) -> subc_protocol::Frame {
-    let frame = subc_protocol::Frame::build(
+    let request = subc_protocol::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Passive, false),
         0,
@@ -676,13 +686,21 @@ pub(crate) async fn control_rpc(
     )
     .unwrap();
     timeout(READ_TIMEOUT, async {
-        write_frame(stream, &frame).await.unwrap();
+        write_frame(stream, &request).await.unwrap();
         loop {
             let frame = read_frame_timeout(stream).await;
             if frame.header.channel == 0
                 && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
                 && frame.header.corr == corr
             {
+                // The internal services aren't there before the end of the start. A
+                // refusal as `module_warming` comes earlier; one test looks at it.
+                let refusal = serde_json::from_slice::<Value>(&frame.body);
+                if refusal.is_ok_and(|r| r["code"] == "busy" && still_starting(&r)) {
+                    sleep(Duration::from_millis(50)).await;
+                    write_frame(stream, &request).await.unwrap();
+                    continue;
+                }
                 return frame;
             }
         }
@@ -887,16 +905,24 @@ pub(crate) async fn route_request_with(
     let reply = timeout(wait, async {
         write_frame(stream, &frame).await.unwrap();
         loop {
-            let frame = read_frame_timeout_with(stream, wait).await;
-            if frame.header.corr == corr
-                && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+            let reply = read_frame_timeout_with(stream, wait).await;
+            if reply.header.corr == corr
+                && matches!(reply.header.ty, FrameType::Response | FrameType::Error)
             {
+                let refused = reply.header.ty == FrameType::Error;
                 engram_worker_harness::record_rpc_reply(
                     body["method"].as_str().unwrap_or("<unknown>"),
-                    &frame.body,
-                    frame.header.ty == FrameType::Error,
+                    &reply.body,
+                    refused,
                 );
-                return frame;
+                // How long the start takes depends on the computer.
+                if refused && serde_json::from_slice(&reply.body).is_ok_and(|r| still_starting(&r))
+                {
+                    sleep(Duration::from_millis(50)).await;
+                    write_frame(stream, &frame).await.unwrap();
+                    continue;
+                }
+                return reply;
             }
         }
     })

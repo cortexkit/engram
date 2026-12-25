@@ -66,7 +66,7 @@ struct Snapshot {
 /// A file the test fixture writes itself, which a refused request must leave
 /// byte-identical. Everything else under the data home is engram's own output.
 fn is_fixture_file(path: &Path) -> bool {
-    path.starts_with(std::env::temp_dir())
+    path.starts_with(support::temp_root())
         && !path.components().any(|part| {
             matches!(
                 part.as_os_str().to_str(),

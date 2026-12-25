@@ -107,8 +107,11 @@ impl Twin {
     }
 
     /// Everything that a question without a yes must leave as it is.
-    fn setup(&self) -> (Vec<u8>, Vec<u8>) {
+    fn setup(&self) -> (Value, Vec<u8>) {
         let state = std::fs::read(data(&self.daemon.home).join("keystore.json")).unwrap();
+        let mut state: Value = serde_json::from_slice(&state).unwrap();
+        // The check of the recovery copy after a start notes here what it saw.
+        state["verified_recovery_copy"].take();
         (state, self.keys())
     }
 
