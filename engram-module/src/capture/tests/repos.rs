@@ -324,6 +324,11 @@ fn repo_discovery_timeout_bounds_capture_and_status_and_preserves_other_roots() 
     use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
 
+    // Enough for the fake Git to write its line, also on a Mac, which checks a new
+    // program before its first start. Nobody waits for its 30 seconds.
+    const TIMEOUT: Duration = Duration::from_secs(1);
+    const BOUND: Duration = Duration::from_secs(20);
+
     let _kdf_slot = crate::test_support::kdf();
     let (data_home, state) = fleet_backup_test_fixture();
     let state = Arc::new(state);
@@ -345,7 +350,7 @@ fn repo_discovery_timeout_bounds_capture_and_status_and_preserves_other_roots() 
     let mut permissions = std::fs::metadata(&fake_git).unwrap().permissions();
     permissions.set_mode(0o700);
     std::fs::set_permissions(&fake_git, permissions).unwrap();
-    let _fake = repos::tests::install_fake_git(&stuck, fake_git, Duration::from_millis(150));
+    let _fake = repos::tests::install_fake_git(&stuck, fake_git, TIMEOUT);
     register_test_roots(&state, vec![stuck.clone(), healthy.clone()]);
 
     let (reply_tx, reply_rx) = mpsc::channel();
@@ -356,11 +361,11 @@ fn repo_discovery_timeout_bounds_capture_and_status_and_preserves_other_roots() 
         let _ = reply_tx.send((started.elapsed(), reply));
     });
     let (capture_elapsed, run) = reply_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(BOUND)
         .expect("an unreadable bound root must not block capture");
     let run = run.expect("the healthy root must still be captured");
     assert!(
-        capture_elapsed < Duration::from_secs(5),
+        capture_elapsed < BOUND,
         "capture exceeded the test's discovery bound"
     );
     let journal = run_journal(&state, &run);
@@ -416,7 +421,7 @@ fn repo_discovery_timeout_bounds_capture_and_status_and_preserves_other_roots() 
     let started = Instant::now();
     let status = state.status(&json!({}));
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < BOUND,
         "an unreadable bound root must not block backup.status"
     );
     let status_skip = status["repoBackup"]["skips"]

@@ -231,8 +231,8 @@ fn a_removal_that_never_got_through_waits_for_the_person() {
 fn another_recovery_key_needs_the_person_and_the_page_says_so() {
     let _slot = kdf();
     let mut home = Household::new();
-    // Names are remembered for the whole process, so this one gets a computer
-    // that no other test has.
+    // Names are remembered for the whole process, so this test gets a computer and a
+    // name that no other test has.
     let d = SigningKey::from_bytes(&[0x7D; 32]);
     home.append(&home.a.signer(), addition(&d));
     home.a.state.check_membership();
@@ -243,7 +243,7 @@ fn another_recovery_key_needs_the_person_and_the_page_says_so() {
         &ks.account_id,
         pseudonym(&d),
         0,
-        "Attic laptop",
+        "Loft laptop",
     );
     interrupt(&home, &d);
     home.restart_a();
@@ -271,12 +271,12 @@ fn another_recovery_key_needs_the_person_and_the_page_says_so() {
 
     // Its name is known if this process read it before.
     crate::device_name::roster_names(&ks, &json!({"names": [name.unwrap()]}));
-    row["name"] = json!("Attic laptop");
+    row["name"] = json!("Loft laptop");
     assert_eq!(marked_rows(&home.a, later), [row]);
     let (_, sentence) = page(&home.a, later);
     let sentence = sentence.as_str().unwrap();
     assert!(
-        sentence.ends_with("yet. Remove \"Attic laptop\" once more to finish it."),
+        sentence.ends_with("yet. Remove \"Loft laptop\" once more to finish it."),
         "{sentence}"
     );
     home.a.state.refresh_health_cache();
