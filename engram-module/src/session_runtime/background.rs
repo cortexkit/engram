@@ -34,6 +34,7 @@ pub(crate) enum RecoveryAttempt {
 pub(crate) struct SessionBackground {
     pub(crate) verification: Arc<SessionJobs>,
     pub(crate) uploads: Arc<SessionJobs>,
+    pub(crate) first_copy_room: super::container_replacement::room::FirstCopyRoom,
     worker_tokens: Mutex<Option<(String, Arc<cloud::WorkerTokenCache>)>>,
 }
 
@@ -42,6 +43,7 @@ impl Default for SessionBackground {
         Self {
             verification: Arc::new(SessionJobs::new(JobKind::Verify)),
             uploads: Arc::new(SessionJobs::new(JobKind::Upload)),
+            first_copy_room: Default::default(),
             worker_tokens: Mutex::new(None),
         }
     }

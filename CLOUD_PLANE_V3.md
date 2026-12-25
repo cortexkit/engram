@@ -715,11 +715,13 @@ in the daemon.
 A takeover also asks the cloud to remove a container that has less of a session
 than this computer. The floors of a container never go down, so a history that
 starts earlier can't go into it. The removal names exactly the head that was
-compared,
-and it is recorded in the same store transaction that forgets the cloud records
-of the session. The session stays held here, and nobody binds it before the
+compared, and it is recorded in the same store transaction that forgets the
+cloud records of the session. The session stays held here, and nobody binds it before the
 request was answered: a failure is tried again within a minute, because nobody
-can write to the session meanwhile. The next bind makes the first copy. See
+can write to the session meanwhile. The next bind makes the first copy. The
+Worker checks credit and storage limit on claims, not on `container_remove`, so
+the daemon reads the account state first and sends no removal unless the credit
+isn't exhausted and the limit has room for the whole new copy. See
 [The most complete copy wins](SESSION_WRITER_CONTRACT.md#the-most-complete-copy-wins),
 [`container_replacement.rs`](engram-store/src/container_replacement.rs) in the
 store and

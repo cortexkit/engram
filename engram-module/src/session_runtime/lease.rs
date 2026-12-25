@@ -1196,6 +1196,7 @@ impl EngramState {
             progress.recovery_retries.remove(&session_ref);
             progress.held_elsewhere.remove(&session_ref);
             progress.waiting_for_worker.remove(&session_ref);
+            progress.waiting_for_room.remove(&session_ref);
         }
         Ok(())
     }

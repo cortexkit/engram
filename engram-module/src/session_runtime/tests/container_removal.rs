@@ -34,10 +34,20 @@ pub(super) struct Rig {
 
 impl Rig {
     pub(super) fn new(id: [u8; 16]) -> Option<Self> {
+        Self::with_bindings(id, false)
+    }
+
+    /// An account whose uploads depend on its credit, and that has some.
+    pub(super) fn with_credit(id: [u8; 16]) -> Option<Self> {
+        Self::with_bindings(id, true)
+    }
+
+    fn with_bindings(id: [u8; 16], credit: bool) -> Option<Self> {
         let (worker, path, state, direct, _) = session_fix_worker_with_bindings(
             id,
             HarnessBindings {
                 cloud_plane_version: 3,
+                credit,
                 ..Default::default()
             },
         )?;
@@ -304,7 +314,11 @@ impl Rig {
             .unwrap()
     }
 
-    fn used(&self) -> u64 {
+    pub(super) fn change_cloud(&self, sql: &str) {
+        self.hook(json!({"operation":"sweep_fixture","data":{"action":"sql","sql":sql}}));
+    }
+
+    pub(super) fn used(&self) -> u64 {
         self.sql("SELECT used_bytes FROM v2_registers WHERE id=1")
     }
 

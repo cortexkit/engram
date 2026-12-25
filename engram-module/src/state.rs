@@ -375,6 +375,9 @@ pub(crate) struct SessionProgressHealth {
     pub(crate) previous_lease_waits: std::collections::BTreeSet<[u8; 16]>,
     /// Sessions whose cloud copy a Worker that knows how has to replace first.
     pub(crate) waiting_for_worker: std::collections::BTreeSet<[u8; 16]>,
+    /// Sessions whose cloud copy stays until there is credit and room for a more
+    /// complete one, with the time in Unix milliseconds when they last looked.
+    pub(crate) waiting_for_room: std::collections::BTreeMap<[u8; 16], u64>,
     pub(crate) held_elsewhere: std::collections::BTreeSet<[u8; 16]>,
     pub(crate) verifying: std::collections::BTreeMap<[u8; 16], usize>,
     pub(crate) uploading: std::collections::BTreeMap<[u8; 16], usize>,

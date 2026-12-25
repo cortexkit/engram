@@ -45,6 +45,8 @@ fn said(from: usize, to: usize) -> Vec<u8> {
         .collect()
 }
 
+mod room;
+
 macro_rules! computers {
     ($id:expr) => {{
         let Some(rig) = Rig::new($id) else {
@@ -540,6 +542,16 @@ fn an_interrupted_replacement_loses_nothing_real_worker() {
                 "lease_acquiring"
             );
             assert_eq!(rig.lease(), None);
+            // Its turn hasn't come again, so there is nothing to do and nothing
+            // to report.
+            let sent = rig.requests(|| {
+                for _ in 0..3 {
+                    rig.tick();
+                }
+            });
+            let sent: Vec<_> = sent.iter().filter_map(operation).collect();
+            assert!(sent.is_empty(), "{stop:?}: {sent:?}");
+            rig.assert_healthy();
         }
         if stop == Stop::AfterBind {
             // The upload of the new first copy doesn't arrive either.
@@ -692,6 +704,49 @@ fn a_worker_that_cannot_delete_containers_makes_the_session_wait_real_worker() {
     assert!(!summary(&rig).contains(sentence));
     rig.goes_on(OLD, OLD + 2);
     rig.assert_whole(OLD + 2);
+    rig.assert_stays_whole(&mut second, OLD + 2);
+    second.close();
+    rig.close();
+}
+
+/// The Worker is put back to an older version after it said that it knows the
+/// operation. The conversation waits as if it had never known it, not for the
+/// hours after which a removal that nobody waits for is tried again.
+#[test]
+fn a_worker_rolled_back_before_the_removal_makes_the_session_wait_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _folds = SmallFolds::new();
+    let (mut rig, mut second) = computers!(*b"more-rolled-back");
+    rig.on_both(&mut second);
+    rig.wipes(&second.state);
+    rig.makes_a_short_copy(&second);
+    rig.switch(&mut second);
+    // The first removal only asks whether the Worker knows the operation.
+    session::device_lease::worker_features::forget_answers();
+    let mut removals = 0;
+    rig.proxy.set_fault(Some(Box::new(move |request| {
+        removals += u32::from(is_remove(request));
+        (is_remove(request) && removals > 1).then_some(ProxyFault::UnknownOperation)
+    })));
+    rig.ticks_until(|| rig.removal_recorded());
+    assert!(!rig.removal_pending(), "the next bind decides again");
+    assert!(rig.container().is_some());
+    assert_eq!(rig.held(), Some((1, OLD as u64)));
+    rig.assert_whole(OLD);
+
+    rig.ticks_until(|| rig.lease() == Some(engram_store::LeaseState::TakeoverVerify));
+    rig.tick();
+    assert_eq!(
+        rig.lease(),
+        Some(engram_store::LeaseState::TakeoverVerify),
+        "the short copy isn't adopted"
+    );
+    rig.assert_whole(OLD);
+    rig.proxy.set_fault(None);
+    session::device_lease::worker_features::age_answers(std::time::Duration::from_secs(3 * 60));
+    rig.bound();
+    rig.goes_on(OLD, OLD + 2);
     rig.assert_stays_whole(&mut second, OLD + 2);
     second.close();
     rig.close();

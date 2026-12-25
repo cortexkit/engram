@@ -1540,7 +1540,11 @@ impl EngramState {
         };
         if let Err((code, detail)) = result {
             let reason = format!("verification: {code}: {detail}");
-            if code == "lease_acquiring" {
+            let looked_for_room = self.waits_for_room_since(session);
+            if code == "lease_acquiring" && looked_for_room.is_some() {
+                // Neither a failure nor a retry that is due soon.
+                tracing::debug!(session = %hex16(&session), detail = %reason, "a session waits");
+            } else if code == "lease_acquiring" {
                 // Nothing failed: the session has to be bound or checked again.
                 self.log_session_recovery_retry(session, &reason);
             } else {
@@ -1553,7 +1557,11 @@ impl EngramState {
             }) {
                 lane.clear_queued_verification();
             }
-            RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
+            // Looking for room again sooner would read the whole history for nothing.
+            let soon = session_recovery_now_ms().saturating_add(30_000);
+            RecoveryAttempt::Deferred(Some(looked_for_room.map_or(soon, |at| {
+                soon.max(super::container_replacement::room::next_look_ms(at))
+            })))
         } else {
             lane.clear_queued_verification();
             lane.clear_restart_resume();

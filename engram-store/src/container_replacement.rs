@@ -282,6 +282,36 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// The bytes of the first copy that would replace `cloud`: every record held
+    /// here, and what an import would add from the cloud before that.
+    pub fn first_copy_bytes(
+        &self,
+        session: [u8; 16],
+        cloud: &ComparedCloudCopy<'_>,
+    ) -> Result<u64, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut bytes: u64 = conn.query_row(
+                    "SELECT COALESCE(SUM(length(bytes)),0) FROM session_wal_records
+                     WHERE session_ref=?1",
+                    [session],
+                    |row| get_unsigned(row, 0),
+                )?;
+                for (label, end) in cloud.ends {
+                    let floor = cloud
+                        .state
+                        .streams
+                        .iter()
+                        .find(|stream| &stream.label == label)
+                        .map_or(0, |stream| stream.floor);
+                    let here = local_stream(conn, session, label)?.end.max(floor);
+                    bytes = bytes.saturating_add(end.saturating_sub(here));
+                }
+                Ok(bytes)
+            })
+            .map_err(Into::into)
+    }
+
     /// Prepare the import of the records that only the cloud has, without
     /// adopting its floors: the history here starts earlier and is going to
     /// replace the cloud's. A stream that this computer never had starts at the

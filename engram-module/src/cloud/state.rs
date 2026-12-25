@@ -85,17 +85,30 @@ impl CloudTarget {
     }
 
     pub(crate) fn read_usage_state(&self, ks: &Keystore) -> Result<UsageReading, CloudError> {
+        self.read_own_state(ks).map(|(_, usage)| usage)
+    }
+
+    /// How many bytes the cloud would take from this account now, or None if it
+    /// takes no upload because the credit is used up.
+    pub(crate) fn read_upload_room(&self, ks: &Keystore) -> Result<Option<u64>, CloudError> {
+        let (state, usage) = self.read_own_state(ks)?;
+        let exhausted = credit::Status::read(&state).is_some_and(credit::Status::exhausted);
+        Ok((!exhausted).then(|| usage.free_bytes()))
+    }
+
+    fn read_own_state(&self, ks: &Keystore) -> Result<(Value, UsageReading), CloudError> {
         // Use one short-lived token for this read, even if a transport retry is needed.
         let bearer = self
             .mint_worker_token_once(&Self::mint_credentials(ks))
             .map_err(AttemptError::into_cloud_error)?;
-        let (_, usage) =
+        let (state, usage) =
             self.read_account_state(&ks.account_id, &ks.device_pseudonym, "state read", || {
                 bearer.as_str()
             })?;
-        usage.ok_or_else(|| {
+        let usage = usage.ok_or_else(|| {
             CloudError::InvalidStateReply("invalid used_bytes or quota_bytes".into())
-        })
+        })?;
+        Ok((state, usage))
     }
 
     fn read_account_state<B: std::fmt::Display>(

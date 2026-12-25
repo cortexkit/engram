@@ -46,6 +46,11 @@ pub(crate) fn supported_now(target: &CloudTarget, account: [u8; 16]) -> Result<b
     }
 }
 
+/// Whether the Worker has said within minutes that it doesn't know the operation.
+pub(crate) fn known_unsupported_now(target: &CloudTarget) -> bool {
+    known_within(target, Feature::ContainerRemove, WAITING_RECHECK) == Some(false)
+}
+
 fn ask(target: &CloudTarget, account: [u8; 16]) -> Result<bool, CloudError> {
     let runtime = target.session_runtime(account)?;
     let mut lease = runtime

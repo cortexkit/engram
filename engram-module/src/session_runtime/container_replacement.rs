@@ -10,6 +10,8 @@ use crate::*;
 use engram_core::cloud::token::{AncestryHeader, SignedToken, TokenBlob};
 use engram_store::{ComparedCloudCopy, CopyComparison};
 
+pub(crate) mod room;
+
 type VerifyError = (String, String);
 
 fn compare_again(detail: &str) -> VerifyError {
@@ -172,12 +174,33 @@ impl EngramState {
             CopyComparison::Cloud => return Ok(0),
             CopyComparison::Kept { lost_bytes } => return Ok(lost_bytes),
             CopyComparison::CutPending => {
+                self.session_progress_health
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .waiting_for_room
+                    .remove(&session);
                 return Err(compare_again(
                     "this computer has more of the session than the cloud, and a move or an \
                      archive still needs it as it is",
-                ))
+                ));
             }
             CopyComparison::Here => {}
+        }
+        // An old Worker that is known to refuse needs no other question. A new
+        // one is asked for room first, before anything about a removal is sent.
+        if !removal::known_unsupported_now(target) {
+            let held = store
+                .first_copy_bytes(session, cloud)
+                .map_err(store_error)?;
+            if !self
+                .first_copy_fits(target, ks, store, session, held)
+                .map_err(store_error)?
+            {
+                return Err(compare_again(
+                    "this computer has more of the session than the cloud, and the cloud has no \
+                     credit or room for a new copy yet",
+                ));
+            }
         }
         self.require_removable_containers(target, ks, session)?;
         if behind {
@@ -251,6 +274,7 @@ impl EngramState {
             return Ok(());
         }
         progress.waiting_for_worker.insert(session);
+        progress.waiting_for_room.remove(&session);
         Err(compare_again(
             "this computer has more of the session than the cloud, and the backup service is too \
              old to replace its copy",

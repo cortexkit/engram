@@ -537,3 +537,31 @@ fn a_head_with_less_than_the_known_one_belongs_to_another_container() {
     }
     assert!(!continues(None), "a head without floors came before it");
 }
+
+/// Before a container is given up, its successor must fit into the account.
+#[test]
+fn the_first_copy_counts_what_is_held_and_what_the_cloud_adds() {
+    let (_dir, s) = store();
+    verifying(&s);
+    let held: u64 = s
+        .inner
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT SUM(length(bytes)) FROM session_wal_records",
+                [],
+                |row| get_unsigned(row, 0),
+            )
+        })
+        .unwrap();
+    assert!(held > 8 * LEN);
+    for (cloud, added) in [
+        (cloud(&[(A, 2, 4), (B, 0, 4)]), 0),
+        (cloud(&[(A, 2, 6), (B, 0, 3)]), 2 * LEN),
+        (cloud(&[(A, 2, 4), ("reserved:c", 3, 5)]), 2 * LEN),
+    ] {
+        assert_eq!(
+            s.first_copy_bytes(SESSION, &cloud.compared()).unwrap(),
+            held + added
+        );
+    }
+}

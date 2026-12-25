@@ -35,6 +35,11 @@ impl UsageReading {
         })
     }
 
+    /// What the Worker still takes. It reads a stored limit of zero as a default.
+    pub(crate) fn free_bytes(self) -> u64 {
+        engram_core::cloud::rows::effective_quota(self.limit_bytes).saturating_sub(self.used_bytes)
+    }
+
     fn reply(self) -> Value {
         let mut reply = json!({"usedBytes": self.used_bytes, "limitBytes": self.limit_bytes});
         for ((member, _), value) in REGISTER_NAMES.into_iter().zip(self.split) {

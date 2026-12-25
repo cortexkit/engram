@@ -2840,6 +2840,24 @@ thread_local! {
         const { std::cell::RefCell::new(String::new()) };
 }
 
+/// What the account service answers about this account's credit from now on.
+pub(crate) fn set_ledger_credit(
+    client: &engram_worker_harness::WorkerClient,
+    account: [u8; 16],
+    credit: serde_json::Value,
+) {
+    let reply = client
+        .post_v2(
+            account,
+            "test-usage",
+            &json!({"op":"stub","path":"/__stub/rules",
+                "body":{"account":engram_core::ulid::encode(account),"credit":credit}}),
+            engram_worker_harness::V2Credential::AccountJwt,
+        )
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.text());
+}
+
 fn session_worker_fixture_at(
     marker: [u8; 16],
     bindings: engram_worker_harness::HarnessBindings,
@@ -2860,6 +2878,13 @@ fn session_worker_fixture_at(
     };
     let worker = WorkerHarness::start_with_bindings(runtime, &[], bindings).unwrap();
     let client = worker.client_for_account(marker).unwrap();
+    if bindings.credit {
+        set_ledger_credit(
+            &client,
+            marker,
+            json!({"mode":"prepaid","state":"ok","since_ms":null,"delete_after_ms":null,"version":1}),
+        );
+    }
     let jwt = client.account_jwt().to_owned();
     let (path, state) = ceremony_test_state_at(data_dir());
     let enrolled = state

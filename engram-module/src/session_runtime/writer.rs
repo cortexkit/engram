@@ -846,6 +846,7 @@ impl EngramState {
         progress.previous_lease_waits.remove(&session);
         progress.recovery_retries.remove(&session);
         progress.renewal_errors.remove(&session);
+        progress.waiting_for_room.remove(&session);
         progress.held_elsewhere.insert(session);
     }
 
@@ -957,10 +958,13 @@ impl EngramState {
 
     pub(super) fn retain_session_recovery_retries(&self, sessions: &[[u8; 16]]) {
         if let Ok(mut progress) = self.session_progress_health.lock() {
-            if !progress.recovery_retries.is_empty() {
+            if !progress.recovery_retries.is_empty() || !progress.waiting_for_room.is_empty() {
                 let sessions: std::collections::HashSet<_> = sessions.iter().collect();
                 progress
                     .recovery_retries
+                    .retain(|session, _| sessions.contains(session));
+                progress
+                    .waiting_for_room
                     .retain(|session, _| sessions.contains(session));
             }
         }

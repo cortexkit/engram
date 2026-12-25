@@ -1171,6 +1171,8 @@ pub struct HarnessBindings {
     pub worker_token_seed: bool,
     /// Override the local Worker's plane without changing deployment configuration.
     pub cloud_plane_version: u64,
+    /// Exercise the prepaid account contract, as `start_with_credit` does.
+    pub credit: bool,
 }
 
 impl Default for HarnessBindings {
@@ -1179,6 +1181,7 @@ impl Default for HarnessBindings {
             test_row_counters: true,
             worker_token_seed: true,
             cloud_plane_version: 2,
+            credit: false,
         }
     }
 }
@@ -1193,7 +1196,7 @@ impl WorkerHarness {
         fixtures: &[R2Fixture],
         bindings: HarnessBindings,
     ) -> Result<Self, String> {
-        Self::start_configured(wrangler, fixtures, true, false, bindings)
+        Self::start_configured(wrangler, fixtures, true, bindings.credit, bindings)
     }
 
     /// Exercise the prepaid account contract without changing the deploy switch.

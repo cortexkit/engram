@@ -41,6 +41,7 @@ pub(crate) enum SessionBackupPhase {
     UploadError,
     Parked,
     WaitingForWorker,
+    WaitingForRoom,
 }
 
 impl SessionBackupPhase {
@@ -63,6 +64,10 @@ impl SessionBackupPhase {
             Self::WaitingForWorker => (
                 "waiting for an update of the backup service; new messages there aren't saved for moves and backup",
                 "waiting for the service",
+            ),
+            Self::WaitingForRoom => (
+                "waiting for credit or free space in cloud backup",
+                "waiting for space",
             ),
         }
     }
@@ -88,6 +93,7 @@ impl SessionBackupStatus {
             .chain(&progress.renewal_errors)
             .chain(progress.recovery_retries.keys())
             .chain(&progress.upload_errors)
+            .chain(progress.waiting_for_room.keys())
             .chain(self.blocked.keys())
             .collect();
         let mut phases = std::collections::BTreeMap::new();
@@ -99,6 +105,9 @@ impl SessionBackupStatus {
             // failure from a previous pass until the new pass succeeds.
             let phase = if progress.previous_lease_waits.contains(id) {
                 WaitingForPreviousLease
+            } else if progress.waiting_for_room.contains_key(id) {
+                // It is verified again and again meanwhile.
+                WaitingForRoom
             } else if progress.verifying.contains_key(id) {
                 VerifyingHistory
             } else if self.is_parked(id) {
@@ -1476,6 +1485,7 @@ impl EngramState {
                 matches!(blocker, SessionBackupBlocker::RenewalOverdue)
                     && !is_held_elsewhere(id)
                     && !progress.recovery_retries.contains_key(id)
+                    && !progress.waiting_for_room.contains_key(id)
             };
             // A lease wait or verification takes display precedence over an error
             // for the same session. Check the raw progress as well so a hidden
@@ -1503,7 +1513,9 @@ impl EngramState {
             || snap.session_phases.keys().any(|phase| {
                 !matches!(
                     phase,
-                    SessionBackupPhase::Uploading | SessionBackupPhase::RetryingRecovery
+                    SessionBackupPhase::Uploading
+                        | SessionBackupPhase::RetryingRecovery
+                        | SessionBackupPhase::WaitingForRoom
                 )
             });
         let capture_failure_gate = self.capture_failure_gate_evaluation();
@@ -1650,6 +1662,7 @@ impl EngramState {
                     | SessionBackupPhase::Uploading
                     | SessionBackupPhase::RetryingRecovery
                     | SessionBackupPhase::FinishingRecovery
+                    | SessionBackupPhase::WaitingForRoom
             )
         });
         let starting_up = otherwise_healthy

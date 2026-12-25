@@ -684,6 +684,13 @@ wait. So does a Worker that can't delete containers: the older part stays here,
 the Worker is asked again every few minutes, and health says after ten minutes
 that new messages aren't saved until the backup service is updated.
 
+The old container is deleted before the new copy is uploaded, so this computer
+first reads from the account state whether the cloud would take that copy. While
+the credit is used up, the storage limit has no room for it, or the state can't
+be read, the takeover waits in the same way, and nothing is deleted. It looks
+again every two minutes, with at most one read a minute for all sessions. Health
+doesn't count this wait as a failure.
+
 If the copies can't be joined, or each one lacks something, the cloud's copy
 stays. What that hides here is noted like a part that a backup wipe deleted: a
 hub or archive `cut.seal` refuses `cut_history_lost`, and the log has one warning
