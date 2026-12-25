@@ -33,7 +33,9 @@ fn second_computer_with_a_backup(
             "confirm": true, "challengeId": challenge["challengeId"], "workerUrl": url,
         }))
         .unwrap();
-    let complete = named("Laptop", || {
+    // The names that were read are kept for the whole process, so this one must
+    // not appear in any other test.
+    let complete = named("Attic laptop", || {
         second.enroll_complete(&json!({
             "challengeBlob": challenge["challengeBlob"],
             "approveBlob": approval["approveBlob"], "workerUrl": url,
@@ -109,7 +111,7 @@ fn the_last_restore_point_of_a_removed_computer_goes_and_the_question_says_so() 
         let (corr, prompt) = call.next(FrameType::Request).await;
         assert_eq!(
             prompt["summary"],
-            "Delete the last restore point of \"Laptop\"? \
+            "Delete the last restore point of \"Attic laptop\"? \
              Nothing of that computer stays in the cloud."
         );
         approve(&state, corr);
