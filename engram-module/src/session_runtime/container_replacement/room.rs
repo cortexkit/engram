@@ -14,6 +14,9 @@ use std::collections::BTreeMap;
 const ANSWER_MS: u64 = 60_000;
 /// How long a conversation waits before it looks again.
 const RECHECK_MS: u64 = 2 * 60_000;
+/// How long a waiting conversation looks only for room. Then its copies are
+/// compared again, which reads the cloud's whole copy.
+const COMPARE_AGAIN_MS: u64 = 60 * 60_000;
 /// When room that was promised to a first copy is given up. The copy is
 /// uploaded much sooner, or its conversation has gone another way.
 const PROMISE_MS: u64 = 60 * 60_000;
@@ -27,6 +30,21 @@ struct RoomState {
     /// First copies that may not be uploaded yet. The account's storage use
     /// doesn't show them, and several conversations are often replaced at once.
     promised: BTreeMap<[u8; 16], Promise>,
+}
+
+/// A conversation whose new copy the cloud wouldn't take. Times are in Unix
+/// milliseconds.
+#[derive(Clone, Copy)]
+pub(crate) struct RoomWait {
+    pub(crate) looked_at_ms: u64,
+    compared_at_ms: u64,
+    held: u64,
+}
+
+impl RoomWait {
+    pub(crate) fn next_look_ms(self) -> u64 {
+        self.looked_at_ms.saturating_add(RECHECK_MS)
+    }
 }
 
 struct Answer {
@@ -52,11 +70,6 @@ fn within(at_ms: u64, now_ms: u64, limit_ms: u64) -> bool {
 /// in every pass of the upload.
 pub(crate) fn upload_bytes(held: u64) -> u64 {
     held.saturating_add(held / 64).saturating_add(256 * 1024)
-}
-
-/// When a conversation that waits for room since `looked_at_ms` looks again.
-pub(crate) fn next_look_ms(looked_at_ms: u64) -> u64 {
-    looked_at_ms.saturating_add(RECHECK_MS)
 }
 
 impl RoomState {
@@ -132,9 +145,18 @@ impl EngramState {
         held: u64,
     ) -> Result<bool, engram_store::EngramStoreError> {
         let now = session_recovery_now_ms();
-        let looked_at = self.waits_for_room_since(session);
-        if looked_at.is_some_and(|at| within(at, now, RECHECK_MS)) {
+        let mut wait = RoomWait {
+            looked_at_ms: now,
+            compared_at_ms: now,
+            held,
+        };
+        if let Some(earlier) = self
+            .room_wait(session)
+            .filter(|earlier| within(earlier.looked_at_ms, now, RECHECK_MS))
+        {
+            wait.looked_at_ms = earlier.looked_at_ms;
             self.clear_released_session_health(session);
+            self.note_room_wait(session, wait);
             return Ok(false);
         }
         // Held while the cloud is asked, so that sessions which are verified
@@ -171,28 +193,68 @@ impl EngramState {
             // the credit or the storage limit is used up.
             self.clear_released_session_health(session);
         }
-        let mut progress = self
-            .session_progress_health
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if fits {
-            progress.waiting_for_room.remove(&session);
-        } else {
-            progress.waiting_for_worker.remove(&session);
-            if progress.waiting_for_room.insert(session, now).is_none() {
-                tracing::info!(
-                    session = %hex16(&session),
-                    needed_bytes = bytes,
-                    "this computer has more of a session than the cloud; the cloud's copy stays \
-                     until there is credit and room for a new one"
-                );
-            }
+            self.session_progress_health
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .waiting_for_room
+                .remove(&session);
+        } else if self.note_room_wait(session, wait) {
+            tracing::info!(
+                session = %hex16(&session),
+                needed_bytes = bytes,
+                "this computer has more of a session than the cloud; the cloud's copy stays until \
+                 there is credit and room for a new one"
+            );
         }
         Ok(fits)
     }
 
-    /// When this session last looked for room, if it waits for some.
-    pub(crate) fn waits_for_room_since(&self, session: [u8; 16]) -> Option<u64> {
+    /// Whether a session that waits for room has to go on waiting. Its whole
+    /// verification would read the cloud's copy each time, so mostly only the
+    /// room is looked at.
+    pub(crate) fn still_waits_for_room(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        store: &engram_store::EngramStore,
+        session: [u8; 16],
+    ) -> Result<bool, engram_store::EngramStoreError> {
+        let Some(wait) = self.room_wait(session).filter(|wait| {
+            within(
+                wait.compared_at_ms,
+                session_recovery_now_ms(),
+                COMPARE_AGAIN_MS,
+            )
+        }) else {
+            return Ok(false);
+        };
+        if self.first_copy_fits(target, ks, store, session, wait.held)? {
+            return Ok(false);
+        }
+        if let Some(noted) = self.room_wait(session) {
+            self.note_room_wait(
+                session,
+                RoomWait {
+                    compared_at_ms: wait.compared_at_ms,
+                    ..noted
+                },
+            );
+        }
+        Ok(true)
+    }
+
+    /// Returns whether the session didn't wait before.
+    fn note_room_wait(&self, session: [u8; 16], wait: RoomWait) -> bool {
+        let mut progress = self
+            .session_progress_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        progress.waiting_for_worker.remove(&session);
+        progress.waiting_for_room.insert(session, wait).is_none()
+    }
+
+    pub(crate) fn room_wait(&self, session: [u8; 16]) -> Option<RoomWait> {
         self.session_progress_health
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

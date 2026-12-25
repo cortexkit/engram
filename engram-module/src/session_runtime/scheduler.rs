@@ -1527,6 +1527,18 @@ impl EngramState {
         if queued.is_none() {
             lane.clear_queued_verification();
         }
+        match self.still_waits_for_room(target, &ks, store, session) {
+            Ok(false) => {}
+            Ok(true) => {
+                return RecoveryAttempt::Deferred(
+                    self.room_wait(session).map(|wait| wait.next_look_ms()),
+                )
+            }
+            Err(error) => {
+                self.log_session_recovery_failure(session, &format!("room: {error}"));
+                return retry_soon();
+            }
+        }
         let _verification = lane.begin_verification();
         let result = match queued {
             Some(DoorVerification::ForeignHolder) => {
@@ -1540,8 +1552,8 @@ impl EngramState {
         };
         if let Err((code, detail)) = result {
             let reason = format!("verification: {code}: {detail}");
-            let looked_for_room = self.waits_for_room_since(session);
-            if code == "lease_acquiring" && looked_for_room.is_some() {
+            let room_wait = self.room_wait(session);
+            if code == "lease_acquiring" && room_wait.is_some() {
                 // Neither a failure nor a retry that is due soon.
                 tracing::debug!(session = %hex16(&session), detail = %reason, "a session waits");
             } else if code == "lease_acquiring" {
@@ -1557,11 +1569,10 @@ impl EngramState {
             }) {
                 lane.clear_queued_verification();
             }
-            // Looking for room again sooner would read the whole history for nothing.
             let soon = session_recovery_now_ms().saturating_add(30_000);
-            RecoveryAttempt::Deferred(Some(looked_for_room.map_or(soon, |at| {
-                soon.max(super::container_replacement::room::next_look_ms(at))
-            })))
+            RecoveryAttempt::Deferred(Some(
+                room_wait.map_or(soon, |wait| soon.max(wait.next_look_ms())),
+            ))
         } else {
             lane.clear_queued_verification();
             lane.clear_restart_resume();

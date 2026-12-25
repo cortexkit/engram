@@ -73,6 +73,11 @@ fn asks_for_room(sent: &[engram_worker_harness::proxy::ProxiedRequest]) -> usize
         .count()
 }
 
+fn reads_history(sent: &[engram_worker_harness::proxy::ProxiedRequest]) -> bool {
+    sent.iter()
+        .any(|request| request.method == "GET" && request.path.contains("/o/"))
+}
+
 /// The older part stays here and the short copy stays in the cloud until the
 /// cloud takes uploads again, and then the replacement comes by itself.
 #[test]
@@ -105,9 +110,11 @@ fn a_replacement_waits_until_the_cloud_takes_the_new_copy_real_worker() {
             Refused::Limit => rig.limit(rig.used() + needed - 1),
         }
 
-        // Twelve minutes, with several ticks in each step.
-        for minutes in [0, 1, 2, 4, 7, 12] {
+        // An hour, with several ticks in each step.
+        for minutes in [0, 1, 2, 4, 7, 12, 61] {
             clock(minutes);
+            // A history longer than this cache is read from the cloud each time.
+            let _ = std::fs::remove_dir_all(session_door::read_cache_dir(&rig.path));
             let sent = rig.requests(|| {
                 for _ in 0..3 {
                     rig.tick();
@@ -120,6 +127,9 @@ fn a_replacement_waits_until_the_cloud_takes_the_new_copy_real_worker() {
                 let expected = usize::from(minutes > 1);
                 assert_eq!(asks_for_room(&sent), expected, "{refused:?} {minutes}");
             }
+            // The cloud's copy is read at first and then once an hour.
+            let compared = [0, 61].contains(&minutes);
+            assert_eq!(reads_history(&sent), compared, "{refused:?} {minutes}");
             assert_eq!(
                 rig.lease(),
                 Some(engram_store::LeaseState::TakeoverVerify),
@@ -150,7 +160,7 @@ fn a_replacement_waits_until_the_cloud_takes_the_new_copy_real_worker() {
             Refused::Credit => rig.has_credit(true, 3),
             Refused::Limit => rig.limit(rig.used() + needed),
         }
-        clock(14);
+        clock(63);
         let sent = rig.requests(|| {
             rig.bound();
             rig.settle();
