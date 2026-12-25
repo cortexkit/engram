@@ -249,7 +249,8 @@ pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {
 /// and engram backs up no project whose path does.
 pub(crate) fn temp_root() -> PathBuf {
     let root = std::env::temp_dir();
-    // On Windows, the resolved path has a form that few programs take.
+    // Not on Windows: there the result starts with `\\?\`, which many programs don't
+    // accept in a path.
     #[cfg(unix)]
     let root = root.canonicalize().unwrap_or(root);
     root
