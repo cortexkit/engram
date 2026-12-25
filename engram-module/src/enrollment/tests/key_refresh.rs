@@ -277,7 +277,9 @@ fn unchanged(home: &Home, before: &keystore::Keystore, state_file: &[u8], what: 
 fn new_keys_open_a_halted_schedule_again() {
     let _slot = kdf();
     let home = keys_changed();
-    let token = || capture::capture_environment_token(&home.b.state, &json!({}));
+    // Without a descriptor, the other tests' folders beside this one count, too.
+    let nothing = json!({"descriptorPath": "/nonexistent/catalog", "sourceRoot": "/nonexistent"});
+    let token = || capture::capture_environment_token(&home.b.state, &nothing);
     let halted = token();
     assert_eq!(halted, token());
     let request = home.b.state.request_backup_keys().unwrap();
