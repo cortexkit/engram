@@ -22,6 +22,9 @@ fn failed(error: RowsError) -> Error {
 /// What the account object holds, as far as deleting it by hand is concerned.
 enum Found {
     Refused(&'static str),
+    /// A computer signed the deletion of all backups. They are gone, and until
+    /// this time an upload that was allowed before can still arrive.
+    Wiped(u64),
     /// An earlier `start_over` is still deleting the backup with this first record.
     Running {
         genesis: String,
@@ -98,9 +101,8 @@ fn find<B: SqlBackend>(
     if let Some(code) = cleanup_control::removal(rows, followup.is_some() || frozen)? {
         return Ok(Found::Refused(code));
     }
-    // A wipe also has a time in which it waits for late uploads.
-    if crate::v3::wipe::unfinished(rows)? {
-        return Ok(Found::Refused("backup_wipe_running"));
+    if let Some(until) = crate::v3::wipe::draining(rows)? {
+        return Ok(Found::Wiped(until));
     }
     Ok(match genesis(rows)? {
         Some(genesis) => Found::Backup(genesis),
@@ -178,6 +180,10 @@ fn refused(code: &str) -> Value {
     json!({"ok": false, "code": code})
 }
 
+fn wiped(until: u64) -> Value {
+    json!({"ok": false, "code": "backup_wipe_running", "late_uploads_until_ms": until})
+}
+
 impl EngramAccountDo {
     fn start_over_rows(&self) -> SqlRows<impl SqlBackend + 'static> {
         #[cfg(target_arch = "wasm32")]
@@ -202,6 +208,7 @@ impl EngramAccountDo {
         let rows = self.start_over_rows();
         match self.find_backup(&rows).await? {
             Found::Refused(code) => Ok(refused(code)),
+            Found::Wiped(until) => Ok(wiped(until)),
             Found::Running { reply, .. } => Ok(reply),
             Found::Backup(genesis) => describe(&rows, &genesis).map_err(failed),
         }
@@ -211,6 +218,7 @@ impl EngramAccountDo {
         let rows = self.start_over_rows();
         let answer = |found| match found {
             Found::Refused(code) => Some(refused(code)),
+            Found::Wiped(until) => Some(wiped(until)),
             Found::Running { genesis, reply } if genesis == expected => Some(reply),
             Found::Backup(genesis) if genesis.hash == expected => None,
             Found::Running { .. } | Found::Backup(_) => Some(refused("genesis_changed")),

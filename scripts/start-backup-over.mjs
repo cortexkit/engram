@@ -89,6 +89,10 @@ export async function run(
   }
   if (!found.ok) {
     out(`refused: ${found.code}`);
+    if (found.late_uploads_until_ms) {
+      out(`A computer deleted all backups. The cloud waits until ${at(found.late_uploads_until_ms)} for`);
+      out("uploads that were allowed before. Run this again after that.");
+    }
     return 1;
   }
   if (found.state === "running") {

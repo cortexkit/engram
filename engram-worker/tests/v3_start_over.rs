@@ -728,14 +728,30 @@ fn a_deletion_that_a_computer_signed_is_not_taken_over() {
         let rows = old.everything(&h);
         refused("right after it was signed");
         assert_eq!(old.everything(&h), rows);
+        let deadline = rows[0][0]["claim_expiry_high_water"].as_u64().unwrap() + UPLOAD_WINDOW;
         if purge {
-            let deadline = rows[0][0]["claim_expiry_high_water"].as_u64().unwrap() + UPLOAD_WINDOW;
             old.alarms_until("the end of the rows", now(), || {
                 old.client.state(id).unwrap().status == 404
             });
             refused("while late uploads can arrive");
             let gone = refusal("unknown_account");
             old.alarms_until("the end", deadline + 1, || show(&h, id) == gone);
+        } else {
+            let mut waiting = refusal(code);
+            waiting["late_uploads_until_ms"] = json!(deadline);
+            // More pages than `alarms_until` tries: every table is one.
+            let page = json!({"operation":"wipe_fixture","data":{"action":"page"}});
+            for _ in 0..200 {
+                if show(&h, id) == waiting {
+                    break;
+                }
+                old.hook(page.clone());
+            }
+            assert_eq!(show(&h, id), waiting);
+            assert_eq!(start_over(&h, id, &old.genesis), waiting);
+            // Without any computer left, the empty backup can go after that.
+            old.alarms_until("the end", deadline + 1, || show(&h, id)["backups"] == 0);
+            assert_eq!(start_over(&h, id, &old.genesis)["state"], "running");
         }
     }
 }

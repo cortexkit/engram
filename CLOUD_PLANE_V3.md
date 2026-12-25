@@ -517,7 +517,9 @@ account service counts on the cloud's last hourly report for that long.
 Both methods refuse an account that is erased or being erased
 (`account_deleted`), one with a purge that a computer signed
 (`account_purging`), and one with a backup wipe that hasn't finished
-(`backup_wipe_running`).
+(`backup_wipe_running`). Once the wipe has deleted everything, it only waits for
+uploads that were allowed before, and the refusal says until when
+(`late_uploads_until_ms`, two days at most).
 
 **What other computers of the account see:** one that turns up later stops
 backing up, and nothing on it is deleted. The cloud answers it `account not

@@ -90,6 +90,9 @@ for (const code of ["account_deleted", "account_purging", "backup_wipe_running"]
   assert.deepEqual([refused.code, refused.calls], [1, [look]]);
   assert.ok(refused.text.includes(`refused: ${code}`));
 }
+const wiped = await call(execute, [{ ...refusal("backup_wipe_running"), late_uploads_until_ms: later }]);
+assert.deepEqual([wiped.code, wiped.calls], [1, [look]]);
+assert.ok(wiped.text.includes(new Date(later).toISOString()));
 const changed = await call(execute, [backup()], refusal("genesis_changed"));
 assert.deepEqual([changed.code, changed.calls], [1, [look, startOver]]);
 assert.match(changed.text, /genesis_changed\nNothing was deleted/);
