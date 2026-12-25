@@ -109,7 +109,19 @@ mod private_target {
         let _kdf_slot = kdf();
         let (home, state, generation) = setup();
         let root = target(&home, "only-store", 0o700);
+        let authors = || {
+            let store = state.store.as_ref().unwrap();
+            store.restored_authors("claustrum").unwrap()
+        };
+        let mut preview = request(generation, &root);
+        preview["dryRun"] = json!(true);
+        state.restore_run(&preview).unwrap();
+        assert!(authors().is_empty(), "a preview restores nothing");
         let result = state.restore_run(&request(generation, &root)).unwrap();
+        assert_eq!(
+            authors(),
+            [state.enrollment().unwrap().device_pseudonym].into()
+        );
         assert_eq!(result["generation"], generation);
         assert_eq!(result["restored"], json!(["claustrum/store"]));
         assert_eq!(result["restored"], result["paths"]);
