@@ -4,9 +4,9 @@ use worker::Env;
 pub(crate) const PATH: &str = "/internal/account-erase";
 
 /// Whether the account service may order this account erased. An erase can't be
-/// undone, so while the deletion flow is being tested the switch says `listed`:
-/// then only the accounts in `ENGRAM_ACCOUNT_ERASE_LIST` can be erased, and none
-/// if that list isn't set.
+/// undone, so there is a way to hold it back: while the switch says `listed`,
+/// only the accounts in `ENGRAM_ACCOUNT_ERASE_LIST` can be erased, and none if
+/// that list isn't set.
 pub(crate) fn permitted(env: &Env, account_id: &str) -> bool {
     let read = |name| {
         env.var(name)
