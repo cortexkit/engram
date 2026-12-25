@@ -3,6 +3,7 @@ use crate::backup_app::{
     request_keys::{Answer, Refusal, RequestKey, Scope},
     ACCOUNT_GONE_CODE, ACCOUNT_GONE_SENTENCE,
 };
+use crate::https::ProxyFault;
 use crate::publication::waiting::WAITING_BACKUP_CODE;
 use crate::{capture_environment_token, hex_bytes, hex_decode, repos, EngramState};
 use engram_core::staging::{FiletreeStatus, StagedItem};
@@ -89,21 +90,25 @@ fn run(state: &EngramState, params: &Value, account: [u8; 16]) -> Answer {
                 .remove("published");
             reply
         })
-        .map_err(|(code, message)| match code.as_str() {
-            "busy" | WAITING_BACKUP_CODE => Refusal {
-                code,
-                detail: json!({"message": message, "retryable": true}),
-            },
-            // Their messages are sentences for the person.
-            engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE
-            | engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => {
-                Refusal::new("unavailable", message)
-            }
-            "not_enrolled" | "project_not_here" | "nothing_listed" | "unavailable" => {
-                Refusal::new(code, message)
-            }
-            _ => Refusal::new("unavailable", format!("{code}: {message}")),
-        })
+        .map_err(refusal)
+}
+
+fn refusal(failure: (String, String)) -> Refusal {
+    let (code, message) = crate::https::name_proxy_fault(failure);
+    match code.as_str() {
+        "busy" | WAITING_BACKUP_CODE => Refusal {
+            code,
+            detail: json!({"message": message, "retryable": true}),
+        },
+        // Their messages are sentences for the person.
+        engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE
+        | engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => Refusal::new("unavailable", message),
+        _ if ProxyFault::from_code(&code).is_some() => Refusal::new("unavailable", message),
+        "not_enrolled" | "project_not_here" | "nothing_listed" | "unavailable" => {
+            Refusal::new(code, message)
+        }
+        _ => Refusal::new("unavailable", format!("{code}: {message}")),
+    }
 }
 
 impl EngramState {
@@ -222,4 +227,21 @@ pub(super) fn folder_report(
         }
     }
     folders
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proxy_that_stops_a_projects_backup_is_named_in_a_sentence() {
+        let failure = |text: &str| ("publish_cloud_health_failed".into(), text.into());
+        let fault = ProxyFault::Unreachable;
+        let refused = refusal(failure(&fault.mark("no tunnel")));
+        assert_eq!(refused.code, "unavailable");
+        assert_eq!(refused.detail, json!({"message": fault.message()}));
+        let refused = refusal(failure("reset"));
+        let message = "publish_cloud_health_failed: reset";
+        assert_eq!(refused.detail, json!({ "message": message }));
+    }
 }

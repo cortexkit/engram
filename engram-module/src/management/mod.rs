@@ -907,7 +907,10 @@ pub(crate) async fn handle_management_request_from(
     log_operation(
         operation,
         started,
-        result.as_ref().err().map(|(code, _)| code.as_str()),
+        result
+            .as_ref()
+            .err()
+            .map(|(code, detail)| crate::https::logged_code(code, detail)),
     );
     if let Err((code, message)) = &result {
         let waiting_backup = code == crate::publication::waiting::WAITING_BACKUP_CODE;

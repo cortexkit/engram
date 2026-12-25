@@ -45,7 +45,8 @@ impl Refusal {
 }
 
 impl From<(String, String)> for Refusal {
-    fn from((code, message): (String, String)) -> Self {
+    fn from(failure: (String, String)) -> Self {
+        let (code, message) = crate::https::name_proxy_fault(failure);
         Self::new(code, message)
     }
 }

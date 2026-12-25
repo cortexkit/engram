@@ -232,10 +232,10 @@ fn read_root(
             &key.object_id,
             crate::cloud::object_read_metrics::ObjectReadCaller::Browse,
         )
-        .map_err(|_| {
+        .map_err(|error| {
             (
                 "cloud_read_error".into(),
-                "The cloud manifest could not be read.".into(),
+                crate::https::read_failure(&error, "The cloud manifest could not be read."),
             )
         })?
         .ok_or_else(|| {
@@ -346,10 +346,11 @@ pub(super) fn read_entries(
                         &id,
                         crate::cloud::object_read_metrics::ObjectReadCaller::Browse,
                     )
-                    .map_err(|_| {
-                        ManifestResolveError::PieceFetchFailed(
-                            "The cloud index piece could not be read.".into(),
-                        )
+                    .map_err(|error| {
+                        ManifestResolveError::PieceFetchFailed(crate::https::read_failure(
+                            &error,
+                            "The cloud index piece could not be read.",
+                        ))
                     })
             })
         },
@@ -360,10 +361,7 @@ pub(super) fn read_entries(
         },
     )
     .map_err(|error| match error {
-        ManifestResolveError::PieceFetchFailed(_) => (
-            "cloud_read_error".into(),
-            "The cloud index piece could not be read.".into(),
-        ),
+        ManifestResolveError::PieceFetchFailed(sentence) => ("cloud_read_error".into(), sentence),
         ManifestResolveError::PieceMissing => (
             "objects_unavailable".into(),
             "A cloud index piece is no longer available.".into(),

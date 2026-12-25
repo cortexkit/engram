@@ -1132,14 +1132,31 @@ pub(crate) async fn send_route_error(
     send_route_error_body(writer, ver, channel, epoch, corr, error).await
 }
 
+/// Every refusal leaves through here, so this is where a proxy's fault gets its code
+/// and words. Inside the module it keeps the code of an unreachable cloud, which the
+/// retries and offline readings go by.
+fn name_proxy_fault_in(error: &mut serde_json::Value) {
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+    let fault = https::proxy_fault_behind(&text(&error["code"]), &text(&error["message"]));
+    if let Some(fault) = fault {
+        error["code"] = json!(fault.code());
+        error["message"] = json!(fault.message());
+        // Some refusals say their message in the detail as well.
+        if let Some(message) = error.get_mut("detail").and_then(|d| d.get_mut("message")) {
+            *message = json!(fault.message());
+        }
+    }
+}
+
 async fn send_route_error_body(
     writer: &mpsc::Sender<Frame>,
     ver: u8,
     channel: u16,
     epoch: u32,
     corr: u64,
-    error: serde_json::Value,
+    mut error: serde_json::Value,
 ) -> Result<(), ModuleError> {
+    name_proxy_fault_in(&mut error);
     let (ty, body) = reply::body(FrameType::Error, &error)?;
     let frame = Frame::build_with_version(
         ver,

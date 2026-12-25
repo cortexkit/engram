@@ -200,7 +200,9 @@ archive files of the old account still open here.
 `off` can carry `reason`: `declined`, `timed_out`, `nobody_can_confirm`,
 `cancelled` or `interrupted`. `failed` can carry `update_required`,
 `account_not_active`, `old_backup_cleanup`, `vault_unavailable`,
-`cloud_unavailable` or `internal`. `old_backup_cleanup` means the account's
+`cloud_unavailable`, `cloud_proxy_unreachable`, `cloud_proxy_refused`,
+`cloud_proxy_sign_in` (see [Refusal and health codes](#refusal-and-health-codes))
+or `internal`. `old_backup_cleanup` means the account's
 backup was deleted a short time ago and the cloud still removes it. Trying again
 after `cleanupUntilMs` (Unix milliseconds) usually works; `cleanupUntilMs` is
 missing if the cloud didn't name a time. No other computer is involved, so the page must
@@ -685,7 +687,10 @@ generation is kept only in the cloud, so needing one while the cloud can't be
 reached or isn't set up is `cloud_read_error` too. The backup is not known to be
 damaged. `detail.object` names the object (32 hex) and `detail.retryable` is
 `true`: run the same call again once the source is reachable. A
-`restore.run` refused this way has changed no live target.
+`restore.run` refused this way has changed no live target. If this computer's
+proxy or an unverified certificate was the reason, the code names that instead
+([Refusal and health codes](#refusal-and-health-codes)); `detail` stays the same
+for the proxy.
 
 While a backup wipe deletes the account's backups, restores, exports, lists and
 project files refuse with `backup_wipe_in_progress` and a sentence that says
@@ -1472,6 +1477,7 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `cloud_purged` | The same reads, when they need the cloud and the backup account of this computer is gone, here or by a deletion elsewhere. The message says that the backups were deleted. A backup whose data is still on this computer can be restored. |
 | `no_storage`, `store_error` | Required local storage is unavailable or a local read/write failed. |
 | `cloud_config_invalid`, `publish_cloud_not_configured`, `cloud_read_error` | Invalid cloud settings, absent Worker configuration, or failed usage/generation reads. Overview reports cloud configuration problems as a failing value. An unreadable keystore also yields a failing overview; usage then returns `{}`. Missing peer summaries do not by themselves refuse `backup.computers`. |
+| `cloud_proxy_unreachable`, `cloud_proxy_refused`, `cloud_proxy_sign_in` | The proxy in this computer's network settings doesn't answer, doesn't connect to the backup service, or wants a sign-in. They take the place of any code that says no more than that the cloud can't be reached, such as `cloud_unreachable`, `cloud_read_error` or `publish_upload_transient`, in refusals, job refusals, history and overview, and of `cloud_unavailable` as the reason of a failed setup. They pass when the network changes, and everything is retried as for an unreachable cloud. |
 | `not_found`, `objects_unavailable`, `object_corrupt`, `browse_signer_unverified` | Browse could not find a restorable generation, fetch a needed object, validate the index, or verify its signer, respectively. Key and keystore failures keep their existing classifications. |
 | `browse_path_not_found`, `browse_not_directory` | Browse could not resolve an entry/directory path (including a path to a file), or was asked for children of a database entry. |
 | `request_key_reused` | Same operation and key, different parameters. |
@@ -1507,7 +1513,8 @@ was removed from the account), `key_change_owed`, `capture_halted`, `paused`,
 `publish_stale`, `verify_failed`, `store_failed`, and
 `backup_health_degraded`. Publish and capture failures can instead retain
 their classified codes, such as `publish_storage_ceiling_exceeded`,
-`publish_cloud_unreachable`, `publish_cloud_publish_terminal`,
+`publish_cloud_unreachable`, `cloud_proxy_unreachable`, `cloud_proxy_refused`,
+`cloud_proxy_sign_in`, `publish_cloud_publish_terminal`,
 `stale_publication_base`, or `capture_failed`. With `keys_out_of_date`, `setup`
 stays `on` and there is nothing to press: the computer gets the changed keys from
 another one by itself, and the sentence names the computer to turn on or to

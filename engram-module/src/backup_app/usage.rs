@@ -211,10 +211,10 @@ impl EngramState {
         target: &cloud::CloudTarget,
         ks: &keystore::Keystore,
     ) -> Result<UsageReading, Refusal> {
-        target.read_usage_state(ks).map_err(|_| {
+        target.read_usage_state(ks).map_err(|error| {
             (
                 "cloud_read_error".into(),
-                "Cloud backup storage use could not be read.".into(),
+                crate::https::read_failure(&error, "Cloud backup storage use could not be read."),
             )
         })
     }

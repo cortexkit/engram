@@ -3,16 +3,22 @@ use std::time::Duration;
 use reqwest::blocking::{Client, ClientBuilder};
 
 use super::{AttemptError, CloudError, CloudTarget, CLOUD_REQUEST_TIMEOUT_MS};
+use crate::https::ProxyFault;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(super) fn client_builder() -> ClientBuilder {
-    Client::builder().use_preconfigured_tls(crate::https::client_config())
+    Client::builder()
+        .use_preconfigured_tls(crate::https::client_config())
+        .proxy(crate::https::proxy())
 }
 
 /// A bad certificate or malformed request will fail the same way on each
 /// attempt. A connection loss is different: the server may have received
 /// the request, so let the caller use its retry or readback policy.
+///
+/// A fault of this computer's proxy is a connection loss too, although the server
+/// can't have received anything: the network may be another one soon.
 pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
     let mut chain = error.to_string();
     let mut source = std::error::Error::source(&error);
@@ -21,7 +27,13 @@ pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
         chain.push_str(&cause.to_string());
         source = cause.source();
     }
-    if chain.contains("invalid peer certificate") || chain.contains("certificate verify failed") {
+    // First, because the certificate of an `https://` proxy isn't the server's.
+    if let Some(fault) = ProxyFault::of(&error) {
+        fault.log(error.url());
+        AttemptError::Transport(fault.mark(&chain))
+    } else if chain.contains("invalid peer certificate")
+        || chain.contains("certificate verify failed")
+    {
         AttemptError::Answered(CloudError::CertificateUnverified)
     } else if error.is_builder() {
         AttemptError::Answered(CloudError::Http(chain))
@@ -32,8 +44,7 @@ pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
 
 /// The same client for requests that can be cut off (see `cut_off`).
 pub(super) fn upload_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .use_preconfigured_tls(crate::https::client_config())
+    crate::https::client_builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS))
         .build()
@@ -59,6 +70,8 @@ impl CloudTarget {
     }
 }
 
+#[cfg(test)]
+mod proxy_tests;
 #[cfg(test)]
 mod tls_tests;
 

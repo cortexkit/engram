@@ -13,6 +13,7 @@ use crate::{
         account_gone::{ceremony_pending, ACCOUNT_EXISTS},
         recovery_seal::{vault_genesis, RecoverySealKey},
     },
+    https::{proxy_fault_behind, ProxyFault},
     keystore::{backup_setup::PendingSetup, KeystoreError, KeystoreFile},
     EngramState,
 };
@@ -426,6 +427,7 @@ async fn confirmed_write(
         Upload::AccountInactive => Ok(Setup::failure("account_not_active")),
         Upload::OldBackupCleanup { until_ms } => Ok(Setup::old_backup_cleanup(until_ms)),
         Upload::Refused => Ok(Setup::failure("cloud_unavailable")),
+        Upload::NotPastProxy(fault) => Ok(Setup::failure(fault.code())),
         Upload::Internal => Ok(Setup::failure("internal")),
     };
     match setup {
@@ -448,7 +450,7 @@ async fn make_room(state: &Arc<EngramState>, cancel: &CancellationToken) -> Resu
             return Err(Setup::stopped("cancelled"));
         }
         let old = Arc::clone(state);
-        let Err((code, _)) = blocking(move || old.set_old_setup_aside()).await else {
+        let Err((code, detail)) = blocking(move || old.set_old_setup_aside()).await else {
             return Ok(());
         };
         match code.as_str() {
@@ -461,7 +463,10 @@ async fn make_room(state: &Arc<EngramState>, cancel: &CancellationToken) -> Resu
             "busy" if started.elapsed() < SHORT_WAIT => pause(cancel, SHORT_RETRY).await?,
             "keys_unavailable" | "keys_missing" => return Err(Setup::failure("vault_unavailable")),
             "cloud_unreachable" | "gateway_refused" => {
-                return Err(Setup::failure("cloud_unavailable"))
+                let fault = proxy_fault_behind(&code, &detail);
+                return Err(Setup::failure(
+                    fault.map_or("cloud_unavailable", ProxyFault::code),
+                ));
             }
             _ => return Err(Setup::failure("internal")),
         }
@@ -477,7 +482,16 @@ enum Upload {
     AccountInactive,
     OldBackupCleanup { until_ms: Option<u64> },
     Refused,
+    NotPastProxy(ProxyFault),
     Internal,
+}
+
+impl Upload {
+    /// The end of an upload whose last request got no answer, and that can't be in
+    /// the cloud.
+    fn unanswered(fault: Option<ProxyFault>) -> Self {
+        fault.map_or(Self::Refused, Self::NotPastProxy)
+    }
 }
 
 async fn upload(
@@ -524,13 +538,24 @@ async fn drive_upload<
     let mut copy_attempts = 0;
     let mut ambiguous_genesis = false;
     let mut missing_copy = 0;
+    let mut fault;
     // The local wall clock may be minutes ahead. Try the upload and let
     // the server enforce expiry; only use elapsed time to bound retransmits.
     loop {
         if wrapper {
             copy_attempts += 1;
         }
-        match send(wrapper).await {
+        let verdict = match send(wrapper).await {
+            WriteVerdict::NotPastProxy(at) => {
+                fault = Some(at);
+                WriteVerdict::Unanswered
+            }
+            verdict => {
+                fault = None;
+                verdict
+            }
+        };
+        match verdict {
             WriteVerdict::Written if wrapper => wrapper = false,
             WriteVerdict::Written => return Upload::Applied,
             WriteVerdict::AlreadyExists if !wrapper => return Upload::Competing,
@@ -551,7 +576,9 @@ async fn drive_upload<
                 wrapper = true;
                 copy_attempts = 0;
             }
-            WriteVerdict::Unanswered if wrapper && copy_attempts == 4 => return Upload::Refused,
+            WriteVerdict::Unanswered if wrapper && copy_attempts == 4 => {
+                return Upload::unanswered(fault)
+            }
             WriteVerdict::Unanswered => {
                 ambiguous_genesis |= !wrapper;
                 if received_at.elapsed() >= TOKEN_LIFETIME {
@@ -582,7 +609,7 @@ async fn drive_upload<
     if ambiguous_genesis {
         Upload::Unknown
     } else {
-        Upload::Refused
+        Upload::unanswered(fault)
     }
 }
 
@@ -855,7 +882,7 @@ fn retryable(setup: &Setup) -> bool {
     matches!(
         setup.reason,
         Some("vault_unavailable" | "cloud_unavailable")
-    )
+    ) || setup.reason.and_then(ProxyFault::from_code).is_some()
 }
 
 pub(super) fn account_failure(error: account::Error) -> Setup {
@@ -869,6 +896,7 @@ pub(super) fn account_failure(error: account::Error) -> Setup {
             "invalid_request" | "token_bound" => Setup::failure("internal"),
             _ => Setup::failure("cloud_unavailable"),
         },
+        account::Error::Proxy(fault) => Setup::failure(fault.code()),
         _ => Setup::failure("cloud_unavailable"),
     }
 }

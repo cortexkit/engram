@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     handle_frame,
+    https::ProxyFault,
     test_support::{ceremony_test_state, desktop_management_bind_frame, management_bind_frame},
     EngramState,
 };
@@ -172,6 +173,7 @@ async fn backup_enable_samples_match_management_frames() {
     });
     replies.insert("overview_offer", app.send(OVERVIEW, json!({})).await);
     app.state.backup_setup.finished(Setup::new(State::On));
+    let behind_proxy = |fault| flow::account_failure(super::account::Error::Proxy(fault));
     for (name, setup) in [
         ("needs_credit", vault_refused("out_of_credit", None)),
         (
@@ -225,6 +227,18 @@ async fn backup_enable_samples_match_management_frames() {
         (
             "failed_cloud_unavailable",
             flow::account_failure(super::account::Error::Unavailable),
+        ),
+        (
+            "failed_cloud_proxy_unreachable",
+            behind_proxy(ProxyFault::Unreachable),
+        ),
+        (
+            "failed_cloud_proxy_refused",
+            behind_proxy(ProxyFault::Refused),
+        ),
+        (
+            "failed_cloud_proxy_sign_in",
+            behind_proxy(ProxyFault::SignIn),
         ),
         ("failed_internal", Setup::failure("internal")),
         (

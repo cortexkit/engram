@@ -230,6 +230,54 @@
         }
       }
     },
+    "failed_cloud_proxy_refused": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "sentence": "Backup is off on this computer.",
+          "setup": {
+            "quotaBytes": 50000000000,
+            "reason": "cloud_proxy_refused",
+            "requestKey": "example-setup",
+            "state": "failed"
+          },
+          "state": "off"
+        }
+      }
+    },
+    "failed_cloud_proxy_sign_in": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "sentence": "Backup is off on this computer.",
+          "setup": {
+            "quotaBytes": 50000000000,
+            "reason": "cloud_proxy_sign_in",
+            "requestKey": "example-setup",
+            "state": "failed"
+          },
+          "state": "off"
+        }
+      }
+    },
+    "failed_cloud_proxy_unreachable": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "sentence": "Backup is off on this computer.",
+          "setup": {
+            "quotaBytes": 50000000000,
+            "reason": "cloud_proxy_unreachable",
+            "requestKey": "example-setup",
+            "state": "failed"
+          },
+          "state": "off"
+        }
+      }
+    },
     "failed_cloud_unavailable": {
       "frame": "response",
       "method": "backup.overview",

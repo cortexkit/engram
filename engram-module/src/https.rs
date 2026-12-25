@@ -1,3 +1,9 @@
+//! What every client for a server on the internet shares: which certificates it
+//! accepts, which proxy it takes, and how it names a fault of either.
+
+use std::error::Error;
+
+use cortexkit_tls::{proxy, Fault};
 use rustls::{crypto::aws_lc_rs, ClientConfig};
 
 pub(crate) const CERTIFICATE_UNVERIFIED_CODE: &str = "cloud_certificate_unverified";
@@ -20,3 +26,162 @@ pub(crate) fn client_config() -> ClientConfig {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config
 }
+
+/// The proxy for a client that talks to the internet: the one from the variables,
+/// else the one from this computer's network settings. It's asked for each new
+/// connection, so a client that is already running follows a change of the
+/// settings. This computer and private addresses always go direct. A proxy that
+/// fails is never gone around.
+///
+/// Clients for this computer, such as those for the daemon or the hub, don't take it.
+pub(crate) fn proxy() -> reqwest::Proxy {
+    reqwest::Proxy::custom(|url| proxy_for(url).map(|proxy| proxy.url()))
+}
+
+/// Where every client for a server on the internet starts. The blocking one for
+/// ordinary requests has a builder of another type (`cloud::http`).
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .use_preconfigured_tls(client_config())
+        .proxy(proxy())
+}
+
+fn proxy_for(url: &reqwest::Url) -> Option<proxy::Proxy> {
+    proxy::for_target(url.scheme(), url.host_str()?, url.port_or_known_default()?)
+}
+
+/// What kept a request from getting past this computer's proxy.
+///
+/// The retries and the schedule treat it like any other unreachable cloud, because
+/// it passes by itself when somebody changes the network. So it isn't a kind of
+/// error of its own there. The text of the lost connection carries it (`mark`), and
+/// only where people read the failure do its code and words take over
+/// (`name_proxy_fault`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProxyFault {
+    Unreachable,
+    Refused,
+    SignIn,
+}
+
+impl ProxyFault {
+    const ALL: [Self; 3] = [Self::Unreachable, Self::Refused, Self::SignIn];
+
+    /// The proxy's fault in a failed request, if it was the proxy's.
+    pub(crate) fn of(error: &(dyn Error + 'static)) -> Option<Self> {
+        match cortexkit_tls::fault(error) {
+            Fault::ProxyUnreachable => Some(Self::Unreachable),
+            Fault::ProxyRefused => Some(Self::Refused),
+            Fault::ProxyWantsSignIn => Some(Self::SignIn),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Unreachable => "cloud_proxy_unreachable",
+            Self::Refused => "cloud_proxy_refused",
+            Self::SignIn => "cloud_proxy_sign_in",
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Unreachable => {
+                "Backup and Restore can't reach the proxy that's set on this computer."
+            }
+            Self::Refused => {
+                "The proxy that's set on this computer doesn't let Backup and Restore reach the \
+                 backup service."
+            }
+            Self::SignIn => {
+                "The proxy that's set on this computer wants a sign-in that Backup and Restore \
+                 doesn't have."
+            }
+        }
+    }
+
+    pub(crate) fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|fault| fault.code() == code)
+    }
+
+    /// The text of a lost connection with this fault in it.
+    pub(crate) fn mark(self, detail: &str) -> String {
+        format!("[{}] {detail}", self.code())
+    }
+
+    /// The fault that `mark` put into a text, also when other texts were put around it.
+    pub(crate) fn marked_in(detail: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|fault| detail.contains(&format!("[{}]", fault.code())))
+    }
+
+    /// Log which proxy it was. Its address has neither the name nor the password.
+    pub(crate) fn log(self, target: Option<&reqwest::Url>) {
+        static LIMIT: engram_store::LogLimit = engram_store::LogLimit::new();
+        if LIMIT.allow() {
+            let proxy = target.and_then(proxy_for);
+            tracing::warn!(
+                code = self.code(),
+                detail = proxy.map(|proxy| proxy.address().to_string()),
+                "a request did not get past the proxy that is set on this computer"
+            );
+        }
+    }
+}
+
+/// The proxy's fault behind a refusal, if the refusal says no more than that the
+/// cloud couldn't be reached. Others keep their code, because it says what to do next:
+/// a deletion that is in the cloud but not yet here stays that, whatever kept this
+/// computer from reading it back.
+pub(crate) fn proxy_fault_behind(code: &str, detail: &str) -> Option<ProxyFault> {
+    let is_unreachable = matches!(
+        code.strip_prefix("publish_").unwrap_or(code),
+        "cloud_unreachable"
+            | "cloud_read_error"
+            | "cloud_health_failed"
+            | "cloud_sync_failed"
+            | "cloud_credential_failed"
+            | "cloud_head_read_failed"
+            | "cloud_wrapper_failed"
+            | "cloud_genesis_failed"
+            | "cloud_publish_failed"
+            | "restore_pin_failed"
+    ) || matches!(
+        code,
+        engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE | engram_store::TRANSIENT_DEDUP_READ_CODE
+    );
+    is_unreachable
+        .then(|| ProxyFault::marked_in(detail))
+        .flatten()
+}
+
+/// A failure as people should read it. Only for what leaves the module or is shown:
+/// the code that comes in decides about retries and the schedule, the one that comes
+/// out doesn't.
+pub(crate) fn name_proxy_fault((code, detail): (String, String)) -> (String, String) {
+    match proxy_fault_behind(&code, &detail) {
+        Some(fault) => (fault.code().into(), fault.message().into()),
+        None => (code, detail),
+    }
+}
+
+/// The same for a log line that has only the code. It's all that a public report keeps.
+pub(crate) fn logged_code<'a>(code: &'a str, detail: &str) -> &'a str {
+    proxy_fault_behind(code, detail).map_or(code, |fault| fault.code())
+}
+
+/// A sentence of our own for a failed read of the cloud. It leaves out the error, but
+/// not that the proxy was the reason.
+pub(crate) fn read_failure(error: &impl std::fmt::Debug, sentence: &str) -> String {
+    match ProxyFault::marked_in(&format!("{error:?}")) {
+        Some(fault) => fault.mark(sentence),
+        None => sentence.into(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_proxy;
+#[cfg(test)]
+mod tests;

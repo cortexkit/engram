@@ -1,6 +1,7 @@
 //! The only two writes authorized by a backup-enable attestation alone.
 
 use super::{exchange, hex, AttemptError, CloudError, CloudTarget};
+use crate::https::ProxyFault;
 use reqwest::header::HeaderValue;
 
 const ATTESTATION_HEADER: &str = "x-engram-enable-attestation";
@@ -10,6 +11,8 @@ pub(crate) enum WriteVerdict {
     Written,
     AlreadyExists,
     Unanswered,
+    /// Unanswered because of this computer's proxy.
+    NotPastProxy(ProxyFault),
     ExpiredOrInvalid,
     NeedsCredit,
     AccountInactive,
@@ -138,7 +141,10 @@ fn setup_write(
     attestation.set_sensitive(true);
     let reply = match exchange(request.header(ATTESTATION_HEADER, attestation)) {
         Ok(reply) => reply,
-        Err(AttemptError::Transport(_)) => return WriteVerdict::Unanswered,
+        Err(AttemptError::Transport(detail)) => {
+            return ProxyFault::marked_in(&detail)
+                .map_or(WriteVerdict::Unanswered, WriteVerdict::NotPastProxy)
+        }
         Err(_) => return WriteVerdict::Refused,
     };
     let refusal = CloudError::Rejected(reply.status, reply.error_text());
@@ -236,5 +242,27 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[test]
+    fn a_first_upload_that_does_not_get_past_the_proxy_says_so() {
+        use crate::https::test_proxy::{refusing_proxy, run_child, server};
+        let server = server();
+        let proxy = refusing_proxy("403 Forbidden");
+        run_child(
+            "cloud::backup_setup::tests::sends_the_first_upload",
+            server.address,
+            &[("HTTPS_PROXY", &proxy.proxy_url("http"))],
+        );
+        assert_eq!(proxy.requests().len(), 1);
+    }
+
+    #[test]
+    #[ignore = "runs in a child process with a proxy"]
+    fn sends_the_first_upload() {
+        let base = crate::https::test_proxy::server_url();
+        let target = CloudTarget::for_backup_setup(base.clone()).unwrap();
+        let verdict = setup_write(target.client().put(base), "jwt", |_, _| false, |_| true);
+        assert_eq!(verdict, WriteVerdict::NotPastProxy(ProxyFault::Refused));
     }
 }

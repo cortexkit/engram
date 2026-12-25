@@ -163,14 +163,11 @@ impl GenerationPage {
         after: Option<Key>,
         fetch: impl FnOnce(Option<&str>) -> Result<Value, cloud::CloudError>,
     ) -> Result<Self, Refusal> {
-        let failure = || {
-            (
-                "cloud_read_error".into(),
-                "Cloud restore points could not be read.".into(),
-            )
-        };
+        const SENTENCE: &str = "Cloud restore points could not be read.";
+        let failure = || ("cloud_read_error".into(), SENTENCE.into());
         let cursor = after.map(|(device, rank)| generation_key_cursor(&device, rank));
-        let response = fetch(cursor.as_deref()).map_err(|_| failure())?;
+        let response = fetch(cursor.as_deref())
+            .map_err(|error| (failure().0, crate::https::read_failure(&error, SENTENCE)))?;
         let page: Self = serde_json::from_value(response).map_err(|_| failure())?;
         let mut prev = after;
         for row in &page.rows {
@@ -337,6 +334,17 @@ impl EngramState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_names_a_proxy_that_kept_it_from_the_cloud() {
+        let read = |text: String| {
+            let failure = GenerationPage::read_with(None, |_| Err(cloud::CloudError::Http(text)));
+            crate::https::name_proxy_fault(failure.err().unwrap()).0
+        };
+        let fault = crate::https::ProxyFault::Refused;
+        assert_eq!(read(fault.mark("no tunnel")), fault.code());
+        assert_eq!(read("reset".into()), "cloud_read_error");
+    }
 
     #[test]
     fn list_row_uses_worker_blocker_independently_of_display_state() {

@@ -256,16 +256,20 @@ pub(crate) fn completed(
         }
         // Use the health sentence rather than persist raw paths or replies from
         // the cloud, which can contain credentials supplied by the caller.
-        Err((code, _)) => (
-            trigger,
-            BackupRunOutcome::Failed,
-            Some(code.clone()),
-            Some(crate::health::backup_run_failure_sentence(
-                code,
+        Err(error) => {
+            let (code, _) = crate::https::name_proxy_fault(error.clone());
+            let sentence = crate::health::backup_run_failure_sentence(
+                &code,
                 now_ms() / 1000,
                 generation.is_some() || trigger == BackupRunTrigger::Retry,
-            )),
-        ),
+            );
+            (
+                trigger,
+                BackupRunOutcome::Failed,
+                Some(code),
+                Some(sentence),
+            )
+        }
     };
     record(
         store,

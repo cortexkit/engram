@@ -1,6 +1,7 @@
 use super::usage::{forecast, Forecast};
 use super::*;
 use crate::health::{HealthSnapshot, PublishFailure};
+use crate::https::ProxyFault;
 use crate::management::{dispatch_management_op, BACKUP_OVERVIEW_OP, BACKUP_USAGE_OP};
 use crate::test_support::{
     ceremony_test_state, kdf, publish_staleness_fixture, upload_retry_fixture,
@@ -375,6 +376,49 @@ fn overview_reports_failing_with_healths_code_and_sentence() {
     assert_eq!(reply["code"], health["code"]);
     assert_eq!(reply["sentence"], health["sentence"]);
     assert!(reply.get("nextBackupAt").is_none());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The codes are what a lost connection has at the start of an upload and in the middle.
+#[test]
+fn overview_health_and_history_name_the_proxy_that_stopped_an_upload() {
+    let _kdf = kdf();
+    let (path, state, account) = overview_fixture(None);
+    let store = state.store.as_ref().unwrap();
+    for fault in [
+        ProxyFault::Unreachable,
+        ProxyFault::Refused,
+        ProxyFault::SignIn,
+    ] {
+        for code in ["cloud_health_failed", "publish_upload_transient"] {
+            let failure = (code.to_owned(), fault.mark("no tunnel"));
+            state.record_publish_outcome(1, &Err(failure.clone()), None);
+            let reply = read_overview(&state);
+            assert_eq!(reply["state"], "failing");
+            assert_eq!(reply["code"], fault.code());
+            assert_eq!(
+                reply["sentence"].as_str().unwrap().trim_end_matches('.'),
+                fault.message().trim_end_matches('.')
+            );
+            let (_, detail, _) = state.health_report();
+            assert!(detail.contains(fault.message().trim_end_matches('.')));
+
+            let activity = state.backup_activity.start(account, false);
+            history::completed(
+                &activity,
+                store,
+                account,
+                engram_store::BackupRunTrigger::Retry,
+                &json!({}),
+                &Err(crate::publication::recovery::publish_phase_error(failure)),
+                false,
+            );
+            let rows = store.backup_run_history(account, None, 1).unwrap();
+            assert_eq!(rows[0].run.code.as_deref(), Some(fault.code()));
+            assert_eq!(rows[0].run.reason.as_deref(), Some(fault.message()));
+        }
+    }
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }

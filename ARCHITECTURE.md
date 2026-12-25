@@ -132,6 +132,13 @@ Worker.
   cloud account nor an account token. Engram never writes its settings file.
   Managed settings and the startup file reader used without settings delivery
   both refuse unknown setting names, naming the key, rather than dropping them.
+- **Internet clients follow the computer's network settings.** The backup and
+  account clients accept certificates from the built-in list and, when that one
+  doesn't know the issuer, from the computer's; they take the proxy from the
+  variables or the computer's settings for each new connection and never go around
+  it, while the daemon and the hub are reached without it (`https.rs`). A proxy's
+  fault counts as an unreachable cloud everywhere inside: retries, schedule and
+  offline reads. Only what people read names it.
 - **Reference admission uses edge upload receipts, not per-object R2 HEADs.**
   A claim receipt permits a PUT; the upload receipt returned after storage or
   verification of an identical stored binding proves that upload to commit or

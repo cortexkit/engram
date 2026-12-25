@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::vault::AccountToken;
+use crate::https::ProxyFault;
 
 const ACCOUNT_URL: &str = "https://account.cortexkit.io";
 const ENABLE_PATH: &str = "/v1/machine/backup-enable";
@@ -27,6 +28,8 @@ pub(super) struct Client {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Error {
     Unavailable,
+    /// The account service can't be reached because of this computer's proxy.
+    Proxy(ProxyFault),
     InvalidReply,
     Refused {
         status: u16,
@@ -179,8 +182,7 @@ struct EnableReply<'a> {
 
 impl Client {
     pub(super) fn new(base: String) -> Result<Self, Error> {
-        let http = reqwest::Client::builder()
-            .use_preconfigured_tls(crate::https::client_config())
+        let http = crate::https::client_builder()
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
@@ -238,7 +240,12 @@ impl Client {
 }
 
 async fn send(request: reqwest::RequestBuilder) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let response = request.send().await.map_err(|_| Error::Unavailable)?;
+    let response = request.send().await.map_err(|error| {
+        ProxyFault::of(&error).map_or(Error::Unavailable, |fault| {
+            fault.log(error.url());
+            Error::Proxy(fault)
+        })
+    })?;
     let status = response.status();
     let retry_after_header = response
         .headers()
@@ -264,6 +271,8 @@ async fn send(request: reqwest::RequestBuilder) -> Result<Zeroizing<Vec<u8>>, Er
     Ok(body)
 }
 
+#[cfg(test)]
+mod proxy_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

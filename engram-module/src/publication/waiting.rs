@@ -207,16 +207,7 @@ impl EngramState {
             let paused = store
                 .backup_pause(account, backup_app::now_ms())
                 .is_ok_and(|pause| pause.is_some());
-            paused
-                .then(|| crate::health::paused_failure_sentence(&code))
-                .flatten()
-                .map_or_else(
-                    || {
-                        let now_unix = unix_now_secs().max(0) as u64;
-                        crate::health::backup_run_failure_sentence(&code, now_unix, true)
-                    },
-                    Into::into,
-                )
+            why((code, detail), paused)
         };
         Err((
             WAITING_BACKUP_CODE.into(),
@@ -225,5 +216,38 @@ impl EngramState {
                 reason.trim_end_matches('.')
             ),
         ))
+    }
+}
+
+/// Why the waiting backup didn't get into the cloud, as a sentence for the person.
+fn why(failure: (String, String), paused: bool) -> String {
+    let (code, _) = crate::https::name_proxy_fault(failure);
+    paused
+        .then(|| crate::health::paused_failure_sentence(&code))
+        .flatten()
+        .map_or_else(
+            || {
+                let now_unix = unix_now_secs().max(0) as u64;
+                crate::health::backup_run_failure_sentence(&code, now_unix, true)
+            },
+            Into::into,
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proxy_that_holds_up_the_waiting_backup_is_named() {
+        let fault = crate::https::ProxyFault::Refused;
+        let failure = |text: &str| ("publish_cloud_health_failed".into(), text.into());
+        for paused in [false, true] {
+            assert_eq!(
+                why(failure(&fault.mark("no tunnel")), paused),
+                fault.message()
+            );
+            assert_ne!(why(failure("reset"), paused), fault.message());
+        }
     }
 }

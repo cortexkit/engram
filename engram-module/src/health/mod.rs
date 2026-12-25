@@ -786,6 +786,9 @@ pub(crate) fn paused_failure_sentence(code: &str) -> Option<&'static str> {
 fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
     use engram_core::cloud::v3::refusal::Refusal;
 
+    if let Some(fault) = crate::https::ProxyFault::from_code(&failure.code) {
+        return fault.message().into();
+    }
     match failure.code.as_str() {
         code if code == Refusal::PublishStorageCeilingExceeded.code() => {
             let reason = "Cloud backup is waiting: the storage limit is full";
@@ -850,6 +853,9 @@ pub(crate) fn backup_run_failure_sentence(code: &str, now_unix: u64, publishing:
             },
             now_unix,
         );
+    }
+    if let Some(fault) = crate::https::ProxyFault::from_code(code) {
+        return fault.message().into();
     }
     match code {
         "capture_failed" => "The backup could not finish reading the source data.",
@@ -2126,7 +2132,7 @@ impl EngramState {
                 }
             }
             Err(error) => {
-                let code = publish_phase_error(error.clone()).0;
+                let (code, _) = crate::https::name_proxy_fault(publish_phase_error(error.clone()));
                 let ready_at_ms = (code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE)
                     .then(|| cloud::backup_wipe_ready_at_ms(&error.1))
                     .flatten();

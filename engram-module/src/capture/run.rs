@@ -38,7 +38,7 @@ fn log_backup_result(
         }
         Err((code, detail)) => tracing::warn!(
             kind,
-            code = %code,
+            code = crate::https::logged_code(code, detail),
             elapsed_ms,
             detail = %detail,
             "a backup did not finish"
