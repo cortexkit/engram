@@ -94,6 +94,8 @@ Removing a computer normally rotates the backup keys. On an unmoved account that
 
 While one computer with your backups still runs, you don't need recovery: use its backups on the new computer, as described above.
 
+**If you've lost the recovery key as well,** nobody can open these backups any more, and we can't either. They also keep a new backup from starting. Write to [help@cortexkit.io](mailto:help@cortexkit.io) from the email address of your account. We check that it's you and that none of your computers is left, and delete the old backups for good. Then you can turn on backup again and start with an empty one.
+
 ### Check backup status
 
 Run `ck health engram --verbose`. Its summary is one line, such as "Backed up 3 hours ago.", followed by detail. The sentences you may see are listed under [Troubleshooting](#troubleshooting).
