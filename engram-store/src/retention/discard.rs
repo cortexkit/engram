@@ -27,21 +27,21 @@ pub(crate) fn restart_discard(
     Ok(())
 }
 
-/// Take back a stream's deletion and its trims that no cloud commit has signed.
+/// Take back a stream's deletion and its trims above `floor`.
 pub(crate) fn forget_discard(
     conn: &rusqlite::Connection,
     session: [u8; 16],
     stream: &str,
+    floor: u64,
 ) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM session_discard_requests WHERE session_ref=?1 AND stream=?2",
         params![session, stream],
     )?;
-    let signed = committed_floor(conn, session, stream)?.unwrap_or(0);
     conn.execute(
         "UPDATE session_trim_requests SET requested_floor=MIN(requested_floor,?3)
          WHERE session_ref=?1 AND stream=?2",
-        params![session, stream, sql_u64(signed)?],
+        params![session, stream, sql_u64(floor)?],
     )?;
     Ok(())
 }

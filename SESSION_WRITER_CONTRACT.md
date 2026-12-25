@@ -868,9 +868,14 @@ returns `{author, items}` from the locally frozen or verified manifest. Each
 item is `{sessionRef, stream, endOffset, digest, floor}`. `floor` is the integer
 byte offset at which the retained range starts on the answering computer, as
 reported by a cut-bound `session.read`. The source reports the sealed floor.
-Before a receiver imports a stream, it reports the manifest floor; afterward
-it can report a higher floor if it already held matching history trimmed to
-that offset. Clients reading an older reply with no `floor` treat it as `0`.
+A receiver reports the manifest floor before and after it imports a stream:
+the import gives the module exactly what was sealed, also if this computer had
+trimmed, deleted or only partly kept that stream, and also if the cloud has
+signed that floor. Only an import that an older version finished can still
+report a higher floor. An accepted import that brought back a part below the
+floor of the signed cloud commit drops this computer's cloud records of the
+session, so that the next bind compares the two copies before anything is
+written. Clients reading an older reply with no `floor` treat it as `0`.
 Participant reads on the receiver use only imported streams, and even an
 empty stream waits for its imported mark. After staging and activation,
 `cut.accept` lifts the receiver's fence and any old handoff latches, returning

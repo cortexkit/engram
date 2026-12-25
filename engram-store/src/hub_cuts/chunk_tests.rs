@@ -414,6 +414,143 @@ fn a_stream_deleted_here_after_it_moved_away_returns_whole() {
     assert_eq!(state(&db, SESSION).wal, RECORDS);
 }
 
+/// What was sealed comes back, also over a floor that the cloud has signed. The
+/// container keeps its own floors, so the session has to be bound and compared
+/// anew before anything is written.
+#[test]
+fn a_stream_returns_as_sealed_over_a_floor_that_the_cloud_has_signed() {
+    const LEN: usize = 64;
+    const COUNT: usize = 6;
+    let end = (COUNT * LEN) as u64;
+    // How much was trimmed when the copy was sealed, and after that here. The
+    // last case is a stream that was deleted here.
+    for (sealed, signed) in [(0, 3), (1, 3), (3, 3), (0, COUNT), (2, COUNT)] {
+        let case = format!("sealed at {sealed}, signed at {signed}");
+        let (_dir, store, db) = fixture("signed-floor");
+        let payload = [0x91; LEN];
+        for record in 0..COUNT {
+            store
+                .append_session_record(
+                    SESSION,
+                    STREAM,
+                    Some((record * LEN) as u64),
+                    LEN as u64,
+                    |at| Ok(encode_record_frame(STREAM, at, &payload).unwrap()),
+                )
+                .unwrap();
+        }
+        store
+            .put_lease_state(&crate::LeaseRow {
+                session_ref: SESSION,
+                state: crate::LeaseState::Active,
+                classification_term: Some(1),
+                classification_token_hash: Some([0; 32]),
+                classification_cloud_durable: Some(true),
+                last_token_hash: None,
+                acquire_id: None,
+                pub_ok: crate::LeasePubOk::Ok,
+                renewal_deadline_unix_ms: None,
+                ack_through_seq: 0,
+            })
+            .unwrap();
+        if signed == COUNT {
+            store
+                .discard_session_stream(SESSION, STREAM, true, false)
+                .unwrap();
+        }
+        let mut at_floor = RunningSha256::new();
+        at_floor.update(&vec![0x91; signed * LEN]);
+        store
+            .with_conn_fenced(|conn| {
+                retention::write_confirmed_state(
+                    conn,
+                    SESSION,
+                    &SessionConfirmedState {
+                        last_seq: COUNT as u64,
+                        streams: vec![engram_core::commit::SessionStream {
+                            label: STREAM.into(),
+                            floor: at_floor.len(),
+                            end,
+                            sha_chaining: at_floor.chaining_value(),
+                            sha_tail: at_floor.tail().to_vec(),
+                        }],
+                        reservations: Default::default(),
+                    },
+                )?;
+                conn.execute(
+                    "INSERT INTO session_protected_unions(session_ref,token_object_id,token_seq,roots)
+                     VALUES(?1,zeroblob(16),4,X'')",
+                    [SESSION],
+                )?;
+                for sql in [
+                    "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq<=?2",
+                    "DELETE FROM session_record_index WHERE session_ref=?1 AND seq<=?2",
+                ] {
+                    conn.execute(sql, params![SESSION, signed as i64])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            state(&db, SESSION).floor,
+            Some((signed * LEN) as u64),
+            "{case}"
+        );
+
+        let mut stream = Stream::new(SESSION, 0, &vec![0x91; sealed * LEN], COUNT - sealed, LEN);
+        for record in &mut stream.records {
+            record.0 += sealed as u64;
+        }
+        install(&store, ID, &[stream.item()]);
+        assert!(stream.import(&store, ID, |_, _| Ok(())).unwrap(), "{case}");
+        let floor = (sealed * LEN) as u64;
+        let readable = || {
+            let start = store.session_stream_read_floor(SESSION, STREAM).unwrap();
+            assert_eq!(start.map_or(0, |(floor, _)| floor), floor, "{case}");
+            assert_eq!(state(&db, SESSION).wal, COUNT - sealed, "{case}");
+            assert_eq!(state(&db, SESSION).index, COUNT - sealed, "{case}");
+        };
+        readable();
+        let item = CutItem {
+            session_ref: SESSION,
+            stream: STREAM.into(),
+            end_offset: end,
+            digest: stream.digest,
+        };
+        let read = store
+            .read_hub_receiver_range(ID, &item, floor..end)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.bytes, vec![0x91; (COUNT - sealed) * LEN], "{case}");
+        assert_eq!(
+            store
+                .session_trim_status(SESSION, STREAM)
+                .unwrap()
+                .requested_floor,
+            floor,
+            "nothing trims it again: {case}"
+        );
+
+        store.accept_hub_takeover(ID).unwrap();
+        store.release_hub_takeover(ID).unwrap();
+        while store.prune_session_discard_batch(SESSION, STREAM).unwrap() {}
+        readable();
+        // Only a floor below the signed one needs another look at the cloud.
+        let compare = sealed < signed;
+        assert_eq!(
+            store.get_lease_state(SESSION).unwrap().is_none(),
+            compare,
+            "{case}"
+        );
+        assert_eq!(
+            store.session_cloud_records().unwrap().is_empty(),
+            compare,
+            "{case}"
+        );
+        assert_eq!(store.locally_held_containers().unwrap(), [SESSION]);
+    }
+}
+
 #[test]
 fn waiting_end_includes_archive_restore_without_the_lease_marker() {
     let (_dir, store, db) = fixture("waiting-archive-restore");

@@ -117,9 +117,8 @@ struct Fingerprint {
     count: u64,
     max_seq: Option<u64>,
     floor: Option<Floor>,
-    /// The floor in the last signed cloud commit, if the local one above it
-    /// was never signed.
-    signed_below: Option<Option<Floor>>,
+    /// The floor in the last signed cloud commit.
+    signed: Option<Floor>,
     end: Option<u64>,
 }
 
@@ -136,9 +135,7 @@ impl Fingerprint {
             |r| Ok((get_unsigned(r, 0)?, get_optional_unsigned(r, 1)?)),
         )?;
         let floor = retention::floor_state(conn, session, label)?;
-        let signed_below = floor_is_local_only(conn, session, label)?
-            .then(|| retention::signed_floor_state(conn, session, label))
-            .transpose()?;
+        let signed = retention::signed_floor_state(conn, session, label)?;
         let end = conn
             .query_row(
                 "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
@@ -151,7 +148,7 @@ impl Fingerprint {
             count,
             max_seq,
             floor,
-            signed_below,
+            signed,
             end,
         })
     }
@@ -180,16 +177,10 @@ fn history_changed() -> rusqlite::Error {
     index_error("local history changed during hub takeover import")
 }
 
-/// The floor a stream has after the import, if it is lower than the local one.
-struct Reopen {
-    floor: Floor,
-    /// Whether it is the one in the last signed cloud commit.
-    signed: bool,
-}
-
 struct Overlap {
     local_floor: u64,
-    reopen: Option<Reopen>,
+    /// The stream starts later here than in the sealed copy.
+    reopen: bool,
     local_end: u64,
     unindexed_prefix: BTreeSet<u64>,
     discard_prefix: bool,
@@ -200,27 +191,13 @@ struct Overlap {
 impl Overlap {
     fn new(item: &HubImportItem<'_>, before: &Fingerprint) -> Self {
         let local_floor = before.floor.as_ref().map_or(0, |f| f.0);
-        // A floor that no cloud commit has signed only says what this computer
-        // had left of the stream: its payload was only in a cloud backup that
-        // ended, or the stream was deleted here after it had moved away. If the
-        // sender has more, the stream is whole again. The history up to the
-        // local floor is still compared with it.
-        let reopen = before.signed_below.as_ref().and_then(|signed| {
-            let reopen = match signed {
-                Some(signed) if signed.0 >= item.floor => Reopen {
-                    floor: signed.clone(),
-                    signed: true,
-                },
-                _ => Reopen {
-                    floor: (item.floor, item.chaining.to_vec(), item.tail.to_vec()),
-                    signed: false,
-                },
-            };
-            (reopen.floor.0 < local_floor).then_some(reopen)
-        });
         Self {
             local_floor,
-            reopen,
+            // Whatever raised the floor here (a trim, a deletion, or a cloud
+            // backup that ended with the only copy of the older part), a person
+            // brings the stream back now, and its module goes on with what was
+            // sealed. The history up to the local floor is still compared.
+            reopen: local_floor > item.floor,
             local_end: before.end.unwrap_or(0).max(local_floor),
             unindexed_prefix: BTreeSet::new(),
             discard_prefix: false,
@@ -409,7 +386,7 @@ impl Overlap {
                 delete.execute(params![session, sql_u64(seq)?])?;
             }
         }
-        if self.reopen.is_some() {
+        if self.reopen {
             // Should this import be aborted, a stream that was deleted here
             // gets rid of the imported records again. The deletion waits while
             // the import holds the container.
@@ -435,32 +412,64 @@ impl Overlap {
     }
 }
 
-impl Reopen {
-    /// All records are here: show them, and take back a deletion of the stream.
-    fn apply(&self, conn: &rusqlite::Connection, item: &HubImportItem<'_>) -> rusqlite::Result<()> {
-        let session = item.session_ref;
-        let label = item.stream;
-        let (floor, chaining, tail) = &self.floor;
-        if *floor == 0 && !self.signed {
-            conn.execute(
-                "DELETE FROM session_stream_floors WHERE session_ref=?1 AND stream=?2",
-                params![session, label],
-            )?;
-        } else {
-            conn.execute(
-                "UPDATE session_stream_floors SET floor=?3,sha_chaining=?4,sha_tail=?5
-                 WHERE session_ref=?1 AND stream=?2",
-                params![session, label, sql_u64(*floor)?, chaining, tail],
-            )?;
-        }
-        if *floor == 0 || self.signed {
-            conn.execute(
-                "DELETE FROM session_local_only_floors WHERE session_ref=?1 AND stream=?2",
-                params![session, label],
-            )?;
-        }
-        retention::forget_discard(conn, session, label)
+/// All records are here: let the stream start where the sealed copy does, and
+/// take back its deletion and its trims.
+///
+/// The last signed cloud commit can still have a higher floor. Accepting the
+/// import then drops this session's cloud records, see `floors_below_cloud`.
+fn reopen_stream(
+    conn: &rusqlite::Connection,
+    item: &HubImportItem<'_>,
+    signed: Option<&Floor>,
+) -> rusqlite::Result<()> {
+    let session = item.session_ref;
+    let label = item.stream;
+    if item.floor == 0 {
+        conn.execute(
+            "DELETE FROM session_stream_floors WHERE session_ref=?1 AND stream=?2",
+            params![session, label],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE session_stream_floors SET floor=?3,sha_chaining=?4,sha_tail=?5
+             WHERE session_ref=?1 AND stream=?2",
+            params![
+                session,
+                label,
+                sql_u64(item.floor)?,
+                item.chaining,
+                item.tail
+            ],
+        )?;
     }
+    conn.execute(
+        if item.floor == 0 || signed.is_some_and(|signed| signed.0 == item.floor) {
+            "DELETE FROM session_local_only_floors WHERE session_ref=?1 AND stream=?2"
+        } else {
+            "INSERT OR IGNORE INTO session_local_only_floors(session_ref,stream) VALUES(?1,?2)"
+        },
+        params![session, label],
+    )?;
+    retention::forget_discard(conn, session, label, item.floor)
+}
+
+/// Whether an import brought back a part that the last signed cloud commit no
+/// longer has. The floors in a cloud container never go down, so going on with
+/// that container would hide the part again.
+pub(super) fn floors_below_cloud(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<bool> {
+    let Some(signed) = retention::confirmed_state(conn, session)? else {
+        return Ok(false);
+    };
+    for stream in &signed.streams {
+        let floor = retention::floor_state(conn, session, &stream.label)?.map_or(0, |f| f.0);
+        if floor < stream.floor {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn write_chunk(
@@ -689,14 +698,11 @@ impl EngramStore {
                     overlap.apply_prefix(conn, item, &expected)?;
                     conn.execute("UPDATE session_hub_takeover_streams SET started=1 WHERE cut_id=?1 AND object_index=?2", params![id, sql_u64(item.index)?])?;
                 }
-                let floor = overlap
-                    .reopen
-                    .as_ref()
-                    .map_or(overlap.local_floor, |reopen| reopen.floor.0);
+                let floor = overlap.local_floor.min(item.floor);
                 let wrote = write_chunk(conn, item, floor, &records)?;
                 if last {
-                    if let Some(reopen) = &overlap.reopen {
-                        reopen.apply(conn, item)?;
+                    if overlap.reopen {
+                        reopen_stream(conn, item, expected.signed.as_ref())?;
                     }
                     publish_stream(conn, id, item, name)?;
                 } else {

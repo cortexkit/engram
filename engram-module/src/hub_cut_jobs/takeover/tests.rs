@@ -905,8 +905,10 @@ async fn move_back_conflicting_history_never_changes_wal_index_floor_end_or_prog
     }
 }
 
+/// This computer had trimmed more than the sender kept. The module goes on with
+/// what was sealed, so it has to be able to read all of that.
 #[tokio::test]
-async fn move_back_keeps_higher_matching_floor_and_skips_compacted_records() {
+async fn move_back_starts_at_the_sealed_floor_below_a_higher_one_here() {
     let (dir, descriptor, state) = setup();
     let store = state.store.as_ref().unwrap();
     let db = db(&descriptor);
@@ -928,28 +930,30 @@ async fn move_back_keeps_higher_matching_floor_and_skips_compacted_records() {
     drive(&state, &hub, &dir.0).await;
     assert_eq!(cut_status(&state, &params)["takeover"]["state"], "taken");
     let wal = store.session_wal_page(SESSION, 1, 10).unwrap();
-    assert_eq!(wal.len(), 1);
-    assert_eq!(wal[0].0, 4);
-    assert_eq!(
-        crate::session::records::decode(&wal[0].1).unwrap()[0].bytes,
-        b"ghi"
-    );
+    let records: Vec<_> = wal
+        .iter()
+        .map(|(seq, raw)| {
+            let mut records = crate::session::records::decode(raw).unwrap();
+            (*seq, records.remove(0).bytes)
+        })
+        .collect();
+    assert_eq!(records, [(3, b"def".to_vec()), (4, b"ghi".to_vec())]);
     assert_eq!(store.session_sequence_floor(SESSION).unwrap(), 20);
     let floor: i64 = db
         .query_row("SELECT floor FROM session_stream_floors", [], |row| {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(floor, 6);
-    let read = read_session(&state, ID, A, 6).unwrap();
-    assert_eq!(read["floor"], 6);
-    assert_eq!(read["bytes"], crate::hex_bytes(b"ghi"));
+    assert_eq!(floor, 3);
+    let read = read_session(&state, ID, A, 3).unwrap();
+    assert_eq!(read["floor"], 3);
+    assert_eq!(read["bytes"], crate::hex_bytes(b"defghi"));
     let cut = command(&state, "cut.read", &params).unwrap();
     assert_eq!(cut["items"][0]["floor"], read["floor"]);
 }
 
 #[tokio::test]
-async fn what_comes_back_whole_is_readable_down_to_the_last_signed_floor() {
+async fn what_comes_back_whole_is_readable_whatever_floor_was_signed() {
     for signed in [None, Some(3)] {
         let (dir, descriptor, state) = setup();
         let store = state.store.as_ref().unwrap();
@@ -1002,19 +1006,11 @@ async fn what_comes_back_whole_is_readable_down_to_the_last_signed_floor() {
         command(&state, "cut.takeover", &params).unwrap();
         drive(&state, &hub, &dir.0).await;
         assert_eq!(cut_status(&state, &params)["takeover"]["state"], "taken");
-        let floor = signed.unwrap_or(0);
-        let read = read_session(&state, ID, A, floor).unwrap();
-        assert_eq!(read["floor"], floor);
-        let rest = &b"abcdefghi"[usize::try_from(floor).unwrap()..];
-        assert_eq!(read["bytes"], crate::hex_bytes(rest));
-        if signed.is_some() {
-            assert_eq!(
-                read_session(&state, ID, A, 0).unwrap_err()["error"],
-                "below_floor"
-            );
-        }
+        let read = read_session(&state, ID, A, 0).unwrap();
+        assert_eq!(read["floor"], 0, "{signed:?}");
+        assert_eq!(read["bytes"], crate::hex_bytes(b"abcdefghi"), "{signed:?}");
         let cut = command(&state, "cut.read", &params).unwrap();
-        assert_eq!(cut["items"][0]["floor"], floor);
+        assert_eq!(cut["items"][0]["floor"], 0);
         for table in ["session_local_only_floors", "session_discard_requests"] {
             assert_eq!(count(&db, table), 0, "{table}");
         }

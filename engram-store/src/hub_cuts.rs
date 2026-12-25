@@ -876,8 +876,8 @@ fn read_receiver_range(
         .get(&cut_hex(&item.session_ref))
         .copied()
         .ok_or_else(|| index_error("missing takeover sequence head"))?;
-    // A receiver can keep a local floor above the manifest's floor
-    // if its history has been checked to agree with the manifest.
+    // An import that an earlier version finished can have kept a local floor
+    // above the manifest's, so the floor is not compared with it.
     read_source_range(conn, item, seq_head, None, take)
 }
 
@@ -2884,6 +2884,11 @@ impl EngramStore {
                      ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id",
                     params![session, id],
                 )?;
+                // This computer has to look at the cloud's copy afresh before
+                // it writes, and compare it with what the import brought back.
+                if import::floors_below_cloud(conn, session)? {
+                    clear_cloud_records_of(conn, session, true)?;
+                }
                 mark_local_authority(conn, session)?;
                 // Drop only the returned container's old hub handoff reservations.
                 // Other containers in the same earlier cut may still need them.
