@@ -464,6 +464,7 @@ where
         #[cfg(test)]
         repo_piece_decode_count: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
+        upload_outage: Default::default(),
         readiness_refusal: Default::default(),
     });
     // Before anything reads the records of an enrollment that is being replaced.

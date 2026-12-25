@@ -26,6 +26,7 @@ pub(crate) use device_auth::WorkerTokenCache;
 mod device_name;
 mod http;
 mod lifecycle;
+mod outage;
 mod sync;
 use self::http::{classify_send_error, client_builder};
 pub(crate) use sync::SetupLanding;
@@ -473,7 +474,7 @@ impl CloudTarget {
             attempt().map_err(|error| match error {
                 AttemptError::Transport(detail) => {
                     transport = Some(detail.clone());
-                    CloudError::Http(detail)
+                    CloudError::Unanswered(detail)
                 }
                 AttemptError::Answered(error) | AttemptError::UploadReply(error) => error,
             })
@@ -1414,7 +1415,7 @@ impl CloudTarget {
                 {
                     return Ok(())
                 }
-                Err(AttemptError::Transport(detail)) => last = Some(CloudError::Http(detail)),
+                Err(AttemptError::Transport(detail)) => last = Some(CloudError::Unanswered(detail)),
                 Err(AttemptError::Answered(error) | AttemptError::UploadReply(error)) => {
                     return Err(error)
                 }
@@ -1588,6 +1589,11 @@ pub enum CloudError {
     CloudPlaneVersionMismatch {
         found: Option<u64>,
     },
+    /// No reply arrived: no network, a proxy that let nothing through, or a
+    /// connection that broke off.
+    Unanswered(#[allow(dead_code)] String),
+    /// A reply that can't be used, or something on this computer that kept the
+    /// request from being made or its result from being saved.
     // Payloads surface through Debug formatting in the module's typed errors.
     #[allow(dead_code)]
     Http(String),
@@ -1939,11 +1945,10 @@ impl From<CloudError> for AttemptError {
 
 impl AttemptError {
     /// The error a caller sees when this was the last attempt. A transport
-    /// loss stays `CloudError::Http`, the variant callers already treat as
-    /// "the question was never answered".
+    /// loss becomes `CloudError::Unanswered`.
     fn into_cloud_error(self) -> CloudError {
         match self {
-            Self::Transport(detail) => CloudError::Http(detail),
+            Self::Transport(detail) => CloudError::Unanswered(detail),
             Self::Answered(error) | Self::UploadReply(error) => error,
         }
     }
@@ -1960,7 +1965,7 @@ impl RetryError {
     fn into_cloud_error(self, what: &str) -> CloudError {
         match self {
             Self::Answered(error) => error,
-            Self::Exhausted { attempts, detail } => CloudError::Http(format!(
+            Self::Exhausted { attempts, detail } => CloudError::Unanswered(format!(
                 "{what} received no server verdict after {attempts} attempts: {detail}"
             )),
         }
@@ -2192,14 +2197,15 @@ fn fenced_write_bounded<T>(
                 attempt_number += 1;
             }
             Ok(Landing::NotLanded) => {
-                return Err(CloudError::Http(format!(
+                return Err(CloudError::Unanswered(format!(
                     "{what} received no server verdict after {attempt_number} attempts, and readback shows it did not land: {detail}"
                 )));
             }
             Err(error) => {
-                return Err(CloudError::Http(format!(
+                let text = format!(
                     "{what} received no server verdict ({detail}), and readback could not tell whether it landed: {error:?}"
-                )));
+                );
+                return Err(CloudError::lost_if(error.is_outage(), text));
             }
         }
     }
@@ -2336,9 +2342,10 @@ fn settle_by_readback<T, R>(
         ))),
         (Ok(_), Err(error)) => Err(error),
         (Err(readback), Ok(_)) => Err(readback),
-        (Err(readback), Err(error)) => Err(CloudError::Http(format!(
-            "{what} failed ({error:?}) and {source} readback failed ({readback:?})"
-        ))),
+        (Err(readback), Err(error)) => Err(CloudError::lost_if(
+            error.is_outage() && readback.is_outage(),
+            format!("{what} failed ({error:?}) and {source} readback failed ({readback:?})"),
+        )),
     }
 }
 
@@ -4364,7 +4371,7 @@ mod tests {
         let error = target
             .read_publish_head(&[0xAB; 16], &[0xCD; 16])
             .unwrap_err();
-        assert!(matches!(error, CloudError::Http(_)), "{error:?}");
+        assert!(matches!(error, CloudError::Unanswered(_)), "{error:?}");
         assert_eq!(
             engram_worker_harness::join_test_thread(server)
                 .unwrap()

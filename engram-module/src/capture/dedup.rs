@@ -48,7 +48,8 @@ impl DedupRebuildFailure {
 fn read_unavailable(error: &cloud::CloudError) -> bool {
     matches!(
         error,
-        cloud::CloudError::Http(_)
+        cloud::CloudError::Unanswered(_)
+            | cloud::CloudError::Http(_)
             | cloud::CloudError::Rejected(401 | 403 | 408 | 429 | 500..=599, _)
     )
 }

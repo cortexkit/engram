@@ -194,7 +194,7 @@ pub(crate) fn handle(
         }
 
         if journal.phase == "joining" {
-            let (_, wire) = joined_act(&target, ks.account_id)?;
+            let (_, wire) = joined_act(&target, ks.account_id).map_err(|failure| failure.reason)?;
             store
                 .bind_joined_backup_wipe(ks.account_id, &wire)
                 .map_err(store_error)?;
@@ -397,11 +397,11 @@ pub(crate) fn adopt_wipe_by_another_device(
     state: &EngramState,
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
-) -> Result<bool, (String, String)> {
+) -> Result<bool, CloudFailure> {
     let store = state
         .store
         .as_ref()
-        .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        .ok_or_else(|| CloudFailure::from(("no_storage".into(), "no managed storage".into())))?;
     if store
         .newest_published_generation()
         .map_err(store_error)?
@@ -411,9 +411,9 @@ pub(crate) fn adopt_wipe_by_another_device(
     }
     let cloud = target
         .get_state(&ks.account_id)
-        .map_err(cloud_route_error)?;
+        .map_err(CloudFailure::route)?;
     if let Some(ready_at_ms) = cloud["backup_wipe_draining"]["ready_at_ms"].as_u64() {
-        return Err(draining(ready_at_ms));
+        return Err(draining(ready_at_ms).into());
     }
     if !cloud["v3"].is_object() || !cloud["calling_device_head"].is_null() {
         return Ok(false);
@@ -422,7 +422,8 @@ pub(crate) fn adopt_wipe_by_another_device(
         return Err((
             engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE.into(),
             crate::health::WIPE_PENDING_SENTENCE.into(),
-        ));
+        )
+            .into());
     }
     if let Some(at) = crate::backup_app::credit::completed_deletion(&cloud) {
         if adopt_credit_wipe(state, store, ks, at)? {
@@ -431,7 +432,7 @@ pub(crate) fn adopt_wipe_by_another_device(
     }
     let act = match joined_act(target, ks.account_id) {
         Ok(act) => act,
-        Err((code, _)) if code == "backup_wipe_not_landed" => return Ok(false),
+        Err(failure) if failure.reason.0 == "backup_wipe_not_landed" => return Ok(false),
         Err(error) => return Err(error),
     };
     Ok(adopt_signed_wipe(state, target, store, ks, act, false)? == Some(true))
@@ -477,13 +478,13 @@ pub(crate) fn adopt_pending_wipe(
         }
     }
     let has_head = own_head_rank(target, ks.account_id)?.is_some();
-    let act = joined_act(target, ks.account_id)?;
-    Ok(
-        match adopt_signed_wipe(state, target, store, ks, act, has_head)? {
-            Some(_) => None,
-            None => Some(WIPE_RECHECK),
-        },
-    )
+    let adopted = joined_act(target, ks.account_id)
+        .and_then(|act| adopt_signed_wipe(state, target, store, ks, act, has_head))
+        .map_err(|failure| failure.reason)?;
+    Ok(match adopted {
+        Some(_) => None,
+        None => Some(WIPE_RECHECK),
+    })
 }
 
 /// Clear what the wipe signed as `wire`, at `seq` of the signed history,
@@ -502,7 +503,7 @@ fn adopt_signed_wipe(
     ks: &keystore::Keystore,
     (seq, wire): (u64, Vec<u8>),
     has_head: bool,
-) -> Result<Option<bool>, (String, String)> {
+) -> Result<Option<bool>, CloudFailure> {
     let recorded = match store.backup_wipe_journal().map_err(store_error)? {
         Some(journal) if journal.phase != "complete" => return Ok(None),
         journal => journal.is_some_and(|journal| journal.record_wire == wire),
@@ -516,7 +517,7 @@ fn adopt_signed_wipe(
     let mut wiped = Vec::new();
     for record in store.session_cloud_records().map_err(store_error)? {
         let (_, container) = session::device_lease::read(target, ks.account_id, record.session)
-            .map_err(cloud_route_error)?;
+            .map_err(CloudFailure::route)?;
         if !still_in_cloud(container.as_ref(), &record, ks.device_pseudonym) {
             wiped.push(engram_store::WipedSession {
                 record,
@@ -728,10 +729,10 @@ fn own_head_rank(
 fn joined_act(
     target: &cloud::CloudTarget,
     account_id: [u8; 16],
-) -> Result<(u64, Vec<u8>), (String, String)> {
+) -> Result<(u64, Vec<u8>), CloudFailure> {
     let records = target
         .get_chain_device_or_account(&account_id, 0)
-        .map_err(cloud_route_error)?;
+        .map_err(CloudFailure::route)?;
     let decoded = records
         .iter()
         .map(|wire| {
@@ -740,16 +741,17 @@ fn joined_act(
         })
         .collect::<Result<Vec<_>, (String, String)>>()?;
     let roster = engram_core::control::verify_chain(&decoded).map_err(|error| {
-        (
+        CloudFailure::from((
             "chain_invalid".into(),
             format!("invalid control chain: {error:?}"),
-        )
+        ))
     })?;
     if roster.account_id != account_id {
         return Err((
             "chain_invalid".into(),
             "the wipe chain belongs to another account".into(),
-        ));
+        )
+            .into());
     }
     decoded
         .iter()
@@ -764,10 +766,12 @@ fn joined_act(
             )
         })
         .map(|(record, wire)| (record.seq, wire.clone()))
-        .ok_or((
-            "backup_wipe_not_landed".into(),
-            "the joined wipe has no signed act on the chain".into(),
-        ))
+        .ok_or_else(|| {
+            CloudFailure::from((
+                "backup_wipe_not_landed".into(),
+                "the joined wipe has no signed act on the chain".into(),
+            ))
+        })
 }
 
 fn act_landed(

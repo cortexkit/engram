@@ -6306,7 +6306,7 @@ fn unavailable_capture_head_read_stages_locally_then_publishes_after_reconnect()
                 line.contains("could not ask the cloud for the newest backup")
             }).collect();
             assert_eq!(warnings.len(), 1, "one capture fallback diagnostic: {lines:#?}");
-            assert!(warnings[0].contains(if transport { "Http(" } else { "Rejected(503," }),
+            assert!(warnings[0].contains(if transport { "Unanswered(" } else { "Rejected(503," }),
                 "the diagnostic must name the head-read error: {}", warnings[0]);
             let offline_requests = proxy.take_requests();
             assert!(offline_requests.iter().any(|request| {

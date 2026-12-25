@@ -1,3 +1,4 @@
+mod cloud_outage;
 mod config_home;
 mod dedup;
 mod exact_budget;

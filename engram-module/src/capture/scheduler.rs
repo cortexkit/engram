@@ -621,43 +621,46 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     // checks must answer about the same cloud.
     let mint_state = Arc::clone(&state);
     let mint_params = params.clone();
-    let upload = network_upload
-        && tokio::task::spawn_blocking(move || {
-            // Any failure here stages the capture without uploading;
-            // the generation stays publishable and the drain retries.
-            // The mint error is logged so a stage-only run has a cause.
-            match mint_state
-                .cloud_target(&mint_params)
-                .zip(mint_state.enrollment())
-            {
-                Some((target, ks)) => {
-                    match ensure_worker_token_resyncing(&target, &ks, mint_state.keystore.as_ref())
-                    {
-                        Ok(_) => true,
-                        Err(error) => {
-                            tracing::warn!(
-                                error = ?error,
-                                "could not get a cloud access token; this backup stays on \
-                                this computer for now"
-                            );
-                            false
-                        }
+    let minted = tokio::task::spawn_blocking(move || {
+        if !network_upload {
+            return (false, false);
+        }
+        // Any failure here stages the capture without uploading;
+        // the generation stays publishable and the drain retries.
+        // The mint error is logged so a stage-only run has a cause.
+        match mint_state
+            .cloud_target(&mint_params)
+            .zip(mint_state.enrollment())
+        {
+            Some((target, ks)) => {
+                match ensure_worker_token_resyncing(&target, &ks, mint_state.keystore.as_ref()) {
+                    Ok(_) => (true, false),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = ?error,
+                            "could not get a cloud access token; this backup stays on \
+                            this computer for now"
+                        );
+                        (false, error.is_outage())
                     }
                 }
-                None => false,
             }
-        })
-        .await
-        .unwrap_or_else(|join| {
-            tracing::warn!(
-                error = %join,
-                "getting a cloud access token stopped unexpectedly; this backup stays on \
-                this computer for now"
-            );
-            false
-        });
+            None => (false, false),
+        }
+    })
+    .await
+    .unwrap_or_else(|join| {
+        tracing::warn!(
+            error = %join,
+            "getting a cloud access token stopped unexpectedly; this backup stays on \
+            this computer for now"
+        );
+        (false, false)
+    });
+    let (upload, sign_in_outage) = minted;
     if !upload {
         params["stageOnly"] = json!(true);
+        params[crate::publication::outage::SIGN_IN_OUTAGE] = json!(sign_in_outage);
     }
     let run_state = Arc::clone(&state);
     // The scheduler decided this on its own cadence with nobody asking,

@@ -137,16 +137,20 @@ pub(crate) fn mint_worker_token_resyncing(
         return Err(refusal);
     };
     if let Err(failure) = sync_chain_settling_with_cause(target, &current, kf) {
+        let outage = failure.is_outage();
         if let Some(error) = failure.cloud {
             if error.is_device_not_enrolled_refusal() || error.is_account_gone_refusal() {
                 return Err(*error);
             }
         }
         let (code, detail) = failure.reason;
-        return Err(cloud::CloudError::Http(format!(
-            "worker token mint was refused at a stale control head ({refusal:?}), \
-             and the sync that recovers from it failed [{code}]: {detail}"
-        )));
+        return Err(cloud::CloudError::lost_if(
+            outage,
+            format!(
+                "worker token mint was refused at a stale control head ({refusal:?}), \
+                 and the sync that recovers from it failed [{code}]: {detail}"
+            ),
+        ));
     }
     let synced = kf
         .load()
@@ -277,9 +281,7 @@ impl EngramState {
 /// behind it is what we actually want to spend time on.
 pub(crate) const CLOUD_PLANE_VERSION_ATTEMPTS: u32 = 3;
 
-pub(crate) fn ensure_cloud_plane_version(
-    target: &cloud::CloudTarget,
-) -> Result<(), (String, String)> {
+pub(crate) fn ensure_cloud_plane_version(target: &cloud::CloudTarget) -> Result<(), CloudFailure> {
     // The preflight has THREE outcomes, not two: the worker answered and its
     // version is acceptable, the worker answered and it is too old, or the
     // check never ran. A transport drop and a 5xx are the third case -- they
@@ -297,15 +299,18 @@ pub(crate) fn ensure_cloud_plane_version(
                 return Err((
                     cloud::cloud_plane_version_mismatch_code(),
                     cloud::cloud_plane_version_mismatch_message(found),
-                ));
+                )
+                    .into());
             }
             Err(cloud::CloudError::CertificateUnverified) => {
-                return Err(crate::https::certificate_refusal());
+                return Err(crate::https::certificate_refusal().into());
             }
             Err(error) => {
                 let unanswered = matches!(
                     error,
-                    cloud::CloudError::Http(_) | cloud::CloudError::Rejected(500..=599, _)
+                    cloud::CloudError::Unanswered(_)
+                        | cloud::CloudError::Http(_)
+                        | cloud::CloudError::Rejected(500..=599, _)
                 );
                 last = Some(error);
                 if !unanswered {
@@ -322,13 +327,16 @@ pub(crate) fn ensure_cloud_plane_version(
     // Report the attempt count with the failure. Without it, a reader cannot
     // tell a worker that is down from one that answered wrongly once, and that
     // is the distinction this loop exists to make.
-    Err((
-        "cloud_health_failed".into(),
-        format!(
-            "reading worker cloud-plane version after {CLOUD_PLANE_VERSION_ATTEMPTS} attempt(s): {:?}",
-            last.expect("a loop that did not return has recorded an error")
+    let error = last.expect("a loop that did not return has recorded an error");
+    Err(CloudFailure {
+        reason: (
+            "cloud_health_failed".into(),
+            format!(
+                "reading worker cloud-plane version after {CLOUD_PLANE_VERSION_ATTEMPTS} attempt(s): {error:?}"
+            ),
         ),
-    ))
+        cloud: Some(Box::new(error)),
+    })
 }
 
 impl EngramState {

@@ -2210,8 +2210,12 @@ pub struct RotationWalRow {
     pub recovery_key_id: Option<[u8; 16]>,
 }
 
-/// A capture completed locally, but immutable cloud uploads need another drain
-/// attempt. The latch retains this diagnosis without counting a capture strike.
+/// A capture completed locally, but its upload was interrupted or never began,
+/// because the cloud gave no verdict: no network, a proxy that refuses, a server
+/// error, or a sign-in that couldn't be renewed for one of those. The upload is
+/// tried again later. The computer has nothing wrong with it, so this adds no
+/// strike. It proves nothing about the strikes that real failures earned, such as a
+/// refusal by the cloud, so it doesn't clear them either.
 pub const TRANSIENT_PUBLISH_UPLOAD_CODE: &str = "publish_upload_transient";
 
 /// A capture could not read its published reuse base from the cloud.
@@ -3468,24 +3472,24 @@ impl EngramStore {
                 previous_phase,
             ) = previous.unwrap_or((0, now, None, 0, None, None, None));
 
-            // This outcome follows a successfully captured, durably staged
-            // generation. A storage outage delays publication but is not a
-            // failed capture, so it must not close the capture failure gate.
+            // These outcomes follow a successfully captured, durably staged
+            // generation. A backup wipe delays publication but is not a failed
+            // capture, so it must not close the capture failure gate.
             let failed = outcome_code.is_some_and(|code| {
-                code != TRANSIENT_PUBLISH_UPLOAD_CODE
-                    && code != BACKUP_WIPE_DRAINING_PUBLISH_CODE
+                code != BACKUP_WIPE_DRAINING_PUBLISH_CODE
                     && code != BACKUP_WIPE_PENDING_PUBLISH_CODE
             });
             // An idle attempt found nothing to capture. It is not a failure, so
             // it adds no strike; it is not a success either, so it does not
             // clear the strikes real failures already earned. The streak and
             // its accumulated cost pass through it unchanged, and only the
-            // outcome, detail and time move. A stale dedup plan, a cloud read
-            // outage or a full disk also has not completed a fresh capture.
+            // outcome, detail and time move. A stale dedup plan, a cloud that gave
+            // no verdict or a full disk also has not completed a fresh backup.
             let idle = outcome_code == Some(NOTHING_TO_CAPTURE_CODE)
                 || outcome_code == Some(STALE_DEDUP_PLAN_CODE)
                 || outcome_code == Some(RESERVATION_ENDED_CODE)
                 || outcome_code == Some(TRANSIENT_DEDUP_READ_CODE)
+                || outcome_code == Some(TRANSIENT_PUBLISH_UPLOAD_CODE)
                 || outcome_code == Some(NOT_ENOUGH_DISK_SPACE_CODE);
             let failed = failed && !idle;
             let carry_streak = idle && previous_streak > 0;
@@ -9581,6 +9585,35 @@ mod tests {
         );
         assert_eq!(resumed.streak_started_at, failing.streak_started_at);
         assert_eq!(resumed.attempt_environment, Some(environment));
+    }
+
+    #[test]
+    fn a_backup_that_waits_for_the_cloud_neither_adds_nor_clears_a_failure_streak() {
+        let (_dir, store) = store();
+        let record = |code| {
+            store
+                .record_capture_attempt_with_cost(
+                    Some(code),
+                    None,
+                    None,
+                    Some([7; 32]),
+                    CaptureCaller::Scheduler,
+                )
+                .unwrap();
+            store.capture_attempt().unwrap().unwrap()
+        };
+        assert_eq!(
+            record(TRANSIENT_PUBLISH_UPLOAD_CODE).consecutive_failures,
+            0
+        );
+        for streak in 1..=3 {
+            let failed = record("publish_cloud_publish_terminal");
+            assert_eq!(failed.consecutive_failures, streak);
+            let waiting = record(TRANSIENT_PUBLISH_UPLOAD_CODE);
+            assert_eq!(waiting.consecutive_failures, streak);
+            assert_eq!(waiting.streak_started_at, failed.streak_started_at);
+            assert_eq!(waiting.attempt_environment, None);
+        }
     }
 
     #[test]

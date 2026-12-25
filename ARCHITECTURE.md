@@ -279,7 +279,10 @@ capture: the event input is hard-wired off. On a metered network capture still
 stages locally and upload waits. Capture stops after three staged generations
 await publication, and after three consecutive real failures in an unchanged
 environment (a new executable, catalog, config or source re-arms it; a
-successful run resets the streak). A generation that covers one project or one
+successful run resets the streak). A run that failed only because the cloud gave
+no verdict (no network, a proxy that refuses, a server error, a sign-in that
+couldn't be renewed) isn't a real failure: it neither adds to the streak nor
+resets it, and what it staged is uploaded by a later tick. A generation that covers one project or one
 named module is partial (`generations.full_backup = 0`). It moves no nightly
 clock or freshness, and it may not overtake a staged full generation, which
 uploads first (`publication/waiting.rs`). Owners, ACLs, extended attributes and

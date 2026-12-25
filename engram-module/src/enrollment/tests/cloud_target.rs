@@ -128,7 +128,8 @@ fn an_unanswered_version_preflight_is_re_asked_and_a_refusal_is_not() {
     let target = cloud::CloudTarget::new(base, String::new(), None);
     let refused = ensure_cloud_plane_version(&target)
         .expect_err("a worker below the required version must refuse the publish");
-    assert_eq!(refused.0, cloud::cloud_plane_version_mismatch_code());
+    assert!(!refused.is_outage());
+    assert_eq!(refused.reason.0, cloud::cloud_plane_version_mismatch_code());
     assert_eq!(
         seen.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -148,7 +149,8 @@ fn an_unanswered_version_preflight_is_re_asked_and_a_refusal_is_not() {
     let target = cloud::CloudTarget::new(base, String::new(), None);
     let refused = ensure_cloud_plane_version(&target)
         .expect_err("a 4xx from the edge is an answer and must not be re-asked into a pass");
-    assert_eq!(refused.0, "cloud_health_failed");
+    assert!(!refused.is_outage(), "a refusal counts as a failed backup");
+    assert_eq!(refused.reason.0, "cloud_health_failed");
     assert_eq!(
         seen.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -166,11 +168,12 @@ fn an_unanswered_version_preflight_is_re_asked_and_a_refusal_is_not() {
     let target = cloud::CloudTarget::new(base, String::new(), None);
     let failed = ensure_cloud_plane_version(&target)
         .expect_err("a preflight that never gets an answer must fail closed");
-    assert_eq!(failed.0, "cloud_health_failed");
+    assert!(failed.is_outage(), "the same code, but nobody has to act");
+    assert_eq!(failed.reason.0, "cloud_health_failed");
     assert!(
-        failed.1.contains("3 attempt(s)"),
+        failed.reason.1.contains("3 attempt(s)"),
         "the failure must carry how many times it asked: {}",
-        failed.1
+        failed.reason.1
     );
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 3);
 }

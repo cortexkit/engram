@@ -1918,7 +1918,9 @@ fn cloud_transport_error(error: crate::cloud::CloudError) -> TransportError {
         crate::cloud::CloudError::Rejected(408 | 429 | 502 | 503 | 504, _) => {
             TransportError::Timeout
         }
-        crate::cloud::CloudError::Http(message) => TransportError::Unavailable(message),
+        crate::cloud::CloudError::Unanswered(message) | crate::cloud::CloudError::Http(message) => {
+            TransportError::Unavailable(message)
+        }
         other => TransportError::Rejected(format!("{other:?}")),
     }
 }

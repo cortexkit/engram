@@ -71,11 +71,12 @@ impl EngramState {
             let ks = self
                 .enrollment_checked()?
                 .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
-            ensure_cloud_plane_version(&target)?;
-            sync_chain(&target, &ks, kf)?;
+            ensure_cloud_plane_version(&target).map_err(|failure| self.upload_failed(failure))?;
+            sync_chain_settling_with_cause(&target, &ks, kf)
+                .map_err(|failure| self.upload_failed(failure))?;
             let observed = target
                 .read_publish_head(&ks.account_id, &ks.device_pseudonym)
-                .map_err(|error| ("cloud_head_read_failed".into(), format!("{error:?}")))?;
+                .map_err(|error| self.upload_request_failed("cloud_head_read_failed", error))?;
             if observed
                 == (
                     Some(generation.manifest_object_id),

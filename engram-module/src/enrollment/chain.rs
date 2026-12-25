@@ -77,7 +77,11 @@ fn is_append_refusal(error: &cloud::CloudError, code: &str) -> bool {
 }
 
 pub(crate) fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
-    if is_control_chain_full(&error) {
+    route_reason(&error)
+}
+
+fn route_reason(error: &cloud::CloudError) -> (String, String) {
+    if is_control_chain_full(error) {
         return (
             "control_chain_full".into(),
             "the control chain has no ordinary append slots left".into(),
@@ -110,7 +114,7 @@ pub(crate) fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
             code,
             detail,
         } => (
-            code.into(),
+            (*code).into(),
             format!("gateway rejected rotation wrapper ({status}): {detail}"),
         ),
         cloud::CloudError::Rejected(status, detail) => (
@@ -195,12 +199,15 @@ pub(crate) fn sync_chain_settling(
     sync_chain_settling_with_cause(target, ks, kf).map_err(|failure| failure.reason)
 }
 
-pub(crate) struct SyncChainFailure {
+/// Why something that needed the cloud failed, with the cloud's own error if that
+/// was why.
+#[derive(Debug)]
+pub(crate) struct CloudFailure {
     pub(crate) reason: (String, String),
     pub(crate) cloud: Option<Box<cloud::CloudError>>,
 }
 
-impl From<(String, String)> for SyncChainFailure {
+impl From<(String, String)> for CloudFailure {
     fn from(reason: (String, String)) -> Self {
         Self {
             reason,
@@ -209,8 +216,27 @@ impl From<(String, String)> for SyncChainFailure {
     }
 }
 
-impl SyncChainFailure {
-    pub(crate) fn cloud(code: &str, error: cloud::CloudError) -> Self {
+impl CloudFailure {
+    pub(crate) fn request(code: &str, error: cloud::CloudError) -> Self {
+        Self {
+            reason: (code.into(), format!("{error:?}")),
+            cloud: Some(Box::new(error)),
+        }
+    }
+
+    /// The same with the code and text of `cloud_route_error`.
+    pub(crate) fn route(error: cloud::CloudError) -> Self {
+        Self {
+            reason: route_reason(&error),
+            cloud: Some(Box::new(error)),
+        }
+    }
+
+    pub(crate) fn is_outage(&self) -> bool {
+        self.cloud.as_ref().is_some_and(|error| error.is_outage())
+    }
+
+    fn sync(code: &str, error: cloud::CloudError) -> Self {
         // No retry helps a computer that is no longer in the signed list, so
         // this refusal keeps its own code, and health can say what happened.
         let code = if error.is_device_not_enrolled_refusal() {
@@ -218,10 +244,7 @@ impl SyncChainFailure {
         } else {
             code
         };
-        Self {
-            reason: (code.into(), format!("{error:?}")),
-            cloud: Some(Box::new(error)),
-        }
+        Self::request(code, error)
     }
 }
 
@@ -231,10 +254,10 @@ pub(crate) fn sync_chain_settling_with_cause(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
     kf: &keystore::KeystoreFile,
-) -> Result<[u8; 32], SyncChainFailure> {
+) -> Result<[u8; 32], CloudFailure> {
     let synced = target
         .sync_state(ks)
-        .map_err(|error| SyncChainFailure::cloud("cloud_sync_failed", error))?;
+        .map_err(|error| CloudFailure::sync("cloud_sync_failed", error))?;
     if synced.chain_tail.last().map(Vec::as_slice) != Some(synced.current_head.as_slice()) {
         return Err((
             "chain_invalid".into(),
@@ -255,14 +278,17 @@ pub(crate) fn sync_chain_settling_with_cause(
     // fails, and that is what the rollback check below reads as a rollback.
     target
         .mint_with_synced_head(ks, synced.current_head, synced_generation)
-        .map_err(|error| SyncChainFailure::cloud("cloud_credential_failed", error))?;
+        .map_err(|error| CloudFailure::sync("cloud_credential_failed", error))?;
 
-    let wires = target.get_chain(&ks.account_id, 0).map_err(|error| {
-        (
-            "cloud_unreachable".to_string(),
-            format!("GET /chain failed: {error:?}"),
-        )
-    })?;
+    let wires = target
+        .get_chain(&ks.account_id, 0)
+        .map_err(|error| CloudFailure {
+            reason: (
+                "cloud_unreachable".into(),
+                format!("GET /chain failed: {error:?}"),
+            ),
+            cloud: Some(Box::new(error)),
+        })?;
     let chain: Vec<engram_core::control::ControlRecord> = wires
         .iter()
         .map(|wire| engram_core::control::record_from_bytes(wire))
@@ -280,12 +306,15 @@ pub(crate) fn sync_chain_settling_with_cause(
         )
             .into());
     }
-    let roster_read = target.get_roster(&ks.account_id).map_err(|error| {
-        (
-            "cloud_unreachable".into(),
-            format!("GET /roster failed: {error:?}"),
-        )
-    })?;
+    let roster_read = target
+        .get_roster(&ks.account_id)
+        .map_err(|error| CloudFailure {
+            reason: (
+                "cloud_unreachable".into(),
+                format!("GET /roster failed: {error:?}"),
+            ),
+            cloud: Some(Box::new(error)),
+        })?;
     let roster_head = roster_read
         .get("head")
         .and_then(serde_json::Value::as_str)

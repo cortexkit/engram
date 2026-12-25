@@ -2431,6 +2431,7 @@ pub(crate) fn ceremony_test_state_at(
             journal_summaries: Default::default(),
             repo_piece_decode_count: Default::default(),
             consecutive_stale_dedup_self_heals: Default::default(),
+            upload_outage: Default::default(),
             readiness_refusal: Default::default(),
             catalog_write_error: None,
             retired_cache_warnings: Default::default(),

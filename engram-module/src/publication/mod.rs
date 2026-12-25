@@ -1,3 +1,4 @@
+pub(crate) mod outage;
 pub(crate) mod recovery;
 pub(crate) mod retention;
 pub(crate) mod uploaded_staging;
@@ -469,14 +470,11 @@ impl EngramState {
                 );
             }
             if let Some(store) = &self.store {
-                let (code, detail) = match &result {
-                    Ok(_) => (None, None),
-                    Err((code, detail)) => (Some(code.as_str()), Some(detail.as_str())),
-                };
+                let outcome = self.outcome_for_the_count(&retry, &result);
                 store
                     .record_capture_attempt_with_cost(
-                        code,
-                        detail,
+                        outcome.as_ref().map(|(code, _)| code.as_str()),
+                        outcome.as_ref().map(|(_, detail)| detail.as_str()),
                         cost.map(|cost| engram_store::CaptureAttemptCost {
                             bytes_read: cost.source_bytes_read,
                             bytes_written: cost.local_bytes_written,
@@ -562,6 +560,7 @@ impl EngramState {
         generation: &engram_store::GenerationRow,
     ) -> Result<Option<serde_json::Value>, (String, String)> {
         let mut quota = None;
+        self.forget_upload_outage();
         let result = self.publish_generation_inner(params, generation, &mut quota);
         self.record_publish_outcome(generation.device_seq, &result, quota);
         result
@@ -618,15 +617,16 @@ impl EngramState {
             }
             // A prior attempt may have committed just before losing its reply.
             // The cloud verdict is authoritative even when staging is gone.
-            ensure_cloud_plane_version(target)?;
-            sync_chain(target, &ks, kf)?;
+            ensure_cloud_plane_version(target).map_err(|failure| self.upload_failed(failure))?;
+            sync_chain_settling_with_cause(target, &ks, kf)
+                .map_err(|failure| self.upload_failed(failure))?;
             ks = self.enrollment_checked()?.ok_or((
                 "keystore_corrupt".into(),
                 "keystore vanished during v3 cloud sync".into(),
             ))?;
             let observed = target
                 .read_publish_head(&ks.account_id, &ks.device_pseudonym)
-                .map_err(|error| ("cloud_head_read_failed".into(), format!("{error:?}")))?;
+                .map_err(|error| self.upload_request_failed("cloud_head_read_failed", error))?;
             if observed
                 == (
                     Some(generation.manifest_object_id),
@@ -785,7 +785,7 @@ impl EngramState {
             return Err(("stale_publication_base".into(), "staged publication was based on an older head; recapture from the newest published generation".into()));
         }
         if observed_attempt.is_none() {
-            ensure_cloud_plane_version(&target)?;
+            ensure_cloud_plane_version(&target).map_err(|failure| self.upload_failed(failure))?;
         }
         let had_cloud_enrollment = ks.cloud_account;
         if let Some(Err(failure)) = observed_attempt
@@ -804,7 +804,7 @@ impl EngramState {
                 || newest.is_some()
                 || !can_publish_local_genesis(&ks)
             {
-                return Err(failure.reason);
+                return Err(self.upload_failed(failure));
             }
             ks.require_current_bmks()?;
             let quota_bytes = ks.cloud_quota_bytes.ok_or((
@@ -823,7 +823,7 @@ impl EngramState {
                         } else {
                             "cloud_wrapper_failed"
                         };
-                        (code.into(), format!("{error:?}"))
+                        self.upload_request_failed(code, error)
                     })?;
             }
             cloud::publish_genesis_blocking(
@@ -839,14 +839,18 @@ impl EngramState {
                 } else if let Some(credit) = cloud::credit_refusal(&error) {
                     (backup_app::credit::REFUSAL.into(), credit.enable_sentence().into())
                 } else if matches!(&error, cloud::CloudError::Rejected(503, body) if cloud::typed_refusal_code(body).as_deref() == Some("unavailable")) {
-                    (backup_app::credit::CHECK_UNAVAILABLE.into(), "Cloud backup credit could not be checked. Try again shortly.".into())
+                    self.upload_failed(CloudFailure {
+                        reason: (backup_app::credit::CHECK_UNAVAILABLE.into(), "Cloud backup credit could not be checked. Try again shortly.".into()),
+                        cloud: Some(Box::new(error)),
+                    })
                 } else {
-                    ("cloud_genesis_failed".into(), format!("{error:?}"))
+                    self.upload_request_failed("cloud_genesis_failed", error)
                 }
             })?;
             kf.mark_cloud_account(ks.account_id)
                 .map_err(crate::keystore::ceremony_failure)?;
-            sync_chain(&target, &ks, kf)?;
+            sync_chain_settling_with_cause(&target, &ks, kf)
+                .map_err(|failure| self.upload_failed(failure))?;
         }
         ks = self.enrollment_checked()?.ok_or((
             "keystore_corrupt".into(),
@@ -872,7 +876,7 @@ impl EngramState {
                 Some(observed) => observed,
                 None => target
                     .read_publish_head(&ks.account_id, &ks.device_pseudonym)
-                    .map_err(|error| ("cloud_head_read_failed".into(), format!("{error:?}")))?,
+                    .map_err(|error| self.upload_request_failed("cloud_head_read_failed", error))?,
             };
             let local = newest
                 .as_ref()
@@ -902,7 +906,8 @@ impl EngramState {
                 // stale_publication_base asks for publishes fresh.
                 if observed == (None, None)
                     && newest.is_some()
-                    && backup_wipe::adopt_wipe_by_another_device(self, &target, &ks)?
+                    && backup_wipe::adopt_wipe_by_another_device(self, &target, &ks)
+                        .map_err(|failure| self.upload_failed(failure))?
                 {
                     return Err((
                         "stale_publication_base".into(),
@@ -948,7 +953,10 @@ impl EngramState {
                         )
                     })
             };
-            sync_chain(&target, &load()?, kf).map_err(cloud_error)?;
+            sync_chain_settling_with_cause(&target, &load()?, kf).map_err(|failure| {
+                let (code, detail) = &failure.reason;
+                cloud::CloudError::lost_if(failure.is_outage(), format!("[{code}] {detail}"))
+            })?;
             let latest = load()?;
             Ok((latest.account_id == ks.account_id
                 && latest.device_pseudonym == ks.device_pseudonym
@@ -984,7 +992,10 @@ impl EngramState {
                 if code == "object_corrupt" {
                     cloud::CloudError::StagingRootInvalid(detail)
                 } else {
-                    cloud::CloudError::Http(format!("[{code}] {detail}"))
+                    cloud::CloudError::lost_if(
+                        code == engram_store::TRANSIENT_DEDUP_READ_CODE,
+                        format!("[{code}] {detail}"),
+                    )
                 }
             })
         };
@@ -1162,7 +1173,9 @@ impl EngramState {
                 UnusableStaging::DamagedManifest,
             );
         }
-        if result.is_err() {
+        if let Err(error) = &result {
+            self.upload_outage
+                .store(error.is_outage(), std::sync::atomic::Ordering::Relaxed);
             match target.get_state(&ks.account_id) {
                 Ok(st) => match (
                     st.get("used_bytes").and_then(serde_json::Value::as_u64),

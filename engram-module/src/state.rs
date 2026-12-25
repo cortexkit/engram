@@ -518,6 +518,10 @@ pub(crate) struct EngramState {
     /// objects — and that deeper fault re-trips the bound within a few ticks of
     /// any restart, so it still surfaces rather than looping silently.
     pub(crate) consecutive_stale_dedup_self_heals: std::sync::atomic::AtomicU32,
+    /// Whether the upload that failed last did so only because the cloud gave no
+    /// verdict. Its code and text go to people and don't say it: the same code can
+    /// stand for a refusal. Only the holder of the run guard writes and reads it.
+    pub(crate) upload_outage: std::sync::atomic::AtomicBool,
     /// In-flight management ops (corr → method + start instant). Health
     /// reports the oldest entry's age so a wedged op-serving path (e.g.
     /// the 30-minute reqwest connect hang) is visible in `ck health`
@@ -634,6 +638,7 @@ impl Default for EngramState {
                 CaptureFailureGateEvaluation::NotEvaluated,
             ),
             consecutive_stale_dedup_self_heals: std::sync::atomic::AtomicU32::new(0),
+            upload_outage: Default::default(),
             in_flight_ops: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_lane: Default::default(),
             session_handoff_fence: Default::default(),

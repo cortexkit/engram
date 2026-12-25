@@ -1,0 +1,68 @@
+use super::CloudError;
+
+impl CloudError {
+    /// Whether the cloud gave no verdict: no reply arrived, the server failed, or
+    /// it wants a newer sign-in, which the next attempt gets by itself.
+    ///
+    /// The schedule stops making backups after three failures that somebody has to
+    /// deal with. An outage passes without that, so it isn't one of them.
+    pub(crate) fn is_outage(&self) -> bool {
+        matches!(self, Self::Unanswered(_) | Self::UploadTransport { .. })
+            || matches!(self.http_status(), Some(401 | 500..=599))
+            || self.is_stale_head_mint_refusal()
+    }
+
+    /// An error that only says in words what an earlier error or refusal was, and
+    /// keeps whether that was an outage.
+    pub(crate) fn lost_if(outage: bool, text: String) -> Self {
+        if outage {
+            Self::Unanswered(text)
+        } else {
+            Self::Http(text)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::classify_publish_refusal;
+
+    #[test]
+    fn only_a_missing_verdict_is_an_outage() {
+        let refused = |status, body: &str| CloudError::Rejected(status, body.into());
+        let publish = |status, body: &str| {
+            CloudError::PublishRefusal(classify_publish_refusal(status, body.into()))
+        };
+        for error in [
+            CloudError::Unanswered("reset".into()),
+            CloudError::UploadTransport {
+                attempts: 8,
+                detail: "reset".into(),
+            },
+            refused(401, "invalid token"),
+            refused(409, r#"{"code":"device_auth_account_mismatch"}"#),
+            refused(500, "failed"),
+            refused(503, "unavailable"),
+            publish(401, "invalid token"),
+            publish(503, "unavailable"),
+        ] {
+            assert!(error.is_outage(), "{error:?}");
+        }
+        for error in [
+            // Such as a full disk while an upload keeps its progress.
+            CloudError::Http("database or disk is full".into()),
+            CloudError::CertificateUnverified,
+            CloudError::InvalidStateReply("bad json".into()),
+            CloudError::CasNotLanded,
+            refused(400, "malformed"),
+            refused(403, r#"{"code":"device_not_enrolled"}"#),
+            refused(404, "account not found"),
+            refused(409, r#"{"code":"purge_followup_pending"}"#),
+            publish(409, r#"{"code":"storage_ceiling_exceeded"}"#),
+            publish(403, "request verification failed"),
+        ] {
+            assert!(!error.is_outage(), "{error:?}");
+        }
+    }
+}

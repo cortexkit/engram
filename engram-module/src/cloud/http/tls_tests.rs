@@ -206,7 +206,7 @@ fn check_untrusted_certificate_messages() {
     let (target, server) = start();
     let failure = crate::enrollment::cloud_target::ensure_cloud_plane_version(&target).unwrap_err();
     assert_eq!(server.join().unwrap(), None);
-    let failure = crate::publication::recovery::publish_phase_error(failure);
+    let failure = crate::publication::recovery::publish_phase_error(failure.reason);
     assert_eq!(failure.0, CERTIFICATE_UNVERIFIED_CODE);
     assert_eq!(
         crate::health::backup_run_failure_sentence(&failure.0, 0, true),

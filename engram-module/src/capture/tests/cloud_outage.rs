@@ -1,0 +1,337 @@
+//! Backups while the cloud gives no verdict. They aren't failures that somebody has
+//! to deal with, so they may not stop the schedule.
+
+use crate::https::test_proxy;
+use crate::test_support::*;
+use crate::*;
+use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+use engram_worker_harness::WorkerHarness;
+
+/// A computer with one module and one uploaded backup. Its requests to the cloud
+/// go through a proxy that can fail them.
+struct Fixture {
+    _worker: WorkerHarness,
+    proxy: RecordingProxy,
+    home: PathBuf,
+    state: Arc<EngramState>,
+    params: serde_json::Value,
+    runtime: tokio::runtime::Runtime,
+    writes: std::cell::Cell<usize>,
+}
+
+impl Fixture {
+    fn new(marker: u8) -> Option<Self> {
+        let (worker, home, state, mut params) = fleet_worker_fixture([marker; 16])?;
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        params["workerUrl"] = json!(proxy.url());
+        params.as_object_mut().unwrap().remove("accountJwt");
+        write_fleet_module(&home, "mod-a", "mod-a/tree", 1);
+        register_test_roots(&state, vec![]);
+        let fixture = Self {
+            _worker: worker,
+            proxy,
+            home,
+            state: Arc::new(state),
+            params,
+            runtime: tokio::runtime::Runtime::new().unwrap(),
+            writes: std::cell::Cell::new(0),
+        };
+        fixture.tick();
+        assert_eq!(fixture.waiting(), 0, "{:?}", fixture.attempt());
+        Some(fixture)
+    }
+
+    /// The module changes, so that each backup has something to upload.
+    fn change(&self) {
+        self.writes.set(self.writes.get() + 1);
+        let data = vec![7; 10_000 + self.writes.get()];
+        std::fs::write(self.home.join("mod-a/tree/data.bin"), data).unwrap();
+    }
+
+    /// A look of the scheduler at the usual time for the next backup.
+    fn tick_with(&self, params: serde_json::Value) {
+        self.change();
+        self.runtime.block_on(capture_scheduler_tick(
+            Arc::clone(&self.state),
+            &due_capture_inputs(),
+            |_| params,
+        ));
+    }
+
+    fn tick(&self) {
+        self.tick_with(self.params.clone());
+    }
+
+    /// Fail the requests with this method whose path has `part` in it.
+    fn fail(&self, method: &'static str, part: &'static str, fault: ProxyFault) {
+        self.proxy.set_fault(Some(Box::new(move |request| {
+            (request.method == method && request.path.contains(part)).then_some(fault)
+        })));
+    }
+
+    fn unplug(&self) {
+        self.proxy
+            .set_fault(Some(Box::new(|_| Some(ProxyFault::DropRequest))));
+    }
+
+    fn store(&self) -> &engram_store::EngramStore {
+        self.state.store.as_ref().unwrap()
+    }
+
+    fn attempt(&self) -> engram_store::CaptureAttemptRow {
+        self.store().capture_attempt().unwrap().unwrap()
+    }
+
+    fn streak(&self) -> u64 {
+        self.attempt().consecutive_failures
+    }
+
+    fn waiting(&self) -> u64 {
+        self.store().unpublished_count().unwrap()
+    }
+
+    /// What a look of the scheduler does before anything else.
+    fn upload_waiting(&self) -> bool {
+        self.runtime.block_on(drain_staged_backlog(
+            Arc::clone(&self.state),
+            self.params.clone(),
+        ))
+    }
+
+    fn halted(&self) -> bool {
+        capture_failure_gate_holds(&self.state, &capture_environment(&self.state, &self.params))
+            .unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn serial() -> (impl Drop, std::sync::MutexGuard<'static, ()>) {
+    (
+        kdf(),
+        SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// The sign-in still works, but the check before the upload gets no answer.
+#[test]
+fn after_offline_runs_the_next_backup_comes_at_its_usual_time() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xb1) else { return };
+    f.fail("GET", "/health", ProxyFault::DropRequest);
+    let runs = CAPTURE_FAILURE_CEILING + 1;
+    for run in 1..=runs {
+        f.tick();
+        let attempt = f.attempt();
+        assert_eq!(f.waiting(), run, "each run gets its turn: {attempt:?}");
+        assert_eq!(attempt.consecutive_failures, 0, "{attempt:?}");
+        let code = attempt.outcome_code.as_deref().unwrap();
+        assert_eq!(code, engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE);
+        assert!(
+            attempt
+                .detail
+                .unwrap()
+                .contains("publish_cloud_health_failed"),
+            "the step stays known"
+        );
+    }
+    assert!(!f.halted());
+    let (_, health, _) = f.state.health_report();
+    assert!(!health.contains("capture failures"), "{health}");
+
+    f.proxy.set_fault(None);
+    f.tick();
+    assert_eq!(f.waiting(), 0, "{:?}", f.attempt());
+    assert_eq!(
+        f.store().generation_stats().unwrap().last_published,
+        Some(runs + 2)
+    );
+}
+
+/// What is staged counts as made, so later looks only upload it.
+#[test]
+fn a_backup_made_offline_is_uploaded_later_and_not_made_again() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xb2) else { return };
+    f.unplug();
+    f.tick();
+    let made = f.store().generation(None).unwrap().unwrap();
+    assert!(!made.published);
+    let epoch = f
+        .state
+        .enrollment()
+        .unwrap()
+        .verified_key_epoch
+        .unwrap_or(0);
+    let last = f.store().latest_usable_full_capture_unix(epoch).unwrap() * 1000;
+    let look = engram_core::scheduler::SchedulerInputs {
+        now_ms: backup_app::now_ms(),
+        last_full_capture_ms: last,
+        last_any_capture_ms: last,
+        ..due_capture_inputs()
+    };
+    let params = f.params.clone();
+    assert!(prepare_scheduler_capture(&f.state, &look, |_| params).is_none());
+
+    let runs = backup_acquisitions(&f.state);
+    assert!(!f.upload_waiting());
+    f.proxy.set_fault(None);
+    assert!(f.upload_waiting());
+    assert_eq!(backup_acquisitions(&f.state), runs);
+    let newest = f.store().newest_published_generation().unwrap().unwrap();
+    assert_eq!(newest.device_seq, made.device_seq);
+}
+
+/// The requests of a backup, in their order.
+const STEPS: [(&str, &str); 9] = [
+    ("POST", "/auth"),
+    ("GET", "/health"),
+    ("GET", "/sync-challenge"),
+    ("POST", "/sync"),
+    ("GET", "/chain"),
+    ("GET", "/roster"),
+    ("GET", "/state"),
+    ("POST", "/publish"),
+    ("PUT", "/o/"),
+];
+
+#[test]
+fn an_outage_at_any_step_leaves_the_count_as_it_was_and_a_refusal_adds_to_it() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xb3) else { return };
+    for (method, part) in STEPS {
+        for (fault, streak) in [
+            (ProxyFault::DropRequest, 2),
+            (ProxyFault::Status(503), 2),
+            (ProxyFault::Status(400), 3),
+        ] {
+            let refused_sign_in = part == "/auth" && fault == ProxyFault::Status(400);
+            if refused_sign_in {
+                // Such a backup only stays here, without an attempt to upload it.
+                continue;
+            }
+            let environment = capture_environment_token(&f.state, &f.params);
+            for _ in 0..2 {
+                f.store()
+                    .record_capture_attempt_with_cost(
+                        Some("capture_failed"),
+                        None,
+                        None,
+                        Some(environment),
+                        engram_store::CaptureCaller::Scheduler,
+                    )
+                    .unwrap();
+            }
+            f.proxy.take_requests();
+            f.fail(method, part, fault);
+            f.tick();
+            let step = format!("{method} {part} {fault:?}: {:?}", f.attempt());
+            let requests = f.proxy.take_requests();
+            assert!(
+                requests.iter().any(|request| request.fault == Some(fault)),
+                "{step}"
+            );
+            assert_eq!(f.streak(), streak, "{step}");
+            assert_eq!(f.halted(), streak == 3, "{step}");
+
+            f.proxy.set_fault(None);
+            if f.waiting() > 0 {
+                assert!(f.upload_waiting(), "{step}");
+            } else {
+                // The run ended before it made anything. A success clears the count.
+                f.state.backup_run_management(&f.params).unwrap();
+            }
+            assert_eq!(f.streak(), 0, "{step}");
+        }
+    }
+}
+
+#[test]
+fn refusals_halt_the_schedule_after_three_also_with_offline_runs_between_them() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xb4) else { return };
+    for refusals in 1..=CAPTURE_FAILURE_CEILING {
+        assert!(!f.halted());
+        f.fail("POST", "/publish", ProxyFault::Status(400));
+        f.tick();
+        assert_eq!(f.streak(), refusals, "{:?}", f.attempt());
+        if refusals == CAPTURE_FAILURE_CEILING {
+            break;
+        }
+        // Without any network, so not even the sign-in works.
+        f.unplug();
+        f.tick();
+        assert_eq!(f.streak(), refusals, "{:?}", f.attempt());
+        // The sign-in works, and the upload doesn't.
+        f.fail("GET", "/health", ProxyFault::DropRequest);
+        f.tick();
+        assert_eq!(f.streak(), refusals, "{:?}", f.attempt());
+    }
+    assert!(f.halted());
+    f.proxy.set_fault(None);
+    let waiting = f.waiting();
+    f.tick();
+    assert_eq!(f.waiting(), waiting, "a halted schedule makes no backup");
+}
+
+#[test]
+fn after_a_proxy_refused_the_next_backup_comes_at_its_usual_time() {
+    let server = test_proxy::server();
+    let proxy = test_proxy::refusing_proxy("403 Forbidden");
+    let url = proxy.proxy_url("http");
+    // The child starts a local Worker, which needs the usual environment.
+    let usual: Vec<_> = std::env::vars()
+        .filter(|(name, _)| !name.to_ascii_lowercase().ends_with("_proxy"))
+        .filter(|(name, _)| name != "SSL_CERT_FILE")
+        .collect();
+    let mut variables: Vec<_> = usual
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    variables.push(("HTTPS_PROXY", &url));
+    test_proxy::run_child(
+        "capture::tests::cloud_outage::backs_up_behind_a_refusing_proxy",
+        server.address,
+        &variables,
+    );
+    assert_eq!(server.requests(), [""; 0]);
+}
+
+#[test]
+#[ignore = "runs in a child process with a proxy"]
+fn backs_up_behind_a_refusing_proxy() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xb5) else { return };
+    let mut away = f.params.clone();
+    away["workerUrl"] = json!(test_proxy::server_url());
+    let environment = capture_environment_token(&f.state, &away);
+    for run in 1..=CAPTURE_FAILURE_CEILING {
+        f.change();
+        // As after a sign-in that still worked: the proxy refuses the upload.
+        let (code, detail) = f
+            .state
+            .backup_run(&away, engram_store::CaptureCaller::Scheduler, environment)
+            .unwrap_err();
+        assert_eq!(code, "publish_cloud_health_failed", "{detail}");
+        let fault = https::ProxyFault::marked_in(&detail);
+        assert_eq!(fault, Some(https::ProxyFault::Refused), "{detail}");
+        assert_eq!(f.waiting(), run);
+        assert_eq!(f.streak(), 0);
+    }
+    // The proxy refuses the sign-in.
+    f.tick_with(away);
+    assert_eq!(f.waiting(), CAPTURE_FAILURE_CEILING + 1);
+    assert_eq!(
+        f.attempt().outcome_code.as_deref(),
+        Some(engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE)
+    );
+
+    f.tick();
+    assert_eq!(f.waiting(), 0, "{:?}", f.attempt());
+}

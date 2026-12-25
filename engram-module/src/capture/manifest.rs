@@ -796,7 +796,11 @@ impl EngramState {
         };
         let observed = match target.read_publish_head(&ks.account_id, &ks.device_pseudonym) {
             Ok(observed) => observed,
-            Err(error @ (cloud::CloudError::Http(_) | cloud::CloudError::Rejected(..))) => {
+            Err(
+                error @ (cloud::CloudError::Unanswered(_)
+                | cloud::CloudError::Http(_)
+                | cloud::CloudError::Rejected(..)),
+            ) => {
                 tracing::warn!(
                     error = ?error,
                     "could not ask the cloud for the newest backup; continuing with the newest \
@@ -826,7 +830,8 @@ impl EngramState {
         // copy to match, and the capture that follows publishes fresh.
         if observed == (None, None)
             && published.is_some()
-            && backup_wipe::adopt_wipe_by_another_device(self, target, ks)?
+            && backup_wipe::adopt_wipe_by_another_device(self, target, ks)
+                .map_err(|failure| self.upload_failed(failure))?
         {
             return Ok(());
         }

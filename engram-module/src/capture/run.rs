@@ -202,10 +202,7 @@ impl EngramState {
                 tracing::warn!(error = %error, "could not clear the phase of a finished backup");
             }
         } else if let Some(store) = self.store.as_ref() {
-            let (code, detail) = match &result {
-                Ok(_) => (None, None),
-                Err((code, message)) => (Some(code.as_str()), Some(message.as_str())),
-            };
+            let outcome = self.outcome_for_the_count(params, &result);
             let cost = capture_cost.map(|cost: engram_core::staging::CaptureCost| {
                 engram_store::CaptureAttemptCost {
                     bytes_read: cost.source_bytes_read,
@@ -217,8 +214,8 @@ impl EngramState {
             // through this funnel latches, which is what makes silence -- no
             // recent row at all -- readable as the loop having stopped.
             if let Err(error) = store.record_capture_attempt_with_cost(
-                code,
-                detail,
+                outcome.as_ref().map(|(code, _)| code.as_str()),
+                outcome.as_ref().map(|(_, detail)| detail.as_str()),
                 cost,
                 Some(environment),
                 caller,
@@ -321,6 +318,7 @@ impl EngramState {
         project: Option<ProjectCapture<'_>>,
     ) -> Result<serde_json::Value, (String, String)> {
         self.backup_activity.reading();
+        self.forget_upload_outage();
         repo_budget::run(&mut repo_budget::DaemonLog, |repo_budget| {
             self.backup_run_attempt_selected(
                 params,

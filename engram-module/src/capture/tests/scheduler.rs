@@ -1408,8 +1408,8 @@ fn exhausted_upload_is_transient_does_not_halt_and_next_tick_retries() {
         Some(engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE)
     );
     assert_eq!(
-        row.consecutive_failures, 0,
-        "transient uploads must not count toward capture HALT"
+        row.consecutive_failures, 2,
+        "an interrupted upload is no third failure, and doesn't undo the two before it"
     );
     assert!(row.phase.is_none());
     assert_eq!(capture_outcome_class(&error.0), "transient");
@@ -1452,7 +1452,7 @@ fn exhausted_upload_is_transient_does_not_halt_and_next_tick_retries() {
             .unwrap()
             .unwrap()
             .consecutive_failures,
-        0
+        2
     );
     proxy.set_fault(None);
     runtime.block_on(drain_staged_backlog(Arc::clone(&state), params));

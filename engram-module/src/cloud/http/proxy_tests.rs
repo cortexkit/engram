@@ -199,7 +199,8 @@ fn says_whose_fault_it_was() {
             let failure =
                 crate::enrollment::cloud_target::ensure_cloud_plane_version(&target(base))
                     .unwrap_err();
-            publish_phase_error(failure)
+            assert!(failure.is_outage());
+            publish_phase_error(failure.reason)
         };
         let failure = phase(server_url());
         assert_eq!(failure.0, phase(format!("https://{}", nobody())).0);

@@ -556,7 +556,8 @@ struct ExportWrapper {
 pub(crate) fn wrapper_cloud_unavailable(error: &cloud::CloudError) -> bool {
     matches!(
         error,
-        cloud::CloudError::Http(_)
+        cloud::CloudError::Unanswered(_)
+            | cloud::CloudError::Http(_)
             | cloud::CloudError::UploadTransport { .. }
             | cloud::CloudError::Rejected(408 | 429 | 500..=599, _)
     )
@@ -1374,6 +1375,7 @@ mod transport_tests {
             capture_failure_gate: Default::default(),
             in_flight_ops: Default::default(),
             consecutive_stale_dedup_self_heals: Default::default(),
+            upload_outage: Default::default(),
             session_lane: Default::default(),
             session_handoff_fence: Default::default(),
             session_progress_health: Default::default(),
