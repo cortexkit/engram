@@ -2127,3 +2127,57 @@ fn a_trim_above_a_forgotten_deletion_stays_requested() {
     let trim = s.session_trim_status(SESSION, STREAM).unwrap();
     assert_eq!((trim.requested_floor, trim.committed_floor), (150, 0));
 }
+
+fn arrived(s: &EngramStore) -> u64 {
+    s.session_stream_arrived_ends(SESSION).unwrap()[STREAM]
+}
+
+/// Adopting the signed state raises the durable end before the records are here.
+#[test]
+fn an_import_that_stopped_counts_only_the_records_that_arrived() {
+    for known in [false, true] {
+        let f = Fixture::new();
+        let s = &f.store;
+        if known {
+            append(s, STREAM, &[b'a'; 50]);
+        }
+        mirror(s, &state(150, 3));
+        assert_eq!(s.session_stream_offsets(SESSION).unwrap()[STREAM], 150);
+        assert_eq!(arrived(s), if known { 50 } else { 0 });
+        for (seq, end) in [(1, 50), (2, 100), (3, 150)] {
+            s.import_session_record(SESSION, seq, &frame(STREAM, end - 50, &[b'a'; 50]))
+                .unwrap();
+            assert_eq!(arrived(s), end);
+        }
+        // Later records of this computer are here, whatever the cloud has signed.
+        append(s, STREAM, b"more");
+        assert_eq!(arrived(s), 154);
+    }
+
+    // A stream that starts at its signed floor has nothing before it.
+    let f = Fixture::new();
+    let s = &f.store;
+    let mut trimmed = state(150, 3);
+    trimmed.streams = vec![stream(STREAM, &[b'a'; 100], 150)];
+    mirror(s, &trimmed);
+    assert_eq!(arrived(s), 100);
+}
+
+/// An older version stopped during the import. It had raised the end, but it never
+/// forgot the deletion that the cloud hadn't confirmed. The raised end must not
+/// make the records of the other computer look known.
+#[test]
+fn a_deletion_loses_also_after_an_import_that_stopped() {
+    let f = deleted_while_held_elsewhere();
+    let s = &f.store;
+    lease(s, LeaseState::TakeoverVerify);
+    s.begin_takeover_import(SESSION, Some(&state(150, 3)), &Default::default())
+        .unwrap();
+    assert_eq!(deletion(s), (100, Some(100)));
+    assert_eq!(s.session_stream_offsets(SESSION).unwrap()[STREAM], 150);
+    let import = s
+        .begin_takeover_import(SESSION, Some(&state(150, 3)), &ends(150))
+        .unwrap();
+    assert!(import.reopened);
+    assert_eq!(deletion(s), (0, None));
+}

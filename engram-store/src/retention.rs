@@ -214,6 +214,45 @@ pub(crate) fn covered_offset(
     Ok(end.map(|v| v as u64).into_iter().chain(floor).max())
 }
 
+/// How far the records of a stream have arrived here.
+///
+/// That is its durable end, unless the program stopped while a takeover brought
+/// in records from the cloud. The import first adopts the signed state, which
+/// raises the end to the signed one, and adds the records after that. The end
+/// then counts records that aren't here yet. It is such an end if it is exactly
+/// the signed one and nothing here says what the stream looks like there.
+pub(crate) fn arrived_end(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<u64> {
+    let end: u64 = conn
+        .query_row(
+            "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
+            params![session, stream],
+            |r| get_unsigned(r, 0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let adopted = confirmed_state(conn, session)?.is_some_and(|state| {
+        state
+            .streams
+            .iter()
+            .any(|s| s.label == stream && s.end == end)
+    });
+    if !adopted || indexed_state(conn, session, stream, end)?.is_some() {
+        return Ok(end);
+    }
+    let floor = floor_state(conn, session, stream)?.map_or(0, |state| state.0);
+    let indexed: Option<u64> = conn.query_row(
+        "SELECT MAX(end_offset) FROM session_record_index INDEXED BY session_record_index_stream
+         WHERE session_ref=?1 AND stream=?2",
+        params![session, stream],
+        |r| get_optional_unsigned(r, 0),
+    )?;
+    Ok(indexed.unwrap_or(0).max(floor).min(end))
+}
+
 fn validate_state(state: &SessionConfirmedState) -> rusqlite::Result<()> {
     sql_u64(state.last_seq)?;
     if state.streams.len() > SESSION_STREAM_SLOTS {
@@ -879,6 +918,23 @@ impl EngramStore {
             (None, _) => true,
             (Some(_), None) => false,
             (Some(old), Some(new)) => validate_successor(new, &old).is_ok(),
+        })
+    }
+
+    /// The streams of a session, each with the end that `arrived_end` finds.
+    pub fn session_stream_arrived_ends(
+        &self,
+        session: [u8; 16],
+    ) -> Result<std::collections::BTreeMap<String, u64>, EngramStoreError> {
+        self.with_visible_hub_history(session, |conn| {
+            let streams = conn
+                .prepare("SELECT stream FROM session_stream_offsets WHERE session_ref=?1")?
+                .query_map([session], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            streams
+                .into_iter()
+                .map(|stream| arrived_end(conn, session, &stream).map(|end| (stream, end)))
+                .collect()
         })
     }
 

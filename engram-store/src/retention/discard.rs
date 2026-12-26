@@ -70,7 +70,8 @@ pub(super) fn cloud_target(
 /// went on with the conversation. It may have dropped its own copy of the older
 /// ones because the cloud has them, so signing the deletion now would take away
 /// the last copy of a conversation that is in use. Records that were written
-/// here after the deletion are no such sign: they are below the durable end.
+/// here after the deletion are no such sign: they are below the end of what is
+/// here.
 ///
 /// Only a deletion that is queued for the cloud counts. Forgetting the cloud's
 /// copy also removes the queued floor, so one that an earlier container had
@@ -86,15 +87,7 @@ pub(crate) fn outrun_discard(
     else {
         return Ok(None);
     };
-    let end = conn
-        .query_row(
-            "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
-            params![session, stream],
-            |r| get_unsigned(r, 0),
-        )
-        .optional()?
-        .unwrap_or(0);
-    Ok((cloud_end > end).then_some(target))
+    Ok((cloud_end > arrived_end(conn, session, stream)?).then_some(target))
 }
 
 /// Before a takeover takes in a verified cloud history, forget the deletions

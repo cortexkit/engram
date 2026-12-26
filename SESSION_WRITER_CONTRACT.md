@@ -1425,6 +1425,13 @@ chain from the authenticated floor row, not an old local midstate. Both fresh
 and returning holders can seal at the floor or retained end and report coverage
 there without possessing the removed prefix.
 
+Installing the mirror raises the durable end of each stream to its signed end
+before the records are there. If the program stops during the import, the next
+verification counts a stream only as far as its records have arrived and imports
+the rest again. The lease stays in takeover verification until then, so nothing
+is signed. A record that did arrive is still compared, and a different one
+refuses the takeover.
+
 ## Compaction plans and publication fencing
 
 A reserving cut is any local Pending row (either locality) or any reservation
