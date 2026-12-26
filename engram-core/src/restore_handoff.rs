@@ -9,12 +9,13 @@
 //! never turns a missing id into a child path of an entry, and never
 //! substitutes a different entry for one that is absent.
 //!
-//! Only the authenticated root table is consulted (`entry_ids` and
-//! `read_times`), never a second body decoder and never piece fetches. For a
-//! pieced manifest the item lists live in index pieces that preparation loads
-//! and verifies later.
+//! Only the authenticated root table's read times are consulted
+//! ([`AuthenticatedManifest::read_times`], whose keys are the table's entry
+//! ids); the already authenticated manifest body is never decoded again and
+//! pieces are never fetched. For a pieced manifest the item lists live in
+//! index pieces that preparation loads and verifies later.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,7 @@ pub struct HandoffMetadata {
     #[serde(deserialize_with = "deserialize_document_format")]
     format: String,
     pub module: String,
+    /// Opaque backup identifier copied from [`HandoffRequest::run`].
     pub run: String,
     pub computer: HandoffComputer,
     pub made_at_ms: u64,
@@ -100,7 +102,8 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandoffRequest<'a> {
     pub module: &'a str,
-    /// Opaque run identifier chosen by core; copied verbatim.
+    /// Opaque backup identifier supplied by the caller and copied verbatim;
+    /// not core's `restore_run` field.
     pub run: &'a str,
     /// Verified source computer display name; descriptive only.
     pub computer_name: &'a str,
@@ -207,6 +210,19 @@ pub fn select_handoff_entries<S: AsRef<str>>(
     module: &str,
     requested_ids: &[S],
 ) -> Result<Vec<HandoffEntry>, HandoffError> {
+    let read_times = manifest.read_times();
+    select_handoff_entries_with_times(module, requested_ids, &read_times)
+}
+
+/// Shared selection check over a prebuilt `read_times` map, so callers that
+/// also need whole-table timestamps build the map only once. Keys of
+/// `read_times` are the authenticated table's entry ids and values their
+/// signed capture stamps in microseconds.
+fn select_handoff_entries_with_times<S: AsRef<str>>(
+    module: &str,
+    requested_ids: &[S],
+    read_times: &BTreeMap<String, u64>,
+) -> Result<Vec<HandoffEntry>, HandoffError> {
     if !valid_module_name(module) {
         return Err(HandoffError::InvalidModule);
     }
@@ -228,24 +244,22 @@ pub fn select_handoff_entries<S: AsRef<str>>(
         if !id.starts_with(&module_prefix) {
             return Err(HandoffError::ModulePrefixMismatch);
         }
+        // Non-empty and duplicate-free, every id equal to ENGRAM_SETTINGS_ENTRY
+        // already implies the list is exactly that single entry.
         if module == ENGRAM_MODULE && *id != ENGRAM_SETTINGS_ENTRY {
             return Err(HandoffError::EngramSettingsOnly);
         }
     }
-    if module == ENGRAM_MODULE && requested.len() != 1 {
-        return Err(HandoffError::EngramSettingsOnly);
-    }
 
-    let table_ids: BTreeSet<&str> = manifest.entry_ids().into_iter().collect();
     for &id in &requested {
-        if table_ids.contains(id) {
+        if read_times.contains_key(id) {
             continue;
         }
         // Match RestoreSelection's rule for naming a child of an entry: a
         // complete entry id followed by '/' and a remainder.
         let names_child = id
             .rmatch_indices('/')
-            .any(|(end, _)| table_ids.contains(&&id[..end]));
+            .any(|(end, _)| read_times.contains_key(&id[..end]));
         if names_child {
             return Err(HandoffError::ChildPathOnly);
         }
@@ -257,7 +271,6 @@ pub fn select_handoff_entries<S: AsRef<str>>(
         _ => HandoffError::InvalidEntryId,
     })?;
 
-    let read_times = manifest.read_times();
     let mut entries = Vec::with_capacity(unique.len());
     // BTreeSet iteration yields ascending entry-id order, matching manifest order.
     for id in unique {
@@ -303,7 +316,8 @@ pub fn build_handoff_metadata<S: AsRef<str>>(
     request: &HandoffRequest<'_>,
     requested_ids: &[S],
 ) -> Result<HandoffMetadata, HandoffError> {
-    let entries = select_handoff_entries(manifest, request.module, requested_ids)?;
+    let read_times = manifest.read_times();
+    let entries = select_handoff_entries_with_times(request.module, requested_ids, &read_times)?;
 
     let machine_id = request
         .machine_id
@@ -315,8 +329,7 @@ pub fn build_handoff_metadata<S: AsRef<str>>(
 
     // Non-empty exact selection guarantees at least one entry in the table,
     // so the newest table stamp always exists here.
-    let made_at_ms = manifest
-        .read_times()
+    let made_at_ms = read_times
         .values()
         .max()
         .map(|stamp| stamp / MICROSECONDS_PER_MILLISECOND)
