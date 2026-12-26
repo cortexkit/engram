@@ -40,14 +40,23 @@ fn beneath<'a>(path: &'a str, parent: &str) -> Option<&'a str> {
 }
 
 /// Whether a write-ahead log or rollback journal for the database file `file`
-/// is on disk beside it.
-fn has_database_log(file: &Path) -> Result<bool, Refusal> {
+/// is on disk beside it, and stays there. `replaced` tells which of them the
+/// restore replaces, too.
+fn keeps_database_log(file: &Path, replaced: impl Fn(&str) -> bool) -> Result<bool, Refusal> {
     for suffix in ["-wal", "-journal"] {
+        if replaced(suffix) {
+            continue;
+        }
         let mut path = file.as_os_str().to_owned();
         path.push(suffix);
         match std::fs::symlink_metadata(&path) {
             Ok(_) => return Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // Something else can be in the place of the file's folder.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
             Err(error) => {
                 return Err((
                     "restore_failed".into(),
@@ -190,19 +199,6 @@ impl RestoreSelection {
                 scoped.push(entry);
                 continue;
             }
-            // SQLite would replay an old log over the file put back beside it, and
-            // the backup doesn't say whether this file is a database. Only a
-            // restore of the whole entry moves the log away. It also replaces or
-            // deletes the other files in that folder, so the caller has to ask
-            // for it: they named only one file.
-            if let [item] = entry.items.as_slice() {
-                if !entry.entry_id.starts_with("repo/")
-                    && !item.path.contains('/')
-                    && has_database_log(&targets[&entry.entry_id].join(&item.path))?
-                {
-                    return Err(whole_entry_required(&entry.entry_id));
-                }
-            }
             let base = targets
                 .remove(&entry.entry_id)
                 .expect("resolved entry target");
@@ -212,6 +208,13 @@ impl RestoreSelection {
                 .iter()
                 .filter_map(|(&child, (file, _))| (!file).then_some(child.as_str()))
                 .collect::<BTreeSet<_>>();
+            let files = selected
+                .iter()
+                .filter_map(|(&child, (file, _))| file.then_some(child.clone()))
+                .collect::<BTreeSet<_>>();
+            // A project can have a single file as an entry. Such an entry is
+            // that file, wherever it goes.
+            let is_one_file = engram_core::repo_backup::file_basename(&entry.entry_id).is_some();
             for (child, (file, items)) in selected {
                 if child
                     .match_indices('/')
@@ -219,16 +222,27 @@ impl RestoreSelection {
                 {
                     continue;
                 }
-                let target = if target_root.is_none()
-                    && file
-                    && engram_core::repo_backup::file_basename(&entry.entry_id).is_some()
-                {
+                let target = if target_root.is_none() && file && is_one_file {
                     base.clone()
                 } else {
                     base.join(child)
                 };
                 crate::repos::path_metadata_inside(target_root.unwrap_or(Path::new("")), &target)
                     .map_err(|(_, message)| ("restore_failed".into(), message))?;
+                // SQLite would replay an old log over the file put back beside
+                // it, and the backup doesn't say whether this file is a database.
+                // Only a restore of the whole entry moves the log away. It also
+                // replaces or deletes the other files in that folder, so the
+                // caller has to ask for it: they named only this file. For an
+                // entry that is one file, that would move nothing away.
+                if file
+                    && !is_one_file
+                    && keeps_database_log(&target, |suffix| {
+                        files.contains(&format!("{child}{suffix}"))
+                    })?
+                {
+                    return Err(whole_entry_required(&entry.entry_id));
+                }
                 // Reuse the engine's persisted file/directory swap shape;
                 // the key is private to the journal, not a manifest ID.
                 let selector = &request.children[child];

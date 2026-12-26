@@ -201,8 +201,8 @@ reports `entry-id/current-name` in `restored` for a renamed database. The
 database snapshot does not contain `-wal` or `-shm` companions. A database
 entry swap parks the old directory, including any live companions, together.
 A backup doesn't always record whether a file is a database. If a request names
-only the file of an entry and a `-wal` or `-journal` file lies beside it at the
-target, it is refused with `restore_whole_entry_required`: only a restore of the
+a single file and a `-wal` or `-journal` file lies beside it at the target that
+the request doesn't restore, too, it is refused with `restore_whole_entry_required`: only a restore of the
 whole entry moves that log away, and it touches the rest of the folder, too.
 
 When supplied to `restore.run`, `targetRoot` must be an

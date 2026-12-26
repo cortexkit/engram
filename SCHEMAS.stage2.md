@@ -1225,8 +1225,11 @@ action result.
   is never taken for another entry whose ID is the same text. Without `entry`
   they resolve the longest matching entry ID. An unmatched entry or child is
   refused. A child file restore only writes
-  that file. If an old database log (`-wal` or `-journal`) lies beside the only
-  file of an entry where it would go, the call is refused with
+  that file. The exception is a module's database whose recorded file name isn't
+  the one that the module uses now, as is usual for a paged database: its path
+  selects the whole entry, and `overwrite:true` then also deletes the other files
+  in its folder. If an old database log (`-wal` or `-journal`) lies
+  beside the place where the file would go, and isn't restored with it, the call is refused with
   `restore_whole_entry_required`, because the log could change the restored file.
   A restore of the whole entry moves the log away. A folder restore mirrors the chosen subtree, including removing
   files added within it since capture, subject to overwrite consent. Siblings

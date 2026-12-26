@@ -683,6 +683,56 @@ fn a_file_and_an_entry_of_the_same_name_are_restored_apart() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// A database can be one of many files in a folder, and an old log beside it is
+/// replayed there just the same.
+#[test]
+fn a_file_out_of_a_folder_is_not_put_beside_an_old_log() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let source = home.join("folder-source");
+    std::fs::create_dir_all(source.join("tree/deep")).unwrap();
+    for name in [
+        "other",
+        "deep/state",
+        "deep/state-wal",
+        "deep/state-journal",
+    ] {
+        std::fs::write(source.join("tree").join(name), b"backed up").unwrap();
+    }
+    let (generation, root, _) =
+        restored_single_file(&home, &state, &source.join("tree"), "filetree");
+    let folder = root.join("single_data");
+    let read = |name: &str| std::fs::read(folder.join(name)).unwrap();
+    let restore = |names: &[&str]| {
+        let paths: Vec<_> = names
+            .iter()
+            .map(|name| format!("single/data/{name}"))
+            .collect();
+        state.restore_run(&json!({
+            "generation": generation, "targetRoot": root, "paths": paths, "overwrite": true,
+        }))
+    };
+    for name in ["other", "deep/state", "deep/state-wal"] {
+        std::fs::write(folder.join(name), b"changed").unwrap();
+    }
+    for (log, gone) in [("-wal", "-journal"), ("-journal", "-wal")] {
+        std::fs::write(folder.join(format!("deep/state{log}")), b"old log").unwrap();
+        std::fs::remove_file(folder.join(format!("deep/state{gone}"))).unwrap();
+        let refusal = restore(&["other", "deep/state"]).unwrap_err();
+        assert_eq!(refusal.0, "restore_whole_entry_required", "{refusal:?}");
+        assert!(refusal.1.contains("single/data"), "{refusal:?}");
+        assert_eq!(read("deep/state"), b"changed");
+        assert_eq!(read("other"), b"changed", "nothing was written");
+    }
+
+    // The log that comes back with the file belongs to it.
+    restore(&["deep/state", "deep/state-journal"]).unwrap();
+    assert_eq!(read("deep/state"), b"backed up");
+    assert_eq!(read("deep/state-journal"), b"backed up");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn restoring_an_ordinary_file_by_its_path_only_writes_that_file() {
     let _kdf_slot = kdf();
