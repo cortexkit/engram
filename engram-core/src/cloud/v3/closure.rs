@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{idset, Digest, Id};
+use super::{idset, Id};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexKind {
@@ -85,20 +85,6 @@ pub fn closure(
     Ok(out.into_iter().collect())
 }
 
-pub fn closure_digest(
-    session_ref: Id,
-    set: &[Id],
-    token: Id,
-    index: impl FnMut(&Id) -> Option<Index>,
-) -> Result<Digest, ClosureError> {
-    Ok(idset::content_digest(&closure(
-        session_ref,
-        set,
-        token,
-        index,
-    )?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,10 +110,6 @@ mod tests {
         assert_eq!(
             closure([0; 16], &[[1; 16], [2; 16], [4; 16]], [6; 16], lookup).unwrap(),
             want
-        );
-        assert_eq!(
-            closure_digest([0; 16], &[[1; 16], [2; 16], [4; 16]], [6; 16], lookup).unwrap(),
-            idset::content_digest(&want)
         );
     }
 

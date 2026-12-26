@@ -218,5 +218,14 @@ fn v3_cost_session_cas_reads_do_not_grow_with_held_receipts() {
     );
     for cell in &cells {
         cell.gate_session_statements("daemon session CAS", 40, 9);
+        // Every object of the old and the new set is checked against the index
+        // table. One statement answers for the carried set and one for what
+        // this flush adds. A check that finds no index costs no row.
+        assert_eq!(
+            statement_reads(cell, |sql| sql.starts_with("SELECT")
+                && sql.contains("v3_index_sets")),
+            (2, 0),
+            "daemon session CAS: index lookups must not grow with the set"
+        );
     }
 }

@@ -1615,6 +1615,152 @@ mod tests {
             );
         }
     }
+    /// Almost every member of a long session is carried over unchanged. A CAS
+    /// checks each of them against the index table, for the old set and for
+    /// the new one, and must not send one statement for each.
+    #[test]
+    fn cas_checks_carried_members_in_batches() {
+        let rows = rows();
+        let s = SqlStore::new(&rows).unwrap();
+        let member = |tag: u8, n: u8| {
+            let mut id = [tag; 16];
+            id[15] = n;
+            id
+        };
+        index(
+            &rows,
+            INDEX,
+            IndexKind::Leaf,
+            true,
+            (0..200).map(|n| member(0x20, n)).collect(),
+            Settlement::Named,
+        );
+        let mut set = vec![INDEX];
+        set.extend((0..100).map(|n| member(0x40, n)));
+        head(&s, set);
+        let c = s.container(OWNER).unwrap().unwrap();
+        let keys = ReceiptKeys::derive(&[8; 32]);
+        let mut next = c.head.clone();
+        next.seq += 1;
+        let statements = || {
+            rows.counting()
+                .counters()
+                .phases
+                .sql_statements
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let before = statements();
+        s.transaction(|| {
+            decide::session_cas(
+                &s,
+                decide::Cas {
+                    session_ref: OWNER,
+                    writer: writer(),
+                    expected_seq: 1,
+                    head: next,
+                    set: c.set.clone(),
+                    set_digest: idset::content_digest(&c.set),
+                    closure_digest: c.closure_digest,
+                    uploads: vec![],
+                },
+                Receipts {
+                    account: [7; 16],
+                    keys: &keys,
+                },
+                2,
+            )
+        })
+        .unwrap();
+        let used = statements() - before;
+        assert!(used <= 20, "{used} statements for 300 carried members");
+    }
+
+    /// The batched lookup has to find every index, or the closure would leave
+    /// out what a bad one names instead of refusing it.
+    #[test]
+    fn cas_in_a_transaction_refuses_unfinished_foreign_and_nested_indexes() {
+        for variant in 0..3 {
+            let rows = rows();
+            let s = SqlStore::new(&rows).unwrap();
+            let leaf = |members: Vec<Id>| Index {
+                session_ref: OWNER,
+                kind: IndexKind::Leaf,
+                finalized: true,
+                members,
+            };
+            let (bad, seen) = match variant {
+                0 => (
+                    Index {
+                        finalized: false,
+                        ..leaf(vec![])
+                    },
+                    vec![INDEX, TOKEN],
+                ),
+                1 => (
+                    Index {
+                        session_ref: [6; 16],
+                        ..leaf(vec![])
+                    },
+                    vec![INDEX, TOKEN],
+                ),
+                _ => {
+                    s.apply(&[Effect::Index(CHILD, leaf(vec![]))]).unwrap();
+                    (leaf(vec![CHILD]), vec![INDEX, CHILD, TOKEN])
+                }
+            };
+            s.apply(&[Effect::Index(INDEX, bad)]).unwrap();
+            let keys = ReceiptKeys::derive(&[8; 32]);
+            assert_eq!(
+                s.transaction(|| decide::session_cas(
+                    &s,
+                    decide::Cas {
+                        session_ref: OWNER,
+                        writer: writer(),
+                        expected_seq: 0,
+                        head: Head {
+                            seq: 1,
+                            token_object_id: Some(Hex(TOKEN)),
+                            token_digest: None,
+                            header_hash: None,
+                        },
+                        set: vec![INDEX],
+                        set_digest: idset::content_digest(&[INDEX]),
+                        closure_digest: idset::content_digest(&seen),
+                        uploads: vec![],
+                    },
+                    Receipts {
+                        account: [7; 16],
+                        keys: &keys,
+                    },
+                    2,
+                )),
+                Err(Refusal::SetCorrupt),
+                "variant {variant}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_write_drops_what_an_earlier_index_lookup_found() {
+        let rows = rows();
+        let s = SqlStore::new(&rows).unwrap();
+        let leaf = Index {
+            session_ref: OWNER,
+            kind: IndexKind::Leaf,
+            finalized: true,
+            members: vec![CHILD],
+        };
+        s.transaction(|| {
+            s.prefetch_indexes(&[INDEX])?;
+            assert_eq!(s.index(INDEX)?, None);
+            s.apply(&[Effect::Index(INDEX, leaf.clone())])?;
+            s.prefetch_indexes(&[INDEX])?;
+            assert_eq!(s.index(INDEX)?, Some(leaf.clone()));
+            assert_eq!(s.index(INDEX)?, Some(leaf.clone()), "from the snapshot");
+            Ok(())
+        })
+        .unwrap();
+    }
     #[test]
     fn d2_missing_or_corrupt_index_chunk_refuses_sweep() {
         for missing in [true, false] {

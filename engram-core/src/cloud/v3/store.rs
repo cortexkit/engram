@@ -314,6 +314,13 @@ pub trait Store {
     fn container(&self, id: Id) -> Result<Option<Container>>;
     fn containers(&self) -> Result<Vec<Container>>;
     fn index(&self, id: Id) -> Result<Option<Index>>;
+    /// Announces ids that this decision is about to pass to `index`, so a
+    /// store that pays for every lookup can answer them together. It changes
+    /// no answer: `index` still reports every index that exists, finished or
+    /// not.
+    fn prefetch_indexes(&self, _ids: &[Id]) -> Result<()> {
+        Ok(())
+    }
     fn pins(&self) -> Result<Vec<Pin>>;
     fn pin_events(&self) -> Result<Vec<PinEvent>>;
     fn uncharged(&self, id: Id) -> Result<bool>;

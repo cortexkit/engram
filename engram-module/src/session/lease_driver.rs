@@ -1536,11 +1536,7 @@ impl CloudTokenCasPublisher<'_> {
                 indexes.get(id).cloned()
             })
             .map_err(|e| UploadError::Rejected(e.to_string()))?;
-        let closure_digest =
-            engram_core::cloud::v3::closure::closure_digest(self.session_ref, &set, object, |id| {
-                indexes.get(id).cloned()
-            })
-            .map_err(|e| UploadError::Rejected(e.to_string()))?;
+        let closure_digest = idset::content_digest(&closure);
         let receipts = closure
             .iter()
             .filter_map(|id| held.get(id).cloned())
