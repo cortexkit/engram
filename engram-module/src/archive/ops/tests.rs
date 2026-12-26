@@ -589,6 +589,38 @@ async fn an_archive_whose_file_cannot_be_deleted_stays_and_can_be_deleted_later(
     assert_eq!(listed["archives"], json!([]));
 }
 
+/// The first deletion removes the file, but the folder can't be written to the disk.
+/// After a power failure the file could be back, so its record has to stay until that
+/// has worked, also if the file is already gone.
+#[test]
+fn an_archive_keeps_its_record_until_the_deletion_of_its_file_is_on_the_disk() {
+    use engram_core::durability::set_test_barrier;
+    let (dir, state) = fixture();
+    let bytes = password_archive(ARCHIVE, 1, b"");
+    let path = seed_import(&dir, ARCHIVE, 1, "password", false, &bytes);
+    let params = json!({"archiveId": hex16(&ARCHIVE)});
+    let record = || {
+        let store = state.store.as_ref().unwrap();
+        store.archive_record(ARCHIVE).unwrap()
+    };
+    set_test_barrier(Some(Box::new(|_| Err(io::Error::other("no disk")))));
+    for _ in 0..2 {
+        let refused = delete(&state, &params).map_err(|refusal| refusal.0);
+        assert_eq!(refused, Err("internal_error".to_owned()));
+        assert!(!path.exists());
+        assert!(record().is_some());
+    }
+    set_test_barrier(None);
+    delete(&state, &params).unwrap();
+    assert!(record().is_none());
+
+    // Without the whole folder there is nothing left that could come back.
+    seed_import(&dir, ARCHIVE, 1, "password", false, &bytes);
+    fs::remove_dir_all(dir.0.join("archives")).unwrap();
+    delete(&state, &params).unwrap();
+    assert!(record().is_none());
+}
+
 #[tokio::test]
 async fn archive_operations_require_the_desktop_stamp() {
     use crate::archive::import;

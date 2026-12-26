@@ -242,14 +242,21 @@ pub(crate) fn delete(state: &EngramState, params: &Value) -> Result<Value> {
     let lock = state.hub_cuts.archive_locks.for_id(id);
     let _guard = lock.lock().unwrap();
     let paths = cleanup::Paths::new(&data_dir, id);
-    let remove_file = || match fs::remove_file(&paths.published) {
-        // An earlier deletion got this far, or somebody removed the file.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        // After a power failure the file must not be back without its record. Only the
-        // kind of the error goes on: its text names the folder, and with it the name of
-        // the person's account, and would end up in the reply.
-        Ok(()) => directory_barrier(&paths.folder).map_err(|error| io::Error::from(error.kind())),
-        refused => refused,
+    let is_missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    let remove_file = || -> io::Result<()> {
+        match fs::remove_file(&paths.published) {
+            // An earlier deletion got this far, or somebody removed the file.
+            Err(error) if is_missing(&error) => {}
+            removed => removed?,
+        }
+        // After a power failure the file must not be back without its record. The earlier
+        // deletion can have failed right here, so this is done for a missing file, too.
+        // Only the kind of the error goes on: its text names the folder, and with it the
+        // name of the person's account, and would end up in the reply.
+        match directory_barrier(&paths.folder) {
+            Err(error) if !is_missing(&error) => Err(io::Error::from(error.kind())),
+            _ => Ok(()),
+        }
     };
     store
         .delete_archive_record(id, remove_file)
