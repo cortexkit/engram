@@ -10,9 +10,7 @@ use crate::{
 use std::path::PathBuf;
 
 const JOIN: &str = "engram.backup_join";
-const QUESTION: &str = "Give this computer an entry of its own in your backups? Another computer uses the same one, after a copied disk or a restored copy. Uploaded backups stay; ";
-/// The refused upload left a backup behind that the new entry can't take over.
-const DELETED: &str = "not yet uploaded";
+const QUESTION: &str = "Give this computer an entry of its own in your backups? Another computer uses the same one, after a copied disk or a restored copy. Uploaded backups stay; 1 backup not yet uploaded is deleted.";
 /// A conversation that was on the disk when it was copied.
 const COMMON: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a";
 /// One that somebody began on a copy, before that had an entry of its own.
@@ -264,6 +262,10 @@ async fn two_computers(url: &str, jwt: &str) {
         .as_str()
         .unwrap()
         .starts_with("Another computer is backing up as this one."));
+    // The refused run made no backup. This one waits here for its upload. The
+    // copy's own entry, which the person is asked about next, can't upload it.
+    let waiting = copy.call("backup.run", json!({"stageOnly":true})).await;
+    assert_eq!(waiting["published"], false, "{waiting}");
     let before = copy.setup();
 
     // The person says no.
@@ -276,7 +278,6 @@ async fn two_computers(url: &str, jwt: &str) {
     let asked = support::prompt_events(&copy.daemon.home.join("operator.events"));
     let asked = asked.last().unwrap().to_string();
     assert!(asked.contains(QUESTION), "{asked}");
-    assert!(asked.contains(DELETED), "{asked}");
 
     // The daemon asks nothing for 30 seconds after a no.
     let soon = copy.call(JOIN, json!({"requestKey":"soon"})).await;
