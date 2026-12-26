@@ -1032,7 +1032,6 @@ fn recapture_after_sweep_signs_fresh_reserved_sequence_and_surviving_parent() {
 #[test]
 fn boot_preserves_complete_plans_until_publication_admission() {
     let _kdf_slot = crate::test_support::kdf();
-    startup_preserves_obsolete_plan_as_a_recapture_signal();
     let (path, state, source, descriptor) = backup_test_fixture();
     state
         .backup_run_management(&json!({
