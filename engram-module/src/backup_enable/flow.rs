@@ -739,7 +739,7 @@ async fn save(
                 return Err(KeystoreError::AlreadyEnrolled);
             }
             if let Some(store) = store {
-                if ceremony_pending(&store, gone)
+                if ceremony_pending(&store, gone, None)
                     .map_err(|_| KeystoreError::Conflict("pending ceremonies could not be read"))?
                 {
                     return Err(KeystoreError::Conflict(
