@@ -56,7 +56,7 @@ Project files can go back to their original checkout, if Fonsos and Projects sti
 
 You can copy a project's backed-up files from another of your computers into its folder on this computer. Files you changed or deleted here are kept as they are. If the other computer has a different version, it is saved next to yours, with the other computer's name in the file name. The same happens to a file that a third computer brought here last, even if you didn't change it, because the version arriving now may be older.
 
-It also happens to a database that was open here when its program ended. Then a file with the same name plus `-wal` or `-journal` still lies beside it and can hold your latest changes. If you want the other computer's version, close the program, move your database and that file to another folder, and rename the copy.
+The other version is also saved next to yours if the file is a database that is open here, or was open when its program ended. A file with the same name plus `-wal` or `-journal` then lies beside it and can hold your latest changes. If you want the other computer's version, close the program, move your database and that file to another folder, and rename the copy.
 
 A file that is replaced keeps its permissions on this computer. A new file gets the permissions it was backed up with, and a new folder gets ordinary folder permissions.
 
@@ -126,7 +126,9 @@ Restoring or exporting an uploaded backup needs an internet connection, because 
 
 A module's database can already be damaged when it is backed up. A restore gives it back as it was, together with everything else you chose, and names it. The module may then be unable to read some of its data; an older backup may hold a sound copy.
 
-If some data can't be read during a backup, the backup keeps the last copy of it. When you look into such a backup or restore from it, the answer names the data that is older than the backup, with the time at which it was read. Backups made by earlier versions don't have this information.
+If some data isn't read during a backup, the backup keeps the last copy of it. When you look into such a backup or restore from it, the answer names the data that is older than the backup, with the time at which it was read. After you back up a single project, this is normal: that backup reads only the project and keeps the last copy of everything else. Backups made by earlier versions don't have this information.
+
+Single files that couldn't be read can be older, too. So can the settings of a module whose backup list was rejected. Only the computer that made the backup names them, in its health and backup report.
 
 A project can list a single database file. If an old log of that database (its name plus `-wal` or `-journal`) lies beside the place where the file would go, the restore stops and names the log, because the log could change the restored file. Close the program that uses the database. If the log is still there, move it to another folder. Then restore again.
 

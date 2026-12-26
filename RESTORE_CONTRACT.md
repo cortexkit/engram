@@ -48,9 +48,11 @@ SQLite couldn't check the database here; the owner, which has the extensions and
 collations it uses, checks it itself. A restore with `privateTarget` refuses
 with `restored_database_damaged` unless the call says `allowDamaged: true`.
 
-**Look at `readAtMs` if the age of the data matters.** If a module's data can't be
-read, a backup takes its entry over from the backup before it. Such an entry can
-be older than the others of the same generation. `restore.run`, its dry run and
+**Look at `readAtMs` if the age of the data matters.** If a backup doesn't read an
+entry, it takes the entry over from the backup before it. The reason can be a
+fault, such as data that can't be read or a rejected list. It is also normal: a
+backup of a single project takes over everything outside that project. Such an
+entry can be older than the others of the same generation. `restore.run`, its dry run and
 `backup.browse` name it with the time at which it was read, in
 [`readAtMs`](SCHEMAS.stage2.md#readatms-an-entry-that-is-older-than-its-backup).
 Engram restores it as usual and refuses nothing because of its age. The owner
@@ -59,8 +61,12 @@ decides.
 An entry without a time was read with this backup, or the backup was made by a
 program that didn't note it. A backup that read no entry at all names none
 either, because the newest time in its signed table counts as the backup's own.
-So an owner that needs proof that something was removed must not take a missing
-`readAtMs` in an old backup for proof that the entry is as new as the backup.
+A missing time proves nothing in a backup made by an earlier version.
+
+An entry that was read can still hold older parts from an earlier backup: single
+files that couldn't be read, or in `engram/settings` the whole folder of a module
+whose list was rejected. It has no `readAtMs`. Only `lastGeneration.skips` on the
+computer that made the backup names these parts.
 
 ## Origin diagnostics
 

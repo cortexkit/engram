@@ -264,7 +264,8 @@ impl EngramStore {
     /// Omitted cursor opens at the current head; an explicit cursor can replay.
     /// A cursor beyond the head comes from a database that has been replaced by
     /// an earlier copy since. The numbers up to it are given out again, so the
-    /// reader has missed events and goes on from the head.
+    /// reader has missed events and goes on from the head. That can't be seen any
+    /// more once the new numbers have passed the cursor.
     pub fn project_file_events(
         &self,
         after: Option<u64>,
@@ -519,7 +520,7 @@ mod tests {
         }
         drop(old);
 
-        // That program doesn't note where a copy came from.
+        // The previous program doesn't note where a copy came from.
         let store = EngramStore::open(&descriptor).unwrap();
         assert_eq!(
             store.project_file_machines("/project").unwrap(),

@@ -204,8 +204,9 @@ read or, on Windows, another program holds open; if the folder itself is a symli
 A module keeps a part of its settings out of backups by declaring the path with
 `"root": "config-home"` and any class but `portable`. That counts only inside
 its own folder there, `cortexkit/<module id>`. Such a path is left out of new
-backups, and of an earlier copy that stands in for something that isn't read.
-Backups made before keep it. While a module's list is rejected, nobody knows which
+full backups, and of an earlier copy that stands in there for something that isn't
+read. A backup of a single project reads no module lists and takes the settings
+over as they are in the backup before it. Backups made before keep the path. While a module's list is rejected, nobody knows which
 paths these are, so its whole folder there isn't read and is reported. The items of
 the folder in the earlier backup are carried unchanged. A file beside the folder,
 such as `cortexkit/<module id>.jsonc`, is always backed up. A list that lies in the

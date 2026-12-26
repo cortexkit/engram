@@ -668,15 +668,21 @@ the restored entry does not need to be installed again.
 
 ### `readAtMs`: an entry that is older than its backup
 
-If a module's list or data can't be read, a backup takes that entry over from the
-backup before it. The entry keeps the time at which its data was read, also when
-it is taken over several times.
+If a backup doesn't read an entry, it takes the entry over from the backup before
+it. The entry keeps the time at which its data was read, also when it is taken over
+several times. The reasons are:
+
+- The entry's data is missing or can't be read, or the module's list was rejected.
+- Nobody could say which projects there are, or a project is over the size limit.
+- The backup is of a single project (`backup.project_run`). It takes over
+  everything outside that project, so this is normal there and no sign of a fault.
 
 `readAtMs: {"<entry ID>": <Unix milliseconds>}`
 
 `restore.run` names each entry it touches whose data was read earlier than the
 backup, in a dry run as well as in a real one. The `result` of a finished
-`restore.start` job has the same member. In `backup.browse` the time is a number
+`restore.start` job has the same member. A job that ended while the program was
+stopped (`recovered:true`) has no `result` and doesn't name them. In `backup.browse` the time is a number
 on the entry's row. `readAtMs` is absent when there is nothing to name.
 
 - A missing time means that the entry was read with this backup, that the
@@ -686,8 +692,12 @@ on the entry's row. `readAtMs` is absent when there is nothing to name.
   newest time in the whole table counts as the backup's. A backup that read no
   entry at all therefore names none.
 - An entry that was read counts as read even if all its bytes were already backed
-  up, and even if single files in it couldn't be read. The skip report names
-  those files.
+  up.
+- An entry that was read can still hold parts from an earlier backup: single files
+  that couldn't be read, or in `engram/settings` the whole folder of a module whose
+  list was rejected. Only `lastGeneration.skips` on the computer that made the
+  backup names these parts. The backup itself doesn't, so another computer can't
+  tell.
 
 ### `damaged`: a database that was damaged when it was backed up
 
@@ -1007,8 +1017,8 @@ cloud access is unavailable and a local copy covers the selected generation.
 refusal is not a reason to fall back. `export_incomplete` means the output
 directory was retained for inspection but is not a complete export. Its message
 names the objects that are missing or invalid. If the cloud doesn't answer at all
-for about a minute, or for a few minutes if each request has to run into its
-timeout, the export stops asking it, copies what is on this computer,
+for about a minute, or for up to about 15 minutes if each request has to run into
+its timeout, the export stops asking it, copies what is on this computer,
 and gives only the number of the objects it left out for that.
 
 ## Backup app (`engram-backup-app-v5`)
@@ -1179,7 +1189,12 @@ action result.
   with the same sentence. `file_unreadable`: single files in a project folder or
   in the CortexKit settings folder could not be read; the rest of the folder was
   backed up, together with the earlier copies of these files. Health names the
-  first ones without being degraded. `git_unavailable` and `repo_git_refused`: a
+  first ones without being degraded. `non_portable_path_pruned`: a path wasn't read.
+Either a module's list keeps it out of backups, or it is the settings folder of a
+module whose list was rejected, so that nobody knows what the module keeps on this
+computer. An earlier copy of that folder is kept. The two have the same `cause`;
+only the `reason` tells them apart, so don't show every such skip as a module's
+wish. `git_unavailable` and `repo_git_refused`: a
   project was left out because Git isn't installed or refused its folder. Health
   is degraded for every project folder that was listed but left out, and
   `repoBackup.skips` has it until the next full backup. When Agents and Projects
@@ -1397,7 +1412,11 @@ increases on this computer; keep up to 1,000 events no older than 30 days.
 `gap: true` means that events after the supplied cursor are missing: they are no
 longer kept, or the cursor is beyond the newest event because this computer's
 database was replaced by an earlier copy. The numbers can then be lower than the
-supplied cursor, so go on from the `seq` of the next event.
+supplied cursor, so go on from the `seq` of the next event. The replacement is
+noticed only while the new numbers are still below the cursor. If they have passed
+it before the reader connects again, the events that took the same numbers again
+are missing without `gap:true`. So don't rely on having seen every event;
+`project_files.sources` always has the last bring of each folder.
 
 ### Changing the quota
 
