@@ -8,6 +8,7 @@
 use super::{
     account_erase, cleanup_control, purge_lifecycle, routes_v2, rows_sql, EngramAccountDo,
 };
+use crate::cleanup_control_rpc::{ShownComputer, StartOver};
 use purge_lifecycle::{Followup, STARTED_OVER};
 use rows_sql::{RowsError, SqlBackend, SqlRows, R};
 use serde::Deserialize;
@@ -31,6 +32,14 @@ enum Found {
         reply: Value,
     },
     Backup(Genesis),
+}
+
+/// How the transaction of `start_over` ended.
+enum Commit {
+    Done,
+    /// Another backup or a deletion took its place after the caller looked.
+    AccountChanged,
+    StillUsed(Value),
 }
 
 struct Genesis {
@@ -110,29 +119,29 @@ fn find<B: SqlBackend>(
     })
 }
 
-/// What a maintainer compares with the person's own account of their computers
-/// and backups. The names of the computers are sealed, so their ids have to do.
-fn describe<B: SqlBackend>(rows: &SqlRows<B>, genesis: &Genesis) -> R<Value> {
+/// A computer that was here this recently is probably still in use, and then
+/// it can let the person in.
+const RECENT_MS: u64 = 14 * 24 * 60 * 60 * 1_000;
+
+/// An account that was only ever used in the older format may lack the tables.
+fn existing<B: SqlBackend, T: for<'de> Deserialize<'de>>(
+    rows: &SqlRows<B>,
+    sql: &str,
+) -> R<Vec<T>> {
+    match rows.counting().query_typed::<T>(sql, &[]) {
+        Ok(found) => Ok(found.into_iter().map(|row| row.into_inner()).collect()),
+        Err(error) if error.contains("no such table") => Ok(Vec::new()),
+        Err(error) => Err(RowsError::Storage(error)),
+    }
+}
+
+/// The computers on the account's list, with the last sign of each.
+fn computers<B: SqlBackend>(rows: &SqlRows<B>) -> R<Vec<ShownComputer>> {
     #[derive(Deserialize)]
     struct Seen {
         #[serde(with = "serde_bytes")]
         device: Vec<u8>,
         at: u64,
-    }
-    #[derive(Deserialize)]
-    struct Number {
-        n: i64,
-    }
-    // An account that was only ever used in the older format may lack the tables.
-    fn existing<B: SqlBackend, T: for<'de> Deserialize<'de>>(
-        rows: &SqlRows<B>,
-        sql: &str,
-    ) -> R<Vec<T>> {
-        match rows.counting().query_typed::<T>(sql, &[]) {
-            Ok(found) => Ok(found.into_iter().map(|row| row.into_inner()).collect()),
-            Err(error) if error.contains("no such table") => Ok(Vec::new()),
-            Err(error) => Err(RowsError::Storage(error)),
-        }
     }
     let seen = |sql| -> R<BTreeMap<Vec<u8>, u64>> {
         Ok(existing::<_, Seen>(rows, sql)?
@@ -140,27 +149,67 @@ fn describe<B: SqlBackend>(rows: &SqlRows<B>, genesis: &Genesis) -> R<Value> {
             .map(|row| (row.device, row.at))
             .collect())
     };
-    let number = |sql| -> R<i64> {
-        Ok(existing::<_, Number>(rows, sql)?
-            .first()
-            .map_or(0, |row| row.n))
-    };
     let backups =
         seen("SELECT device,MAX(published_at) AS at FROM v3_generations GROUP BY device")?;
     // The session lease is the only trace of a visit that is stored per
     // computer. One that never opened a conversation has none.
     let contacts = seen("SELECT device,renewed_at AS at FROM v3_device_leases")?;
-    let computers: Vec<Value> = routes_v2::verified_roster(rows)?
+    Ok(routes_v2::verified_roster(rows)?
         .devices
         .values()
-        .map(|device| {
-            json!({
-                "device": crate::hex(device),
-                "newest_backup_at_ms": backups.get(device.as_slice()),
-                "last_contact_at_ms": contacts.get(device.as_slice()),
-            })
+        .map(|device| ShownComputer {
+            device: crate::hex(device),
+            newest_backup_at_ms: backups.get(device.as_slice()).copied(),
+            last_contact_at_ms: contacts.get(device.as_slice()).copied(),
         })
+        .collect())
+}
+
+/// Why the backup can't be deleted yet: a computer that the maintainer didn't
+/// name was here lately, or was here again after the maintainer looked. A
+/// computer without any known contact stops nothing here, because nobody can
+/// tell when it was used. The maintainer sees that before.
+fn still_used<B: SqlBackend>(rows: &SqlRows<B>, asked: &StartOver, now: u64) -> R<Option<Value>> {
+    let last = |computer: &ShownComputer| {
+        computer
+            .newest_backup_at_ms
+            .max(computer.last_contact_at_ms)
+    };
+    let refusal = |code: &str, devices: Vec<String>| {
+        (!devices.is_empty()).then(|| json!({"ok": false, "code": code, "computers": devices}))
+    };
+    let current: Vec<_> = computers(rows)?
+        .into_iter()
+        .filter(|computer| !asked.although_recent.contains(&computer.device))
         .collect();
+    let devices = |matches: &dyn Fn(&ShownComputer) -> bool| {
+        let matching = current.iter().filter(|computer| matches(computer));
+        matching.map(|computer| computer.device.clone()).collect()
+    };
+    let changed = devices(&|computer| {
+        asked
+            .shown
+            .iter()
+            .find(|shown| shown.device == computer.device)
+            .is_none_or(|shown| last(computer) > last(shown))
+    });
+    let recent =
+        devices(&|computer| last(computer).is_some_and(|at| at > now.saturating_sub(RECENT_MS)));
+    Ok(refusal("computers_changed", changed).or_else(|| refusal("computer_recent", recent)))
+}
+
+/// What a maintainer compares with the person's own account of their computers
+/// and backups. The names of the computers are sealed, so their ids have to do.
+fn describe<B: SqlBackend>(rows: &SqlRows<B>, genesis: &Genesis) -> R<Value> {
+    #[derive(Deserialize)]
+    struct Number {
+        n: i64,
+    }
+    let number = |sql| -> R<i64> {
+        Ok(existing::<_, Number>(rows, sql)?
+            .first()
+            .map_or(0, |row| row.n))
+    };
     // Backups in the older format aren't counted, so their number is unknown.
     let current = rows.read_account_state()?.v3_ready;
     let count = |sql| current.then(|| number(sql)).transpose();
@@ -169,7 +218,7 @@ fn describe<B: SqlBackend>(rows: &SqlRows<B>, genesis: &Genesis) -> R<Value> {
         "state": "present",
         "genesis": genesis.hash,
         "began_at_ms": genesis.began_at_ms,
-        "computers": computers,
+        "computers": computers(rows)?,
         "backups": count("SELECT COUNT(*) AS n FROM v3_generations")?,
         "sessions": count("SELECT COUNT(*) AS n FROM v3_containers")?,
         "used_bytes": number("SELECT used_bytes AS n FROM v2_registers WHERE id=1")?,
@@ -214,8 +263,9 @@ impl EngramAccountDo {
         }
     }
 
-    pub(super) async fn start_over(&self, account: String, expected: String) -> Result<Value> {
+    pub(super) async fn start_over(&self, asked: StartOver) -> Result<Value> {
         let rows = self.start_over_rows();
+        let expected = asked.expected_genesis.clone();
         let answer = |found| match found {
             Found::Refused(code) => Some(refused(code)),
             Found::Wiped(until) => Some(wiped(until)),
@@ -233,39 +283,39 @@ impl EngramAccountDo {
         // after it can't leave a purge that nobody continues.
         self.purge_signed.set(true);
         let committed = match self.arm_purge_retry().await {
-            Ok(()) => {
-                self.commit_start_over(&rows, account, expected.clone())
-                    .await
-            }
+            Ok(()) => self.commit_start_over(&rows, asked).await,
             Err(error) => Err(error),
         };
-        if !matches!(committed, Ok(true)) {
+        if !matches!(committed, Ok(Commit::Done)) {
             // A computer may have signed a purge meanwhile, which needs the flag.
             let purging = rows.account_removal().map_err(failed)?;
             self.purge_signed
                 .set(purging.is_some_and(|removal| removal.purging));
         }
-        if committed? {
-            worker::console_log!("backup_start_over genesis={expected}");
-            // A signed purge gives its computer a minute to ask for the pages.
-            // Nobody asks here.
-            crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
+        match committed? {
+            Commit::Done => {
+                worker::console_log!("backup_start_over genesis={expected}");
+                // A signed purge gives its computer a minute to ask for the pages.
+                // Nobody asks here.
+                crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
+            }
+            Commit::StillUsed(refusal) => return Ok(refusal),
+            Commit::AccountChanged => {}
         }
         answer(self.find_backup(&rows).await?)
             .ok_or_else(|| Error::RustError("start over was not committed".into()))
     }
 
-    /// Commit what a signed `PurgeRequest` commits, except for its record. False
-    /// if the account changed after the caller looked at it.
+    /// Commit what a signed `PurgeRequest` commits, except for its record.
     async fn commit_start_over<B: SqlBackend + 'static>(
         &self,
         rows: &SqlRows<B>,
-        account: String,
-        expected: String,
-    ) -> Result<bool> {
-        let committed = Rc::new(RefCell::new(false));
+        asked: StartOver,
+    ) -> Result<Commit> {
+        let committed = Rc::new(RefCell::new(Commit::AccountChanged));
         let outcome = Rc::clone(&committed);
         let page = rows.fork();
+        let now = worker::Date::now().as_millis();
         crate::do_rows::storage(&self.state)
             .transaction(move |txn| async move {
                 let removal = txn
@@ -275,22 +325,28 @@ impl EngramAccountDo {
                     return Ok(());
                 }
                 match find(&page, None, false, None).map_err(failed)? {
-                    Found::Backup(genesis) if genesis.hash == expected => {}
+                    Found::Backup(genesis) if genesis.hash == asked.expected_genesis => {}
                     _ => return Ok(()),
+                }
+                if let Some(refusal) = still_used(&page, &asked, now).map_err(failed)? {
+                    *outcome.borrow_mut() = Commit::StillUsed(refusal);
+                    return Ok(());
                 }
                 // The alarm finds the account's objects by this id. An idle
                 // account from before it was stored may not have it.
-                page.record_account_identity(&account).map_err(failed)?;
+                page.record_account_identity(&asked.account)
+                    .map_err(failed)?;
                 page.counting()
                     .exec_direct("UPDATE v2_registers SET purging=1 WHERE id=1", &[])
                     .map_err(Error::RustError)?;
                 purge_lifecycle::preserve_receipt_deadline(&page).map_err(failed)?;
-                txn.put(STARTED_OVER, expected).await?;
-                *outcome.borrow_mut() = true;
+                txn.put(STARTED_OVER, asked.expected_genesis.clone())
+                    .await?;
+                *outcome.borrow_mut() = Commit::Done;
                 Ok(())
             })
             .await?;
-        let committed = *committed.borrow();
+        let committed = committed.replace(Commit::AccountChanged);
         Ok(committed)
     }
 }

@@ -476,7 +476,9 @@ conversations and the recovery copy. Nobody can bring it back.
    person says. The cloud can't read the names of the computers. Their ids are
    what `devicePseudonym` in `engram.status` shows on a computer.
 3. No computer of the list has made a backup or been in contact in the last
-   days. Otherwise that computer is the way in: it can approve the new one.
+   days. Otherwise that computer is the way in: it can approve the new one. If
+   the cloud knows no contact of a computer, that isn't a long time without one: ask
+   the person about it.
 4. The person has looked for the recovery key. With it, `engram.recover` opens
    the backup and nothing has to be deleted.
 
@@ -484,7 +486,10 @@ conversations and the recovery copy. Nobody can bring it back.
 `node scripts/start-backup-over.mjs <account id>` shows the backup and changes
 nothing. `node scripts/start-backup-over.mjs <account id> <first record>
 --execute` deletes it, where `<first record>` is the hash that the first call
-printed. The script waits up to a minute and then says how to look again.
+printed. While a computer was here in the last 14 days, nothing is deleted. A
+computer that can't let the person in any more has to be named with
+`--although-recent <device id>`. The script waits up to a minute and then says
+how to look again.
 
 Two methods of `CleanupControl` do this:
 
@@ -495,9 +500,16 @@ Two methods of `CleanupControl` do this:
   its newest backup, and the time of its last session lease. That lease is the
   only contact stored per computer; one that never opened a conversation has
   none.
-- `start_over({account_id, expected_genesis})` deletes that backup and no other.
-  It answers `genesis_changed` if the account has another first record, so a
-  repeated call can't delete the backup that the person has started since.
+- `start_over({account_id, expected_genesis, shown, although_recent})` deletes that
+  backup and no other. It answers `genesis_changed` if the account has another
+  first record, so a repeated call can't delete the backup that the person has
+  started since. `shown` is the `computers` list from the answer of `backup`, and
+  `although_recent` has the ids of the computers that shall not stop the deletion.
+  The transaction that starts the deletion reads the computers once more. For
+  each one that isn't in `although_recent`, it refuses with `computers_changed`
+  if it wasn't shown or has a newer backup or contact than was shown, and with
+  `computer_recent` if one of them is less than 14 days old. Both name the ids in
+  `computers`, and nothing is deleted.
 
 `start_over` commits what a signed purge commits: the `purging` flag and the time
 until which an upload that was allowed before can still arrive. The account's
