@@ -22,7 +22,8 @@ from the person at the machine through the daemon's operator confirmation.
 Arguments are validated before confirmation, and a refusal never enters the
 operation.
 `confirm:true` and confirmation phrases remain required where documented;
-they do not replace operator presence. Callers must allow **at least 300 s**
+they do not replace operator presence. `engram.revoke` doesn't need `confirm`
+(see [Removing a computer and recovery](#removing-a-computer-and-recovery)). Callers must allow **at least 300 s**
 for a gated call (the confirmation exchange alone may take 290 s).
 
 The daemon uses Touch ID on macOS, Windows Hello (or a secure-desktop
@@ -428,6 +429,25 @@ uses ordinary capacity, not the recovery or rotation reserve.
 | 409 | `readers_not_ready` | An active computer does not yet report a reader that understands `RecoveryRenew`. |
 
 ## Removing a computer and recovery
+
+`engram.revoke {devicePseudonym, declineRotation?}` removes a computer from the
+account's backup, or finishes a removal that has begun.
+
+- `devicePseudonym` is the computer's ID, 32 hex characters, as in the `computer`
+  member of `backup.computers`. While a removal is pending on this computer, it
+  can be left out, and another ID is refused with `revoke_target_mismatch`.
+- `declineRotation` is an optional boolean, `false` by default (see below).
+- The person at this computer is always asked, also when the desktop app sends
+  the call. Older callers also send `confirm:true`. It is still accepted and
+  changes nothing. `confirm` with any other value is refused with
+  `confirmation_required`, before anybody is asked.
+
+Once the keys have changed, the reply is
+`{revoked:true, rotation:"landed", keyEpoch, complete:true}`, with
+`recoveryCode` in the one case described below. The recorded samples in
+`engram-module/contract-samples/engram-backup-app-v5` hold the request and its
+reply as `computer-removal`, and the list of computers afterwards as
+`computers-removed-computer`.
 
 By default, `engram.revoke` uploads the next epoch's recovery copy before it
 appends the revoke, so the key rotation that follows never waits for a free copy slot.

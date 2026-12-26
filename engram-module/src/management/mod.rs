@@ -1218,7 +1218,8 @@ pub(crate) fn dispatch_management_op(
         ENROLL_CHALLENGE_OP => state.enroll_challenge(params),
         ENROLL_APPROVE_OP => state.enroll_approve(params),
         ENROLL_COMPLETE_OP => state.enroll_complete(params),
-        REVOKE_OP => state.revoke(params),
+        // A removal takes the person's answer with it, so it never comes this way.
+        REVOKE_OP => state.revoke_prepared(params, None),
         RECOVERY_CONFIRM_OP => state.recovery_confirm(params),
         PURGE_OP => state.purge(params),
         BACKUP_WIPE_OP => backup_wipe::handle(state, params),

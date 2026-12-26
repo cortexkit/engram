@@ -222,7 +222,7 @@ impl Household {
     /// The person removes a computer on A, which changes the backup keys.
     pub fn a_removes(&self, key: &SigningKey) {
         let params = json!({"confirm": true, "devicePseudonym": hex16(&pseudonym(key))});
-        let reply = with_recovery_key(|| self.a.state.revoke_prepared(&params, None)).unwrap();
+        let reply = with_recovery_key(|| self.a.state.revoke(&params)).unwrap();
         assert_eq!(reply["revoked"], true, "{reply}");
         self.a.state.check_membership();
     }

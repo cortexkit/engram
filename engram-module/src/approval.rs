@@ -219,7 +219,11 @@ impl RevokePlan {
 }
 
 pub(crate) fn prepare_revoke(state: &EngramState, params: &Value) -> Result<RevokePlan, Refusal> {
-    confirmation(params)?;
+    // The question to the person has replaced this member. A caller that still
+    // sends it has to mean yes.
+    if params.get("confirm").is_some() {
+        confirmation(params)?;
+    }
     let supplied = params
         .get("devicePseudonym")
         .map(|_| hex16_field(params, "devicePseudonym"))

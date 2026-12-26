@@ -479,8 +479,11 @@ type VerifiedChain = (
 
 /// When the person said yes to a removal.
 enum Answer<'a> {
-    /// Just now, to this question. `None` if the caller asked nobody.
-    Now(Option<&'a crate::approval::RevokePlan>),
+    /// Just now, to this question.
+    Now(&'a crate::approval::RevokePlan),
+    /// Nobody was asked. Only tests of the removal itself may do that.
+    #[cfg(test)]
+    NotAsked,
     /// When the removal began. This run goes on with it in the background, and
     /// may do only what that answer still covers. `owed` if the history is
     /// known to wait for the key change.
@@ -488,9 +491,6 @@ enum Answer<'a> {
 }
 
 impl EngramState {
-    /// Refuse a key change that would lock the recovery copy to a recovery key
-    /// the account has moved on from. This computer's record of the copy can be
-    /// behind, so the daily check runs once before that answer is final.
     /// The same rule before the person is asked, so that nobody agrees to a
     /// removal that is refused right afterwards. `noted` is this computer's
     /// record. It is enough to go on, but it can be behind, for example after
@@ -527,6 +527,9 @@ impl EngramState {
         Ok(CopySeal::cached(&now.state))
     }
 
+    /// Refuse a key change that would lock the recovery copy to a recovery key
+    /// the account has moved on from. This computer's record of the copy can be
+    /// behind, so the daily check runs once before that answer is final.
     fn require_current_vault_key(
         &self,
         (target, kf, store): (
@@ -564,18 +567,26 @@ impl EngramState {
         Ok((ks, verified))
     }
 
+    /// Remove a computer without asking anybody.
+    #[cfg(test)]
     pub(crate) fn revoke(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.revoke_prepared(params, None)
+        self.remove_computer(params, Answer::NotAsked)
     }
 
+    /// Remove a computer after a person said yes to `approved`. The question is
+    /// the only thing that stands before a removal, so without one this refuses.
     pub(crate) fn revoke_prepared(
         &self,
         params: &serde_json::Value,
         approved: Option<&crate::approval::RevokePlan>,
     ) -> Result<serde_json::Value, (String, String)> {
+        let approved = approved.ok_or((
+            "confirmation_required".into(),
+            "a person has to confirm the removal of a computer".into(),
+        ))?;
         self.remove_computer(params, Answer::Now(approved))
     }
 
@@ -583,7 +594,7 @@ impl EngramState {
     /// refuses if the removal never reached the account's history, or if the
     /// person would have to agree to something else by now.
     pub(super) fn resume_removal(&self, owed: bool) -> Result<serde_json::Value, (String, String)> {
-        self.remove_computer(&json!({"confirm": true}), Answer::Earlier { owed })
+        self.remove_computer(&json!({}), Answer::Earlier { owed })
     }
 
     fn remove_computer(
@@ -596,12 +607,6 @@ impl EngramState {
             resume_revoke, still_seals_a_copy,
         };
 
-        if params["confirm"].as_bool() != Some(true) {
-            return Err((
-                "confirmation_required".into(),
-                "confirm:true is required".into(),
-            ));
-        }
         // Capture and publish must not keep using an epoch while a revoke retires it.
         // A backup whose upload steps aside for this is made again under the new key.
         let _guard = match answer {
@@ -612,8 +617,10 @@ impl EngramState {
         use crate::approval::RevokePlan;
         let mut plan = crate::approval::prepare_revoke(self, params)?;
         let check_plan = |plan: &RevokePlan| match answer {
-            Answer::Now(Some(approved)) => approved.require_unchanged(plan),
-            Answer::Now(None) | Answer::Earlier { .. } => Ok(()),
+            Answer::Now(approved) => approved.require_unchanged(plan),
+            #[cfg(test)]
+            Answer::NotAsked => Ok(()),
+            Answer::Earlier { .. } => Ok(()),
         };
         let store = self
             .store
@@ -641,7 +648,7 @@ impl EngramState {
             // recognised in the account's history by what its seed derives.
             let renewal = plan
                 .new_key()
-                .filter(|_| matches!(answer, Answer::Now(_)))
+                .filter(|_| !matches!(answer, Answer::Earlier { .. }))
                 .map(|recovery_key_id| {
                     let mut derivation_seed = [0; 32];
                     fill_random(&mut derivation_seed)?;
@@ -812,7 +819,7 @@ impl EngramState {
         };
         let listed = verified.1.devices.values().any(|id| *id == pseudonym);
         let asked = match answer {
-            Answer::Now(Some(approved)) => approved,
+            Answer::Now(approved) => approved,
             _ => &plan,
         };
         if asked.finishes_removal_of(pseudonym) && owed.is_none() && !listed {

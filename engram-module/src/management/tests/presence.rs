@@ -243,3 +243,74 @@ async fn relative_restore_targets_are_refused_before_presence() {
     drop(state);
     let _ = std::fs::remove_dir_all(data_home);
 }
+
+/// The desktop app sends nothing but the computer. A person is asked, and a no
+/// removes nothing.
+#[test]
+fn a_removal_as_the_app_sends_it_is_asked_about_and_ends_with_a_no() {
+    let _slot = kdf();
+    let (data_home, mut state) = fleet_backup_test_fixture();
+    state.operator = operator_confirm::Connection::new(&["operator.confirm".into()]);
+    let state = Arc::new(state);
+    let request = json!({"devicePseudonym": "22".repeat(16)});
+    let response = confirmation_runtime().block_on(async {
+        let (question, mut outgoing, task) =
+            confirmation_exchange(&state, REVOKE_OP, request).await;
+        let body: Value = serde_json::from_slice(&question.body).unwrap();
+        let summary = body["summary"].as_str().unwrap();
+        assert!(summary.starts_with("remove computer 22222222"), "{body}");
+        // Not even the CortexKit app may answer this one by itself.
+        assert!(body.get("kind").is_none(), "{body}");
+        let no = Frame::build(
+            FrameType::Error,
+            control_flags(),
+            0,
+            0,
+            question.header.corr,
+            serde_json::to_vec(&json!({"code": "operator_declined", "message": "no"})).unwrap(),
+        )
+        .unwrap();
+        assert!(state.operator.reply(&no));
+        let response = confirmation_frame(&mut outgoing).await;
+        task.await.unwrap();
+        response
+    });
+    assert_eq!(response.header.ty, FrameType::Error);
+    let error: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(error["code"], "operator_declined", "{error}");
+    let store = state.store.as_ref().unwrap();
+    assert!(store.revoke_journal().unwrap().is_none());
+    drop(state);
+    let _ = std::fs::remove_dir_all(data_home);
+}
+
+/// No path removes a computer without the person's answer: neither the
+/// operation without its question, nor a request that says it is confirmed.
+#[test]
+fn a_removal_without_the_answer_of_a_person_is_refused() {
+    let _slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    let device = "22".repeat(16);
+    for request in [
+        json!({"devicePseudonym": device}),
+        json!({"confirm": true, "devicePseudonym": device}),
+        json!({"confirm": true, "devicePseudonym": device, "declineRotation": true}),
+    ] {
+        let refusals = [
+            dispatch_management_op(&state, REVOKE_OP, &request),
+            state.revoke_prepared(&request, None),
+        ];
+        for refusal in refusals {
+            assert_eq!(refusal.unwrap_err().0, "confirmation_required", "{request}");
+        }
+    }
+    for confirm in [json!(false), json!(null), json!("true"), json!(1)] {
+        let request = json!({"confirm": confirm, "devicePseudonym": device});
+        let refusal = approval::prepare_call(&state, REVOKE_OP, &request).err();
+        assert_eq!(refusal.unwrap().0, "confirmation_required", "{request}");
+    }
+    let store = state.store.as_ref().unwrap();
+    assert!(store.revoke_journal().unwrap().is_none());
+    drop(state);
+    let _ = std::fs::remove_dir_all(data_home);
+}

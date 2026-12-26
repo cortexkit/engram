@@ -1357,7 +1357,7 @@ pub(crate) fn gated_method_cases() -> Vec<(&'static str, serde_json::Value, bool
         ),
         (
             "engram.revoke",
-            json!({"confirm": true, "devicePseudonym": "22".repeat(16)}),
+            json!({"devicePseudonym": "22".repeat(16)}),
             false,
         ),
         (
