@@ -1296,19 +1296,21 @@ incoming content beside it. A file changed on both sides is a conflict. So is a
 file that differs from the incoming one and was last brought from another
 computer, even if nobody edited it here: the incoming one may be older. The
 computer it came from can still update it. `removedOnSource` lists only files
-last brought from this same computer. `skipped` lists links, and on Windows also
-files whose name or folder name Windows can't hold; the rest is brought. An existing copy is eligible for
-replacement only if an earlier bring recorded it and its bytes are unchanged. If a crash
-completed a copy's rename but not its record, the next bring leaves that copy
-alone and may add another at the next suffix. Source removals never delete
-local files. If either stops at a file, the message starts with that file's
-relative path. Files before it are brought and recorded, so the next bring goes
-on from there. A file marked read-only here is replaced and stays read-only.
-Preview does not modify files or take a restore pin. Preview also
-accepts `list` (any category except `unchanged`), `after` (a relative path), and
-`limit` (1–100). This returns `generation`, just the named list in path order
-after `after`, and `next` (the last returned path if more remain, otherwise
-`null`).
+last brought from this same computer. `skipped` lists links, and on Windows
+also files whose name or folder name Windows can't hold; the rest is brought.
+An existing copy is replaced only if an earlier bring recorded it, its bytes
+are unchanged and it came from this same computer. A copy from another computer
+with the same name, or from one that wasn't recorded, stays, and the new one
+gets the next free name. If a crash completed a copy's rename but not its
+record, the next bring leaves that copy alone and may add another at the next
+suffix. Source removals never delete local files. If a preview or a bring stops
+at a file, the message starts with that file's relative path. Files before it
+are brought and recorded, so the next bring goes on from there. A file marked
+read-only here is replaced and stays read-only. Preview does not modify files
+or take a restore pin. Preview also accepts `list` (any category except
+`unchanged`), `after` (a relative path), and `limit` (1–100). This returns
+`generation`, just the named list in path order after `after`, and `next` (the
+last returned path if more remain, otherwise `null`).
 
 Bring and preview refuse `not_enrolled`, `source_not_backed_up`, or
 `target_not_project_folder` when their prerequisites are missing. Bring

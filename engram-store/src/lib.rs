@@ -1404,6 +1404,7 @@ const MIGRATIONS: &[Migration] = &[
     restored_authors::MIGRATION,
     retention::MODULE_TRIMS_MIGRATION,
     hub_cuts::IMPORT_START_MIGRATION,
+    project_files::COPY_SOURCES_MIGRATION,
 ];
 
 mod backup_wipe;

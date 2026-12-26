@@ -342,6 +342,9 @@ fn verified_copy(
 struct Conflict<'a> {
     reserved: &'a BTreeSet<String>,
     baseline: &'a FileBaseline,
+    /// The computer the incoming file comes from, and the file's digest.
+    computer: [u8; 16],
+    incoming: [u8; 32],
     label: &'a str,
     parent: &'a Path,
     name: &'a str,
@@ -362,16 +365,33 @@ impl Conflict<'_> {
             .filter(|(_, path)| !self.reserved.contains(&path_key(path)))
     }
 
+    /// An earlier copy is replaced only by the computer it came from. Two
+    /// computers can have the same name, and one's version must not take the
+    /// place of the other's.
     fn acceptable(&self, path: &str, current: Local) -> bool {
         // An identical but unrecorded file may belong to the user. If a
         // crash finished the rename but not the record, leave that copy
         // alone too; a retry will create another copy with the next suffix.
         current == Local::Missing
-            || self
-                .baseline
-                .copies
-                .get(path)
-                .is_some_and(|digest| current == Local::File(*digest))
+            || self.baseline.copies.get(path).is_some_and(|digest| {
+                current == Local::File(*digest)
+                    && (*digest == self.incoming
+                        || self.baseline.copy_computers.get(path) == Some(&self.computer))
+            })
+    }
+}
+
+/// Note that `computer` left the conflict copy at `path`. A copy that also
+/// stands for the version of another computer, or of an unknown one, gets no
+/// computer: neither of them may replace it later.
+fn record_copy(baseline: &mut FileBaseline, path: &str, digest: [u8; 32], computer: [u8; 16]) {
+    let shared = baseline.copies.get(path) == Some(&digest)
+        && baseline.copy_computers.get(path) != Some(&computer);
+    baseline.copies.insert(path.to_owned(), digest);
+    if shared {
+        baseline.copy_computers.remove(path);
+    } else {
+        baseline.copy_computers.insert(path.to_owned(), computer);
     }
 }
 
@@ -459,6 +479,8 @@ pub(super) fn run(
         let conflict = Conflict {
             reserved: &reserved,
             baseline,
+            computer: record.computer,
+            incoming: item.digest,
             label: &label,
             parent,
             name,
@@ -508,7 +530,7 @@ pub(super) fn run(
         }
         if bring && list != "keptLocal" {
             if let Some(copy) = &copy {
-                baseline.copies.insert(copy.clone(), item.digest);
+                record_copy(baseline, copy, item.digest, record.computer);
             } else {
                 baseline.digest = Some(item.digest);
                 baseline.computer = Some(record.computer);
@@ -642,6 +664,20 @@ mod tests {
             }
         }
 
+        fn record(&self) -> ProjectFileSource {
+            ProjectFileSource {
+                target_root: self.target.to_string_lossy().into(),
+                project_id: "project".into(),
+                computer: [self.from.get().0; 16],
+                machine: self.machine.get().map(Into::into),
+                name: Some(self.from.get().1.into()),
+                path: "/other".into(),
+                generation: 1,
+                brought_at_ms: 100,
+                outcome: Value::Null,
+            }
+        }
+
         fn merge(
             &self,
             files: &[(&str, &str)],
@@ -685,17 +721,7 @@ mod tests {
                 items,
                 ..crate::test_support::restore_test_entry("repo/2f6f74686572/tree/2e", [0; 16])
             };
-            let record = ProjectFileSource {
-                target_root: self.target.to_string_lossy().into(),
-                project_id: "project".into(),
-                computer: [self.from.get().0; 16],
-                machine: self.machine.get().map(Into::into),
-                name: Some(self.from.get().1.into()),
-                path: "/other".into(),
-                generation: 1,
-                brought_at_ms: 100,
-                outcome: Value::Null,
-            };
+            let record = self.record();
             let root = Root::open(&self.target).unwrap();
             let mut report = Report::with_page(Page::parse(&params).unwrap());
             run(
@@ -1038,6 +1064,66 @@ mod tests {
         f.bring(&[("a", "next")]);
         assert_eq!(f.get("a.from-Other PC"), "incoming");
         assert_eq!(f.get("a.from-Other PC-2"), "next");
+    }
+
+    /// Two computers called "Laptop" get a copy each, and only refresh their own.
+    #[test]
+    fn project_files_of_two_computers_with_one_name_never_replace_each_others_copy() {
+        let f = Fixture::new();
+        f.put("plan", "mine");
+        let bring = |computer, data| {
+            f.from.set((computer, "Laptop"));
+            let preview = f.merge(&[("plan", data)], false, None, json!({})).unwrap();
+            let report = f.bring(&[("plan", data)]);
+            assert_eq!(preview["conflicts"], report["conflicts"]);
+            let copy = report["conflicts"][0]["copy"].as_str().unwrap().to_owned();
+            assert_eq!(f.get(&copy), data);
+            copy
+        };
+        let (first, second) = ("plan.from-Laptop", "plan.from-Laptop-2");
+        assert_eq!(bring(3, "third v1"), first);
+        assert_eq!(bring(4, "fourth v1"), second);
+        assert_eq!(f.get(first), "third v1");
+        assert_eq!(bring(3, "third v2"), first);
+        assert_eq!(bring(4, "fourth v2"), second);
+        assert_eq!(f.get(first), "third v2");
+
+        // The fourth computer now has the same version as the third. The copy
+        // stands for both, so the third can't replace it any more.
+        assert_eq!(bring(4, "third v2"), first);
+        assert_eq!(bring(3, "third v3"), "plan.from-Laptop-3");
+        assert_eq!(bring(4, "fourth v3"), second);
+        assert_eq!(f.get(first), "third v2");
+        assert_eq!(f.get("plan.from-Laptop-3"), "third v3");
+        assert_eq!(f.get("plan"), "mine");
+    }
+
+    /// The program that recorded this copy didn't note its computer.
+    #[test]
+    fn project_files_keeps_a_copy_from_an_unknown_computer() {
+        let f = Fixture::new();
+        f.put("plan", "mine");
+        f.put("plan.from-Other PC", "v1");
+        let copy = "plan.from-Other PC".to_owned();
+        f.store
+            .record_project_file(
+                &f.record(),
+                "plan",
+                &FileBaseline {
+                    copies: [(copy, *blake3::hash(b"v1").as_bytes())].into(),
+                    ..FileBaseline::default()
+                },
+            )
+            .unwrap();
+        for (data, copy) in [
+            ("v1", "plan.from-Other PC"),
+            ("v2", "plan.from-Other PC-2"),
+            ("v3", "plan.from-Other PC-2"),
+        ] {
+            assert_eq!(f.bring(&[("plan", data)])["conflicts"][0]["copy"], copy);
+        }
+        assert_eq!(f.get("plan.from-Other PC"), "v1");
+        assert_eq!(f.get("plan.from-Other PC-2"), "v3");
     }
 
     #[test]
