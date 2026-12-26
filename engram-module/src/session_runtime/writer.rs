@@ -306,20 +306,33 @@ impl EngramState {
                 .map_err(|e| ("writer_fold_failed".into(), e.to_string()))?;
             let mut journal = read_fold_journal(store, session_ref)
                 .map_err(|e| ("writer_fold_failed".into(), e))?;
-            if let Some(message) = journal.history_unrepairable {
-                return Err((session_writer_stop_code(&message).into(), message));
+            if let Some(message) = journal.writer_stop() {
+                return Err((session_writer_stop_code(message).into(), message.into()));
             }
+            let retrying_old_stop = journal.history_unrepairable.take().is_some();
+            journal.writer_stop_version = None;
             journal.cycle_started_unix_ms = Some(session_wall_now_ms());
             journal.flush_requested = false;
             write_fold_journal(store, session_ref, &journal)
                 .map_err(|e| ("writer_fold_failed".into(), e))?;
+            if retrying_old_stop {
+                if let Ok(mut cache) = self.health_cache.write() {
+                    cache.session_history_errors.remove(&session_ref);
+                }
+            }
             (journal.stale_cas_header.is_some(), journal.writer_retry)
         };
         let result =
             self.attempt_session_writer_pass(target, ks, session_ref, force_fold, store, stale_cas);
         let mut lease_handover = false;
         if let Err((code, reason)) = &result {
-            if reason.starts_with("writer_defect:") || reason.starts_with("first_copy_floor_") {
+            let first_copy_stop = reason.starts_with("first_copy_floor_")
+                && !matches!(
+                    reason.as_str(),
+                    "first_copy_floor_plane_version_unsupported"
+                        | "first_copy_floor_cut_reservations_full"
+                );
+            if reason.starts_with("writer_defect:") || first_copy_stop {
                 return Err(self.persist_session_writer_stop(store, session_ref, reason.clone()));
             }
             lease_handover = matches!(
@@ -715,6 +728,7 @@ impl EngramState {
             let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
             let mut journal = read_fold_journal(store, session_ref)?;
             journal.history_unrepairable = Some(message.clone());
+            journal.writer_stop_version = Some(super::fold::WRITER_STOP_VERSION.into());
             journal.writer_retry = None;
             write_fold_journal(store, session_ref, &journal)
         })();
@@ -750,8 +764,8 @@ impl EngramState {
         if let Some(store) = self.store.as_ref() {
             for row in rows {
                 if let Ok(journal) = read_fold_journal(store, row.session_ref) {
-                    if let Some(message) = journal.history_unrepairable {
-                        errors.insert(row.session_ref, message);
+                    if let Some(message) = journal.writer_stop() {
+                        errors.insert(row.session_ref, message.into());
                     }
                 }
             }
@@ -1538,7 +1552,14 @@ impl EngramState {
             // ESC2/ESI2 objects are written only once the operator has set
             // the cloud plane to the retention version; until then the fold
             // stays ESC1 exactly as before.
-            let plane_version = session_plane_version(target);
+            let plane = session_plane_version(target);
+            let plane_version = if first_copy_through.is_some() {
+                plane.map_err(cloud_route_error)?
+            } else {
+                // An existing legacy head can still fold without the new formats.
+                // A head using the newer format will wait rather than write the older format.
+                plane.unwrap_or(2)
+            };
             let input = if let Some(through) = first_copy_through {
                 session::state::FoldInput::FirstCopy { through }
             } else {

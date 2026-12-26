@@ -471,7 +471,83 @@ fn later_enrollment_first_copy_stops_on_a_missing_stream_prefix() {
 }
 
 #[test]
-fn later_enrollment_stops_nonzero_first_copy_below_retention() {
+fn later_enrollment_retries_first_copy_after_a_failed_cloud_version_read() {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, path, state, target, _)) = held_fixture(3, [0x9A; 16]) else {
+        return;
+    };
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    proxy.set_fault(Some(Box::new(|r| {
+        (r.path == "/health").then_some(ProxyFault::InternalError)
+    })));
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    let store = state.store.as_ref().unwrap();
+    let session = [0x9B; 16];
+    import_floor(&path, store, session, A, b"gone", 70);
+    import_record(store, session, 71, A, 4, b"kept");
+    let started = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(started));
+    let mut scheduler = SessionWriterScheduler::default();
+    state.session_writer_scheduler_tick(&observed, &mut scheduler);
+    let journal = read_fold_journal(store, session).unwrap();
+    assert_eq!(journal.history_unrepairable, None);
+    let retry = journal.writer_retry.expect("a failed read must be retried");
+
+    proxy.set_fault(None);
+    cloud::SESSION_TEST_NOW_MS.set(Some(retry.not_before_unix_ms + 1));
+    state.session_writer_scheduler_tick(&observed, &mut scheduler);
+    let ks = state.enrollment().unwrap();
+    let (_, head) =
+        read_current_session_token(&observed, &ks, session, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .expect("the first copy should reach the cloud on retry");
+    assert_eq!(head.body.last_seq, 71);
+    cloud::SESSION_TEST_NOW_MS.set(None);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn later_enrollment_retries_a_stop_recorded_by_an_old_program() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_worker, path, state, target, _)) = held_fixture(3, [0x9C; 16]) else {
+        return;
+    };
+    let store = state.store.as_ref().unwrap();
+    let session = [0x9D; 16];
+    import_floor(&path, store, session, A, b"gone", 70);
+    import_record(store, session, 71, A, 4, b"kept");
+    let mut journal = read_fold_journal(store, session).unwrap();
+    journal.history_unrepairable = Some("writer_defect: invalid_input".into());
+    write_fold_journal(store, session, &journal).unwrap();
+
+    state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+    assert_eq!(
+        read_fold_journal(store, session)
+            .unwrap()
+            .history_unrepairable,
+        None
+    );
+    let ks = state.enrollment().unwrap();
+    let (_, head) =
+        read_current_session_token(&target, &ks, session, crate::ObjectReadCaller::Other)
+            .unwrap()
+            .unwrap();
+    assert_eq!(head.body.last_seq, 71);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn later_enrollment_waits_when_the_reported_cloud_version_cannot_copy_the_floor() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS
         .lock()
@@ -490,13 +566,9 @@ fn later_enrollment_stops_nonzero_first_copy_below_retention() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        read_fold_journal(store, session)
-            .unwrap()
-            .history_unrepairable
-            .as_deref(),
-        Some("first_copy_floor_plane_version_unsupported")
-    );
+    let journal = read_fold_journal(store, session).unwrap();
+    assert!(journal.history_unrepairable.is_none());
+    assert!(journal.writer_retry.is_some());
     assert!(store.session_floor_is_local_only(session, A).unwrap());
     assert_eq!(
         store.writer_uploaded_through(session).unwrap().unwrap_or(0),

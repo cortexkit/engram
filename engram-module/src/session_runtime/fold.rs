@@ -49,6 +49,8 @@ pub(crate) struct FoldRecoveryJournal {
     pub(crate) expiries: Vec<([u8; 16], u64)>,
     pub(crate) history_unrepairable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) writer_stop_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stale_cas_header: Option<[u8; 32]>,
     #[serde(default)]
     pub(crate) confirmed_last_seq: u64,
@@ -66,6 +68,20 @@ pub(crate) struct FoldRecoveryJournal {
     /// anything that clears `idle_release_term`. Older binaries ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) idle_release_retry: Option<WriterRetry>,
+}
+
+// Packaged versions name the build commit even while the Cargo version stays the same.
+pub(super) const WRITER_STOP_VERSION: &str = match option_env!("ENGRAM_BUILD_REV") {
+    Some(revision) => revision,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+impl FoldRecoveryJournal {
+    pub(crate) fn writer_stop(&self) -> Option<&str> {
+        (self.writer_stop_version.as_deref() == Some(WRITER_STOP_VERSION))
+            .then_some(self.history_unrepairable.as_deref())
+            .flatten()
+    }
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -1239,11 +1255,14 @@ fn walk_session_headers(
     Ok(chain)
 }
 
-/// The cloud plane version decides whether folds may write ESC2/ESI2 and
-/// whether compaction runs. A failed probe keeps the legacy plane: an ESC1
-/// head stays ESC1, and an ESC2 head refuses to fold until a later pass.
-pub(crate) fn session_plane_version(target: &cloud::CloudTarget) -> u64 {
-    target.ensure_cloud_plane_version().unwrap_or(2)
+/// A reported version is evidence; a failed health read is not an old Worker.
+pub(crate) fn session_plane_version(target: &cloud::CloudTarget) -> Result<u64, cloud::CloudError> {
+    match target.ensure_cloud_plane_version() {
+        Err(cloud::CloudError::CloudPlaneVersionMismatch {
+            found: Some(version),
+        }) => Ok(version),
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -1359,7 +1378,10 @@ pub(crate) fn writer_compaction_step<
     {
         return Ok(());
     }
-    let plane_version = session_plane_version(target);
+    let Ok(plane_version) = session_plane_version(target) else {
+        // Compaction is optional; the next writer pass can check again.
+        return Ok(());
+    };
     if engram_core::session_plane::require_session_retention_plane(plane_version).is_err() {
         return Ok(());
     }

@@ -372,9 +372,8 @@ impl EngramState {
             .into_iter()
             .filter(|row| requested.is_none_or(|value| value == row.session_ref))
         {
-            let history_error = read_fold_journal(store, row.session_ref)
-                .map_err(|error| ("writer_fold_failed".into(), error))?
-                .history_unrepairable;
+            let journal = read_fold_journal(store, row.session_ref)
+                .map_err(|error| ("writer_fold_failed".into(), error))?;
             let root = store.session_root(row.session_ref).map_err(store_error)?;
             let watermark = store
                 .durable_watermark(row.session_ref)
@@ -384,7 +383,7 @@ impl EngramState {
                 "leaseState": row.state.as_str(),
                 "pubOk": row.pub_ok.as_str(),
                 "writerUpload": session::WriterDeferral::for_row(&row).map(|reason| reason.json()),
-                "writerError": history_error.as_ref().map(|message| json!({"code":session_writer_stop_code(message),"message":message})),
+                "writerError": journal.writer_stop().map(|message| json!({"code":session_writer_stop_code(message),"message":message})),
                 "leaseLossCause": store.lease_loss_cause(row.session_ref).map_err(store_error)?.map(|cause| cause.as_str()),
                 "term": row.classification_term.unwrap_or(0),
                 "tokenLastSeq": root.as_ref().map(|root| root.token_seq).unwrap_or(0),
