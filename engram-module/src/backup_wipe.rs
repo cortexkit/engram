@@ -340,9 +340,9 @@ pub(crate) fn handle(
         // the wipe, and clearing local state would erase that backup's records
         // and staging. Daemons that let the scheduler publish while a wipe
         // journal was unfinished left accounts in exactly this state.
-        if let Some(rank) = own_head_rank(&target, ks.account_id)? {
+        if let Some(head) = own_head(&target, ks.account_id)? {
             tracing::warn!(
-                generation_ref = %rank,
+                generation_ref = %head["rank"],
                 "kept this computer's backup records after a wipe, because it already uploaded a \
                 newer backup"
             );
@@ -588,7 +588,7 @@ pub(crate) fn adopt_pending_wipe(
     // Only backup records need this guard, and only a computer that has
     // published has any that a wipe can have made wrong. A first backup may
     // hold the slot for hours, which must not hold back every conversation.
-    let _guard = store
+    let guard = store
         .newest_published_generation()
         .map_err(store_error)?
         .is_some()
@@ -607,9 +607,20 @@ pub(crate) fn adopt_pending_wipe(
             return Ok(Some(WIPE_RECHECK));
         }
     }
-    let has_head = own_head_rank(target, ks.account_id)?.is_some();
+    let head = own_head(target, ks.account_id)?;
     let adopted = joined_act(target, ks.account_id)
-        .and_then(|act| adopt_signed_wipe(state, target, store, ks, act, has_head))
+        .and_then(|act| {
+            // A finished wipe leaves no head from before it in the cloud, so this one
+            // was uploaded after it.
+            if let (Some(_), Some(kf), Some(manifest)) = (
+                &guard,
+                &state.keystore,
+                head.as_ref().and_then(head_manifest),
+            ) {
+                crate::publication::newest_backup::outlived(store, kf, manifest, Some(act.0), None);
+            }
+            adopt_signed_wipe(state, target, store, ks, act, head.is_some())
+        })
         .map_err(|failure| failure.reason)?;
     Ok(match adopted {
         Some(_) => None,
@@ -863,17 +874,18 @@ fn joined_after(
     }))
 }
 
-/// The rank of this device's publication head on the account, or `None` when
-/// `/state` names no head for it (`calling_device_head` is null).
-fn own_head_rank(
+/// This device's publication head on the account, or `None` when `/state` names
+/// no head for it (`calling_device_head` is null).
+fn own_head(
     target: &cloud::CloudTarget,
     account_id: [u8; 16],
 ) -> Result<Option<serde_json::Value>, (String, String)> {
-    let state = target.get_state(&account_id).map_err(cloud_route_error)?;
-    Ok(match &state["calling_device_head"] {
-        serde_json::Value::Null => None,
-        head => Some(head["rank"].clone()),
-    })
+    let mut state = target.get_state(&account_id).map_err(cloud_route_error)?;
+    Ok(Some(state["calling_device_head"].take()).filter(|head| !head.is_null()))
+}
+
+fn head_manifest(cloud_head: &serde_json::Value) -> Option<[u8; 16]> {
+    cloud_head["manifest_id"].as_str().and_then(hex_to_16)
 }
 
 /// An account's signed history: each record with its bytes.
@@ -1035,6 +1047,18 @@ struct CreditDeletion {
     /// this computer has a backup in the cloud, which must be newer, or if it
     /// joined the account later.
     clears: bool,
+    /// The manifest of that backup.
+    kept: Option<[u8; 16]>,
+}
+
+impl CreditDeletion {
+    /// Keep the note of a backup that was made after this deletion. Call it before
+    /// the deletion is recorded.
+    fn keep_later_backup(&self, state: &EngramState, store: &engram_store::EngramStore) {
+        if let (Some(kf), Some(kept)) = (&state.keystore, self.kept) {
+            crate::publication::newest_backup::outlived(store, kf, kept, None, Some(self.at));
+        }
+    }
 }
 
 /// A deletion for lack of credit that is newer than the recorded wipe `journal`,
@@ -1093,7 +1117,11 @@ fn unnoted_credit_deletion(
     }
     let clears = crate::backup_app::credit::completed_deletion(&cloud).is_some()
         && !joined_after(state, target, store, ks, at)?;
-    Ok(Some(CreditDeletion { at, clears }))
+    Ok(Some(CreditDeletion {
+        at,
+        clears,
+        kept: head_manifest(&cloud["calling_device_head"]),
+    }))
 }
 
 /// Take a deletion for lack of credit into account while no wipe is unfinished.
@@ -1106,6 +1134,7 @@ fn note_credit_deletion(
     if deletion.clears {
         adopt_credit_wipe(state, store, ks, deletion.at)?;
     } else {
+        deletion.keep_later_backup(state, store);
         store
             .skip_credit_wipe(ks.account_id, deletion.at)
             .map_err(store_error)?;
@@ -1141,6 +1170,7 @@ fn close_after_credit_deletion(
     if deletion.clears {
         clear_after_credit_deletion(state, store, ks, || close().map(|()| true))?;
     } else {
+        deletion.keep_later_backup(state, store);
         close().map_err(store_error)?;
         // Conversations waited while the wipe was unfinished.
         SESSION_WRITER_WAKE.notify_one();

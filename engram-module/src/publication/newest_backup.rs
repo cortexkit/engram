@@ -88,6 +88,41 @@ pub(crate) fn remember(
     }
 }
 
+/// The cloud still has the uploaded backup `manifest` although this computer takes a
+/// wipe, or a deletion for lack of credit, into account only now. So that backup was
+/// made after it, and the note of it stays right. Call it before the wipe or the
+/// deletion is recorded as dealt with, and with the run guard held.
+pub(crate) fn outlived(
+    store: &engram_store::EngramStore,
+    kf: &keystore::KeystoreFile,
+    manifest: [u8; 16],
+    wipe: Option<u64>,
+    credit_deletion: Option<u64>,
+) {
+    let data_dir = kf.data_dir();
+    let update = || {
+        let note = read(&data_dir)?.filter(|note| note.backup.manifest_object_id == manifest);
+        let Some(mut note) = note else {
+            return Ok(());
+        };
+        note.settled_wipe = note.settled_wipe.max(wipe);
+        note.credit_deletion = note.credit_deletion.max(credit_deletion);
+        write(&data_dir, &note)
+    };
+    if let Err(error) = update() {
+        tracing::warn!(
+            error = %error,
+            "could not note that the newest uploaded backup is from after a wipe"
+        );
+    }
+    if let Some(Err(error)) = wipe.map(|wipe| store.note_backups_after_wipe(Some(wipe))) {
+        tracing::warn!(
+            error = %error,
+            "could not note the newest backup wipe in the database"
+        );
+    }
+}
+
 fn write(data_dir: &Path, note: &NewestBackup) -> std::io::Result<()> {
     use std::io::Write as _;
 

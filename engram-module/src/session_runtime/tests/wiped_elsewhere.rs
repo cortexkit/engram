@@ -847,6 +847,33 @@ fn what_a_person_asks_for_during_a_wipe_is_refused_in_plain_words_real_worker() 
     this.close();
 }
 
+/// The first backup compares no head, so it can be uploaded before this computer
+/// has dealt with the wipe. The next start must not take it for a wiped one.
+#[test]
+fn a_first_backup_right_after_a_wipe_stays_noted_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xc7) else {
+        return;
+    };
+    this.wipe();
+    this.back_up();
+    this.daily_check();
+    assert!(this.wipe_waiting(), "nobody has looked at the wipe yet");
+    let ks = this.state.enrollment().unwrap();
+    this.target.ensure_worker_token(&ks).unwrap();
+    let waits =
+        backup_wipe::adopt_pending_wipe(&this.state, &this.target, this.store(), &ks).unwrap();
+    assert_eq!(waits, None);
+    assert!(!this.wipe_waiting());
+
+    this.state.adopt_newest_backup();
+    assert!(this.newest_backup_note().exists());
+    let newest = this.store().newest_published_generation().unwrap();
+    assert_eq!(newest.unwrap().device_seq, 1);
+    this.close();
+}
+
 /// A computer without a backup in the cloud finds out only at the upload.
 #[test]
 fn a_first_backup_during_a_wipe_is_refused_in_plain_words_real_worker() {

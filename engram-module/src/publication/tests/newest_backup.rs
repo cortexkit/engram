@@ -1,4 +1,4 @@
-use crate::publication::newest_backup::{remember, FILE};
+use crate::publication::newest_backup::{outlived, remember, FILE};
 use crate::test_support::*;
 use crate::*;
 use engram_store::GenerationRow;
@@ -517,6 +517,38 @@ fn a_backup_that_an_older_program_saw_wiped_does_not_come_back() {
         remember(store, keystore, &ks, &later, None);
         state.adopt_newest_backup();
         assert_eq!(newest(&state), 3, "lack of credit: {lack_of_credit}");
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+/// The cloud still has the backup, so it was made after the wipe, although this
+/// computer took the wipe into account only later.
+#[test]
+fn a_backup_from_after_a_wipe_stays_noted_if_the_wipe_is_dealt_with_later() {
+    let _kdf = kdf();
+    for (made_after, lack_of_credit) in [(true, false), (true, true), (false, false)] {
+        let (path, state, later) = with_a_later_backup();
+        let store = state.store.as_ref().unwrap();
+        let keystore = state.keystore.as_ref().unwrap();
+        let ks = state.enrollment().unwrap();
+        let in_cloud = if made_after {
+            later.manifest_object_id
+        } else {
+            [9; 16]
+        };
+        if lack_of_credit {
+            outlived(store, keystore, in_cloud, None, Some(100));
+            assert!(store.skip_credit_wipe(ks.account_id, 100).unwrap());
+        } else {
+            outlived(store, keystore, in_cloud, Some(5), None);
+            keystore.settle_cloud_wipe(ks.account_id, 5).unwrap();
+        }
+
+        state.adopt_newest_backup();
+        let case = format!("made after: {made_after}, lack of credit: {lack_of_credit}");
+        assert_eq!(newest(&state), if made_after { 3 } else { 1 }, "{case}");
+        assert_eq!(path.join(FILE).exists(), made_after, "{case}");
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
