@@ -780,7 +780,9 @@ fn a_backup_with_a_computer_that_may_still_be_used_stays() {
     assert_eq!(old.everything(&h)[7], rows[7], "nothing was deleted");
     assert_eq!(show(&h, id)["state"], "present");
 
-    // Both are longer ago now.
+    // Both are longer ago now, to the millisecond, so that a time that isn't
+    // changed on purpose stays the same.
+    let today = now() as i64;
     let age = |h: &mut WorkerHarness, backup_days: i64, contact_days: i64| {
         h.with_worker_stopped(|dir| {
             let (db, _) = runtime::open_account_do(dir, id)?;
@@ -788,7 +790,7 @@ fn a_backup_with_a_computer_that_may_still_be_used_stays() {
                 ("UPDATE v3_generations SET published_at=?1", backup_days),
                 ("UPDATE v3_device_leases SET renewed_at=?1", contact_days),
             ] {
-                let at = now() as i64 - days * DAY;
+                let at = today - days * DAY;
                 db.execute(sql, [at]).map_err(|error| error.to_string())?;
             }
             Ok(())
