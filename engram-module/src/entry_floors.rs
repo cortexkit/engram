@@ -29,8 +29,8 @@ impl DeviceStatus {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::This => "this computer",
-            Self::Enrolled => "another enrolled device",
-            Self::Removed => "removed device",
+            Self::Enrolled => "another computer",
+            Self::Removed => "removed computer",
         }
     }
 }

@@ -539,9 +539,12 @@ fn release_summary<'a>(
         count += 1;
         let group = devices.entry((status as u8, status.label())).or_default();
         group.0 += 1;
-        group
-            .1
-            .insert(entry_id.split('/').next().unwrap_or(entry_id));
+        group.1.insert(match entry_id.split('/').next() {
+            _ if entry_id == "engram/settings" => "CortexKit settings",
+            Some("repo") => "projects",
+            Some(module) => health::module_names::module_name(module),
+            None => entry_id,
+        });
     }
     let size = human_bytes(logical_bytes);
     let detailed = devices
@@ -923,12 +926,16 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             let own = state
                 .enrollment_checked()?
                 .map(|keys| keys.device_pseudonym);
+            let computer = computer.filter(|id| Some(*id) != own);
+            let entries = match (&computer, state.store.as_ref()) {
+                (None, Some(store)) => entries_of(store, generation, &params["manifestId"]),
+                _ => None,
+            };
             restore::Restore {
                 selectors,
+                entries,
                 generation,
-                computer: computer
-                    .filter(|id| Some(*id) != own)
-                    .map(|id| restore::computer(&id)),
+                computer: computer.map(|id| restore::computer(&id)),
                 target,
                 overwrite: params["overwrite"] == true,
                 keep_copies: params["keepBackup"] != false,
@@ -963,6 +970,29 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
     Ok(Some(effect))
 }
 
+/// The IDs of everything in a backup of this computer, by its own record. Nothing
+/// depends on it but the words of a question, so it is `None` if that can't be read.
+fn entries_of(
+    store: &engram_store::EngramStore,
+    generation: Option<u64>,
+    manifest: &Value,
+) -> Option<std::collections::BTreeSet<String>> {
+    let row = match generation {
+        Some(_) => store.generation(generation),
+        None => store.newest_published_generation(),
+    };
+    let row = row.ok()??;
+    // The same number can also be that of another backup.
+    if manifest
+        .as_str()
+        .is_some_and(|wanted| hex_to_16(wanted) != Some(row.manifest_object_id))
+    {
+        return None;
+    }
+    let entries = row.generation_closure_entries?.into_keys();
+    Some(entries.collect())
+}
+
 fn validate_cloud_arguments(params: &Value) -> Result<(), Refusal> {
     if !params.is_object() {
         return Err(invalid("params must be an object"));
@@ -983,15 +1013,14 @@ pub(crate) fn project_files_summary(
     peer: Option<&str>,
 ) -> Result<String, Refusal> {
     validate_cloud_arguments(params)?;
-    let computer = hex16(&request.computer()?);
+    let computer = restore::computer(&request.computer()?);
     let generation = request
         .generation
         .map_or_else(|| "latest".into(), |rank| rank.to_string());
     let effect = |source: &str, target: &str, name: &str| {
         let asked = peer.map_or_else(String::new, |_| format!("; asked from {name}"));
         format!(
-            "Bring files from {} {source} ({generation}) into {target}; keep local edits{asked}",
-            &computer[..8]
+            "Bring files from {source} on {computer} ({generation}) into {target}; keep local edits{asked}"
         )
     };
     let [source, target, name] = quoted_to_fit(
@@ -1137,8 +1166,20 @@ mod tests {
         assert_eq!(
             text,
             "release 12 retired backup entries, 21.0 GB uncompressed: this computer 11 \
-             (broca, prefrontal-core, thalamus, thalamus-pi); another enrolled device 1 \
+             (Model Runner, prefrontal-core, thalamus, thalamus-pi); another computer 1 \
              (prefrontal-core); deleted after grace period"
+        );
+        let project = format!("repo/{}/tree/{}", hex_bytes(b"/w/shop"), hex_bytes(b"docs"));
+        let entries = [
+            (This, "claustrum/store"),
+            (This, "claustrum/trust"),
+            (This, "engram/settings"),
+            (This, project.as_str()),
+        ];
+        assert_eq!(
+            release_summary(entries, 1).unwrap(),
+            "release 4 retired backup entries, 1 bytes uncompressed: this computer 4 (CortexKit \
+             settings, Credential Vault, projects); deleted after grace period"
         );
         let many = (0..64).map(|n| {
             (
@@ -1160,7 +1201,7 @@ mod tests {
         assert_eq!(
             text,
             "release 128 retired backup entries, 1 bytes uncompressed: this computer 64; \
-             another enrolled device 64; deleted after grace period"
+             another computer 64; deleted after grace period"
         );
     }
     fn valid_requests() -> Vec<(&'static str, Value)> {
@@ -1668,6 +1709,20 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
 
+    /// As if this process had read the name of `device` from the cloud.
+    fn name_a_computer(device: [u8; 16], name: &str) {
+        let seal_key = enrollment::recovery_seal::RecoverySealKey {
+            id: [2; 16],
+            key: zeroize::Zeroizing::new([3; 32]),
+        };
+        let ks = enrollment::recovery_seal::vault_genesis([1; 16], None, seal_key).unwrap();
+        let key = ks.bmk_ref_for_epoch(0).unwrap();
+        let sealed =
+            engram_core::device_name::seal(key, &ks.keyset_id, &ks.account_id, device, 0, name);
+        let reply = json!({"names": [sealed.unwrap()]});
+        enrollment::device_name::roster_names(&ks, &reply);
+    }
+
     #[test]
     fn deep_project_folders_and_a_long_app_name_still_fit_the_bring_prompt() {
         let base = if cfg!(windows) {
@@ -1683,13 +1738,36 @@ mod tests {
         });
         let request = crate::project_files::Request::parse(&params).unwrap();
         let phone = "\u{130}smet\u{2019}s MacBook Pro in the office";
-        for peer in [None, Some(phone)] {
-            let effect = project_files_summary(&request, &params, peer).unwrap();
+        // The names that were read are kept for the whole process, so this ID and
+        // this name must not appear in any other test.
+        let named = [0xE7; 16];
+        name_a_computer(named, "Bakery till beside the oven");
+        let known = {
+            let mut params = params.clone();
+            params["from"]["computer"] = json!(hex16(&named));
+            crate::project_files::Request::parse(&params).unwrap()
+        };
+        for (request, computer, peer) in [
+            (&request, "computer abababab", None),
+            (&request, "computer abababab", Some(phone)),
+            (&known, "computer \"Baker...e the oven\"", None),
+            (&known, "computer \"Baker...e the oven\"", Some(phone)),
+        ] {
+            let effect = project_files_summary(request, &params, peer).unwrap();
             assert!(
-                effect.starts_with("Bring files from abababab \"/home/bob/"),
+                effect.starts_with("Bring files from \"/home/bob/"),
                 "{effect}"
             );
-            assert!(effect.contains(&format!("into \"{base}/")), "{effect}");
+            assert!(
+                effect.contains(&format!("shop\" on {computer} (latest) into ")),
+                "{effect}"
+            );
+            // Without an app's name, its two quotation marks stay free.
+            let full = SUMMARY_LIMIT - if peer.is_none() { 2 } else { 0 };
+            assert_eq!(width(&effect), full, "{effect}");
+            // The names leave less room for the folders, but both ends show.
+            let start = &base[..8];
+            assert!(effect.contains(&format!("into \"{start}")), "{effect}");
             assert_eq!(effect.matches("/shop\"").count(), 2, "{effect}");
             assert!(effect.contains("; keep local edits"), "{effect}");
             assert_eq!(effect.contains("; asked from "), peer.is_some(), "{effect}");
@@ -1710,7 +1788,7 @@ mod tests {
         let target = if cfg!(windows) { "C:/tmp/" } else { "/tmp/" };
         let params = json!({"generation":7,"paths":["magic-context/store"],"targetRoot":format!("{target}\"; purge\n\u{202e}"),"overwrite":true});
         let effect = describe(&state, RESTORE_RUN_OP, &params).unwrap().unwrap();
-        assert!(effect.contains("magic-context/store"));
+        assert!(effect.contains("\"store\" of Context and Memory Manager"));
         assert!(effect.contains("from backup 7 of this computer into"));
         assert!(effect.contains(&quoted(params["targetRoot"].as_str().unwrap())));
         assert!(effect.contains("existing files are replaced or deleted, copies stay 7 days"));

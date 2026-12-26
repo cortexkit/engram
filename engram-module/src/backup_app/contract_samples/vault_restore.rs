@@ -129,7 +129,7 @@ fn vault_restore_contract_samples_match_production_replies() {
     assert_eq!(restored["reply"]["result"]["restored"], json!(PATHS));
     assert_eq!(route.approvals.len(), 1);
     assert_eq!(route.approvals.pop().unwrap(), format!(
-        "restore \"claustrum/store\", \"claustrum/trust\" from backup {generation} of computer {} into \"{}\"; no existing file is replaced", &source_device[..8], preview_root.display()
+        "restore \"store\" of Credential Vault, \"trust\" of Credential Vault from backup {generation} of computer {} into \"{}\"; no existing file is replaced", &source_device[..8], preview_root.display()
     ));
     assert_eq!(
         fs::read(preview_root.join("claustrum_store/data.bin")).unwrap(),

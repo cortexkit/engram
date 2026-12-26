@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     enrollment::{chain::hex_decode, device_name},
+    health::module_names::module_name,
     operator_confirm::{quoted, quoted_to_fit, width, SUMMARY_LIMIT},
 };
 
@@ -12,6 +13,9 @@ pub(super) struct Restore<'a> {
     /// Restore selectors: an entry ID, or a path inside an entry. `None`
     /// restores the whole backup.
     pub(super) selectors: Option<Vec<String>>,
+    /// The IDs of everything in that backup, or `None` if this computer doesn't
+    /// know them.
+    pub(super) entries: Option<BTreeSet<String>>,
     /// The backup's number, or `None` for the newest one.
     pub(super) generation: Option<u64>,
     /// The computer whose backup it is, from `computer`, or `None` for this one.
@@ -32,9 +36,23 @@ pub(super) fn computer(device: &[u8; 16]) -> String {
 /// a person, and alone it nearly fills the question.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Part {
-    Project { folder: String, path: String },
-    Settings { path: String },
-    Module { selector: String },
+    Project {
+        folder: String,
+        path: String,
+    },
+    Settings {
+        path: String,
+    },
+    /// Data of a module that people know by `name`. The path starts with the part
+    /// of its data. It is empty if there is only that one, and all of it is meant.
+    Module {
+        name: String,
+        path: String,
+    },
+    /// Something that this version has no name for, as it was sent.
+    Unknown {
+        selector: String,
+    },
 }
 
 impl Part {
@@ -42,7 +60,9 @@ impl Part {
     /// for this system: a backup of a Mac can be restored on Windows, where
     /// the folder is not an absolute path. A restore finds its entries by the
     /// whole ID, so a made-up one names nothing here and restores nothing.
-    fn parse(selector: &str) -> Self {
+    ///
+    /// `entries` is everything in the backup, if that is known.
+    fn parse(selector: &str, entries: Option<&BTreeSet<String>>) -> Self {
         let decode = |hex: &str| hex_decode(hex).and_then(|bytes| String::from_utf8(bytes).ok());
         let mut fields = selector.splitn(5, '/');
         if fields.next() == Some("repo") {
@@ -62,27 +82,58 @@ impl Part {
             Some(rest) if rest.starts_with('/') => Self::Settings {
                 path: rest[1..].into(),
             },
-            _ => Self::Module {
+            _ => Self::module(selector, entries).unwrap_or_else(|| Self::Unknown {
                 selector: selector.into(),
-            },
+            }),
         }
+    }
+
+    fn module(selector: &str, entries: Option<&BTreeSet<String>>) -> Option<Self> {
+        let (module, path) = selector
+            .split_once('/')
+            .filter(|(_, path)| !path.is_empty())?;
+        let name = Some(module_name(module)).filter(|name| *name != module)?;
+        // Without knowing what else the module has there, the question names the
+        // part, too.
+        let is_all = entries.is_some_and(|entries| {
+            let mut own = entries.iter().filter(|id| {
+                id.split_once('/').is_some_and(|(owner, _)| owner == module)
+                    && *id != "engram/settings"
+            });
+            own.next().is_some_and(|id| id == selector) && own.next().is_none()
+        });
+        Some(Self::Module {
+            name: name.into(),
+            path: if is_all { String::new() } else { path.into() },
+        })
     }
 
     /// The path to restore, then what it belongs to: fixed words and, for a
-    /// project, its name. The path is empty for all of the settings.
-    fn words(&self) -> (&str, &'static str, &str) {
+    /// project, its name. The path is empty if everything of that is meant.
+    fn words(&self) -> (&str, String, &str) {
         match self {
-            Self::Project { folder, path } => (path, " of project ", last_component(folder)),
-            Self::Settings { path } => (path, " of the CortexKit settings", ""),
-            Self::Module { selector } => (selector, "", ""),
+            Self::Project { folder, path } => (path, " of project ".into(), last_component(folder)),
+            Self::Settings { path } => (path, format!(" of {}", self.owner()), ""),
+            Self::Module { name, path } => (path, format!(" of {name}"), ""),
+            Self::Unknown { selector } => (selector, String::new(), ""),
         }
     }
 
+    /// What several parts can belong to.
     fn owner(&self) -> String {
         match self {
             Self::Project { folder, .. } => format!("project {}", quoted(last_component(folder))),
             Self::Settings { .. } => "the CortexKit settings".into(),
-            Self::Module { selector } => quoted(selector.split('/').next().unwrap_or_default()),
+            Self::Module { name, .. } => name.clone(),
+            Self::Unknown { selector } => quoted(selector.split('/').next().unwrap_or_default()),
+        }
+    }
+
+    /// Everything of its owner.
+    fn whole(&self) -> String {
+        match self {
+            Self::Module { name, .. } => format!("the data of {name}"),
+            _ => self.owner(),
         }
     }
 }
@@ -103,7 +154,7 @@ impl Restore<'_> {
             .selectors
             .iter()
             .flatten()
-            .map(|selector| Part::parse(selector))
+            .map(|selector| Part::parse(selector, self.entries.as_ref()))
             .collect::<BTreeSet<_>>();
         let mut only = parts.iter();
         match (only.next(), only.next(), self.target) {
@@ -123,16 +174,16 @@ impl Restore<'_> {
         let (path, of, name) = part.words();
         match (path, name) {
             ("", _) => {
-                let what = part.owner();
+                let what = part.whole();
                 let [target] = quoted_to_fit(self.room(&what, ""), [target]);
                 self.ask(&what, &target)
             }
             (_, "") => {
-                let [path, target] = quoted_to_fit(self.room(of, ""), [path, target]);
+                let [path, target] = quoted_to_fit(self.room(&of, ""), [path, target]);
                 self.ask(&format!("{path}{of}"), &target)
             }
             _ => {
-                let [path, name, target] = quoted_to_fit(self.room(of, ""), [path, name, target]);
+                let [path, name, target] = quoted_to_fit(self.room(&of, ""), [path, name, target]);
                 self.ask(&format!("{path}{of}{name}"), &target)
             }
         }
@@ -146,7 +197,7 @@ impl Restore<'_> {
             "everything".into()
         } else {
             let named = parts.iter().map(|part| match part.words() {
-                ("", ..) => part.owner(),
+                ("", ..) => part.whole(),
                 (path, of, "") => format!("{}{of}", quoted(path)),
                 (path, of, name) => format!("{}{of}{}", quoted(path), quoted(name)),
             });
@@ -213,9 +264,15 @@ mod tests {
     }
 
     fn ask(selectors: &[String], target: Option<&str>) -> String {
+        ask_knowing(None, selectors, target)
+    }
+
+    /// `entries` is what this computer knows to be in the backup.
+    fn ask_knowing(entries: Option<&[&str]>, selectors: &[String], target: Option<&str>) -> String {
         let question = |computer, generation| {
             let question = Restore {
                 selectors: Some(selectors.to_vec()),
+                entries: entries.map(|ids| ids.iter().map(|id| (*id).to_owned()).collect()),
                 generation,
                 computer,
                 target,
@@ -262,13 +319,21 @@ mod tests {
     #[test]
     fn modules_settings_and_a_whole_backup_have_their_own_words() {
         for (selector, words) in [
-            ("astrocyte/store", "\"astrocyte/store\""),
+            // Whether that is all of its data isn't known here.
+            ("astrocyte/store", "\"store\" of Spending Tracker"),
+            ("astrocyte/store/a.db", "\"store/a.db\" of Spending Tracker"),
             ("engram/settings", "the CortexKit settings"),
             (
                 "engram/settings/subc.jsonc",
                 "\"subc.jsonc\" of the CortexKit settings",
             ),
-            ("engram/settings-old", "\"engram/settings-old\""),
+            (
+                "engram/settings-old",
+                "\"settings-old\" of Backup and Restore",
+            ),
+            // Not one of CortexKit's own modules.
+            ("notes/store", "\"notes/store\""),
+            ("claustrum", "\"claustrum\""),
             // Not one of our project IDs, so it shows as it was sent.
             ("repo/xyz/tree/00", "\"repo/xyz/tree/00\""),
         ] {
@@ -280,6 +345,7 @@ mod tests {
         }
         let everything = Restore {
             selectors: None,
+            entries: None,
             generation: None,
             computer: Some(computer(&[0xAB; 16])),
             target: Some("/tmp/x"),
@@ -294,6 +360,54 @@ mod tests {
     }
 
     #[test]
+    fn the_only_part_of_a_module_is_its_data() {
+        let backup = [
+            "astrocyte/store",
+            "claustrum/store",
+            "claustrum/trust",
+            "engram/settings",
+            "engram/sessions",
+            "notes/store",
+        ];
+        for (selector, words) in [
+            ("astrocyte/store", "the data of Spending Tracker"),
+            ("astrocyte/store/a.db", "\"store/a.db\" of Spending Tracker"),
+            ("claustrum/store", "\"store\" of Credential Vault"),
+            // The settings have a name of their own.
+            ("engram/sessions", "the data of Backup and Restore"),
+            ("notes/store", "\"notes/store\""),
+        ] {
+            for target in [Some("/tmp/x"), None] {
+                let question = ask_knowing(Some(&backup), &[selector.into()], target);
+                let expected = format!("restore {words} from backup 42 of this computer into ");
+                assert!(question.starts_with(&expected), "{question}");
+            }
+        }
+        let two = ["astrocyte/store".to_string(), "claustrum/trust".into()];
+        let question = ask_knowing(Some(&backup), &two, Some("/tmp/x"));
+        let expected =
+            "restore \"trust\" of Credential Vault, the data of Spending Tracker from backup 42 ";
+        assert!(question.starts_with(expected), "{question}");
+    }
+
+    #[test]
+    fn a_module_with_the_longest_name_fits_with_a_deep_path_and_folder() {
+        let deep = "a customer with a long name/".repeat(12);
+        for module in ["aft", "magic-context", "a-module-that-nobody-here-knows"] {
+            let entry = format!("{module}/store");
+            let target = format!("/Volumes/{deep}back");
+            let whole = ask_knowing(Some(&[&entry]), std::slice::from_ref(&entry), Some(&target));
+            assert_eq!(width(&whole), SUMMARY_LIMIT, "{whole}");
+            let part = ask(&[format!("{entry}/{deep}a.db")], Some(&target));
+            assert_eq!(width(&part), SUMMARY_LIMIT, "{part}");
+            assert!(
+                part.contains("a.db\"") && part.contains("back\"; "),
+                "{part}"
+            );
+        }
+    }
+
+    #[test]
     fn several_parts_are_all_named_or_all_counted() {
         let vault = ["claustrum/store".to_string(), "claustrum/trust".into()];
         let words = |selectors: &[String]| {
@@ -303,19 +417,19 @@ mod tests {
         };
         assert_eq!(
             words(&vault),
-            "restore \"claustrum/store\", \"claustrum/trust\""
+            "restore \"store\" of Credential Vault, \"trust\" of Credential Vault"
         );
         // The same part twice is one part.
         assert_eq!(
             words(&[vault[0].clone(), vault[0].clone()]),
-            "restore \"claustrum/store\""
+            "restore \"store\" of Credential Vault"
         );
         let mut many = vault.to_vec();
         many.push("astrocyte/store".into());
         many.extend((0..11).map(|n| id(APP, "tree", &format!("design/mockups/{n}"))));
         assert_eq!(
             words(&many),
-            "restore 1 part of \"astrocyte\", 2 parts of \"claustrum\", 11 parts of project \
+            "restore 2 parts of Credential Vault, 1 part of Spending Tracker, 11 parts of project \
              \"garden-shop\""
         );
         many.extend((0..9).map(|n| format!("a-module-with-a-long-name-{n}/store")));
