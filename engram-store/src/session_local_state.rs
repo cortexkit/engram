@@ -227,6 +227,24 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// An operator's force request or an accepted incoming move can still be
+    /// waiting to take the lease from its current holder.
+    pub fn session_takeover_is_requested(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM lease_state WHERE session_ref=?1 AND forced=1)
+                         OR EXISTS(SELECT 1 FROM session_accepted_hub_imports WHERE session_ref=?1)",
+                    [session_ref],
+                    |row| row.get(0),
+                )
+            })
+            .map_err(Into::into)
+    }
+
     /// Whether this device has lease, record, stream-offset, or root/fold state
     /// for a session. Pruned WAL payloads alone do not make a session unknown.
     pub fn session_has_local_state(&self, session_ref: [u8; 16]) -> Result<bool, EngramStoreError> {

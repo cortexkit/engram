@@ -75,6 +75,7 @@ impl Rig {
         self.assert_healthy();
     }
 
+    #[track_caller]
     fn released(&self) {
         session_fix_pub(&self.state, self.id, engram_store::LeasePubOk::Ok);
         assert_eq!(self.idle_pass().unwrap(), IdleSessionRelease::Released);

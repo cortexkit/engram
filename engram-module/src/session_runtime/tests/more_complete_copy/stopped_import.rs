@@ -30,8 +30,7 @@ impl Rig {
 
     /// The next process on this computer, on the disk of the one that ended.
     fn started_again(&mut self, disk: &std::path::Path, started: u64) -> Computer {
-        session::device_lease::TEST_INSTANCE_ID.set(Some([0x82; 16]));
-        cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 60_000));
+        after_previous_leases_expire(started);
         let mut next = self.copy(Some(disk));
         self.switch(&mut next);
         assert_eq!(
@@ -40,6 +39,46 @@ impl Rig {
             "the takeover isn't finished"
         );
         next
+    }
+
+    fn assert_requested_takes_survive(&self, disk: &std::path::Path) {
+        use session::lease_driver::{CloudLeaseTransport, DriverError, LeaseDriver};
+
+        for incoming in [false, true] {
+            let pending = self.copy(Some(disk));
+            let store = pending.state.store.as_ref().unwrap();
+            let row = store.get_lease_state(self.id).unwrap().unwrap();
+            if incoming {
+                let cut = [0xb1; 16];
+                store.seal_session_cut(cut, &[], [0xb2; 16]).unwrap();
+                rusqlite::Connection::open(pending.path.join("store.db"))
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO session_accepted_hub_imports(session_ref,cut_id) VALUES (?1,?2)",
+                        rusqlite::params![self.id, cut],
+                    )
+                    .unwrap();
+            } else {
+                assert!(store.compare_forced_lease_acquisition(&row, &row).unwrap());
+            }
+            let ks = pending.state.enrollment().unwrap();
+            let transport = CloudLeaseTransport {
+                target: pending.target.clone(),
+                account_id: ks.account_id,
+                session_ref: self.id,
+                holder: ks.device_pseudonym,
+            };
+            let mut driver = LeaseDriver::load(store, self.id, transport).unwrap();
+            assert!(matches!(
+                driver.recover_binding(),
+                Err(DriverError::ForeignHolder)
+            ));
+            assert_eq!(store.get_lease_state(self.id).unwrap(), Some(row));
+            assert_eq!(store.lease_loss_cause(self.id).unwrap(), None);
+            assert!(store.session_takeover_is_requested(self.id).unwrap());
+            drop(driver);
+            pending.close();
+        }
     }
 
     fn ends(&self) -> (usize, usize) {
@@ -57,6 +96,11 @@ fn first_process() -> u64 {
     cloud::SESSION_TEST_NOW_MS.set(Some(started));
     session::device_lease::TEST_INSTANCE_ID.set(Some([0x81; 16]));
     started
+}
+
+fn after_previous_leases_expire(started: u64) {
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0x82; 16]));
+    cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 60_000));
 }
 
 #[test]
@@ -271,21 +315,68 @@ fn a_stopped_import_goes_on_with_a_copy_that_starts_earlier_real_worker() {
     let mut empty = rig.copy(None);
     rig.switch(&mut empty);
     let disk = rig.taken_until(1);
-    rig.released();
-    // Second has everything and replaces that copy.
+    // Let the scheduler settle the imported floor and release the lease without a write.
+    session_fix_pub(&rig.state, rig.id, engram_store::LeasePubOk::Ok);
+    session_idle_age(&rig.state, rig.id);
+    rig.ticks_until(|| rig.lease() == Some(engram_store::LeaseState::Inactive));
+    // Second replaces the short copy after the previous instance's lease has
+    // expired, and still holds the new copy when the old disk starts up.
+    after_previous_leases_expire(started);
     rig.switch(&mut second);
     rig.bound();
     let mut end = OLD + 1;
     rig.goes_on(OLD, end);
     assert_eq!((rig.floor(), rig.signed_floor()), (0, 0));
-    rig.released();
+    let holder = rig.ks().device_pseudonym;
 
     rig.switch(&mut second);
     let ended = rig.started_again(&disk, started);
     assert_eq!(rig.ends(), (OLD, floor));
     let record = rig.store().session_cloud_record(rig.id).unwrap();
     assert_eq!(record.confirmed, None);
-    rig.bound();
+    rig.assert_requested_takes_survive(&disk);
+    let imported = rig.store().session_confirmed_state(rig.id).unwrap();
+    assert!(imported.is_some());
+    rig.tick();
+    assert_eq!(rig.lease(), Some(engram_store::LeaseState::LocalOnly));
+    assert_eq!(
+        rig.store().lease_loss_cause(rig.id).unwrap(),
+        Some(engram_store::LeaseLossCause::ForeignHolder)
+    );
+    assert_eq!(rig.ends(), (OLD, floor));
+    assert_eq!(
+        rig.store().session_confirmed_state(rig.id).unwrap(),
+        imported
+    );
+    assert_eq!(
+        rig.door("session.digest", json!({}))["error"],
+        "digest_unindexed"
+    );
+    let quiet = rig.requests(|| (0..3).for_each(|_| rig.tick()));
+    assert!(
+        !quiet.iter().any(|r| matches!(
+            operation(r),
+            Some("v3.container_read" | "v3.container_bind" | "v3.container_take")
+        )),
+        "{quiet:?}"
+    );
+    assert_eq!(
+        door_admit(&rig.state, rig.id, (OLD * LEN) as u64, b"x").unwrap_err()["error"],
+        "lease_held_elsewhere"
+    );
+    assert_eq!(rig.container().unwrap().holder_device.0, holder);
+
+    rig.switch(&mut second);
+    rig.released();
+    rig.switch(&mut second);
+    let take = rig.requests(|| rig.bound());
+    assert!(take.iter().any(|request| {
+        operation(request) == Some("v3.container_take")
+            && request
+                .json_body
+                .as_ref()
+                .is_some_and(|body| body["force"] == false)
+    }));
     assert_eq!(rig.ends(), (end, end));
     rig.goes_on(end, end + 1);
     end += 1;
