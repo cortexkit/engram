@@ -395,7 +395,7 @@ async fn decline_preserves_state(method: &str, kind: Setup) {
     }
     match method {
         "restore.run" => {
-            assert!(text.contains("magic-context/store"));
+            assert!(text.contains("Context and Memory Manager"), "{text}");
             assert!(shows_path(text, &params["targetRoot"]));
             assert!(text.contains("existing files are replaced or deleted, without a copy"));
         }
