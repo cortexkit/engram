@@ -1,0 +1,36 @@
+name: Compare Windows restore scratch folders
+on:
+  push:
+    branches: [fscompare]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: engram
+          persist-credentials: false
+      - uses: ./engram/.github/actions/setup-ci
+        with:
+          cache-key: windows-core
+      - shell: pwsh
+        working-directory: engram
+        run: |
+          Get-Volume | Select-Object DriveLetter,FileSystemType | Format-Table
+          cargo test --locked -p engram-core --features test-support --lib --no-run
+          if ($LASTEXITCODE) { exit 1 }
+          $failed = 0
+          foreach ($parent in @('C:\','D:\',"$env:LOCALAPPDATA\Temp",$env:RUNNER_TEMP)) {
+            $scratch = Join-Path $parent ('eg-' + [guid]::NewGuid().ToString('N').Substring(0,12))
+            New-Item -ItemType Directory -Path $scratch | Out-Null
+            $env:TEMP = $env:TMP = $scratch
+            Write-Host "Testing $scratch"
+            foreach ($threads in @(1,4)) {
+              cargo test --locked -p engram-core --features test-support --lib -- deny_delete_is_permission_failure deny_parent_inherited_delete combinations_outside_the_boot_table --test-threads=$threads
+              if ($LASTEXITCODE) { $failed++ }
+            }
+          }
+          exit $failed
