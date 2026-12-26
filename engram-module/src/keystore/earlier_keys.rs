@@ -176,6 +176,17 @@ pub(super) fn keep(session: &mut dyn VaultSession, keys: &KeysItem) -> Result<()
     crash_point(CrashPoint::EarlierKeys)
 }
 
+/// Keep the backup keys that the vault's `keys` item holds now. Returns the
+/// version of the item that was read.
+pub(super) fn keep_stored(session: &mut dyn VaultSession) -> Result<u64, KeystoreError> {
+    let stored = session.get(KEYS_ITEM_NAME)?;
+    let keys = KeysItem::decode(&stored.value).map_err(|error| {
+        KeystoreError::VaultConflict(format!("the backup keys are unreadable ({error:?})"))
+    })?;
+    keep(session, &keys)?;
+    Ok(stored.version)
+}
+
 impl KeystoreFile {
     /// The keys of the setups that this computer had before.
     pub(crate) fn earlier_keys(&self) -> Result<Vec<EarlierKeys>, KeystoreError> {
@@ -196,11 +207,7 @@ impl KeystoreFile {
                 Err(KeystoreError::KeysMissing)
             };
         }
-        let stored = session.get(KEYS_ITEM_NAME)?;
-        let keys = KeysItem::decode(&stored.value).map_err(|error| {
-            KeystoreError::VaultConflict(format!("the backup keys are unreadable ({error:?})"))
-        })?;
-        keep(session.as_mut(), &keys)
+        keep_stored(session.as_mut()).map(drop)
     }
 }
 

@@ -617,6 +617,56 @@ fn an_enroll_crash_leaves_an_orphan_the_next_enrollment_deletes() {
     assert_eq!(kf.load().unwrap().unwrap().device_seed, [0x12; 32]);
 }
 
+/// The vault outlives the data folder, because it belongs to another module.
+/// Archive files that were protected by the old keys open with nothing else.
+#[test]
+fn a_new_setup_keeps_the_keys_of_one_whose_data_folder_was_lost() {
+    let _kdf_slot = crate::test_support::kdf();
+    let kf = KeystoreFile::new(&tempdir());
+    enroll(&kf);
+    fs::remove_file(kf.data_dir().join("keystore.json")).unwrap();
+    kf.forget_cached_keys();
+
+    kf.store_genesis(
+        &genesis_with(0x12),
+        [0xAC; 16],
+        [0xBC; 16],
+        [0x01; 16],
+        [0xC2; 32],
+        None,
+    )
+    .unwrap();
+    assert_eq!(kf.load().unwrap().unwrap().account_id, [0xAC; 16]);
+    let earlier = kf.earlier_keys().unwrap();
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(earlier[0].account_id, [0xAA; 16]);
+    assert_eq!(earlier[0].bmk(0), Some(&[0x42; 32]));
+}
+
+/// A newer version of this program can have written the keys in a format that
+/// this version doesn't know.
+#[test]
+fn a_new_setup_never_deletes_keys_that_it_cannot_read() {
+    let _kdf_slot = crate::test_support::kdf();
+    let kf = KeystoreFile::new(&tempdir());
+    let newer = br#"{"format":2}"#.to_vec();
+    kf.test_vault().set_item(KEYS_ITEM_NAME, 7, newer.clone());
+    let refused = kf.store_genesis(
+        &genesis_with(0x12),
+        [0xAC; 16],
+        [0xBC; 16],
+        [0x01; 16],
+        [0xC2; 32],
+        None,
+    );
+    assert!(
+        matches!(refused, Err(KeystoreError::VaultConflict(_))),
+        "{refused:?}"
+    );
+    assert!(!kf.exists());
+    assert_eq!(kf.test_vault().item(KEYS_ITEM_NAME), Some((7, newer)));
+}
+
 /// `engram.recover` and `engram.enroll-complete` both install through
 /// `store_recovered`; its orphan handling matches enrollment's.
 #[test]

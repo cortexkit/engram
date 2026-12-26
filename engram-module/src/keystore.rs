@@ -883,11 +883,18 @@ impl KeystoreFile {
     ///
     /// The mutation guard is held from the existence check to the file
     /// commit, so a concurrent installer in this process finds the winner's
-    /// file and never touches its keys. A `keys` item with no state file is an
-    /// orphan, left by an enrollment that crashed before its file was
-    /// committed; it is deleted at the version `list` reports. The fresh
-    /// `keys` is put only after a `list` on the same session shows none, and is read back and
-    /// compared before the file makes the enrollment real.
+    /// file and never touches its keys.
+    ///
+    /// A `keys` item with no state file can be left by an enrollment that
+    /// crashed before its file was committed, but it can also belong to a setup
+    /// whose data folder was lost. Archive files may need those keys, and this
+    /// can be their only copy, so they go into the earlier keys before the item
+    /// is deleted. If they can't be read or kept, nothing is deleted and nothing
+    /// is enrolled.
+    ///
+    /// The fresh `keys` is put only after a `list` on the same session shows
+    /// none, and is read back and compared before the file makes the enrollment
+    /// real.
     pub(crate) fn install(&self, ks: &Keystore) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
         self.require_no_erasure()?;
@@ -904,8 +911,9 @@ impl KeystoreFile {
         let keys = ks.keys();
         let encoded = keys.encode();
         let mut session = self.custody.vault.open()?;
-        if let Some(orphan) = listed_keys(session.as_mut())? {
-            session.delete(KEYS_ITEM_NAME, Some(orphan))?;
+        if listed_keys(session.as_mut())?.is_some() {
+            let kept = earlier_keys::keep_stored(session.as_mut())?;
+            session.delete(KEYS_ITEM_NAME, Some(kept))?;
             if listed_keys(session.as_mut())?.is_some() {
                 return Err(KeystoreError::KeysUnavailable(
                     "the vault still lists the keys item it just deleted".into(),
