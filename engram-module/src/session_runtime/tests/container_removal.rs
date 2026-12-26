@@ -230,7 +230,14 @@ impl Rig {
                 && !name.contains(".db")
                 && !name.ends_with(".lease")
             {
-                std::fs::copy(entry.path(), path.join(name)).unwrap();
+                // A plain Windows copy can inherit the test runner's owner
+                // instead of the user who owns the enrollment file.
+                let destination = path.join(name);
+                let mut source = std::fs::File::open(entry.path()).unwrap();
+                let mut copy = engram_core::private_fs::create_file(&destination).unwrap();
+                std::io::copy(&mut source, &mut copy).unwrap();
+                drop(copy);
+                engram_core::private_fs::verify_private(&destination).unwrap();
             }
         }
         if let Some(store) = store {
@@ -246,9 +253,11 @@ impl Rig {
     pub(super) fn computer(&self, path: PathBuf, state: EngramState) -> Computer {
         state.settings.test_cloud_url(&self.proxy.url());
         let target = cloud::CloudTarget::new(self.proxy.url(), self.target.jwt.clone(), None);
-        target
-            .ensure_worker_token(&state.enrollment().unwrap())
-            .unwrap();
+        let enrollment = state
+            .enrollment_checked()
+            .unwrap_or_else(|(code, _)| panic!("fixture enrollment refused: {code}"))
+            .expect("fixture has no enrollment");
+        target.ensure_worker_token(&enrollment).unwrap();
         Computer {
             path,
             state,
