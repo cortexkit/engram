@@ -138,6 +138,15 @@ the account lives, it keeps those.
 | `operator_presence_unavailable` | Presence could not be established, the connection/deadline failed, the reply was malformed, or the daemon returned an unknown code. |
 | `operator_confirm_failed` | The daemon lacks `operator.confirm`, rejected the summary, or does not permit this module/caller route to request confirmation. |
 
+A yes counts only for the account that the question was about. If this computer
+left that account or joined another one while the question was open, the
+operation refuses with `account_changed`, and nothing was done.
+
+An operation asks nothing only if it is on Engram's list of those that don't have
+to. One that has neither a question nor a place on that list refuses with
+`internal_error`. `archive.delete` is on the list: only the trusted desktop app may
+call it, and there the person has to press and hold the button.
+
 These errors include `detail.daemonCode` with the daemon's refusal code (or
 a local diagnostic such as `unsupported_control_frame` for an older daemon).
 If the daemon supplies a reason, it is reported separately as `detail.reason`.

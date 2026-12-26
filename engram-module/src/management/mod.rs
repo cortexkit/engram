@@ -1135,6 +1135,7 @@ pub(crate) async fn run_management_op(
     let op = method.clone();
     let mut params = params;
     match tokio::task::spawn_blocking(move || {
+        approval.require_same_account(&state)?;
         secrets.lend(&mut params, |params| {
             if let Some(effect) = approval.recovery {
                 return state.recover_prepared(params, Some(effect));
