@@ -124,7 +124,12 @@ fn after_test_module(lines: &[&str], index: usize) -> Option<usize> {
         return None;
     }
     let next = lines.get(index + 1)?;
-    if !next.trim().starts_with("mod ") || !next.trim().ends_with('{') {
+    let declaration = next.trim();
+    // Other test modules can use the helpers of a `pub(crate)` one.
+    let module = declaration
+        .strip_prefix("pub(crate) ")
+        .unwrap_or(declaration);
+    if !module.starts_with("mod ") || !module.ends_with('{') {
         return None;
     }
     let indent = &next[..next.len() - next.trim_start().len()];
