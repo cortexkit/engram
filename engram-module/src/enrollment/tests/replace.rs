@@ -557,37 +557,73 @@ fn only_days_on_which_the_old_entry_was_found_quiet_count() {
     assert!(!roster.devices.contains_key(&key));
 }
 
+/// The conversation is one that this computer knows nothing about.
 #[test]
 fn a_computer_that_opens_conversations_under_the_old_entry_keeps_it() {
     let _slot = kdf();
+    // It is still on at the next look, or it was shut down in order long before.
+    for looks_after in [1, 20] {
+        let home = Household::new();
+        let device = home.b.load().device_pseudonym;
+        let copy = new_computer_from_the_files_of_b(&home);
+        let store = copy.state.store.as_ref().unwrap();
+        assert!(!store.session_has_local_state(CONVERSATION).unwrap());
+        let first = copy.load().old_entry_quiet().unwrap();
+        let was_there = |at: u64| {
+            home.cloud.state.lock().unwrap().contacts.insert(device, at);
+        };
+        // From before the copy looked for the first time.
+        was_there(first.since_ms);
+        quiet_days(&home, &copy, &first, 1..=2);
+        assert!(copy.load().old_entry().is_some());
+
+        was_there(first.since_ms + 2 * DAY_MS + 1);
+        let chain = home.chain();
+        quiet_days(&home, &copy, &first, 2 + looks_after..=2 * QUIET_DAYS);
+        assert_eq!(copy.load().old_entry(), None, "it isn't ours");
+        assert_eq!(home.chain(), chain, "nobody takes it off later");
+    }
+}
+
+/// Only an explicit null says that the entry has no lease.
+#[test]
+fn a_day_on_which_the_cloud_does_not_tell_the_last_contact_does_not_count() {
+    let _slot = kdf();
     let home = Household::new();
-    let device = home.b.load().device_pseudonym;
-    let copy = Home::new(Some(&home.cloud));
-    door_admit(&copy.state, CONVERSATION, 0, b"hello").unwrap();
-    copy.file().install(&home.b.load()).unwrap();
-    let copy = new_place_for(&home, copy);
+    let key = home.b.signer().verifying_key().to_bytes();
+    let copy = new_computer_from_the_files_of_b(&home);
     let first = copy.load().old_entry_quiet().unwrap();
-    let ttl = engram_core::cloud::session_lease::LEASE_TTL_MS;
-    let lease_ends = |at| {
-        let mut cloud = home.cloud.state.lock().unwrap();
-        cloud.holders.insert(CONVERSATION, (device, at));
-    };
-    // The lease of before the copy, one that was given back, and one renewed
-    // after the first look.
-    lease_ends(first.since_ms + ttl);
-    look_on(&home, &copy, &first, 1).unwrap();
-    assert_eq!(
-        copy.load().old_entry_quiet().unwrap().held,
-        Some(CONVERSATION)
-    );
-    lease_ends(0);
-    look_on(&home, &copy, &first, 2).unwrap();
-    assert!(copy.load().old_entry().is_some());
-    lease_ends(first.since_ms + 2 * DAY_MS + ttl);
+    quiet_days(&home, &copy, &first, 1..=QUIET_DAYS - 1);
     let chain = home.chain();
-    quiet_days(&home, &copy, &first, 3..=2 * QUIET_DAYS);
-    assert_eq!(copy.load().old_entry(), None, "it isn't ours");
-    assert_eq!(home.chain(), chain, "nobody takes it off later");
+    let noted = copy.load().old_entry_quiet();
+    let answers = |change| home.cloud.state.lock().unwrap().contact_reply = change;
+    let no_answer: [fn(&mut serde_json::Value); 6] = [
+        // An older Worker takes no notice of the question.
+        |reply| drop(reply.as_object_mut().unwrap().remove("contact")),
+        |reply| reply["contact"] = json!(null),
+        |reply| {
+            let contact = reply["contact"].as_object_mut().unwrap();
+            drop(contact.remove("renewed_at_ms"));
+        },
+        |reply| drop(reply["contact"].as_object_mut().unwrap().remove("now_ms")),
+        |reply| drop(reply["contact"].as_object_mut().unwrap().remove("device")),
+        |reply| reply["contact"]["device"] = json!("77".repeat(16)),
+    ];
+    for (which, change) in no_answer.into_iter().enumerate() {
+        answers(Some(change));
+        for day in [QUIET_DAYS, 2 * QUIET_DAYS] {
+            look_on(&home, &copy, &first, day).unwrap_err();
+            assert_eq!(copy.load().old_entry(), Some(key), "answer {which}");
+            assert_eq!(copy.load().old_entry_quiet(), noted, "answer {which}");
+        }
+    }
+    assert_eq!(home.chain(), chain);
+    answers(Some(|reply| {
+        assert!(reply["contact"]["renewed_at_ms"].is_null());
+    }));
+    look_on(&home, &copy, &first, QUIET_DAYS).unwrap();
+    assert_eq!(copy.load().old_entry(), None);
+    assert_eq!(home.chain().len(), chain.len() + 1);
 }
 
 /// The cloud lists a backup of `device`.
@@ -602,10 +638,7 @@ fn backed_up(home: &Household, device: [u8; 16], rank: u8) {
 /// A new computer that got the files of B, but not what is in its keychain. It
 /// says that it lost its keys, and the person lets it in.
 fn new_computer_from_the_files_of_b(home: &Household) -> Home {
-    new_place_for(home, home.copy_of_b())
-}
-
-fn new_place_for(home: &Household, copy: Home) -> Home {
+    let copy = home.copy_of_b();
     copy.file().lose_keys_for_test();
     let blobs = let_in(&home.a, &ask(&copy).unwrap());
     copy.state.enroll_join_complete(&blobs).unwrap();
@@ -692,7 +725,6 @@ fn without_an_answer_about_its_backups_the_old_entry_stays() {
         since_ms: 1_000,
         newest: None,
         days: None,
-        held: None,
     };
     b.file().note_quiet_entry(key, &older).unwrap();
     b.state.take_old_entry_off().unwrap_err();

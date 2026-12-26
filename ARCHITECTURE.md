@@ -954,11 +954,10 @@ route and no implemented server reconstruction from R2 mirrors. See
   replacement and on how many days the daily check found nobody. The days are
   those of the cloud's clock, and one on which this device didn't look or got no
   answer doesn't count. A newer backup, or a session lease that the old entry
-  renewed since, means that the entry belongs to somebody else and stays for good. The
-  lease is read from a conversation that this device knows and the old entry
-  holds. No route returns the lease of a device by its id, so a device that opens
-  only other conversations, or gave its lease back when it was shut down, shows
-  only by its backups. The reason
+  renewed or gave back since, means that the entry belongs to somebody else and
+  stays for good. The time of that contact comes with a read of the roster that asks
+  for it (`GET /roster?contact=<device id>`). A Worker that can't tell yet gives no
+  answer, so the entry stays until it can. The reason
   in that record says that the backup keys stay as they are, so no other
   computer rotates them. The new state file remembers the old entry until it is
   off the roster.

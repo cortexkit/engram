@@ -52,8 +52,10 @@ pub(crate) struct CloudState {
     pub generations: Option<Vec<Value>>,
     /// The cloud's clock, if it isn't the one of the test.
     pub now_ms: Option<u64>,
-    /// Who holds a conversation, and when the lease of that computer ends.
-    pub holders: BTreeMap<[u8; 16], ([u8; 16], u64)>,
+    /// When a computer last renewed its lease or gave it back.
+    pub contacts: BTreeMap<[u8; 16], u64>,
+    /// Changes what a read of the list says about the last contact.
+    pub contact_reply: Option<fn(&mut Value)>,
     device_names: BTreeMap<[u8; 16], DeviceNameRecord>,
 }
 
@@ -111,7 +113,8 @@ impl TestCloud {
             answer_all: None,
             generations: Some(Vec::new()),
             now_ms: None,
-            holders: BTreeMap::new(),
+            contacts: BTreeMap::new(),
+            contact_reply: None,
             device_names: BTreeMap::new(),
         }));
         Self::serve_device(state, joiner)
@@ -374,7 +377,7 @@ fn serve(
             state.answered("auth");
             json!({"token": format!("test.{claims}.test")})
         }
-        ("GET", "roster") => {
+        ("GET", path) if path == "roster" || path.starts_with("roster?") => {
             let mut reply = json!({
                 "head": crate::hex32(&roster.head),
                 "generation": 0,
@@ -382,6 +385,18 @@ fn serve(
             });
             if !state.device_names.is_empty() {
                 reply["names"] = json!(state.device_names.values().collect::<Vec<_>>());
+            }
+            if let Some(id) = path.strip_prefix("roster?contact=") {
+                let device = crate::hex_to_16(id).unwrap();
+                assert!(roster.devices.values().any(|listed| *listed == device));
+                reply["contact"] = json!({
+                    "device": id,
+                    "now_ms": state.now_ms.unwrap_or(now),
+                    "renewed_at_ms": state.contacts.get(&device),
+                });
+                if let Some(change) = state.contact_reply {
+                    change(&mut reply);
+                }
             }
             reply
         }
@@ -419,25 +434,6 @@ fn serve(
             Some(rows) => json!({"rows": rows, "next": null}),
             None => return reject(stream, 409, "backup_wipe_required"),
         },
-        ("POST", "session") => {
-            let id = |byte: u8| crate::hex16(&[byte; 16]);
-            let request: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(request["operation"], "v3.container_read");
-            let session = crate::hex_to_16(request["session_ref"].as_str().unwrap()).unwrap();
-            let now = state.now_ms.unwrap_or(now);
-            let container = state.holders.get(&session).map(|(holder, expires)| {
-                json!({
-                    "holder_device": crate::hex16(holder), "holder_term": 1,
-                    "holder_instance_id": id(1), "holder_lease_expires_at": expires,
-                    "holder_lease_unexpired": *expires > now, "released": false, "bind_gen": 1,
-                    "head": {"seq": 0, "token_object_id": null, "token_digest": null, "header_hash": null},
-                    "set_version": 0, "set": [], "closure_digest": id(0), "header_interval": [],
-                    "cumulative_archive_index": [], "last_cas_was_fold": false, "plane": 3,
-                    "handoff_to": null, "cut_id": null, "parked": false, "forked": false,
-                })
-            });
-            json!({"ok": "container_read", "now_do_ms": now, "container": container})
-        }
         // Record publication attempts but stop before the upload protocol:
         // the fixture tests admission, not a successful v3 commit.
         ("POST", "publish") => return reject(stream, 400, "not_served_by_fixture"),

@@ -482,8 +482,10 @@ impl EngramState {
         if let Some(device) = listed.filter(|_| old != own.to_bytes()) {
             let newest = newest_backup(&target, &ks, device)?;
             let noted = ks.old_entry_quiet();
-            let look = old_entry::look(store, &target, &ks, device, noted.as_ref())?;
-            match old_entry::judge(noted, newest, &look) {
+            let contact = target
+                .last_contact(&ks.account_id, &device)
+                .map_err(cloud_route_error)?;
+            match old_entry::judge(noted, newest, &contact) {
                 Verdict::InUse => {
                     tracing::info!(
                         "another computer uses this computer's earlier entry, so the entry stays \

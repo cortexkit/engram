@@ -45,9 +45,6 @@ pub(crate) struct QuietEntry {
     /// day, counted from 1970. Older versions didn't count.
     #[serde(default)]
     pub(crate) days: Option<(u32, u64)>,
-    /// A conversation that the entry held at the last look.
-    #[serde(default)]
-    pub(crate) held: Option<[u8; 16]>,
 }
 
 impl PersistedState {

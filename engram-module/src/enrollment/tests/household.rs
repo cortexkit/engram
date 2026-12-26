@@ -19,7 +19,7 @@ pub(crate) struct Home {
 }
 
 impl Home {
-    pub fn new(cloud: Option<&TestCloud>) -> Self {
+    fn new(cloud: Option<&TestCloud>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let (_, state) = ceremony_test_state_at(directory.path().to_owned());
         if let Some(cloud) = cloud {

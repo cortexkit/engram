@@ -434,6 +434,16 @@ signature does not authorize a `RecoveryReset` on this route. Send the reset
 to `POST /a/:id/recovery` with the account JWT, then use `/roster` with the
 bootstrap device's worker token to append a `RosterRekey`.
 
+`GET /a/:id/roster` with the same token returns `{devices, head, generation}` and
+`names` if there are any. With `?contact=<device id>`, 32 lowercase hex characters, it
+also has `contact: {device, now_ms, renewed_at_ms}`: the same id, the cloud's
+clock, and when that computer last renewed its session lease or gave it back.
+`renewed_at_ms` is `null` if it has no lease, because it never opened a
+conversation or the backups were wiped since. An id that isn't on the list, is
+spelled otherwise or comes twice refuses with `400 invalid_roster_query`. An
+older Worker ignores the question and answers without `contact`, which says
+nothing about the computer.
+
 `RecoveryRenew` changes only the recovery authority and the current copy
 locator. Its active roster signer names a different locator, the current key
 epoch (`wrapper_epoch`), and the BLAKE3 ciphertext hash (`new_wrapper_ct_hash`)
