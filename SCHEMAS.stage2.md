@@ -1296,7 +1296,8 @@ incoming content beside it. A file changed on both sides is a conflict. So is a
 file that differs from the incoming one and was last brought from another
 computer, even if nobody edited it here: the incoming one may be older. The
 computer it came from can still update it. `removedOnSource` lists only files
-last brought from this same computer. An existing copy is eligible for
+last brought from this same computer. `skipped` lists links, and on Windows also
+files whose name or folder name Windows can't hold; the rest is brought. An existing copy is eligible for
 replacement only if an earlier bring recorded it and its bytes are unchanged. If a crash
 completed a copy's rename but not its record, the next bring leaves that copy
 alone and may add another at the next suffix. Source removals never delete

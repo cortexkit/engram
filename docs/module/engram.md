@@ -156,7 +156,7 @@ Actions that change or expose your backups ask the person at the computer to con
 
 - Windows keeps no executable bit. A file is backed up as read-only or writable, and restored the same way.
 - Files that are reparse points, such as OneDrive placeholders, are skipped and not read. The backup report does not list them.
-- Names Windows can't hold, such as reserved device names, names ending in a dot or space, or names with `<>:"|?*`, are skipped at backup and reported. A backup from another system that holds such a name can't be restored on Windows. Restore the other parts with a path filter.
+- Names Windows can't hold, such as reserved device names, names ending in a dot or space, or names with `<>:"|?*`, are skipped at backup and reported. A backup from another system that holds such a name can't be restored on Windows. Restore the other parts with a path filter. When you bring a project's files over from another computer, such files are left out and listed, and the rest arrives.
 - Links are restored as placeholder files, not real links.
 - Restores to network drives, shared folders or `subst` drives are refused.
 - Restores under paths longer than about 248 characters fail.

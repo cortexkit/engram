@@ -189,10 +189,15 @@ fn invalid_entry(message: impl std::fmt::Display) -> Error {
     )
 }
 
+/// The rule for paths in every backup, whichever system made it.
 fn safe(path: &str) -> bool {
-    restore::validate_restore_path(path)
-        && !path.contains('\0')
-        && (!cfg!(windows) || path.split('/').all(windows_component_ok))
+    restore::validate_restore_path(path) && !path.contains('\0')
+}
+
+/// Whether this system can hold a file with this path. macOS and Linux back up
+/// names that Windows reserves or changes, such as `aux.c` or `notes: plan.md`.
+fn fits_here(path: &str) -> bool {
+    !cfg!(windows) || path.split('/').all(windows_component_ok)
 }
 
 fn project_items(entries: Vec<Entry>) -> Result<BTreeMap<String, Item>, Error> {
@@ -430,7 +435,7 @@ pub(super) fn run(
         if bring {
             source.check_pin(record.generation)?;
         }
-        if item.kind != ItemKind::File {
+        if item.kind != ItemKind::File || !fits_here(path) {
             report.push("skipped", path, None);
             continue;
         }
@@ -1067,6 +1072,37 @@ mod tests {
         assert!(fs::metadata(&a).unwrap().permissions().readonly());
         #[cfg(windows)]
         mark(false);
+    }
+
+    /// macOS and Linux allow these names. Where the system can't hold one, the
+    /// rest of the project still arrives.
+    #[test]
+    fn project_files_skips_only_the_names_this_system_cannot_hold() {
+        let f = Fixture::new();
+        let paths = ["aux/inside.txt", "notes: plan.md", "ok.txt", "sub/aux.c"];
+        let files = paths.map(|path| (path, "x"));
+        let (brought, skipped) = if cfg!(windows) {
+            (
+                json!(["ok.txt"]),
+                json!(["aux/inside.txt", "notes: plan.md", "sub/aux.c"]),
+            )
+        } else {
+            (json!(paths), json!([]))
+        };
+        for bring in [false, true] {
+            let report = f.merge(&files, bring, None, json!({})).unwrap();
+            assert_eq!(report["newFiles"], brought, "{report}");
+            assert_eq!(report["skipped"], skipped, "{report}");
+        }
+        assert_eq!(f.get("ok.txt"), "x");
+
+        // No backup holds a path like this one, so it is still damage.
+        for outside in ["../outside.txt", "sub/../../outside.txt"] {
+            let error = f
+                .merge(&[("ok.txt", "x"), (outside, "x")], true, None, json!({}))
+                .unwrap_err();
+            assert_eq!(error.0, "object_corrupt", "{outside}");
+        }
     }
 
     /// Another program has the file open and lets nobody replace it.
