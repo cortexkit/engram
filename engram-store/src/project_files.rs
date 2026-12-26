@@ -250,6 +250,9 @@ impl EngramStore {
     }
 
     /// Omitted cursor opens at the current head; an explicit cursor can replay.
+    /// A cursor beyond the head comes from a database that has been replaced by
+    /// an earlier copy since. The numbers up to it are given out again, so the
+    /// reader has missed events and goes on from the head.
     pub fn project_file_events(
         &self,
         after: Option<u64>,
@@ -261,6 +264,7 @@ impl EngramStore {
                 "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='project_file_log'), 0)",
                 [], |row| get_unsigned(row, 0),
             )?;
+            let is_ahead = after.is_some_and(|after| after > head);
             let after = after.unwrap_or(head).min(head);
             let oldest = conn.query_row(
                 "SELECT MIN(seq) FROM project_file_log WHERE at_ms >= ?1",
@@ -274,7 +278,7 @@ impl EngramStore {
                 event["seq"] = json!(get_unsigned::<u64>(row, 0)?);
                 Ok(event)
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(ProjectFileEvents { head, gap: after.saturating_add(1) < oldest, rows })
+            Ok(ProjectFileEvents { head, gap: is_ahead || after.saturating_add(1) < oldest, rows })
         })
     }
 }
@@ -401,6 +405,11 @@ mod tests {
             .project_file_events(Some(1001), 2 * LOG_AGE_MS + 1)
             .unwrap();
         assert!(expired.gap && expired.rows.is_empty());
+        let events = |after| store.project_file_events(Some(after), LOG_AGE_MS).unwrap();
+        assert!(!events(1002).gap);
+        let ahead = events(1003);
+        assert!(ahead.gap && ahead.rows.is_empty());
+        assert_eq!(ahead.head, 1002);
 
         store
             .adopt_backup_wipe(account, b"signed-wipe", "{}", true, &[])

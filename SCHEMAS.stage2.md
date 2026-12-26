@@ -1360,7 +1360,10 @@ events after it; omitting it starts at the current head. Each completed bring
 emits `{seq, projectId, targetRoot, generation, from: {computer, machine, name},
 conflicts, newFiles, updated, at}` with counts but no per-file paths. `seq`
 increases on this computer; keep up to 1,000 events no older than 30 days.
-`gap: true` means some events after the supplied cursor are no longer retained.
+`gap: true` means that events after the supplied cursor are missing: they are no
+longer kept, or the cursor is beyond the newest event because this computer's
+database was replaced by an earlier copy. The numbers can then be lower than the
+supplied cursor, so go on from the `seq` of the next event.
 
 ### Changing the quota
 
