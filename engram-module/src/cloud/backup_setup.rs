@@ -11,7 +11,7 @@ pub(crate) enum WriteVerdict {
     Written,
     AlreadyExists,
     Unanswered,
-    /// Unanswered because of this computer's proxy.
+    /// Unanswered because of this computer's proxy or clock.
     NotPastProxy(LocalFault),
     ExpiredOrInvalid,
     NeedsCredit,

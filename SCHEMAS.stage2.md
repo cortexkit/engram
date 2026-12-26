@@ -212,7 +212,7 @@ archive files of the old account still open here.
 `cancelled` or `interrupted`. `failed` can carry `update_required`,
 `account_not_active`, `old_backup_cleanup`, `vault_unavailable`,
 `cloud_unavailable`, `cloud_proxy_unreachable`, `cloud_proxy_refused`,
-`cloud_proxy_sign_in`, `clock_wrong` (see
+`cloud_proxy_sign_in`, `clock_wrong`, `cloud_certificate_date` (see
 [Refusal and health codes](#refusal-and-health-codes)) or `internal`. `old_backup_cleanup` means the account's
 backup was deleted a short time ago and the cloud still removes it. Trying again
 after `cleanupUntilMs` (Unix milliseconds) usually works; `cleanupUntilMs` is
@@ -262,7 +262,7 @@ every five seconds. While it is `setting_up`, setup may carry the reason it is
 waiting: `computer_away` for the other computer, `vault_unavailable` for this
 computer's vault, for example because it is locked, `cloud_proxy_unreachable`,
 `cloud_proxy_refused` or `cloud_proxy_sign_in` for the proxy in this computer's
-network settings and `clock_wrong` for its clock (as in `failed` when backup is
+network settings, `clock_wrong` or `cloud_certificate_date` for its clock (as in `failed` when backup is
 turned on), or `asked_too_often`,
 because the other computer takes only three requests per hour that nobody
 allows. The proxy can be in the way before the other computer is asked, if an old
@@ -1551,6 +1551,7 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `cloud_config_invalid`, `publish_cloud_not_configured`, `cloud_read_error` | Invalid cloud settings, absent Worker configuration, or failed usage/generation reads. Overview reports cloud configuration problems as a failing value. An unreadable keystore also yields a failing overview; usage then returns `{}`. Missing peer summaries do not by themselves refuse `backup.computers`. |
 | `cloud_proxy_unreachable`, `cloud_proxy_refused`, `cloud_proxy_sign_in` | The proxy in this computer's network settings doesn't answer, doesn't connect to the backup service, or wants a sign-in. They take the place of any code that says no more than that the cloud can't be reached, such as `cloud_unreachable`, `cloud_read_error` or `publish_upload_transient`, in refusals, job refusals, history and overview, and of `cloud_unavailable` as the reason of a failed setup. They pass when the network changes, and everything is retried as for an unreachable cloud. |
 | `clock_wrong` | This computer's clock is minutes or more ahead of the cloud's or behind it, so the cloud refuses to sign it in. It takes the place of the same codes as the proxy codes do, and of `gateway_refused`. It passes when the clock is set, and everything is retried as for an unreachable cloud. |
+| `cloud_certificate_date` | By this computer's clock, the certificate of the backup service has expired or isn't valid yet. As a rule the clock is off by months, because a smaller error leads to `clock_wrong`. It takes the place of the same codes and is retried in the same way. Every other certificate that can't be verified stays `cloud_certificate_unverified`. |
 | `not_found`, `objects_unavailable`, `object_corrupt`, `browse_signer_unverified` | Browse could not find a restorable generation, fetch a needed object, validate the index, or verify its signer, respectively. Key and keystore failures keep their existing classifications. |
 | `browse_path_not_found`, `browse_not_directory` | Browse could not resolve an entry/directory path (including a path to a file), or was asked for children of a database entry. |
 | `request_key_reused` | Same operation and key, different parameters. |
@@ -1590,7 +1591,8 @@ was removed from the account), `key_change_owed`, `capture_halted`, `paused`,
 `backup_health_degraded`. Publish and capture failures can instead retain
 their classified codes, such as `publish_storage_ceiling_exceeded`,
 `publish_cloud_unreachable`, `cloud_proxy_unreachable`, `cloud_proxy_refused`,
-`cloud_proxy_sign_in`, `clock_wrong`, `publish_cloud_publish_terminal`,
+`cloud_proxy_sign_in`, `clock_wrong`, `cloud_certificate_date`,
+`publish_cloud_publish_terminal`,
 `stale_publication_base`, or `capture_failed`. With `keys_out_of_date`, `setup`
 stays `on` and there is nothing to press: the computer gets the changed keys from
 another one by itself, and the sentence names the computer to turn on or to

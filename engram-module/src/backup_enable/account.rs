@@ -28,7 +28,8 @@ pub(super) struct Client {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Error {
     Unavailable,
-    /// The account service can't be reached because of this computer's proxy.
+    /// The account service can't be reached because of this computer's proxy or
+    /// clock.
     Proxy(LocalFault),
     InvalidReply,
     Refused {

@@ -52,7 +52,8 @@ fn proxy_for(url: &reqwest::Url) -> Option<proxy::Proxy> {
 }
 
 /// What on this computer kept a request from the cloud's service: its proxy, or its
-/// clock, by which every signed sign-in is refused as too old or too new.
+/// clock, by which every signed sign-in is refused as too old or too new, and with a
+/// clock that is off by months the server's certificate as well.
 ///
 /// The retries and the schedule treat it like any other unreachable cloud, because
 /// it passes by itself when somebody changes the network or sets the clock. So it
@@ -66,17 +67,27 @@ pub(crate) enum LocalFault {
     SignIn,
     /// Only after the cloud's answer proved it.
     Clock,
+    /// By this computer's clock the server's certificate has expired or isn't valid
+    /// yet. The clock is the likely reason, but the certificate itself can be too old.
+    CertificateDate,
 }
 
 impl LocalFault {
-    const ALL: [Self; 4] = [Self::Unreachable, Self::Refused, Self::SignIn, Self::Clock];
+    const ALL: [Self; 5] = [
+        Self::Unreachable,
+        Self::Refused,
+        Self::SignIn,
+        Self::Clock,
+        Self::CertificateDate,
+    ];
 
-    /// The proxy's fault in a failed request, if it was the proxy's.
+    /// The fault behind a request that failed without an answer from the server.
     pub(crate) fn of(error: &(dyn Error + 'static)) -> Option<Self> {
         match cortexkit_tls::fault(error) {
             Fault::ProxyUnreachable => Some(Self::Unreachable),
             Fault::ProxyRefused => Some(Self::Refused),
             Fault::ProxyWantsSignIn => Some(Self::SignIn),
+            Fault::Expired => Some(Self::CertificateDate),
             _ => None,
         }
     }
@@ -87,6 +98,7 @@ impl LocalFault {
             Self::Refused => "cloud_proxy_refused",
             Self::SignIn => "cloud_proxy_sign_in",
             Self::Clock => "clock_wrong",
+            Self::CertificateDate => "cloud_certificate_date",
         }
     }
 
@@ -107,6 +119,10 @@ impl LocalFault {
                 "This computer's clock is wrong, so Backup and Restore can't use the cloud. Turn on \
                  automatic date and time."
             }
+            Self::CertificateDate => {
+                "This computer's clock may be wrong. By its date, the certificate of the backup \
+                 service isn't valid. Turn on automatic date and time."
+            }
         }
     }
 
@@ -126,10 +142,19 @@ impl LocalFault {
             .find(|fault| detail.contains(&format!("[{}]", fault.code())))
     }
 
-    /// Log which proxy it was. Its address has neither the name nor the password.
+    /// Log what a failed request ran into. The address of a proxy has neither the name
+    /// nor the password.
     pub(crate) fn log(self, target: Option<&reqwest::Url>) {
         static LIMIT: engram_store::LogLimit = engram_store::LogLimit::new();
-        if LIMIT.allow() {
+        if !LIMIT.allow() {
+            return;
+        }
+        if self == Self::CertificateDate {
+            tracing::warn!(
+                code = self.code(),
+                "the server's certificate isn't valid by the date of this computer's clock"
+            );
+        } else {
             let proxy = target.and_then(proxy_for);
             tracing::warn!(
                 code = self.code(),
