@@ -135,11 +135,17 @@ impl EngramState {
     pub(crate) fn adopt_newest_backup(&self) {
         match self.try_adopt_newest_backup() {
             Ok(None) => {}
-            Ok(Some(generation)) => tracing::info!(
-                generation_ref = generation,
-                "the local database was older than this computer's newest uploaded backup; going \
-                on from that backup"
-            ),
+            Ok(Some(generation)) => {
+                // As long as the database didn't know this backup, a run may have
+                // stopped at it as if another computer had made it. If there really
+                // is another computer, the next backup finds that out again.
+                self.newest_backup_is_known();
+                tracing::info!(
+                    generation_ref = generation,
+                    "the local database was older than this computer's newest uploaded backup; \
+                    going on from that backup"
+                );
+            }
             Err(detail) => tracing::warn!(
                 detail = %detail,
                 "the note of the newest uploaded backup could not be used; going on with the \

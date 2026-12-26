@@ -85,10 +85,12 @@ impl Computer {
     /// An older program starts on the database that was put back. It ignores the
     /// file `newest-backup.json`, and deletes every staging folder that its database
     /// doesn't know.
-    fn run_an_older_program(&self) {
+    fn run_an_older_program(&self) -> EngramState {
         assert!(self.running.is_none());
         let (_, state) = ceremony_test_state_at(self.data_dir());
+        state.settings.test_cloud_url(&self.worker.base_url());
         state.reclaim_unindexed_staging();
+        state
     }
 
     fn write_alpha(&self, text: &str) {
@@ -229,7 +231,7 @@ fn a_backup_takes_over_from_an_uploaded_one_whose_folder_an_older_program_delete
 
     computer.stop();
     computer.replace_database(&earlier);
-    computer.run_an_older_program();
+    drop(computer.run_an_older_program());
     assert!(!folder.exists());
     std::fs::remove_dir_all(computer.data_dir().join(PAGE_MAP_CACHE_DIR)).unwrap();
     computer.start();
@@ -291,6 +293,53 @@ fn a_backup_takes_over_from_an_uploaded_one_whose_folder_an_older_program_delete
         )
         .unwrap();
     assert_eq!(changed, 1);
+}
+
+/// Otherwise the backup page would offer this computer a new entry in the account
+/// until the next nightly backup, and a person who accepts loses the backups that wait
+/// for their upload, for nothing.
+#[test]
+fn what_an_older_program_took_for_another_computer_is_forgotten_with_the_note() {
+    use crate::enrollment::replace::FellOut;
+    let _guards = serial();
+    let Some(mut computer) = Computer::new(0xda) else {
+        return;
+    };
+    computer.back_up();
+    computer.stop();
+    let earlier = computer.database();
+    computer.start();
+    computer.write_alpha("second");
+    let newest = computer.back_up();
+
+    computer.stop();
+    computer.replace_database(&earlier);
+    let older = computer.run_an_older_program();
+    let (code, _) = older.backup_run_management(&computer.params).unwrap_err();
+    assert!(code.ends_with(engram_store::COPIED_COMPUTER_CODE), "{code}");
+    // An upload of a waiting backup is refused for the same reason.
+    older
+        .store
+        .as_ref()
+        .unwrap()
+        .put_last_publish_failure(&engram_store::LastPublishFailureRow {
+            generation_seq: 2,
+            code: "publish_cloud_equivocation_detected".into(),
+            at: 1_790_000_000,
+            used_bytes: None,
+            quota_bytes: None,
+        })
+        .unwrap();
+    assert_eq!(older.fell_out(), Some(FellOut::Copied));
+    drop(older);
+
+    computer.start();
+    computer.state().refresh_health_cache();
+    assert_eq!(
+        computer.store().newest_published_generation().unwrap(),
+        Some(newest)
+    );
+    assert_eq!(computer.state().fell_out(), None);
 }
 
 /// The copy of a disk has the note, too. It names nothing that the other
