@@ -657,16 +657,20 @@ fn source_mode(source_db: &Path) -> Result<u16, DbCaptureError> {
 /// retries every 50ms when busy/locked, bounded by `max_wall`.
 ///
 /// A database that its module closed is copied from the file alone and refused
-/// if the module opens it meanwhile (see [`closed`]).
+/// if the module opens it meanwhile (see [`closed`]). One that lost its `-wal`
+/// without being closed is refused, too.
 fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), DbCaptureError> {
     let closed = ClosedDatabase::find(source_db)?;
     let src = match &closed {
         Some(closed) => closed.open()?,
-        None => Connection::open_with_flags(
-            source_db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| DbCaptureError::Open(format!("open source read-only: {e}")))?,
+        None => {
+            require_wal_companion(source_db).map_err(DbCaptureError::Open)?;
+            Connection::open_with_flags(
+                source_db,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| DbCaptureError::Open(format!("open source read-only: {e}")))?
+        }
     };
     src.busy_timeout(Duration::ZERO)
         .map_err(|e| DbCaptureError::Open(format!("disable source busy timeout: {e}")))?;
@@ -867,17 +871,8 @@ fn sqlite_uri(path: &Path, query: &str) -> Result<String, DbCaptureError> {
 /// Open with URI processing and `mode=ro`. The open flags are intentionally
 /// read-write-capable so the URI guard is the property that makes every SQLite
 /// write surface, including the writable dbpage vtab, engine-enforced read-only.
-///
-/// A WAL database without its `-wal` is refused before opening: SQLite would
-/// read it at its last checkpoint without an error, and create the companion.
 fn open_page_source(path: &Path) -> Result<Connection, DbCaptureError> {
-    if header_declares_wal(path) && !wal_companion_present(path) {
-        return Err(DbCaptureError::PageSweep(format!(
-            "{}: the -wal companion is absent, so this database would be read at its last \
-             checkpoint and silently omit every commit after it",
-            path.display()
-        )));
-    }
+    require_wal_companion(path).map_err(DbCaptureError::PageSweep)?;
     Connection::open_with_flags(
         sqlite_read_only_uri(path)?,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -923,6 +918,20 @@ fn header_declares_wal(path: &Path) -> bool {
     let mut header = [0u8; 19];
     use std::io::Read;
     file.read_exact(&mut header).is_ok() && header[18] == 2
+}
+
+/// Refuse a WAL database without its `-wal`, once it is clear that its module
+/// didn't close it. This has to happen before opening it: SQLite would read it at its last
+/// checkpoint without an error, and create the companion.
+fn require_wal_companion(path: &Path) -> Result<(), String> {
+    if header_declares_wal(path) && !wal_companion_present(path) {
+        return Err(format!(
+            "{}: the -wal companion is absent, so this database would be read at its last \
+             checkpoint and silently omit every commit after it",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// True when the `-wal` companion of a WAL database is present.

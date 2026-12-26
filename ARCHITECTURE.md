@@ -216,9 +216,10 @@ capture-hold call, `capture_hold.rs`).
 - *WholeDb*: SQLite online-backup snapshot into private staging, integrity
   check, then CDC. The plaintext snapshot is deleted before return.
 - *PageDb*: reads pages through the SQLite pager (`sqlite_dbpage`, enabled in
-  `.cargo/config.toml`) on a `mode=ro` connection of a WAL database, and
-  refuses when only the `-wal` companion is missing. If the module closed the
-  database, neither companion exists and the file is complete: both database
+  `.cargo/config.toml`) on a `mode=ro` connection of a WAL database. Both
+  database mechanisms refuse a WAL database when only the `-wal` companion is
+  missing, because its newest commits are missing with it. If the module closed the
+  database, neither companion exists and the file is complete: both
   mechanisms then read it `immutable` and refuse it if the module opened it
   meanwhile (`capture_db/closed.rs`). Changed pages are packed into
   encrypted slabs. A page map (a `Base`, or a `Patch` chained by `prev`/`seq`)
