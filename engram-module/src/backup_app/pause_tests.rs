@@ -87,7 +87,7 @@ impl Fixture {
     }
 
     fn overview(&self) -> Value {
-        self.state.overview(&json!({}), false, None).unwrap().1
+        self.state.overview(&json!({}), None, None).unwrap().1
     }
 
     fn press(&self, runtime: &tokio::runtime::Runtime, method: &str, params: Value) -> Value {
