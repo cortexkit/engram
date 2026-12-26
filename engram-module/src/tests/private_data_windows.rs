@@ -135,7 +135,9 @@ fn security_descriptor_bytes(path: &Path) -> Vec<u8> {
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        "[Convert]::ToBase64String((Get-Acl -LiteralPath $env:ENGRAM_ACL_PATH).GetSecurityDescriptorBinaryForm())",
+        // Windows PowerShell can read the directory directly through .NET,
+        // without loading the Get-Acl module in the isolated test environment.
+        "[Convert]::ToBase64String([IO.Directory]::GetAccessControl($env:ENGRAM_ACL_PATH).GetSecurityDescriptorBinaryForm())",
     ]);
     keep_windows_runtime_environment(&mut program);
     let output = program.env("ENGRAM_ACL_PATH", path).output().unwrap();
