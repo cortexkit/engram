@@ -375,11 +375,15 @@ impl EngramStore {
     ) -> Result<Option<BackupPause>, EngramStoreError> {
         let now = sql_u64(now_ms)?;
         let latest = now.saturating_add(MAX_BACKUP_PAUSE_MS as i64);
+        // A backwards clock correction can leave a timed pause's start in the
+        // future. A timed pause holds while its end is within 30 days of now and
+        // after its start; only remaining time is capped at 30 days, not total
+        // length, because extending a pause keeps its original start.
         let read = |conn: &Connection| {
             conn.query_row(
                 "SELECT started_at_ms, until_at_ms FROM backup_pause
                  WHERE account_id=?1 AND (until_at_ms IS NULL OR
-                    (started_at_ms<=?2 AND until_at_ms>?2 AND until_at_ms<=?3))",
+                    (until_at_ms>?2 AND until_at_ms<=?3 AND until_at_ms>started_at_ms))",
                 params![account_id, now, latest],
                 |row| {
                     Ok(BackupPause {
@@ -391,7 +395,9 @@ impl EngramStore {
             .optional()
         };
         let pause = self.inner.with_conn(read)?;
-        let Some(future) = pause.filter(|pause| pause.started_at_ms > now_ms) else {
+        let Some(future) =
+            pause.filter(|pause| pause.until_at_ms.is_none() && pause.started_at_ms > now_ms)
+        else {
             return Ok(pause);
         };
         // An open-ended pause is still intentional. Start counting its age
@@ -726,7 +732,7 @@ impl BackupAppWrite<'_> {
         let now = sql_u64(now_ms)?;
         Ok(self.conn.execute(
             "DELETE FROM backup_pause WHERE account_id=?1 AND until_at_ms IS NOT NULL
-             AND (until_at_ms<=?2 OR started_at_ms>?2 OR until_at_ms>?3)",
+             AND (until_at_ms<=?2 OR until_at_ms>?3 OR until_at_ms<=started_at_ms)",
             params![
                 self.account_id,
                 now,

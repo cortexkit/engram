@@ -155,6 +155,119 @@ async fn pause_and_resume_are_routine_and_replaying_pause_does_not_reapply_it() 
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[tokio::test]
+async fn scheduler_keeps_future_start_and_extended_pauses_until_their_end() {
+    let _kdf = kdf();
+    let (path, state, source, descriptor) = backup_test_fixture();
+    let account = state.enrollment().unwrap().account_id;
+    let state = Arc::new(state);
+    let store = state.store.as_ref().unwrap();
+    // Capture admission runs on its own thread and reads the real clock, so
+    // seed relative to real now rather than the thread-local test clock.
+    let now = super::now_ms();
+    let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    let stored_rows = || {
+        db.query_row(
+            "SELECT count(*) FROM backup_pause WHERE account_id=?1",
+            rusqlite::params![account],
+            |row| row.get::<_, i64>(0).map(|count| count as u64),
+        )
+        .unwrap()
+    };
+    // Writes go through put_pause without clearing beforehand, so extensions
+    // and conversions rely on put_pause keeping the earlier start.
+    let put = |started_at_ms: u64, until_at_ms: Option<u64>| {
+        store
+            .with_backup_app_write(account, |write| {
+                write.put_pause(BackupPause {
+                    started_at_ms,
+                    until_at_ms,
+                })
+            })
+            .unwrap();
+    };
+
+    // A backwards clock step left this timed pause starting after now.
+    put(now + 10 * 60_000, Some(now + 2 * HOURLY_MS));
+    assert!(pause::scheduled_is_paused(&state, store, account, now).unwrap());
+    capture_scheduler_tick(Arc::clone(&state), &due_capture_inputs(), {
+        let descriptor = descriptor.clone();
+        let source = source.clone();
+        move |_| {
+            json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            })
+        }
+    })
+    .await;
+    assert!(
+        store.generation_with_trigger(1).unwrap().is_none(),
+        "scheduler captured during a valid future-start pause"
+    );
+    assert_eq!(stored_rows(), 1);
+    assert!(!pause::scheduled_is_paused(&state, store, account, now + 2 * HOURLY_MS).unwrap());
+    assert_eq!(stored_rows(), 0, "scheduler removed the expired pause");
+
+    // Day-20 extension for 20 more days: 40-day total length, 20 days left.
+    let extended = BackupPause {
+        started_at_ms: now - 20 * DAY,
+        until_at_ms: Some(now + 20 * DAY),
+    };
+    put(now - 20 * DAY, Some(now + 5 * DAY));
+    put(now, Some(now + 20 * DAY));
+    assert_eq!(store.backup_pause(account, now).unwrap(), Some(extended));
+    assert!(pause::scheduled_is_paused(&state, store, account, now).unwrap());
+    assert_eq!(stored_rows(), 1, "extension must survive the scheduler");
+    assert!(!pause::scheduled_is_paused(&state, store, account, now + 20 * DAY).unwrap());
+    assert_eq!(stored_rows(), 0, "scheduler removed the ended extension");
+
+    // Indefinite-to-timed transition of a 40-day-old pause for 20 more days.
+    let converted = BackupPause {
+        started_at_ms: now - 40 * DAY,
+        until_at_ms: Some(now + 20 * DAY),
+    };
+    put(now - 40 * DAY, None);
+    put(now, Some(now + 20 * DAY));
+    assert_eq!(store.backup_pause(account, now).unwrap(), Some(converted));
+    assert!(pause::scheduled_is_paused(&state, store, account, now).unwrap());
+    assert_eq!(
+        stored_rows(),
+        1,
+        "converted pause must survive the scheduler"
+    );
+    assert!(!pause::scheduled_is_paused(&state, store, account, now + 20 * DAY).unwrap());
+    assert_eq!(
+        stored_rows(),
+        0,
+        "scheduler removed the ended converted pause"
+    );
+
+    // Negative control: an invalid pause does not hold the scheduler and is
+    // deleted, and the next due tick captures a generation.
+    put(now, Some(now + 30 * DAY + 1));
+    assert!(!pause::scheduled_is_paused(&state, store, account, now).unwrap());
+    assert_eq!(stored_rows(), 0, "scheduler removed the invalid pause");
+    capture_scheduler_tick(Arc::clone(&state), &due_capture_inputs(), {
+        let descriptor = descriptor.clone();
+        let source = source.clone();
+        move |_| {
+            json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            })
+        }
+    })
+    .await;
+    assert!(store.generation_with_trigger(1).unwrap().is_some());
+
+    drop(db);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn pause_health_ages_and_expiration_restores_the_schedule() {
     let _kdf = kdf();
