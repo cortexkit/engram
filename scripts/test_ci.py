@@ -53,7 +53,7 @@ class CiTests(unittest.TestCase):
         self.assertIn('"$SUITE" full', json.dumps(full).replace('\\"', '"'))
 
     def test_matrix_has_every_part_once_for_each_split_suite(self):
-        for filename in ("ci.yml", "macos-15.yml"):
+        for filename in ("ci.yml", "macos-15.yml", "windows.yml"):
             rows = workflow(filename)["jobs"]["tests"]["strategy"]["matrix"]["include"]
             for suite in {row["suite"] for row in rows}:
                 with self.subTest(filename=filename, suite=suite):
@@ -73,6 +73,41 @@ class CiTests(unittest.TestCase):
         self.assertEqual(job["runs-on"], "macos-15")
         self.assertEqual({row["suite"] for row in job["strategy"]["matrix"]["include"]},
                          {"core", "store", "module-unit", "module-it"})
+
+    def test_windows_uses_same_run_worker_and_requires_native_runtime(self):
+        windows = workflow("windows.yml")
+        events = windows.get(True, windows.get("on"))
+        self.assertEqual(set(events), {"schedule", "workflow_dispatch", "push"})
+        self.assertEqual(events["push"]["branches"], ["train/windows-*"])
+        self.assertEqual(windows["permissions"], {"contents": "read"})
+        self.assertEqual(windows["env"]["ENGRAM_ALLOW_WORKER_RUNTIME_SKIP"], "0")
+        jobs = windows["jobs"]
+        self.assertEqual(jobs["worker"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(jobs["tests"]["runs-on"], "windows-latest")
+        self.assertEqual(jobs["tests"]["needs"], "worker")
+        rows = jobs["tests"]["strategy"]["matrix"]["include"]
+        self.assertEqual({row["suite"] for row in rows},
+                         {"core", "store", "module-unit", "module-it", "module-targets"})
+        for job in jobs.values():
+            checkout, setup = job["steps"][:2]
+            self.assertEqual(checkout["uses"], "actions/checkout@v7")
+            self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+            self.assertFalse(checkout["with"]["persist-credentials"])
+            self.assertEqual(setup["uses"], "./engram/.github/actions/setup-ci")
+            self.assertEqual(setup["with"]["runtime"], "true")
+        tools, prepare, upload = jobs["worker"]["steps"][2:]
+        self.assertEqual(tools["uses"], "./engram/.github/actions/setup-worker-tools")
+        self.assertIn("mktemp -d", prepare["run"])
+        self.assertIn("ci-tests.sh worker-prep", prepare["run"])
+        self.assertIn("ci-windows-worker.py stage", prepare["run"])
+        self.assertEqual(upload["with"]["path"], "${{ runner.temp }}/engram-worker-upload/")
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+        download, restore, run = jobs["tests"]["steps"][-3:]
+        self.assertEqual(download["uses"], "actions/download-artifact@v4")
+        self.assertEqual(download["with"]["name"], "${{ needs.worker.outputs.artifact }}")
+        self.assertNotIn("run-id", download["with"])
+        self.assertIn("ci-windows-worker.py restore", restore["run"])
+        self.assertIn('"$SUITE" windows-full', run["run"])
 
     def test_every_build_job_has_rust_cache_and_runtime_has_npm_cache(self):
         for filename in ("ci.yml", "full-tests.yml"):
@@ -186,6 +221,84 @@ if "--exact" in args:
                                     env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("didn't run", result.stderr)
+
+
+class WindowsWorkerArtifactTests(unittest.TestCase):
+    commit = "1" * 40
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.built = self.root / "build-cache"
+        self.artifact = self.root / "artifact"
+        self.cache = self.root / "native-cache"
+        self.ready = self.built / "ready"
+        self.modules = {
+            "worker/shim.mjs": b"import '../index.js';",
+            "index.js": b"import './index_bg.wasm';",
+            "index_bg.wasm": b"\x00asm\x01\x00\x00\x00",
+        }
+        for name, content in self.modules.items():
+            path = self.ready / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        (self.ready / ".dev.vars").write_text("not a portable module\n")
+        (self.ready / "package.json").write_text("{}\n")
+        (self.built / "pending").mkdir()
+        (self.built / "pending/old.wasm").write_bytes(b"not this build")
+
+    def transfer(self, operation, commit=None, error=None):
+        source, destination = {
+            "stage": (self.built, self.artifact), "restore": (self.artifact, self.cache),
+        }[operation]
+        result = subprocess.run([sys.executable, str(ROOT / "scripts/ci-windows-worker.py"),
+                                 operation, str(source), str(destination), commit or self.commit],
+                                capture_output=True, text=True, timeout=30)
+        if error is None:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(error, result.stderr)
+
+    def test_only_completed_portable_modules_round_trip_into_ready(self):
+        self.transfer("stage")
+        self.assertEqual({entry.name for entry in self.artifact.iterdir()}, {"ready", "manifest.json"})
+        self.transfer("restore")
+        restored = self.cache / "ready"
+        files = {path.relative_to(restored).as_posix(): path.read_bytes()
+                 for path in restored.rglob("*") if path.is_file()}
+        self.assertEqual(files, self.modules)
+        self.transfer("restore", error="File exists")
+
+    def test_commit_and_checksums_are_required_before_cache_is_created(self):
+        self.transfer("stage")
+        self.transfer("restore", commit="2" * 40, error="commit does not match")
+        wasm = self.artifact / "ready/index_bg.wasm"
+        wasm.write_bytes(b"a different build")
+        self.transfer("restore", error="checksums or file list do not match")
+        self.assertFalse(self.cache.exists())
+
+    def test_missing_and_injected_modules_fail_closed(self):
+        self.transfer("stage")
+        injected = self.artifact / "ready/worker/injected.js"
+        injected.write_text("export default 1;\n")
+        self.transfer("restore", error="unexpected file in Worker artifact")
+        injected.unlink()
+        (self.artifact / "ready/index_bg.wasm").unlink()
+        self.transfer("restore", error="must include its shim, index.js and Wasm")
+        self.assertFalse(self.cache.exists())
+
+    def test_links_are_refused_in_build_and_download(self):
+        link = self.ready / "worker/link.js"
+        link.symlink_to(self.ready / ".dev.vars")
+        self.transfer("stage", error="links and reparse points are not allowed")
+        self.assertFalse(self.artifact.exists())
+        link.unlink()
+        self.transfer("stage")
+        (self.artifact / "ready/worker/link.js").symlink_to(self.ready / ".dev.vars")
+        self.transfer("restore", error="links and reparse points are not allowed")
+        self.assertFalse(self.cache.exists())
 
 
 class WorkerToolsTests(unittest.TestCase):
