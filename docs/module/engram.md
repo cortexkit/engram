@@ -124,7 +124,7 @@ Restoring or exporting an uploaded backup needs an internet connection, because 
 
 A module's database can already be damaged when it is backed up. A restore gives it back as it was, together with everything else you chose, and names it. The module may then be unable to read some of its data; an older backup may hold a sound copy.
 
-When a restore replaces files, it keeps the originals for seven days unless you ask it not to.
+When a restore replaces files, it keeps the originals for at least seven days unless you ask it not to.
 
 ### Fonso archive files
 

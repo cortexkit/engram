@@ -1404,7 +1404,7 @@ const MIGRATIONS: &[Migration] = &[
     restored_authors::MIGRATION,
     retention::MODULE_TRIMS_MIGRATION,
     hub_cuts::IMPORT_START_MIGRATION,
-    project_files::COPY_SOURCES_MIGRATION,
+    project_files::KEPT_FILES_MIGRATION,
 ];
 
 mod backup_wipe;
@@ -2118,6 +2118,8 @@ pub struct RestoreRunSummary {
     pub restore_id: [u8; 16],
     pub states: std::collections::BTreeSet<String>,
     pub last_updated_at: i64,
+    /// See [`EngramStore::set_restore_expiry_seen`].
+    pub expiry_seen_at: Option<i64>,
 }
 
 /// Durable cross-module restore run. The command id and resolved participant
@@ -4419,7 +4421,8 @@ impl EngramStore {
         self.inner
             .with_conn(|conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT restore_id, state, MAX(updated_at) FROM restore_journal
+                    "SELECT restore_id, state, MAX(updated_at), MAX(expiry_seen_at)
+                     FROM restore_journal
                      GROUP BY restore_id, state ORDER BY restore_id",
                 )?;
                 let rows = stmt
@@ -4428,26 +4431,46 @@ impl EngramStore {
                             fixed_bytes(row.get::<_, Vec<u8>>(0)?, "invalid restore id")?,
                             row.get::<_, String>(1)?,
                             row.get::<_, i64>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
                         ))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut summaries: Vec<RestoreRunSummary> = Vec::new();
-                for (restore_id, state, updated_at) in rows {
+                for (restore_id, state, updated_at, expiry_seen_at) in rows {
                     match summaries.last_mut() {
                         Some(last) if last.restore_id == restore_id => {
                             last.states.insert(state);
                             last.last_updated_at = last.last_updated_at.max(updated_at);
+                            last.expiry_seen_at = last.expiry_seen_at.max(expiry_seen_at);
                         }
                         _ => summaries.push(RestoreRunSummary {
                             restore_id,
                             states: std::collections::BTreeSet::from([state]),
                             last_updated_at: updated_at,
+                            expiry_seen_at,
                         }),
                     }
                 }
                 Ok(summaries)
             })
             .map_err(Into::into)
+    }
+
+    /// Remember when a look first found that the originals kept by this run had
+    /// expired, or forget it with `None`. They are deleted only if a later look
+    /// agrees, because the clock can be wrong for a single one.
+    pub fn set_restore_expiry_seen(
+        &self,
+        restore_id: [u8; 16],
+        seen_at: Option<i64>,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE restore_journal SET expiry_seen_at=?2 WHERE restore_id=?1",
+                params![restore_id, seen_at],
+            )?;
+            Ok(())
+        })
     }
 
     /// Delete every journal row of one restore run. The caller decides the run
@@ -13155,7 +13178,8 @@ mod tests {
                     ] {
                         for (entry, state) in states.iter().enumerate() {
                             conn.execute(
-                                "INSERT INTO restore_journal VALUES(?1,?2,?3,NULL,1)",
+                                "INSERT INTO restore_journal(restore_id,entry_id,state,updated_at)
+                                 VALUES(?1,?2,?3,1)",
                                 params![[id; 16], entry.to_string(), state],
                             )?;
                         }

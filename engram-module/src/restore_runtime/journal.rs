@@ -63,6 +63,10 @@ pub(crate) struct RecoveredRestoreRun {
 /// state. See the retention comment in `restore_run`.
 pub(crate) const PRE_RESTORE_COPY_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 
+/// How long after the first look that found a pre-restore copy expired a second
+/// one has to agree before the copy is deleted.
+pub(crate) const EXPIRED_COPY_SECOND_LOOK_SECS: i64 = 24 * 60 * 60;
+
 /// Seconds since the Unix epoch, the unit of the store's `updated_at` columns.
 pub(crate) fn unix_now_secs() -> i64 {
     std::time::SystemTime::now()

@@ -71,15 +71,22 @@ pub(super) const MACHINE_MIGRATION: Migration = Migration {
     ",
 };
 
-/// Which computer each conflict copy came from, as a JSON object from the copy's
-/// path to the computer and the copy's digest. Copies recorded before this
-/// column have no entry. The program before it names the columns it writes, so it
-/// leaves the column alone after a downgrade. The digest shows afterwards which
-/// copies that program replaced: their computer is then unknown.
-pub(super) const COPY_SOURCES_MIGRATION: Migration = Migration {
+/// `copy_sources` holds which computer each conflict copy came from, as a JSON
+/// object from the copy's path to the computer and the copy's digest. Copies
+/// recorded before this column have no entry. The digest shows after a downgrade
+/// which copies the program before it replaced: their computer is then unknown.
+///
+/// `expiry_seen_at` is when a look first found that the originals kept by a
+/// restore had expired; see `EngramStore::set_restore_expiry_seen`.
+///
+/// These are columns, not tables, because the program before them names the
+/// columns it writes, but refuses to delete the backups of a store that has a
+/// table it doesn't know.
+pub(super) const KEPT_FILES_MIGRATION: Migration = Migration {
     version: 92,
     statements: "
         ALTER TABLE project_file_baselines ADD COLUMN copy_sources TEXT;
+        ALTER TABLE restore_journal ADD COLUMN expiry_seen_at INTEGER;
     ",
 };
 
@@ -423,7 +430,7 @@ mod tests {
     #[test]
     fn the_previous_program_brings_files_as_before() {
         let previous = &crate::MIGRATIONS[..crate::MIGRATIONS
-            .partition_point(|migration| migration.version < COPY_SOURCES_MIGRATION.version)];
+            .partition_point(|migration| migration.version < KEPT_FILES_MIGRATION.version)];
         let dir = crate::tests::store_dir();
         let descriptor = crate::tests::descriptor_at(&dir);
         let store = EngramStore::open(&descriptor).unwrap();

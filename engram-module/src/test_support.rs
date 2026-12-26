@@ -1142,6 +1142,14 @@ pub(crate) fn add_startup_restore_row(
         .unwrap();
 }
 
+/// Sweep at `now` and again a day later, because expired originals are removed
+/// only when a second look agrees. Returns what the second look did.
+pub(crate) fn sweep_expired_copies(state: &EngramState, now: i64) -> RestoreRetentionSweep {
+    let first = state.sweep_restore_retention(now);
+    assert!(first.removed_pre_restore_copies.is_empty());
+    state.sweep_restore_retention(now + EXPIRED_COPY_SECOND_LOOK_SECS)
+}
+
 pub(crate) fn assert_legacy_safety_copy_never_expires(unreadable: bool) {
     let restore_id = [if unreadable { 0xC2 } else { 0xC3 }; 16];
     let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
@@ -1160,10 +1168,12 @@ pub(crate) fn assert_legacy_safety_copy_never_expires(unreadable: bool) {
     let backup = path.join("restore-backups").join(hex16(&restore_id));
     std::fs::create_dir_all(&backup).unwrap();
     std::fs::write(backup.join("private"), b"irreplaceable").unwrap();
-    assert!(state
-        .sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1)
-        .removed_pre_restore_copies
-        .is_empty());
+    assert!(sweep_expired_copies(
+        &state,
+        unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1
+    )
+    .removed_pre_restore_copies
+    .is_empty());
     assert_eq!(
         std::fs::read(backup.join("private")).unwrap(),
         b"irreplaceable"

@@ -109,6 +109,35 @@ fn restore_retirement_has_work(work: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// The clock can be wrong for a while, for example until the computer has
+/// synchronised it after a start. One look with such a clock must not delete the
+/// only way back from a restore. The first look that finds the originals expired
+/// is therefore only noted, and a look that finds them not expired forgets it.
+/// The note is in the store, so a computer that is on for an hour a day gets
+/// there too.
+fn expiry_is_confirmed(
+    store: &engram_store::EngramStore,
+    summary: &engram_store::RestoreRunSummary,
+    expired: bool,
+    now_unix: i64,
+) -> bool {
+    // A note from the future was itself written by a wrong clock.
+    let first_seen = expired.then(|| {
+        summary
+            .expiry_seen_at
+            .filter(|seen| *seen <= now_unix)
+            .unwrap_or(now_unix)
+    });
+    if first_seen != summary.expiry_seen_at
+        && store
+            .set_restore_expiry_seen(summary.restore_id, first_seen)
+            .is_err()
+    {
+        return false;
+    }
+    first_seen.is_some_and(|seen| now_unix.saturating_sub(seen) >= EXPIRED_COPY_SECOND_LOOK_SECS)
+}
+
 impl EngramState {
     /// Remove restore scratch trees that cannot contain parked live data.
     /// Rows whose only state is Prepared mean installation never began. A missing journal is
@@ -764,7 +793,8 @@ impl EngramState {
     /// - the pre-restore copy in each scratch directory's `restore-backups/`
     ///   (or legacy `restore-backups/<id>/`) of a run whose every entry
     ///   is Committed and whose journal positively records keepBackup consent,
-    ///   once PRE_RESTORE_COPY_RETENTION_SECS have passed since commit. A copy
+    ///   once PRE_RESTORE_COPY_RETENTION_SECS have passed since commit, and a
+    ///   second look at least a day after the first agrees. A copy
     ///   without readable consent, or whose run rolled back or is unresolved,
     ///   is never removed. Safety copies under restore-unconsented are not swept;
     /// - the journal rows of a finished run older than the same period, once
@@ -816,9 +846,9 @@ impl EngramState {
                 >= summary
                     .last_updated_at
                     .saturating_add(PRE_RESTORE_COPY_RETENTION_SECS);
-            let copies_expired = expired
-                && restore_run_is_committed(&summary.states)
-                && run.records_backup_retention() == Ok(true);
+            let copies_expired = restore_run_is_committed(&summary.states)
+                && run.records_backup_retention() == Ok(true)
+                && expiry_is_confirmed(store, &summary, expired, now_unix);
             for work in work_dirs.iter().filter(|work| *work != &legacy) {
                 if copies_expired {
                     match engram_core::restore::remove_pre_restore_copy(work, "restore-backups") {

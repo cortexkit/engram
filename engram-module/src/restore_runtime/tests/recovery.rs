@@ -2240,7 +2240,10 @@ fn target_sibling_journal_recovers_every_crash_state_and_expires_backups() {
             );
             state.sweep_restore_retention(unix_now_secs());
             assert!(copy.exists());
-            state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+            sweep_expired_copies(
+                &state,
+                unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1,
+            );
             assert!(!scratch.exists());
             assert!(state
                 .store
@@ -2291,8 +2294,10 @@ fn target_sibling_retained_copy_expires_only_after_seven_days() {
     state.sweep_restore_retention(unix_now_secs());
     assert!(copy.exists());
     assert!(!store.restore_rows(restore_id).unwrap().is_empty());
-    let sweep =
-        state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+    let sweep = sweep_expired_copies(
+        &state,
+        unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1,
+    );
     assert_eq!(
         sweep.removed_pre_restore_copies,
         vec![scratch.join("restore-backups")]
@@ -2399,8 +2404,11 @@ fn restore_housekeeping_reads_each_run_once_however_many_copies_it_kept() {
 
         let expired = unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1;
         let mut sweep = RestoreRetentionSweep::default();
-        let sweep_reads = reads(&mut || sweep = state.sweep_restore_retention(expired));
-        assert_eq!(sweep_reads, 1, "{count} copies");
+        for look in [expired, expired + EXPIRED_COPY_SECOND_LOOK_SECS] {
+            assert!(sweep.removed_pre_restore_copies.is_empty());
+            let sweep_reads = reads(&mut || sweep = state.sweep_restore_retention(look));
+            assert_eq!(sweep_reads, 1, "{count} copies");
+        }
         assert_eq!(
             std::collections::BTreeSet::from_iter(sweep.removed_pre_restore_copies),
             copies
@@ -2433,8 +2441,10 @@ fn legacy_copy_is_kept_when_one_entry_did_not_agree_to_its_removal() {
     let status = state.pre_restore_copies_status(&state.restore_run_statuses());
     assert!(status[0]["expiresUnix"].is_null());
     assert!(status[0]["retentionError"].is_null());
-    let sweep =
-        state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+    let sweep = sweep_expired_copies(
+        &state,
+        unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1,
+    );
     assert!(sweep.removed_pre_restore_copies.is_empty());
     assert_single_file(&copy.join("configs_tree"), "data.bin", b"pre-restore data");
     drop(state);
@@ -2561,9 +2571,11 @@ fn recorded_keep_backup_copy_expires_after_retention() {
             .is_number()
     );
     assert_eq!(
-        state
-            .sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1)
-            .removed_pre_restore_copies,
+        sweep_expired_copies(
+            &state,
+            unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1
+        )
+        .removed_pre_restore_copies,
         vec![backup.clone()]
     );
     assert!(!backup.exists());
@@ -2584,7 +2596,10 @@ fn unconsented_restore_copies_are_visible_with_size_creation_and_no_expiry() {
     assert_eq!(status[0]["sizeBytes"], 6);
     assert!(status[0]["createdUnix"].is_number() || status[0]["createdError"].is_string());
     assert!(status[0]["expiresUnix"].is_null());
-    state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+    sweep_expired_copies(
+        &state,
+        unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1,
+    );
     assert_eq!(
         std::fs::read(backup.join("entry/private")).unwrap(),
         b"secret"
@@ -3425,8 +3440,10 @@ fn startup_retries_expired_readonly_copy_without_chmodding_outside_link_target()
     }
 
     let state = startup_restore_state(&path, &descriptor);
-    let sweep =
-        state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+    let sweep = sweep_expired_copies(
+        &state,
+        unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1,
+    );
     assert_eq!(sweep.removed_pre_restore_copies, [copy]);
     assert_eq!(
         std::fs::symlink_metadata(&outside)
@@ -3507,7 +3524,7 @@ fn pre_restore_copy_survives_until_expiry_and_is_removed_after_it() {
         "kept until expiry"
     );
 
-    let sweep = state.sweep_restore_retention(expiry);
+    let sweep = sweep_expired_copies(&state, expiry);
     assert_eq!(sweep.removed_pre_restore_copies, vec![copy.clone()]);
     assert!(!copy.exists(), "removed once expired");
     assert!(path.join("restore-backups").is_dir());
@@ -3521,6 +3538,39 @@ fn pre_restore_copy_survives_until_expiry_and_is_removed_after_it() {
         b"restored data",
         "retention never touches the live target"
     );
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// The clock is ahead for one look and right again for the next. Later the copy
+/// really expires, and a second look on another day removes it.
+#[test]
+fn pre_restore_copy_survives_a_clock_that_is_wrong_for_one_look() {
+    let _kdf_slot = crate::test_support::kdf();
+    const DAY: i64 = 24 * 60 * 60;
+    let restore_id = [0xBA; 16];
+    let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
+    let copy = plant_pre_restore_copy(&path, restore_id);
+    let state = startup_restore_state(&path, &descriptor);
+    let expiry = restore_run_last_updated(&state, restore_id) + PRE_RESTORE_COPY_RETENTION_SECS;
+    for (look, why) in [
+        (expiry + DAY, "a wrong clock"),
+        (expiry - DAY, "the right one"),
+        (expiry + 3 * DAY, "wrong again: the first look is forgotten"),
+    ] {
+        let sweep = state.sweep_restore_retention(look);
+        assert!(sweep.removed_pre_restore_copies.is_empty(), "{why}");
+        assert!(sweep.pruned_runs.is_empty(), "{why}");
+        assert!(copy.join("configs_tree/data.bin").exists(), "{why}");
+    }
+    // The first look with the right clock finds a note from the future.
+    for look in [expiry + 1, expiry + DAY] {
+        let sweep = state.sweep_restore_retention(look);
+        assert!(sweep.removed_pre_restore_copies.is_empty());
+    }
+    let sweep = state.sweep_restore_retention(expiry + 1 + DAY);
+    assert_eq!(sweep.removed_pre_restore_copies, vec![copy]);
+    assert_eq!(sweep.pruned_runs, vec![restore_id]);
     drop(state);
     let _ = std::fs::remove_dir_all(path);
 }
@@ -3548,7 +3598,7 @@ fn pre_restore_copy_of_uncommitted_run_is_never_removed() {
         assert_eq!(status[0]["expiresUnix"], json!(null), "{states:?}");
         assert_ne!(status[0]["runState"], json!("committed"), "{states:?}");
 
-        let sweep = state.sweep_restore_retention(far_future);
+        let sweep = sweep_expired_copies(&state, far_future);
         assert!(sweep.removed_pre_restore_copies.is_empty(), "{states:?}");
         assert!(copy.join("configs_tree/data.bin").exists(), "{states:?}");
         assert!(
