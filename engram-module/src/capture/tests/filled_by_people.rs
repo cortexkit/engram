@@ -150,6 +150,15 @@ fn a_video_that_does_not_fit_costs_nothing_else_its_backup() {
         "{detail}"
     );
     assert_eq!(metrics["filesOverBackupLimit"][0]["reason"], said);
+    // The cause above is from the store. The journal file has a word that the
+    // first released program knows.
+    assert_eq!(
+        run_journal(&computer.state, &run).skip_reports["agents/files"],
+        [(
+            engram_core::staging::CaptureSkipCause::FileUnreadable,
+            said.to_string()
+        )]
+    );
 
     // The backup can be restored as it is.
     let target = computer.data_home.join("restored");

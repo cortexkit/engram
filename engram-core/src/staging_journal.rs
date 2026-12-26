@@ -299,7 +299,17 @@ impl<R> Layout<R> {
                     )
                 })
                 .collect(),
-            skip_reports: journal.skip_reports.clone(),
+            skip_reports: journal
+                .skip_reports
+                .iter()
+                .map(|(id, reports)| {
+                    let reports = reports
+                        .iter()
+                        .map(|(cause, reason)| (word_in_file(*cause), reason.clone()))
+                        .collect();
+                    (id.clone(), reports)
+                })
+                .collect(),
             publication: journal.publication.as_ref().map(Publication::from),
             page_db: journal.page_db.clone(),
             filetree: journal.filetree.clone(),
@@ -308,6 +318,38 @@ impl<R> Layout<R> {
             page_db_exclusions: journal.page_db_exclusions.clone(),
             page_db_deaths: journal.page_db_deaths.clone(),
         }
+    }
+}
+
+/// The cause of a skip as the journal file names it. A program that is put back by an
+/// undone update refuses a journal with a word it doesn't know, and with it the
+/// backup. So only the words of the first released version are written, and any
+/// other cause becomes `file_unreadable`, whose reason also names what was left out.
+///
+/// The exact cause isn't lost: health and reports take it from the generation's row
+/// in the store, whose readers accept unknown words. Nothing reads it from the file.
+fn word_in_file(cause: CaptureSkipCause) -> CaptureSkipCause {
+    use CaptureSkipCause::*;
+    match cause {
+        LegacyUnspecified
+        | ExcludedRootSymlink
+        | ExcludedPathAbsent
+        | NonPortablePathPruned
+        | NonRegularFilesystemEntry
+        | UnrepresentableItemPath
+        | UnimplementedMechanism
+        | WorkspaceUnavailable
+        | WorkspaceUnreadable
+        | WorkspaceSymlink
+        | WorkspaceInvalidName
+        | WorkspaceRootKindChanged
+        | FiletreeOpenRefused
+        | PlainFileOverLimit
+        | SettingsSourceAbsent
+        | PageDbExclusionRefused
+        | FileUnreadable => cause,
+        // Never add a word above: the programs that don't know it stay released.
+        _ => FileUnreadable,
     }
 }
 
@@ -739,6 +781,88 @@ mod tests {
             serde_json::to_vec(&with_times).unwrap(),
             serde_json::to_vec(&journal).unwrap()
         );
+    }
+
+    /// Every cause that the first released version (commit `71dab732`) can read. It
+    /// refuses a journal with any other. Never add one here.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum FirstReleaseCause {
+        LegacyUnspecified,
+        ExcludedRootSymlink,
+        ExcludedPathAbsent,
+        NonPortablePathPruned,
+        NonRegularFilesystemEntry,
+        UnrepresentableItemPath,
+        UnimplementedMechanism,
+        WorkspaceUnavailable,
+        WorkspaceUnreadable,
+        WorkspaceSymlink,
+        WorkspaceInvalidName,
+        WorkspaceRootKindChanged,
+        FiletreeOpenRefused,
+        PlainFileOverLimit,
+        SettingsSourceAbsent,
+        PageDbExclusionRefused,
+        FileUnreadable,
+    }
+
+    /// The fields of `Layout` in the same version. MessagePack refuses a further one.
+    #[derive(Deserialize)]
+    struct FirstReleaseLayout {
+        _module_id: String,
+        _records: Vec<Record>,
+        _entries: BTreeMap<String, Vec<Item<Reference>>>,
+        skip_reports: BTreeMap<String, Vec<(FirstReleaseCause, String)>>,
+        _publication: Option<Publication>,
+        _page_db: BTreeMap<String, PageDbStatus>,
+        _filetree: BTreeMap<String, FiletreeStatus>,
+        _capture_cost: CaptureCost,
+        complete: bool,
+        _page_db_exclusions: BTreeMap<String, PageDbExclusionStatus>,
+        _page_db_deaths: BTreeMap<String, PageDbDeathState>,
+    }
+
+    /// Every word that `CaptureSkipCause` has now, as serde lists them when it
+    /// meets another one. A cause that is added later is among them by itself.
+    fn all_causes() -> Vec<String> {
+        let error = serde_json::from_str::<CaptureSkipCause>("\"?\"").unwrap_err();
+        let words: Vec<_> = error
+            .to_string()
+            .split('`')
+            .skip(3)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(words[0], "legacy_unspecified", "{error}");
+        assert!(words.len() >= 22, "{error}");
+        words
+    }
+
+    #[test]
+    fn the_first_released_program_reads_every_skip_cause() {
+        for word in all_causes() {
+            let cause: CaptureSkipCause = serde_json::from_value(word.as_str().into()).unwrap();
+            let mut journal = Journal {
+                complete: true,
+                ..Default::default()
+            };
+            journal.record_skip("m/tree".into(), cause, "what was left out".into());
+            let body = encode(&journal).unwrap();
+            let old: FirstReleaseLayout =
+                rmp_serde::from_slice(&body).unwrap_or_else(|error| panic!("{word}: {error}"));
+            assert!(old.complete);
+            let known = serde_json::from_value(word.as_str().into());
+            assert_eq!(
+                old.skip_reports["m/tree"],
+                [(
+                    known.unwrap_or(FirstReleaseCause::FileUnreadable),
+                    "what was left out".to_owned()
+                )],
+                "{word}"
+            );
+            decode(&body).unwrap();
+        }
     }
 
     #[test]
