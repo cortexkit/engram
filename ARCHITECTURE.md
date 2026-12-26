@@ -196,6 +196,11 @@ folder is absent or its config home cannot be resolved, engram reports
 `settings_source_absent` and backs up the rest without degrading health. A
 symlink in the folder is skipped and reported, as is a file this account can't
 read or, on Windows, another program holds open; if the folder itself is a symlink, the whole entry is set aside.
+A module keeps a part of its settings out of backups by declaring the path with
+`"root": "config-home"` and any class but `portable`. That counts only inside
+its own folder there, `cortexkit/<module id>`, and only while its list is valid.
+Such a path is left out of new backups, and of an earlier copy that stands in for
+something unreadable. Backups made before keep it.
 Engram's own `store.db` is rebuildable and is not backed up.
 
 **Classes and mechanisms** (`catalog.rs`). Only `portable` entries are

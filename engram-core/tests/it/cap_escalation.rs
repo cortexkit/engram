@@ -293,6 +293,7 @@ fn fleet(label: &str, rounds: u64) -> Fleet {
             .collect(),
         excluded: Default::default(),
         excluded_filetrees: Vec::new(),
+        settings_exclusions: Default::default(),
     };
     Fleet {
         source,

@@ -169,3 +169,116 @@ fn settings_links_are_reported_but_never_captured() {
     drop(state);
     fs::remove_dir_all(data_home).unwrap();
 }
+
+/// A module with data of its own that keeps `cortexkit/example/local` in the settings
+/// folder out of backups.
+fn declare_local_settings(data_home: &Path) {
+    let module = data_home.join("example");
+    fs::create_dir_all(module.join("tree")).unwrap();
+    fs::write(module.join("tree/data"), b"module data").unwrap();
+    fs::write(
+        module.join("engram-catalog.json"),
+        r#"{"schema_version":1,"module_id":"example","entries":[
+            {"entry_id":"example/tree","class":"portable","mechanism":"filetree","path":"tree"},
+            {"entry_id":"example/local","class":"excluded","root":"config-home","path":"cortexkit/example/local","reason":"belongs to this computer"}
+        ]}"#,
+    )
+    .unwrap();
+}
+
+fn settings_with_a_local_part() -> PathBuf {
+    let live = config::config_home().unwrap().join("cortexkit");
+    fs::create_dir_all(live.join("example/local")).unwrap();
+    fs::write(live.join("example.jsonc"), b"{}\n").unwrap();
+    fs::write(live.join("example/window.json"), b"{\"width\":3}\n").unwrap();
+    fs::write(live.join("example/local/token"), b"only for this computer").unwrap();
+    live
+}
+
+fn backed_up_settings(state: &EngramState, capture: &serde_json::Value) -> Vec<String> {
+    let mut paths: Vec<_> = run_journal(state, capture).entries["engram/settings"]
+        .iter()
+        .map(|item| item.path.clone())
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn the_settings_backup_leaves_out_what_a_module_keeps_on_this_computer() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    startup::catalog::write_catalog(&data_home.join("engram")).unwrap();
+    let live = settings_with_a_local_part();
+    declare_local_settings(&data_home);
+
+    let capture = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    assert_eq!(
+        backed_up_settings(&state, &capture),
+        ["example.jsonc", "example/window.json"]
+    );
+    let omission = capture["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skip| skip["entry"] == "engram/settings")
+        .expect("the omission is reported");
+    assert_eq!(omission["cause"], "non_portable_path_pruned");
+
+    fs::remove_dir_all(live).unwrap();
+    drop(state);
+    fs::remove_dir_all(data_home).unwrap();
+}
+
+/// The last backup is from before the module kept the file to this computer. Its copy
+/// stands in for what can't be read now, and must not bring that file back.
+#[cfg(unix)]
+#[test]
+fn an_earlier_copy_of_the_settings_does_not_bring_back_what_a_module_keeps_here() {
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+    let _kdf_slot = kdf();
+    for whole_folder in [false, true] {
+        let (data_home, state) = fleet_backup_test_fixture();
+        startup::catalog::write_catalog(&data_home.join("engram")).unwrap();
+        let live = settings_with_a_local_part();
+        let params = json!({"captureOnly": true});
+        let before = state.backup_run_management(&params).unwrap();
+        assert_eq!(
+            backed_up_settings(&state, &before),
+            [
+                "example.jsonc",
+                "example/local/token",
+                "example/window.json"
+            ]
+        );
+
+        declare_local_settings(&data_home);
+        let folder = live.join("example");
+        let readable = fs::Permissions::from_mode(0o755);
+        if whole_folder {
+            fs::remove_dir_all(&live).unwrap();
+            symlink(&data_home, &live).unwrap();
+        } else {
+            // The administrator can read it nevertheless, and then the file is left
+            // out like in any other backup.
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0)).unwrap();
+        }
+        let after = state.backup_run_management(&params);
+        if whole_folder {
+            fs::remove_file(&live).unwrap();
+        } else {
+            fs::set_permissions(&folder, readable).unwrap();
+            fs::remove_dir_all(&live).unwrap();
+        }
+        assert_eq!(
+            backed_up_settings(&state, &after.unwrap()),
+            ["example.jsonc", "example/window.json"],
+            "whole folder: {whole_folder}"
+        );
+        drop(state);
+        fs::remove_dir_all(data_home).unwrap();
+    }
+}

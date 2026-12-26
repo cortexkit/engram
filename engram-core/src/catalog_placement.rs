@@ -57,7 +57,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::catalog::{self, CapturePlan, CatalogError};
-use crate::staging::CaptureRoots;
+use crate::staging::{foreign_settings_paths, share_settings_exclusions, CaptureRoots};
 
 /// The filename every enrolled module places at its data-dir root.
 pub const DESCRIPTOR_FILENAME: &str = "engram-catalog.json";
@@ -442,6 +442,16 @@ pub fn preflight_with_config_home(
         })
         .collect();
 
+    // As capture does it, so that the report shows what the settings backup really
+    // leaves out.
+    share_settings_exclusions(
+        read.iter_mut()
+            .filter_map(|(_, _, outcome, _)| match outcome {
+                Read::Settled(Finding::Enrolled(plan)) => Some(plan),
+                _ => None,
+            }),
+    );
+
     // Second pass: the shared rule, once the walk can answer "is the named
     // module enrolled elsewhere?".
     let directories = read
@@ -755,6 +765,23 @@ impl Preflight {
                             write_table_exclusion(&mut out, check);
                         }
                     }
+                    for path in plan.settings_exclusions.paths() {
+                        let _ = writeln!(
+                            out,
+                            "  {:<34} {:<12} left out of the settings backup, as its module asks",
+                            path.display(),
+                            "-",
+                        );
+                    }
+                    for (entry_id, path) in foreign_settings_paths(plan) {
+                        let _ = writeln!(
+                            out,
+                            "  WARNING {entry_id}: {} is backed up with the settings; a module can \
+                             only leave out what is in cortexkit/{}",
+                            path.display(),
+                            plan.module_id
+                        );
+                    }
                     for (entry_id, key) in &directory.unknown_entry_keys {
                         let _ = writeln!(
                             out,
@@ -1057,6 +1084,46 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn preflight_says_what_modules_leave_out_of_the_settings_backup() {
+        let root = tempdir();
+        for (module, entries) in [
+            // Before the module in the order of the walk.
+            (
+                "engram",
+                r#"{"entry_id":"engram/settings","class":"portable","mechanism":"filetree","root":"config-home","path":"cortexkit"}"#,
+            ),
+            (
+                "example",
+                r#"{"entry_id":"example/local","class":"excluded","root":"config-home","path":"cortexkit/example/local","reason":"belongs to this computer"},
+                   {"entry_id":"example/other","class":"excluded","root":"config-home","path":"cortexkit/notes","reason":"of another module"}"#,
+            ),
+        ] {
+            let dir = root.join(module);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(DESCRIPTOR_FILENAME),
+                format!(r#"{{"schema_version":1,"module_id":"{module}","entries":[{entries}]}}"#),
+            )
+            .unwrap();
+        }
+        let config = root.join("config");
+        let preflight =
+            preflight_with_config_home(&root, ScanCoverage::WholeFleet, Some(&config)).unwrap();
+        let report = preflight.report();
+        let line = |text: &str| report.lines().find(|line| line.contains(text));
+        let left_out = line("left out of the settings backup").expect("the omission is named");
+        let own = Path::new("cortexkit/example/local").display().to_string();
+        assert!(left_out.contains(&own), "{report}");
+        assert!(
+            line("WARNING example/other").is_some_and(|line| line.contains("cortexkit/example")),
+            "{report}"
+        );
+        assert_eq!(report.matches("settings backup, as").count(), 1, "{report}");
+        assert_eq!(preflight.exit_code(), 0, "a warning is no failure");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

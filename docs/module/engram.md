@@ -12,7 +12,7 @@ If a module's backup list is rejected, or its data can't be read, the new backup
 
 ### Your CortexKit settings folder
 
-Every backup includes your CortexKit settings folder. By default that is `~/.config/cortexkit` on macOS and Linux and `%APPDATA%\cortexkit` on Windows. If the folder doesn't exist, the rest of the backup still runs. Links inside the folder are skipped and reported. So are files that your user account can't read.
+Every backup includes your CortexKit settings folder. By default that is `~/.config/cortexkit` on macOS and Linux and `%APPDATA%\cortexkit` on Windows. If the folder doesn't exist, the rest of the backup still runs. Links inside the folder are skipped and reported. So are files that your user account can't read. A module can also keep files in its own subfolder out of the backup, for example because they only fit this computer. Those are reported too.
 
 ### Project folders you opt in
 

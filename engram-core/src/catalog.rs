@@ -273,6 +273,10 @@ pub struct CapturePlan {
     /// Valid declared non-portable paths. Filetrees prune these from their
     /// descendants; diagnostics also check for excluded sources and links.
     pub excluded_filetrees: Vec<ExcludedFiletree>,
+    /// What the lists of all modules keep out of the settings folder. Only the plan
+    /// that backs up this folder has any
+    /// ([`share_settings_exclusions`](crate::staging::share_settings_exclusions)).
+    pub settings_exclusions: crate::staging::SettingsExclusions,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -454,6 +458,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
         include,
         excluded,
         excluded_filetrees,
+        settings_exclusions: Default::default(),
     })
 }
 

@@ -624,6 +624,11 @@ impl EngramState {
                 kf.data_dir().to_path_buf(),
             ));
         }
+        // The settings folder is backed up for all modules at once, so their lists
+        // have to be together before anything measures or reads it.
+        let settings_exclusions = engram_core::staging::share_settings_exclusions(
+            capture_set.iter_mut().map(|(_, plan, _)| plan),
+        );
         // A portable entry whose source is absent is checked here, before any
         // staging exists, with one stat per entry. In fleet mode it no longer
         // refuses the generation: one module's missing folder (often one the
@@ -1055,7 +1060,8 @@ impl EngramState {
         // exactly. An explicit single-descriptor run refuses instead.
         use engram_core::staging::SourceFaults as _;
         let mut set_aside =
-            super::set_aside::SetAside::new(self, store, &ks, published_head.as_ref(), fleet_mode);
+            super::set_aside::SetAside::new(self, store, &ks, published_head.as_ref(), fleet_mode)
+                .without(settings_exclusions.clone());
         let mut budget_needs = std::collections::BTreeMap::new();
         for (module_id, plan, source_root) in &mut capture_set {
             let roots =
@@ -1450,7 +1456,7 @@ impl EngramState {
                 exclusion_carry.insert(entry_id.clone(), carried);
             }
         }
-        super::set_aside::keep_unreadable_files(&mut journal, |entries| {
+        super::set_aside::keep_unreadable_files(&mut journal, &settings_exclusions, |entries| {
             self.carry_base_journal(store, &ks, published_head.as_ref(), entries)
         });
         // Only a completed fleet walk is a measurement. A partial journal would

@@ -29,11 +29,13 @@ mod journal_codec;
 #[path = "staging_journal_tests.rs"]
 mod journal_format_tests;
 pub use faults::{RefuseSourceFaults, SourceFault, SourceFaults};
+pub(crate) use filetree_walk::foreign_settings_paths;
 use filetree_walk::{
     bounded_path_report, check_workspace_root_kind, declared_filetree_basename, filetree_item_path,
     filetree_source_root, is_engram_settings, non_regular_skip_reason, read_open_file,
     walk_files_pruning, FiletreeSource, SealRead,
 };
+pub use filetree_walk::{share_settings_exclusions, SettingsExclusions};
 #[cfg(test)]
 use filetree_walk::{walk_files, walk_files_with_handoff};
 
@@ -4170,6 +4172,7 @@ mod sweep_tests {
             }],
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
+            settings_exclusions: Default::default(),
         };
         let bmk = [0x42u8; 32];
         let stage_dir = tempdir("invalid-file-stage");
@@ -5197,6 +5200,7 @@ mod capture_hold_tests {
             }],
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
+            settings_exclusions: Default::default(),
         }
     }
 

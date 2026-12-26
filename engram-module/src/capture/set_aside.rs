@@ -6,7 +6,7 @@
 //! and health name it.
 
 use crate::*;
-use engram_core::staging::{SourceFault, SourceFaults, StageError, StagedItem};
+use engram_core::staging::{SettingsExclusions, SourceFault, SourceFaults, StageError, StagedItem};
 
 struct UnreadableSource {
     module_id: String,
@@ -65,9 +65,11 @@ pub(crate) fn keep_projects_without_a_list(
     }
 }
 
-/// Fill in the earlier copies of single files that couldn't be read.
+/// Fill in the earlier copies of single files that couldn't be read, but of none
+/// that a module keeps out of backups by now.
 pub(crate) fn keep_unreadable_files(
     journal: &mut engram_core::staging::Journal,
+    settings_exclusions: &SettingsExclusions,
     base: impl FnOnce(&[&str]) -> Result<Option<CarryBase>, (String, String)>,
 ) {
     use engram_core::staging::CaptureSkipCause::FileUnreadable;
@@ -91,7 +93,9 @@ pub(crate) fn keep_unreadable_files(
         let Some(earlier) = base.journal.entries.get(&entry_id) else {
             continue;
         };
-        let kept = journal.keep_unreadable_items(&entry_id, carried_items(earlier, base.key_epoch));
+        let mut earlier = carried_items(earlier, base.key_epoch);
+        settings_exclusions.remove_from(&entry_id, &mut earlier);
+        let kept = journal.keep_unreadable_items(&entry_id, earlier);
         let report = journal
             .skip_reports
             .get_mut(&entry_id)
@@ -111,6 +115,7 @@ pub(crate) struct SetAside<'a> {
     published: Option<&'a engram_store::GenerationRow>,
     /// Off for a capture that names one module: it asked for exactly that one.
     allowed: bool,
+    settings_exclusions: SettingsExclusions,
     /// The backup the copies come from, read when the first entry needs it.
     base: Option<Option<CarryBase>>,
     sources: Vec<UnreadableSource>,
@@ -133,10 +138,17 @@ impl<'a> SetAside<'a> {
             ks,
             published,
             allowed,
+            settings_exclusions: SettingsExclusions::default(),
             base: None,
             sources: Vec::new(),
             failure: None,
         }
+    }
+
+    /// Leave these out of the copies as well.
+    pub(crate) fn without(mut self, settings_exclusions: SettingsExclusions) -> Self {
+        self.settings_exclusions = settings_exclusions;
+        self
     }
 
     pub(crate) fn failed(&self) -> bool {
@@ -194,7 +206,10 @@ impl SourceFaults for SetAside<'_> {
         };
         let copy = base.as_ref().and_then(|base| {
             let items = base.journal.entries.get(&fault.entry_id)?;
-            Some((base.generation, carried_items(items, base.key_epoch)))
+            let mut items = carried_items(items, base.key_epoch);
+            self.settings_exclusions
+                .remove_from(&fault.entry_id, &mut items);
+            Some((base.generation, items))
         });
         let text = fault.error.source_fault_text();
         if copy.is_some() {

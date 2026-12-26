@@ -27,6 +27,95 @@ fn folded_components(path: &Path) -> Vec<OsString> {
         .collect()
 }
 
+const SETTINGS_ENTRY: &str = "engram/settings";
+/// The settings of all modules, inside the configuration folder.
+const SETTINGS_FOLDER: &str = "cortexkit";
+
+/// Paths in the settings folder that modules keep out of backups. Engram backs up
+/// that folder for all modules, so a module's own list isn't at hand there. The
+/// paths are relative to the configuration folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsExclusions(Vec<PathBuf>);
+
+impl SettingsExclusions {
+    /// What the list of one module keeps out. That can only be in its own folder,
+    /// `cortexkit/<module id>`, so that no module leaves the settings of another one
+    /// without a backup. A module's data folder has the same name, and its list
+    /// counts only if it names that folder.
+    pub fn declared_by(plan: &CapturePlan) -> Self {
+        let own = folded_components(&Path::new(SETTINGS_FOLDER).join(&plan.module_id));
+        Self(
+            settings_paths(plan)
+                .filter(|(_, path)| folded_components(path).starts_with(&own))
+                .map(|(_, path)| path.to_path_buf())
+                .collect(),
+        )
+    }
+
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.0
+    }
+
+    /// Take them out of an earlier copy of the entry `entry_id`, which can be older
+    /// than the module's wish.
+    pub fn remove_from(&self, entry_id: &str, items: &mut Vec<super::StagedItem>) {
+        if entry_id != SETTINGS_ENTRY || self.0.is_empty() {
+            return;
+        }
+        let excluded: Vec<_> = self.0.iter().map(|path| folded_components(path)).collect();
+        items.retain(|item| {
+            let path = folded_components(&Path::new(SETTINGS_FOLDER).join(&item.path));
+            !excluded.iter().any(|excluded| path.starts_with(excluded))
+        });
+    }
+}
+
+/// Every path in the settings folder that `plan` declares as not portable, with the
+/// id of its entry.
+fn settings_paths(plan: &CapturePlan) -> impl Iterator<Item = (&str, &Path)> {
+    let folder = folded_components(Path::new(SETTINGS_FOLDER));
+    plan.excluded_filetrees
+        .iter()
+        .filter(move |entry| {
+            entry.root == EntryRoot::ConfigHome
+                && folded_components(&entry.rel_path).starts_with(&folder)
+        })
+        .map(|entry| (entry.entry_id.as_str(), entry.rel_path.as_path()))
+}
+
+/// Declarations about the settings folder that don't count, because their path is
+/// outside the module's own folder there.
+pub(crate) fn foreign_settings_paths(plan: &CapturePlan) -> Vec<(&str, &Path)> {
+    let own = SettingsExclusions::declared_by(plan);
+    settings_paths(plan)
+        .filter(|(_, path)| !own.0.iter().any(|own| own == path))
+        .collect()
+}
+
+/// Let the plan that backs up the settings folder leave out what the lists of all
+/// `plans` keep out of it. Returns that, for the earlier copies of the entry.
+pub fn share_settings_exclusions<'a>(
+    plans: impl IntoIterator<Item = &'a mut CapturePlan>,
+) -> SettingsExclusions {
+    let plans: Vec<_> = plans.into_iter().collect();
+    let all = SettingsExclusions(
+        plans
+            .iter()
+            .flat_map(|plan| SettingsExclusions::declared_by(plan).0)
+            .collect(),
+    );
+    for plan in plans {
+        if plan
+            .include
+            .iter()
+            .any(|entry| is_engram_settings(plan, entry))
+        {
+            plan.settings_exclusions = all.clone();
+        }
+    }
+    all
+}
+
 fn is_pruned(path: &Path, prunes: &PrunedPaths) -> bool {
     !prunes.is_empty() && prunes.contains(&folded_components(path))
 }
@@ -55,9 +144,15 @@ impl CaptureRoots<'_> {
         let root = folded_components(root);
         plan.excluded_filetrees
             .iter()
-            .filter_map(|entry| {
-                let path = self.resolve(entry.root).ok()?.join(&entry.rel_path);
-                let path = folded_components(&path);
+            .map(|entry| (entry.root, entry.rel_path.as_path()))
+            .chain(
+                plan.settings_exclusions
+                    .paths()
+                    .iter()
+                    .map(|path| (EntryRoot::ConfigHome, path.as_path())),
+            )
+            .filter_map(|(base, path)| {
+                let path = folded_components(&self.resolve(base).ok()?.join(path));
                 path.starts_with(&root).then_some(path)
             })
             .collect()
@@ -200,10 +295,10 @@ pub(super) fn check_workspace_root_kind(
 
 pub(super) fn is_engram_settings(plan: &CapturePlan, entry: &crate::catalog::PlannedEntry) -> bool {
     plan.module_id == "engram"
-        && entry.entry_id == "engram/settings"
+        && entry.entry_id == SETTINGS_ENTRY
         && entry.root == EntryRoot::ConfigHome
         && entry.mechanism == CaptureMechanism::Filetree
-        && entry.rel_path == Path::new("cortexkit")
+        && entry.rel_path == Path::new(SETTINGS_FOLDER)
 }
 
 pub(super) fn filetree_source_root(base: &Path, rel_path: &Path) -> Result<PathBuf, StageError> {

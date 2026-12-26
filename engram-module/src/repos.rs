@@ -718,6 +718,7 @@ fn discover_with(result: RootReply, plain_folders: PlainFolders) -> Discovery {
             include: Vec::new(),
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
+            settings_exclusions: Default::default(),
         },
         skips: Vec::new(),
         unlisted_roots: Vec::new(),
