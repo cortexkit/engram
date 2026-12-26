@@ -788,8 +788,15 @@ impl EngramState {
             .iter_mut()
             .find(|skip| skip.entry_id == "repo")
         {
+            let base = self.carry_base_journal(store, &ks, &published_base, &["repo"]);
+            // The projects are there again as soon as the cloud answers.
+            if let Err((code, detail)) = &base {
+                if code == engram_store::TRANSIENT_DEDUP_READ_CODE {
+                    return Err((code.clone(), detail.clone()));
+                }
+            }
             super::set_aside::keep_projects_without_a_list(
-                self.carry_base_journal(store, &ks, &published_base, &["repo"]),
+                base,
                 outage,
                 &repo_budget.skipped,
                 &mut carried,
@@ -1039,10 +1046,11 @@ impl EngramState {
                     // whole, once, and leaves the lost pages behind.
                     if !excluded.is_empty() {
                         published_tips.retain(|entry_id, _| {
-                            let lost = base.journal.entries.get(entry_id).is_some_and(|items| {
-                                engram_core::staging::entry_closure(items)
-                                    .any(|object| excluded.contains(&object.object_id))
-                            });
+                            let lost = base.unreadable.contains_key(entry_id)
+                                || base.journal.entries.get(entry_id).is_some_and(|items| {
+                                    engram_core::staging::entry_closure(items)
+                                        .any(|object| excluded.contains(&object.object_id))
+                                });
                             if lost {
                                 tracing::info!(
                                     entry_id = %entry_id,
@@ -1093,6 +1101,7 @@ impl EngramState {
         let mut set_aside =
             super::set_aside::SetAside::new(self, store, &ks, &published_base, fleet_mode)
                 .without(settings_exclusions.clone());
+        published_base.reads_sources.set(true);
         let mut budget_needs = std::collections::BTreeMap::new();
         for (module_id, plan, source_root) in &mut capture_set {
             let roots =
@@ -1260,6 +1269,7 @@ impl EngramState {
                         cloud_factory: &cloud_factory,
                         cloud: std::cell::OnceCell::new(),
                         used_cloud: std::cell::Cell::new(false),
+                        outage: std::cell::Cell::new(false),
                     },
                     cache: page_map_cache(kf, &ks, &head_map_bmk),
                     head_manifest_id: head.object_id,
@@ -1467,11 +1477,17 @@ impl EngramState {
                 .collect::<Vec<_>>();
             let base = self.carry_base_journal(store, &ks, &published_base, &not_captured)?;
             for entry_id in &refused_exclusions {
+                let unreadable = base.as_ref().and_then(|base| base.why_unreadable(entry_id));
                 let carried = match &base {
+                    _ if unreadable.is_some() => format!(
+                        "this generation has none, because {}",
+                        unreadable.unwrap_or_default()
+                    ),
                     Some(CarryBase {
                         generation,
                         key_epoch,
                         journal: base_journal,
+                        ..
                     }) => match base_journal.entries.get(entry_id) {
                         Some(items) => {
                             journal

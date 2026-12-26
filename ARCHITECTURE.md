@@ -192,7 +192,13 @@ aside, while a fault of staging, the store or the object cap still fails the
 generation. What is carried forward comes from the staging journal of the
 backup the capture builds on. If that is an uploaded backup whose journal is
 missing or damaged, `capture/published_base.rs` rebuilds it from the signed
-manifest in the cloud and the page maps it names. An entry carried forward keeps
+manifest in the cloud and the page maps it names. A copy of these that is damaged
+here is read from the cloud, too. If one page map can't be read there, either, a full
+backup only leaves out that database if it isn't captured itself, and the skip says
+so. A backup of one project takes over everything else, so it refuses. If the
+cloud gives no verdict, the run ends with `dedup_cloud_read_unavailable`, which
+doesn't count as a failure. It does count once the run has read the modules' data,
+because the schedule would otherwise repeat that every few minutes. An entry carried forward keeps
 the time at which its data was read (`capture_stamp` in the signed root).
 `CarriedTimes` in `capture/manifest.rs` takes it from the signed root of the
 backup the entry comes from, or that backup's capture time in the ledger if the

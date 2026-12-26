@@ -68,14 +68,18 @@ pub(crate) struct MapObjectReader<'a> {
     pub(crate) cloud_factory: &'a dyn Fn() -> Option<cloud::CloudTarget>,
     pub(crate) cloud: std::cell::OnceCell<Option<cloud::CloudTarget>>,
     pub(crate) used_cloud: std::cell::Cell<bool>,
+    /// Whether a read failed only because the cloud gave no verdict.
+    pub(crate) outage: std::cell::Cell<bool>,
 }
 
 impl MapObjectReader<'_> {
-    pub(crate) fn wire(&self, object_id: &[u8; 16], what: &str) -> Result<Vec<u8>, String> {
+    pub(crate) fn staged(&self, object_id: &[u8; 16]) -> Option<Vec<u8>> {
+        self.staging_root
+            .read(self.preferred_dir.as_deref(), &hex16(object_id))
+    }
+
+    pub(crate) fn uploaded(&self, object_id: &[u8; 16], what: &str) -> Result<Vec<u8>, String> {
         let name = hex16(object_id);
-        if let Some(wire) = self.staging_root.read(self.preferred_dir.as_deref(), &name) {
-            return Ok(wire);
-        }
         let Some(cloud) = self.cloud.get_or_init(|| (self.cloud_factory)()) else {
             return Err(format!(
                 "{what} {name} is not in local staging and no cloud target is configured"
@@ -92,7 +96,12 @@ impl MapObjectReader<'_> {
             Ok(None) => Err(format!(
                 "{what} {name} is in neither local staging nor the cloud"
             )),
-            Err(error) => Err(format!("{what} {name}: cloud read failed: {error:?}")),
+            Err(error) => {
+                if error.is_outage() {
+                    self.outage.set(true);
+                }
+                Err(format!("{what} {name}: cloud read failed: {error:?}"))
+            }
         }
     }
 
@@ -127,24 +136,36 @@ impl MapObjectReader<'_> {
         &self,
         object: &engram_core::commit::ObjRef,
     ) -> Result<Vec<u8>, engram_core::capture_db::PageMapError> {
-        let broken = engram_core::capture_db::PageMapError::ChainBroken;
-        let wire = self.wire(&object.object_id, "map object").map_err(broken)?;
-        let plaintext = self
-            .open(
+        let open = |wire: &[u8]| {
+            let plaintext = self.open(
                 object.object_id,
                 engram_core::envelope::ObjectType::PageMap,
                 object.key_epoch,
                 object.encoding_id,
-                &wire,
-            )
-            .map_err(broken)?;
-        if *blake3::hash(&plaintext).as_bytes() != object.digest {
-            return Err(broken(format!(
-                "map object {} does not match the digest its reference names",
-                hex16(&object.object_id)
-            )));
-        }
-        Ok(plaintext)
+                wire,
+            )?;
+            if *blake3::hash(&plaintext).as_bytes() != object.digest {
+                return Err(format!(
+                    "map object {} does not match the digest its reference names",
+                    hex16(&object.object_id)
+                ));
+            }
+            Ok(plaintext)
+        };
+        // A damaged copy here says nothing about the one in the cloud.
+        let damaged = match self.staged(&object.object_id).map(|wire| open(&wire)) {
+            Some(Ok(plaintext)) => return Ok(plaintext),
+            Some(Err(problem)) => Some(problem),
+            None => None,
+        };
+        self.uploaded(&object.object_id, "map object")
+            .and_then(|wire| open(&wire))
+            .map_err(|problem| {
+                engram_core::capture_db::PageMapError::ChainBroken(match damaged {
+                    Some(staged) => format!("{staged}; {problem}"),
+                    None => problem,
+                })
+            })
     }
 }
 
@@ -342,6 +363,7 @@ pub(crate) fn refresh_page_map_cache_after_landing(
         cloud_factory: &cloud_factory,
         cloud: std::cell::OnceCell::new(),
         used_cloud: std::cell::Cell::new(false),
+        outage: std::cell::Cell::new(false),
     };
     for (entry_id, tip) in tips {
         let key = engram_core::capture_db::PageMapCacheKey {

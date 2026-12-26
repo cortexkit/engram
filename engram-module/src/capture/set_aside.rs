@@ -14,6 +14,8 @@ struct UnreadableSource {
     fault: String,
     /// The generation whose copy stands in for the entry.
     copy_from: Option<u64>,
+    /// Why its copy in the last backup can't stand in for it.
+    unreadable_copy: Option<String>,
 }
 
 /// Parts of the skip reason for a backup made without the list of projects.
@@ -182,10 +184,11 @@ impl<'a> SetAside<'a> {
                     "data of module {} could not be read: {}; {}",
                     source.module_id,
                     source.fault,
-                    match source.copy_from {
-                        Some(generation) =>
+                    match (source.copy_from, &source.unreadable_copy) {
+                        (Some(generation), _) =>
                             format!("last good copy carried unchanged from generation {generation}"),
-                        None => NEVER_BACKED_UP.into(),
+                        (None, Some(why)) => why.clone(),
+                        (None, None) => NEVER_BACKED_UP.into(),
                     }
                 ),
             })
@@ -221,6 +224,9 @@ impl SourceFaults for SetAside<'_> {
                 .remove_from(&fault.entry_id, &mut items);
             Some((base.generation, items))
         });
+        let unreadable_copy = base
+            .as_ref()
+            .and_then(|base| base.why_unreadable(&fault.entry_id));
         let text = fault.error.source_fault_text();
         if copy.is_some() {
             tracing::warn!(
@@ -228,6 +234,14 @@ impl SourceFaults for SetAside<'_> {
                 entry_id = %fault.entry_id,
                 detail = %text,
                 "a module's data could not be read; this backup keeps its earlier copy"
+            );
+        } else if let Some(why) = &unreadable_copy {
+            tracing::warn!(
+                module_id = %fault.module_id,
+                entry_id = %fault.entry_id,
+                detail = %text,
+                earlier_copy = %why,
+                "neither a module's data nor its copy in the previous backup could be read"
             );
         } else {
             tracing::warn!(
@@ -242,6 +256,7 @@ impl SourceFaults for SetAside<'_> {
             entry_id: fault.entry_id,
             fault: text,
             copy_from: copy.as_ref().map(|(generation, _)| *generation),
+            unreadable_copy,
         });
         Ok(copy.map(|(_, items)| items))
     }

@@ -1,0 +1,192 @@
+//! The previous backup is read from its signed contents list, because its journal
+//! is gone here.
+
+use crate::capture::published_base::Contents;
+use crate::test_support::*;
+use crate::*;
+use engram_core::staging::StagedItem;
+
+/// The files of three modules in an uploaded backup, whose journal is gone. The
+/// database `spending` has a page map.
+struct Uploaded {
+    home: PathBuf,
+    state: EngramState,
+    row: engram_store::GenerationRow,
+    page_map: PathBuf,
+}
+
+impl Uploaded {
+    /// Without a cloud: everything else that was staged is still here.
+    fn new() -> Self {
+        let (home, state) = fleet_backup_test_fixture();
+        write_modules(&home);
+        let (_, row) = capture_and_mark_published(&state, &json!({"captureOnly": true}));
+        let folder = staging_dir_of(&state, &row);
+        let page_map = folder.join(hex16(
+            &staged_page_map_tip(&state, &row, "spending/store").object_id,
+        ));
+        std::fs::remove_file(folder.join("journal.bin")).unwrap();
+        Self {
+            home,
+            state,
+            row,
+            page_map,
+        }
+    }
+
+    /// Take over what a backup of one project doesn't read itself.
+    fn for_one_project(&self) -> Result<CarriedModules, (String, String)> {
+        let ks = self.state.enrollment().unwrap();
+        let verifier = VerifierCell::new();
+        let no_cloud = || None::<cloud::CloudTarget>;
+        let base = PublishedBase::new(
+            self.state.keystore.as_ref().unwrap(),
+            &ks,
+            Some(&self.row),
+            &no_cloud,
+            &verifier,
+        );
+        self.state.carry_forward_other_projects(
+            self.state.store.as_ref().unwrap(),
+            &ks,
+            &base,
+            &[PathBuf::from("/project")],
+        )
+    }
+
+    fn close(self) {
+        drop(self.state);
+        std::fs::remove_dir_all(self.home).unwrap();
+    }
+}
+
+fn write_modules(home: &Path) {
+    write_fleet_module(home, "alpha", "alpha/tree", 0x11);
+    write_fleet_module(home, "notes", "notes/tree", 0x22);
+    drop(write_fleet_sparse_page_db_module(home, "spending", 60, 60));
+}
+
+fn sorted(mut items: Vec<StagedItem>) -> Vec<StagedItem> {
+    for item in &mut items {
+        item.closure_only.sort_by_key(|object| object.object_id);
+    }
+    items
+}
+
+#[test]
+fn an_unreadable_page_map_costs_only_its_own_database() {
+    let _kdf = kdf();
+    let uploaded = Uploaded::new();
+    std::fs::write(&uploaded.page_map, b"damaged").unwrap();
+    for module in ["notes", "spending"] {
+        write_fleet_descriptor(&uploaded.home, module, "{");
+    }
+    let run = uploaded
+        .state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let made = run_journal(&uploaded.state, &run);
+    let entries: Vec<_> = made.entries.keys().map(String::as_str).collect();
+    assert!(entries.contains(&"alpha/tree"), "{entries:?}");
+    assert!(entries.contains(&"notes/tree"), "{entries:?}");
+    assert!(!entries.contains(&"spending/store"), "{entries:?}");
+    let reason = |module: &str| {
+        let skips = run["skipped"].as_array().unwrap();
+        let skip = skips.iter().find(|skip| skip["entry"] == module).unwrap();
+        skip["reason"].as_str().unwrap().to_owned()
+    };
+    let (kept, missing) = (reason("notes"), reason("spending"));
+    assert!(
+        missing.contains("spending/store is missing, because its copy in generation 1"),
+        "{missing}"
+    );
+    assert!(!kept.contains("is missing"), "{kept}");
+    uploaded.close();
+}
+
+/// It becomes the newest backup, so nothing may be missing from it without a trace.
+#[test]
+fn a_backup_of_one_project_refuses_if_it_cannot_take_everything_else_over() {
+    let _kdf = kdf();
+    let uploaded = Uploaded::new();
+    let carried = uploaded.for_one_project().unwrap();
+    for entry in ["alpha/tree", "notes/tree", "spending/store"] {
+        assert!(carried.entries.contains_key(entry), "{entry}");
+    }
+    std::fs::write(&uploaded.page_map, b"damaged").unwrap();
+    let (code, detail) = uploaded.for_one_project().err().unwrap();
+    assert_eq!(code, "carry_forward_unavailable", "{detail}");
+    assert!(detail.contains("spending/store"), "{detail}");
+    uploaded.close();
+}
+
+/// Damaged files here say nothing about the cloud's copy, and a cloud that can't be
+/// reached says nothing about the backup.
+#[test]
+fn damaged_files_are_read_from_the_cloud_and_an_outage_is_no_failure() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, home, state, params)) = fleet_worker_fixture([0xdb; 16]) else {
+        return;
+    };
+    write_modules(&home);
+    let run = state.backup_run_management(&params).unwrap();
+    assert_eq!(run["published"], true, "{run}");
+    let store = state.store.as_ref().unwrap();
+    let row = store.newest_published_generation().unwrap().unwrap();
+    let recorded = run_journal(&state, &run);
+    let folder = staging_dir_of(&state, &row);
+    std::fs::remove_file(folder.join("journal.bin")).unwrap();
+    let mut damaged = 0;
+    for file in std::fs::read_dir(&folder).unwrap() {
+        std::fs::write(file.unwrap().path(), b"damaged").unwrap();
+        damaged += 1;
+    }
+    assert!(damaged >= 3, "the root, an index piece and a page map");
+    let kf = state.keystore.as_ref().unwrap();
+    let _ = std::fs::remove_dir_all(kf.data_dir().join(PAGE_MAP_CACHE_DIR));
+
+    let ks = state.enrollment().unwrap();
+    let read = |target: cloud::CloudTarget| {
+        let verifier = VerifierCell::new();
+        let target = || Some(target.clone());
+        let base = PublishedBase::new(kf, &ks, Some(&row), &target, &verifier);
+        base.contents(&row)
+    };
+    let target = cloud::CloudTarget::new(
+        worker.base_url(),
+        params["accountJwt"].as_str().unwrap().into(),
+        None,
+    );
+    target.ensure_worker_token(&ks).unwrap();
+    let Contents {
+        journal,
+        unreadable,
+    } = read(target).unwrap();
+    assert!(unreadable.is_empty(), "{unreadable:?}");
+    for entry in ["alpha/tree", "notes/tree", "spending/store"] {
+        assert_eq!(
+            sorted(journal.entries[entry].clone()),
+            sorted(carried_items(&recorded.entries[entry], row.key_epoch)),
+            "{entry}"
+        );
+    }
+
+    const NOBODY: &str = "http://127.0.0.1:9";
+    let nobody = cloud::CloudTarget::new(NOBODY.into(), String::new(), None);
+    let failure = read(nobody).err().unwrap();
+    assert!(failure.outage, "{failure:?}");
+    write_fleet_descriptor(&home, "notes", "{");
+    let mut offline = params.clone();
+    offline["workerUrl"] = json!(NOBODY);
+    offline["captureOnly"] = json!(true);
+    let (code, detail) = state.backup_run_management(&offline).unwrap_err();
+    assert_eq!(code, engram_store::TRANSIENT_DEDUP_READ_CODE, "{detail}");
+    let attempt = store.capture_attempt().unwrap().unwrap();
+    assert_eq!(attempt.consecutive_failures, 0, "{attempt:?}");
+    drop(state);
+    drop(worker);
+    std::fs::remove_dir_all(home).unwrap();
+}
