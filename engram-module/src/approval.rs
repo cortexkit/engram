@@ -842,6 +842,7 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
             let generation = number(params, "generationSeq")?;
             let dir = text(params, "dir")?;
             requested_generation_device(params)?;
+            restore_runtime::identity::Choice::of_export(params)?;
             let effect = |dir: &str| {
                 format!("export generation {generation} including private account keys into {dir}")
             };

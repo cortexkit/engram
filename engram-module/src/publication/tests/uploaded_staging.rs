@@ -479,6 +479,64 @@ fn held_numbers(f: &Fixture) -> Vec<u64> {
         .collect()
 }
 
+/// The list shows the cloud's backup, so an export by its number must not write
+/// the one that waits here with the same number and report success.
+#[test]
+fn a_waiting_backup_is_not_exported_as_another_one_with_its_number() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xee) else { return };
+    f.stage();
+    f.publish();
+    let copy = f.copied_computer();
+    f.write_data(b"from the copied computer");
+    copy.backup_run_management(&f.with(json!({"stageOnly": true})))
+        .unwrap();
+    f.write_data(b"from the original computer");
+    f.stage();
+    let published = f.publish();
+
+    let ks = copy.enrollment().unwrap();
+    let dir = f.path.join("exported");
+    let request = |manifest: Option<String>| {
+        let mut params = f.with(json!({"generationSeq": published.device_seq, "dir": dir}));
+        if let Some(manifest) = manifest {
+            params["manifestId"] = json!(manifest);
+        }
+        params
+    };
+    let chosen = hex16(&published.manifest_object_id);
+    for params in [request(None), request(Some(chosen.clone()))] {
+        let (code, detail) = copy.export_generation(&params).unwrap_err();
+        assert_eq!(code, "restore_point_conflict", "{detail}");
+        assert!(detail.contains("nothing was exported"), "{detail}");
+        let (code, detail) = copy.preflight_export_job(&params, &ks).unwrap_err();
+        assert_eq!(code, "restore_point_conflict", "{detail}");
+    }
+    // The original computer doesn't have the waiting one under that number.
+    let waiting = manifest_of(&copy, published.device_seq);
+    let other = request(Some(waiting.clone()));
+    let (code, detail) = f.state.export_generation(&other).unwrap_err();
+    assert_eq!(code, "restore_point_changed", "{detail}");
+    let (code, detail) = f.state.preflight_export_job(&other, &ks).unwrap_err();
+    assert_eq!(code, "restore_point_changed", "{detail}");
+    assert!(!dir.exists());
+
+    let asked =
+        crate::approval::prepare(&f.state, EXPORT_GENERATION_OP, &request(Some("ab".into())));
+    assert_eq!(asked.unwrap_err().0, "invalid_request");
+
+    copy.preflight_export_job(&request(Some(waiting.clone())), &ks)
+        .unwrap();
+    copy.export_generation(&request(Some(waiting.clone())))
+        .unwrap();
+    assert!(dir.join(&waiting).is_file(), "the waiting one was exported");
+    std::fs::remove_dir_all(&dir).unwrap();
+    f.state
+        .export_generation(&request(Some(chosen.clone())))
+        .unwrap();
+    assert!(dir.join(&chosen).is_file());
+}
+
 /// A call without a number means the newest backup of this computer, so it isn't
 /// ambiguous, whatever the cloud has under that backup's number.
 #[test]

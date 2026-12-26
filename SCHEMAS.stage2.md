@@ -980,7 +980,7 @@ uploading, so a missing answer never stops a scheduled upload on its own.
 
 ## Exporting a generation
 
-`engram.export_generation {generationSeq, dir, accountJwt?, device?}`
+`engram.export_generation {generationSeq, dir, manifestId?, accountJwt?, device?}`
 exports this device's generation to a new directory and requires operator
 confirmation. The device can use its own worker token without an account JWT. Success is `{objects, bytes,
 missing, wrapperEpoch, wrapperSource}` with an empty `missing` array. The
@@ -1227,9 +1227,10 @@ action result.
   files added within it since capture, subject to overwrite consent. Siblings
   outside the selected path are untouched. A link inside a restore point is
   restored with its folder, not on its own; its `restoreOptions` is empty.
-- **`manifestId`** is optional in the parameters of `restore.start` and
-  `restore.run`: 32 hex characters that name one backup for good, together with
-  `generation`. A number can go to another backup, because numbers start over
+- **`manifestId`** is optional in the parameters of `restore.start`,
+  `restore.run`, `export.start` and `engram.export_generation`: 32 hex characters
+  that name one backup for good, together with `generation` (`generationSeq` for
+  an export). `backup.list` gives it for each row. A number can go to another backup, because numbers start over
   after a backup wipe, and two computers can share one entry after a disk was
   copied. If the number means another backup now, the call is refused with
   `restore_point_changed`. Read the list again then. Without `manifestId` the
@@ -1438,9 +1439,9 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   reads. Specify `generation` when restoring another computer's point.
   `dryRun:true` refuses `invalid_request`; preview through `restore.run`
   instead.
-- **`export.start {requestKey, generationSeq, dir, device?, accountJwt?}`**
+- **`export.start {requestKey, generationSeq, dir, manifestId?, device?, accountJwt?}`**
   takes the `engram.export_generation` parameters: use the restore point's
-  `generation` as `generationSeq`. Only local generations may be exported;
+  `generation` as `generationSeq`, and its `manifestId`. Only local generations may be exported;
   another computer's point refuses `device_not_local`. `dir` must be a new
   directory outside module staging.
 - Both starts validate the request and perform operator confirmation before
@@ -1568,8 +1569,8 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `busy`, `restore_recovery_pending` | Start could not take the run slot or cannot run until restore recovery is resolved. `detail.jobId` is present when a job for this account holds the slot. |
 | `operator_declined`, `operator_presence_unavailable`, `operator_confirm_failed` | Confirmation was declined, presence could not be obtained, or confirmation failed. Pause/resume also report `detail.daemonCode` when confirmation refuses. |
 | `unknown_job` | Unknown, expired, wrong-account, or wrong-kind job id. |
-| `restore_point_changed` | The `manifestId` of a restore isn't the backup that has this number now. Nothing was written. Read the list again. |
-| `restore_point_conflict` | Restore of a backup by its number: one waits here for its upload, and the cloud has a different backup with that number, from another computer that uses the same entry. Nothing was written. Send the `manifestId` of the waiting one to restore that. The one in the cloud can be restored once this computer has an entry of its own, which deletes the waiting one. |
+| `restore_point_changed` | The `manifestId` of a restore or an export isn't the backup that has this number now. Nothing was written. Read the list again. |
+| `restore_point_conflict` | Restore or export of a backup by its number: one waits here for its upload, and the cloud has a different backup with that number, from another computer that uses the same entry. Nothing was written. Send the `manifestId` of the waiting one to restore or export that. The one in the cloud can be restored once this computer has an entry of its own, which deletes the waiting one. |
 | `restore_whole_entry_required` | Restore of a single file with an old database log beside it at the target. Nothing was written. Restore the whole entry instead, which also replaces or deletes the other files in its folder. |
 | `restored_database_damaged` | `restore.run` with `privateTarget` and without `allowDamaged`: a database was already damaged when it was backed up, or couldn't be checked. `detail.damaged` names it. Nothing was written. |
 | `restore_installing` | Restore cancellation is too late to interrupt installation. |

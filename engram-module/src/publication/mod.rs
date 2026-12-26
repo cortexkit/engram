@@ -256,7 +256,7 @@ impl EngramState {
         // Without a Worker, fail for a missing ledger row before prompting.
         // With a Worker, a missing row can still have a signed deletion.
         if self.cloud_target_for_read(params)?.is_none() {
-            self.preflight_export_point(ks, generation_seq, None, true)?;
+            self.preflight_export_point(ks, params, None, true)?;
         }
         Ok(())
     }
@@ -266,37 +266,41 @@ impl EngramState {
         params: &serde_json::Value,
         ks: &keystore::Keystore,
     ) -> Result<(), (String, String)> {
-        let (rank, _) = export_params(params)?;
         let target = self.cloud_worker_target_for_read(params, ks)?;
-        self.preflight_export_point(ks, rank, target.as_ref(), true)
+        self.preflight_export_point(ks, params, target.as_ref(), true)
     }
 
     fn preflight_export_point(
         &self,
         ks: &keystore::Keystore,
-        rank: u64,
+        params: &serde_json::Value,
         target: Option<&cloud::CloudTarget>,
-        allow_missing_offline: bool,
+        for_job: bool,
     ) -> Result<(), (String, String)> {
+        let (rank, _) = export_params(params)?;
+        let choice = restore_runtime::identity::Choice::of_export(params)?;
         let store = self
             .store
             .as_ref()
             .ok_or(("no_storage".into(), "no managed storage".into()))?;
         let local = store.generation(Some(rank)).map_err(store_error)?;
         let allow_offline = || {
-            Ok((allow_missing_offline && local.is_none())
+            Ok((for_job && local.is_none())
                 || crate::generation_deletions::generation_allows_offline(store, local.as_ref())?)
         };
         if let Some(chain) = self.generation_read_chain(ks, target, allow_offline)? {
             chain.check_requested(target, ks, ks.device_pseudonym, rank, local.as_ref())?;
+            if let Some(target) = target {
+                choice.number_is_taken(target, ks, local.as_ref(), !for_job)?;
+            }
         }
-        if local.is_none() {
+        let Some(local) = local else {
             return Err((
                 "export_failed".into(),
                 export::ExportError::GenerationNotFound(rank).to_string(),
             ));
-        }
-        Ok(())
+        };
+        choice.check_manifest(local.manifest_object_id, rank)
     }
 
     pub(crate) fn export_generation_inner(
@@ -347,7 +351,7 @@ impl EngramState {
             return Err(backup_app::not_in_backup());
         }
         if job.is_none() {
-            self.preflight_export_point(&keystore, generation_seq, Some(&target), false)?;
+            self.preflight_export_point(&keystore, params, Some(&target), false)?;
         }
         if let Err(error) = token {
             // An outage doesn't refuse the export yet: the cached recovery copy
