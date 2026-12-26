@@ -271,7 +271,10 @@ fn a_stopped_import_goes_on_with_a_copy_that_starts_earlier_real_worker() {
     let mut empty = rig.copy(None);
     rig.switch(&mut empty);
     let disk = rig.taken_until(1);
-    rig.released();
+    // Let the scheduler settle the imported floor and release the lease without a write.
+    session_fix_pub(&rig.state, rig.id, engram_store::LeasePubOk::Ok);
+    session_idle_age(&rig.state, rig.id);
+    rig.ticks_until(|| rig.lease() == Some(engram_store::LeaseState::Inactive));
     // Second has everything and replaces that copy.
     rig.switch(&mut second);
     rig.bound();
