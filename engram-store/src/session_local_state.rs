@@ -227,6 +227,24 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// Up to `limit` conversations with a history here, others each time if there are
+    /// more.
+    pub fn some_sessions_with_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT session_ref FROM session_stream_offsets WHERE end_offset>0
+                     GROUP BY session_ref ORDER BY random() LIMIT ?1",
+                )?;
+                let rows = query.query_map([limit as i64], |row| row.get(0))?;
+                rows.collect()
+            })
+            .map_err(Into::into)
+    }
+
     /// Whether this device has lease, record, stream-offset, or root/fold state
     /// for a session. Pruned WAL payloads alone do not make a session unknown.
     pub fn session_has_local_state(&self, session_ref: [u8; 16]) -> Result<bool, EngramStoreError> {

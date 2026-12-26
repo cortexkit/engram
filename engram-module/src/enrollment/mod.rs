@@ -8,6 +8,7 @@ pub(crate) mod key_change;
 pub(crate) mod key_refresh;
 pub(crate) mod lifecycle;
 pub(crate) mod membership;
+mod old_entry;
 pub(crate) mod recovery_move;
 pub(crate) mod recovery_renewal;
 pub(crate) mod recovery_seal;

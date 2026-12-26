@@ -947,12 +947,18 @@ route and no implemented server reconstruction from R2 mirrors. See
   another device, or the old identity, holds one, it asks again after 30 seconds
   and then less and less often, up to every five minutes. After lost keys the
   new device signs the removal of its old roster entry itself, but only after
-  seven days in which nobody published a backup under it: a device set up from a
+  it found the entry unused on 30 days: a device set up from a
   copy of another one's disk, without its keychain, also has a state file
-  without keys, and the other one goes on under that entry. The note about the
-  old entry says which backup was its newest at the replacement, and the daily
-  check compares. If there is a newer one, the entry belongs to somebody else
-  and stays for good; without an answer it asks again the next day. The reason
+  without keys, and the other one goes on under that entry, maybe after a
+  holiday. The note about the old entry says which backup was its newest at the
+  replacement and on how many days the daily check found nobody. The days are
+  those of the cloud's clock, and one on which this device didn't look or got no
+  answer doesn't count. A newer backup, or a session lease that the old entry
+  renewed since, means that the entry belongs to somebody else and stays for good. The
+  lease is read from a conversation that this device knows and the old entry
+  holds. No route returns the lease of a device by its id, so a device that opens
+  only other conversations, or gave its lease back when it was shut down, shows
+  only by its backups. The reason
   in that record says that the backup keys stay as they are, so no other
   computer rotates them. The new state file remembers the old entry until it is
   off the roster.

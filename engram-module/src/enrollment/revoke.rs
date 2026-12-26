@@ -1,4 +1,5 @@
-use crate::keystore::{ceremony::lock as ceremony_lock, replacement::QuietEntry};
+use super::old_entry::{self, Verdict};
+use crate::keystore::ceremony::lock as ceremony_lock;
 use crate::*;
 use ed25519_dalek::SigningKey;
 use engram_core::control::{self, ControlRecord, RecordBody, RosterState};
@@ -450,14 +451,10 @@ impl EngramState {
     ///
     /// Or so it seems: a computer that was set up from a copy of another one's
     /// disk, without its keychain, also finds an enrollment without keys, and
-    /// the other one goes on under that entry. So the entry goes only after
-    /// `QUIET_FOR_MS` in which nobody made a backup under it, and stays for good
-    /// if somebody did.
+    /// the other one goes on under that entry. So the entry goes only after this
+    /// computer found it unused on `old_entry::QUIET_DAYS`, and stays for good if
+    /// somebody made a backup or was in contact under it.
     pub(crate) fn take_old_entry_off(&self) -> Result<(), Refusal> {
-        self.take_old_entry_off_at(crate::backup_app::now_ms())
-    }
-
-    pub(super) fn take_old_entry_off_at(&self, now_ms: u64) -> Result<(), Refusal> {
         let _guard = ceremony_lock();
         let (Some(store), Some(kf)) = (&self.store, &self.keystore) else {
             return Ok(());
@@ -485,30 +482,23 @@ impl EngramState {
         if let Some(device) = listed.filter(|_| old != own.to_bytes()) {
             let newest = newest_backup(&target, &ks, device)?;
             let noted = ks.old_entry_quiet();
-            // An older one than noted only means that somebody deleted a backup.
-            if noted.as_ref().is_some_and(|noted| noted.newest < newest) {
-                tracing::info!(
-                    "another computer backs up under this computer's earlier entry, so the entry \
-                    stays on the account's list"
-                );
-                return kf
-                    .forget_old_entry(old)
-                    .map_err(crate::keystore::ceremony_failure);
-            }
-            // A note from an older version has no time. After the clock was put
-            // back, the time in the note is worth nothing.
-            match noted.and_then(|noted| now_ms.checked_sub(noted.since_ms)) {
-                None => {
-                    let quiet = QuietEntry {
-                        since_ms: now_ms,
-                        newest,
-                    };
+            let look = old_entry::look(store, &target, &ks, device, noted.as_ref())?;
+            match old_entry::judge(noted, newest, &look) {
+                Verdict::InUse => {
+                    tracing::info!(
+                        "another computer uses this computer's earlier entry, so the entry stays \
+                        on the account's list"
+                    );
+                    return kf
+                        .forget_old_entry(old)
+                        .map_err(crate::keystore::ceremony_failure);
+                }
+                Verdict::Wait(quiet) => {
                     return kf
                         .note_quiet_entry(old, &quiet)
                         .map_err(crate::keystore::ceremony_failure);
                 }
-                Some(quiet_ms) if quiet_ms < QUIET_FOR_MS => return Ok(()),
-                Some(_) => {}
+                Verdict::Unused => {}
             }
             roster = take_off_list(&target, &ks, &chain, &roster, old)?;
         }
@@ -517,10 +507,6 @@ impl EngramState {
             .map_err(crate::keystore::ceremony_failure)
     }
 }
-
-/// How long nobody may have backed up under this computer's earlier entry before
-/// it goes. A computer that is on backs up every day.
-pub(super) const QUIET_FOR_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
 /// The number and manifest of the newest backup that the cloud lists for
 /// `device`.

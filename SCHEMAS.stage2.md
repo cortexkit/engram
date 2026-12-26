@@ -313,7 +313,8 @@ deleted.
 
 After lost keys the account still lists the old id beside the new one, so
 `backup.computers` shows this computer twice for a while. The old one goes by
-itself after seven days in which nobody backed up under it. If somebody does, it
+itself after this computer has looked on 30 days, by the cloud's clock, and found
+nobody who used it. If somebody backs up or opens a conversation under it, it
 belongs to another computer, for example the one whose disk was copied to set up
 this one, and stays.
 
