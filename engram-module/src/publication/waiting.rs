@@ -14,16 +14,6 @@ use engram_store::{BackupRunTrigger, EngramStore, GenerationRow, PublicationHead
 pub(crate) const WAITING_BACKUP_CODE: &str = "waiting_backup_not_uploaded";
 
 impl EngramState {
-    /// Whether uploads wait for another network: the scheduler's latest sample
-    /// was metered and the person has not allowed uploads on such networks.
-    pub(crate) fn metered_network_holds_uploads(&self) -> bool {
-        self.signals.metered()
-            && !self
-                .settings
-                .get()
-                .is_ok_and(|config| config.metered_upload_optin)
-    }
-
     /// Keep the cloud's place for backups that wait to upload, also while backups
     /// are paused or the network is metered: the request is tiny, and without it
     /// what is uploaded already would have to be sent again.
@@ -145,10 +135,15 @@ impl EngramState {
             if reply["published"] == true {
                 return Ok(reply);
             }
-            // The upload answers without an error only when the account has no
-            // credit, and then says so in `detail`.
+            // The upload answers without an error only when it was stopped or
+            // the account has no credit, and then says so in `detail`.
+            let code = if reply["uploadSteppedAside"] == true {
+                backup_app::STEPPED_ASIDE_CODE
+            } else {
+                backup_app::credit::PAUSED
+            };
             Err((
-                backup_app::credit::PAUSED.into(),
+                code.into(),
                 reply["detail"].as_str().unwrap_or_default().into(),
             ))
         };
@@ -201,7 +196,10 @@ impl EngramState {
             detail = %detail,
             "a waiting full backup could not upload before a partial one"
         );
-        let reason = if code == backup_app::credit::PAUSED {
+        let reason = if matches!(
+            code.as_str(),
+            backup_app::credit::PAUSED | backup_app::STEPPED_ASIDE_CODE
+        ) {
             detail
         } else {
             let paused = store

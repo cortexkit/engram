@@ -668,7 +668,7 @@ and reported without preventing startup.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `meteredUploadOptin` | `false` | Allow scheduled uploads on metered networks. |
+| `meteredUploadOptin` | `false` | Allow scheduled backups and conversations to upload on metered networks. |
 | `backupHour` | unset | Preferred local hour (`0`–`23`) to start a scheduled backup; unset runs every 24 hours. |
 
 Only `meteredUploadOptin` and `backupHour` are settings. Managed settings
@@ -907,7 +907,8 @@ Response:
 The classification is committed before the response is sent. `admittedWalSeq`
 identifies an appended record and is null on a poll. `durableOffset` is the
 local end. `writerUpload` reports upload progress, deferral or an `error`
-separately from local admission. Do not append again to retry an upload.
+separately from local admission. An upload that is due but has to wait is
+`{deferred: "paused" | "out_of_credit" | "network_metered"}`. Do not append again to retry an upload.
 
 The separate `session-door` internal service uses
 `session.admit {sessionRef, fromOffset, bytes}` (hex payload) and
@@ -1038,9 +1039,11 @@ a non-matching commit still returns `claim_expired`.
 
 ## `backup.status` signals
 
-`backup.status` reports `signals`, the scheduler's most recent power and
-network sample. It is `null` before the first sample, which happens on the
-scheduler's first tick; otherwise it is:
+`backup.status` reports `signals`, the most recent power and network sample.
+The scheduler takes one when it looks for work. While something uploads or
+waits for another network, a new one is taken when the last is 50 seconds old;
+everything that decides about uploads shares it. It is `null` before the first
+sample; otherwise it is:
 
 ```json
 { "sampledAt": <unix seconds>,
@@ -1152,11 +1155,12 @@ action result.
   uploading goes on after that.", or "The newest backup is uploaded after
   that." if none of it has been uploaded. `out_of_credit` has
   `code: "out_of_credit"` and a notice (not a health error) with the deletion
-  date in local time. If the cloud has already deleted the backups, the notice
+  date in local time. While that date is still to come, `out_of_credit` wins
+  over `failing`, and the sentence of the other problem follows the notice. If the cloud has already deleted the backups, the notice
   gives the deletion date until this computer next publishes successfully.
   `behind` and `up_to_date` have `code: "network_metered"` and a notice (not a
-  health error) while a backup waits to upload only because the scheduler's
-  latest network sample is metered and `meteredUploadOptin` is off. Once three
+  health error) while a backup or a conversation waits to upload only because
+  the latest network sample is metered and `meteredUploadOptin` is off. Once three
   backups wait, or the latest published full backup is old enough to degrade
   health, the state is `failing` as for any other cause, with its usual code
   and the same sentence. While a backup wipe is finishing, the account has no
@@ -1414,7 +1418,9 @@ in its place, also while backups are paused. Its row stands between the two.
 While the waiting backup uploads, `progress` carries `waitingBackup: true`. If
 it can't upload, the request refuses `waiting_backup_not_uploaded` and captures
 nothing. That includes a metered network while `meteredUploadOptin` is off,
-judged by the scheduler's latest network sample. `backup.publish` still uploads
+judged by the latest network sample; the message names the network and the
+setting. If somebody pauses backups meanwhile, the waiting backup stops as any
+upload does, and the message says so. `backup.publish` still uploads
 the waiting backup on a metered network, as any upload a person asks for does.
 
 The reply is `{computer: {id, name}, generation, folders: [{path, files, bytes,
@@ -1607,6 +1613,10 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   end of an upload. The upload starts nothing new and stops. Objects in flight
   have 30 seconds to finish and are then cut off, so the reply can take up to a
   minute; after that the request refuses `busy`.
+  A scheduled upload also stops this way when the computer changes to a metered
+  network while `meteredUploadOptin` is off, within about a minute; the `reason`
+  in the history then names the network. It continues when the network is no
+  longer metered.
   Any other run refuses `busy` at once: a backup that is still reading the
   modules, a `backup.project_run`, and another of these requests. The stopped
   upload continues on the scheduler's next look without sending a confirmed
@@ -1652,6 +1662,7 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   or the request refuses `invalid_request`. A pause survives restart and
   blocks scheduled captures, staged uploads and scheduled verification.
   Pausing also stops the upload that runs at that moment, scheduled or manual,
+  that of a `backup.project_run` and the waiting full backup before it included,
   within a minute, the same way as for a restore: confirmed objects stay
   confirmed, and an object that was cut off is sent again later, which the edge
   answers with the receipt it already has if the first one arrived. A backup
@@ -1659,9 +1670,12 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   run is no failure (see "An upload makes way" above); its `detail` and the
   `reason` in the history say that it goes on when the pause ends.
   Pausing is an event: it doesn't stop a `backup.run` or `backup.publish` that
-  somebody starts during the pause, unless they pause again. A
-  `backup.project_run` goes on, because a person waits for its answer, and
-  conversations are saved as usual. During the pause the scheduler keeps the
+  somebody starts during the pause, unless they pause again. A stopped
+  `backup.project_run` refuses `unavailable` with the same sentence as `message`;
+  its capture stays staged and uploads after the pause. If the full backup before
+  it was stopped, it refuses `waiting_backup_not_uploaded`. Conversations are
+  saved on this computer as usual and upload after the pause (see "Session
+  uploads that wait" in `SESSION_WRITER_CONTRACT.md`). During the pause the scheduler keeps the
   cloud's place for the stopped upload. When the pause ends, by time or by
   `backup.resume`, the scheduler looks at once and goes on with the upload. It
   clears an expired pause then. Re-pausing retains

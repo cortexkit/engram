@@ -656,7 +656,7 @@ the daemon is not itself a network request. See
 these expedited paths:
 
 - `session.cover` directly drives one bounded writer pass under the session
-  lane before returning; an idle-released container can return local offsets
+  lane before returning, unless uploads wait (`upload_gate.rs`); an idle-released container can return local offsets
   without reacquiring. It is not an unbounded drain promise. See
   [`session_door.rs`](engram-module/src/session_door.rs#L877-L898).
 - `session.handoff` drives final fold/coverage before releasing an active

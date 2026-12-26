@@ -1,4 +1,5 @@
-//! Pausing while a backup runs, against the real Worker.
+//! What stops a running upload: a pause, or a metered network if the schedule
+//! started it. Against the real Worker.
 
 use super::scheduling_tests::approve_action;
 use super::{pause, UPLOAD_PAUSED_SENTENCE};
@@ -296,6 +297,87 @@ fn a_backup_paused_while_it_reads_uploads_when_the_time_is_over() {
     f.wait_for_publication();
     assert!(backup_app::now_ms() >= until);
     scheduler.abort();
+    drop(runtime);
+    let path = f.path.clone();
+    drop(f);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The schedule uploads, and the computer changes to a phone's hotspot. The
+/// upload goes on from where it was after the computer has changed back.
+#[test]
+fn a_scheduled_upload_stops_on_a_metered_network_and_goes_on_after_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let f = Fixture::new(0x7c);
+    let metered = Arc::new(AtomicBool::new(false));
+    let answer = Arc::clone(&metered);
+    *f.state.signals.test_network.lock().unwrap() = Some(Box::new(move || {
+        if answer.load(Ordering::SeqCst) {
+            signals::Network::Metered
+        } else {
+            signals::Network::Unmetered
+        }
+    }));
+    let changes_network = |to| {
+        metered.store(to, Ordering::SeqCst);
+        // The last look was more than a minute ago.
+        f.state.signals.last.lock().unwrap().take();
+    };
+    let mut local = f.params.clone();
+    local["captureOnly"] = json!(true);
+    f.state.backup_run_management(&local).unwrap();
+    let runtime = runtime();
+    let upload = runtime.spawn(publication::drain_staged_backlog(
+        Arc::clone(&f.state),
+        f.params.clone(),
+    ));
+    let mut requests = Vec::new();
+    while puts(&requests).len() <= FIRST_UPLOADS
+        || f.overview()["progress"]["objectsUploaded"] != FIRST_UPLOADS
+    {
+        assert!(!upload.is_finished(), "the upload ended before the change");
+        requests.extend(f.proxy.take_requests());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let changed_at = Instant::now();
+    changes_network(true);
+    assert!(!runtime.block_on(upload).unwrap());
+    assert!(
+        changed_at.elapsed() < Duration::from_secs(20),
+        "the replies still don't arrive, so the requests must have been cut off"
+    );
+    let history = f.state.backup_history(&json!({"limit": 1})).unwrap();
+    assert_eq!(history["items"][0]["outcome"], "staged");
+    assert_eq!(history["items"][0]["code"], "upload_stepped_aside");
+    assert_eq!(history["items"][0]["reason"], super::METERED_SENTENCE);
+    let waits = f.overview();
+    assert_eq!(waits["code"], "network_metered", "{waits}");
+    assert_eq!(waits["sentence"], super::METERED_SENTENCE);
+    requests.extend(f.proxy.take_requests());
+    let before = puts(&requests);
+    let on_their_way = before.len() - FIRST_UPLOADS;
+    f.open_line();
+
+    let scheduler = f.scheduler(&runtime);
+    std::thread::sleep(HELD_LOOK_EVERY * 2);
+    assert_eq!(f.published(), None);
+    assert!(f.proxy.take_requests().is_empty(), "nothing asks the cloud");
+    changes_network(false);
+    f.wait_for_publication();
+    scheduler.abort();
+    let mut all = before;
+    for (path, times) in puts(&f.proxy.take_requests()) {
+        *all.entry(path).or_default() += times;
+    }
+    let twice = all.values().filter(|&&times| times == 2).count();
+    assert!(
+        twice <= on_their_way && all.values().all(|&times| times <= 2),
+        "only what was on its way goes twice, not a confirmed object: {all:?}"
+    );
     drop(runtime);
     let path = f.path.clone();
     drop(f);

@@ -92,10 +92,16 @@ pub(crate) struct ActiveRun {
     kind: RunKind,
     read_target: Option<([u8; 16], [u8; 16], u64)>,
     upload: Upload,
-    /// Backups were paused while this run was in the slot. Pausing is an event:
-    /// a run that starts later doesn't have this set, so a backup that somebody
-    /// starts during a pause uploads as usual.
-    paused: bool,
+    /// A person waits for this run's answer, so its upload doesn't make way for
+    /// another request. A pause still stops it.
+    keeps_slot: bool,
+    /// The schedule started this run, so its upload stops when the network
+    /// becomes metered.
+    scheduled: bool,
+    /// Why the upload of this run stops, if it isn't for a request. Pausing is
+    /// an event: a run that starts later doesn't have this set, so a backup that
+    /// somebody starts during a pause uploads as usual.
+    stopped_by: Option<UploadHold>,
 }
 
 /// Whether a run can give up the slot. Only an upload can: it continues later
@@ -104,11 +110,9 @@ pub(crate) struct ActiveRun {
 enum Upload {
     /// Nothing is being uploaded.
     No,
-    /// A person waits for this run's answer, so its upload doesn't step aside.
-    KeepsSlot,
     Sending,
-    /// Somebody waits, or paused backups, since this time. The upload stops
-    /// soon; the run ends a moment later.
+    /// Somebody waits, backups were paused or the network became metered, at
+    /// this time. The upload stops soon; the run ends a moment later.
     SteppingAside(std::time::Instant),
 }
 
@@ -129,11 +133,12 @@ impl InLine<'_> {
             // It ended since the last look.
             None => {}
             Some(run) => match run.upload {
+                Upload::Sending if run.keeps_slot => return false,
                 Upload::Sending => {
                     run.upload = Upload::SteppingAside(std::time::Instant::now());
                 }
                 Upload::SteppingAside(_) => {}
-                Upload::No | Upload::KeepsSlot => return false,
+                Upload::No => return false,
             },
         }
         if !self.counted {
@@ -197,9 +202,11 @@ impl RunGuard {
             .lock()
             .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?
             .run;
-        Self::check(
-            run.filter(|run| !matches!(run.upload, Upload::Sending | Upload::SteppingAside(_))),
-        )
+        Self::check(run.filter(|run| match run.upload {
+            Upload::No => true,
+            Upload::Sending => run.keeps_slot,
+            Upload::SteppingAside(_) => false,
+        }))
     }
 
     pub(crate) fn acquire(state: &EngramState, kind: RunKind) -> Result<Self, (String, String)> {
@@ -239,11 +246,21 @@ impl RunGuard {
         }
     }
 
-    /// Keep the slot until this run ends, also while it uploads.
+    /// Keep the slot for this run also while it uploads. Only a pause can stop
+    /// the upload then.
     pub(crate) fn keep_slot(&self) {
+        self.change(|run| run.keeps_slot = true);
+    }
+
+    /// The schedule started this run.
+    pub(crate) fn nobody_asked(&self) {
+        self.change(|run| run.scheduled = true);
+    }
+
+    fn change(&self, change: impl FnOnce(&mut ActiveRun)) {
         if let Ok(mut slot) = self.run_slot.lock() {
             if let Some(run) = slot.run.as_mut() {
-                run.upload = Upload::KeepsSlot;
+                change(run);
             }
         }
     }
@@ -322,7 +339,9 @@ impl RunGuard {
             kind,
             read_target: None,
             upload: Upload::No,
-            paused: false,
+            keeps_slot: false,
+            scheduled: false,
+            stopped_by: None,
         });
         active_run.store(kind.metric_code(), std::sync::atomic::Ordering::Release);
         Ok(Self {
@@ -456,7 +475,7 @@ impl EngramState {
 
 pub(crate) struct EngramState {
     pub(crate) operator: operator_confirm::Connection,
-    pub(crate) settings: settings::Current,
+    pub(crate) settings: Arc<settings::Current>,
     /// The scheduler's most recent power and network-cost sample, reported by
     /// `backup.status`. Shared so a status read never probes: the sample is
     /// taken once per scheduler tick, and a probe can block for its timeout.
@@ -606,7 +625,7 @@ impl Default for EngramState {
     fn default() -> Self {
         Self {
             operator: Default::default(),
-            settings: settings::Current::for_test(config::EngramConfig::default()),
+            settings: Arc::new(settings::Current::for_test(config::EngramConfig::default())),
             signals: Default::default(),
             store: None,
             keystore: None,
@@ -707,8 +726,9 @@ impl EngramState {
             if let Some(run) = slot.run.as_mut() {
                 if run.upload == Upload::No {
                     // Read under the lock: somebody can pause since the look above.
-                    run.paused &= !pause_is_over;
-                    run.upload = if run.paused {
+                    let paused = run.stopped_by == Some(UploadHold::Paused) && !pause_is_over;
+                    run.stopped_by = paused.then_some(UploadHold::Paused);
+                    run.upload = if paused {
                         Upload::SteppingAside(std::time::Instant::now())
                     } else {
                         Upload::Sending
@@ -720,12 +740,11 @@ impl EngramState {
     }
 
     /// Backups were just paused: the upload of the run in the slot steps aside,
-    /// now or as soon as it would begin. A project's copy that a person waits
-    /// for goes on.
+    /// now or as soon as it would begin.
     pub(crate) fn pause_running_upload(&self) {
         if let Ok(mut slot) = self.run_slot.lock() {
             if let Some(run) = slot.run.as_mut() {
-                run.paused = run.upload != Upload::KeepsSlot;
+                run.stopped_by = Some(UploadHold::Paused);
                 if run.upload == Upload::Sending {
                     run.upload = Upload::SteppingAside(std::time::Instant::now());
                 }
@@ -735,9 +754,12 @@ impl EngramState {
 
     /// Whether backups were paused while the run in the slot was working.
     pub(crate) fn upload_is_paused(&self) -> bool {
-        self.run_slot
-            .lock()
-            .is_ok_and(|slot| slot.run.is_some_and(|run| run.paused))
+        self.upload_stopped_by() == Some(UploadHold::Paused)
+    }
+
+    /// Why the upload of the run in the slot stopped, if it isn't for a request.
+    pub(crate) fn upload_stopped_by(&self) -> Option<UploadHold> {
+        self.run_slot.lock().ok()?.run?.stopped_by
     }
 
     fn pause_is_on(&self) -> bool {
@@ -751,11 +773,29 @@ impl EngramState {
     }
 
     /// Since when the running upload has been asked to stop, by a person's
-    /// request that waits for it or by a pause.
+    /// request that waits for it, by a pause or, if the schedule started it, by
+    /// a network that became metered. An upload asks this again and again, and
+    /// that is what finds the metered network.
     pub(crate) fn upload_must_step_aside(&self) -> Option<std::time::Instant> {
-        match self.run_slot.lock().ok()?.run?.upload {
+        let run = self.run_slot.lock().ok()?.run?;
+        match run.upload {
+            Upload::SteppingAside(since) => return Some(since),
+            Upload::Sending if run.scheduled => {}
+            Upload::No | Upload::Sending => return None,
+        }
+        // Not under the lock: the look at the network can take two seconds.
+        if !self.upload_gate().metered_now() {
+            return None;
+        }
+        let mut slot = self.run_slot.lock().ok()?;
+        let run = slot.run.as_mut()?;
+        if run.upload == Upload::Sending && run.scheduled {
+            run.stopped_by = Some(UploadHold::MeteredNetwork);
+            run.upload = Upload::SteppingAside(crate::upload_gate::metered_since());
+        }
+        match run.upload {
             Upload::SteppingAside(since) => Some(since),
-            Upload::No | Upload::KeepsSlot | Upload::Sending => None,
+            Upload::No | Upload::Sending => None,
         }
     }
 

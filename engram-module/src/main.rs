@@ -70,6 +70,8 @@ mod session_offsets_watch;
 mod settings;
 mod signals;
 mod thread_protection;
+mod upload_gate;
+use upload_gate::UploadHold;
 
 use std::{
     error::Error,

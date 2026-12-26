@@ -314,7 +314,9 @@ order of their entry ids instead. The scheduler (`scheduler.rs`, a
 five-minute sampler) runs a full capture once the last one is 24 hours old, and
 at 72 hours whatever the power state. No filesystem or session event triggers a
 capture: the event input is hard-wired off. On a metered network capture still
-stages locally and upload waits. Capture stops after three staged generations
+stages locally and upload waits; `upload_gate.rs` is the one place that says
+whether Engram may upload by itself (a pause, missing credit or a metered
+network), for backups and session uploads alike. Capture stops after three staged generations
 await publication, and after three consecutive real failures in an unchanged
 environment (a new executable, catalog, config or source re-arms it; a
 successful run resets the streak). A run that failed only because the cloud gave
@@ -623,7 +625,8 @@ durable end (`offset_mismatch`); it is local work and never waits for an
 upload. `session.offsets` reads `{durableOffset, cloudOffset}` locally;
 `session.status` says whether a session lives here, elsewhere or nowhere, and a
 session that lives elsewhere can't be written here (`session_door/place.rs`);
-`session.cover` drives a bounded writer pass and reports its confirmed progress;
+`session.cover` drives a bounded writer pass and reports its confirmed progress,
+or only reports it while uploads wait;
 `session.read` reads flat byte ranges, from the cloud copy when local history
 was folded away; `session.digest` answers the stream's SHA-256 from the local
 index. Refusals are a closed, classified set (`STREAM_REFUSALS`,

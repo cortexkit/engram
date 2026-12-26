@@ -70,6 +70,8 @@ impl WriterDeferral {
 pub(crate) enum WriterOutcome {
     Uploaded(usize),
     Deferred(WriterDeferral),
+    /// Nothing holds back this session, but Engram uploads nothing now.
+    Held(crate::UploadHold),
 }
 
 impl WriterOutcome {
@@ -77,13 +79,14 @@ impl WriterOutcome {
         match self {
             Self::Uploaded(count) => serde_json::json!({"uploaded": count}),
             Self::Deferred(reason) => reason.json(),
+            Self::Held(hold) => serde_json::json!({"deferred": hold.code()}),
         }
     }
     pub(crate) fn require_upload(self) -> Result<(), (String, String)> {
         match self {
             Self::Uploaded(_) => Ok(()),
-            Self::Deferred(reason) => {
-                let detail = reason.json();
+            outcome @ (Self::Deferred(_) | Self::Held(_)) => {
+                let detail = outcome.json();
                 Err((
                     detail["deferred"].as_str().unwrap().into(),
                     detail.to_string(),

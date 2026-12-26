@@ -158,6 +158,9 @@ impl EngramState {
             // Its answer is the finished upload, and a person waits for it.
             guard.keep_slot();
         }
+        if caller == CaptureCaller::Scheduler {
+            guard.nobody_asked();
+        }
         let scope = self.store.as_ref().zip(
             self.enrollment_checked()
                 .ok()
@@ -2526,7 +2529,9 @@ impl EngramState {
             if !published {
                 return Err((
                     "unavailable".into(),
-                    credit_pause.unwrap_or_else(|| "the project capture was not published".into()),
+                    credit_pause
+                        .or(stepped_aside)
+                        .unwrap_or_else(|| "the project capture was not published".into()),
                 ));
             }
             let name = capture_cloud(&ks)

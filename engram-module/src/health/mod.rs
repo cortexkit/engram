@@ -1611,7 +1611,7 @@ impl EngramState {
         // credit would hold them anyway.
         let metered_hold = snap.enrolled
             && cloud_configured
-            && snap.staged_unpublished > 0
+            && (snap.staged_unpublished > 0 || snap.session_backup.uploads_waiting)
             && snap.backup_pause.is_none()
             && credit_notice.is_none()
             && active_run != RunKind::Backup.metric_code()

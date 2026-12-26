@@ -35,7 +35,7 @@ pub(super) struct OverviewInputs {
     pub(super) run_paused: bool,
     pub(super) held_upload: Option<HeldUpload>,
     pub(super) credit: Option<super::credit::Reading>,
-    /// A staged backup waits because the network is metered.
+    /// A backup or a conversation waits because the network is metered.
     pub(super) metered_hold: bool,
     /// The account's backups are being deleted until then, so there is none.
     pub(super) wipe_ready_at_ms: Option<u64>,
@@ -46,6 +46,10 @@ pub(super) struct OverviewInputs {
 impl OverviewInputs {
     pub(super) fn render(self) -> Value {
         let out_of_credit = self.credit.is_some_and(|credit| credit.status.exhausted());
+        // After that day the backups are gone, so no other problem hides it.
+        let credit_first = self
+            .credit
+            .is_some_and(super::credit::Reading::threatens_backups);
         // Such a run stops within a minute, or goes on only because somebody
         // waits for its answer; backups as a whole are paused already.
         let stopping = self.pause.is_some()
@@ -65,7 +69,7 @@ impl OverviewInputs {
             } else {
                 "backing_up"
             }
-        } else if self.health_problem.is_some() {
+        } else if self.health_problem.is_some() && !credit_first {
             "failing"
         } else if out_of_credit {
             super::credit::PAUSED
@@ -87,12 +91,19 @@ impl OverviewInputs {
                 reply["code"] = json!("paused");
                 reply["sentence"] = json!(paused_sentence(pause, self.now_ms, self.held_upload));
             }
-        } else if let Some(problem) = &self.health_problem {
+        } else if let Some(problem) = self.health_problem.as_ref().filter(|_| !credit_first) {
             reply["code"] = problem["code"].clone();
             reply["sentence"] = problem["sentence"].clone();
         } else if out_of_credit {
             reply["code"] = json!(super::credit::PAUSED);
-            if let Some(sentence) = self.credit.and_then(super::credit::Reading::notice) {
+            if let Some(mut sentence) = self.credit.and_then(super::credit::Reading::notice) {
+                if let Some(other) = self
+                    .health_problem
+                    .as_ref()
+                    .and_then(|problem| problem["sentence"].as_str())
+                {
+                    sentence = format!("{sentence} {other}");
+                }
                 reply["sentence"] = json!(sentence);
             }
         } else if let Some(pause) = self.pause {
@@ -105,7 +116,7 @@ impl OverviewInputs {
                 self.now_ms
             ));
         } else if self.metered_hold {
-            reply["code"] = json!("network_metered");
+            reply["code"] = json!(super::METERED_CODE);
             reply["sentence"] = json!(super::METERED_SENTENCE);
         }
         if let Some(notice) = self.upload_lapse_notice {
@@ -216,7 +227,7 @@ impl EngramState {
             pause,
             credit: self.backup_usage_cache.credit.latest(account),
             metered_hold: cloud_configured
-                && stats.staged_unpublished > 0
+                && (stats.staged_unpublished > 0 || self.conversations_wait_to_upload())
                 && self.metered_network_holds_uploads(),
             wipe_ready_at_ms: self.backup_usage_cache.wipe_ready_at_ms(account, now_ms),
             last_backup_at,

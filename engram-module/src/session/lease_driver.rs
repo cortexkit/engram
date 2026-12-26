@@ -1868,6 +1868,7 @@ pub(crate) fn upload_cloud_error(error: crate::cloud::CloudError) -> UploadError
         crate::cloud::CloudError::Rejected(status, body) => {
             UploadError::from_status_body(*status, body)
         }
+        crate::cloud::CloudError::SteppedAside => UploadError::SteppedAside,
         _ => UploadError::Rejected(format!("{error:?}")),
     }
 }

@@ -1671,8 +1671,14 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
         "session.digest" => digest(state, session_ref, stream, params),
         "session.cover" => {
             // Local-only coverage never waits for a writer or contacts the cloud.
-            if checked_enrollment(state)?.is_none() {
+            let Some(ks) = checked_enrollment(state)? else {
                 return offset_reply(state, session_ref, stream, false);
+            };
+            // Modules call this by themselves, so it uploads only when Engram may
+            // upload by itself. Otherwise it says how far the cloud has got,
+            // without waiting for a pass that is just being stopped.
+            if state.upload_gate().hold(ks.account_id).is_some() {
+                return offsets(state, session_ref, stream);
             }
             let lane = state.session_lane_for(session_ref);
             let _lane = lane
@@ -1682,6 +1688,10 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
             let Some(ks) = checked_enrollment(state)? else {
                 return offset_reply(state, session_ref, stream, false);
             };
+            // Again under the lane: this may have waited there for long.
+            if state.upload_gate().hold(ks.account_id).is_some() {
+                return offsets(state, session_ref, stream);
+            }
             // An idle release happens only once every admitted byte is in the
             // cloud, and any later admit re-takes the lease first, so an
             // idle-released session is already covered: answer from local
@@ -1703,10 +1713,14 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
             }
             let target = state
                 .session_door_cloud_target(&ks)
-                .map_err(|_| refusal("lease_unavailable"))?;
-            state
-                .drive_session_writer(&target, &ks, session_ref, false)
-                .map_err(route_error)?;
+                .map_err(|_| refusal("lease_unavailable"))?
+                .with_upload_stop(state.upload_stop(ks.account_id));
+            match state.drive_session_writer(&target, &ks, session_ref, false) {
+                Err((code, _)) if code == crate::backup_app::STEPPED_ASIDE_CODE => {}
+                result => {
+                    result.map_err(route_error)?;
+                }
+            }
             offsets(state, session_ref, stream)
         }
         "session.read" => read(state, session_ref, stream, params),

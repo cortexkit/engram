@@ -6,6 +6,7 @@ use crate::*;
 use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
 use engram_worker_harness::WorkerHarness;
 use serde_json::Value;
+use std::time::Duration;
 
 /// A computer with one module and one plain project folder, one published
 /// full backup, and a newer full backup that is only staged. The staged one
@@ -268,6 +269,78 @@ fn a_project_run_changes_nothing_when_the_waiting_backup_cannot_upload() {
         reply["generation"], 3,
         "a refused key must stay usable for the retry"
     );
+    assert_eq!(f.ledger(), [(1, true), (2, true), (3, true)]);
+}
+
+/// Somebody asks for a project's backup and then pauses. That stops the full
+/// backup that is uploaded first, and also the project's own upload.
+#[test]
+fn a_pause_stops_a_projects_backup_and_the_full_one_before_it() {
+    use crate::backup_app::UPLOAD_PAUSED_SENTENCE;
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xc9) else { return };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    f.state.settings.test_cloud_url(&proxy.url());
+    let paused_during_an_upload = |key: &str| {
+        const SLOW: Duration = Duration::from_secs(40);
+        let (state, account) = (Arc::clone(&f.state), f.account());
+        proxy.set_fault(Some(Box::new(move |request| {
+            (request.method == "PUT").then(|| {
+                let store = state.store.as_ref().unwrap();
+                store
+                    .with_backup_app_write(account, |write| {
+                        write.put_pause(engram_store::BackupPause {
+                            started_at_ms: backup_app::now_ms(),
+                            until_at_ms: None,
+                        })
+                    })
+                    .unwrap();
+                state.pause_running_upload();
+                ProxyFault::DelayResponse(SLOW)
+            })
+        })));
+        let began = std::time::Instant::now();
+        let refusal = f.project_run(key).unwrap_err();
+        assert!(began.elapsed() < SLOW, "it stopped before the slow answers");
+        proxy.set_fault(None);
+        refusal
+    };
+
+    let refusal = paused_during_an_upload("first");
+    assert_eq!(refusal.code, WAITING_BACKUP_CODE);
+    assert_eq!(refusal.detail["retryable"], true);
+    assert_eq!(
+        refusal.detail["message"],
+        format!(
+            "The last full backup is still waiting to upload, so this backup didn't start. \
+             {UPLOAD_PAUSED_SENTENCE}"
+        )
+    );
+    let history = f.history();
+    assert_eq!(history[1]["code"], "upload_stepped_aside");
+    assert_eq!(history[1]["outcome"], "staged");
+    assert_eq!(history[1]["reason"], UPLOAD_PAUSED_SENTENCE);
+    assert_eq!(f.ledger(), [(1, true), (2, false)]);
+
+    // What somebody asks for after the pause began runs.
+    let published = f.state.backup_publish(&f.with(json!({}))).unwrap();
+    assert_eq!(published["generation"], 2);
+
+    let refusal = paused_during_an_upload("second");
+    assert_eq!(refusal.code, "unavailable");
+    assert_eq!(refusal.detail["message"], UPLOAD_PAUSED_SENTENCE);
+    assert_eq!(f.ledger(), [(1, true), (2, true), (3, false)]);
+    // It goes on when the pause ends.
+    f.store()
+        .with_backup_app_write(f.account(), |write| write.clear_pause())
+        .unwrap();
+    let uploaded = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(drain_staged_backlog(
+            Arc::clone(&f.state),
+            f.with(json!({})),
+        ));
+    assert!(uploaded);
     assert_eq!(f.ledger(), [(1, true), (2, true), (3, true)]);
 }
 

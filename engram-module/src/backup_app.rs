@@ -79,25 +79,27 @@ pub(crate) const ACCOUNT_GONE_CODE: &str = "account_gone";
 pub(crate) const ACCOUNT_GONE_SENTENCE: &str = "The backup account of this computer was deleted, and its cloud backups with it. Turn on backup to start again.";
 
 pub(crate) const NO_CLOUD_CODE: &str = "publish_cloud_not_configured";
-/// An upload that stopped to make way for a person's request or for a pause.
+/// An upload that stopped to make way for a person's request, for a pause or
+/// because the network became metered.
 pub(crate) const STEPPED_ASIDE_CODE: &str = "upload_stepped_aside";
 pub(crate) const STEPPED_ASIDE_SENTENCE: &str =
     "The upload paused for something you asked for. It continues by itself.";
 pub(crate) const UPLOAD_PAUSED_SENTENCE: &str =
     "The upload stopped because you paused backups. It goes on when the pause ends.";
 
-pub(crate) fn stepped_aside_sentence(paused: bool) -> &'static str {
-    if paused {
-        UPLOAD_PAUSED_SENTENCE
-    } else {
-        STEPPED_ASIDE_SENTENCE
+pub(crate) fn stepped_aside_sentence(held: Option<crate::UploadHold>) -> &'static str {
+    match held {
+        Some(crate::UploadHold::Paused) => UPLOAD_PAUSED_SENTENCE,
+        Some(_) => METERED_SENTENCE,
+        None => STEPPED_ASIDE_SENTENCE,
     }
 }
 pub(crate) const NO_CLOUD_SENTENCE: &str = "This computer isn't set up for cloud backup.";
 
 /// Why nothing uploads while the network is metered and the setting that would
 /// allow it is off.
-pub(crate) const METERED_SENTENCE: &str = "Backups are waiting because this network is metered. Connect to another network, or turn on Upload on metered networks.";
+pub(crate) const METERED_CODE: &str = "network_metered";
+pub(crate) const METERED_SENTENCE: &str = "Backups and conversations wait to upload because this network is metered. Connect to another network, or turn on Upload on metered networks.";
 
 fn no_cloud() -> Refusal {
     (NO_CLOUD_CODE.into(), NO_CLOUD_SENTENCE.into())
