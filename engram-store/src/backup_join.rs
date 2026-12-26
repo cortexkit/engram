@@ -258,10 +258,27 @@ impl EngramStore {
         })
     }
 
+    /// The joins for which this computer began to change the account's list and that
+    /// were never handed their answer: running ones, and those that ended with the
+    /// other computer still on the list. A failed join loses its challenge once
+    /// nothing of it is left there.
+    pub fn unanswered_backup_join_offers(&self) -> Result<Vec<BackupJoinOffer>, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM backup_join_offers
+                 WHERE phase IN ('approving','failed') AND challenge_id IS NOT NULL
+                 ORDER BY created_at_ms,request"
+            ))?
+            .query_map([], decode)?
+            .collect()
+        })
+    }
+
     pub fn prune_backup_join_offers(&self, before_ms: u64) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.execute(
-                "DELETE FROM backup_join_offers WHERE phase NOT IN ('authorized','approving') AND finished_at_ms<=?1",
+                "DELETE FROM backup_join_offers WHERE phase NOT IN ('authorized','approving') AND finished_at_ms<=?1
+                   AND NOT (phase='failed' AND challenge_id IS NOT NULL)",
                 [sql_u64(before_ms)?],
             )?;
             Ok(())
