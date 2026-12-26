@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 type Refusal = (String, String);
 
+const SELECTED_FILE_LEAF: &str = "selected-file";
+
 #[derive(Default)]
 struct Requested {
     whole: bool,
@@ -313,7 +315,7 @@ impl RestoreSelection {
             // A project can have a single file as an entry. Such an entry is
             // that file, wherever it goes.
             let is_one_file = engram_core::repo_backup::file_basename(&entry.entry_id).is_some();
-            for (child, (file, items)) in selected {
+            for (child, (file, mut items)) in selected {
                 if child
                     .match_indices('/')
                     .any(|(end, _)| dirs.contains(&child[..end]))
@@ -331,8 +333,19 @@ impl RestoreSelection {
                 // the key is private to the journal, not a manifest ID.
                 let selector = &request.children[child];
                 let key = blake3::hash(selector.as_bytes()).to_hex();
+                let mut original_leaf = None;
                 let id = if file {
-                    engram_core::repo_backup::selected_file_id(&key, &items[0].path)
+                    use engram_core::repo_backup::{parse, selected_file_id};
+                    let leaf = &mut items[0].path;
+                    // Version 0.1.0 uses the include-list grammar to recognize a
+                    // file swap. Give its verifier a leaf it can decode, and use
+                    // the same leaf in the recorded preparation and preimage.
+                    if !parse(leaf)
+                        .is_ok_and(|list| matches!(&list[..], [only] if only.path == *leaf))
+                    {
+                        original_leaf = Some(std::mem::replace(leaf, SELECTED_FILE_LEAF.into()));
+                    }
+                    selected_file_id(&key, leaf)
                 } else {
                     format!("repo/restore-{key}/tree/00")
                 };
@@ -342,6 +355,7 @@ impl RestoreSelection {
                     Label {
                         entry: entry.entry_id.clone(),
                         selector: selector.clone(),
+                        original_leaf,
                         prefix: if file {
                             child
                                 .rsplit_once('/')
@@ -388,6 +402,7 @@ struct Label {
     entry: String,
     selector: String,
     prefix: String,
+    original_leaf: Option<String>,
 }
 
 impl ScopedPaths {
@@ -396,6 +411,7 @@ impl ScopedPaths {
     }
 
     pub(super) fn item(&self, id: &str, path: &str) -> (String, String) {
+        let path = self.display_leaf(id, path);
         match self.0.get(id) {
             Some(label) if !label.prefix.is_empty() => {
                 (label.entry.clone(), format!("{}/{path}", label.prefix))
@@ -405,11 +421,34 @@ impl ScopedPaths {
         }
     }
 
+    pub(super) fn display_leaf<'a>(&'a self, id: &str, path: &'a str) -> &'a str {
+        if path == SELECTED_FILE_LEAF {
+            if let Some(leaf) = self
+                .0
+                .get(id)
+                .and_then(|label| label.original_leaf.as_deref())
+            {
+                return leaf;
+            }
+        }
+        path
+    }
+
     pub(super) fn report(&self, lines: Vec<String>) -> Vec<String> {
         lines
             .into_iter()
             .map(|line| {
                 if let Some((id, message)) = line.split_once(": ") {
+                    // A selected file can report that privileged mode bits were dropped.
+                    if let Some((leaf, rest)) = message
+                        .strip_prefix('\'')
+                        .and_then(|message| message.split_once('\''))
+                    {
+                        let original = self.display_leaf(id, leaf);
+                        if leaf != original {
+                            return format!("{}: '{original}'{rest}", self.selector(id));
+                        }
+                    }
                     format!("{}: {message}", self.selector(id))
                 } else {
                     line

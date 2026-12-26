@@ -1125,6 +1125,18 @@ impl EngramState {
             .iter()
             .flat_map(|group| (0..group.len()).map(move |at| (group, at)));
         let planned = |place: usize| (&entries[place], &plan[entry_plans[place].clone()]);
+        let install_refusal = |entry_id: &str, mut error, installed: &[String]| {
+            if let engram_core::restore::RestoreError::PlanChanged { consequences, .. } = &mut error
+            {
+                for change in consequences {
+                    let path = labels.display_leaf(&change.entry_id, &change.path);
+                    if path != change.path {
+                        change.path = path.into();
+                    }
+                }
+            }
+            restore_install_refusal(entry_id, error, installed)
+        };
         for (group, at) in order {
             if at == 0 {
                 if let Some(job) = job {
@@ -1149,9 +1161,7 @@ impl EngramState {
                     for (entry, entry_plan) in group.iter().map(|&place| planned(place)) {
                         let entry_id = &entry.entry_id;
                         run.refuse_drift(entry_id, entry_plan, &journal)
-                            .map_err(|error| {
-                                restore_install_refusal(entry_id, error, &installed)
-                            })?;
+                            .map_err(|error| install_refusal(entry_id, error, &installed))?;
                     }
                 }
             }
@@ -1238,7 +1248,7 @@ impl EngramState {
                             );
                             (code, name_committed(message, &installed))
                         }
-                        _ => restore_install_refusal(&entry.entry_id, error, &installed),
+                        _ => install_refusal(&entry.entry_id, error, &installed),
                     };
                     if unrecovered {
                         // Leave the run's trees for recovery; the live owner must
@@ -1251,10 +1261,15 @@ impl EngramState {
                     refusal
                 })?;
             if let Some(retained) = outcome.retained_unconsented_data {
+                let paths: Vec<_> = retained
+                    .unconsented_paths
+                    .iter()
+                    .map(|path| labels.display_leaf(&retained.entry_id, path))
+                    .collect();
                 retained_unconsented_data.push(json!({
                     "entry": retained.entry_id,
                     "path": retained.path,
-                    "unconsentedPaths": retained.unconsented_paths,
+                    "unconsentedPaths": paths,
                 }));
             }
             if let Some(error) = outcome.cleanup_error {

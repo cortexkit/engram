@@ -1112,6 +1112,54 @@ fn a_log_is_not_put_beside_a_database_that_stays() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+fn assert_v010_file_journal(state: &EngramState, live: &Path) -> PathBuf {
+    let store = state.store.as_ref().unwrap();
+    let summary = store
+        .restore_run_summaries()
+        .unwrap()
+        .into_iter()
+        .find(|run| run.states.contains("installed"))
+        .expect("the interrupted swap is still installed");
+    let rows = RestoreRunRows::load(store, summary.restore_id).unwrap();
+    let [row] = &rows[..] else {
+        panic!("expected one installed entry")
+    };
+    let parts: Vec<_> = row.entry_id.split('/').collect();
+    let ["repo", _, "file", hex] = &parts[..] else {
+        panic!("not a v0.1.0 file entry: {}", row.entry_id);
+    };
+    assert!(hex.len().is_multiple_of(2));
+    let leaf = String::from_utf8(
+        hex.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    // The released verifier recognizes a file only if include-list parsing
+    // returns the decoded name unchanged.
+    assert!(
+        matches!(engram_core::repo_backup::parse(&leaf).as_deref(), Ok([item]) if item.path == leaf),
+        "v0.1.0 would treat {leaf:?} as a directory",
+    );
+    let detail = rows.recovery_detail().unwrap();
+    assert_eq!(detail.target(&row.entry_id).unwrap(), live);
+    assert_eq!(
+        detail.preparations[&row.entry_id]
+            .nodes
+            .keys()
+            .collect::<Vec<_>>(),
+        [&leaf]
+    );
+    assert_eq!(detail.consented_plan.len(), 1);
+    assert_eq!(detail.consented_plan[0].entry_id, row.entry_id);
+    assert_eq!(detail.consented_plan[0].path, leaf);
+    let key = engram_core::restore::restore_entry_key(&row.entry_id).unwrap();
+    detail.scratch_dirs[&row.entry_id].join("undo").join(key)
+}
+
 /// Web projects are full of names like this one. A project's `.engram` list refuses it
 /// as a pattern, but the folder that holds the file can be listed.
 #[test]
@@ -1165,6 +1213,7 @@ fn a_file_with_the_name_of_a_pattern_is_restored_and_undone_as_a_file() {
             put_back();
             let result = state.restore_run(&request).unwrap();
             assert_eq!(result["restored"], request["paths"]);
+            assert_eq!(result["plan"][0]["path"], NAME);
             assert_eq!(std::fs::read(&live).unwrap(), b"backed up");
             if present {
                 let copies = PathBuf::from(result["preRestoreBackup"].as_str().unwrap());
@@ -1189,16 +1238,78 @@ fn a_file_with_the_name_of_a_pattern_is_restored_and_undone_as_a_file() {
             RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
             assert!(stopped.is_err());
             assert_eq!(std::fs::read(&live).unwrap(), b"backed up");
+            let undo = assert_v010_file_journal(&state, &live);
+            if present {
+                // Equal length, different contents: recovery must verify the digest.
+                std::fs::write(&live, b"user edit").unwrap();
+                drop(state);
+                state = ceremony_test_state_at(home.join("engram")).1;
+                boot_recovery(&state).unwrap();
+                let refusal = state.check_restore_recovery_paths([&live]).unwrap_err();
+                assert_eq!(refusal.0, "restore_recovery_pending");
+                assert_eq!(std::fs::read(&live).unwrap(), b"user edit");
+                assert_eq!(std::fs::read(&undo).unwrap(), b"mine");
+                std::fs::write(&live, b"backed up").unwrap();
+            }
             drop(state);
             state = ceremony_test_state_at(home.join("engram")).1;
             register_test_roots(&state, vec![root.clone()]);
             boot_recovery(&state).unwrap();
             assert_undone("stopped after the swap");
+            state.check_restore_recovery_paths([&live]).unwrap();
 
             state.restore_run(&request).unwrap();
             assert_eq!(std::fs::read(&live).unwrap(), b"backed up");
         }
     }
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_file_with_the_name_of_a_pattern_keeps_its_name_in_restore_consequences() {
+    const NAME: &str = "[id].tsx";
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let source = home.join("pattern-source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join(NAME), b"backed up").unwrap();
+    let (generation, root, file) = restored_single_file(&home, &state, &source, "filetree");
+    let request = json!({
+        "generation": generation, "targetRoot": root, "overwrite": true,
+        "paths": [format!("single/data/{NAME}")], "keepBackup": false,
+    });
+    std::fs::write(&file, b"mine").unwrap();
+
+    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|_, live| {
+            std::fs::write(live, b"changed during restore").unwrap();
+        }));
+    });
+    let result = state.restore_run(&request);
+    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| hook.borrow_mut().take());
+    let (code, message) = result.unwrap_err();
+    assert_eq!(code, "restore_plan_changed", "{message}");
+    assert!(message.contains(&format!("{NAME}:Replace")), "{message}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"changed during restore");
+
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|id, scratch| {
+            let key = engram_core::restore::restore_entry_key(id).unwrap();
+            std::fs::write(scratch.join("undo").join(key), b"changed after swap").unwrap();
+            Ok(())
+        }));
+    });
+    let result = state.restore_run(&request);
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+    let result = result.unwrap();
+    let retained = &result["retainedUnconsentedData"][0];
+    assert_eq!(retained["unconsentedPaths"], json!([NAME]));
+    assert_eq!(
+        std::fs::read(retained["path"].as_str().unwrap()).unwrap(),
+        b"changed after swap"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"backed up");
     drop(state);
     std::fs::remove_dir_all(home).unwrap();
 }
