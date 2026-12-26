@@ -184,10 +184,11 @@ impl Rig {
             path,
             state,
             proxy,
-            target: _,
+            target,
             id,
         } = self;
-        drop(state);
+        release_store_device_leases(&state);
+        drop((target, state));
         session::device_lease::worker_features::forget_answers();
         change(&path);
         let (path, state) = ceremony_test_state_at(path);
@@ -223,12 +224,31 @@ impl Rig {
         for entry in std::fs::read_dir(&self.path).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().into_string().unwrap();
-            if entry.file_type().unwrap().is_file() && !name.contains(".db") {
-                std::fs::copy(entry.path(), path.join(name)).unwrap();
+            // `.db` files come from the consistent snapshot below. `.lease` files
+            // are lock files held by the running store, not data on its disk.
+            if entry.file_type().unwrap().is_file()
+                && !name.contains(".db")
+                && !name.ends_with(".lease")
+            {
+                // A plain Windows copy can inherit the test runner's owner
+                // instead of the user who owns the enrollment file.
+                let destination = path.join(name);
+                let mut source = std::fs::File::open(entry.path()).unwrap();
+                let mut copy = engram_core::private_fs::create_file(&destination).unwrap();
+                std::io::copy(&mut source, &mut copy).unwrap();
+                drop(copy);
+                #[cfg(windows)]
+                engram_core::private_fs::verify_private(&destination).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = destination.metadata().unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o600);
+                }
             }
         }
         if let Some(store) = store {
-            std::fs::copy(store, path.join("store.db")).unwrap();
+            snapshot_sqlite_db(store, &path.join("store.db"));
         }
         let (path, state) = ceremony_test_state_at(path);
         let vault = |state: &EngramState| state.keystore.as_ref().unwrap().test_vault();
@@ -240,9 +260,11 @@ impl Rig {
     pub(super) fn computer(&self, path: PathBuf, state: EngramState) -> Computer {
         state.settings.test_cloud_url(&self.proxy.url());
         let target = cloud::CloudTarget::new(self.proxy.url(), self.target.jwt.clone(), None);
-        target
-            .ensure_worker_token(&state.enrollment().unwrap())
-            .unwrap();
+        let enrollment = state
+            .enrollment_checked()
+            .unwrap_or_else(|(code, _)| panic!("fixture enrollment refused: {code}"))
+            .expect("fixture has no enrollment");
+        target.ensure_worker_token(&enrollment).unwrap();
         Computer {
             path,
             state,
@@ -259,10 +281,7 @@ impl Rig {
 
     pub(super) fn snapshot(&self) -> PathBuf {
         let copy = self.path.join("old.db");
-        rusqlite::Connection::open(self.path.join("store.db"))
-            .unwrap()
-            .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
-            .unwrap();
+        snapshot_sqlite_db(&self.path.join("store.db"), &copy);
         copy
     }
 
@@ -346,8 +365,17 @@ impl Rig {
     }
 
     pub(super) fn close(self) {
-        drop(self.state);
-        std::fs::remove_dir_all(self.path).unwrap();
+        let Self {
+            worker,
+            client,
+            path,
+            state,
+            proxy,
+            target,
+            id: _,
+        } = self;
+        drop((proxy, target, client, worker));
+        close_state_and_remove_dir(state, &path);
     }
 }
 
@@ -359,8 +387,13 @@ pub(super) struct Computer {
 
 impl Computer {
     pub(super) fn close(self) {
-        drop(self.state);
-        std::fs::remove_dir_all(self.path).unwrap();
+        let Self {
+            path,
+            state,
+            target,
+        } = self;
+        drop(target);
+        close_state_and_remove_dir(state, &path);
     }
 }
 

@@ -107,8 +107,7 @@ fn renewal_tick_writes_only_covered_lease_rows_real_worker() {
         assert!(row.renewal_deadline_unix_ms.is_some());
     }
     drop(db);
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -194,8 +193,7 @@ fn renewal_keeps_an_idle_holder_with_a_pending_discard_during_a_slow_read() {
         assert!(renewed.renewal_deadline_unix_ms.unwrap() > prior_deadline);
         upload.join().unwrap().unwrap();
     });
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -224,8 +222,7 @@ fn successful_renewal_clears_an_earlier_renewal_failure_real_worker() {
         false,
         "a successful renewal must end the earlier failure"
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -270,8 +267,7 @@ fn renewal_reconciles_its_own_term_after_the_local_grant_expires_real_worker() {
         store.lease_loss_cause(id).unwrap(),
         Some(LeaseLossCause::Expired)
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -293,8 +289,7 @@ fn renewal_deadline_refresh_skips_equal_values() {
     refresh_renewal_deadlines(store, [&row], 124).unwrap();
     assert_eq!(observed_lease_updates(&db), [session]);
     drop(db);
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 fn recover_previous_instance(lease_state: engram_store::LeaseState, sibling: bool) {
@@ -407,8 +402,7 @@ fn recover_previous_instance(lease_state: engram_store::LeaseState, sibling: boo
         .unwrap()
         .previous_lease_waits
         .contains(&id));
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -469,8 +463,7 @@ fn restart_renewal_does_not_demote_inherited_lease_during_recovery_real_worker()
     assert_eq!(after.state, LeaseState::Active, "{after:?}");
     assert!(after.classification_term.unwrap() > before.classification_term.unwrap());
     assert_eq!(state.health_report().2["sessionBackupBlocked"], false);
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -547,8 +540,7 @@ fn restart_retries_a_lost_lease_cas_without_new_wal_real_worker() {
         store.get_lease_state(old_expired.session_ref).unwrap(),
         Some(old_expired)
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -618,6 +610,7 @@ fn restart_exact_head_queue(change_queued_term: bool) {
         assert_eq!(row.state, LeaseState::Active);
         old_terms.push(row.classification_term.unwrap());
     }
+    release_store_device_leases(&state);
     drop(state);
     session::device_lease::TEST_INSTANCE_ID.set(Some([0xd2; 16]));
     let (_, restarted) = ceremony_test_state_at(path);
@@ -959,8 +952,7 @@ fn writer_history_survives_lost_cas_reply_at_idle_wake_real_worker() {
         offset + 4
     );
     let slab_gets = count_idle_wake_slab_gets(&proxy, &slabs);
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
     assert_exact_writer_history(id, slab_gets, &lines);
 }
 
@@ -996,6 +988,7 @@ fn writer_history_survives_lost_cas_reply_at_restart_real_worker() {
         .unwrap()
         .classification_term;
 
+    release_store_device_leases(&state);
     drop(state);
     session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
     cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
@@ -1015,8 +1008,7 @@ fn writer_history_survives_lost_cas_reply_at_restart_real_worker() {
     assert_eq!(row.state, engram_store::LeaseState::Active);
     assert!(row.classification_term > old_term);
     let slab_gets = count_idle_wake_slab_gets(&proxy, &slabs);
-    drop(restarted);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(restarted, &path);
     assert_exact_writer_history(id, slab_gets, &lines);
 }
 
@@ -1145,8 +1137,7 @@ fn recovery_retries_exact_head_after_own_cas_race_real_worker() {
         store.get_lease_state(id).unwrap().unwrap().state,
         LeaseState::Active
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -1221,8 +1212,7 @@ fn recovery_full_walks_when_receipt_disappears_during_activation_real_worker() {
         store.get_lease_state(id).unwrap().unwrap().state,
         LeaseState::Active
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -1318,8 +1308,8 @@ fn fresh_takeover_after_failed_restart_reuses_own_receipt_real_worker() {
         store.get_lease_state(id).unwrap().unwrap().state,
         LeaseState::Active
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    drop((stale, fresh));
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -1372,6 +1362,7 @@ fn stale_control_head_after_exact_head_restart_real_worker() {
         old_seq
     );
 
+    release_store_device_leases(&state);
     drop(state);
     session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
     cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
@@ -1694,6 +1685,7 @@ fn door_resumes_restart(id: [u8; 16], scheduler_waits_first: bool) {
     let offset = publish_and_prune_writer_history(&worker, &state, &target, id);
     let slabs = idle_wake_slab_paths(&target, &state.enrollment().unwrap(), id);
 
+    release_store_device_leases(&state);
     drop(state);
     session::device_lease::TEST_INSTANCE_ID.set(Some([0x13; 16]));
     cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 1_000));
@@ -1743,8 +1735,7 @@ fn door_resumes_restart(id: [u8; 16], scheduler_waits_first: bool) {
         offset + 4
     );
     let slab_gets = count_idle_wake_slab_gets(&proxy, &slabs);
-    drop(restarted);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(restarted, &path);
     assert_exact_writer_history(id, slab_gets, &lines);
 }
 
@@ -1891,8 +1882,7 @@ fn restart_drain_is_not_held_by_a_stalled_history_walk_real_worker() {
         .get_lease_state(waiting)
         .unwrap()
         .unwrap();
-    drop(restarted);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(restarted, &path);
     assert_eq!(
         first,
         StalledWalkEvent::SlabReadHeld,
@@ -1959,12 +1949,30 @@ fn writer_loop_serves_a_newly_ready_session_while_a_sibling_upload_waits() {
     // before the first head read responds, without waiting out a cadence.
     let progressed = ready_request.recv_timeout(Duration::from_secs(5));
     scheduler.abort();
+    let _ = runtime.block_on(scheduler);
     for id in [slow, ready] {
         drop(state.session_lane_for(id).lock().unwrap());
     }
     runtime.shutdown_timeout(Duration::from_secs(5));
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    proxy.set_fault(None);
+    assert_eq!(
+        state
+            .session_background
+            .verification
+            .stop(Duration::from_secs(30)),
+        0,
+        "verification jobs must drain before store teardown"
+    );
+    assert_eq!(
+        state
+            .session_background
+            .uploads
+            .stop(Duration::from_secs(30)),
+        0,
+        "upload jobs must drain before store teardown"
+    );
+    drop(proxy);
+    close_state_and_remove_dir(state, &path);
     progressed.expect("the next ready session missed its turn while the first pass was blocked");
 }
 
@@ -2054,7 +2062,7 @@ fn writer_loop_keeps_ticking_while_a_history_walk_is_stalled_real_worker() {
         .enable_all()
         .build()
         .unwrap();
-    runtime.spawn(session_writer_scheduler_loop(Arc::clone(&state)));
+    let scheduler = runtime.spawn(session_writer_scheduler_loop(Arc::clone(&state)));
     let first = observed_events.recv().unwrap();
     let after_hold = (first == StalledWalkEvent::SlabReadHeld).then(|| {
         let wake = door_admit(&state, woken, WRITER_INITIAL_HISTORY.len() as u64, b"wake");
@@ -2068,9 +2076,27 @@ fn writer_loop_keeps_ticking_while_a_history_walk_is_stalled_real_worker() {
     // its session before stopping the loop.
     proxy.set_fault(None);
     drop(state.session_lane_for(walked).lock().unwrap());
+    scheduler.abort();
+    let _ = runtime.block_on(scheduler);
     runtime.shutdown_timeout(std::time::Duration::from_secs(5));
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    assert_eq!(
+        state
+            .session_background
+            .verification
+            .stop(std::time::Duration::from_secs(30)),
+        0,
+        "verification jobs must drain before store teardown"
+    );
+    assert_eq!(
+        state
+            .session_background
+            .uploads
+            .stop(std::time::Duration::from_secs(30)),
+        0,
+        "upload jobs must drain before store teardown"
+    );
+    drop(proxy);
+    close_state_and_remove_dir(state, &path);
     assert_eq!(first, StalledWalkEvent::SlabReadHeld);
     assert_eq!(
         after_hold,
@@ -2134,8 +2160,7 @@ fn restart_health_drops_previous_lease_waits_once_this_process_holds_the_lease_r
         .unwrap()
         .state;
     let reason = state.health_report().1;
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
     assert_eq!(
         first_state,
         engram_store::LeaseState::Active,
@@ -2175,8 +2200,7 @@ fn renewal_reuses_its_worker_token_across_ticks_real_worker() {
         .iter()
         .filter(|request| request.method == "POST" && request.path.ends_with("/auth"))
         .count();
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
     assert_eq!(mints, 1, "each renewal tick minted its own worker token");
 }
 
@@ -2216,8 +2240,7 @@ fn writer_history_full_walks_on_forced_take_after_lost_cas_reply_real_worker() {
             hex16(&id)
         )]
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -2321,8 +2344,8 @@ fn door_retries_stale_control_head_until_scheduler_syncs_real_worker() {
         door_admit(&state, id, 0, b"abc").unwrap()["durableOffset"],
         3
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    drop(target);
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -2346,7 +2369,7 @@ fn door_idle_wake_answers_while_verification_is_blocked_real_worker() {
     release_for_idle_wake(&state, &target, id);
 
     const DOOR_DEADLINE: Duration = Duration::from_millis(750);
-    let state = &state;
+    let state_ref = &state;
     std::thread::scope(|scope| {
         let (first_reply, first) = mpsc::channel();
         let (release_inline, inline_wait) = mpsc::channel::<()>();
@@ -2358,7 +2381,7 @@ fn door_idle_wake_answers_while_verification_is_blocked_real_worker() {
                     let _ = inline_wait.recv();
                 })));
             });
-            let _ = first_reply.send(door_admit(state, id, 3, b"d"));
+            let _ = first_reply.send(door_admit(state_ref, id, 3, b"d"));
         });
         assert_eq!(
             first
@@ -2378,7 +2401,8 @@ fn door_idle_wake_answers_while_verification_is_blocked_real_worker() {
                     let _ = background_wait.recv();
                 })));
             });
-            state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+            state_ref
+                .session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
         });
         blocked
             .recv_timeout(Duration::from_secs(5))
@@ -2389,21 +2413,21 @@ fn door_idle_wake_answers_while_verification_is_blocked_real_worker() {
             let request = json!({"sessionRef": hex16(&id)});
             replied
                 .send((
-                    door_admit(state, id, 3, b"d"),
-                    session_door::execute(state, "reserved:mc", "session.cover", &request),
+                    door_admit(state_ref, id, 3, b"d"),
+                    session_door::execute(state_ref, "reserved:mc", "session.cover", &request),
                     session_door::execute(
-                        state,
+                        state_ref,
                         "reserved:mc",
                         "session.checkpoint",
                         &json!({"sessionRef": hex16(&id), "start": 0, "end": 3}),
                     ),
                     session_door::execute(
-                        state,
+                        state_ref,
                         "reserved:mc",
                         "session.trim",
                         &json!({"sessionRef": hex16(&id), "floor": 0}),
                     ),
-                    session_door::execute(state, "reserved:mc", "session.offsets", &request),
+                    session_door::execute(state_ref, "reserved:mc", "session.offsets", &request),
                 ))
                 .unwrap();
         });
@@ -2420,9 +2444,12 @@ fn door_idle_wake_answers_while_verification_is_blocked_real_worker() {
             blocked.try_recv().is_err(),
             "the wake verified history twice"
         );
-        assert_eq!(door_admit(state, id, 3, b"d").unwrap()["durableOffset"], 4);
+        assert_eq!(
+            door_admit(state_ref, id, 3, b"d").unwrap()["durableOffset"],
+            4
+        );
     });
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -2769,8 +2796,7 @@ fn idle_wake_reuses_exact_head_without_slab_gets_real_worker() {
         "idle wake of {offset} bytes ({} slabs): {slab_gets} slab GETs; {lines:?}",
         slabs.len()
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
     assert_eq!(slab_gets, 0, "idle wake replayed folded history: {lines:?}");
     assert_eq!(
         lines,
@@ -2961,10 +2987,8 @@ fn idle_wake_reads_a_foreign_head_whole_only_until_it_is_proven_real_worker() {
         door_admit(&state, id, offset + 6, b"ee").unwrap()["durableOffset"],
         offset + 8
     );
-    drop(foreign);
-    drop(state);
-    std::fs::remove_dir_all(foreign_path).unwrap();
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(foreign, &foreign_path);
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -3024,6 +3048,7 @@ fn idle_released_session_discards_in_background_real_worker() {
         engram_store::LeaseState::Inactive
     );
 
+    release_store_device_leases(&state);
     drop(state);
     let (path, restarted) = ceremony_test_state_at(path);
     restarted.settings.test_cloud_url(&proxy.url());
@@ -3042,8 +3067,8 @@ fn idle_released_session_discards_in_background_real_worker() {
     assert!(!closure().contains(&old_payload));
     let confirmed = store.session_confirmed_state(id).unwrap().unwrap();
     assert_eq!(confirmed.streams[0].floor, payload.len() as u64);
-    drop(restarted);
-    std::fs::remove_dir_all(path).unwrap();
+    drop(scheduled_target);
+    close_state_and_remove_dir(restarted, &path);
 }
 
 #[test]
@@ -3100,8 +3125,7 @@ fn idle_wake_for_trim_walks_slabs_real_worker() {
     );
     assert_eq!(trim().unwrap()["requestedFloor"], floor);
     assert!(store.session_history_receipt(id).unwrap().is_none());
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -3205,8 +3229,7 @@ fn restart_recovery_walks_slabs_when_any_exact_head_condition_fails_real_worker(
             );
         }
         drop(db);
-        drop(state);
-        std::fs::remove_dir_all(path).unwrap();
+        close_state_and_remove_dir(state, &path);
     }
 }
 
@@ -3285,6 +3308,7 @@ fn restart_recovery_with_history(folds: usize, bytes: usize, limit: std::time::D
     let expiry = target.session_status(ks.account_id, sessions[0]).unwrap()["expiryDoMs"]
         .as_u64()
         .unwrap();
+    release_store_device_leases(&state);
     drop(state);
     session::device_lease::TEST_INSTANCE_ID.set(None);
     let (path, restarted) = ceremony_test_state_at(path);
@@ -3413,8 +3437,8 @@ fn restart_recovery_with_history(folds: usize, bytes: usize, limit: std::time::D
         .any(|request| request.json_body.as_ref().is_some_and(|body| {
             body["force"] == true || body["operation"] == "v3.container_take"
         })));
-    drop(restarted);
-    std::fs::remove_dir_all(path).unwrap();
+    drop(proxy);
+    close_state_and_remove_dir(restarted, &path);
     assert!(
         finished
             .iter()
@@ -3466,8 +3490,7 @@ fn restart_recovery_drains_siblings_before_their_wait_deadlines_real_worker() {
             "a waiting sibling should recover immediately once this process holds the device lease"
         );
     }
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -3582,8 +3605,7 @@ fn restart_recovery_never_takes_a_foreign_binding_real_worker() {
         foreign_target.session_status(ks.account_id, id).unwrap(),
         before
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -3628,6 +3650,7 @@ fn check_restart_flush_retry(persistent_fault: bool) {
         .unwrap()
         .classification_term;
     request_session_flush(&state, id).unwrap();
+    release_store_device_leases(&state);
     drop(state);
 
     session::device_lease::TEST_INSTANCE_ID.set(Some([0xb2; 16]));
@@ -3833,8 +3856,7 @@ fn writer_tick_sql_work_follows_actionable_sessions_not_settled_idle_rows() {
     assert_eq!(idle_renewal.1, 0, "idle renewal decoded lease rows");
     assert!(idle_renewal.0 <= 2, "idle renewal did not use a bulk probe");
     drop(db);
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 /// A cloud read that fails while takeover verification reads the head is
@@ -3921,8 +3943,8 @@ fn takeover_verification_retries_a_transient_head_read_failure_real_worker() {
         store.get_lease_state(marker).unwrap().unwrap().state,
         engram_store::LeaseState::Active
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    drop(driver);
+    close_state_and_remove_dir(state, &path);
 }
 
 /// An idle release whose cloud release and readback both fail leaves the row
@@ -3988,6 +4010,7 @@ fn a_failing_idle_release_waits_out_its_backoff_real_worker() {
     let scheduler = runtime.spawn(session_writer_scheduler_loop(Arc::clone(&state)));
     std::thread::sleep(Duration::from_secs(5));
     scheduler.abort();
+    let _ = runtime.block_on(scheduler);
     runtime.shutdown_timeout(Duration::from_secs(5));
     let reads = session_reads(&proxy);
     let store = state.store.as_ref().unwrap();
@@ -4020,8 +4043,25 @@ fn a_failing_idle_release_waits_out_its_backoff_real_worker() {
         .unwrap()
         .idle_release_retry
         .is_none());
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    drop(scheduled);
+    assert_eq!(
+        state
+            .session_background
+            .verification
+            .stop(Duration::from_secs(30)),
+        0,
+        "verification jobs must drain before store teardown"
+    );
+    assert_eq!(
+        state
+            .session_background
+            .uploads
+            .stop(Duration::from_secs(30)),
+        0,
+        "upload jobs must drain before store teardown"
+    );
+    drop(proxy);
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -4064,8 +4104,7 @@ fn idle_release_backoff_doubles_to_five_minutes_and_a_newer_lease_clears_it() {
     let journal = read_fold_journal(store, id).unwrap();
     assert!(journal.idle_release_term.is_none());
     assert!(journal.idle_release_retry.is_none());
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 /// A retry time that was saved while the clock ran ahead can lie days in the
@@ -4229,8 +4268,7 @@ fn a_failed_scheduled_verification_waits_for_its_retry_deadline_real_worker() {
         engram_store::LeaseState::Active,
         "the session verifies once its retry deadline has passed"
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 /// A hub session waiting for its source device keeps an already-due retry
@@ -4267,8 +4305,7 @@ fn an_offline_tick_does_not_wake_every_second_for_a_due_hub_retry_real_worker() 
             .next_retry_at()
             .map(|wake| wake.saturating_duration_since(tokio::time::Instant::now()))
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 /// A session with a flush due is skipped when a door call (here an admit)
@@ -4317,6 +4354,5 @@ fn a_due_flush_skipped_for_a_held_lane_runs_when_the_lane_is_released_real_worke
         store.writer_uploaded_through(id).unwrap(),
         Some(store.session_wal_watermark(id).unwrap())
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }

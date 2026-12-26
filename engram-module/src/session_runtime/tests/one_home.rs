@@ -354,7 +354,7 @@ fn a_computer_with_the_history_is_never_locked_out_real_worker() {
     let keys = replaced.state.enrollment().unwrap();
     let (path, state) = {
         let path = ceremony_test_dir();
-        std::fs::copy(&store, path.join("store.db")).unwrap();
+        snapshot_sqlite_db(&store, &path.join("store.db"));
         ceremony_test_state_at(path)
     };
     state

@@ -2,6 +2,7 @@ use super::*;
 
 const HOUR_MS: u64 = 3_600_000;
 const DRAIN_SLACK_MS: u64 = 300_000;
+const BACKUP_STARTED_TASK_KIND: i64 = 132;
 const MISSING_RPC: &str = "usage-ingest-without-backup-started";
 
 fn samples() -> Value {
@@ -44,6 +45,27 @@ fn enable(worker: &WorkerHarness, setup: &Setup) {
 
 fn hour(worker: &WorkerHarness, setup: &Setup, now: u64) {
     control(worker, setup.account, json!({"op":"drain","now":now}));
+}
+
+fn retry_deadline(worker: &WorkerHarness, setup: &Setup) -> u64 {
+    let response = worker
+        .client_for_account(setup.account)
+        .unwrap()
+        .post_v2(
+            setup.account,
+            "test-v3?quiet_wipe=1",
+            &json!({"operation":"wipe_fixture", "data":{
+                "action":"query_existing",
+                "sql":format!("SELECT deadline FROM v2_tasks WHERE kind={BACKUP_STARTED_TASK_KIND} AND task_key=''"),
+            }}),
+            V2Credential::AccountJwt,
+        )
+        .unwrap();
+    assert_eq!(response.status, 200, "{}", response.text());
+    let tasks = response.json().unwrap();
+    tasks[0]["deadline"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("expected a pending backupStarted deadline: {tasks}"))
 }
 
 fn wait_for_attempt(worker: &WorkerHarness, setup: &Setup) -> Vec<Value> {
@@ -150,14 +172,26 @@ fn backup_started_survives_missing_rpc_and_retries_after_restart() {
         })
         .unwrap();
     let setup = Setup::new([0xb2; 16], 0x4b);
-    let now = now_secs() * 1000;
+    let next_slot = || (now_secs() * 1000 / HOUR_MS + 1) * HOUR_MS + DRAIN_SLACK_MS;
+    let earliest = next_slot();
     enable(&worker, &setup);
+    let latest = next_slot();
     assert!(
         received(&worker, &setup).is_empty(),
         "the older service has no backupStarted RPC"
     );
-    hour(&worker, &setup, now + HOUR_MS + DRAIN_SLACK_MS);
+    // Retry slots are five minutes past UTC hour boundaries. Adding the
+    // slack to an unaligned host time can push the drain into the next slot's hour.
+    let first_retry = retry_deadline(&worker, &setup);
+    assert_eq!(first_retry % HOUR_MS, DRAIN_SLACK_MS);
+    assert!(
+        (earliest..=latest).contains(&first_retry),
+        "first retry {first_retry} is outside the genesis commit's next slot ({earliest}..={latest})"
+    );
+    hour(&worker, &setup, first_retry);
     assert!(received(&worker, &setup).is_empty());
+    let second_retry = first_retry + HOUR_MS;
+    assert_eq!(retry_deadline(&worker, &setup), second_retry);
 
     worker
         .with_worker_stopped(|dir| {
@@ -172,11 +206,11 @@ fn backup_started_survives_missing_rpc_and_retries_after_restart() {
         "rules",
         json!({"backupStartedReplies":[known]}),
     );
-    hour(&worker, &setup, now + 2 * HOUR_MS + DRAIN_SLACK_MS);
+    hour(&worker, &setup, second_retry);
     let expected = vec![
         json!({"args":[engram_core::ulid::encode(setup.account), b64url_encode(&setup.head)],"reply":known}),
     ];
     assert_eq!(received(&worker, &setup), expected);
-    hour(&worker, &setup, now + 3 * HOUR_MS + DRAIN_SLACK_MS);
+    hour(&worker, &setup, second_retry + HOUR_MS);
     assert_eq!(received(&worker, &setup), expected);
 }

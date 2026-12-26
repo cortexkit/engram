@@ -95,8 +95,7 @@ fn renewal_defers_while_a_door_mint_is_in_flight_real_worker() {
             .count(),
         1
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -138,8 +137,7 @@ fn renewal_retries_after_a_server_side_mint_failure_real_worker() {
             mints, 2,
             "one failed and one successful mint after {status}"
         );
-        drop(state);
-        std::fs::remove_dir_all(path).unwrap();
+        close_state_and_remove_dir(state, &path);
     }
 }
 
@@ -177,8 +175,7 @@ fn renewal_syncs_and_renews_after_another_append_moves_the_head_real_worker() {
             .any(|request| request.method == "POST" && request.path.ends_with("/sync")),
         "the stale-head refusal was not followed by a sync"
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 /// The Worker's membership refusal does not change on resend, so renewal
@@ -213,6 +210,5 @@ fn renewal_still_stops_after_device_not_enrolled() {
         ));
     }
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }

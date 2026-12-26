@@ -216,6 +216,16 @@ impl Samples<'_> {
     fn normalize(&self, value: &mut Value, field: &str) {
         match value {
             Value::Object(fields) => {
+                // The notes directory's fingerprint stores two flags on Windows
+                // and a four-byte mode in the recorded Unix reply.
+                #[cfg(windows)]
+                if field == "plan"
+                    && fields.get("entry").and_then(Value::as_str) == Some("configs/tree")
+                    && fields.get("path").and_then(Value::as_str) == Some("notes")
+                {
+                    assert_eq!(fields.get("bytes").and_then(Value::as_u64), Some(2));
+                    fields.insert("bytes".into(), json!(4));
+                }
                 for (field, value) in fields {
                     self.normalize(value, field);
                 }
@@ -235,6 +245,8 @@ impl Samples<'_> {
                     assert_eq!(*s, s.to_ascii_lowercase());
                     *s = "aa".repeat(32);
                 } else if let Some(path) = s.strip_prefix(self.root.to_str().unwrap()) {
+                    #[cfg(windows)]
+                    let path = path.replace('\\', "/");
                     *s = if path
                         .strip_prefix("/restore-backups/")
                         .and_then(crate::hex_to_16)
@@ -1742,6 +1754,8 @@ fn paused_upload_replies(runtime: &tokio::runtime::Runtime, samples: &mut Sample
         None,
     ));
     drop((route, state, store));
+    // The last reply can arrive before the handler releases its store clone.
+    test_support::wait_for_store_closed(&path);
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -1764,7 +1778,8 @@ fn damaged_database_replies(runtime: &tokio::runtime::Runtime, samples: &mut Sam
         .into(),
         replies: BTreeMap::new(),
     };
-    let mut route = Route::new(damaged.state);
+    // Consume the entire fixture so its source database closes before cleanup.
+    let mut route = Route::new(damaged.into_state());
     runtime.block_on(async {
         request["requestKey"] = json!("damaged");
         let started = route

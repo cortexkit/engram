@@ -800,7 +800,9 @@ async fn with_an_entry_that_it_does_not_use_yet() -> (tempfile::TempDir, TestClo
     .await
     .unwrap();
     let Household { cloud, b, .. } = home;
-    let Home { directory, state } = b;
+    let Home {
+        directory, state, ..
+    } = b;
     let state = Arc::new(state);
     let mut attempt = Attempt::own_entry(&state, "first".into(), vec![[1; 16]]);
     let ended = step_after_restart(&state, &mut attempt).await.unwrap();
