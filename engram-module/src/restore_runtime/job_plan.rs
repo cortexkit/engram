@@ -122,7 +122,8 @@ impl JobReads {
         };
         let total = match inventory(Ok(selection), root, source, || self.job.restore_boundary()) {
             Ok(Inventory::Complete(total)) => total,
-            Ok(Inventory::PageMapUnreadable { failure, .. }) => {
+            Ok(Inventory::PageMapUnreadable { failure, .. })
+            | Err(InventoryError::InvalidPageMap(failure)) => {
                 return Err(match failure.into_restore_error() {
                     Some(RestoreError::ObjectReadUnavailable(error)) => {
                         super::object_read_refusal(&error, "plan")
@@ -164,11 +165,23 @@ mod tests {
     };
     use engram_core::filetree_pack::PACK_MEMBER_MAX;
     use serde_json::json;
-    use std::{collections::BTreeSet, fs, time::Duration};
+    use std::{collections::BTreeSet, fs, path::PathBuf, time::Duration};
     use subc_protocol::{session::OperatorConfirmReply, Frame, FrameType};
 
-    #[tokio::test]
-    async fn staged_restore_job_matches_ordinary_child_restore_and_counts_exact_wires() {
+    #[test]
+    fn staged_restore_job_matches_ordinary_child_restore_and_counts_exact_wires() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let home = runtime.block_on(check_staged_restore_job());
+        // A job can report its terminal status before its blocking task drops
+        // the store handles. Join that task before removing files on Windows.
+        drop(runtime);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    async fn check_staged_restore_job() -> PathBuf {
         let _kdf = kdf();
         let (home, mut state) = fleet_backup_test_fixture();
         write_fleet_module(&home, "alpha", "alpha/state", 0x11);
@@ -271,7 +284,6 @@ mod tests {
             );
             assert!(!restored.join("unselected.bin").exists());
         }
-        drop(state);
-        fs::remove_dir_all(home).unwrap();
+        home
     }
 }

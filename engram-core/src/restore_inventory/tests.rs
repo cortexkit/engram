@@ -293,6 +293,80 @@ fn refuses_item_and_transfer_overflow() {
     }
 }
 
+#[test]
+fn refuses_conflicting_wire_lengths_for_one_object() {
+    let entries = [
+        entry(
+            "alpha/a",
+            vec![item(
+                "a",
+                ItemKind::File,
+                11,
+                vec![DataRef::Whole {
+                    obj: object(20, 11, 41),
+                }],
+            )],
+        ),
+        entry(
+            "beta/b",
+            vec![item(
+                "b",
+                ItemKind::File,
+                11,
+                vec![DataRef::Whole {
+                    obj: object(20, 11, 42),
+                }],
+            )],
+        ),
+    ];
+    let fixture = Fixture::new(&entries, true);
+    assert!(matches!(
+        measure(&fixture, &["alpha/a", "beta/b"], &NoReads),
+        Err(InventoryError::ConflictingWireLength)
+    ));
+}
+
+#[cfg(feature = "capture-db")]
+#[test]
+fn corrupt_page_map_fails_inventory() {
+    struct CorruptMap;
+
+    impl ChunkSource for CorruptMap {
+        fn fetch(&self, object: &ObjRef, kind: ObjectType) -> Result<Vec<u8>, RestoreError> {
+            assert_eq!(kind, ObjectType::PageMap);
+            Err(RestoreError::ObjectCorrupt(object.object_id))
+        }
+    }
+
+    let fixture = Fixture::new(
+        &[entry(
+            "alpha/db",
+            vec![item(
+                "db",
+                ItemKind::Db,
+                512,
+                vec![DataRef::Whole {
+                    obj: object(20, 128, 200),
+                }],
+            )],
+        )],
+        false,
+    );
+    let result = measure(&fixture, &["alpha/db"], &CorruptMap);
+    let Err(InventoryError::InvalidPageMap(failure)) = result else {
+        panic!("expected a hard page-map refusal, got {result:?}");
+    };
+    let Some(RestoreError::PageMap(crate::capture_db::PageMapError::ChainBroken(detail))) =
+        failure.into_restore_error()
+    else {
+        panic!("legacy restore must receive the original chain failure");
+    };
+    assert!(
+        detail.starts_with("fetch map object: ObjectCorrupt("),
+        "{detail}"
+    );
+}
+
 #[cfg(feature = "capture-db")]
 #[test]
 fn page_db_counts_map_chain_and_distinct_slabs_or_reports_unknown_transfer() {
@@ -388,30 +462,28 @@ fn page_db_counts_map_chain_and_distinct_slabs_or_reports_unknown_transfer() {
             rows: vec![row(1)],
         },
     );
-    let fixture = Fixture::new(
-        &[entry(
-            "alpha/db",
-            vec![
-                item(
-                    "db",
-                    ItemKind::Db,
-                    1024,
-                    vec![DataRef::Whole { obj: tip.clone() }],
-                ),
-                item(
-                    "sibling",
-                    ItemKind::File,
-                    9,
-                    vec![DataRef::Slice {
-                        slab,
-                        offset: 0,
-                        len: 9,
-                    }],
-                ),
-            ],
-        )],
-        true,
-    );
+    let mut entries = [entry(
+        "alpha/db",
+        vec![
+            item(
+                "db",
+                ItemKind::Db,
+                1024,
+                vec![DataRef::Whole { obj: tip.clone() }],
+            ),
+            item(
+                "sibling",
+                ItemKind::File,
+                9,
+                vec![DataRef::Slice {
+                    slab,
+                    offset: 0,
+                    len: 9,
+                }],
+            ),
+        ],
+    )];
+    let fixture = Fixture::new(&entries, true);
     let total = exact(
         measure(&fixture, &["alpha/db"], &source).unwrap(),
         1033,
@@ -425,11 +497,22 @@ fn page_db_counts_map_chain_and_distinct_slabs_or_reports_unknown_transfer() {
 
     // Both map roots are readable, but a row chunk referenced by the base is not.
     source.clear.remove(&leaf.object_id).unwrap();
-    let result = measure(&fixture, &["alpha/db"], &source).unwrap();
+    // The remaining item bytes are still useful even when there can be no
+    // transfer total. Charge no wire bytes from these later items.
+    entries[0].items.push(item(
+        "unreachable-wire",
+        ItemKind::File,
+        1,
+        vec![DataRef::Whole {
+            obj: object(24, 1, u64::MAX),
+        }],
+    ));
+    let incomplete = Fixture::new(&entries, true);
+    let result = measure(&incomplete, &["alpha/db"], &source).unwrap();
     assert!(matches!(
         result,
         Inventory::PageMapUnreadable {
-            item_bytes: 1033,
+            item_bytes: 1034,
             ..
         }
     ));

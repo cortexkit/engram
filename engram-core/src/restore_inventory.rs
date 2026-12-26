@@ -37,6 +37,7 @@ impl InventoryTotals {
 #[derive(Debug)]
 pub enum InventoryError<E = Infallible> {
     InvalidManifest,
+    InvalidPageMap(PageMapReadFailure),
     ItemBytesOverflow,
     TransferBytesOverflow,
     ConflictingWireLength,
@@ -128,10 +129,12 @@ pub fn inventory<E>(
                 .checked_add(item.raw_len)
                 .ok_or(InventoryError::ItemBytesOverflow)?;
         }
+        // After a read failure we still know the item lengths, but further
+        // object references cannot contribute to an exact transfer total.
+        if map_failure.is_some() {
+            continue;
+        }
         if let Some(tip) = page_map_tip(item) {
-            if map_failure.is_some() {
-                continue;
-            }
             #[cfg(feature = "capture-db")]
             if tips.insert(tip.object_id) {
                 match crate::restore::fetch_page_map(source, tip) {
@@ -143,7 +146,19 @@ pub fn inventory<E>(
                             total.include(slab.object_id, slab.wire_len)?;
                         }
                     }
-                    Err(error) => map_failure = Some(PageMapReadFailure(Some(error))),
+                    Err(
+                        error @ (RestoreError::ObjectReadUnavailable(_)
+                        | RestoreError::KeyUnavailable(_)),
+                    ) => {
+                        map_failure = Some(PageMapReadFailure(Some(error)));
+                    }
+                    // The verified reader can conflate a missing object with
+                    // corruption. Without a distinct read error, fail closed.
+                    Err(error) => {
+                        return Err(InventoryError::InvalidPageMap(PageMapReadFailure(Some(
+                            error,
+                        ))))
+                    }
                 }
             } else {
                 total.include(tip.object_id, tip.wire_len)?;
