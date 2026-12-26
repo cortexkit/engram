@@ -120,6 +120,13 @@ impl Fixture {
         Ok(())
     }
 
+    /// The same computer without its own list of backups, as after a recovery.
+    fn without_records(&self) -> EngramState {
+        let (_, mut state) = ceremony_test_state_at(self.path.join("no-records"));
+        state.keystore.clone_from(&self.state.keystore);
+        state
+    }
+
     /// Every request the daemon makes fails, as it does without internet.
     fn go_offline(&self) {
         self.proxy
@@ -302,6 +309,32 @@ fn a_waiting_backup_can_be_restored_while_the_cloud_answers() {
         !object_reads(requests).is_empty(),
         "the unchanged file comes from the uploaded backup"
     );
+}
+
+/// The cloud's list holds the backups of all computers, so finding one backup
+/// must not read all of it.
+#[test]
+fn a_restore_looks_up_only_the_backup_it_needs() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xea) else { return };
+    f.stage();
+    let row = f.publish();
+    let state = f.without_records();
+    f.proxy.take_requests();
+    let target = f.path.join("restored");
+    state
+        .restore_run(&f.with(json!({"generation": row.device_seq, "targetRoot": target})))
+        .unwrap();
+    assert!(target.exists());
+    let lists: Vec<_> = f
+        .proxy
+        .take_requests()
+        .into_iter()
+        .map(|request| request.path)
+        .filter(|path| path.contains("/generations"))
+        .collect();
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    assert!(lists[0].contains("?after="), "{lists:?}");
 }
 
 #[test]

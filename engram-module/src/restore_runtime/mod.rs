@@ -513,7 +513,7 @@ impl EngramState {
                     return Err(missing());
                 };
                 if let Some(rank) = seq {
-                    let row = cloud_generation_row(target, &ks, device, rank, job.is_some())?;
+                    let row = cloud_generation_row(target, &ks, device, rank, job.is_none())?;
                     let oid = row.as_ref().map(generation_manifest_id).transpose()?;
                     if let Some(chain) = &read_chain {
                         chain.check(device, rank, oid)?;

@@ -12,12 +12,15 @@ impl CloudTarget {
         caller: &[u8; 16],
         device: &[u8; 16],
         rank: u64,
+        retry: bool,
     ) -> Result<Vec<serde_json::Value>, CloudError> {
         let after = engram_core::cloud::rows::generation_key_cursor(device, rank - 1);
-        let token = self.bearer().map_err(AttemptError::into_cloud_error)?;
-        let page = self
-            .read_generations_page(account, caller, Some(&after), token)
-            .map_err(AttemptError::into_cloud_error)?;
+        let read = || self.read_generations_page(account, caller, Some(&after), self.bearer()?);
+        let page = if retry {
+            retrying("generations read", read)
+        } else {
+            read().map_err(AttemptError::into_cloud_error)
+        }?;
         page.get("rows")
             .and_then(serde_json::Value::as_array)
             .cloned()
