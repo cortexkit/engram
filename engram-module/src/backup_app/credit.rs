@@ -11,7 +11,9 @@ const NEVER_FUNDED_ENABLE: &str =
     "Your CortexKit account has no credit yet. Add credit to turn on cloud backup.";
 const NEVER_FUNDED_PAUSE: &str =
     "Your CortexKit account has no credit yet. Add credit to start backing up.";
-const RETRY_MS: u64 = 5 * 60 * 1_000;
+/// How soon to try again after a refusal, so that uploads go on about a minute
+/// after somebody added credit.
+const RETRY_MS: u64 = 60 * 1_000;
 
 pub(crate) fn enable_refusal_detail(message: &str) -> Value {
     // The management dispatcher carries a code and message internally. Use
@@ -134,6 +136,14 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
+    /// Whether the backups will be deleted on a day that is still to come.
+    pub(crate) fn threatens_backups(self) -> bool {
+        self.status.exhausted()
+            && self.status.never_funded != Some(true)
+            && self.status.delete_after_ms.is_some()
+            && self.deleted.is_none()
+    }
+
     pub(crate) fn notice(self) -> Option<String> {
         if self.status.exhausted() && self.status.never_funded == Some(true) {
             Some(NEVER_FUNDED_PAUSE.into())

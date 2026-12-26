@@ -315,18 +315,53 @@ fn credit_pause_health_stays_ok_and_one_retry_serves_both_upload_lanes() {
     assert_eq!(overview["credit"]["deleteAfterMs"], at);
     assert!(overview.get("nextBackupAt").is_none());
 
-    assert!(retry.waiting(account, start + 299_000));
-    assert_eq!(retry.admit(account, start + 299_000), Err(detail));
-    assert_eq!(retry.admit(account, start + 300_000), Ok(()));
-    assert_eq!(retry.admit(account, start + 300_000), Err(detail));
-    assert_eq!(retry.admit([0xff; 16], start + 300_000), Ok(()));
+    assert!(retry.waiting(account, start + 59_000));
+    assert_eq!(retry.admit(account, start + 59_000), Err(detail));
+    assert_eq!(retry.admit(account, start + 60_000), Ok(()));
+    assert_eq!(retry.admit(account, start + 60_000), Err(detail));
+    assert_eq!(retry.admit([0xff; 16], start + 60_000), Ok(()));
     retry.observe(
         account,
         &json!({"credit":{"mode":"prepaid","state":"ok","sinceMs":null,"deleteAfterMs":null}}),
     );
-    assert!(!retry.waiting(account, start + 301_000));
+    assert!(!retry.waiting(account, start + 61_000));
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn the_deletion_date_comes_before_every_other_problem() {
+    let _kdf = kdf();
+    let at = credit_date();
+    let other = "The backup keystore could not be read.";
+    let shown = |status: Value, deleted: Option<u64>| {
+        super::overview::OverviewInputs {
+            now_ms: NOW,
+            health_problem: Some(json!({"code":"keystore_unreadable","sentence":other})),
+            credit: Some(credit::Reading {
+                status: credit::Status::read(&json!({ "credit": status })).unwrap(),
+                deleted,
+            }),
+            ..Default::default()
+        }
+        .render()
+    };
+    let mut status =
+        json!({"mode":"prepaid","state":"out_of_credit","sinceMs":at-DAY,"deleteAfterMs":at});
+    let reply = shown(status.clone(), None);
+    assert_eq!(reply["state"], "out_of_credit");
+    assert_eq!(reply["code"], "out_of_credit");
+    assert_eq!(
+        reply["sentence"],
+        format!("Cloud backup is paused: add credit to your CortexKit account. Your backups are deleted on 2040-01-15 unless credit is added. {other}")
+    );
+    // Without backups that could be lost, the other problem comes first.
+    let gone = shown(status.clone(), Some(at));
+    status["neverFunded"] = json!(true);
+    for reply in [gone, shown(status, None)] {
+        assert_eq!(reply["state"], "failing");
+        assert_eq!(reply["sentence"], other);
+    }
 }
 
 #[test]

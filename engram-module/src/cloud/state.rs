@@ -180,7 +180,7 @@ mod tests {
             account,
             &Err::<(), _>(CloudError::Rejected(402, refusal.to_string())),
         );
-        SESSION_TEST_NOW_MS.set(Some(refused_at + 4 * 60 * 1_000));
+        SESSION_TEST_NOW_MS.set(Some(refused_at + 59 * 1_000));
         let waiting = target.admit_credit_upload(account);
         SESSION_TEST_NOW_MS.set(Some(refused_at + 60 * 60 * 1_000));
         let after_waking = target.admit_credit_upload(account);
