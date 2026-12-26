@@ -467,8 +467,10 @@ fn a_wipe_clears_no_backup_and_no_conversation_uploaded_after_it_real_worker() {
     this.close();
 }
 
+/// The wipe is noticed during a pause, too. What it deleted uploads again when
+/// the pause is over, like everything else that waits.
 #[test]
-fn a_computer_with_paused_backups_uploads_its_conversations_again_after_a_wipe_real_worker() {
+fn a_computer_with_paused_backups_uploads_its_conversations_again_after_the_pause_real_worker() {
     let _kdf = kdf();
     let _serial = serial();
     let Some(this) = Computers::new(0xb3) else {
@@ -487,8 +489,12 @@ fn a_computer_with_paused_backups_uploads_its_conversations_again_after_a_wipe_r
     this.wipe();
     this.daily_check();
     assert_eq!(this.offsets(OLD), (7, 0));
-    this.tick_until(OLD, 2);
-    assert_eq!(this.offsets(OLD), (7, 7));
+    for _ in 0..5 {
+        this.tick();
+    }
+    assert!(!this.wipe_waiting(), "a pause doesn't hold up the cleanup");
+    assert_eq!(this.offsets(OLD), (7, 0));
+    assert_eq!(this.in_cloud(OLD), None);
     assert!(this
         .store()
         .newest_published_generation()
@@ -496,6 +502,12 @@ fn a_computer_with_paused_backups_uploads_its_conversations_again_after_a_wipe_r
         .is_none());
     assert!(!this.newest_backup_note().exists());
     assert!(this.store().backup_pause(account, 2).unwrap().is_some());
+
+    this.store()
+        .with_backup_app_write(account, |write| write.clear_pause())
+        .unwrap();
+    this.tick_until(OLD, 2);
+    assert_eq!(this.offsets(OLD), (7, 7));
     this.close();
 }
 
