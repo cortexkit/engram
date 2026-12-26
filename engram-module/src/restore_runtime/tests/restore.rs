@@ -733,6 +733,102 @@ fn a_file_out_of_a_folder_is_not_put_beside_an_old_log() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// A project can list a single file. A restore replaces only that file, so
+/// nothing would move the log of an old database away from beside it.
+#[test]
+fn a_file_that_a_project_lists_is_not_put_beside_an_old_log() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    repos::tests::init_repo(&root, "data.db\nother.db\nother.db-wal\n");
+    let put = |name: &str, bytes: &str| std::fs::write(root.join(name), bytes).unwrap();
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    let files = ["data.db", "other.db", "other.db-wal"];
+    for name in files {
+        put(name, "backed up");
+    }
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let id = |name: &str| repos::file_entry_id(&root, name);
+    let restore = |paths: &[String]| {
+        state.restore_run(&json!({
+            "generation": captured["generation"], "paths": paths, "overwrite": true,
+        }))
+    };
+    let refused = |result: Result<serde_json::Value, (String, String)>, log: &Path| {
+        let (code, message) = result.unwrap_err();
+        assert_eq!(code, "restore_database_log_present", "{message}");
+        assert!(message.contains(&log.display().to_string()), "{message}");
+        message
+    };
+
+    let data = id("data.db");
+    for suffix in ["-wal", "-journal"] {
+        let log = root.join(format!("data.db{suffix}"));
+        std::fs::write(&log, b"old log").unwrap();
+        for name in files {
+            put(name, "changed");
+        }
+        // The file, its entry, and everything in the backup.
+        refused(restore(&[format!("{data}/data.db")]), &log);
+        refused(restore(std::slice::from_ref(&data)), &log);
+        for dry_run in [true, false] {
+            let everything = json!({
+                "generation": captured["generation"], "overwrite": true, "dryRun": dry_run,
+            });
+            refused(state.restore_run(&everything), &log);
+        }
+        assert!(files.iter().all(|name| read(name) == "changed"));
+        std::fs::remove_file(&log).unwrap();
+    }
+    restore(std::slice::from_ref(&data)).unwrap();
+    assert_eq!(read("data.db"), "backed up");
+
+    // The log that comes back with the file belongs to it.
+    restore(&[id("other.db"), id("other.db-wal")]).unwrap();
+    assert_eq!(read("other.db"), "backed up");
+    assert_eq!(read("other.db-wal"), "backed up");
+
+    // Another folder gets the file under the name of its entry.
+    let elsewhere = home.join("elsewhere");
+    let there = || {
+        state.restore_run(&json!({
+            "generation": captured["generation"], "paths": [data], "overwrite": true,
+            "targetRoot": elsewhere,
+        }))
+    };
+    there().unwrap();
+    let key = engram_core::restore::restore_entry_key(&data).unwrap();
+    let log = elsewhere.join(format!("{key}-wal"));
+    std::fs::write(&log, b"old log").unwrap();
+    refused(there(), &log);
+
+    // A program opens the second database while the first file is put back.
+    for name in files {
+        put(name, "changed");
+    }
+    let log = root.join("other.db-journal");
+    let (first, late) = (data.clone(), log.clone());
+    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |entry: &str, _: &Path| {
+            if entry == first {
+                std::fs::write(&late, b"new log").unwrap();
+            }
+        }))
+    });
+    let result = restore(&files.map(id));
+    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| hook.borrow_mut().take());
+    let message = refused(result, &log);
+    assert!(message.contains(&data), "what is back already: {message}");
+    assert_eq!(read("data.db"), "backed up");
+    assert_eq!(read("other.db"), "changed");
+    assert_eq!(std::fs::read(&log).unwrap(), b"new log");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn restoring_an_ordinary_file_by_its_path_only_writes_that_file() {
     let _kdf_slot = kdf();

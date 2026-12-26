@@ -1240,7 +1240,12 @@ action result.
   in its folder. If an old database log (`-wal` or `-journal`) lies
   beside the place where the file would go, and isn't restored with it, the call is refused with
   `restore_whole_entry_required`, because the log could change the restored file.
-  A restore of the whole entry moves the log away. A folder restore mirrors the chosen subtree, including removing
+  A restore of the whole entry moves the log away. A project can also have a
+  single file as an entry, and restoring that entry moves nothing else away. It is
+  refused with `restore_database_log_present`, also when the whole entry or
+  everything is restored. The person has to close the program and move the log. Both
+  checks run when the restore starts, in a dry run too, and again right before
+  each file is replaced. A folder restore mirrors the chosen subtree, including removing
   files added within it since capture, subject to overwrite consent. Siblings
   outside the selected path are untouched. A link inside a restore point is
   restored with its folder, not on its own; its `restoreOptions` is empty.
@@ -1588,7 +1593,8 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `unknown_job` | Unknown, expired, wrong-account, or wrong-kind job id. |
 | `restore_point_changed` | The `manifestId` of a restore or an export isn't the backup that has this number now. Nothing was written. Read the list again. |
 | `restore_point_conflict` | Restore or export of a backup by its number: one waits here for its upload, and the cloud has a different backup with that number, from another computer that uses the same entry. Nothing was written. Send the `manifestId` of the waiting one to restore or export that. The one in the cloud can be restored once this computer has an entry of its own, which deletes the waiting one. |
-| `restore_whole_entry_required` | Restore of a single file with an old database log beside it at the target. Nothing was written. Restore the whole entry instead, which also replaces or deletes the other files in its folder. |
+| `restore_whole_entry_required` | Restore of a single file with an old database log beside it at the target. The file wasn't replaced. Restore the whole entry instead, which also replaces or deletes the other files in its folder. |
+| `restore_database_log_present` | Restore of a file that a project lists by itself, with an old database log (`-wal` or `-journal`) beside it at the target. The log could change the restored file. The message is a sentence to show: it names the log and asks to close the program, move the log to another folder if it is still there, and restore again. The file wasn't replaced. If other entries were restored before it, the sentence names them. |
 | `restored_database_damaged` | `restore.run` with `privateTarget` and without `allowDamaged`: a database was already damaged when it was backed up, or couldn't be checked. `detail.damaged` names it. Nothing was written. |
 | `restore_installing` | Restore cancellation is too late to interrupt installation. |
 | `interrupted_by_restart` | Terminal job refusal when restart interrupted work before install. Other background refusals keep the existing restore/export classifications (for example `target_in_use`, `restore_failed`, or `export_incomplete`). |

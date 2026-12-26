@@ -39,33 +39,81 @@ fn beneath<'a>(path: &'a str, parent: &str) -> Option<&'a str> {
     path.strip_prefix(parent)?.strip_prefix('/')
 }
 
-/// Whether a write-ahead log or rollback journal for the database file `file`
-/// is on disk beside it, and stays there. `replaced` tells which of them the
-/// restore replaces, too.
-fn keeps_database_log(file: &Path, replaced: impl Fn(&str) -> bool) -> Result<bool, Refusal> {
+fn old_log_in_the_way(log: &Path) -> Refusal {
+    (
+        "restore_database_log_present".into(),
+        format!(
+            "{} is the log of an old database and could change the restored file. Close the \
+             program that uses the database. If the log is still there, move it to another folder. \
+             Then run the restore again.",
+            log.display()
+        ),
+    )
+}
+
+/// The write-ahead log or rollback journal on disk beside the database file
+/// `file`, unless `replaced` says that the restore replaces it, too.
+fn old_database_log(
+    file: &Path,
+    replaced: impl Fn(&Path) -> bool,
+) -> Result<Option<PathBuf>, Refusal> {
     for suffix in ["-wal", "-journal"] {
-        if replaced(suffix) {
-            continue;
-        }
         let mut path = file.as_os_str().to_owned();
         path.push(suffix);
+        let path = PathBuf::from(path);
         match std::fs::symlink_metadata(&path) {
-            Ok(_) => return Ok(true),
-            // Something else can be in the place of the file's folder.
+            Ok(_) if replaced(&path) => {}
+            Ok(_) => return Ok(Some(path)),
+            // Something else can be in the place of the file's folder. A name
+            // that is too long with the suffix can't exist.
             Err(error)
                 if matches!(
                     error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::NotADirectory
+                        | std::io::ErrorKind::InvalidFilename
                 ) => {}
             Err(error) => {
                 return Err((
                     "restore_failed".into(),
-                    format!("{}: {error}", Path::new(&path).display()),
+                    format!("{}: {error}", path.display()),
                 ))
             }
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// Refuse to put `entry` back beside the log of an old database if it is a
+/// single file. SQLite would replay that log over the restored file, and the
+/// backup doesn't say whether the file is a database.
+///
+/// `targets` holds everything this restore replaces. The log of a program that
+/// is still running can appear at any time, so the caller asks again right
+/// before it installs the entry.
+pub(super) fn refuse_old_log(
+    entry: &str,
+    targets: &BTreeMap<String, PathBuf>,
+    labels: &ScopedPaths,
+) -> Result<(), Refusal> {
+    let is_one_file = |id: &str| engram_core::repo_backup::file_basename(id).is_some();
+    if !is_one_file(entry) {
+        // A folder is swapped as a whole, and its old logs go with it.
+        return Ok(());
+    }
+    let replaced = |log: &Path| targets.values().any(|target| target == log);
+    let Some(log) = old_database_log(&targets[entry], replaced)? else {
+        return Ok(());
+    };
+    Err(match labels.0.get(entry) {
+        // Only a restore of the whole folder moves the log away. It also
+        // replaces or deletes the other files in it, so the caller has to ask
+        // for it: they named only this file.
+        Some(label) if !is_one_file(&label.entry) => whole_entry_required(&label.entry),
+        // A project can have a single file as an entry. Restoring that entry
+        // moves nothing else away, so the person has to do it.
+        _ => old_log_in_the_way(&log),
+    })
 }
 
 impl RestoreSelection {
@@ -208,10 +256,6 @@ impl RestoreSelection {
                 .iter()
                 .filter_map(|(&child, (file, _))| (!file).then_some(child.as_str()))
                 .collect::<BTreeSet<_>>();
-            let files = selected
-                .iter()
-                .filter_map(|(&child, (file, _))| file.then_some(child.clone()))
-                .collect::<BTreeSet<_>>();
             // A project can have a single file as an entry. Such an entry is
             // that file, wherever it goes.
             let is_one_file = engram_core::repo_backup::file_basename(&entry.entry_id).is_some();
@@ -229,20 +273,6 @@ impl RestoreSelection {
                 };
                 crate::repos::path_metadata_inside(target_root.unwrap_or(Path::new("")), &target)
                     .map_err(|(_, message)| ("restore_failed".into(), message))?;
-                // SQLite would replay an old log over the file put back beside
-                // it, and the backup doesn't say whether this file is a database.
-                // Only a restore of the whole entry moves the log away. It also
-                // replaces or deletes the other files in that folder, so the
-                // caller has to ask for it: they named only this file. For an
-                // entry that is one file, that would move nothing away.
-                if file
-                    && !is_one_file
-                    && keeps_database_log(&target, |suffix| {
-                        files.contains(&format!("{child}{suffix}"))
-                    })?
-                {
-                    return Err(whole_entry_required(&entry.entry_id));
-                }
                 // Reuse the engine's persisted file/directory swap shape;
                 // the key is private to the journal, not a manifest ID.
                 let selector = &request.children[child];
@@ -354,6 +384,12 @@ mod tests {
         assert!(selected.entries["owner/entry/nested"]
             .children
             .contains_key("file"));
+    }
+
+    #[test]
+    fn a_file_whose_name_leaves_no_room_for_a_suffix_has_no_log() {
+        let file = std::env::temp_dir().join("x".repeat(253));
+        assert_eq!(old_database_log(&file, |_| false).unwrap(), None);
     }
 
     /// A folder can hold a file whose path is also the ID of another entry.

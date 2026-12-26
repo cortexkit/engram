@@ -200,10 +200,20 @@ and journal use the name that will actually be written, and `restore.run`
 reports `entry-id/current-name` in `restored` for a renamed database. The
 database snapshot does not contain `-wal` or `-shm` companions. A database
 entry swap parks the old directory, including any live companions, together.
-A backup doesn't always record whether a file is a database. If a request names
-a single file and a `-wal` or `-journal` file lies beside it at the target that
-the request doesn't restore, too, it is refused with `restore_whole_entry_required`: only a restore of the
-whole entry moves that log away, and it touches the rest of the folder, too.
+
+A backup doesn't always record whether a file is a database. SQLite would replay
+an old log over a restored one. So a file that is restored on its own is refused
+if a `-wal` or `-journal` file lies beside it at the target. A log that the same
+request also restores is fine.
+
+- For a file out of a folder, the refusal is `restore_whole_entry_required`. A
+  restore of the whole entry moves the log away. It also replaces or deletes the
+  other files in that folder.
+- For a file that a project lists by itself, it is
+  `restore_database_log_present`, also if the whole entry is named. That entry
+  is only the file, so its restore can't move the log away. The person closes the
+  program, moves the log to another folder if it is still there, and restores
+  again.
 
 When supplied to `restore.run`, `targetRoot` must be an
 absolute path; a relative root is `invalid_request` and names `targetRoot`.

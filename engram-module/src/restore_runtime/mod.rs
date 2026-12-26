@@ -13,7 +13,7 @@ pub(crate) use job_plan::validate_job_params;
 
 use database_names::DatabaseRestoreNames;
 pub(crate) use journal::*;
-use selection::{RestoreSelection, ScopedPaths};
+use selection::{refuse_old_log, RestoreSelection, ScopedPaths};
 pub(crate) use source::*;
 
 use crate::generation_deletions::{
@@ -822,6 +822,9 @@ impl EngramState {
             )?,
             None => (entries, ScopedPaths::default()),
         };
+        for entry in &entries {
+            refuse_old_log(&entry.entry_id, &targets, &labels)?;
+        }
         if let Some(reads) = &source.job_reads {
             reads.plan(&source, &entries, manifest_object_id, manifest_wire_len)?;
         }
@@ -1053,7 +1056,7 @@ impl EngramState {
         }
 
         record_restored_author(store, origin, &entries)?;
-        let mut installed = Vec::new();
+        let mut installed = Vec::<String>::new();
         let mut cleanup_pending = Vec::new();
         let mut retained_unconsented_data = Vec::new();
         let mut kept_copies = std::collections::BTreeMap::new();
@@ -1071,6 +1074,19 @@ impl EngramState {
                     hook(&entry.entry_id, &run.targets[&entry.entry_id]);
                 }
             });
+            // Preparing can take hours, and a program can open its database in
+            // the meantime.
+            refuse_old_log(&entry.entry_id, &run.targets, &labels).map_err(
+                |(code, mut message)| {
+                    if !installed.is_empty() {
+                        message.push_str(&format!(
+                            " Entries already committed by this restore stay committed: {}.",
+                            installed.join(", ")
+                        ));
+                    }
+                    (code, message)
+                },
+            )?;
             let outcome = run
                 .install_entry_with_cleanup_handoff(
                     &entry.entry_id,
