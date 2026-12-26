@@ -9,13 +9,6 @@ const FIRST_DELAY: Duration = Duration::from_secs(1);
 const MAX_DELAY: Duration = Duration::from_secs(5 * 60);
 /// After this delay, about a minute in total, a full hub fails the upload.
 const MAX_FULL_DELAY: Duration = Duration::from_secs(32);
-/// After this long without an answer from the hub, an upload fails. The agent
-/// is paused until then, and a hub that is gone must not pause it for ever.
-pub(super) const MAX_HUB_SILENCE: Duration = Duration::from_secs(24 * 60 * 60);
-/// The most that one attempt and the delay before it add to the silence. They
-/// take longer only if the computer slept meanwhile, which some systems' clocks
-/// count. The hub had no chance to answer then.
-const MAX_SILENCE_STEP: Duration = Duration::from_secs(7 * 60);
 
 struct Retry {
     /// The last delay after an interruption, zero before the first.
@@ -23,8 +16,6 @@ struct Retry {
     /// The last delay because the hub was full, zero before the first.
     full_delay: Duration,
     due: Instant,
-    /// The end of the last attempt that the hub left unanswered.
-    unanswered_at: Option<Instant>,
 }
 
 impl Retry {
@@ -33,7 +24,6 @@ impl Retry {
             delay: Duration::ZERO,
             full_delay: Duration::ZERO,
             due: Instant::now(),
-            unanswered_at: None,
         }
     }
 }
@@ -90,22 +80,6 @@ impl UploadRetries {
         retry.full_delay = (retry.full_delay * 2).max(FIRST_DELAY);
         retry.due = Instant::now() + retry.full_delay;
         true
-    }
-
-    /// How long the hub has been silent now that it left the attempt that began
-    /// at `started` unanswered. `before` is how long that was after the attempt
-    /// before it, or before a restart. The time in which the program did not
-    /// run is not counted.
-    pub(super) fn hub_silence(
-        &mut self,
-        id: [u8; 16],
-        started: Instant,
-        before: Duration,
-    ) -> Duration {
-        let now = Instant::now();
-        let retry = self.waiting.entry(id).or_insert_with(Retry::new);
-        let since = retry.unanswered_at.replace(now).unwrap_or(started);
-        before + (now - since).min(MAX_SILENCE_STEP)
     }
 
     pub(super) fn until_next(&self) -> Option<Duration> {

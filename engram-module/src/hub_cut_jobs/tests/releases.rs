@@ -128,9 +128,7 @@ async fn leave_partial_copy(state: &EngramState, access: &FixtureHub) {
     let partial = crate::hub_objects::tests::object(9);
     let result = write_object(store, &access.objects, ID, partial, frames).await;
     assert!(matches!(result, Err(UploadStop::Retry { .. })));
-    store
-        .reset_hub_source_upload(ID, "source read", Duration::ZERO)
-        .unwrap();
+    store.reset_hub_source_upload(ID, "source read").unwrap();
     access.objects.set_max_bytes(101_000);
 }
 

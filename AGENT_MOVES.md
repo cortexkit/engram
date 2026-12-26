@@ -77,9 +77,9 @@ restart:
 
 - An upload starts again from the beginning. Meanwhile `cut.status` says `pending`
   with `upload.state: "queued"`, its counters are back at zero, and there is no
-  `failure`. Only a hub that confirms nothing for 24 hours ends it, as
-  `hub_unavailable`. Time in which the computer slept or Engram didn't run doesn't
-  count. See the [upload states](SESSION_WRITER_CONTRACT.md#hub-cut-path).
+  `failure`. While the hub can't be reached, `upload.code` is `hub_unavailable`: tell
+  the person that the move waits for the hub. It waits without an end, until the
+  hub answers or `cut.abort` ends it, which works at once. See the [upload states](SESSION_WRITER_CONTRACT.md#hub-cut-path).
 - A receiver goes on importing after a restart and skips streams that it has. If the
   hub doesn't answer, it stops after four tries with a retryable
   `hub_unavailable`: repeat the identical `cut.takeover`.

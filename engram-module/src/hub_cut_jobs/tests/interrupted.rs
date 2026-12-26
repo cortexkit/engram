@@ -1,7 +1,7 @@
-//! Uploads that lose the hub: they go on by themselves, and end after a day.
+//! Uploads that lose the hub: they go on by themselves until somebody aborts
+//! them.
 
 use super::{lifecycle::call, *};
-use crate::hub_cut_jobs::upload_retry::MAX_HUB_SILENCE;
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
@@ -31,7 +31,7 @@ async fn an_upload_that_loses_the_hub_starts_again_with_new_files() {
                 .unwrap();
             assert_eq!(
                 call(&state, "cut.status", ID).unwrap(),
-                json!({"state":"pending","handoff":{"state":"not_started"},"upload":{"state":"queued","objects":0,"objectCount":2,"bytes":0,"detail":step}}),
+                json!({"state":"pending","handoff":{"state":"not_started"},"upload":{"state":"queued","objects":0,"objectCount":2,"bytes":0,"code":"hub_unavailable","detail":step}}),
                 "{operation:?}"
             );
         }
@@ -114,15 +114,10 @@ async fn what_cannot_pass_ends_the_upload_at_once() {
     }
 }
 
-/// Lets an upload meet a hub that doesn't answer until `time` has passed or the
-/// upload has failed. Returns the time that has passed.
-async fn stay_silent(
-    state: &EngramState,
-    access: &FixtureHub,
-    driver: &mut Driver,
-    time: Duration,
-) -> Duration {
+/// Lets an upload meet a hub that doesn't answer until `time` has passed.
+async fn stay_silent(state: &EngramState, access: &FixtureHub, time: Duration) {
     let store = state.store.as_ref().unwrap();
+    let mut driver = Driver::default();
     let began = tokio::time::Instant::now();
     while began.elapsed() < time {
         lose_hub_at(access, Operation::StreamInfo);
@@ -130,37 +125,26 @@ async fn stay_silent(
             .uploads(store, access, &state.hub_cuts)
             .await
             .unwrap();
-        if !store.hub_source_upload_pending(ID).unwrap() {
-            break;
-        }
+        assert!(store.hub_source_upload_pending(ID).unwrap());
         let pause = state.hub_cuts.upload_retries.lock().unwrap().until_next();
-        tokio::time::advance(pause.unwrap()).await;
+        let pause = pause.unwrap();
+        assert!(pause <= Duration::from_secs(5 * 60), "{pause:?}");
+        tokio::time::advance(pause).await;
     }
-    began.elapsed()
-}
-
-fn assert_ended_by_silence(state: &EngramState) {
-    let status = call(state, "cut.status", ID).unwrap();
-    assert_eq!(status["state"], "failed", "{status}");
-    assert_eq!(
-        status["failure"],
-        json!({"code":"hub_unavailable","detail":"stream info"})
-    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_hub_that_stays_silent_for_a_day_ends_the_upload_also_across_a_restart() {
+async fn an_upload_waits_for_a_silent_hub_without_an_end_also_across_a_restart() {
     let (_dir, descriptor, state) = setup();
     let access = FixtureHub::default();
     let item = append(state.store.as_ref().unwrap(), A, b"abc");
     seal(&state, ID, &[item]).unwrap();
-    let before = stay_silent(&state, &access, &mut Driver::default(), 12 * HOUR).await;
+    stay_silent(&state, &access, 36 * HOUR).await;
     let status = call(&state, "cut.status", ID).unwrap();
     assert_eq!(status["state"], "pending", "{status}");
+    assert_eq!(status["upload"]["code"], "hub_unavailable", "{status}");
     drop(state);
 
-    // The hub couldn't answer while Engram didn't run.
-    tokio::time::advance(30 * HOUR).await;
     let state = EngramState {
         store: Some(EngramStore::open(&descriptor).unwrap()),
         ..Default::default()
@@ -168,39 +152,13 @@ async fn a_hub_that_stays_silent_for_a_day_ends_the_upload_also_across_a_restart
     let store = state.store.as_ref().unwrap();
     store.recover_hub_source_uploads().unwrap();
     assert_eq!(call(&state, "cut.status", ID).unwrap(), status);
-    let after = stay_silent(&state, &access, &mut Driver::default(), 24 * HOUR).await;
-    assert_ended_by_silence(&state);
-    let silent = before + after;
-    // The pause that the restart cut short is not counted.
-    let slack = Duration::from_secs(15 * 60);
-    assert!(
-        (MAX_HUB_SILENCE..MAX_HUB_SILENCE + slack).contains(&silent),
-        "{silent:?}"
-    );
-    assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
-}
+    stay_silent(&state, &access, 36 * HOUR).await;
+    assert_eq!(call(&state, "cut.status", ID).unwrap(), status);
+    assert!(store.session_reserving_cuts(SESSION).unwrap().contains(&ID));
 
-#[tokio::test(start_paused = true)]
-async fn an_answer_starts_the_day_again_and_sleep_is_not_silence() {
-    let (_dir, _, state) = setup();
-    let store = state.store.as_ref().unwrap();
-    let access = FixtureHub::default();
-    let mut driver = Driver::default();
-    seal(&state, ID, &[append(store, A, b"abc")]).unwrap();
-    stay_silent(&state, &access, &mut driver, 23 * HOUR).await;
-    // The hub takes the chunk, and the link is lost before the next message.
-    lose_hub_at(&access, Operation::Meta);
-    driver
+    Driver::default()
         .uploads(store, &access, &state.hub_cuts)
         .await
         .unwrap();
-    assert!(!owed_objects(store).is_empty(), "the hub answered");
-
-    // On Windows, the clock goes on while the computer sleeps.
-    tokio::time::advance(100 * HOUR).await;
-    stay_silent(&state, &access, &mut driver, 23 * HOUR).await;
-    let status = call(&state, "cut.status", ID).unwrap();
-    assert_eq!(status["state"], "pending", "{status}");
-    stay_silent(&state, &access, &mut driver, 2 * HOUR).await;
-    assert_ended_by_silence(&state);
+    assert_eq!(call(&state, "cut.status", ID).unwrap()["state"], "sealed");
 }

@@ -818,10 +818,11 @@ async fn interrupted_upload(interrupt: Interrupt) {
         }
         Interrupt::LostConnection => {
             assert_eq!(status["state"], "pending", "{status}");
+            assert_eq!(upload["code"].take(), "hub_unavailable", "{status}");
             assert_eq!(upload["detail"].take(), "object write", "{status}");
             assert_eq!(
                 upload,
-                json!({"state":"queued","objects":0,"objectCount":2,"bytes":0,"detail":null})
+                json!({"state":"queued","objects":0,"objectCount":2,"bytes":0,"code":null,"detail":null})
             );
         }
     }

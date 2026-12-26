@@ -895,7 +895,7 @@ for each trim request the seal cancelled. Source `cut.status {cutId}` returns:
 | `state` | Other fields |
 | --- | --- |
 | `pending` | `handoff`, `upload: {state, objects, objectCount, bytes}`, where `upload.state` is `queued` or `uploading`. Once an attempt was interrupted, `upload.detail` names the step that stopped the last one, until the cut is sealed. |
-| `failed` | `handoff`, the upload counters with `upload.state: "failed"`, and `failure: {code, detail?, message?}`. `upload` carries the same `code`, `detail` and `message` for readers that look there; new readers use `failure`. If stored, `failure.detail` names the step that failed, or is `not in the backup` for a `cut_history_lost` that ends once this computer is back in the backup. Abort can clean up the cut without changing this shape. |
+| `failed` | `handoff`, the upload counters with `upload.state: "failed"`, and `failure: {code, detail?, message?}`. The failed `upload` carries the same `code`, `detail` and `message` for readers that look there; new readers use `failure`. If stored, `failure.detail` names the step that failed, or is `not in the backup` for a `cut_history_lost` that ends once this computer is back in the backup. Abort can clean up the cut without changing this shape. |
 | `sealed` | `handoff`, `manifestSha256` (64 lowercase hex digits), `sealedKey` (lowercase hex encoding of a one-byte scheme followed by its payload), `objectCount`, `bytes` |
 | `aborted` / `released` | `handoff` only |
 
@@ -909,16 +909,15 @@ can't be read, and after a restart of the module, which starts again at once.
 Until the next attempt sends something, `state` is `pending`, `upload.state` is
 `queued`, `objects` and `bytes` are `0`, and `upload.detail` names what stopped the
 last attempt: `hub connect`, `stream info`, `object write`, `receiver key`,
-`source read`, `stream capacity` or `restart recovery`. There is no `failure`. So
-counters that fall back to `0` are not a failure: keep polling while `state` is
-`pending`. `cut.abort` works at once during such a pause, and the objects of the
+`source read`, `stream capacity` or `restart recovery`. While it waits because the
+hub can't be reached, `upload.code` is `hub_unavailable`, so that an app can say so.
+There is no `failure`. So counters that fall back to `0` and a code in a `queued`
+upload are not a failure: keep polling while `state` is `pending`. `cut.abort` works at once during such a pause, and the objects of the
 earlier attempts are still released. Repeating the identical `cut.seal` starts the
 next attempt without the pause.
 
-The upload fails with `hub_unavailable` once the hub has confirmed nothing of it
-for 24 hours in a row. Only time in which this computer was awake and the module
-ran counts, also across restarts. After each object part that the hub confirms,
-the 24 hours start again.
+An upload waits for the hub without an end. Only `cut.abort` or `cut.release` ends
+that wait, also while an attempt gets no answer.
 
 The sealed manifest hash and key are stable across retries and restarts while
 the cut is sealed. The key is sealed for the named receiver. Scheme `0x01` uses Hybrid
@@ -1228,7 +1227,7 @@ can include its original code as `detail.vaultCode`.
 | Source upload | `hub_move_too_large` | Stop | The cut exceeds the live hub store's whole capacity, even if it is empty. | Call `cut.abort`; do not reseal. |
 | Source upload | `hub_message_too_large` | Stop | A hub or stream message-size limit rejected the upload. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_upload_interrupted` | Retry | A restart ended the upload in an older version of Engram. This version goes on with it instead. | Call `cut.abort`, then seal with a new cut ID. |
-| Source upload | `hub_unavailable` | Retry | The hub confirmed nothing of the upload for 24 hours in a row. Shorter interruptions don't end it. | Call `cut.abort`, then wait before sealing with a new cut ID. |
+| Source upload | `hub_unavailable` | Retry | An older version of Engram ended the upload when it lost the hub. This version waits for the hub instead, without an end. | Call `cut.abort`, then wait before sealing with a new cut ID. |
 | Source upload | `hub_not_granted` | Stop | The bus denies engram a hub credential. | Call `cut.abort`; do not reseal. |
 | Source upload | `receiver_key_unavailable` | Stop | No usable bus sealing public key is published for the receiver. | Call `cut.abort`; do not reseal. |
 | Source upload | `unavailable` | Retry | The local upload journal, framing or key lookup failed. | Call `cut.abort`, then seal with a new cut ID. |

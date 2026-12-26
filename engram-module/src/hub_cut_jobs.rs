@@ -39,6 +39,12 @@ use crate::{
 
 const STEP_UNAVAILABLE: &str = "hub_cut_step_unavailable";
 const CAPACITY_STEP: &str = "stream capacity";
+/// The steps that wait for an answer from the hub. A queued upload that stopped
+/// at one of them waits until the hub can be reached.
+const HUB_STEPS: [&str; 3] = [HUB_CONNECT, STREAM_INFO, OBJECT_WRITE];
+const HUB_CONNECT: &str = "hub connect";
+const STREAM_INFO: &str = "stream info";
+const OBJECT_WRITE: &str = "object write";
 pub(crate) const MOVE_TOO_LARGE: &str = "hub_move_too_large";
 // The provisioned byte cap for the hub's OBJ_cuts object store. Upload also
 // checks the live stream config in case its limit is different.
@@ -239,6 +245,10 @@ pub(crate) fn source_status(store: &EngramStore, id: [u8; 16]) -> DoorResult<Val
             }});
             if let Some(detail) = &cut.failure_detail {
                 value["upload"]["detail"] = json!(detail);
+                // This says why it waits. A failure has `failure`, too.
+                if cut.upload_state == "queued" && HUB_STEPS.contains(&detail.as_str()) {
+                    value["upload"]["code"] = json!("hub_unavailable");
+                }
             }
             if let Some(code) = cut.failure_code {
                 let mut failure = json!({"code":code});
@@ -429,11 +439,6 @@ enum UploadStop {
         step: &'static str,
         cause: String,
     },
-    /// The link to the hub is lost, or the hub doesn't answer.
-    HubSilent {
-        step: &'static str,
-        cause: String,
-    },
     /// The hub has no room, but still holds files that this cut has released.
     /// Nothing of this attempt was written.
     WaitsForRoom {
@@ -465,14 +470,14 @@ impl UploadStop {
                 HubError::MessageTooLarge => "hub_message_too_large",
                 HubError::NotGranted => "hub_not_granted",
                 HubError::Unavailable => {
-                    return Self::HubSilent {
+                    return Self::Retry {
                         step,
                         cause: error.to_string(),
                     }
                 }
                 // An upload reads no file back, so these are faults of this
                 // program and would come again.
-                HubError::NotFound | HubError::VerifyFailed => "hub_unavailable",
+                HubError::NotFound | HubError::VerifyFailed => "unavailable",
             };
             Self::failed(code, step, error)
         }
@@ -585,7 +590,7 @@ async fn write_object(
     frames: impl Stream<Item = UploadResult<Vec<u8>>> + Send,
 ) -> UploadResult<()> {
     let journal = UploadStop::unavailable("object journal");
-    let write = UploadStop::hub("object write");
+    let write = UploadStop::hub(OBJECT_WRITE);
     let pending = || gate(store.hub_source_upload_pending(id).map_err(&journal)?);
     let name = object.to_string();
     let mut writer = ObjectWriter::begin(hub, object, |_| {
@@ -666,7 +671,7 @@ async fn upload(
     let hub = access
         .objects()
         .await
-        .map_err(UploadStop::hub("hub connect"))?;
+        .map_err(UploadStop::hub(HUB_CONNECT))?;
     let pending = || {
         gate(
             store
@@ -678,7 +683,7 @@ async fn upload(
     let info = hub
         .stream_info()
         .await
-        .map_err(UploadStop::hub("stream info"))?;
+        .map_err(UploadStop::hub(STREAM_INFO))?;
     pending()?;
     if info.max_bytes > 0 {
         let limit = info.max_bytes as u64;
@@ -849,9 +854,7 @@ struct Driver {
     // transaction. The upload has ended, and the transaction records that
     // together with the releases its files need.
     failures: BTreeMap<[u8; 16], (&'static str, &'static str)>,
-    /// The same for a transaction that puts an upload back into the queue:
-    /// the step that stopped it, and how long the hub has been silent.
-    retrying: BTreeMap<[u8; 16], (&'static str, Duration)>,
+    retrying: BTreeMap<[u8; 16], &'static str>,
     stopped: BTreeSet<[u8; 16]>,
 }
 
@@ -891,8 +894,8 @@ impl Driver {
             runtime.delete_wake.notify_one();
         }
         self.failures.clear();
-        for (id, (step, silent)) in &self.retrying {
-            store.reset_hub_source_upload(*id, step, *silent)?;
+        for (id, step) in &self.retrying {
+            store.reset_hub_source_upload(*id, step)?;
             runtime.delete_wake.notify_one();
         }
         self.retrying.clear();
@@ -912,28 +915,12 @@ impl Driver {
                 }
                 *live = Some(id);
             }
-            let started = tokio::time::Instant::now();
             let mut result = upload(store, access, &source, self.source_state.as_ref()).await;
-            // Every other stop comes after an answer from the hub.
-            let mut silent = Duration::ZERO;
-            if let Err(UploadStop::HubSilent { step, cause }) = result {
-                // If the database can't be read, the day starts again rather
-                // than ending the move.
-                if let Ok(Some(before)) = store.hub_source_silence(id) {
-                    let mut retries = runtime.upload_retries.lock().unwrap();
-                    silent = retries.hub_silence(id, started, before);
-                }
-                result = Err(if silent < upload_retry::MAX_HUB_SILENCE {
-                    UploadStop::Retry { step, cause }
-                } else {
-                    UploadStop::failed("hub_unavailable", step, cause)
-                });
-            }
             if let Err(UploadStop::WaitsForRoom { cause }) = result {
                 let waits = runtime.upload_retries.lock().unwrap().defer_full(id);
                 result = Err(if waits {
                     log_upload_stop(id, true, CAPACITY_STEP, "cut_store_full", &cause);
-                    self.retrying.insert(id, (CAPACITY_STEP, silent));
+                    self.retrying.insert(id, CAPACITY_STEP);
                     UploadStop::WaitsForRoom { cause }
                 } else {
                     UploadStop::store_full(cause)
@@ -946,7 +933,7 @@ impl Driver {
                 }
                 Err(UploadStop::Retry { step, cause }) => {
                     log_upload_stop(id, true, step, "unavailable", cause);
-                    self.retrying.insert(id, (step, silent));
+                    self.retrying.insert(id, step);
                     runtime.upload_retries.lock().unwrap().defer(id);
                 }
                 Ok(()) => tracing::info!(
@@ -970,12 +957,12 @@ impl Driver {
                     runtime.delete_wake.notify_one();
                 }
                 Err(UploadStop::Retry { step, .. }) => {
-                    store.reset_hub_source_upload(id, step, silent)?;
+                    store.reset_hub_source_upload(id, step)?;
                     self.retrying.remove(&id);
                     runtime.delete_wake.notify_one();
                 }
                 Err(UploadStop::WaitsForRoom { .. }) => {
-                    store.reset_hub_source_upload(id, CAPACITY_STEP, silent)?;
+                    store.reset_hub_source_upload(id, CAPACITY_STEP)?;
                     self.retrying.remove(&id);
                 }
                 _ => {}

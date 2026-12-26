@@ -8,6 +8,7 @@
       "state": "pending",
       "upload": {
         "bytes": 0,
+        "code": "hub_unavailable",
         "detail": "object write",
         "objectCount": 1,
         "objects": 0,
