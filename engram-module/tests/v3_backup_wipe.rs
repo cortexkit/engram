@@ -1106,3 +1106,206 @@ fn second_device_with_only_staged_captures_publishes_without_reusing_them() {
         assert_eq!(commits, 1);
     });
 }
+
+/// Sign `acts` one after another at the end of the history that the keystore of
+/// `daemon` knows. Returns the bytes of each record.
+fn sign_acts(
+    daemon: &support::TestDaemon,
+    acts: Vec<engram_core::control::LifecycleAct>,
+) -> Vec<Vec<u8>> {
+    let ks: Value = serde_json::from_slice(&crate::support::keystore_bytes(
+        &daemon.temp_dir.join("data/cortexkit/engram/keystore.json"),
+    ))
+    .unwrap();
+    let bytes = |name: &str| -> [u8; 32] {
+        ks[name]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap()
+    };
+    let key = ed25519_dalek::SigningKey::from_bytes(&bytes("device_seed"));
+    let mut parent = bytes("control_head");
+    let mut seq = ks["control_seq"].as_u64().unwrap();
+    acts.into_iter()
+        .map(|act| {
+            seq += 1;
+            let record = engram_core::control::sign_record(
+                parent,
+                seq,
+                &key,
+                engram_core::control::RecordBody::Lifecycle(act),
+            );
+            parent = engram_core::control::record_hash(&record);
+            engram_core::control::record_to_bytes(&record)
+        })
+        .collect()
+}
+
+/// Add a signed record to the account's history without the module's help, as
+/// another computer of the account would.
+fn append_record(worker: &WorkerHarness, account: [u8; 16], wire: &[u8]) {
+    tokio::task::block_in_place(|| {
+        let response = worker
+            .client_for_account(account)
+            .unwrap()
+            .post_v2(
+                account,
+                "lifecycle",
+                &json!({"operation":"signed_act","record":wire}),
+                engram_worker_harness::V2Credential::AccountJwt,
+            )
+            .unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+    });
+}
+
+fn record_unsent_wipe(daemon: &support::TestDaemon, account: [u8; 16], wire: &[u8]) {
+    rusqlite::Connection::open(daemon.temp_dir.join("data/cortexkit/engram/store.db"))
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO backup_wipe_journal(id,account_id,record_wire,phase)
+             VALUES(1,?1,?2,'prepared')",
+            rusqlite::params![account.as_slice(), wire],
+        )
+        .unwrap();
+}
+
+fn wipe_posts(proxy: &RecordingProxy) -> usize {
+    proxy
+        .take_requests()
+        .iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/lifecycle"))
+        .count()
+}
+
+fn retention_change() -> engram_core::control::LifecycleAct {
+    engram_core::control::LifecycleAct::RetentionPolicySet {
+        keep_generations: 5,
+        keep_days: None,
+    }
+}
+
+/// The wipe was recorded but never reached the cloud, and then the history of
+/// the account went on. The recorded act can't land any more, so a resume has to
+/// sign the wipe again, or no backup from this computer uploads ever again.
+#[test]
+fn an_unsent_wipe_is_signed_again_after_another_record_took_its_place() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf = support::kdf();
+    let worker = start_worker();
+    let account = [0xc5; 16];
+    let jwt = worker
+        .client_for_account(account)
+        .unwrap()
+        .account_jwt()
+        .to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    runtime().block_on(async {
+        let (daemon, _module, mut stream, route) = support::open_engram_route_with_storage().await;
+        let enrolled = call(
+            &mut stream,
+            route,
+            "engram.enroll",
+            json!({"accountJwt":jwt,"quotaBytes":100_000_000}),
+            true,
+        )
+        .await;
+        crate::support::assert_vault_enrolled(&enrolled);
+        let (source, descriptor) = backup_source(&daemon, 0x5c);
+        let backup = json!({"descriptorPath":descriptor,"sourceRoot":source,"workerUrl":proxy.url(),"accountJwt":jwt});
+        let first = call(&mut stream, route, "backup.run", backup.clone(), true).await;
+        assert_eq!(first["result"]["published"], true, "{first}");
+
+        let unsent = sign_acts(&daemon, vec![engram_core::control::LifecycleAct::BackupWipe]);
+        let taken = sign_acts(&daemon, vec![retention_change()]);
+        record_unsent_wipe(&daemon, account, &unsent[0]);
+        append_record(&worker, account, &taken[0]);
+        proxy.take_requests();
+        let prompts = support::prompt_events(&daemon.operator_events).len();
+
+        let params = json!({"workerUrl":proxy.url(),"accountJwt":jwt});
+        let mut reply = call(&mut stream, route, "engram.backup_wipe", params.clone(), true).await;
+        if reply["result"]["status"] == "draining" {
+            drain_backup_wipe(&worker, account, reply["result"]["readyAtMs"].as_u64().unwrap());
+            reply = call(&mut stream, route, "engram.backup_wipe", params, true).await;
+        }
+        assert_eq!(reply["result"]["complete"], true, "{reply}");
+        assert_eq!(wipe_posts(&proxy), 1, "the wipe is sent once, at its new place");
+        assert_eq!(cloud_generations(&worker, account), 0);
+        assert_eq!(
+            support::prompt_events(&daemon.operator_events).len(),
+            prompts,
+            "the person agreed to this wipe when it was recorded"
+        );
+        let next = call(&mut stream, route, "backup.run", backup, true).await;
+        assert_eq!(next["result"]["published"], true, "{next}");
+    });
+}
+
+/// The same, but another wipe has completed since, and a backup followed it. The
+/// unsent wipe has nothing left to do, and signing it again would delete that
+/// backup.
+#[test]
+fn an_unsent_wipe_joins_a_later_wipe_and_keeps_what_was_backed_up_after_it() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let _kdf = support::kdf();
+    let worker = start_worker();
+    let account = [0xc6; 16];
+    let jwt = worker
+        .client_for_account(account)
+        .unwrap()
+        .account_jwt()
+        .to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    runtime().block_on(async {
+        let (daemon, _module, mut stream, route) = support::open_engram_route_with_storage().await;
+        let enrolled = call(
+            &mut stream,
+            route,
+            "engram.enroll",
+            json!({"accountJwt":jwt,"quotaBytes":100_000_000}),
+            true,
+        )
+        .await;
+        crate::support::assert_vault_enrolled(&enrolled);
+        create_cloud_account(&worker, account, &daemon.temp_dir);
+        let wipe = engram_core::control::LifecycleAct::BackupWipe;
+        let unsent = sign_acts(&daemon, vec![wipe.clone()]);
+        let landed = sign_acts(&daemon, vec![retention_change(), wipe]);
+        wipe_fixture(&worker, account, json!({"action":"manual","on":true}));
+        for wire in &landed {
+            append_record(&worker, account, wire);
+        }
+        finish_cloud_wipe(&worker, account);
+        let (source, descriptor) = backup_source(&daemon, 0x6c);
+        let backup = json!({"descriptorPath":descriptor,"sourceRoot":source,"workerUrl":proxy.url(),"accountJwt":jwt});
+        let published = call(&mut stream, route, "backup.run", backup, true).await;
+        assert_eq!(published["result"]["published"], true, "{published}");
+        record_unsent_wipe(&daemon, account, &unsent[0]);
+        proxy.take_requests();
+
+        let params = json!({"workerUrl":proxy.url(),"accountJwt":jwt});
+        let joined = call(&mut stream, route, "engram.backup_wipe", params, true).await;
+        assert_eq!(joined["result"]["complete"], true, "{joined}");
+        assert_eq!(wipe_posts(&proxy), 0, "no second wipe is sent");
+        assert_eq!(cloud_generations(&worker, account), 1);
+        let db =
+            rusqlite::Connection::open(daemon.temp_dir.join("data/cortexkit/engram/store.db"))
+                .unwrap();
+        assert_eq!(store_value(&db, "SELECT COUNT(*) FROM generations"), 1);
+        assert_eq!(
+            db.query_row("SELECT record_wire FROM backup_wipe_journal", [], |row| row
+                .get::<_, Vec<u8>>(0))
+                .unwrap(),
+            landed[1]
+        );
+    });
+}

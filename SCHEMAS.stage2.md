@@ -69,13 +69,19 @@ cloud wipe runs, and is bound to the verified act after completion.
 Calls without `fresh` resume
 that same act, including local clearing and control-chain synchronization;
 after completion they return its recorded result without another cloud wipe.
+If another record took the act's place in the account's history before it
+landed, a resume signs the same wipe for the new end of the history, without
+asking again. If that history already has another wipe at or after this place,
+the resume joins it instead. After a deletion for lack of credit that this
+device hasn't noted yet it refuses with `backup_wipe_fresh_required`.
 One call waits up to ten minutes for the cloud wipe; a longer wipe finishes on
 a later call. When the resume finds this device already has a publication
 head on the wiped account, it records the wipe complete without clearing local
 backup state, which now describes that publication.
 `fresh:true` explicitly requests another destructive wipe and still requires
 operator confirmation. It refuses while any phase of the recorded wipe is
-incomplete. A ready cloud account alone never requests a fresh wipe. While a
+incomplete, unless that wipe was never accepted and another record took its
+place in the history. A ready cloud account alone never requests a fresh wipe. While a
 recorded wipe is incomplete, captures still stage, but publication and session
 uploads wait (`publish_backup_wipe_pending`, not a capture failure).
 

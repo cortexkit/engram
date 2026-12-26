@@ -81,11 +81,8 @@ pub(crate) fn handle(
                 "the saved wipe belongs to another account".into(),
             ));
         }
-        if fresh && saved.phase != "complete" {
-            return Err((
-                "backup_wipe_incomplete".into(),
-                "resume the recorded wipe before requesting a fresh wipe".into(),
-            ));
+        if fresh && saved.phase != "complete" && saved.phase != "prepared" {
+            return Err(incomplete());
         }
         if !fresh && saved.phase == "complete" {
             return serde_json::from_str(saved.result_json.as_deref().unwrap_or_default())
@@ -106,6 +103,22 @@ pub(crate) fn handle(
         );
     }
 
+    // A signed act names its place in the account's history. Once another
+    // record has it, the act can never land, so nothing is left to resume, and
+    // a new wipe that the person asked for may take its journal over.
+    let abandoned = match &saved {
+        Some(saved) if fresh && saved.phase == "prepared" => {
+            if !matches!(
+                cloud_wipe(&target, ks.account_id)?,
+                CloudWipe::Answering { .. }
+            ) || act_place(&target, saved)? != ActPlace::Taken
+            {
+                return Err(incomplete());
+            }
+            Some(saved.clone())
+        }
+        _ => None,
+    };
     let (mut journal, resumed) = if let Some(saved) = saved.filter(|_| !fresh) {
         (saved, true)
     } else {
@@ -120,9 +133,11 @@ pub(crate) fn handle(
                 (target.prepare_backup_wipe(ks.account_id, &signer).map_err(cloud_route_error)?, "prepared", false)
             }
         };
-        store
-            .prepare_backup_wipe(ks.account_id, &wire, fresh)
-            .map_err(store_error)?;
+        let recorded = match &abandoned {
+            Some(abandoned) => store.replace_prepared_backup_wipe(abandoned, &wire),
+            None => store.prepare_backup_wipe(ks.account_id, &wire, fresh),
+        };
+        recorded.map_err(store_error)?;
         (
             engram_store::BackupWipeJournal {
                 account_id: ks.account_id,
@@ -134,22 +149,59 @@ pub(crate) fn handle(
         )
     };
 
-    if journal.phase == "prepared"
-        && matches!(
+    if journal.phase == "prepared" {
+        let mut signed_again = false;
+        while matches!(
             cloud_wipe(&target, ks.account_id)?,
             CloudWipe::Answering { .. }
-        )
-        && !act_landed(&target, &journal)?
-    {
-        if let Err(error) = target.post_signed_lifecycle_act(&ks.account_id, &journal.record_wire) {
-            // A lost reply can hide an act that landed and started the wipe.
-            // A running wipe is that act's effect; otherwise require this
-            // exact act on the chain, not readiness alone.
-            if !matches!(cloud_wipe(&target, ks.account_id)?, CloudWipe::Running)
-                && !act_landed(&target, &journal)?
-            {
-                return Err(cloud_route_error(error));
+        ) {
+            match act_place(&target, &journal)? {
+                ActPlace::Landed => break,
+                ActPlace::Taken => {}
+                ActPlace::Free => {
+                    let Err(error) =
+                        target.post_signed_lifecycle_act(&ks.account_id, &journal.record_wire)
+                    else {
+                        break;
+                    };
+                    // A lost reply can hide an act that landed and started the wipe.
+                    // A running wipe is that act's effect; otherwise require this
+                    // exact act on the chain, not readiness alone.
+                    if matches!(cloud_wipe(&target, ks.account_id)?, CloudWipe::Running) {
+                        break;
+                    }
+                    match act_place(&target, &journal)? {
+                        ActPlace::Landed => break,
+                        ActPlace::Taken => {}
+                        ActPlace::Free => return Err(cloud_route_error(error)),
+                    }
+                }
             }
+            if signed_again {
+                return Err((
+                    "backup_wipe_act_conflict".into(),
+                    "the account changed again while the wipe was being sent; run it again".into(),
+                ));
+            }
+            let wire = match next_act(&target, &ks, &journal)? {
+                NextAct::Joined(wire) => wire,
+                NextAct::Signed(wire) => {
+                    if resumed && credit_deletion_since(&target, store, ks.account_id)? {
+                        return Err((
+                            "backup_wipe_fresh_required".into(),
+                            "the cloud deleted the backups for lack of credit after this wipe was \
+                             recorded; use fresh=true to wipe what was backed up since then"
+                                .into(),
+                        ));
+                    }
+                    wire
+                }
+            };
+            store
+                .replace_prepared_backup_wipe(&journal, &wire)
+                .map_err(store_error)?;
+            journal.record_wire = wire;
+            signed_again = true;
         }
     }
 
@@ -200,11 +252,19 @@ pub(crate) fn handle(
                 .map_err(store_error)?;
             journal.record_wire = wire;
         } else {
-            if !act_landed(&target, &journal)? {
-                return Err((
-                    "backup_wipe_not_landed".into(),
-                    "the ready cloud does not contain the recorded wipe act".into(),
-                ));
+            if act_place(&target, &journal)? != ActPlace::Landed {
+                // The wipe that was waited for can be another computer's. It did
+                // what the recorded one was meant to do.
+                let NextAct::Joined(wire) = next_act(&target, &ks, &journal)? else {
+                    return Err((
+                        "backup_wipe_not_landed".into(),
+                        "the ready cloud does not contain the recorded wipe act".into(),
+                    ));
+                };
+                store
+                    .replace_prepared_backup_wipe(&journal, &wire)
+                    .map_err(store_error)?;
+                journal.record_wire = wire;
             }
             store
                 .advance_backup_wipe(&journal, None)
@@ -258,6 +318,13 @@ pub(crate) fn handle(
         .map_err(store_error)?;
     SESSION_WRITER_WAKE.notify_one();
     Ok(result)
+}
+
+fn incomplete() -> (String, String) {
+    (
+        "backup_wipe_incomplete".into(),
+        "resume the recorded wipe before requesting a fresh wipe".into(),
+    )
 }
 
 /// Count a wipe that this computer adopted as dealt with. Runs at start-up,
@@ -725,15 +792,18 @@ fn own_head_rank(
     })
 }
 
-/// The newest wipe on the verified control chain: its position and its bytes.
-fn joined_act(
+/// An account's signed history: each record with its bytes.
+type SignedHistory = Vec<(engram_core::control::ControlRecord, Vec<u8>)>;
+
+/// The account's history as the cloud serves it, verified from its first record.
+fn verified_history(
     target: &cloud::CloudTarget,
     account_id: [u8; 16],
-) -> Result<(u64, Vec<u8>), CloudFailure> {
-    let records = target
+) -> Result<(engram_core::control::RosterState, SignedHistory), CloudFailure> {
+    let wires = target
         .get_chain_device_or_account(&account_id, 0)
         .map_err(CloudFailure::route)?;
-    let decoded = records
+    let decoded = wires
         .iter()
         .map(|wire| {
             engram_core::control::record_from_bytes(wire)
@@ -753,9 +823,15 @@ fn joined_act(
         )
             .into());
     }
-    decoded
+    Ok((roster, decoded.into_iter().zip(wires).collect()))
+}
+
+/// The newest wipe in `history`: its position and its bytes.
+fn newest_wipe(
+    history: &[(engram_core::control::ControlRecord, Vec<u8>)],
+) -> Option<(u64, Vec<u8>)> {
+    history
         .iter()
-        .zip(records.iter())
         .rev()
         .find(|(record, _)| {
             matches!(
@@ -766,33 +842,121 @@ fn joined_act(
             )
         })
         .map(|(record, wire)| (record.seq, wire.clone()))
-        .ok_or_else(|| {
-            CloudFailure::from((
-                "backup_wipe_not_landed".into(),
-                "the joined wipe has no signed act on the chain".into(),
-            ))
-        })
 }
 
-fn act_landed(
+/// The newest wipe on the verified control chain: its position and its bytes.
+fn joined_act(
     target: &cloud::CloudTarget,
+    account_id: [u8; 16],
+) -> Result<(u64, Vec<u8>), CloudFailure> {
+    let (_, history) = verified_history(target, account_id)?;
+    newest_wipe(&history).ok_or_else(|| {
+        CloudFailure::from((
+            "backup_wipe_not_landed".into(),
+            "the joined wipe has no signed act on the chain".into(),
+        ))
+    })
+}
+
+/// What the cloud's history has at the place that the saved wipe was signed for.
+#[derive(Debug, PartialEq, Eq)]
+enum ActPlace {
+    Landed,
+    /// The history ends before it, so the act can still land.
+    Free,
+    /// Another record has it, so the act can never land.
+    Taken,
+}
+
+fn saved_act(
     journal: &engram_store::BackupWipeJournal,
-) -> Result<bool, (String, String)> {
-    let record = engram_core::control::record_from_bytes(&journal.record_wire).ok_or((
+) -> Result<engram_core::control::ControlRecord, (String, String)> {
+    engram_core::control::record_from_bytes(&journal.record_wire).ok_or((
         "backup_wipe_invalid_record".into(),
         "the saved wipe act is malformed".into(),
-    ))?;
+    ))
+}
+
+fn act_place(
+    target: &cloud::CloudTarget,
+    journal: &engram_store::BackupWipeJournal,
+) -> Result<ActPlace, (String, String)> {
     let chain = target
-        .get_chain_device_or_account(&journal.account_id, record.seq)
+        .get_chain_device_or_account(&journal.account_id, saved_act(journal)?.seq)
         .map_err(cloud_route_error)?;
-    match chain.first() {
-        Some(wire) if wire == &journal.record_wire => Ok(true),
-        None => Ok(false),
-        Some(_) => Err((
+    Ok(match chain.first() {
+        Some(wire) if wire == &journal.record_wire => ActPlace::Landed,
+        Some(_) => ActPlace::Taken,
+        None => ActPlace::Free,
+    })
+}
+
+/// What a saved wipe goes on with when it didn't land.
+enum NextAct {
+    /// A wipe that is in the history at the saved one's place or later. It
+    /// removed what the person agreed to lose. Sending another one would also
+    /// remove what was backed up after it.
+    Joined(Vec<u8>),
+    /// The same wipe, signed for the end of the history.
+    Signed(Vec<u8>),
+}
+
+/// Both answers come from one read of the history. The Worker accepts a record
+/// only at the end of the history it was signed for, so a wipe that lands after
+/// this read makes the signed one unusable instead of being followed by it.
+fn next_act(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    journal: &engram_store::BackupWipeJournal,
+) -> Result<NextAct, (String, String)> {
+    let saved = saved_act(journal)?;
+    let (roster, history) =
+        verified_history(target, journal.account_id).map_err(|failure| failure.reason)?;
+    // Only a history that goes on from the record before the saved act proves
+    // that this act has lost its place.
+    let continues = saved
+        .seq
+        .checked_sub(1)
+        .and_then(|seq| history.get(usize::try_from(seq).ok()?))
+        .is_some_and(|(record, _)| engram_core::control::record_hash(record) == saved.parent);
+    if !continues {
+        return Err((
             "backup_wipe_act_conflict".into(),
-            "another act occupies the saved wipe's sequence; no new wipe was signed".into(),
-        )),
+            "the account's history is not the one that the saved wipe was signed for; no new \
+             wipe was signed"
+                .into(),
+        ));
     }
+    if let Some((_, wire)) = newest_wipe(&history).filter(|(seq, _)| *seq >= saved.seq) {
+        return Ok(NextAct::Joined(wire));
+    }
+    let record = engram_core::control::sign_record(
+        roster.head,
+        roster.head_seq + 1,
+        &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+        engram_core::control::RecordBody::Lifecycle(engram_core::control::LifecycleAct::BackupWipe),
+    );
+    Ok(NextAct::Signed(engram_core::control::record_to_bytes(
+        &record,
+    )))
+}
+
+/// Whether the cloud deleted the backups for lack of credit and this computer
+/// hasn't noted it. Such a deletion leaves no record in the signed history, and
+/// it isn't noted while a wipe is unfinished, so it can be newer than the wipe.
+fn credit_deletion_since(
+    target: &cloud::CloudTarget,
+    store: &engram_store::EngramStore,
+    account_id: [u8; 16],
+) -> Result<bool, (String, String)> {
+    let cloud = target.get_state(&account_id).map_err(cloud_route_error)?;
+    let Some(at) = crate::backup_app::credit::completed_deletion(&cloud) else {
+        return Ok(false);
+    };
+    Ok(store
+        .adopted_credit_wipe_at(account_id)
+        .map_err(store_error)?
+        .is_none_or(|noted| noted < at))
 }
 
 #[cfg(test)]

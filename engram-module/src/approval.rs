@@ -628,8 +628,10 @@ pub(crate) fn prepare(
 /// Whether `method` with `params` only resumes an operation this device has
 /// already recorded for its current account: a backup wipe journal that is
 /// not complete (without `fresh`), or a purge intent awaiting its sweep. The
-/// person approved that exact recorded act when the operation started, and a
-/// resume sends no new one, so it is not asked again. A fresh operation is.
+/// person approved that act when the operation started, so it is not asked again.
+/// A resumed wipe is signed anew only if it can't have run and no other wipe has
+/// completed since, so it removes nothing that the person hasn't agreed to lose.
+/// A fresh operation is asked about.
 fn resumes_recorded_operation(
     state: &EngramState,
     method: &str,

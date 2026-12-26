@@ -234,6 +234,33 @@ impl EngramStore {
         })
     }
 
+    /// Replace the signed act of a wipe that can no longer land, because another
+    /// record of the account's history has its place. `journal` is the wipe as it
+    /// was read. Fails, changing nothing, if the saved one is no longer the same
+    /// or if the cloud's part of it is already over.
+    pub fn replace_prepared_backup_wipe(
+        &self,
+        journal: &super::BackupWipeJournal,
+        record_wire: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        if record_wire.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "a prepared backup wipe needs its signed act".into(),
+            ));
+        }
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "UPDATE backup_wipe_journal SET record_wire=?1
+                 WHERE id=1 AND account_id=?2 AND record_wire=?3 AND phase='prepared'",
+                params![record_wire, journal.account_id, journal.record_wire],
+            )?;
+            if changed != 1 {
+                return Err(super::store_conflict("backup_wipe_journal_changed"));
+            }
+            Ok(())
+        })
+    }
+
     pub fn adopted_credit_wipe_at(
         &self,
         account_id: [u8; 16],
@@ -348,6 +375,38 @@ mod tests {
             .unwrap());
         assert_eq!(compare(), []);
         assert!(store.generation(Some(generation)).unwrap().is_none());
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn only_the_unsent_act_that_was_read_can_be_replaced() {
+        let directory = crate::tests::store_dir();
+        let store = EngramStore::open(&crate::tests::descriptor_at(&directory)).unwrap();
+        let account = [9; 16];
+        store.prepare_backup_wipe(account, b"first", false).unwrap();
+        let first = store.backup_wipe_journal().unwrap().unwrap();
+        store
+            .replace_prepared_backup_wipe(&first, b"second")
+            .unwrap();
+        let second = store.backup_wipe_journal().unwrap().unwrap();
+        assert_eq!(second.record_wire, b"second");
+        assert_eq!(second.phase, "prepared");
+
+        assert!(store
+            .replace_prepared_backup_wipe(&first, b"third")
+            .is_err());
+        assert!(store.replace_prepared_backup_wipe(&second, b"").is_err());
+        assert_eq!(store.backup_wipe_journal().unwrap().unwrap(), second);
+
+        store.advance_backup_wipe(&second, None).unwrap();
+        let over = store.backup_wipe_journal().unwrap().unwrap();
+        assert_eq!(over.phase, "cloud_complete");
+        assert!(store
+            .replace_prepared_backup_wipe(&second, b"third")
+            .is_err());
+        assert!(store.replace_prepared_backup_wipe(&over, b"third").is_err());
+        assert_eq!(store.backup_wipe_journal().unwrap().unwrap(), over);
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
     }

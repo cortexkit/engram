@@ -887,8 +887,11 @@ cleanup and control-chain synchronization. While the op runs, its shared run
 guard excludes concurrent capture, publish and restore work on this device.
 Reruns without `fresh` resume the saved act, even after cloud
 completion; a fully completed rerun returns the saved result and does nothing
-destructive. Only `fresh:true`, with operator confirmation, requests another
-wipe, and it refuses while the saved operation is incomplete. Cloud readiness
+destructive. An act whose place in the history another record took can no longer
+land: a rerun replaces it with a wipe that is in the history at or after that
+place, or else with the same wipe signed for the current head. Only
+`fresh:true`, with operator confirmation, requests another wipe, and it refuses
+while the saved operation can still be resumed. Cloud readiness
 alone is not evidence of a new request. See
 [`backup_wipe.rs`](engram-module/src/backup_wipe.rs#L45-L133). The next backup
 uses the normal no-source publication path and uploads its whole closure.
