@@ -1478,18 +1478,32 @@ pub fn restore_umask() -> u32 {
     RESTORE_UMASK.get().copied().unwrap_or(0)
 }
 
-/// The permissions of a folder that a restore creates. Backups do not record
-/// folder permissions.
+/// The permissions of a project folder that a restore creates. Backups do not
+/// record folder permissions.
 #[cfg(unix)]
 pub fn new_directory_mode() -> u32 {
     0o755 & !restore_umask()
 }
 
+/// The permissions of a folder that a restore of `entry_id` creates. Modules
+/// keep secrets and chats in their data, so nobody else may look into it.
 #[cfg(unix)]
-fn restore_directory_modes(live: &Path, parked: Option<PathBuf>) -> std::io::Result<()> {
+fn created_directory_mode(entry_id: &str) -> u32 {
+    if entry_id.starts_with("repo/") {
+        new_directory_mode()
+    } else {
+        0o700
+    }
+}
+
+#[cfg(unix)]
+fn restore_directory_modes(
+    live: &Path,
+    parked: Option<PathBuf>,
+    default_mode: u32,
+) -> std::io::Result<()> {
     use std::{io::ErrorKind, os::unix::fs::PermissionsExt};
 
-    let default_mode = new_directory_mode();
     let mut pending = vec![(live.to_path_buf(), parked)];
     let mut modes = Vec::new();
     while let Some((path, mut parked)) = pending.pop() {
@@ -2110,9 +2124,11 @@ impl RestoreRun<'_> {
         match offline_validate(&live) {
             Ok(()) => {
                 #[cfg(unix)]
-                if let Err(error) =
-                    restore_directory_modes(&live, (!original_was_absent).then_some(undo))
-                {
+                if let Err(error) = restore_directory_modes(
+                    &live,
+                    (!original_was_absent).then_some(undo),
+                    created_directory_mode(entry_id),
+                ) {
                     self.rollback_entry_against_plan(
                         entry_id,
                         Some(consented_plan),

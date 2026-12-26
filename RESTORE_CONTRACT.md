@@ -247,8 +247,9 @@ refuse the plan with `target_unsupported_reparse_point` and the path; the
 planner does not read through them.
 
 On Unix, a restored directory inherits the mode of its counterpart in the
-parked original if there was one, otherwise it uses `0755` masked by the
-startup umask. Files keep their manifest modes. Windows keeps inherited
+parked original if there was one. A new directory of a module's entry is private
+(`0700`), because modules keep secrets and chats there. One of a project
+(`repo/...`) uses `0755` masked by the startup umask. Files keep their manifest modes. Windows keeps inherited
 permissions. Because install keeps an existing directory's mode, a plan and a
 `dryRun` preview report a live directory where the backup has one as
 `unchanged`; a file or link in its place is `replace`, and live-only children
