@@ -4269,15 +4269,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn monotonic_restore_renewal_ignores_wall_clock_rollback() {
+    fn restore_renewal_is_due_after_monotonic_interval() {
         let monotonic_now = Instant::now();
         let last = monotonic_now - Duration::from_millis(RESTORE_PIN_RENEW_AFTER_MS + 1);
-        let wall_clock_before = 9_000u64;
-        let wall_clock_after = 1u64;
-        assert!(
-            wall_clock_after < wall_clock_before,
-            "test must model rollback"
-        );
         assert!(restore_pin_renew_due(Some(last), monotonic_now));
         assert!(restore_pin_renew_due(None, monotonic_now));
     }
