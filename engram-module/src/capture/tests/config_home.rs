@@ -264,7 +264,7 @@ fn an_earlier_copy_of_the_settings_does_not_bring_back_what_a_module_keeps_here(
         } else {
             // The administrator can read it nevertheless, and then the file is left
             // out like in any other backup.
-            fs::set_permissions(&folder, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
         }
         let after = state.backup_run_management(&params);
         if whole_folder {
