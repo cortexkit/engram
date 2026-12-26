@@ -398,7 +398,9 @@ async fn start_daemon_for_test(
 ) -> TestDaemon {
     assert_scripted_test_process();
     let temp_dir = unique_temp_dir("engram-e2e-daemon");
-    std::fs::create_dir_all(&temp_dir).unwrap();
+    // The connection file must live in an owner-only directory, even when
+    // this fixture's temporary parent has a broader Windows ACL.
+    cortexkit_lease::create_private_dir(&temp_dir).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let connection_file_path = temp_dir.join("subc-conn.json");
