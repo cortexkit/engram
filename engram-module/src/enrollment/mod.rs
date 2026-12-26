@@ -539,8 +539,15 @@ impl EngramState {
         if joining != Joining::Own {
             // Before anybody is asked to let this computer in: at the end its new
             // keys need the place of those that the vault still holds. An entry
-            // beside a shared one has the same backup keys.
-            kf.check_can_keep_keys().map_err(ceremony_failure)?;
+            // beside a shared one has the same backup keys. For a computer that
+            // fell out, only the answer says whether they are the same.
+            let fell_out = kf.reporting_enrollment(false).map_err(ceremony_failure)?;
+            let checked = if fell_out.is_some() {
+                kf.check_keys_are_readable()
+            } else {
+                kf.check_can_keep_keys()
+            };
+            checked.map_err(ceremony_failure)?;
         }
         let mut device_seed = zeroize::Zeroizing::new([0u8; 32]);
         let mut ephemeral_secret = zeroize::Zeroizing::new([0u8; 32]);
@@ -1171,7 +1178,7 @@ impl EngramState {
                 "the transferred control chain does not contain this device".into(),
             ))?;
         if let Some(old) = &replaced {
-            old.check_answer(&transferred_chain, &transferred_roster)?;
+            old.check_answer(kf, &transferred_chain, &transferred_roster)?;
         }
         engram_core::roots::RootSet::decode(&transfer.last_data_root).map_err(|e| {
             (
@@ -1353,7 +1360,7 @@ impl EngramState {
         lifecycle::retire_superseded_recovery_for_join(store, &cloud_chain, &cloud_roster)?;
         if let Some(old) = &replaced {
             // The cloud's history may have grown since the answer was sealed.
-            old.check_answer(&cloud_chain, &cloud_roster)?;
+            old.check_answer(kf, &cloud_chain, &cloud_roster)?;
             if let Some(key) = old.leftover(&cloud_roster) {
                 ks.note_old_entry(key);
             }

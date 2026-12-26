@@ -215,6 +215,17 @@ impl KeystoreFile {
         Ok(())
     }
 
+    /// The part of `check_can_keep_keys` that concerns a computer which gets back
+    /// into its own account. Its backup usually has the same keys as before, and
+    /// then none has to go into `earlier-keys`.
+    pub(crate) fn check_keys_are_readable(&self) -> Result<(), KeystoreError> {
+        let mut session = self.custody.vault.open()?;
+        if super::listed_keys(session.as_mut())?.is_some() {
+            stored(session.as_mut())?;
+        }
+        Ok(())
+    }
+
     /// Keep the backup keys of the setup here, which is about to be set aside.
     /// If the vault lost them, there is nothing to keep.
     pub(super) fn keep_current_keys(&self) -> Result<(), KeystoreError> {

@@ -813,8 +813,11 @@ async fn step(
                 return Ok(Some(needs_approval("internal")));
             }
             // A vault that doesn't answer is waited for when the request is made.
-            if let Err(KeystoreError::KeysUnreadable(_)) = flow::can_keep_keys(file).await {
-                return Ok(Some(needs_approval(OLD_KEYS_UNREADABLE)));
+            // That also checks what a computer that fell out has to keep.
+            if attempt.fell_out.is_none() {
+                if let Err(KeystoreError::KeysUnreadable(_)) = flow::can_keep_keys(file).await {
+                    return Ok(Some(needs_approval(OLD_KEYS_UNREADABLE)));
+                }
             }
         }
         let computer = match poll.call(modules.computers()).await? {
@@ -1051,6 +1054,10 @@ async fn install_keys(
         // The history in the answer doesn't continue the one that this computer
         // knows, or still has it on the list. Nothing here has changed.
         Err((code, _)) if code == HISTORY_MISMATCH => Ok(Some(needs_approval(COMPUTERS_DISAGREE))),
+        // The answer has other backup keys, and the vault can't keep the old ones.
+        Err((code, _)) if code == OLD_KEYS_UNREADABLE => {
+            Ok(Some(needs_approval(OLD_KEYS_UNREADABLE)))
+        }
         Err((code, _))
             if matches!(
                 code.as_str(),

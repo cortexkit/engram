@@ -426,6 +426,25 @@ pub(super) async fn step_after_restart(
         .unwrap()
 }
 
+/// Only the other computer's answer says whether the vault has to keep this
+/// computer's keys beside those of earlier setups.
+#[tokio::test]
+async fn backup_join_of_a_removed_computer_does_not_end_for_unreadable_earlier_keys() {
+    let (_directory, app) = enrolled().await;
+    cloud_says(&app.state, true);
+    let vault = app.state.keystore.as_ref().unwrap().test_vault();
+    vault.set_item("earlier-keys", 3, b"not the keys".to_vec());
+    let mut attempt = Attempt {
+        fell_out: Some(State::Removed),
+        ..super::tests::attempt()
+    };
+    // There is no service to talk to, so it can wait for a long time.
+    let step = step_after_restart(&app.state, &mut attempt);
+    let ended = tokio::time::timeout(Duration::from_secs(3), step).await;
+    let reason = ended.ok().flatten().and_then(|setup| setup.reason);
+    assert_ne!(reason, Some("old_keys_unreadable"));
+}
+
 /// After the other computer said yes, Engram restarts, and no request is noted
 /// any more. The attempt succeeded only if this computer's enrollment is a new
 /// one, not the one it had before.

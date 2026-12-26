@@ -666,6 +666,17 @@ async fn backup_join_names_a_locked_vault_while_it_waits_and_finishes_once_it_op
     assert!(join.install().await.unwrap().state == State::On);
 }
 
+/// Trying again doesn't make the old keys readable, so the attempt must not go on for
+/// days.
+#[tokio::test]
+async fn backup_join_ends_when_the_answer_has_no_place_beside_unreadable_old_keys() {
+    let join = Answered::new().await;
+    let vault = join.state.keystore.as_ref().unwrap().test_vault();
+    vault.set_item("keys", 7, br#"{"format":2}"#.to_vec());
+    let ended = join.install().await.expect("the join must not go on");
+    assert_eq!(ended.reason, Some("old_keys_unreadable"));
+}
+
 #[test]
 fn backup_join_names_the_proxy_while_it_waits() {
     use crate::https::test_proxy::{refusing_proxy, run_child, server, EXPECTED_CODE};

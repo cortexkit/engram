@@ -970,10 +970,13 @@ route and no implemented server reconstruction from R2 mirrors. See
   with another keyset, each with its account and keyset id. A new enrollment
   that finds keys in the vault without a state file keeps them there as well. If
   it can't read them, setup, join and recovery refuse before a person confirms or
-  the account changes. They open archive files and nothing else. A file names the account and the epoch, not the
-  keyset, so the reader tries the current keys first and then every earlier set
-  of that account. The device keys aren't kept. Only an unenroll after a purge,
-  or of an account that is gone, erases the item.
+  the account changes. A computer that fell out needs `earlier-keys` only if the
+  account's history has another keyset. A recovery knows that before it changes
+  anything, a join only from the approver's answer. They open archive files and
+  nothing else. A file names the account and the epoch, not the keyset, so the
+  reader tries the current keys first and then every earlier set of that account.
+  The device keys aren't kept. Only an unenroll after a purge, or of an account
+  that is gone, erases the item.
 - **Unenroll.** After its purge check, the daemon writes an erasure marker,
   deletes the ceremony and operational vault items, unlinks the state file,
   then removes the marker. While the marker remains, startup loads no keys

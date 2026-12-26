@@ -790,9 +790,11 @@ impl EngramState {
                 }
             }
         }
-        if existing.is_none() {
+        if enrollment.is_none() {
             // Before anything in the account changes: at the end the recovered
-            // keys need the place of those that the vault still holds.
+            // keys need the place of those that the vault still holds. With an
+            // enrollment here, the account's history says below whether it has
+            // other keys.
             kf.check_can_keep_keys().map_err(ceremony_failure)?;
         }
         let effect = match &outdated {
@@ -849,7 +851,7 @@ impl EngramState {
         if let Some(old) = &replaced {
             // Whether the key belongs to this account's backup shows when it opens
             // the copy that this history names. Nothing changes before that.
-            old.check_answer(&chain, &roster)?;
+            old.check_answer(kf, &chain, &roster)?;
         }
         let can_retire = existing.is_none() && pending_rekey.is_none();
         let displaced = pending_reset

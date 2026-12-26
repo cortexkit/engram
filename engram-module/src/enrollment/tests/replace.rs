@@ -307,6 +307,50 @@ fn a_computer_gets_into_a_backup_that_started_again_in_its_account() {
     }
 }
 
+/// A removed computer goes on with the backup keys that it has, so it doesn't
+/// matter whether it can still read those of an earlier setup. In a backup that
+/// started again its own keys have to go beside them.
+#[test]
+fn unreadable_earlier_keys_stop_only_a_computer_that_has_to_keep_its_own_beside_them() {
+    let _slot = kdf();
+    let damaged = Some((3, b"not the keys".to_vec()));
+    for by_recovery in [false, true] {
+        for started_again in [false, true] {
+            let what = format!("recovery: {by_recovery}, started again: {started_again}");
+            let home = if started_again {
+                let home = Household::new();
+                remember_something(&home.b);
+                home.a_starts_again();
+                home.b.state.check_membership();
+                home
+            } else {
+                b_was_removed()
+            };
+            let (old, before) = (home.b.load(), Before::of(&home.b));
+            let vault = home.b.file().test_vault();
+            vault.set_item("earlier-keys", 3, b"not the keys".to_vec());
+            let history = home.chain();
+
+            let result = if by_recovery {
+                home.b.state.recover(&recovery(&home))
+            } else {
+                let request = ask(&home.b).unwrap_or_else(|error| panic!("{what}: {error:?}"));
+                let blobs = let_in(&home.a, &request);
+                home.b.state.enroll_join_complete(&blobs)
+            };
+            if started_again {
+                assert_eq!(result.unwrap_err().0, "old_keys_unreadable", "{what}");
+                before.assert_unchanged(&home.b, &what);
+                assert!(!by_recovery || home.chain() == history, "{what}");
+            } else {
+                result.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+                assert_new_place(&home, &old, &before, &what);
+            }
+            assert_eq!(vault.item("earlier-keys"), damaged, "{what}");
+        }
+    }
+}
+
 /// A history with another keyset can come from a backup that started again, but
 /// it doesn't prove that. A key refresh asks no person, so it never accepts one. A
 /// join doesn't either, if the history lists the key that this computer has.

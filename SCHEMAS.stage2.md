@@ -282,7 +282,7 @@ when the wait is over, and can be cancelled meanwhile. On success setup becomes
 `on`. Otherwise it returns to `needs_approval` with a reason: `declined`,
 `timed_out`, `cancelled`, `not_paired`, `interrupted`, `update_required`,
 `cloud_unavailable`, `vault_unavailable`, `old_keys_unreadable` (as in `failed`,
-and before the other computer is asked) or `internal`.
+and before the other computer is asked, except as said below) or `internal`.
 
 **A computer that fell out of the backup** joins in the same way, with a new
 device key. An attempt that ends without success returns to `removed` or
@@ -291,7 +291,11 @@ device key. An attempt that ends without success returns to `removed` or
 doesn't continue the one this computer knows, or still lists its old key, so
 this computer kept its old setup. A backup that was deleted and started again in the same
 account is no such case: a computer of the old one shows `removed` and joins the
-new one, and archive files from before still open on it. A person can try it with another computer of the
+new one, and archive files from before still open on it. For that the vault has
+to keep the old keys beside those of earlier setups. If it can't read these, the
+attempt ends with `old_keys_unreadable` after the other computer has answered, and
+the new entry stays in the list of computers until a person removes it.
+After `computers_disagree`, a person can try it with another computer of the
 account and can't do more about it on their own: turning backup off here
 (`engram.unenroll`) makes the same check and refuses, too. If the disagreement
 persists, a person can report it with `ck doctor --issue`. The old enrollment stays until the answer is
@@ -555,7 +559,7 @@ samples](engram-module/contract-samples/engram-recover-vault-key-v1/README.md).
 | `wrapper_count_limit` | recovery copy upload | The Worker refuses a recovery copy PUT with this code when the account already holds the maximum number of copies and this upload found none to give up. |
 | `wrapper_missing` | rotation or renewal append | The Worker does not hold the recovery copy that the record names. Nothing landed. The daemon uploads the copy again and sends the same record once more; a later call or check goes on from there. |
 | `wrapper_hash_mismatch` | rotation or renewal append | The stored copy is not the one the record was signed for. Nothing landed. |
-| `old_keys_unreadable` | `engram.recover`, `engram.enroll_request` | The Credential Vault holds backup keys of an earlier setup that this version can't read, and the new keys need their place. Nothing is written. Update CortexKit and try again. |
+| `old_keys_unreadable` | `engram.recover`, `engram.enroll_request`, `engram.enroll_complete` | The Credential Vault holds backup keys of an earlier setup that this version can't read, and the new keys need their place. Nothing is written. Update CortexKit and try again. |
 | `recovery_input_mismatch` | `engram.recover` | The credential kind does not match the current copy's format. Nothing is written. |
 | `recovery_changed` | `engram.recover` | The question named a new device key, and the computer now only lacks keys, or the other way round, for example because it was removed meanwhile. Nothing changed. Ask for a new confirmation. |
 | `recovery_key_wrong` | `engram.recover` | The supplied credential did not open the current copy. Nothing is written. |

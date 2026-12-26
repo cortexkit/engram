@@ -131,12 +131,13 @@ impl Replaced {
     /// in this account after the old one was deleted. Such a history can't
     /// continue the one known here, and it has another keyset. The backup keys
     /// here are kept in that case (see `keystore::earlier_keys`), so nothing is
-    /// lost even if it is wrong.
+    /// lost even if it is wrong. If the vault can't keep them, this refuses.
     ///
     /// The cloud alone can show any history, and a key refresh asks nobody, so
     /// they have to pass `check`.
     pub(super) fn check_answer(
         &self,
+        kf: &KeystoreFile,
         chain: &[ControlRecord],
         roster: &RosterState,
     ) -> Result<(), Refusal> {
@@ -144,7 +145,7 @@ impl Replaced {
             && roster.account_id == self.state.account_id
             && roster.keyset_id != self.state.keyset_id;
         if started_again && !self.still_listed(roster) {
-            return Ok(());
+            return kf.check_can_keep_keys().map_err(ceremony_failure);
         }
         self.check(chain, roster)
     }
