@@ -110,7 +110,9 @@ pub struct DedupSplit {
 /// Convert staged items into manifest entries and retain typed indirect support
 /// beside them. Upload and pin inventories cover the full generation closure.
 /// `capture_stamp` is the time of this capture. An entry taken over from an
-/// earlier backup keeps the time at which its data was read.
+/// earlier backup keeps the time at which its data was read, but never a later
+/// one than this capture. If the clock was ahead back then, that time would make
+/// everything that was read now look older than the backup.
 pub fn journal_to_entries(
     journal: &Journal,
     dedup: &DedupMap,
@@ -132,8 +134,7 @@ pub fn journal_to_entries(
                 capture_stamp: journal
                     .carried_read_at
                     .get(entry_id)
-                    .copied()
-                    .unwrap_or(capture_stamp),
+                    .map_or(capture_stamp, |&read_at| read_at.min(capture_stamp)),
                 cursor_authority: 0,
                 items: items.iter().try_fold(
                     Vec::with_capacity(items.len()),
@@ -978,6 +979,11 @@ mod tests {
             .map(|entry| (entry.entry_id.as_str(), entry.capture_stamp))
             .collect();
         assert_eq!(stamps, [("configs/tree", 123), ("notes/tree", 50)]);
+
+        // The clock was ahead when that entry was read, and is right again.
+        j.carried_read_at.insert("notes/tree".into(), 200);
+        let split = journal_to_entries(&j, &DedupMap::default(), 0, 123).unwrap();
+        assert!(split.entries.iter().all(|entry| entry.capture_stamp == 123));
     }
 
     #[test]

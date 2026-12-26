@@ -294,9 +294,9 @@ impl<'a> CarriedTimes<'a> {
     }
 
     /// In Unix microseconds. An entry that was itself taken over keeps its time.
-    /// Without a readable root, this is when the earlier backup was captured,
-    /// which is at least never as late as the new one. `None` without an earlier
-    /// backup.
+    /// Without a readable root, this is when the earlier backup was captured. The
+    /// time can be in the future if the clock was put back since; the new backup
+    /// then signs its own time instead. `None` without an earlier backup.
     pub(crate) fn of(&self, entry_id: &str) -> Option<u64> {
         let base = self.base.as_ref()?;
         let times = self.read.get_or_init(|| {

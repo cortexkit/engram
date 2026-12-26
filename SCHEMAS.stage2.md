@@ -679,8 +679,9 @@ backup, in a dry run as well as in a real one. The `result` of a finished
 `restore.start` job has the same member. In `backup.browse` the time is a number
 on the entry's row. `readAtMs` is absent when there is nothing to name.
 
-- A missing time means that the entry was read with this backup, or that the
-  backup was made by a program that didn't note it.
+- A missing time means that the entry was read with this backup, that the
+  backup was made by a program that didn't note it, or that the noted time was
+  later than the backup because the clock was put back since.
 - The signed table has a time for each entry and none for the backup, so the
   newest time in the whole table counts as the backup's. A backup that read no
   entry at all therefore names none.
