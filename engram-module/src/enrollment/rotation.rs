@@ -527,9 +527,29 @@ impl EngramState {
         Ok(CopySeal::cached(&now.state))
     }
 
-    /// Refuse a key change that would lock the recovery copy to a recovery key
-    /// the account has moved on from. This computer's record of the copy can be
-    /// behind, so the daily check runs once before that answer is final.
+    /// This computer's recovery key, for a removal that keeps the backup keys. It
+    /// seals nothing then, but the removed computer could go on reading every
+    /// backup, so this is no way round importing the current key first. `None`
+    /// if the vault has no recovery key, because then none is outdated.
+    pub(crate) fn vault_key_of_a_removal_without_key_change(
+        &self,
+        copy: CopySeal,
+    ) -> Result<Option<[u8; 16]>, (String, String)> {
+        // An old recovery code can't be outdated.
+        if !matches!(copy, CopySeal::Vault(_)) {
+            return Ok(None);
+        }
+        match self.recovery_seal_key() {
+            Ok(key) => Ok(Some(key.id)),
+            Err((code, _)) if code == "recovery_key_missing" => Ok(None),
+            Err(refusal) => Err(refusal),
+        }
+    }
+
+    /// Refuse a removal while this computer's recovery key is one that the account
+    /// has moved on from. A key change would even lock the recovery copy to it.
+    /// This computer's record of the copy can be behind, so the daily check runs
+    /// once before that answer is final.
     fn require_current_vault_key(
         &self,
         (target, kf, store): (
@@ -565,6 +585,24 @@ impl EngramState {
                 .unwrap_or_else(super::recovery_seal::outdated_key_refusal));
         }
         Ok((ks, verified))
+    }
+
+    /// The same for a removal that keeps the backup keys.
+    fn require_no_outdated_key(
+        &self,
+        cloud: (
+            &cloud::CloudTarget,
+            &keystore::KeystoreFile,
+            &engram_store::EngramStore,
+        ),
+        ks: keystore::Keystore,
+        verified: VerifiedChain,
+    ) -> Result<(keystore::Keystore, VerifiedChain), (String, String)> {
+        let frame = super::recovery_seal::current_frame(cloud.0, &verified.0, &verified.1)?;
+        match self.vault_key_of_a_removal_without_key_change(CopySeal::from(&frame))? {
+            Some(vault) => self.require_current_vault_key(cloud, ks, verified, vault),
+            None => Ok((ks, verified)),
+        }
     }
 
     /// Remove a computer without asking anybody.
@@ -691,6 +729,15 @@ impl EngramState {
                     plan.new_key().is_some(),
                     reached,
                 )?;
+            }
+            // One that keeps the keys and that is in the history already has nothing
+            // left to refuse.
+            let still_removes = journal.decline_rotation
+                && committed_revoke(&verified.0, &journal).is_none()
+                && verified.1.devices.values().any(|id| *id == journal.target);
+            if still_removes {
+                (ks, verified) =
+                    self.require_no_outdated_key((&target, kf, store), ks, verified)?;
             }
             if still_seals {
                 if journal.recovery_key_id.is_some() {
@@ -837,6 +884,9 @@ impl EngramState {
         let (ks, verified) = match &key {
             Some(key) => {
                 self.require_current_vault_key((&target, kf, store), ks, verified, key.id)?
+            }
+            None if listed && plan.declines_key_change() => {
+                self.require_no_outdated_key((&target, kf, store), ks, verified)?
             }
             None => (ks, verified),
         };

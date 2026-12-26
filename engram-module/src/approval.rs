@@ -326,6 +326,12 @@ impl RevokePlan {
         )
     }
 
+    /// A new removal that keeps the backup keys. One that has begun may be in the
+    /// account's history already, and only the cloud can tell.
+    fn starts_without_key_change(&self) -> bool {
+        self.declines_key_change() && matches!(self, Self::Remove { journal: None, .. })
+    }
+
     /// Whether `device` is off the list, and only the key change is missing.
     pub(crate) fn finishes_removal_of(&self, device: [u8; 16]) -> bool {
         matches!(self, Self::Remove { owed: Some(_), target, .. } if *target == hex16(&device))
@@ -412,6 +418,10 @@ fn prepare_revoke_prompt(
         let current = state.vault_key_for_question(params, &enrollment.state, key.id)?;
         if current != copy {
             drop(plan.resolve_seal(state, || Ok(current))?);
+        }
+    } else if plan.starts_without_key_change() {
+        if let Some(vault) = state.vault_key_of_a_removal_without_key_change(copy)? {
+            state.vault_key_for_question(params, &enrollment.state, vault)?;
         }
     }
     let question = summary(plan.question())?;

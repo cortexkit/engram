@@ -308,17 +308,27 @@ fn a_removal_is_refused_while_this_computer_has_an_outdated_recovery_key() {
     assert_eq!(a.copy_key(), [2; 16]);
     assert_eq!(a.health(), Some(RecoveryHealth::DifferentKey));
 
-    // Keeping the account keys leaves the recovery copy alone.
+    // Keeping the backup keys is no way round: the removed computer would
+    // still have keys that open every backup.
     let mut keep_keys = a.params(&a.victim);
     keep_keys["declineRotation"] = json!(true);
+    for _ in 0..2 {
+        // The first time only the cloud knows about the new copy, and the
+        // second time this computer has seen it.
+        let refusal = with_vault(1, || a.remove(&keep_keys)).unwrap_err();
+        assert_eq!(refusal.0, "recovery_key_outdated", "{refusal:?}");
+        assert!(a.cloud.state.lock().unwrap().sent.is_empty());
+        assert!(a.journal().is_none());
+    }
+    assert_eq!(a.cloud.state.lock().unwrap().chain.len(), before);
+
+    // Nothing has to run between the import and the next try.
     assert_eq!(
-        with_vault(1, || a.remove(&keep_keys)).unwrap()["rotationDeclined"],
+        with_vault(2, || a.remove(&keep_keys)).unwrap()["rotationDeclined"],
         true
     );
     assert_eq!(a.cloud.state.lock().unwrap().chain.len(), before + 1);
     assert_eq!(a.copy_key(), [2; 16]);
-
-    // Nothing has to run between the import and the next try.
     assert_eq!(
         with_vault(2, || a.remove(&a.params(&a.peer))).unwrap()["complete"],
         true
@@ -345,10 +355,11 @@ fn a_removal_is_not_asked_about_with_the_recovery_key_of_another_computer() {
     assert!(a.cloud.state.lock().unwrap().sent.is_empty());
     assert!(a.journal().is_none());
 
-    // Without a key change the recovery copy stays as it is.
     let mut keep_keys = params.clone();
     keep_keys["declineRotation"] = json!(true);
-    let question = ask(2, &keep_keys).unwrap();
+    let refusal = ask(2, &keep_keys).unwrap_err();
+    assert_eq!(refusal.0, "recovery_key_outdated", "{refusal:?}");
+    let question = ask(1, &keep_keys).unwrap();
     assert!(
         question.contains("the backup keys will not change"),
         "{question}"
@@ -624,6 +635,58 @@ fn a_pending_removal_is_refused_while_this_computer_has_an_outdated_recovery_key
         true
     );
     assert_eq!(a.copy_key(), [2; 16]);
+    a.clear();
+}
+
+/// A removal that keeps the backup keys goes on with an outdated recovery key
+/// only if the computer is off the account's history already.
+#[test]
+fn a_pending_removal_that_keeps_the_keys_needs_the_current_key_until_it_landed() {
+    let _kdf = kdf();
+    for landed in [false, true] {
+        let a = Account::new();
+        let mut params = a.params(&a.victim);
+        params["declineRotation"] = json!(true);
+        let mut cloud = a.cloud.state.lock().unwrap();
+        cloud.refuse_append = !landed;
+        cloud.drop_append_and_readback = landed;
+        drop(cloud);
+        with_vault(1, || a.remove(&params)).unwrap_err();
+        let mut cloud = a.cloud.state.lock().unwrap();
+        cloud.refuse_append = false;
+        cloud.unreadable = false;
+        let sent = cloud.sent.len();
+        drop(cloud);
+        assert!(a.journal().is_some(), "landed: {landed}");
+        a.peer_renews(2);
+        let a = a.restart();
+
+        let reply = with_vault(1, || a.remove(&params));
+        assert_eq!(a.cloud.state.lock().unwrap().sent.len(), sent);
+        let reply = if landed {
+            reply
+        } else {
+            assert_eq!(reply.unwrap_err().0, "recovery_key_outdated");
+            assert!(a.journal().is_some(), "it goes on after the import");
+            with_vault(2, || a.remove(&params))
+        };
+        assert_eq!(reply.unwrap()["rotationDeclined"], true, "landed: {landed}");
+        assert!(a.journal().is_none());
+        a.clear();
+    }
+}
+
+/// Nothing says that a key is outdated if there is none, and a computer may
+/// have to go before a person has made one.
+#[test]
+fn a_vault_without_a_recovery_key_can_still_remove_a_computer_and_keep_the_keys() {
+    let _kdf = kdf();
+    let a = Account::new();
+    let mut params = a.params(&a.victim);
+    params["declineRotation"] = json!(true);
+    let no_key = include_bytes!("recovery-derived-key-v1/no_recovery_key.json");
+    let reply = with_test_reply(no_key, || a.remove(&params)).unwrap();
+    assert_eq!(reply["rotationDeclined"], true);
     a.clear();
 }
 
