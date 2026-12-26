@@ -2439,6 +2439,48 @@ pub(crate) fn ceremony_test_state_at(
     )
 }
 
+/// Releases the process-cached device-lease entries whose release targets hold
+/// clones of `state`'s store.
+///
+/// A `CloudTarget` built by `EngramState` carries store clones for its usage
+/// observer and sync cleanup, and the device-lease registry keeps each target's
+/// `release_target` after the `EngramState` is dropped. Until those entries are
+/// forgotten, the store's SQLite connection and `.lease` file stay open, which
+/// Windows refuses to delete from a directory being removed.
+pub(crate) fn release_store_device_leases(state: &EngramState) {
+    if let Some(ks) = state.enrollment() {
+        crate::session::device_lease::forget_account(ks.account_id, ks.device_pseudonym);
+    }
+}
+
+/// Releases cached store holders, drops `state`, and removes its data directory.
+///
+/// Callers must also drop their own local store, connection, target, and lease
+/// driver handles before calling this; those locals live until the end of their
+/// scope rather than when `state` is dropped.
+pub(crate) fn close_state_and_remove_dir(
+    state: impl std::borrow::Borrow<EngramState>,
+    path: &std::path::Path,
+) {
+    release_store_device_leases(state.borrow());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Writes a consistent SQLite snapshot of `source` into a new file at `dest`,
+/// replacing any previous file there, and closes it before returning.
+///
+/// `VACUUM INTO` reads committed pages through SQLite instead of copying a
+/// database file while it is live, and never reads raw pages through a locked
+/// file handle.
+pub(crate) fn snapshot_sqlite_db(source: &std::path::Path, dest: &std::path::Path) {
+    let _ = std::fs::remove_file(dest);
+    rusqlite::Connection::open(source)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [dest.to_str().unwrap()])
+        .unwrap();
+}
+
 pub(crate) fn production_startup_result_blocking(
     descriptor: &cortexkit_store_types::StorageDescriptor,
 ) -> Result<(), ModuleError> {

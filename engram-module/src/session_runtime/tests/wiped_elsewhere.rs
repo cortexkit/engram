@@ -279,6 +279,8 @@ impl Computers {
     }
 
     fn close(self) {
+        release_store_device_leases(&self.state);
+        release_store_device_leases(&self.other);
         drop(self.state);
         drop(self.other);
         std::fs::remove_dir_all(self.home).unwrap();
