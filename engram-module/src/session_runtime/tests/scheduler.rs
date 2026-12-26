@@ -4245,7 +4245,7 @@ fn an_offline_tick_does_not_wake_every_second_for_a_due_hub_retry_real_worker() 
     scheduler.set_hub_retry_delay(waiting, 1_000);
     scheduler
         .retry_after
-        .insert(waiting, session_wall_now_ms().saturating_sub(1));
+        .insert(waiting, session_wait_now_ms().saturating_sub(1));
     // Nothing listens on the discard port, so minting a token fails.
     let offline = cloud::CloudTarget::new("http://127.0.0.1:9".into(), target.jwt.clone(), None);
     state.session_writer_scheduler_tick(&offline, &mut scheduler);

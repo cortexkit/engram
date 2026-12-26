@@ -7,7 +7,7 @@
 //! computer replaces by a more complete one goes the same way, see
 //! `container_replacement`.
 
-use super::scheduler::session_recovery_now_ms;
+use super::scheduler::{session_recovery_now_ms, session_wait_now_ms};
 use crate::session::device_lease::{self, removal::Removal};
 use crate::*;
 
@@ -37,6 +37,7 @@ pub(crate) struct ReleasedContainers {
     /// A session was in use when its turn came.
     skipped: bool,
     failures: u32,
+    /// By `session_wait_now_ms`.
     not_before_ms: u64,
 }
 
@@ -53,7 +54,7 @@ impl ReleasedContainers {
             return Vec::new();
         }
         let limit = PER_TICK.saturating_sub(others as u32);
-        if self.done || limit == 0 || session_recovery_now_ms() < self.not_before_ms {
+        if self.done || limit == 0 || session_wait_now_ms() < self.not_before_ms {
             return Vec::new();
         }
         let Ok(page) = store.discarded_inactive_containers(self.after, limit) else {
@@ -135,7 +136,7 @@ impl EngramState {
                         );
                     }
                     look.not_before_ms =
-                        session_recovery_now_ms().saturating_add(retry_delay_ms(look.failures));
+                        session_wait_now_ms().saturating_add(retry_delay_ms(look.failures));
                     look.failures = look.failures.saturating_add(1);
                     return removed;
                 }

@@ -13,9 +13,17 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How far ahead the computer's clock is wrong for the code on this thread.
+    static WALL_CLOCK_AHEAD_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn session_wall_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = std::time::SystemTime::now();
+    #[cfg(test)]
+    let now = now + std::time::Duration::from_millis(WALL_CLOCK_AHEAD_MS.get());
+    now.duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_millis() as u64)
         .unwrap_or(0)
 }
@@ -28,10 +36,28 @@ pub(super) fn session_recovery_now_ms() -> u64 {
     session_wall_now_ms()
 }
 
+/// The clock for the waits that only this process knows: when to ask again for
+/// a session, look again for room, and the like. The computer's own clock can be
+/// put back, and a wait of a second that began while it was a day ahead would
+/// then last a day. This one only starts at that clock's time and never follows
+/// a change of it, so its times are good for nothing but comparing them with
+/// each other. A time that is saved has to come from `session_recovery_now_ms`.
+pub(crate) fn session_wait_now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = cloud::SESSION_TEST_NOW_MS.get() {
+        return now;
+    }
+    static START: std::sync::OnceLock<(u64, std::time::Instant)> = std::sync::OnceLock::new();
+    let (wall_ms, started) =
+        START.get_or_init(|| (session_wall_now_ms(), std::time::Instant::now()));
+    wall_ms.saturating_add(started.elapsed().as_millis() as u64)
+}
+
 #[derive(Default)]
 pub(crate) struct SessionWriterScheduler {
     pub(crate) target: Option<cloud::CloudTarget>,
     pub(crate) deferrals: std::collections::HashMap<[u8; 16], Option<session::WriterDeferral>>,
+    /// When to try a session again, by `session_wait_now_ms`.
     pub(crate) retry_after: std::collections::HashMap<[u8; 16], u64>,
     hub_retry_delay_ms: std::collections::HashMap<[u8; 16], u64>,
     /// Hub sessions whose bind this tick skipped because another holder had
@@ -39,7 +65,8 @@ pub(crate) struct SessionWriterScheduler {
     /// retry asking for a prompt wake; rebuilt on every tick.
     hub_bind_blocked: std::collections::HashSet<[u8; 16]>,
     /// Conversations with records from here that another device holds: when to
-    /// ask for them again, and the delay that led to that time.
+    /// ask for them again by `session_wait_now_ms`, and the delay that led to
+    /// that time.
     foreign_binds: std::collections::HashMap<[u8; 16], (u64, u64)>,
     binding_repair_after: Option<[u8; 16]>,
     binding_repair_rescan_at: Option<std::time::Instant>,
@@ -246,8 +273,23 @@ impl SessionWriterScheduler {
             .map_or(30_000, |(_, delay)| (delay * 2).min(300_000));
         self.foreign_binds.insert(
             session,
-            (session_recovery_now_ms().saturating_add(delay), delay),
+            (session_wait_now_ms().saturating_add(delay), delay),
         );
+    }
+
+    /// A session with records from here could not be bound. One that waits for
+    /// the computer it moved from asks again soon, and less often from then on.
+    fn pause_bind(&mut self, session: [u8; 16], waiting_for_source: bool) {
+        let delay = if waiting_for_source {
+            let delay = self.hub_retry_delay_ms.entry(session).or_default();
+            *delay = (*delay * 2).clamp(1_000, 60_000);
+            *delay
+        } else {
+            self.hub_retry_delay_ms.remove(&session);
+            30_000
+        };
+        self.retry_after
+            .insert(session, session_wait_now_ms().saturating_add(delay));
     }
 
     fn record_deferral(&mut self, row: &engram_store::LeaseRow) -> Option<session::WriterDeferral> {
@@ -259,7 +301,7 @@ impl SessionWriterScheduler {
     }
 
     pub(crate) fn next_retry_at(&self) -> Option<tokio::time::Instant> {
-        let now = session_wall_now_ms();
+        let now = session_wait_now_ms();
         // An already-due hub retry asks for a prompt wake only while a busy
         // lane held its bind back. A tick that stopped before binding (no
         // network for a token, an unfinished wipe, a failed control sync)
@@ -1173,7 +1215,7 @@ impl EngramState {
         store: &engram_store::EngramStore,
         scheduler: &mut SessionWriterScheduler,
     ) -> Result<bool, (String, String)> {
-        let now = session_wall_now_ms();
+        let now = session_wait_now_ms();
         let mut handed_to_verification = false;
         let held = store.locally_held_containers().map_err(store_error)?;
         scheduler
@@ -1225,7 +1267,7 @@ impl EngramState {
             };
             if !active().map_err(store_error)? {
                 let foreign = scheduler.foreign_binds.get(&session);
-                if foreign.is_some_and(|(deadline, _)| session_recovery_now_ms() < *deadline)
+                if foreign.is_some_and(|(deadline, _)| now < *deadline)
                     || scheduler
                         .retry_after
                         .get(&session)
@@ -1271,17 +1313,7 @@ impl EngramState {
                             .is_some()
                         && store.lease_loss_cause(session).map_err(store_error)?
                             == Some(engram_store::LeaseLossCause::ForeignHolder);
-                    let delay = if waiting_for_source {
-                        let delay = scheduler.hub_retry_delay_ms.entry(session).or_default();
-                        *delay = (*delay * 2).clamp(1_000, 60_000);
-                        *delay
-                    } else {
-                        scheduler.hub_retry_delay_ms.remove(&session);
-                        30_000
-                    };
-                    scheduler
-                        .retry_after
-                        .insert(session, session_wall_now_ms().saturating_add(delay));
+                    scheduler.pause_bind(session, waiting_for_source);
                     if let Err(error) = result {
                         self.log_session_recovery_failure(session, &error.to_string());
                     }
@@ -1350,7 +1382,7 @@ impl EngramState {
         // A failed attempt's deadline holds on every path, before any cloud
         // work. The job that failed wakes this loop as it finishes, so a path
         // that ignored the deadline would retry a lasting failure at once.
-        if retry_after.is_some_and(|deadline| session_recovery_now_ms() < deadline) {
+        if retry_after.is_some_and(|deadline| session_wait_now_ms() < deadline) {
             return RecoveryAttempt::Deferred(retry_after);
         }
         let row = match store.get_lease_state(session) {
@@ -1435,14 +1467,14 @@ impl EngramState {
                 // mark tells the door it is resuming this restart.
                 lane.mark_restart_resume();
                 self.log_previous_lease_wait(session);
-                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(5_000)))
+                RecoveryAttempt::Deferred(Some(session_wait_now_ms().saturating_add(5_000)))
             }
             Err(error @ DriverError::LeaseRowChanged) => {
                 // Discard the driver's stale expectation. The next pass
                 // checks the fresh row's eligibility and reloads the driver;
                 // waiting briefly lets concurrent row updates settle.
                 self.log_session_recovery_retry(session, &error.to_string());
-                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(1_000)))
+                RecoveryAttempt::Deferred(Some(session_wait_now_ms().saturating_add(1_000)))
             }
             Err(
                 error @ (DriverError::ForeignHolder
@@ -1454,14 +1486,14 @@ impl EngramState {
                 );
                 lane.clear_queued_verification();
                 self.note_session_held_elsewhere(session);
-                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
+                RecoveryAttempt::Deferred(Some(session_wait_now_ms().saturating_add(30_000)))
             }
             Err(error) => {
                 self.log_session_recovery_failure(
                     session,
                     &format!("lease_reacquire_failed: {error}"),
                 );
-                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
+                RecoveryAttempt::Deferred(Some(session_wait_now_ms().saturating_add(30_000)))
             }
         }
     }
@@ -1483,7 +1515,7 @@ impl EngramState {
         // scheduler, which would otherwise start the same job again straight
         // away for as long as the change lasts.
         let retry_soon =
-            || RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(5_000)));
+            || RecoveryAttempt::Deferred(Some(session_wait_now_ms().saturating_add(5_000)));
         let Some(ks) = self.enrollment().filter(|ks| {
             !ks.cloud_purged && (ks.account_id, ks.device_pseudonym, ks.control_head) == identity
         }) else {
@@ -1569,7 +1601,7 @@ impl EngramState {
             }) {
                 lane.clear_queued_verification();
             }
-            let soon = session_recovery_now_ms().saturating_add(30_000);
+            let soon = session_wait_now_ms().saturating_add(30_000);
             RecoveryAttempt::Deferred(Some(
                 room_wait.map_or(soon, |wait| soon.max(wait.next_look_ms())),
             ))
@@ -2319,4 +2351,40 @@ pub(super) fn writer_ready(
         || journal.replan_pending
         || journal.writer_retry.is_some_and(|retry| retry.force_fold);
     Some(force_fold && !session_trim_pending(store, id).unwrap_or(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The clock is right again before the first of these waits ends. None of
+    /// them may last the day that it was ahead by.
+    #[test]
+    fn a_wait_that_began_while_the_clock_was_a_day_ahead_ends_on_time() {
+        let state = EngramState::default();
+        let mut scheduler = SessionWriterScheduler::default();
+        let [moved, held_elsewhere, failed] = [[1; 16], [2; 16], [3; 16]];
+        // The process runs already when somebody changes the clock.
+        session_wait_now_ms();
+
+        WALL_CLOCK_AHEAD_MS.set(24 * 60 * 60 * 1_000);
+        scheduler.pause_bind(moved, true);
+        scheduler.pause_foreign_bind(held_elsewhere);
+        // A check that ends without a result is tried again later.
+        let check = state.session_background.verification.reserve(failed, 1);
+        drop(check.unwrap());
+        state.apply_finished_verifications(&mut scheduler, &mut Default::default());
+        WALL_CLOCK_AHEAD_MS.set(0);
+
+        let left = |deadline: u64| deadline.saturating_sub(session_wait_now_ms());
+        assert!(left(scheduler.retry_after[&moved]) <= 1_000);
+        for deadline in [
+            scheduler.foreign_binds[&held_elsewhere].0,
+            scheduler.retry_after[&failed],
+        ] {
+            assert!((15_000..=30_000).contains(&left(deadline)));
+        }
+        let wake = scheduler.next_retry_at().unwrap();
+        assert!(wake <= tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+    }
 }

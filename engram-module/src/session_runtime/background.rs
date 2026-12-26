@@ -23,8 +23,8 @@ const JOB_WIDTH: usize = 4;
 /// The outcome of one session's recovery attempt, as the scheduler records it.
 pub(crate) enum RecoveryAttempt {
     Ready,
-    /// Try again later; `Some` is the earliest time, in session clock
-    /// milliseconds, at which to retry.
+    /// Try again later; `Some` is the earliest time to retry, by
+    /// `session_wait_now_ms`.
     Deferred(Option<u64>),
     /// The lease is bound to this process and its history must be verified
     /// before admission opens. The scheduler starts a verification job.
@@ -304,7 +304,7 @@ impl Drop for Reservation {
 
 fn retry_failed_job() -> RecoveryAttempt {
     RecoveryAttempt::Deferred(Some(
-        super::scheduler::session_wall_now_ms().saturating_add(30_000),
+        super::scheduler::session_wait_now_ms().saturating_add(30_000),
     ))
 }
 

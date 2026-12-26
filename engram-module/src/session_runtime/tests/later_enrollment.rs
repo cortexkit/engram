@@ -984,7 +984,7 @@ fn failed_hub_handoff_retries_without_foreign_verification_even_after_cut_releas
                 .all(|r| r.method != "PUT" && !r.path.starts_with("/o/")),
             "foreign history must not be read or uploaded: {requests:?}"
         );
-        let wait = scheduler.retry_after[&id].saturating_sub(session_wall_now_ms());
+        let wait = scheduler.retry_after[&id].saturating_sub(session_wait_now_ms());
         assert!(
             (if released { 1_500..=2_000 } else { 500..=1_000 }).contains(&wait),
             "retry remaining {wait}ms"
