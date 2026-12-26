@@ -173,6 +173,45 @@ fn committed_recovery_clears_marker_after_undo_retirement_crash() {
     fs::remove_dir_all(work).unwrap();
 }
 
+/// An earlier version restored a file such as `[id].tsx` out of a folder as a folder
+/// of that name if nothing was at the target. If it stopped in the middle, its
+/// journal ends like that of any other folder.
+#[test]
+fn a_file_that_an_earlier_version_began_to_restore_as_a_folder_is_recovered_as_one() {
+    use super::tests::{entry, item_for};
+    const NAME: &str = "[id].tsx";
+    let id = &crate::repo_backup::selected_file_id("00", NAME).replacen("selected-", "restore-", 1);
+    for committed in [false, true] {
+        let work = tempdir("earlier-file-as-folder");
+        let live = work.join(NAME);
+        let (item, (oid, bytes)) = item_for(NAME, b"backup bytes", [7; 16]);
+        let source = MemSource(std::collections::HashMap::from([(oid, bytes)]));
+        let run = RestoreRun {
+            targets: BTreeMap::from([(id.clone(), live.clone())]),
+            ..run(&work, &source)
+        };
+        let mut journal = MemJournal::default();
+        run.prepare(&[entry(id, vec![item])], &mut journal).unwrap();
+        assert!(run.temp_root(id).unwrap().is_dir());
+        let plan = run.plan_entry(id).unwrap();
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run.install_entry(id, &plan, &mut journal, &|_| panic!("the program stops"))
+        }));
+        assert!(stopped.is_err());
+        assert_eq!(fs::read(live.join(NAME)).unwrap(), b"backup bytes");
+        if committed {
+            journal.record(id, RestoreState::Committed).unwrap();
+        }
+
+        let outcome = run.recover_at_startup(&plan, &mut journal).unwrap();
+        assert!(outcome.ambiguous_entries.is_empty(), "{committed}");
+        assert_eq!(outcome.rolled_back.len(), usize::from(!committed));
+        assert_eq!(live.is_dir(), committed);
+        assert!(!run.undo_root(id).unwrap().exists());
+        fs::remove_dir_all(work).unwrap();
+    }
+}
+
 #[cfg(feature = "capture-db")]
 #[test]
 fn page_map_fetch_preserves_key_unavailable() {

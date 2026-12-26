@@ -829,6 +829,97 @@ fn a_file_that_a_project_lists_is_not_put_beside_an_old_log() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// Web projects are full of names like this one. A project's `.engram` list refuses it
+/// as a pattern, but the folder that holds the file can be listed.
+#[test]
+fn a_file_with_the_name_of_a_pattern_is_restored_and_undone_as_a_file() {
+    const NAME: &str = "[id].tsx";
+    let _kdf_slot = kdf();
+    let (home, mut state) = fleet_backup_test_fixture();
+    let source = home.join("pattern-source");
+    std::fs::create_dir_all(source.join("tree")).unwrap();
+    std::fs::write(source.join("tree").join(NAME), b"backed up").unwrap();
+    let (generation, folder, out_of_a_folder) =
+        restored_single_file(&home, &state, &source.join("tree"), "filetree");
+    let from_folder = json!({
+        "generation": generation, "targetRoot": folder, "overwrite": true,
+        "paths": [format!("single/data/{NAME}")],
+    });
+
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    repos::tests::init_repo(&root, "app/\n");
+    let out_of_a_project = root.join("app").join(NAME);
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    std::fs::write(&out_of_a_project, b"backed up").unwrap();
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let from_project = json!({
+        "generation": captured["generation"], "overwrite": true,
+        "paths": [format!("{}/{NAME}", repos::entry_id(&root, "app"))],
+    });
+
+    for (request, live) in [
+        (from_folder, out_of_a_folder),
+        (from_project, out_of_a_project),
+    ] {
+        for present in [true, false] {
+            // The file as it was before the restore, and a check for that.
+            let put_back = || {
+                std::fs::remove_file(&live).unwrap();
+                if present {
+                    std::fs::write(&live, b"mine").unwrap();
+                }
+            };
+            let assert_undone = |how: &str| {
+                assert_eq!(live.exists(), present, "{how}: {}", live.display());
+                if present {
+                    assert_eq!(std::fs::read(&live).unwrap(), b"mine", "{how}");
+                }
+            };
+
+            put_back();
+            let result = state.restore_run(&request).unwrap();
+            assert_eq!(result["restored"], request["paths"]);
+            assert_eq!(std::fs::read(&live).unwrap(), b"backed up");
+            if present {
+                let copies = PathBuf::from(result["preRestoreBackup"].as_str().unwrap());
+                let copy = std::fs::read_dir(copies).unwrap().next().unwrap().unwrap();
+                assert_eq!(std::fs::read(copy.path()).unwrap(), b"mine");
+            }
+
+            put_back();
+            RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(|_, _| Err("the new file is refused".into())))
+            });
+            let refusal = state.restore_run(&request).unwrap_err();
+            assert_eq!(refusal.0, "restore_failed", "{refusal:?}");
+            assert_undone("refused after the swap");
+
+            RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(|_, _| panic!("the program stops")))
+            });
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                state.restore_run(&request)
+            }));
+            RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+            assert!(stopped.is_err());
+            assert_eq!(std::fs::read(&live).unwrap(), b"backed up");
+            drop(state);
+            state = ceremony_test_state_at(home.join("engram")).1;
+            register_test_roots(&state, vec![root.clone()]);
+            boot_recovery(&state).unwrap();
+            assert_undone("stopped after the swap");
+
+            state.restore_run(&request).unwrap();
+            assert_eq!(std::fs::read(&live).unwrap(), b"backed up");
+        }
+    }
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn restoring_an_ordinary_file_by_its_path_only_writes_that_file() {
     let _kdf_slot = kdf();

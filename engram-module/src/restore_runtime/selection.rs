@@ -278,10 +278,7 @@ impl RestoreSelection {
                 let selector = &request.children[child];
                 let key = blake3::hash(selector.as_bytes()).to_hex();
                 let id = if file {
-                    format!(
-                        "repo/restore-{key}/file/{}",
-                        crate::hex_bytes(items[0].path.as_bytes())
-                    )
+                    engram_core::repo_backup::selected_file_id(&key, &items[0].path)
                 } else {
                     format!("repo/restore-{key}/tree/00")
                 };
