@@ -4316,10 +4316,32 @@ impl EngramStore {
         &self,
         restore_id: [u8; 16],
     ) -> Result<(Vec<RestoreRow>, Option<Vec<u8>>), EngramStoreError> {
+        self.read_restore_rows(restore_id, true)
+    }
+
+    /// Like [`Self::restore_rows_shared`], but leaves out the evidence of each
+    /// entry when the run has shared metadata. That evidence grows with every
+    /// restored file and is needed only to recover an interrupted restore.
+    /// Legacy runs still return their blobs, which hold the run's locations.
+    ///
+    /// Never write one of these rows back with [`Self::put_restore_state`]: a
+    /// missing blob would erase the stored evidence.
+    pub fn restore_rows_without_evidence(
+        &self,
+        restore_id: [u8; 16],
+    ) -> Result<(Vec<RestoreRow>, Option<Vec<u8>>), EngramStoreError> {
+        self.read_restore_rows(restore_id, false)
+    }
+
+    fn read_restore_rows(
+        &self,
+        restore_id: [u8; 16],
+        with_evidence: bool,
+    ) -> Result<(Vec<RestoreRow>, Option<Vec<u8>>), EngramStoreError> {
         self.inner
             .with_conn(|conn| {
                 let tx = conn.unchecked_transaction()?;
-                let detail = tx
+                let detail: Option<Vec<u8>> = tx
                     .query_row(
                         "SELECT detail_blob FROM restore_run_details WHERE restore_id=?1",
                         params![restore_id],
@@ -4327,18 +4349,21 @@ impl EngramStore {
                     )
                     .optional()?;
                 let mut stmt = tx.prepare(
-                    "SELECT entry_id, state, detail_blob FROM restore_journal
-                 WHERE restore_id = ?1 ORDER BY entry_id",
+                    "SELECT entry_id, state, CASE WHEN ?2 THEN detail_blob END
+                 FROM restore_journal WHERE restore_id = ?1 ORDER BY entry_id",
                 )?;
                 let rows = stmt
-                    .query_map(params![restore_id], |r| {
-                        Ok(RestoreRow {
-                            restore_id,
-                            entry_id: r.get(0)?,
-                            state: r.get(1)?,
-                            detail_blob: r.get(2)?,
-                        })
-                    })?
+                    .query_map(
+                        params![restore_id, with_evidence || detail.is_none()],
+                        |r| {
+                            Ok(RestoreRow {
+                                restore_id,
+                                entry_id: r.get(0)?,
+                                state: r.get(1)?,
+                                detail_blob: r.get(2)?,
+                            })
+                        },
+                    )?
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(stmt);
                 tx.commit()?;
@@ -10370,9 +10395,29 @@ mod tests {
             Some(b"first expectation".as_slice())
         );
         assert_eq!(detail.as_deref(), Some(b"shared paths".as_slice()));
+        let (rows, detail) = s.restore_rows_without_evidence(id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].entry_id.as_str(), rows[0].state.as_str()),
+            ("a", "prepared")
+        );
+        assert!(rows[0].detail_blob.is_none());
+        assert_eq!(detail.as_deref(), Some(b"shared paths".as_slice()));
         s.inner
             .with_conn_fenced(|conn| conn.execute_batch("DROP TRIGGER refuse_preparation"))
             .unwrap();
+        // Without shared metadata the blob is the only record of the run.
+        let legacy = RestoreRow {
+            restore_id: [0x44; 16],
+            entry_id: "a".into(),
+            state: "committed".into(),
+            detail_blob: Some(b"legacy detail".to_vec()),
+        };
+        s.put_restore_state(&legacy).unwrap();
+        assert_eq!(
+            s.restore_rows_without_evidence(legacy.restore_id).unwrap(),
+            (vec![legacy], None)
+        );
         s.record_restore_preparation(
             id,
             "b",

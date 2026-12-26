@@ -2124,7 +2124,7 @@ fn target_sibling_journal_recovers_every_crash_state_and_expires_backups() {
                 b"restored data"
             );
             assert_eq!(
-                state.pre_restore_copies_status()[0]["path"],
+                state.pre_restore_copies_status(&state.restore_run_statuses())[0]["path"],
                 backup.to_string_lossy().as_ref()
             );
             state.sweep_restore_retention(unix_now_secs());
@@ -2174,7 +2174,7 @@ fn target_sibling_retained_copy_expires_only_after_seven_days() {
     row.detail_blob = Some(serde_json::to_vec(&detail).unwrap());
     store.put_restore_state(&row).unwrap();
     assert_eq!(
-        state.pre_restore_copies_status()[0]["path"],
+        state.pre_restore_copies_status(&state.restore_run_statuses())[0]["path"],
         scratch.join("restore-backups").to_string_lossy().as_ref()
     );
     state.sweep_restore_retention(unix_now_secs());
@@ -2188,6 +2188,146 @@ fn target_sibling_retained_copy_expires_only_after_seven_days() {
     );
     assert!(!scratch.exists());
     assert!(store.restore_rows(restore_id).unwrap().is_empty());
+}
+
+/// Kept originals of `count` entries, each beside its own target, in one
+/// committed run that recorded `keepBackup: true`.
+fn committed_run_with_sibling_copies(
+    path: &std::path::Path,
+    store: &engram_store::EngramStore,
+    restore_id: [u8; 16],
+    count: usize,
+) -> std::collections::BTreeSet<PathBuf> {
+    use engram_core::restore::{PreparedEntry, RestoreJournal, RestoreState};
+    let mut detail = RestoreJournalDetail {
+        paths: None,
+        target_root: path.join("restore-target"),
+        keep_backup: true,
+        consented_plan: Vec::new(),
+        scratch_dirs: Default::default(),
+        targets: Default::default(),
+        preparations: Default::default(),
+        damaged: Default::default(),
+    };
+    let ids: Vec<_> = (0..count).map(|n| format!("configs/tree{n}")).collect();
+    let mut copies = std::collections::BTreeSet::new();
+    for id in &ids {
+        let key = engram_core::restore::restore_entry_key(id).unwrap();
+        let target = path.join("restore-target").join(&key);
+        let scratch =
+            engram_core::restore::target_scratch_dir(&target, &hex16(&restore_id)).unwrap();
+        let copy = scratch.join("restore-backups");
+        std::fs::create_dir_all(copy.join(&key)).unwrap();
+        std::fs::write(copy.join(&key).join("data.bin"), b"original").unwrap();
+        detail.targets.insert(id.clone(), target);
+        detail.scratch_dirs.insert(id.clone(), scratch);
+        copies.insert(copy);
+    }
+    assert_eq!(copies.len(), count);
+    let mut journal = StoreJournal {
+        job: None,
+        store,
+        restore_id,
+        detail,
+    };
+    for id in &ids {
+        journal
+            .record_preparation(id, RestoreState::Prepared, PreparedEntry::default())
+            .unwrap();
+        journal.record(id, RestoreState::Committed).unwrap();
+    }
+    copies
+}
+
+#[test]
+fn restore_housekeeping_reads_each_run_once_however_many_copies_it_kept() {
+    use rusqlite::trace::TraceEvent;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _kdf_slot = crate::test_support::kdf();
+    for count in [1, 12] {
+        let id = [0xDA; 16];
+        let (path, descriptor, _) = startup_restore_fixture([0xDB; 16], "committed", false, true);
+        let state = startup_restore_state(&path, &descriptor);
+        let store = state.store.as_ref().unwrap();
+        store.delete_restore_run([0xDB; 16]).unwrap();
+        let copies = committed_run_with_sibling_copies(&path, store, id, count);
+
+        let reads = |run: &mut dyn FnMut()| {
+            let details = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&details);
+            store
+                .with_test_sql_trace(
+                    move |event| {
+                        if let TraceEvent::Stmt(_, sql) = event {
+                            if sql.contains("SELECT detail_blob FROM restore_run_details") {
+                                observed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    },
+                    run,
+                )
+                .unwrap();
+            details.load(Ordering::Relaxed)
+        };
+
+        let mut status = json!(null);
+        let status_reads = reads(&mut || {
+            let runs = state.restore_run_statuses();
+            status = state.pre_restore_copies_status(&runs);
+            assert_eq!(state.unconsented_restore_copies_status(&runs), json!([]));
+        });
+        assert_eq!(status_reads, 1, "{count} copies");
+        let status = status.as_array().unwrap();
+        assert_eq!(status.len(), count);
+        for copy in status {
+            assert_eq!(copy["runState"], "committed");
+            assert!(copy["expiresUnix"].is_number());
+            assert!(copy["retentionError"].is_null());
+        }
+
+        let expired = unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1;
+        let mut sweep = RestoreRetentionSweep::default();
+        let sweep_reads = reads(&mut || sweep = state.sweep_restore_retention(expired));
+        assert_eq!(sweep_reads, 1, "{count} copies");
+        assert_eq!(
+            std::collections::BTreeSet::from_iter(sweep.removed_pre_restore_copies),
+            copies
+        );
+        assert_eq!(sweep.pruned_runs, [id]);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+/// Runs of older versions record the consent in every row. One row that says no
+/// keeps the originals of the whole run.
+#[test]
+fn legacy_copy_is_kept_when_one_entry_did_not_agree_to_its_removal() {
+    let _kdf_slot = crate::test_support::kdf();
+    let id = [0xDC; 16];
+    let (path, descriptor, _) = startup_restore_fixture(id, "committed", false, true);
+    add_startup_restore_row(&descriptor, id, "other/tree", "committed");
+    let copy = plant_pre_restore_copy(&path, id);
+    let state = startup_restore_state(&path, &descriptor);
+    let store = state.store.as_ref().unwrap();
+    let mut row = store.restore_rows(id).unwrap().pop().unwrap();
+    assert_eq!(row.entry_id, "other/tree");
+    let mut detail: RestoreJournalDetail =
+        serde_json::from_slice(row.detail_blob.as_ref().unwrap()).unwrap();
+    detail.keep_backup = false;
+    row.detail_blob = Some(serde_json::to_vec(&detail).unwrap());
+    store.put_restore_state(&row).unwrap();
+
+    let status = state.pre_restore_copies_status(&state.restore_run_statuses());
+    assert!(status[0]["expiresUnix"].is_null());
+    assert!(status[0]["retentionError"].is_null());
+    let sweep =
+        state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+    assert!(sweep.removed_pre_restore_copies.is_empty());
+    assert_single_file(&copy.join("configs_tree"), "data.bin", b"pre-restore data");
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
@@ -2305,7 +2445,10 @@ fn recorded_keep_backup_copy_expires_after_retention() {
     let backup = path.join("restore-backups").join(hex16(&restore_id));
     std::fs::create_dir_all(&backup).unwrap();
     std::fs::write(backup.join("original"), b"consented copy").unwrap();
-    assert!(state.pre_restore_copies_status()[0]["expiresUnix"].is_number());
+    assert!(
+        state.pre_restore_copies_status(&state.restore_run_statuses())[0]["expiresUnix"]
+            .is_number()
+    );
     assert_eq!(
         state
             .sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1)
@@ -2324,7 +2467,7 @@ fn unconsented_restore_copies_are_visible_with_size_creation_and_no_expiry() {
     let backup = path.join("restore-unconsented").join(hex16(&restore_id));
     std::fs::create_dir_all(backup.join("entry")).unwrap();
     std::fs::write(backup.join("entry/private"), b"secret").unwrap();
-    let status = state.unconsented_restore_copies_status();
+    let status = state.unconsented_restore_copies_status(&state.restore_run_statuses());
     assert_eq!(status[0]["restoreId"], hex16(&restore_id));
     assert_eq!(status[0]["path"], backup.to_string_lossy().as_ref());
     assert_eq!(status[0]["sizeBytes"], 6);
@@ -3240,7 +3383,7 @@ fn pre_restore_copy_survives_until_expiry_and_is_removed_after_it() {
     let committed = restore_run_last_updated(&state, restore_id);
     let expiry = committed + PRE_RESTORE_COPY_RETENTION_SECS;
 
-    let status = state.pre_restore_copies_status();
+    let status = state.pre_restore_copies_status(&state.restore_run_statuses());
     assert_eq!(status[0]["restoreId"], json!(hex16(&restore_id)));
     assert_eq!(status[0]["runState"], json!("committed"));
     assert_eq!(status[0]["committedUnix"], json!(committed));
@@ -3258,7 +3401,10 @@ fn pre_restore_copy_survives_until_expiry_and_is_removed_after_it() {
     assert!(!copy.exists(), "removed once expired");
     assert!(path.join("restore-backups").is_dir());
     assert_eq!(sweep.pruned_runs, vec![restore_id]);
-    assert_eq!(state.pre_restore_copies_status(), json!([]));
+    assert_eq!(
+        state.pre_restore_copies_status(&state.restore_run_statuses()),
+        json!([])
+    );
     assert_eq!(
         std::fs::read(live_entry.join("data.bin")).unwrap(),
         b"restored data",
@@ -3287,7 +3433,7 @@ fn pre_restore_copy_of_uncommitted_run_is_never_removed() {
         let copy = plant_pre_restore_copy(&path, restore_id);
         let state = startup_restore_state(&path, &descriptor);
 
-        let status = state.pre_restore_copies_status();
+        let status = state.pre_restore_copies_status(&state.restore_run_statuses());
         assert_eq!(status[0]["expiresUnix"], json!(null), "{states:?}");
         assert_ne!(status[0]["runState"], json!("committed"), "{states:?}");
 

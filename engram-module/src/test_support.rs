@@ -1168,9 +1168,11 @@ pub(crate) fn assert_legacy_safety_copy_never_expires(unreadable: bool) {
         std::fs::read(backup.join("private")).unwrap(),
         b"irreplaceable"
     );
-    assert!(state.pre_restore_copies_status()[0]["expiresUnix"].is_null());
+    assert!(
+        state.pre_restore_copies_status(&state.restore_run_statuses())[0]["expiresUnix"].is_null()
+    );
     assert_eq!(
-        state.pre_restore_copies_status()[0]["runState"],
+        state.pre_restore_copies_status(&state.restore_run_statuses())[0]["runState"],
         "committed"
     );
 }

@@ -1390,6 +1390,7 @@ impl EngramState {
             }
         }
 
+        let restore_runs = self.restore_run_statuses();
         let mut status = json!({
             // Null, not false, when the keystore could not be read: whether
             // this device is enrolled is then unknown, and `keystoreError`
@@ -1442,8 +1443,8 @@ impl EngramState {
             },
             // Pre-restore copies under restore-backups/ and when retention
             // removes each one (null: never removed automatically).
-            "preRestoreCopies": self.pre_restore_copies_status(),
-            "unconsentedRestoreCopies": self.unconsented_restore_copies_status(),
+            "preRestoreCopies": self.pre_restore_copies_status(&restore_runs),
+            "unconsentedRestoreCopies": self.unconsented_restore_copies_status(&restore_runs),
             "unprotectedModules": unprotected_modules,
             "invalidDescriptors": invalid_descriptor_count,
             "skippedDescriptorCopies": skipped_descriptor_copies,

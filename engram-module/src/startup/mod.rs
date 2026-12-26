@@ -252,17 +252,15 @@ pub(crate) fn journal_scratch_roots(
     };
     let mut roots = std::collections::BTreeSet::new();
     for summary in summaries {
-        let Ok(rows) = RestoreRunRows::load(store, summary.restore_id) else {
+        let Ok(run) = RestoreRunLocations::load(store, summary.restore_id) else {
             continue;
         };
         let legacy = data_dir.join("restore").join(hex16(&summary.restore_id));
-        for row in rows.iter() {
-            if let Ok(root) = rows.work_dir(row, &legacy) {
-                if root != legacy {
-                    roots.insert(root);
-                }
-            }
-        }
+        roots.extend(
+            run.work_dirs(&legacy)
+                .flatten()
+                .filter(|root| *root != legacy),
+        );
     }
     roots.into_iter().collect()
 }
