@@ -1,4 +1,7 @@
-use super::{InstallOutcome, PlannedChange, RestoreError, RestoreJournal, RestoreRun};
+use super::{
+    new_destructive_consequences, InstallOutcome, PlannedChange, PreparedEntry, RestoreError,
+    RestoreJournal, RestoreRun,
+};
 use std::path::Path;
 
 pub(super) enum InstallHandoff<F> {
@@ -7,6 +10,32 @@ pub(super) enum InstallHandoff<F> {
 }
 
 impl RestoreRun<'_> {
+    /// Refuse if what is at the target of `entry_id` isn't what the caller agreed
+    /// to replace any more. Every install starts with this. A caller that installs
+    /// several entries that belong together asks for all of them first, while none is
+    /// touched. Returns the entry's preparation.
+    pub fn refuse_drift(
+        &self,
+        entry_id: &str,
+        consented_plan: &[PlannedChange],
+        journal: &dyn RestoreJournal,
+    ) -> Result<PreparedEntry, RestoreError> {
+        let preparation = journal.preparation(entry_id).ok_or_else(|| {
+            RestoreError::PreparedExpectationMissing {
+                entry_id: entry_id.to_string(),
+            }
+        })?;
+        let current_plan = self.plan_prepared_entry(entry_id, &preparation)?;
+        let consequences = new_destructive_consequences(entry_id, consented_plan, &current_plan);
+        if consequences.is_empty() {
+            return Ok(preparation);
+        }
+        Err(RestoreError::PlanChanged {
+            entry_id: entry_id.to_string(),
+            consequences,
+        })
+    }
+
     /// Install, validate and commit one entry. The caller must stop the module
     /// before install; `offline_validate` runs against the installed tree and
     /// must not query the stopped module's ownership lease.

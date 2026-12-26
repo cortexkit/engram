@@ -1,7 +1,7 @@
 use super::{database_names::DatabaseRestoreNames, restore_plan_error};
 use crate::database_logs::{database_of, logs_of};
 use engram_core::commit::{Entry, ItemKind};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -133,6 +133,41 @@ pub(super) fn refuse_mixed_database(
         ),
     };
     Err((code.into(), message))
+}
+
+/// The order in which the entries are installed, by their places in `entries`. A
+/// database and the logs that SQLite finds by its name are one group, so that nothing
+/// comes between them. Every other entry is alone.
+pub(super) fn install_groups(
+    entries: &[Entry],
+    targets: &BTreeMap<String, PathBuf>,
+) -> Vec<Vec<usize>> {
+    let files: Vec<Option<&Path>> = entries
+        .iter()
+        .map(|entry| {
+            engram_core::repo_backup::file_basename(&entry.entry_id)
+                .map(|_| targets[&entry.entry_id].as_path())
+        })
+        .collect();
+    let places: HashMap<&Path, usize> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(place, file)| Some(((*file)?, place)))
+        .collect();
+    let database_place = |place: usize| {
+        let log = files[place]?;
+        let database = database_of(log.file_name()?.to_str()?)?;
+        places.get(log.with_file_name(database).as_path()).copied()
+    };
+    let mut groups = BTreeMap::<usize, Vec<usize>>::new();
+    for place in 0..entries.len() {
+        let mut first = place;
+        while let Some(database) = database_place(first) {
+            first = database;
+        }
+        groups.entry(first).or_default().push(place);
+    }
+    groups.into_values().collect()
 }
 
 impl RestoreSelection {

@@ -1907,19 +1907,7 @@ impl RestoreRun<'_> {
         // This scan catches plan drift before durable journal intent or parking;
         // late_write_before_revalidation_refuses_and_preserves_original_target
         // exercises a writer changing live after consent.
-        let preparation = journal.preparation(entry_id).ok_or_else(|| {
-            RestoreError::PreparedExpectationMissing {
-                entry_id: entry_id.to_string(),
-            }
-        })?;
-        let current_plan = self.plan_prepared_entry(entry_id, &preparation)?;
-        let consequences = new_destructive_consequences(entry_id, consented_plan, &current_plan);
-        if !consequences.is_empty() {
-            return Err(RestoreError::PlanChanged {
-                entry_id: entry_id.to_string(),
-                consequences,
-            });
-        }
+        let preparation = self.refuse_drift(entry_id, consented_plan, journal)?;
         // Every path the install, commit, and rollback steps below create,
         // write, or rename into is checked for links here, while the journal
         // still says Prepared. A refusal at this point leaves the live tree

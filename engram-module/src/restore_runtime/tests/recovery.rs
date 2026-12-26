@@ -215,6 +215,55 @@ fn restore_run_maps_target_in_use_and_lists_entries_already_committed() {
     assert_eq!(code, "restore_failed");
 }
 
+/// A person who only reads that an entry was refused would think that nothing changed.
+#[test]
+fn every_refusal_of_an_install_names_the_entries_that_are_already_in_place() {
+    use engram_core::restore::RestoreError;
+    let io = || std::io::Error::other("no disk");
+    let path = std::path::PathBuf::from("restore-target");
+    let errors = || {
+        [
+            RestoreError::TargetInUse {
+                path: path.clone(),
+                source: io(),
+            },
+            RestoreError::UnsupportedReparsePoint {
+                path: path.clone(),
+                tag: 1,
+            },
+            RestoreError::PreparedContentChanged {
+                entry_id: "b/two".into(),
+                path: path.clone(),
+            },
+            RestoreError::PreparedExpectationMissing {
+                entry_id: "b/two".into(),
+            },
+            RestoreError::JournalWrite(io()),
+            RestoreError::PostSwapJournalFailure {
+                write: Box::new(RestoreError::JournalWrite(io())),
+                rollback: Box::new(RestoreError::Io(io())),
+            },
+            RestoreError::PlanChanged {
+                entry_id: "b/two".into(),
+                consequences: Vec::new(),
+            },
+            RestoreError::ValidationFailed("other".into()),
+        ]
+    };
+    for error in errors() {
+        let (_, message) = restore_install_refusal("b/two", error, &["a/one".to_string()]);
+        assert!(
+            message.contains("already committed by this restore stay committed: a/one"),
+            "{message}"
+        );
+        assert!(!message.contains("before installation"), "{message}");
+    }
+    for error in errors() {
+        let (_, message) = restore_install_refusal("b/two", error, &[]);
+        assert!(!message.contains("already committed"), "{message}");
+    }
+}
+
 // Windows-only: a handle opened without FILE_SHARE_DELETE blocks renaming
 // its directory only on Windows; other platforms have no sharing modes.
 #[cfg(windows)]

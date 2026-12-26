@@ -226,6 +226,15 @@ without a database at the target.
 If the file is the log, the codes are the same, and the message asks to restore the
 database together with it.
 
+A database and its log that are restored as single files are installed one right after
+the other, and only if neither has changed at the target since the restore was planned.
+If one has, both stay as they are. Each is still committed on its own, so one moment
+remains: if the program writes to the log, or this computer stops, after the database
+was replaced and before the log is, the restored database lies beside the old log. That
+moment is as long as it takes to read the database. A refusal then names the database
+among the entries that are already committed. Run the restore again before a program
+opens the database.
+
 When supplied to `restore.run`, `targetRoot` must be an
 absolute path; a relative root is `invalid_request` and names `targetRoot`.
 Windows planning treats name-surrogate reparse points (such as symlinks and

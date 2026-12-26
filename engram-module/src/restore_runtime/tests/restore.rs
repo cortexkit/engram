@@ -829,6 +829,81 @@ fn a_file_that_a_project_lists_is_not_put_beside_an_old_log() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// While its program runs, a database can change only in its log. Whether the log can
+/// be replaced must be known before the database is, or the backup's database would
+/// lie beside the log of the old one.
+#[test]
+fn a_database_and_its_log_are_replaced_together_or_not_at_all() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    // In the order of their names, one file comes between the database and its log.
+    let files = ["a.txt", "data.db", "data.db-more", "data.db-wal"];
+    repos::tests::init_repo(&root, &files.join("\n"));
+    let put_all = |bytes: &str| {
+        for name in files {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+    };
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    put_all("backed up");
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let id = |name: &str| repos::file_entry_id(&root, name);
+    let restore = |names: &[&str]| {
+        let paths: Vec<_> = names.iter().map(|name| id(name)).collect();
+        state.restore_run(&json!({
+            "generation": captured["generation"], "paths": paths, "overwrite": true,
+        }))
+    };
+
+    // The program writes to its log right before the database would be replaced.
+    for names in [&files[1..], &files[..]] {
+        put_all("changed");
+        let (database, log) = (id("data.db"), root.join("data.db-wal"));
+        RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |entry: &str, _: &Path| {
+                if entry == database {
+                    std::fs::write(&log, b"written meanwhile").unwrap();
+                }
+            }))
+        });
+        let result = restore(names);
+        RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| hook.borrow_mut().take());
+        let (code, message) = result.unwrap_err();
+        assert_eq!(code, "restore_plan_changed", "{message}");
+        assert_eq!(read("data.db"), "changed");
+        assert_eq!(read("data.db-wal"), "written meanwhile");
+        let is_first = names[0] == "data.db";
+        assert_eq!(message.contains("before installation"), is_first);
+        assert_eq!(message.contains(&id("a.txt")), !is_first, "{message}");
+        assert_eq!(
+            read("a.txt"),
+            if is_first { "changed" } else { "backed up" }
+        );
+    }
+
+    put_all("changed");
+    let installed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let order = std::rc::Rc::clone(&installed);
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |entry: &str, _: &Path| {
+            order.borrow_mut().push(entry.to_owned());
+            Ok(())
+        }))
+    });
+    let result = restore(&files);
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+    result.unwrap();
+    assert!(files.iter().all(|name| read(name) == "backed up"));
+    let expected = ["a.txt", "data.db", "data.db-wal", "data.db-more"].map(id);
+    assert_eq!(*installed.borrow(), expected);
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// The log of a backup would be replayed over the database that is here now, and
 /// that database isn't among the originals that a restore keeps.
 #[test]

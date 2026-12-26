@@ -13,7 +13,7 @@ pub(crate) use job_plan::validate_job_params;
 
 use database_names::DatabaseRestoreNames;
 pub(crate) use journal::*;
-use selection::{refuse_mixed_database, RestoreSelection, ScopedPaths};
+use selection::{install_groups, refuse_mixed_database, RestoreSelection, ScopedPaths};
 pub(crate) use source::*;
 
 use crate::generation_deletions::{
@@ -22,7 +22,8 @@ use crate::generation_deletions::{
 use crate::*;
 
 /// Test seam: runs before each `restore.run` entry install with the entry ID
-/// and its live target, so a test can change the target between entries.
+/// and its live target, so a test can change the target between entries. For a
+/// database and its logs it runs before the first of them is installed.
 #[cfg(test)]
 pub(crate) type RestoreEntryHook = Box<dyn FnMut(&str, &Path)>;
 
@@ -66,10 +67,17 @@ pub(crate) fn target_in_use_refusal(path: &Path, already_done: &str) -> (String,
     )
 }
 
-fn unsupported_reparse_point_refusal(path: &Path, tag: u32) -> (String, String) {
+/// `committed` lists the entries of this run that are already in place.
+fn unsupported_reparse_point_refusal(
+    path: &Path,
+    tag: u32,
+    committed: &[String],
+) -> (String, String) {
     let path = path.display().to_string();
-    let message =
-        format!("restore cannot plan through {path}: unsupported reparse point (tag {tag:#010x})");
+    let message = name_committed(
+        format!("restore cannot plan through {path}: unsupported reparse point (tag {tag:#010x})"),
+        committed,
+    );
     (
         "target_unsupported_reparse_point".into(),
         json!({"message": message, "path": path}).to_string(),
@@ -115,7 +123,7 @@ pub(crate) fn manifest_entries_refusal(
 fn restore_plan_error(error: engram_core::restore::RestoreError) -> (String, String) {
     match error {
         engram_core::restore::RestoreError::UnsupportedReparsePoint { path, tag } => {
-            unsupported_reparse_point_refusal(&path, tag)
+            unsupported_reparse_point_refusal(&path, tag, &[])
         }
         other => ("restore_failed".into(), format!("plan: {other:?}")),
     }
@@ -144,37 +152,76 @@ fn restore_plan_json(
         .collect()
 }
 
+/// Add to a refusal what this run has already put in place and leaves there. Whoever
+/// reads that one entry was refused would otherwise think that nothing changed.
+fn name_committed(mut message: String, committed: &[String]) -> String {
+    if !committed.is_empty() {
+        if !message.ends_with('.') {
+            message.push('.');
+        }
+        message.push_str(&format!(
+            " Entries already committed by this restore stay committed: {}.",
+            committed.join(", ")
+        ));
+    }
+    message
+}
+
 /// Map one entry's install failure in `restore.run` to its wire error.
-/// `committed` lists the entries of this run that committed before it.
+/// `committed` lists the entries of this run that committed before it. Every
+/// message names them.
 pub(crate) fn restore_install_refusal(
     entry_id: &str,
     error: engram_core::restore::RestoreError,
     committed: &[String],
 ) -> (String, String) {
-    match error {
-        engram_core::restore::RestoreError::PreparedContentChanged { entry_id, path } => (
-            "restore_prepared_content_changed".into(),
+    use engram_core::restore::RestoreError;
+    let (code, message) = match error {
+        // Both messages are JSON and name the entries themselves.
+        RestoreError::TargetInUse { path, .. } => {
+            return target_in_use_refusal(
+                &path,
+                &if committed.is_empty() {
+                    format!("No entry of this restore was committed; {entry_id} and later entries were not installed.")
+                } else {
+                    format!(
+                        "Entries already committed by this restore stay committed: {}; {entry_id} and later entries were not installed.",
+                        committed.join(", ")
+                    )
+                },
+            )
+        }
+        RestoreError::UnsupportedReparsePoint { path, tag } => {
+            return unsupported_reparse_point_refusal(&path, tag, committed)
+        }
+        RestoreError::PreparedContentChanged { entry_id, path } => (
+            "restore_prepared_content_changed",
             format!("verified replacement for {entry_id} changed at {}; original was not parked", path.display()),
         ),
-        engram_core::restore::RestoreError::PreparedExpectationMissing { entry_id } => (
-            "restore_prepared_expectation_missing".into(),
+        RestoreError::PreparedExpectationMissing { entry_id } => (
+            "restore_prepared_expectation_missing",
             format!("{entry_id}: installation requires durable prepared-file expectations; prepare the entry again"),
         ),
-        engram_core::restore::RestoreError::JournalWrite(error) => (
-            "restore_journal_failed".to_string(),
+        RestoreError::JournalWrite(error) => (
+            "restore_journal_failed",
             format!("install {entry_id}: {error}"),
         ),
-        engram_core::restore::RestoreError::PostSwapJournalFailure { write, rollback } => (
-            "restore_journal_failed".into(),
+        RestoreError::PostSwapJournalFailure { write, rollback } => (
+            "restore_journal_failed",
             format!("install {entry_id}: {write:?}; rollback incomplete: {rollback:?}"),
         ),
-        engram_core::restore::RestoreError::PlanChanged {
+        RestoreError::PlanChanged {
             entry_id,
             consequences,
         } => (
-            "restore_plan_changed".to_string(),
+            "restore_plan_changed",
             format!(
-                "restore target changed after consent for {entry_id}; refusing before installation: {}",
+                "restore target changed after consent for {entry_id}; {}: {}",
+                if committed.is_empty() {
+                    "refusing before installation"
+                } else {
+                    "it and later entries were not installed"
+                },
                 consequences
                     .iter()
                     .map(|change| format!("{}:{:?}", change.path, change.action))
@@ -182,24 +229,9 @@ pub(crate) fn restore_install_refusal(
                     .join(", ")
             ),
         ),
-        engram_core::restore::RestoreError::TargetInUse { path, .. } => target_in_use_refusal(
-            &path,
-            &if committed.is_empty() {
-                format!("No entry of this restore was committed; {entry_id} and later entries were not installed.")
-            } else {
-                format!(
-                    "Entries already committed by this restore stay committed: {}; {entry_id} and later entries were not installed.",
-                    committed.join(", ")
-                )
-            },
-        ),
-        engram_core::restore::RestoreError::UnsupportedReparsePoint { path, tag } =>
-            unsupported_reparse_point_refusal(&path, tag),
-        other => (
-            "restore_failed".to_string(),
-            format!("install {entry_id}: {other:?}"),
-        ),
-    }
+        other => ("restore_failed", format!("install {entry_id}: {other:?}")),
+    };
+    (code.into(), name_committed(message, committed))
 }
 
 /// Scratch creation may create a missing target parent. On a dry run or an
@@ -1060,37 +1092,50 @@ impl EngramState {
         let mut cleanup_pending = Vec::new();
         let mut retained_unconsented_data = Vec::new();
         let mut kept_copies = std::collections::BTreeMap::new();
-        for (entry, entry_plan) in entries.iter().zip(entry_plans) {
-            if let Some(job) = job {
-                job.restore_boundary()?;
+        let groups = install_groups(&entries, &run.targets);
+        let order = groups
+            .iter()
+            .flat_map(|group| group.iter().map(move |&place| (group, place)));
+        let planned = |place: usize| (&entries[place], &plan[entry_plans[place].clone()]);
+        for (group, place) in order {
+            if place == group[0] {
+                if let Some(job) = job {
+                    job.restore_boundary()?;
+                }
+                // Preparing can take hours, and a program can open its database in
+                // the meantime. The whole group is looked at while none of it is
+                // touched: a database must not be replaced if its log then can't be.
+                for (entry, _) in group.iter().map(|&place| planned(place)) {
+                    #[cfg(test)]
+                    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().as_mut() {
+                            hook(&entry.entry_id, &run.targets[&entry.entry_id]);
+                        }
+                    });
+                    refuse_mixed_database(&entry.entry_id, &run.targets, &labels)
+                        .map_err(|(code, message)| (code, name_committed(message, &installed)))?;
+                }
+                // The install of an entry starts with this check, so one that is
+                // alone doesn't need it here.
+                if group.len() > 1 {
+                    for (entry, entry_plan) in group.iter().map(|&place| planned(place)) {
+                        let entry_id = &entry.entry_id;
+                        run.refuse_drift(entry_id, entry_plan, &journal)
+                            .map_err(|error| {
+                                restore_install_refusal(entry_id, error, &installed)
+                            })?;
+                    }
+                }
             }
+            let (entry, entry_plan) = planned(place);
             // Final verification leaves the scratch guards armed to reclaim
             // prepared plaintext on refusal. Once verification passes, the
             // handoff preserves scratch: after the Installing record it can
             // hold the only pre-restore copy.
-            #[cfg(test)]
-            RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
-                if let Some(hook) = hook.borrow_mut().as_mut() {
-                    hook(&entry.entry_id, &run.targets[&entry.entry_id]);
-                }
-            });
-            // Preparing can take hours, and a program can open its database in
-            // the meantime.
-            refuse_mixed_database(&entry.entry_id, &run.targets, &labels).map_err(
-                |(code, mut message)| {
-                    if !installed.is_empty() {
-                        message.push_str(&format!(
-                            " Entries already committed by this restore stay committed: {}.",
-                            installed.join(", ")
-                        ));
-                    }
-                    (code, message)
-                },
-            )?;
             let outcome = run
                 .install_entry_with_cleanup_handoff(
                     &entry.entry_id,
-                    &plan[entry_plan],
+                    entry_plan,
                     &mut journal,
                     || {
                         work_cleanup.disarm();
