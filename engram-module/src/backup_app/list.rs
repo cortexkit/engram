@@ -84,6 +84,8 @@ impl Generation {
             "computer": crate::hex16(&self.device),
             "thisComputer": is_own,
             "generation": self.rank,
+            // The number alone can mean another backup later.
+            "manifestId": crate::hex16(&self.manifest_id),
             "capturedAt": self.captured_at,
             "state": match self.state {
                 GenerationState::Retained => "kept",
@@ -364,6 +366,7 @@ mod tests {
             .reply([0; 16], None)
             .unwrap();
             assert_eq!(row["state"], display_state, "{state}: {blocked}");
+            assert_eq!(row["manifestId"], "22".repeat(16));
             assert_eq!(row["deletable"], deletable, "{state}: {blocked}");
             assert_eq!(
                 row.get("deletableReason"),

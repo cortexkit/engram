@@ -1179,7 +1179,7 @@ action result.
 - **`backup.list {computer?, cursor?, limit?}`** returns restore points in
   Worker key order (computer, then generation ascending), optionally filtered
   to a computer. Each row has `computer`, `thisComputer`, `generation`,
-  `capturedAt`, `state`, `deletable`, and `deletableReason`. A deletable row
+  `manifestId`, `capturedAt`, `state`, `deletable`, and `deletableReason`. A deletable row
   has `deletableReason:null`. Otherwise the reason is `newest`, `in_use`,
   `holds_last_copy`, or `removing`; `not_available` means the Worker did not
   report deletion eligibility. `newest` and `holds_last_copy` apply only to a

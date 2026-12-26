@@ -178,14 +178,21 @@ impl Samples<'_> {
                 }
             }
         }
+        // Manifest IDs are random. They aren't added to `ids`, because a job gets
+        // its fixture ID from the number of entries there.
+        let fix_manifest = |id: &mut Value| {
+            assert!(id.as_str().and_then(crate::hex_to_16).is_some());
+            *id = json!("11".repeat(16));
+        };
+        if (method, ty) == ("backup.list", FrameType::Response) {
+            for item in reply["result"]["items"].as_array_mut().unwrap() {
+                fix_manifest(&mut item["manifestId"]);
+            }
+        }
         if (method, ty) == ("backup.browse", FrameType::Response) {
             for item in reply["result"]["items"].as_array_mut().unwrap() {
                 for option in item["restoreOptions"].as_array_mut().unwrap() {
-                    // This ID is random. It isn't added to `ids`, because the
-                    // fixture ID of each later job counts those.
-                    let id = &mut option["params"]["manifestId"];
-                    assert!(id.as_str().and_then(crate::hex_to_16).is_some());
-                    *id = json!("11".repeat(16));
+                    fix_manifest(&mut option["params"]["manifestId"]);
                 }
             }
         }
