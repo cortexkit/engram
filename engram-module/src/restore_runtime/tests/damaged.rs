@@ -54,6 +54,10 @@ pub(crate) fn backed_up(index: &str) -> Damaged {
 }
 
 impl Damaged {
+    pub(crate) fn into_state(self) -> EngramState {
+        self.state
+    }
+
     pub(crate) fn request(&self, target: &Path) -> serde_json::Value {
         json!({"generation": self.generation, "targetRoot": target})
     }

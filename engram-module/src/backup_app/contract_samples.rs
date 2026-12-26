@@ -1596,6 +1596,8 @@ fn paused_upload_replies(runtime: &tokio::runtime::Runtime, samples: &mut Sample
         None,
     ));
     drop((route, state, store));
+    // The last reply can arrive before the handler releases its store clone.
+    test_support::wait_for_store_closed(&path);
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -1618,7 +1620,8 @@ fn damaged_database_replies(runtime: &tokio::runtime::Runtime, samples: &mut Sam
         .into(),
         replies: BTreeMap::new(),
     };
-    let mut route = Route::new(damaged.state);
+    // Consume the entire fixture so its source database closes before cleanup.
+    let mut route = Route::new(damaged.into_state());
     runtime.block_on(async {
         request["requestKey"] = json!("damaged");
         let started = route
