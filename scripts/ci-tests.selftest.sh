@@ -9,6 +9,10 @@ unset WINDIR
 cat > "$tmp/cargo" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [ -n "${MOCK_NATIVE_STAGE:-}" ]; then
+  test -x "$ENGRAM_NATS_SERVER"
+  [[ "$ENGRAM_NATS_SERVER" == */nats.*/nats-server-v2.15.3-windows-amd64/nats-server.exe ]]
+fi
 case "$1" in
   build) exit 0 ;;
   run) echo "ck-engram ${PROBE_VERSION:-1.2.3}"; exit 0 ;;
@@ -22,6 +26,11 @@ case "$1" in
   test) shift ;;
   *) exit 99 ;;
 esac
+if [ "${MOCK_NATIVE_STAGE:-}" = run ] && [ "$1" = -p ] &&
+   { [ "$2" = engram-core ] || [ "$2" = engram-store ]; }; then
+  printf 'ran %s\n' "$2"
+  exit 0
+fi
 targets=()
 features=
 while [ "$1" != -- ]; do
@@ -49,15 +58,23 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+if [ "${MOCK_NATIVE_STAGE:-}" = prepare ] && [ "$list" = no ]; then
+  echo 'preparation must not execute tests' >&2; exit 99
+fi
+if [ "${MOCK_NATIVE_STAGE:-}" = run ] && [ "$list" = yes ]; then
+  echo 'execution must not list tests' >&2; exit 99
+fi
+
 case "$target" in
   *_samples|*_conformance|*_credentials|*_enable|*_reserve|*_signed|cli_help|v3_*|directory_only)
     if [ "$serial" != yes ]; then echo 'integration tests must run serially' >&2; exit 99; fi
     for selected in "${targets[@]}"; do
+      if [ "$selected" = "${MOCK_MISSING_TARGET:-}" ]; then continue; fi
       if [ "$selected" = doctor_conformance ] && [ "$features" != doctor-conformance ]; then
         echo 'doctor target requires its feature' >&2; exit 99
       fi
       printf 'ran %s\n' "$selected"
-      printf 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n'
+      printf 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; %s filtered out\n' "${MOCK_FILTERED:-0}"
     done
     exit 0 ;;
   real_worker_e2e)
@@ -74,7 +91,7 @@ case "$target" in
     ;;
 esac
 
-names=(common::third common::first common::first_longer common::second)
+names=(common::third common::first common::first_longer 'common::second with spaces')
 case "$target" in
   ck-engram)
     names+=(
@@ -121,6 +138,7 @@ for name in "${names[@]}"; do
     fi
   done
   if [ "$matched" = yes ]; then
+    if [ "$list" = no ] && [ "$name" = "${MOCK_MISSING_NAME:-}" ]; then continue; fi
     if [ "$list" = yes ]; then printf '%s: test%s' "$name" "$eol"; else printf 'ran %s\n' "$name"; fi
     count=$((count + 1))
     if [ "$name" = common::third ]; then ignored=1; fi
@@ -131,6 +149,7 @@ if [ "$list" = yes ]; then
 else
   if [ "${MOCK_RESULT_ZERO:-}" = yes ]; then count=0; ignored=0; fi
   printf 'test result: ok. %s passed; 0 failed; %s ignored; 0 measured; 0 filtered out\n' "$((count - ignored))" "$ignored"
+  exit "${MOCK_TEST_EXIT:-0}"
 fi
 EOF
 chmod +x "$tmp/cargo"
@@ -219,9 +238,12 @@ EOF
 chmod +x "$tmp/curl" "$tmp/sha256sum" "$tmp/cygpath" "$tmp/windows/System32/tar.exe"
 
 windows() {
-  WINDIR="$tmp/windows" TMPDIR="$tmp" ENGRAM_TEST_WORKER_BUILD_CACHE="$tmp/cache" \
-    ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 EXPECT_EXACT=yes EXPECT_NO_SKIP=yes \
-    run_ci "$1" windows-full "${2:-}"
+  local plan="$tmp/native plan.json"
+  WINDIR="$tmp/windows" ENGRAM_TEST_WORKER_BUILD_CACHE="$tmp/cache" ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 \
+    MOCK_NATIVE_STAGE=prepare EXPECT_NO_SKIP=yes \
+    python3 "$script_dir/ci-windows-tests.py" prepare "$plan" "$1" --part "${2:-}" || return
+  MOCK_NATIVE_STAGE=run EXPECT_EXACT=yes EXPECT_NO_SKIP=yes \
+    python3 "$script_dir/ci-windows-tests.py" run "$plan"
 }
 
 for suite in module-unit module-it; do
@@ -237,6 +259,10 @@ for part in 1/2 2/2; do windows module-targets "$part"; done > "$tmp/windows-run
 awk '/^ran / { print $2 }' "$tmp/windows-run" | sort > "$tmp/sorted"
 printf 'directory_only\ndoctor_conformance\n' | diff -u - "$tmp/sorted"
 echo 'self-test passed: Windows auxiliary targets come from Cargo metadata and use their required features'
+windows core > "$tmp/windows-run"
+grep '^ran engram-core$' "$tmp/windows-run"
+windows store > "$tmp/windows-run"
+grep '^ran engram-store$' "$tmp/windows-run"
 
 require_failure() {
   local message="$1" output
@@ -252,7 +278,18 @@ require_failure 'empty test part 99/99 for module-unit' windows module-unit 99/9
 require_failure 'empty test part 3/3 for module-targets' windows module-targets 3/3
 MOCK_UNPARSED=1 require_failure 'could not read every test listed' windows module-it 1/3
 MOCK_RESULT_ZERO=yes require_failure 'did not report every selected daemon test' windows module-it 1/3
+MOCK_MISSING_NAME=cloud_v2::a_packed_filetree_publishes_pins_its_packs_and_restores_from_the_cloud \
+  require_failure 'did not report every selected daemon test' windows module-it 1/3
+MOCK_MISSING_TARGET=directory_only require_failure 'did not report every selected daemon test or target' windows module-targets
+MOCK_FILTERED=1 require_failure 'did not report every selected daemon test or target' windows module-targets 1/2
 MOCK_NATS_VERSION=2.15.2 require_failure 'did not report v2.15.3' windows module-unit 1/3
+PROBE_VERSION=1.2.2 require_failure 'version probe contract violated' windows module-unit 1/3
+rc=0
+MOCK_TEST_EXIT=17 windows module-it 1/3 > "$tmp/nonzero" 2>&1 || rc=$?
+if [ "$rc" -ne 17 ] || ! grep -q '^Daemon test coverage: .* in 1 target(s)' "$tmp/nonzero"; then
+  printf 'self-test FAILED: expected native Cargo exit 17 with valid coverage, got %s\n' "$rc" >&2
+  exit 1
+fi
 echo 'self-test passed: Windows mode rejects missing or incomplete selections and the wrong NATS version'
 
 mkdir "$tmp/prep"

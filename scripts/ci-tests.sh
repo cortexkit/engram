@@ -32,6 +32,43 @@ if [ -n "$part" ]; then
   part_total="${part#*/}"
 fi
 
+# Keep the planner's JSON traffic separate from its logs and command output.
+# The native driver answers Cargo probes; actual tests are only recorded here.
+windows_message() {
+  printf '%s\0' "$@" | node -e '
+    const fields = require("node:fs").readFileSync(0, "utf8").split("\0");
+    fields.pop();
+    console.log(JSON.stringify(fields));
+  ' >&3
+}
+
+start_windows_plan() {
+  exec 3>&1 4<&0 >&2 </dev/null
+  cargo() {
+    local status output
+    case "$1" in
+      test)
+        # Listing always passes --list as the first harness argument.
+        local args=("$@")
+        while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+        if [ "${2:-}" != --list ]; then
+          windows_message test "${CI_TEST_TARGETS:-0}" "${CI_TEST_NAMES:-0}" "${args[@]}"
+          return
+        fi
+        set -- "${args[@]}"
+        ;;
+      build|run|metadata) ;;
+      *) echo "unexpected Cargo command in Windows planner: $1" >&2; return 2 ;;
+    esac
+    windows_message probe "$@" || return
+    IFS=' ' read -r status output <&4 || return
+    printf '%s' "$output" | base64 -d || return
+    return "$status"
+  }
+  # The release version helper uses Cargo metadata from a child Bash.
+  export -f cargo windows_message
+}
+
 # Cargo also succeeds when no test has the given name, so a renamed test would
 # go unnoticed without the check of its result.
 exact_test() {
@@ -100,29 +137,7 @@ run_windows_module_targets() {
     return 1
   fi
   printf '%s part %s: %s of %s test binaries\n' "$suite" "$part" "$count" "$index"
-  cargo test -p engram-module --locked --no-fail-fast "${selected[@]}" -- --test-threads=1 --color never \
-    | check_module_results "$count" 0
-}
-
-# The Rust test harness can succeed without running a test. Compare its result with
-# the number of selected names or targets, counting source #[ignore] separately.
-check_module_results() {
-  awk -v targets="$1" -v expected="$2" '
-    { print; fflush() }
-    /^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out/ {
-      count++
-      ran += $4 + $6 + $10
-      ignored += $8
-      if ($4 + $6 + $8 + $10 == 0 || (expected == 0 && $12 != 0)) empty_or_filtered = 1
-    }
-    END {
-      printf "Daemon test coverage: %d ran, %d source-ignored in %d target(s)\n", ran, ignored, count
-      if (count != targets || empty_or_filtered || (expected && ran + ignored != expected)) {
-        print "Cargo did not report every selected daemon test or target" > "/dev/stderr"
-        exit 1
-      }
-    }
-  '
+  CI_TEST_TARGETS="$count" cargo test -p engram-module --locked --no-fail-fast "${selected[@]}" -- --test-threads=1 --color never
 }
 
 test_options=()
@@ -167,8 +182,8 @@ run_module_tests() {
   fi
   printf '%s part %s: %s of %s tests\n' "$suite" "$part" "${#selected[@]}" "$index"
   if [ "$windows_full" = yes ]; then
-    cargo "${test_target[@]}" -- ${test_options[@]+"${test_options[@]}"} --color never --exact "${selected[@]}" \
-      | check_module_results 1 "${#selected[@]}"
+    CI_TEST_TARGETS=1 CI_TEST_NAMES="${#selected[@]}" \
+      cargo "${test_target[@]}" -- ${test_options[@]+"${test_options[@]}"} --color never --exact "${selected[@]}"
     return
   fi
   cargo "${test_target[@]}" -- ${test_options[@]+"${test_options[@]}"} --exact "${selected[@]}"
@@ -285,8 +300,13 @@ install_ci_nats() {
     checksum=32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797
     server="${archive%.tar.gz}/nats-server"
   fi
-  nats_dir="$(mktemp -d)"
-  trap 'rm -rf "$nats_dir"' EXIT
+  if [ "$windows_full" = yes ]; then
+    # The native tests need the checked binary after the planner exits.
+    nats_dir="$(mktemp -d "$(cygpath -u "$CI_WINDOWS_PLAN_DIR")/nats.XXXXXXXX")"
+  else
+    nats_dir="$(mktemp -d)"
+    trap 'rm -rf "$nats_dir"' EXIT
+  fi
   (
     cd "$nats_dir"
     # GitHub's release downloads fail transiently (HTTP 5xx and odd codes
@@ -315,6 +335,10 @@ install_ci_nats() {
 }
 
 if [ "$windows_full" = yes ]; then
+  if [ -z "${CI_WINDOWS_PLAN_DIR:-}" ]; then
+    echo 'windows-full must be prepared by the native test driver' >&2
+    exit 2
+  fi
   if ! is_windows || [ "${ENGRAM_ALLOW_WORKER_RUNTIME_SKIP:-}" != 0 ] ||
      [ -z "${ENGRAM_TEST_WORKER_BUILD_CACHE:-}" ] ||
      [ ! -f "$(cygpath -u "$ENGRAM_TEST_WORKER_BUILD_CACHE")/ready/worker/shim.mjs" ]; then
@@ -330,6 +354,8 @@ if [ "$windows_full" = yes ]; then
   esac
   # Never fall back to a runner-installed binary or the optional NATS test skips.
   install_ci_nats
+  start_windows_plan
+  windows_message nats "$ENGRAM_NATS_SERVER"
 fi
 
 case "$suite" in
@@ -341,6 +367,7 @@ case "$suite" in
     # `cargo test --bin ck-engram` does not build by itself.
     cargo build -p engram-module --locked
     out="$(cargo run -q -p engram-module --locked -- --version)"
+    out="${out%$'\r'}"
     echo "probe: $out"
     # Expected format: `ck-engram VERSION (<12-hex commit>)`, the bare version
     # when the build stamped no commit, with `-dirty` kept when the tree was

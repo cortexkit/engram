@@ -126,13 +126,23 @@ jobs:
           python scripts/ci-windows-worker.py restore $env:WORKER_ARTIFACT $env:ENGRAM_TEST_WORKER_BUILD_CACHE $env:GITHUB_SHA
       - name: Check that the local Worker belongs to this test
         if: matrix.suite == 'core'
-        shell: bash
+        shell: pwsh
         run: cargo test --locked -p engram-worker-harness --lib processes::windows::tests
-      - name: Run full native tests with pinned NATS and the real Worker
-        shell: bash
+      - name: Prepare the native test plan and pinned NATS
+        shell: pwsh
         env:
           SUITE: ${{ matrix.suite }}
           PART: ${{ matrix.part }}
         run: |
-          export TMPDIR="$(cygpath -u "$TEMP")"
-          bash scripts/ci-tests.sh "$SUITE" windows-full ${PART:+"$PART"}
+          $bash = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
+          $plan = Join-Path $env:TEMP 'tests.json'
+          if ($env:PART) {
+            python scripts/ci-windows-tests.py prepare $plan $env:SUITE --bash $bash --part $env:PART
+          } else {
+            python scripts/ci-windows-tests.py prepare $plan $env:SUITE --bash $bash
+          }
+      - name: Run full native tests with pinned NATS and the real Worker
+        shell: pwsh
+        run: |
+          # Keep the test processes out of Git Bash so Windows uses native file access.
+          python scripts/ci-windows-tests.py run (Join-Path $env:TEMP 'tests.json')
