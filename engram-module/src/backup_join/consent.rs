@@ -114,11 +114,17 @@ fn apply_record(
 
 /// A lost filing reply can settle before another filing reaches Approvals.
 /// Apply answers in feed order and persist the first decision before ack.
+///
+/// Approvals numbers its answers. If its newest number is below the one saved
+/// here, its data was put back from a backup or is new, and it can take long
+/// until an answer reaches the saved number. So they are read from the beginning
+/// again. That is safe: an answer only settles a request that still waits for it.
 pub(super) async fn answers(
     modules: &dyn Modules,
     store: &EngramStore,
     now: u64,
 ) -> Result<(), Refusal> {
+    let mut started_over = false;
     loop {
         let since = store
             .backup_join_consent_cursor()
@@ -127,10 +133,16 @@ pub(super) async fn answers(
             .consent("consent.answers", json!({"since": since}))
             .await?;
         let records = page["records"].as_array().ok_or_else(unavailable)?;
-        let cursor = page["cursor"]
-            .as_u64()
-            .filter(|cursor| *cursor >= since)
-            .ok_or_else(unavailable)?;
+        let cursor = page["cursor"].as_u64().ok_or_else(unavailable)?;
+        if cursor < since {
+            if std::mem::replace(&mut started_over, true) {
+                return Err(unavailable());
+            }
+            store
+                .restart_backup_join_consent_cursor()
+                .map_err(crate::store_error)?;
+            continue;
+        }
         let more = page.get("continuation").is_some();
         if more && (page["continuation"].as_u64() != Some(cursor) || cursor <= since) {
             return Err(unavailable());

@@ -281,6 +281,15 @@ impl EngramStore {
         })
     }
 
+    /// Read the answers of Approvals from the beginning again, because its
+    /// numbers started over. `save_backup_join_consent_cursor` never goes back.
+    pub fn restart_backup_join_consent_cursor(&self) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM backup_join_consent_cursor", [])?;
+            Ok(())
+        })
+    }
+
     pub fn save_backup_join_consent_cursor(&self, cursor: u64) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.execute(
@@ -429,6 +438,11 @@ mod tests {
         store.wipe_backup_plane().unwrap();
         assert!(store.backup_join_offer("request").unwrap().is_some());
         assert_eq!(store.backup_join_consent_cursor().unwrap(), 3);
+        store.restart_backup_join_consent_cursor().unwrap();
+        assert_eq!(store.backup_join_consent_cursor().unwrap(), 0);
+        store.save_backup_join_consent_cursor(2).unwrap();
+        store.save_backup_join_consent_cursor(1).unwrap();
+        assert_eq!(store.backup_join_consent_cursor().unwrap(), 2);
         store.clear_for_unenroll().unwrap();
         assert!(store.backup_join_offer("request").unwrap().is_none());
         assert_eq!(store.backup_join_consent_cursor().unwrap(), 0);

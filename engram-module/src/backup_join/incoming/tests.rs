@@ -215,9 +215,8 @@ impl Modules for Fake {
             }
             "consent.answers" => {
                 let since = params["since"].as_u64().unwrap() as usize;
-                Ok(
-                    json!({"cursor": cards.settled.len(), "records": cards.settled[since.max(cards.acked)..]}),
-                )
+                let records = cards.settled.get(since.max(cards.acked)..);
+                Ok(json!({"cursor": cards.settled.len(), "records": records.unwrap_or_default()}))
             }
             "consent.ack" => {
                 cards.acked = params["cursor"].as_u64().unwrap() as usize;
@@ -906,6 +905,39 @@ async fn backup_join_recovers_lost_filing_replies_without_replacing_the_first_de
             }
         }
     }
+}
+
+/// A restore can put back an older state of Approvals. Its answers then have
+/// lower numbers than the last one that was read here.
+#[tokio::test]
+async fn backup_join_goes_on_after_approvals_was_restored() {
+    let f = Fixture::new();
+    f.seal("earlier").await;
+    // The other computer collects its keys, which ends that join.
+    f.status("earlier").await;
+    f.store.save_backup_join_consent_cursor(9).unwrap();
+    {
+        let mut cards = f.double.cards.lock().unwrap();
+        assert_eq!(cards.settled.len(), 1);
+        // What Approvals knew about confirmed answers is gone, too.
+        cards.acked = 0;
+    }
+
+    assert_eq!(f.file("r").await.unwrap()["state"], "waiting_for_person");
+    assert_eq!(f.double.cards.lock().unwrap().filed.len(), 2, "a new card");
+    assert_eq!(f.store.backup_join_consent_cursor().unwrap(), 1);
+    // The answer that was read a second time changed nothing.
+    let earlier = f.store.backup_join_offer("earlier").unwrap().unwrap();
+    assert!(earlier.phase == Phase::Approved);
+
+    f.double
+        .cards
+        .lock()
+        .unwrap()
+        .answer("allow", Some("verified"), None);
+    f.tick().await;
+    assert_eq!(f.status("r").await, json!({"state":"approved"}));
+    assert_eq!(f.store.backup_join_consent_cursor().unwrap(), 2);
 }
 
 #[tokio::test]
