@@ -511,17 +511,6 @@ impl CloudTarget {
         Ok(reply)
     }
 
-    /// Probe at the point of a retention operation, rather than caching a
-    /// capability across targets or assuming every v2 Worker has been upgraded.
-    /// Callers surface the shared refusal code before any local or cloud write.
-    #[allow(dead_code)] // Shared preflight for the not-yet-registered checkpoint, trim and release methods.
-    pub fn ensure_session_retention_plane(&self) -> Result<u64, CloudError> {
-        let version = self.ensure_cloud_plane_version()?;
-        engram_core::session_plane::require_session_retention_plane(version)
-            .map_err(|code| CloudError::Rejected(409, code.to_owned()))?;
-        Ok(version)
-    }
-
     pub fn discard_worker_token(&self) {
         self.worker_tokens
             .token
@@ -4303,38 +4292,6 @@ mod tests {
 
     pub(super) fn json_step(status: u16, body: serde_json::Value) -> Step {
         Step::Reply(status, body.to_string().into_bytes())
-    }
-
-    #[test]
-    fn retention_probe_refuses_plane_two_but_keeps_legacy_preflight() {
-        let (target, server) = scripted_server(vec![
-            json_step(200, serde_json::json!({"version": 2})),
-            json_step(200, serde_json::json!({"version": 2})),
-            json_step(200, serde_json::json!({"version": 3})),
-        ]);
-        assert_eq!(target.ensure_cloud_plane_version().unwrap(), 2);
-        assert!(matches!(target.ensure_session_retention_plane(),
-            Err(CloudError::Rejected(409, code)) if code == "plane_version_unsupported"));
-        assert_eq!(target.ensure_session_retention_plane().unwrap(), 3);
-        let seen = server.join().unwrap();
-        assert_eq!(seen.len(), 3);
-        assert!(seen
-            .iter()
-            .all(|(method, path, body)| method == "GET" && path == "/health" && body.is_empty()));
-    }
-
-    #[test]
-    fn retention_probe_never_infers_support_from_invalid_or_failed_health() {
-        for step in [
-            json_step(200, serde_json::json!({})),
-            json_step(200, serde_json::json!({"version": "3"})),
-            json_step(200, serde_json::json!({"version": 1})),
-            json_step(403, serde_json::json!({"version": 3})),
-        ] {
-            let (target, server) = scripted_server(vec![step]);
-            assert!(target.ensure_session_retention_plane().is_err());
-            assert_eq!(server.join().unwrap().len(), 1);
-        }
     }
 
     #[test]
