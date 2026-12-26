@@ -737,7 +737,11 @@ pub enum CaptureSkipCause {
     /// A folder that people fill, of which nothing new was captured, because not
     /// even its small files fit under the object limit.
     FolderOverBackupLimit,
+    /// Files in a folder that people fill for which this computer's disk had no
+    /// room. The rest of the folder was captured.
     FilesOverDiskSpace,
+    /// A folder that people fill, of which nothing new was captured, because
+    /// this computer's disk had no room for it.
     FolderOverDiskSpace,
 }
 

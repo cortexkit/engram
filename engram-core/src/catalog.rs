@@ -25,9 +25,10 @@
 //! entry its backup:
 //!
 //! - It is captured after everything else and only takes the room that is left
-//!   under the object limit and on this computer's disk. Small files come first, then the large ones from the
-//!   smallest to the largest. Files that don't fit are left out. If not even the
-//!   small files fit, nothing new is taken and the last copy stays if it fits.
+//!   under the object limit and on this computer's disk. Small files come first,
+//!   then the large ones from the smallest to the largest. Files that don't fit
+//!   are left out. If not even the small files fit, nothing new is taken and the
+//!   last copy stays if it fits.
 //! - Of files that a computer that ignores case can't tell apart, only the first
 //!   in byte order is backed up. In any other folder one such pair sets the
 //!   whole entry aside.
