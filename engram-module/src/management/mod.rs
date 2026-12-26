@@ -482,14 +482,14 @@ impl Drop for InFlightOp<'_> {
 /// panic while it was locked leaves it like that until the next start.
 pub(crate) async fn refuse_unknown_caller(
     writer: &mpsc::Sender<Frame>,
-    frame: &Frame,
+    header: &subc_protocol::EnvelopeHeader,
 ) -> Result<(), ModuleError> {
     send_route_error(
         writer,
-        frame.header.ver,
-        frame.header.channel,
-        frame.header.epoch,
-        frame.header.corr,
+        header.ver,
+        header.channel,
+        header.epoch,
+        header.corr,
         "internal_error",
         "Engram can't tell which program sent this, because of an earlier internal failure. \
          Nothing was done. Restart CortexKit and try again.",
@@ -549,7 +549,7 @@ pub(crate) async fn handle_management_request_from(
             let routes = state.management_routes.lock();
             let found = routes.map(|routes| routes.get(&channel).cloned());
             let Ok(found) = found.map_err(drop) else {
-                return refuse_unknown_caller(writer, &frame).await;
+                return refuse_unknown_caller(writer, &frame.header).await;
             };
             found
         }
@@ -584,7 +584,7 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => crate::backup_app::jobs::refuse(writer, &frame, error).await,
+            Err(error) => crate::backup_app::jobs::refuse(writer, &frame.header, error).await,
         };
     }
     let (forbidden, trusted_desktop, project_desktop, paired, peer, local_module) = {
@@ -731,10 +731,10 @@ pub(crate) async fn handle_management_request_from(
                 } else {
                     code
                 };
-                return jobs::refuse(writer, &frame, (code, reason).into()).await;
+                return jobs::refuse(writer, &frame.header, (code, reason).into()).await;
             }
             if backup_app_read || job || pause || method == backup_app::watch::WATCH {
-                return jobs::refuse(writer, &frame, (code, reason).into()).await;
+                return jobs::refuse(writer, &frame.header, (code, reason).into()).await;
             }
             return send_route_error(writer, ver, channel, epoch, corr, &code, &reason).await;
         }
@@ -744,7 +744,7 @@ pub(crate) async fn handle_management_request_from(
         let _in_flight = InFlightOp::track(state, corr, &request.method);
         return match project::handle(state, request.params).await {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error).await,
         };
     }
     if setup_op {
@@ -769,7 +769,7 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error).await,
         };
     }
     if method == BACKUP_OVERVIEW_OP {
@@ -792,7 +792,7 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error).await,
         };
     }
     if request.method == delete_restore_points::OPERATION {
@@ -801,7 +801,7 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error).await,
         };
     }
     if pause {
@@ -811,7 +811,7 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error).await,
         };
     }
     if request.method == jobs::WATCH {
@@ -821,7 +821,7 @@ pub(crate) async fn handle_management_request_from(
         let _in_flight = InFlightOp::track(state, corr, &request.method);
         return match jobs::handle(state, writer, &frame, &request.method, request.params).await {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error).await,
         };
     }
     if request.method == RECOVERY_MOVE_OP {

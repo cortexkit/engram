@@ -436,7 +436,7 @@ async fn sample(method: &str, answer: Answer) -> Value {
                 Vec::new(),
             )
             .unwrap();
-            crate::backup_app::jobs::refuse(&writer, &frame, error)
+            crate::backup_app::jobs::refuse(&writer, &frame.header, error)
                 .await
                 .unwrap();
         }
