@@ -292,18 +292,25 @@ fn pieced_small_limit_keeps_all_entries_with_consistent_inventory() {
         .all(|value| payload_ids.contains(&value.object_id)));
     // Rebuild the reuse truth from the published head, including pack members,
     // rather than trusting only the persisted whole-object cache.
-    let DedupRebuildOutcome::Resolved { map: rebuilt, .. } = state
-        .rebuild_dedup_map_from_published(
+    let rebuild = |persist| {
+        let DedupRebuildOutcome::Resolved { map, .. } = state.rebuild_dedup_map_from_published(
             store,
             state.keystore.as_ref().unwrap(),
             &ks,
             &row,
             None,
-            false,
-        )
-    else {
-        panic!("published module head must rebuild");
+            persist,
+        ) else {
+            panic!("published module head must rebuild");
+        };
+        map
     };
+    let rebuilt = rebuild(false);
+    assert!(!rebuilt.members.is_empty(), "these files are in packs");
+    // The rebuild after an upload only saves the map, and packs aren't in it.
+    let saved = rebuild(true);
+    assert!(saved.members.is_empty());
+    assert_eq!(saved.rows, rebuilt.rows);
     assert!(rebuilt
         .members
         .keys()
