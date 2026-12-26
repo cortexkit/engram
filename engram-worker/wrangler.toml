@@ -95,6 +95,8 @@ ENGRAM_CREDIT = "0"
 # fixture endpoint instead, which keeps the source single and visible in
 # this file rather than hidden in secret storage.
 ACCOUNT_JWKS_URL = "https://account.cortexkit.io/.well-known/jwks.json"
+# To begin a backup, an account needs the attestation of its vault. Only "0" turns that
+# off, and only tests set it.
 ENGRAM_ENFORCE_ATTESTATION = "1"
 # The four product meters (stored, uploaded and restored bytes, restore
 # count). They turn on only after the account ledger registers those

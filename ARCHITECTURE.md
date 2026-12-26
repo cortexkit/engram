@@ -732,7 +732,7 @@ route and no implemented server reconstruction from R2 mirrors. See
 
 - **Genesis.** `POST /a/:id/lifecycle` `genesis_create` carries a device-signed
   genesis record. The ordinary account-JWT path also requires the `engram-enable`
-  attestation from a fresh sign-in when `ENGRAM_ENFORCE_ATTESTATION=1`. With the attestation alone, the Worker
+  attestation from a fresh sign-in, unless `ENGRAM_ENFORCE_ATTESTATION` is exactly `0`, which only tests set. With the attestation alone, the Worker
   always checks the URL account, genesis hash and wrapper locator against the
   permission. The initial storage ceiling must be 1–50 GB (decimal bytes).
   Retrying the identical record acknowledges the original commit without

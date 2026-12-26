@@ -73,6 +73,10 @@ async function main() {
   if (fs.existsSync(path.join(persistence, "attestation-enforced"))) {
     worker.bindings.ENGRAM_ENFORCE_ATTESTATION = "1";
   }
+  // A release that lost the setting.
+  if (fs.existsSync(path.join(persistence, "attestation-setting-missing"))) {
+    delete worker.bindings.ENGRAM_ENFORCE_ATTESTATION;
+  }
   const stub = resolveWorker(stubConfig);
   stub.name = "cortexkit-account";
   if (fs.existsSync(path.join(persistence, "usage-ingest-without-backup-started"))) {
