@@ -186,10 +186,14 @@ previous generation's copies forward, health degrades with a
 whose data is there but can't be read is isolated the same way
 (`staging_faults.rs`, `capture/set_aside.rs`): only faults of the source are set
 aside, while a fault of staging, the store or the object cap still fails the
-generation. An entry carried forward keeps the time at which its data was read
-(`capture_stamp` in the signed root). `CarriedTimes` in `capture/manifest.rs`
-takes it from the signed root of the backup the entry comes from, or that
-backup's capture time in the ledger if the root can't be read. The staging journal doesn't
+generation. What is carried forward comes from the staging journal of the
+backup the capture builds on. If that is an uploaded backup whose journal is
+missing or damaged, `capture/published_base.rs` rebuilds it from the signed
+manifest in the cloud and the page maps it names. An entry carried forward keeps
+the time at which its data was read (`capture_stamp` in the signed root).
+`CarriedTimes` in `capture/manifest.rs` takes it from the signed root of the
+backup the entry comes from, or that backup's capture time in the ledger if the
+root can't be read here or in the cloud. The staging journal doesn't
 store these times, because a program put back by an undone update refuses a
 journal with a field it doesn't know. A declared
 portable source that has never been captured and is still absent shows only in
@@ -910,8 +914,9 @@ route and no implemented server reconstruction from R2 mirrors. See
   holds the account, the device and the whole ledger row of the newest published
   generation, and no secrets. It is written when the cloud confirmed the
   publication, before the ledger says so. Boot recovery reads it before it
-  reclaims unindexed staging, because the journal of that generation is needed to
-  carry entries forward. If account and device are the enrolled ones and the
+  reclaims unindexed staging, which would delete the journal of that generation.
+  An older program that runs in between does delete it, and entries to carry
+  forward then come from the cloud. If account and device are the enrolled ones and the
   ledger's newest published number is lower, one transaction retires the waiting
   generations up to that number and inserts the row as published. If this very
   generation waits, it stays, and the next publication finds it in the cloud. No

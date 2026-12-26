@@ -82,6 +82,15 @@ impl Computer {
         }
     }
 
+    /// An older program starts on the database that was put back. It ignores the
+    /// file `newest-backup.json`, and deletes every staging folder that its database
+    /// doesn't know.
+    fn run_an_older_program(&self) {
+        assert!(self.running.is_none());
+        let (_, state) = ceremony_test_state_at(self.data_dir());
+        state.reclaim_unindexed_staging();
+    }
+
     fn write_alpha(&self, text: &str) {
         std::fs::write(self.home.join("alpha/tree/later.txt"), text).unwrap();
     }
@@ -190,6 +199,98 @@ fn a_replaced_database_goes_on_from_the_newest_uploaded_backup() {
         .map(|number| (true, number))
         .collect::<BTreeSet<_>>();
     assert_eq!(listed, own);
+}
+
+/// Then the staging folder of the newest backup is gone for good, and with it the
+/// list of what a later backup can take over from it.
+#[test]
+fn a_backup_takes_over_from_an_uploaded_one_whose_folder_an_older_program_deleted() {
+    let _guards = serial();
+    let Some(mut computer) = Computer::new(0xd9) else {
+        return;
+    };
+    for name in ["one.txt", "two.txt"] {
+        std::fs::write(computer.home.join("notes/tree").join(name), name).unwrap();
+    }
+    let database = write_fleet_sparse_page_db_module(&computer.home, "spending", 60, 60);
+    computer.back_up();
+    computer.stop();
+    let earlier = computer.database();
+    computer.start();
+    database
+        .execute("UPDATE t SET v = zeroblob(3000) WHERE id = 7", [])
+        .unwrap();
+    computer.write_alpha("second");
+    let newest = computer.back_up();
+    let run = json!({"generation": newest.device_seq});
+    let recorded = run_journal(computer.state(), &run);
+    let read_at = read_times(computer.state(), Some(newest.device_seq));
+    let folder = staging_dir_of(computer.state(), &newest);
+
+    computer.stop();
+    computer.replace_database(&earlier);
+    computer.run_an_older_program();
+    assert!(!folder.exists());
+    std::fs::remove_dir_all(computer.data_dir().join(PAGE_MAP_CACHE_DIR)).unwrap();
+    computer.start();
+    // From now on, only an earlier copy can stand for these modules.
+    for module in ["notes", "spending"] {
+        write_fleet_descriptor(&computer.home, module, "{");
+    }
+    computer.write_alpha("third");
+    let next = computer.back_up();
+
+    assert_eq!(next.device_seq, newest.device_seq + 1);
+    let sorted = |mut items: Vec<engram_core::staging::StagedItem>| {
+        for item in &mut items {
+            item.closure_only.sort_by_key(|object| object.object_id);
+        }
+        items
+    };
+    let run = json!({"generation": next.device_seq});
+    let taken_over = run_journal(computer.state(), &run);
+    let times = read_times(computer.state(), Some(next.device_seq));
+    let objects =
+        |row: &GenerationRow, entry: &str| row.generation_closure_entries.as_ref().unwrap()[entry];
+    for entry in ["notes/tree", "spending/store"] {
+        assert_eq!(
+            sorted(taken_over.entries[entry].clone()),
+            sorted(carried_items(&recorded.entries[entry], newest.key_epoch)),
+            "{entry} as the journal had it"
+        );
+        assert_eq!(times[entry], read_at[entry], "{entry}");
+        assert_eq!(objects(&next, entry), objects(&newest, entry), "{entry}");
+    }
+    assert!(
+        taken_over.entries["notes/tree"]
+            .iter()
+            .any(|item| item.chunks.iter().any(|object| object.slice.is_some())),
+        "small files lie in a pack"
+    );
+
+    let target = computer.home.join("restored");
+    let restore = json!({
+        "generation": next.device_seq,
+        "paths": ["notes/tree", "spending/store"],
+        "targetRoot": target,
+    });
+    computer
+        .state()
+        .restore_run(&computer.with(restore))
+        .unwrap();
+    assert_eq!(
+        std::fs::read(target.join("notes_tree/two.txt")).unwrap(),
+        b"two.txt"
+    );
+    let changed: i64 = rusqlite::Connection::open(target.join("spending_store/store.db"))
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM t WHERE v = zeroblob(3000)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
 }
 
 /// The copy of a disk has the note, too. It names nothing that the other

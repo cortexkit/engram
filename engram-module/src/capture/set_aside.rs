@@ -114,7 +114,7 @@ pub(crate) struct SetAside<'a> {
     state: &'a EngramState,
     store: &'a engram_store::EngramStore,
     ks: &'a keystore::Keystore,
-    published: Option<&'a engram_store::GenerationRow>,
+    published: &'a PublishedBase<'a>,
     /// Off for a capture that names one module: it asked for exactly that one.
     allowed: bool,
     settings_exclusions: SettingsExclusions,
@@ -131,7 +131,7 @@ impl<'a> SetAside<'a> {
         state: &'a EngramState,
         store: &'a engram_store::EngramStore,
         ks: &'a keystore::Keystore,
-        published: Option<&'a engram_store::GenerationRow>,
+        published: &'a PublishedBase<'a>,
         allowed: bool,
     ) -> Self {
         Self {

@@ -72,19 +72,7 @@ fn authenticate_generation_manifest(
     wire: &[u8],
     chain_wires: &dyn Fn() -> Result<Option<Vec<Vec<u8>>>, String>,
 ) -> Result<engram_core::commit::AuthenticatedManifest, String> {
-    let bmk = ks
-        .bmk_for_epoch(row.key_epoch)
-        .ok_or_else(|| format!("generation {} key epoch is unavailable", row.device_seq))?;
-    let context = engram_core::envelope::ObjectContext {
-        account_id: ks.account_id,
-        keyset_id: ks.keyset_id,
-        object_id: row.manifest_object_id,
-        object_type: engram_core::envelope::ObjectType::Manifest,
-        key_epoch: row.key_epoch,
-        encoding: engram_core::envelope::Encoding::Zstd,
-    };
-    let plaintext = engram_core::envelope::open(&bmk, &context, wire)
-        .map_err(|error| format!("opening manifest envelope: {error:?}"))?;
+    let plaintext = open_generation_manifest(row, ks, wire)?;
     let verifier = VerifierCell::new();
     let authenticated = verify_root_with_available_chain(
         row.manifest_object_id,
@@ -101,6 +89,27 @@ fn authenticate_generation_manifest(
     )
     .map_err(|(code, detail)| format!("verifying manifest [{code}]: {detail}"))?;
     Ok(authenticated)
+}
+
+/// Decrypt a backup's manifest, without checking who signed it.
+pub(crate) fn open_generation_manifest(
+    row: &engram_store::GenerationRow,
+    ks: &keystore::Keystore,
+    wire: &[u8],
+) -> Result<Vec<u8>, String> {
+    let bmk = ks
+        .bmk_for_epoch(row.key_epoch)
+        .ok_or_else(|| format!("generation {} key epoch is unavailable", row.device_seq))?;
+    let context = engram_core::envelope::ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id: row.manifest_object_id,
+        object_type: engram_core::envelope::ObjectType::Manifest,
+        key_epoch: row.key_epoch,
+        encoding: engram_core::envelope::Encoding::Zstd,
+    };
+    engram_core::envelope::open(&bmk, &context, wire)
+        .map_err(|error| format!("opening manifest envelope: {error:?}"))
 }
 
 pub(crate) fn local_generation_manifest_entries(
@@ -254,8 +263,8 @@ impl CarriedModules {
 }
 
 /// The generation a capture carries entries forward from: its device
-/// sequence number, the key epoch its objects were sealed under, and its
-/// staged journal.
+/// sequence number, the key epoch its staged objects were sealed under, and
+/// its journal.
 pub(crate) struct CarryBase {
     pub(crate) generation: u64,
     pub(crate) key_epoch: u32,
@@ -266,8 +275,7 @@ pub(crate) struct CarryBase {
 /// was read. The new backup would otherwise claim to have read it itself, and on
 /// another computer nobody could see that such an entry is older than the rest.
 pub(crate) struct CarriedTimes<'a> {
-    kf: Option<&'a keystore::KeystoreFile>,
-    ks: &'a keystore::Keystore,
+    published: &'a PublishedBase<'a>,
     /// The backup that every such entry of this capture comes from.
     base: Option<engram_store::GenerationRow>,
     /// The times in that backup's signed root, read when the first is needed.
@@ -278,15 +286,13 @@ pub(crate) struct CarriedTimes<'a> {
 
 impl<'a> CarriedTimes<'a> {
     pub(crate) fn new(
-        state: &'a EngramState,
         store: &engram_store::EngramStore,
-        ks: &'a keystore::Keystore,
-        published: Option<&engram_store::GenerationRow>,
+        ks: &keystore::Keystore,
+        published: &'a PublishedBase<'a>,
         logged: &'a std::cell::Cell<bool>,
     ) -> Result<Self, (String, String)> {
         Ok(Self {
-            kf: state.keystore.as_ref(),
-            ks,
+            published,
             base: carry_base_row(store, ks, published)?,
             read: Default::default(),
             logged,
@@ -300,9 +306,9 @@ impl<'a> CarriedTimes<'a> {
     pub(crate) fn of(&self, entry_id: &str) -> Option<u64> {
         let base = self.base.as_ref()?;
         let times = self.read.get_or_init(|| {
-            self.kf
-                .ok_or_else(|| "keystore is unavailable".to_string())
-                .and_then(|kf| staged_read_times(base, kf, self.ks))
+            self.published
+                .root(base)
+                .map(|root| root.read_times())
                 .unwrap_or_else(|error| {
                     if !self.logged.replace(true) {
                         tracing::warn!(
@@ -326,26 +332,13 @@ impl<'a> CarriedTimes<'a> {
     }
 }
 
-/// When the data of each entry of a backup was read, from the signed root in its
-/// staging folder.
-fn staged_read_times(
-    row: &engram_store::GenerationRow,
-    kf: &keystore::KeystoreFile,
-    ks: &keystore::Keystore,
-) -> Result<std::collections::BTreeMap<String, u64>, String> {
-    let path = kf.data_dir().join("staging").join(hex16(&row.pub_id));
-    let wire = std::fs::read(path.join(hex16(&row.manifest_object_id)))
-        .map_err(|error| format!("reading the local manifest: {error}"))?;
-    Ok(authenticate_generation_manifest(row, ks, &wire, &|| Ok(None))?.read_times())
-}
-
 /// The backup that a capture takes entries over from (see `carry_base_journal`).
 fn carry_base_row(
     store: &engram_store::EngramStore,
     ks: &keystore::Keystore,
-    published: Option<&engram_store::GenerationRow>,
+    published: &PublishedBase<'_>,
 ) -> Result<Option<engram_store::GenerationRow>, (String, String)> {
-    match published {
+    match published.row {
         Some(row) => Ok(Some(row.clone())),
         None if ks.builds_on_staging() => store.generation(None).map_err(|error| {
             (
@@ -730,7 +723,8 @@ impl EngramState {
     /// objects of an unpublished generation exist only in its own staging
     /// directory, which a later publication would not upload.
     ///
-    /// A base generation whose journal cannot be read refuses the capture.
+    /// If the journal of an uploaded base is gone, its entries come from the
+    /// cloud. A base generation that cannot be read at all refuses the capture.
     /// Proceeding would publish a generation without the module's data, and
     /// retention would then age out the generations that still hold it while
     /// every surface reported the module as carried.
@@ -738,7 +732,7 @@ impl EngramState {
         &self,
         store: &engram_store::EngramStore,
         ks: &keystore::Keystore,
-        published: Option<&engram_store::GenerationRow>,
+        published: &PublishedBase<'_>,
         rejected: &[(String, String)],
         absent: &[AbsentPortableSource],
     ) -> Result<CarriedModules, (String, String)> {
@@ -781,7 +775,7 @@ impl EngramState {
         &self,
         store: &engram_store::EngramStore,
         ks: &keystore::Keystore,
-        published: Option<&engram_store::GenerationRow>,
+        published: &PublishedBase<'_>,
         roots: &[PathBuf],
     ) -> Result<CarriedModules, (String, String)> {
         let Some(base) =
@@ -821,24 +815,30 @@ impl EngramState {
     /// published head, the same one every other reuse source uses, so carried
     /// entries can only come from a generation retention still protects. See
     /// `carry_forward_rejected_modules` for the local-only fallback and why
-    /// an unreadable journal refuses the capture. `not_captured` names the
+    /// an unreadable base refuses the capture. `not_captured` names the
     /// modules or entries being carried, for that refusal's message.
     pub(crate) fn carry_base_journal(
         &self,
         store: &engram_store::EngramStore,
         ks: &keystore::Keystore,
-        published: Option<&engram_store::GenerationRow>,
+        published: &PublishedBase<'_>,
         not_captured: &[&str],
     ) -> Result<Option<CarryBase>, (String, String)> {
         let Some(base) = carry_base_row(store, ks, published)? else {
             return Ok(None);
         };
-        let (mut journal, _) = self.resume_generation_journal(&base, ks).map_err(|error| {
+        let journal = match self.resume_generation_journal(&base, ks) {
+            Ok((journal, _)) => Ok(journal),
+            Err(staged) if published.row.is_some() => published
+                .journal(&base)
+                .map_err(|uploaded| format!("{staged}; {uploaded}")),
+            Err(staged) => Err(staged),
+        };
+        let mut journal = journal.map_err(|error| {
             (
                 "carry_forward_unavailable".to_string(),
                 format!(
-                    "modules or entries {} are not being captured and generation {}'s staged \
-                     journal, \
+                    "modules or entries {} are not being captured and generation {}, \
                      which holds their last good entries, cannot be read: {error}",
                     not_captured.join(", "),
                     base.device_seq

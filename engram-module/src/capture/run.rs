@@ -466,6 +466,14 @@ impl EngramState {
         } else {
             store.newest_published_generation().map_err(store_error)?
         };
+        let cloud_factory = || capture_cloud(&ks).cloned();
+        let published_base = PublishedBase::new(
+            kf,
+            &ks,
+            published_head.as_ref(),
+            &cloud_factory,
+            &capture_verifier,
+        );
         // Capture set: explicit {descriptorPath, sourceRoot} params
         // (single-module mode, tests and targeted runs), or — absent
         // both — discover catalogs by walking the CortexKit daemon's module
@@ -708,7 +716,7 @@ impl EngramState {
             let carried = self.carry_forward_other_projects(
                 store,
                 &ks,
-                published_head.as_ref(),
+                &published_base,
                 &repo_discovery.roots,
             )?;
             repo_budget.protected_entries = carried
@@ -724,7 +732,7 @@ impl EngramState {
             self.carry_forward_rejected_modules(
                 store,
                 &ks,
-                published_head.as_ref(),
+                &published_base,
                 &invalid_descriptors,
                 &absent_sources,
             )?
@@ -747,7 +755,7 @@ impl EngramState {
                 .map(|(id, _)| id.as_str())
                 .collect::<Vec<_>>();
             if !ids.is_empty() {
-                match self.carry_base_journal(store, &ks, published_head.as_ref(), &ids) {
+                match self.carry_base_journal(store, &ks, &published_base, &ids) {
                     Ok(Some(base)) => {
                         for id in ids {
                             if let Some(items) = base.journal.entries.get(id) {
@@ -778,7 +786,7 @@ impl EngramState {
             .find(|skip| skip.entry_id == "repo")
         {
             super::set_aside::keep_projects_without_a_list(
-                self.carry_base_journal(store, &ks, published_head.as_ref(), &["repo"]),
+                self.carry_base_journal(store, &ks, &published_base, &["repo"]),
                 outage,
                 &repo_budget.skipped,
                 &mut carried,
@@ -1020,7 +1028,7 @@ impl EngramState {
                 .any(|entry| entry.entry_id.starts_with("repo/"));
         let mut previous_page_db = std::collections::BTreeMap::new();
         if wants_previous_statuses || wants_carry_sizes {
-            match self.carry_base_journal(store, &ks, published_head.as_ref(), &[]) {
+            match self.carry_base_journal(store, &ks, &published_base, &[]) {
                 Ok(Some(base)) => {
                     previous_page_db = base.journal.page_db.clone();
                     // Database pages are reused from the page list, not from
@@ -1080,7 +1088,7 @@ impl EngramState {
         // exactly. An explicit single-descriptor run refuses instead.
         use engram_core::staging::SourceFaults as _;
         let mut set_aside =
-            super::set_aside::SetAside::new(self, store, &ks, published_head.as_ref(), fleet_mode)
+            super::set_aside::SetAside::new(self, store, &ks, &published_base, fleet_mode)
                 .without(settings_exclusions.clone());
         let mut budget_needs = std::collections::BTreeMap::new();
         for (module_id, plan, source_root) in &mut capture_set {
@@ -1208,13 +1216,8 @@ impl EngramState {
         // A rejected module's last good entries join the journal before any
         // capture pass, so the closure budget and the closure gate below count
         // their objects exactly as publication will declare them.
-        let carried_times = CarriedTimes::new(
-            self,
-            store,
-            &ks,
-            published_head.as_ref(),
-            &run.carried_times_estimated,
-        )?;
+        let carried_times =
+            CarriedTimes::new(store, &ks, &published_base, &run.carried_times_estimated)?;
         for (entry_id, (_, items)) in &carried.entries {
             journal.entries.insert(entry_id.clone(), items.clone());
             carried_times.note(&mut journal, entry_id);
@@ -1235,7 +1238,6 @@ impl EngramState {
             "keystore_corrupt".to_string(),
             "epoch-zero BMK required for the page-map cache".to_string(),
         ))?;
-        let head_map_cloud = || capture_cloud(&ks).cloned();
         let mut published_head_maps = None;
         let mut no_published_head = engram_core::staging::NoPublishedHead;
         let head_maps: &mut dyn engram_core::staging::PageDbHeadMaps = match &publication_head {
@@ -1252,7 +1254,7 @@ impl EngramState {
                         keystore: &ks,
                         staging_root: kf.data_dir().join("staging").into(),
                         preferred_dir: head_staging_dir,
-                        cloud_factory: &head_map_cloud,
+                        cloud_factory: &cloud_factory,
                         cloud: std::cell::OnceCell::new(),
                         used_cloud: std::cell::Cell::new(false),
                     },
@@ -1460,8 +1462,7 @@ impl EngramState {
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>();
-            let base =
-                self.carry_base_journal(store, &ks, published_head.as_ref(), &not_captured)?;
+            let base = self.carry_base_journal(store, &ks, &published_base, &not_captured)?;
             for entry_id in &refused_exclusions {
                 let carried = match &base {
                     Some(CarryBase {
@@ -1489,7 +1490,7 @@ impl EngramState {
             }
         }
         super::set_aside::keep_unreadable_files(&mut journal, &settings_exclusions, |entries| {
-            self.carry_base_journal(store, &ks, published_head.as_ref(), entries)
+            self.carry_base_journal(store, &ks, &published_base, entries)
         });
         // Only a completed fleet walk is a measurement. A partial journal would
         // understate an attempt that failed after writing an unreturned module.
@@ -1648,7 +1649,7 @@ impl EngramState {
                 }
             }
             if !carry_ids.is_empty() {
-                match self.carry_base_journal(store, &ks, published_head.as_ref(), &carry_ids) {
+                match self.carry_base_journal(store, &ks, &published_base, &carry_ids) {
                     Ok(Some(base)) => {
                         for entry_id in carry_ids {
                             if let Some(items) = base.journal.entries.get(entry_id) {
@@ -1817,7 +1818,7 @@ impl EngramState {
                     payload_ids,
                 })
             },
-            |ids| match self.carry_base_journal(store, &ks, published_head.as_ref(), ids) {
+            |ids| match self.carry_base_journal(store, &ks, &published_base, ids) {
                 Ok(Some(base)) => base
                     .journal
                     .entries
