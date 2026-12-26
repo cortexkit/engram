@@ -239,6 +239,16 @@ async fn two_computers(url: &str, jwt: &str) {
     original.daemon.set_enabled(true).await;
     original.app = original.daemon.desktop().await;
     let mut copy = Twin::new(copy).await;
+    // The original was not enrolled at its first start. Its first scheduled
+    // recovery check can therefore finish only after this restart. Snapshot
+    // the setup after that write, not while the person declines the join.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !original.setup().0["completed_recovery_check"]["at_ms"].is_u64() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the original completed its recovery check after restarting");
     let (shared, shared_setup) = (original.device(), original.setup());
     assert_eq!(copy.device(), shared);
     copy.overview_until(|view| view["state"] == "up_to_date")
