@@ -206,6 +206,15 @@ impl Decision {
     fn leaves_the_incoming(&self) -> bool {
         matches!(self, Self::Unchanged | Self::New | Self::Update)
     }
+
+    /// The list that names a file which was put in its place.
+    fn list(&self) -> &'static str {
+        if *self == Self::New {
+            "newFiles"
+        } else {
+            "updated"
+        }
+    }
 }
 
 /// The files that this bring puts here, and what earlier ones left.
@@ -243,6 +252,21 @@ impl Incoming<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// The logs beside `file` that have to be put in their place together with it.
+    fn logs_to_install(
+        &self,
+        dir: Option<&target::Directory>,
+        file: &str,
+    ) -> io::Result<Vec<(String, Decision)>> {
+        let mut logs = Vec::new();
+        for log in logs_of(file) {
+            if let Some(decision @ (Decision::New | Decision::Update)) = self.alone(dir, &log)? {
+                logs.push((log, decision));
+            }
+        }
+        Ok(logs)
     }
 
     /// Whether the file at `path` can be put in its place without mixing the
@@ -598,6 +622,19 @@ fn already_recorded(
         && (now.computer != Some(record.computer) || now.source_path.as_ref() == Some(&record.path))
 }
 
+fn record_file(
+    store: &EngramStore,
+    record: &ProjectFileSource,
+    path: &str,
+    baseline: &FileBaseline,
+) -> Result<(), Error> {
+    #[cfg(test)]
+    RECORDED.set(RECORDED.get() + 1);
+    store
+        .record_project_file(record, path, baseline)
+        .map_err(crate::store_error)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     root: &Root,
@@ -640,6 +677,8 @@ pub(super) fn run(
     }
     let label = source_label(record);
     let mut reader = FileItemReader::default();
+    // The logs that are already in place, because their database came before them.
+    let mut installed_logs = BTreeMap::new();
     for (path, item) in &files {
         if report.page_is_done() {
             break;
@@ -649,6 +688,10 @@ pub(super) fn run(
         }
         if !can_arrive(path, item) {
             report.push("skipped", path, None);
+            continue;
+        }
+        if let Some(list) = installed_logs.remove(path) {
+            report.push(list, path, None);
             continue;
         }
         if report.page.as_ref().is_some_and(|page| {
@@ -702,6 +745,7 @@ pub(super) fn run(
             name,
         };
 
+        let mut logs = Vec::new();
         let (list, copy) = match decision {
             Decision::Unchanged => ("unchanged", None),
             Decision::Keep => ("keptLocal", None),
@@ -742,6 +786,7 @@ pub(super) fn run(
                     item,
                     &mut reader,
                     source,
+                    &mut logs,
                 )
                 .map_err(at_file)?
             }
@@ -758,14 +803,17 @@ pub(super) fn run(
             }
             let machine = machines.get(&record.computer);
             if !already_recorded(stored.as_ref(), &baseline, record, machine) {
-                #[cfg(test)]
-                RECORDED.set(RECORDED.get() + 1);
-                store
-                    .record_project_file(record, path, &baseline)
-                    .map_err(crate::store_error)?;
+                record_file(store, record, path, &baseline)?;
             }
         }
         baselines.insert(path.clone(), baseline);
+        for (log, decision) in logs {
+            let baseline = baselines.entry(log.clone()).or_default();
+            baseline.digest = Some(files[&log].digest);
+            baseline.computer = Some(record.computer);
+            record_file(store, record, &log, baseline)?;
+            installed_logs.insert(log, decision.list());
+        }
         report.push(list, path, copy.as_deref());
     }
     for (path, baseline) in baselines {
@@ -782,6 +830,8 @@ pub(super) fn run(
     Ok(())
 }
 
+/// Put the incoming file in its place, or beside the local one. The logs that were
+/// put in place with it are added to `installed_logs`.
 #[allow(clippy::too_many_arguments)]
 fn install(
     root: &Root,
@@ -792,10 +842,24 @@ fn install(
     item: &Item,
     reader: &mut FileItemReader,
     source: &dyn ChunkSource,
+    installed_logs: &mut Vec<(String, Decision)>,
 ) -> Result<(&'static str, Option<String>), Error> {
     let mut temp = if decision != Decision::Conflict {
         let (temp, file) = Temp::create(dir).map_err(io_error)?;
         verified_copy(reader, source, item, file, dir, conflict.name)?;
+        // A new database must not wait beside its old log for a download, which can
+        // take long or fail. So its logs are here before any of them is replaced.
+        let brought = conflict.brought;
+        let logs = brought
+            .logs_to_install(Some(dir), conflict.path)
+            .map_err(io_error)?;
+        let mut log_temps = Vec::new();
+        for (log, _) in &logs {
+            let name = target::split(log).1;
+            let (temp, file) = Temp::create(dir).map_err(io_error)?;
+            verified_copy(reader, source, &brought.files[log], file, dir, name)?;
+            log_temps.push((name, temp));
+        }
         #[cfg(test)]
         BEFORE_INSTALL.with(|slot| {
             if let Some(hook) = slot.borrow_mut().take() {
@@ -810,21 +874,21 @@ fn install(
         }
         // The file can have been edited or opened during the download.
         if dir.read(conflict.name).map_err(io_error)? == current
-            && conflict
-                .brought
+            && brought
                 .fits_its_neighbours(Some(dir), conflict.path)
                 .map_err(io_error)?
+            && brought
+                .logs_to_install(Some(dir), conflict.path)
+                .map_err(io_error)?
+                == logs
         {
             temp.install(conflict.name).map_err(io_error)?;
+            for (name, temp) in log_temps {
+                temp.install(name).map_err(io_error)?;
+            }
             after_rename()?;
-            return Ok((
-                if decision == Decision::New {
-                    "newFiles"
-                } else {
-                    "updated"
-                },
-                None,
-            ));
+            *installed_logs = logs;
+            return Ok((decision.list(), None));
         }
         Some(temp)
     } else {
@@ -1617,6 +1681,49 @@ mod tests {
         assert_eq!(report["conflictsCount"], 2, "{report}");
         assert_eq!(f.get("x.db"), "v2");
         assert_eq!(f.get("x.db-wal"), "changes made here");
+    }
+
+    /// While a log is downloaded, the connection can break off, and the person can
+    /// open the database after that.
+    #[test]
+    fn project_files_replaces_a_database_only_once_its_log_is_here_too() {
+        let f = Fixture::new();
+        f.bring(&[("x.db", "v1"), ("x.db-more", "a"), ("x.db-wal", "log 1")]);
+        let content = || (f.get("x.db"), f.get("x.db-wal"));
+        let second = [("x.db", "v2"), ("x.db-more", "b"), ("x.db-wal", "log 2")];
+        f.merge(&second, true, Some("log 2"), json!({}))
+            .unwrap_err();
+        assert_eq!(content(), ("v1".into(), "log 1".into()));
+        assert_eq!(fs::read_dir(&f.target).unwrap().count(), 3, "no leftovers");
+
+        // The log comes right after its database, not after the file between them.
+        f.merge(&second, true, Some("b"), json!({})).unwrap_err();
+        assert_eq!(content(), ("v2".into(), "log 2".into()));
+
+        // Both were recorded, so newer versions replace them.
+        let report = f.bring(&[("x.db", "v3"), ("x.db-more", "b"), ("x.db-wal", "log 3")]);
+        assert_eq!(
+            report["updated"],
+            json!(["x.db", "x.db-more", "x.db-wal"]),
+            "{report}"
+        );
+        assert_eq!(content(), ("v3".into(), "log 3".into()));
+    }
+
+    #[test]
+    fn project_files_looks_at_the_log_that_it_replaces_again_before_install() {
+        let f = Fixture::new();
+        f.bring(&[("x.db", "v1"), ("x.db-wal", "log 1")]);
+        let log = f.target.join("x.db-wal");
+        BEFORE_INSTALL.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || fs::write(log, "late").unwrap()))
+        });
+        let report = f.bring(&[("x.db", "v2"), ("x.db-wal", "log 2")]);
+        assert_eq!(report["conflictsCount"], 2, "{report}");
+        assert_eq!(f.get("x.db"), "v1");
+        assert_eq!(f.get("x.db-wal"), "late");
+        assert_eq!(f.get("x.db.from-Other PC"), "v2");
+        assert_eq!(f.get("x.db-wal.from-Other PC"), "log 2");
     }
 
     /// The log of another computer's database would change the one here.

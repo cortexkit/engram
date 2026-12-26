@@ -1382,7 +1382,10 @@ names: SQLite keeps the log of the database `x.db` in `x.db-wal` or
 `x.db-journal`, and an old log would change a new database. So a file isn't
 replaced or added beside such a log that this bring doesn't replace as well, and
 a log isn't put beside a file that stays as it is. Both are conflicts, also for
-ordinary files with such names. `removedOnSource` lists only files
+ordinary files with such names. A database is replaced only once its logs are
+downloaded, too, and they then follow it at once. If this computer stops in between,
+the new database lies beside the old log until the next bring. No program should open
+it before that. `removedOnSource` lists only files
 last brought from this same computer. `skipped` lists links, and on Windows
 also files whose name or folder name Windows can't hold; the rest is brought.
 An existing copy is replaced only if an earlier bring recorded it, its bytes
