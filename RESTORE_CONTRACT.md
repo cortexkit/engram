@@ -25,7 +25,9 @@ that still waits to upload shares data with published ones. If such a
 waiting generation is restored by number, the cloud can't pin it, so the pin
 holds the published generation before it, whose data it reuses. If the cloud
 answers that this number belongs to a different backup, because another computer
-uses the same entry, the call is refused with `restore_point_conflict`. A caller
+uses the same entry, a call that has only the number is refused with
+`restore_point_conflict`. A call without a number, or with the `manifestId` of
+the waiting generation, can only mean that one and restores it. A caller
 that shows a list can send the `manifestId` of the chosen backup, so that a
 number that has gone to another backup since is refused with
 `restore_point_changed`.

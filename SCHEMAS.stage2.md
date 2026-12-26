@@ -1569,7 +1569,7 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `operator_declined`, `operator_presence_unavailable`, `operator_confirm_failed` | Confirmation was declined, presence could not be obtained, or confirmation failed. Pause/resume also report `detail.daemonCode` when confirmation refuses. |
 | `unknown_job` | Unknown, expired, wrong-account, or wrong-kind job id. |
 | `restore_point_changed` | The `manifestId` of a restore isn't the backup that has this number now. Nothing was written. Read the list again. |
-| `restore_point_conflict` | Restore of a backup by its number: one waits here for its upload, and the cloud has a different backup with that number, from another computer that uses the same entry. Nothing was written. |
+| `restore_point_conflict` | Restore of a backup by its number: one waits here for its upload, and the cloud has a different backup with that number, from another computer that uses the same entry. Nothing was written. Send the `manifestId` of the waiting one to restore that. The one in the cloud can be restored once this computer has an entry of its own, which deletes the waiting one. |
 | `restore_whole_entry_required` | Restore of a single file with an old database log beside it at the target. Nothing was written. Restore the whole entry instead, which also replaces or deletes the other files in its folder. |
 | `restored_database_damaged` | `restore.run` with `privateTarget` and without `allowDamaged`: a database was already damaged when it was backed up, or couldn't be checked. `detail.damaged` names it. Nothing was written. |
 | `restore_installing` | Restore cancellation is too late to interrupt installation. |

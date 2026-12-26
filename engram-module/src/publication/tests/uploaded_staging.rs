@@ -403,7 +403,7 @@ fn a_waiting_backup_is_not_restored_as_another_one_with_its_number() {
     let _guards = serial();
     let Some(f) = Fixture::new(0xeb) else { return };
     f.stage();
-    f.publish();
+    let first = f.publish();
     let copy = f.copied_computer();
     f.write_data(b"from the copied computer");
     let run = copy
@@ -430,16 +430,82 @@ fn a_waiting_backup_is_not_restored_as_another_one_with_its_number() {
     ] {
         let (code, detail) = copy.restore_run(&params).unwrap_err();
         assert_eq!(code, "restore_point_conflict", "{detail}");
+        assert!(detail.contains("is deleted then"), "{detail}");
         let (code, detail) = copy.preflight_restore_job(&params, &ks).unwrap_err();
         assert_eq!(code, "restore_point_conflict", "{detail}");
     }
     assert!(!target.exists());
+
+    // The manifest names the waiting backup for good, and that can be the only
+    // copy of its files. The cloud holds the backup that it reuses data from,
+    // not the one that has its number there.
+    let manifest = manifest_of(&copy, published.device_seq);
+    let waiting = request(json!({"manifestId": manifest, "targetRoot": f.path.join("waiting")}));
+    copy.preflight_restore_job(&waiting, &ks).unwrap();
+    f.proxy.take_requests();
+    copy.restore_run(&waiting).unwrap();
+    assert_eq!(held_numbers(&f), [first.device_seq]);
+    let mut restored = BTreeSet::new();
+    contents(&f.path.join("waiting"), &mut restored);
+    assert!(restored.contains(b"from the copied computer".as_slice()));
 
     // The other computer is not concerned.
     f.restore(&published, "original").unwrap();
     // Without the cloud there is only one backup of that number to choose from.
     f.go_offline();
     copy.restore_run(&request(json!({"dryRun": true}))).unwrap();
+}
+
+/// The ID that names the backup with this number on `computer`.
+fn manifest_of(computer: &EngramState, rank: u64) -> String {
+    let store = computer.store.as_ref().unwrap();
+    hex16(
+        &store
+            .generation(Some(rank))
+            .unwrap()
+            .unwrap()
+            .manifest_object_id,
+    )
+}
+
+/// The numbers of the backups that the cloud was asked to keep for a restore.
+fn held_numbers(f: &Fixture) -> Vec<u64> {
+    f.proxy
+        .take_requests()
+        .iter()
+        .filter_map(|request| request.json_body.as_ref())
+        .filter(|body| body["operation"] == "pin_set")
+        .map(|body| body["rank"].as_u64().unwrap())
+        .collect()
+}
+
+/// A call without a number means the newest backup of this computer, so it isn't
+/// ambiguous, whatever the cloud has under that backup's number.
+#[test]
+fn the_newest_backup_here_is_restored_although_the_cloud_has_another_with_its_number() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xed) else { return };
+    std::fs::create_dir_all(f.path.join("staging")).unwrap();
+    let copy = f.copied_computer();
+    f.write_data(b"from the copied computer");
+    let run = copy
+        .backup_run_management(&f.with(json!({"stageOnly": true})))
+        .unwrap();
+    f.write_data(b"from the original computer");
+    f.stage();
+    let published = f.publish();
+    assert_eq!(run["generation"], json!(published.device_seq));
+
+    let target = f.path.join("newest");
+    let newest = f.with(json!({"targetRoot": target}));
+    copy.preflight_restore_job(&newest, &copy.enrollment().unwrap())
+        .unwrap();
+    f.proxy.take_requests();
+    copy.restore_run(&newest).unwrap();
+    assert_eq!(held_numbers(&f), Vec::<u64>::new());
+    let mut restored = BTreeSet::new();
+    contents(&target, &mut restored);
+    assert!(restored.contains(b"from the copied computer".as_slice()));
 }
 
 /// A number can go to another backup after a list was shown, for example when

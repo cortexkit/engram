@@ -271,8 +271,15 @@ fn hold_cloud_data(
     device: [u8; 16],
     rank: u64,
     waiting: bool,
+    number_is_taken: bool,
 ) -> Result<Option<cloud::CloudRestorePin>, (String, String)> {
-    let mut ranks = vec![rank];
+    // Under a number that belongs to a different backup, the cloud would hold
+    // that one's data instead.
+    let mut ranks = if number_is_taken {
+        Vec::new()
+    } else {
+        vec![rank]
+    };
     if waiting {
         let uploaded = [
             store.publication_head_before(rank).map_err(store_error)?,
@@ -365,7 +372,7 @@ impl EngramState {
             Ok(generation_allows_offline(store, local.as_ref())?
                 || (own && rank.is_none() && local.is_none()))
         };
-        let manifest = identity::requested_manifest(params)?;
+        let choice = identity::Choice::of_restore(params)?;
         // Without the cloud's answer, only the backups here can be checked.
         let chain = self.generation_read_chain(ks, Some(&cloud), allow_offline)?;
         let Some(rank) = local.as_ref().map(|row| row.device_seq).or(rank) else {
@@ -373,11 +380,11 @@ impl EngramState {
         };
         if let Some(chain) = &chain {
             chain.check_requested(Some(&cloud), ks, device, rank, local.as_ref())?;
-            identity::check_waiting_number(&cloud, ks, local.as_ref(), false)?;
+            choice.number_is_taken(&cloud, ks, local.as_ref(), false)?;
         }
         let found = match &local {
             Some(row) => Some(row.manifest_object_id),
-            None if manifest.is_some() && chain.is_some() => {
+            None if choice.names_manifest() && chain.is_some() => {
                 cloud_generation_row(&cloud, ks, device, rank, false)?
                     .as_ref()
                     .map(generation_manifest_id)
@@ -386,9 +393,7 @@ impl EngramState {
             None => None,
         };
         // A backup that isn't there is refused when the restore looks for it.
-        found.map_or(Ok(()), |found| {
-            identity::check_requested_manifest(manifest, found, rank)
-        })
+        found.map_or(Ok(()), |found| choice.check_manifest(found, rank))
     }
 
     pub(crate) fn restore_run_inner(
@@ -437,7 +442,7 @@ impl EngramState {
         };
         let requested_paths = parse_restore_paths(params)?;
         let requested_entry = requested_entry(params)?;
-        let requested_manifest = identity::requested_manifest(params)?;
+        let choice = identity::Choice::of_restore(params)?;
         let seq = params["generation"].as_u64();
         let requested_device = requested_generation_device(params)?;
         // The local ledger holds only this device's generations (it has no
@@ -506,9 +511,10 @@ impl EngramState {
         if let (Some(chain), Some(row)) = (&read_chain, &local) {
             chain.check(device, row.device_seq, Some(row.manifest_object_id))?;
         }
-        if let Some(target) = &cloud {
-            identity::check_waiting_number(target, &ks, local.as_ref(), job.is_none())?;
-        }
+        let number_is_taken = match &cloud {
+            Some(target) => choice.number_is_taken(target, &ks, local.as_ref(), job.is_none())?,
+            None => false,
+        };
         let (
             manifest_object_id,
             expected_commit_hash,
@@ -614,11 +620,7 @@ impl EngramState {
                 }
             }
         };
-        identity::check_requested_manifest(
-            requested_manifest,
-            manifest_object_id,
-            generation_label,
-        )?;
+        choice.check_manifest(manifest_object_id, generation_label)?;
         let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
         if !staging_dir.exists() && cloud.is_none() {
             return Err((
@@ -639,6 +641,7 @@ impl EngramState {
                 local
                     .as_ref()
                     .is_some_and(|generation| !generation.published),
+                number_is_taken,
             )?,
             None => None,
         };
