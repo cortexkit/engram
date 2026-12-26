@@ -58,6 +58,33 @@ pub(super) fn retire_generation(
     Ok(())
 }
 
+/// The outcome of a backup that was refused because the newest uploaded one under
+/// this computer's entry is one that it didn't make. Another computer uses the
+/// entry, too, after a copied disk.
+///
+/// Later runs keep this outcome (`record_capture_attempt_with_cost`), because a
+/// backup that is only made here, or that can't reach the cloud, says nothing
+/// about it. `EngramStore::end_copied_state` ends it.
+pub const COPIED_COMPUTER_CODE: &str = "cloud_equivocation_detected";
+
+/// Forget the refusals with `COPIED_COMPUTER_CODE`, of a capture and of an upload.
+/// They no longer count as failed tries, either, so the schedule goes on.
+pub(super) fn end_copied_state(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE capture_attempt_latch SET outcome_code=NULL, detail=NULL,
+             consecutive_failures=0, streak_started_at=NULL, measured_attempts=0,
+             streak_bytes_read=NULL, streak_bytes_written=NULL, attempt_environment=NULL,
+             failure_phase=NULL, recovered_at=unixepoch(), recovery_reason='newest_backup_known'
+          WHERE id=1 AND outcome_code IN (?1, 'publish_'||?1)",
+        [COPIED_COMPUTER_CODE],
+    )?;
+    conn.execute(
+        "DELETE FROM last_publish_failure WHERE code='publish_'||?1",
+        [COPIED_COMPUTER_CODE],
+    )?;
+    Ok(())
+}
+
 fn json<T: serde::Serialize>(value: &Option<T>) -> Result<Option<Vec<u8>>, EngramStoreError> {
     value
         .as_ref()
@@ -67,6 +94,12 @@ fn json<T: serde::Serialize>(value: &Option<T>) -> Result<Option<Vec<u8>>, Engra
 }
 
 impl EngramStore {
+    /// The newest uploaded backup under this computer's entry is one that this
+    /// database knows.
+    pub fn end_copied_state(&self) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(end_copied_state)
+    }
+
     /// Add an uploaded backup that this database doesn't know, so that the next
     /// one builds on it and gets a number above it. `published_at` is in Unix
     /// seconds. The caller vouches that the cloud confirmed `row`.
@@ -325,6 +358,53 @@ mod tests {
             assert_eq!(rows(), before);
         }
         counts_are_right(&store);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_known_newest_backup_ends_the_refusal_because_of_a_copied_computer() {
+        let (dir, store) = store();
+        let record = |code: Option<&str>| {
+            let detail = code.map(|_| "why");
+            store
+                .record_capture_attempt_with_cost(
+                    code,
+                    detail,
+                    None,
+                    None,
+                    crate::CaptureCaller::Scheduler,
+                )
+                .unwrap();
+            store.capture_attempt().unwrap().unwrap()
+        };
+        let refused = record(Some(COPIED_COMPUTER_CODE));
+        assert_eq!(refused.consecutive_failures, 1);
+        for (later, failures) in [
+            (None, 0),
+            (Some("capture_failed"), 1),
+            (Some(crate::TRANSIENT_PUBLISH_UPLOAD_CODE), 1),
+        ] {
+            let row = record(later);
+            assert_eq!(row.outcome_code, refused.outcome_code, "{later:?}");
+            assert_eq!(row.detail, refused.detail, "{later:?}");
+            assert_eq!(row.consecutive_failures, failures, "{later:?}");
+        }
+
+        store.end_copied_state().unwrap();
+        let ended = store.capture_attempt().unwrap().unwrap();
+        assert_eq!((ended.outcome_code, ended.consecutive_failures), (None, 0));
+        record(Some("capture_failed"));
+        store.end_copied_state().unwrap();
+        let other = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(other.outcome_code.as_deref(), Some("capture_failed"));
+        assert_eq!(other.consecutive_failures, 1);
+
+        // After a wipe no backup is left that another computer could have made.
+        record(Some(COPIED_COMPUTER_CODE));
+        store.wipe_backup_plane().unwrap();
+        let wiped = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(wiped.outcome_code, None);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

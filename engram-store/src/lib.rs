@@ -41,6 +41,7 @@ pub use generation_capture::{FullBackupSize, GenerationScope, GenerationTrigger}
 mod log_limit;
 pub use log_limit::LogLimit;
 mod newest_backup;
+pub use newest_backup::COPIED_COMPUTER_CODE;
 mod retention;
 mod revoke_journal;
 pub use retention::*;
@@ -2808,7 +2809,8 @@ fn restart_generation_numbers(conn: &rusqlite::Connection) -> Result<(), rusqlit
         [],
     )?;
     conn.execute("DELETE FROM sqlite_sequence WHERE name='generations'", [])?;
-    Ok(())
+    // No backup of any computer is left under this one's entry.
+    newest_backup::end_copied_state(conn)
 }
 
 impl EngramStore {
@@ -3438,6 +3440,9 @@ impl EngramStore {
     /// as they were. A machine with no module catalog therefore never builds a
     /// streak, and an idle tick between real failures does not hide them.
     ///
+    /// An earlier outcome of [`COPIED_COMPUTER_CODE`] stays in the row, whatever
+    /// this one is; the time, the streak and the cost are the new ones.
+    ///
     /// `caller` is recorded for every outcome, success included: it is metadata
     /// on the record, never a condition on making one. It comes from the entry
     /// point that began the attempt, so this function neither infers it nor
@@ -3574,8 +3579,10 @@ impl EngramStore {
                  VALUES (1, ?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, ?10,
                          ?11, ?12, NULL, NULL, ?13)
                  ON CONFLICT(id) DO UPDATE SET
-                     outcome_code = excluded.outcome_code,
-                     detail = excluded.detail,
+                     outcome_code = CASE WHEN outcome_code = ?14 THEN ?14
+                         ELSE excluded.outcome_code END,
+                     detail = CASE WHEN outcome_code = ?14 AND excluded.outcome_code IS NOT ?14
+                         THEN detail ELSE excluded.detail END,
                      attempted_at = excluded.attempted_at,
                      consecutive_failures = excluded.consecutive_failures,
                      phase = NULL,
@@ -3605,6 +3612,7 @@ impl EngramStore {
                     environment,
                     failure_phase,
                     caller.as_str(),
+                    COPIED_COMPUTER_CODE,
                 ],
             )?;
             Ok(())

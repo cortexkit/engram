@@ -233,6 +233,51 @@ fn a_backup_made_offline_is_uploaded_later_and_not_made_again() {
     assert_eq!(newest.device_seq, made.device_seq);
 }
 
+/// The refusal comes from the backup itself or from its upload. Until the cloud
+/// names a newest backup that this computer knows, another computer still uses its
+/// entry, and the page has to offer an entry of its own.
+#[test]
+fn a_backup_that_did_not_see_the_newest_one_leaves_a_copied_computer_as_it_is() {
+    use crate::enrollment::replace::FellOut;
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xb8) else { return };
+    let refused = || {
+        f.store()
+            .record_capture_attempt_with_cost(
+                Some(engram_store::COPIED_COMPUTER_CODE),
+                None,
+                None,
+                None,
+                engram_store::CaptureCaller::Management,
+            )
+            .unwrap();
+        f.state.refresh_health_cache();
+    };
+    for refuse in [&refused as &dyn Fn(), &|| stop_as_a_copy(&f.state)] {
+        assert_eq!(f.state.fell_out(), None);
+        refuse();
+        assert_eq!(f.state.fell_out(), Some(FellOut::Copied));
+
+        f.change();
+        let mut kept_here = f.params.clone();
+        kept_here["stageOnly"] = json!(true);
+        let made = f.state.backup_run_management(&kept_here).unwrap();
+        assert_eq!(made["published"], false, "{made}");
+        assert_eq!(f.state.fell_out(), Some(FellOut::Copied), "asked nothing");
+
+        f.unplug();
+        f.tick();
+        assert_eq!(f.state.fell_out(), Some(FellOut::Copied), "a backup");
+        f.state.backup_publish(&f.params).unwrap_err();
+        assert_eq!(f.state.fell_out(), Some(FellOut::Copied), "an upload");
+
+        f.proxy.set_fault(None);
+        f.tick();
+        assert_eq!(f.waiting(), 0, "{:?}", f.attempt());
+    }
+    assert_eq!(f.state.fell_out(), None);
+}
+
 /// The requests of a backup, in their order.
 const STEPS: [(&str, &str); 9] = [
     ("POST", "/auth"),

@@ -11,6 +11,7 @@ pub(crate) use status::*;
 
 use crate::backup_app::{ACCOUNT_GONE_CODE, ACCOUNT_GONE_SENTENCE, REMOVED_COMPUTER_SENTENCE};
 use crate::*;
+use engram_store::COPIED_COMPUTER_CODE;
 
 const HEALTH_DETAIL_LIMIT: usize = 160;
 const RECOVERY_RETRY_HEALTH_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -26,7 +27,8 @@ pub(crate) const STARTING_UP_HEALTH_SUMMARY: &str =
 /// computer never made. It refuses to back up on top of that one, so that
 /// neither history is lost. It keeps refusing until a person steps in.
 pub(crate) const COPIED_COMPUTER_SENTENCE: &str = "Another computer is backing up as this one. This happens after moving to a new computer or restoring a copy of the disk.";
-const COPIED_COMPUTER_CODE: &str = "cloud_equivocation_detected";
+/// `COPIED_COMPUTER_CODE` from the step that uploads.
+const COPIED_UPLOAD_CODE: &str = "publish_cloud_equivocation_detected";
 
 // Declaration order is display order, not the precedence for classifying a session.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -198,6 +200,14 @@ pub(crate) struct PublishFailure {
     pub(crate) ready_at_ms: Option<u64>,
 }
 
+impl PublishFailure {
+    /// Whether the upload found a backup that another computer made under this
+    /// one's entry. Only `newest_backup_is_known` ends that.
+    fn is_of_a_copy(&self) -> bool {
+        self.code == COPIED_UPLOAD_CODE
+    }
+}
+
 const STORE_REFRESH_FAILURE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 #[derive(Clone)]
@@ -314,7 +324,7 @@ impl HealthSnapshot {
             || self
                 .last_publish_failure
                 .as_ref()
-                .is_some_and(|failure| failure.code == "publish_cloud_equivocation_detected")
+                .is_some_and(PublishFailure::is_of_a_copy)
     }
 
     /// The latest capture stopped at a backup that another computer made under
@@ -862,7 +872,7 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
         }
         "publish_device_not_enrolled" => REMOVED_COMPUTER_SENTENCE.into(),
         backup_app::PURGED_PUBLISH_CODE => ACCOUNT_GONE_SENTENCE.into(),
-        "publish_cloud_equivocation_detected" => COPIED_COMPUTER_SENTENCE.into(),
+        COPIED_UPLOAD_CODE => COPIED_COMPUTER_SENTENCE.into(),
         "publish_cloud_publish_terminal" => {
             "Cloud backup failing: the cloud refused the backup".into()
         }
@@ -2134,15 +2144,19 @@ impl EngramState {
             }
         };
         match store.unpublished_generation(Some(failure.generation_seq)) {
-            Ok(Some(_)) => Some(PublishFailure {
-                generation_seq: failure.generation_seq,
-                code: failure.code,
-                at: failure.at,
-                used_bytes: failure.used_bytes,
-                quota_bytes: failure.quota_bytes,
-                ready_at_ms: None,
-            }),
-            Ok(None) => {
+            // Another computer can use this one's entry whether the refused backup
+            // still waits here or not.
+            Ok(waiting) if waiting.is_some() || failure.code == COPIED_UPLOAD_CODE => {
+                Some(PublishFailure {
+                    generation_seq: failure.generation_seq,
+                    code: failure.code,
+                    at: failure.at,
+                    used_bytes: failure.used_bytes,
+                    quota_bytes: failure.quota_bytes,
+                    ready_at_ms: None,
+                })
+            }
+            Ok(_) => {
                 if let Err(error) = store.clear_last_publish_failure() {
                     tracing::warn!(error = %error, "could not clear an old upload failure");
                 }
@@ -2165,6 +2179,22 @@ impl EngramState {
         }
     }
 
+    /// The cloud names a newest backup under this computer's entry that this
+    /// computer knows, so no other one has stopped it. Nothing less than such an
+    /// answer may end the state of a copied computer.
+    pub(crate) fn newest_backup_is_known(&self) {
+        if let Some(Err(error)) = self.store.as_ref().map(|store| store.end_copied_state()) {
+            tracing::warn!(
+                error = %error,
+                "could not save that no other computer backs up as this one any more"
+            );
+        }
+        if let Ok(mut snap) = self.health_cache.write() {
+            snap.last_publish_failure
+                .take_if(|failure| failure.is_of_a_copy());
+        }
+    }
+
     pub(crate) fn record_publish_outcome(
         &self,
         generation_seq: u64,
@@ -2178,9 +2208,9 @@ impl EngramState {
                     || code == backup_app::STEPPED_ASIDE_CODE => {}
             Err((code, _)) if code == crate::publication::recovery::STAGED_GENERATION_RETIRED => {
                 let was_failing = self.health_cache.read().is_ok_and(|snap| {
-                    snap.last_publish_failure
-                        .as_ref()
-                        .is_some_and(|failure| failure.generation_seq == generation_seq)
+                    snap.last_publish_failure.as_ref().is_some_and(|failure| {
+                        failure.generation_seq == generation_seq && !failure.is_of_a_copy()
+                    })
                 });
                 if was_failing {
                     self.update_last_publish_failure(None);
@@ -2188,6 +2218,17 @@ impl EngramState {
             }
             Err(error) => {
                 let (code, _) = crate::https::name_local_fault(publish_phase_error(error.clone()));
+                // An upload that broke off before it could compare the newest
+                // backup doesn't show that the other computer stopped.
+                if code != COPIED_UPLOAD_CODE
+                    && self.health_cache.read().is_ok_and(|snap| {
+                        snap.last_publish_failure
+                            .as_ref()
+                            .is_some_and(PublishFailure::is_of_a_copy)
+                    })
+                {
+                    return;
+                }
                 let ready_at_ms = (code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE)
                     .then(|| cloud::backup_wipe_ready_at_ms(&error.1))
                     .flatten();
@@ -2200,7 +2241,10 @@ impl EngramState {
                     ready_at_ms,
                 }));
             }
-            Ok(Some(_)) => self.update_last_publish_failure(None),
+            Ok(Some(_)) => {
+                self.newest_backup_is_known();
+                self.update_last_publish_failure(None);
+            }
             Ok(None) => {}
         }
     }

@@ -348,6 +348,9 @@ in the same step, so that either computer can go on with them at once.
 didn't make. A computer that was put back from its own older copy is in the same
 place, also if no second one exists, and the same call helps it. It loses no
 uploaded backup.
+It ends when the cloud names a newest backup that this computer knows, or with an
+entry of its own. A backup that is only made here, or that can't reach the cloud,
+leaves it as it is.
 So two computers can show `copied` at the same time, for example a copied one and
 the original after it was put back. Each needs its own press: an entry for one of
 them changes nothing for the other.
