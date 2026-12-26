@@ -205,7 +205,10 @@ pub(crate) fn repair_private_data(
     keystore: &mut keystore::KeystoreFile,
 ) {
     let data_dir = keystore.data_dir();
+    // Only the Windows repair acts on these folders. Elsewhere, reading the
+    // records of all past restores would only delay the start.
     let scratch_roots = store
+        .filter(|_| cfg!(windows))
         .map(|store| journal_scratch_roots(store, &data_dir))
         .unwrap_or_default();
     match private_data::repair_inventory(&data_dir, &scratch_roots) {
