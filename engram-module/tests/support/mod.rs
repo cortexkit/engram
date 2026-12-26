@@ -116,15 +116,14 @@ pub(crate) fn stage_legacy_cloud_enrollment(temp_dir: &Path, jwt: &str, quota: u
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     assert!(!path.exists());
     let staging = path.with_extension("legacy-fixture");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    serde_json::to_writer(options.open(&staging).unwrap(), &state).unwrap();
-    std::fs::rename(staging, path).unwrap();
+    let file = engram_core::private_fs::open_options()
+        .create_new(true)
+        .open(&staging)
+        .unwrap();
+    serde_json::to_writer(file, &state).unwrap();
+    std::fs::rename(staging, &path).unwrap();
+    #[cfg(windows)]
+    engram_core::private_fs::verify_private(&path).unwrap();
     out.recovery_code.to_string()
 }
 
