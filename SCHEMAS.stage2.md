@@ -1266,13 +1266,13 @@ wish. `git_unavailable` and `repo_git_refused`: a
   outside the selected path are untouched. A link inside a restore point is
   restored with its folder, not on its own; its `restoreOptions` is empty.
 - **`manifestId`** is optional in the parameters of `restore.start`,
-  `restore.run`, `export.start` and `engram.export_generation`: 32 hex characters
-  that name one backup for good, together with `generation` (`generationSeq` for
-  an export). `backup.list` gives it for each row. A number can go to another backup, because numbers start over
-  after a backup wipe, and two computers can share one entry after a disk was
-  copied. If the number means another backup now, the call is refused with
-  `restore_point_changed`. Read the list again then. Without `manifestId` the
-  number alone decides.
+  `restore.run`, `backup.verify`, `export.start` and `engram.export_generation`:
+  32 hex characters that name one backup for good, together with `generation`
+  (`generationSeq` for an export). `backup.list` gives it for each row. A number
+  can go to another backup, because numbers start over after a backup wipe, and
+  two computers can share one entry after a disk was copied. If the number means
+  another backup now, the call is refused with `restore_point_changed`. Read the
+  list again then. Without `manifestId` the number alone decides.
 - **`backup.computers {}`** returns `{items}` from the locally verified roster
   on the ordinary local operator route or to a desktop app using a paired
   connection from another computer.
@@ -1619,8 +1619,8 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `busy`, `restore_recovery_pending` | Start could not take the run slot or cannot run until restore recovery is resolved. `detail.jobId` is present when a job for this account holds the slot. |
 | `operator_declined`, `operator_presence_unavailable`, `operator_confirm_failed` | Confirmation was declined, presence could not be obtained, or confirmation failed. Pause/resume also report `detail.daemonCode` when confirmation refuses. |
 | `unknown_job` | Unknown, expired, wrong-account, or wrong-kind job id. |
-| `restore_point_changed` | The `manifestId` of a restore or an export isn't the backup that has this number now. Nothing was written. Read the list again. |
-| `restore_point_conflict` | Restore or export of a backup by its number: one waits here for its upload, and the cloud has a different backup with that number, from another computer that uses the same entry. Nothing was written. Send the `manifestId` of the waiting one to restore or export that. The one in the cloud can be restored once this computer has an entry of its own, which deletes the waiting one. |
+| `restore_point_changed` | The `manifestId` of a restore, an export or a check isn't the backup that has this number now. Nothing was written. Read the list again. |
+| `restore_point_conflict` | Restore, export or check of a backup by its number: one waits here for its upload, and the cloud has a different backup with that number, from another computer that uses the same entry. Nothing was written. Send the `manifestId` of the waiting one to restore, export or check that. The one in the cloud can be restored once this computer has an entry of its own, which deletes the waiting one. |
 | `restore_whole_entry_required` | Restore of a single file with an old database log beside it at the target. The file wasn't replaced. Restore the whole entry instead, which also replaces or deletes the other files in its folder. |
 | `restore_database_log_present` | Restore of a file that a project lists by itself, with an old database log (`-wal` or `-journal`) beside it at the target. The log could change the restored file. The message is a sentence to show: it names the log and asks to close the program, move the log to another folder if it is still there, and restore again. The file wasn't replaced. If other entries were restored before it, the sentence names them. |
 | `restored_database_damaged` | `restore.run` with `privateTarget` and without `allowDamaged`: a database was already damaged when it was backed up, or couldn't be checked. `detail.damaged` names it. Nothing was written. |

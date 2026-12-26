@@ -537,6 +537,61 @@ fn a_waiting_backup_is_not_exported_as_another_one_with_its_number() {
     assert!(dir.join(&chosen).is_file());
 }
 
+/// A check by number must not report the backup that waits here as intact when
+/// the list shows a different one from the cloud under that number.
+#[test]
+fn a_waiting_backup_is_not_checked_as_another_one_with_its_number() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xed) else { return };
+    f.stage();
+    f.publish();
+    let copy = f.copied_computer();
+    f.write_data(b"from the copied computer");
+    copy.backup_run_management(&f.with(json!({"stageOnly": true})))
+        .unwrap();
+    f.write_data(b"from the original computer");
+    f.stage();
+    let published = f.publish();
+
+    let request = |manifest: Option<&str>| {
+        let mut params = f.with(json!({"generation": published.device_seq}));
+        if let Some(manifest) = manifest {
+            params["manifestId"] = json!(manifest);
+        }
+        params
+    };
+    let chosen = hex16(&published.manifest_object_id);
+    let waiting = manifest_of(&copy, published.device_seq);
+    for params in [request(None), request(Some(&chosen))] {
+        let (code, detail) = copy.backup_verify(&params).unwrap_err();
+        assert_eq!(code, "restore_point_conflict", "{detail}");
+        assert!(detail.contains("nothing was checked"), "{detail}");
+    }
+    // The original computer doesn't have the waiting one under that number.
+    let (code, detail) = f.state.backup_verify(&request(Some(&waiting))).unwrap_err();
+    assert_eq!(code, "restore_point_changed", "{detail}");
+    let (code, _) = copy
+        .backup_verify(&f.with(json!({"manifestId": waiting})))
+        .unwrap_err();
+    assert_eq!(code, "invalid_request", "a manifest needs its number");
+
+    for report in [
+        copy.backup_verify(&request(Some(&waiting))).unwrap(),
+        f.state.backup_verify(&request(Some(&chosen))).unwrap(),
+        f.state.backup_verify(&request(None)).unwrap(),
+    ] {
+        assert_eq!(report["failures"], json!([]), "{report}");
+    }
+    // Without the cloud there is only one backup of that number to choose from,
+    // whether or not everything in it can be read then.
+    f.go_offline();
+    let offline = copy.backup_verify(&request(None));
+    assert!(
+        !matches!(&offline, Err((code, _)) if code == "restore_point_conflict"),
+        "{offline:?}"
+    );
+}
+
 /// A call without a number means the newest backup of this computer, so it isn't
 /// ambiguous, whatever the cloud has under that backup's number.
 #[test]

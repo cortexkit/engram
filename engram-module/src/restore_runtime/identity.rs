@@ -30,6 +30,10 @@ impl Choice {
         Self::read(params, "generationSeq", "exported")
     }
 
+    pub(crate) fn of_check(params: &serde_json::Value) -> Result<Self, Refusal> {
+        Self::read(params, "generation", "checked")
+    }
+
     fn read(params: &serde_json::Value, number: &str, done: &'static str) -> Result<Self, Refusal> {
         let invalid = |message: String| ("invalid_request".to_owned(), message);
         let numbered = params[number].as_u64().is_some();

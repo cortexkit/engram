@@ -485,7 +485,9 @@ A module entry is restored beside the live store, never over it: the owner
 module imports it (`RESTORE_CONTRACT.md`). A repo entry may restore to
 its original checkout path, as described under Repos.
 
-`backup.verify` checks a published generation from staging or the cloud. The
+`backup.verify` checks a published generation from staging or the cloud, or one
+that waits here for its upload. If the cloud has another computer's generation
+under the number of a waiting one, a call with only the number is refused. The
 default local source reads the index from staging and asks the cloud for the
 data objects staging no longer holds; `reads` counts both. Full
 verify streams every multi-reference item in manifest order and compares its

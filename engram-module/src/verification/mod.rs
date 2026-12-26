@@ -299,6 +299,9 @@ impl EngramState {
     /// cloud and never from local staging; the default `"local"` reads staging
     /// first, as restore does. The result reports the source and how many
     /// objects each place served.
+    ///
+    /// `manifestId` names the backup for good, together with `generation`. The
+    /// cloud can have another backup with the number of one that waits here.
     pub(crate) fn backup_verify(
         &self,
         params: &serde_json::Value,
@@ -339,6 +342,7 @@ impl EngramState {
         };
         let read_source = VerifyReadSource::parse(params)?;
         refuse_other_device_generation(params, &ks.device_pseudonym, VERIFY_OP, seq)?;
+        let choice = crate::restore_runtime::identity::Choice::of_check(params)?;
 
         let local = store.generation(seq).map_err(store_error)?;
         let staging_root = kf.data_dir().join("staging");
@@ -375,8 +379,12 @@ impl EngramState {
                 rank,
                 local.as_ref(),
             )?;
+            if let Some(cloud) = &cloud {
+                choice.number_is_taken(cloud, &ks, local.as_ref(), true)?;
+            }
         }
         let generation = local.ok_or_else(not_found)?;
+        choice.check_manifest(generation.manifest_object_id, generation.device_seq)?;
         self.note_generation_read(ks.account_id, ks.device_pseudonym, generation.device_seq);
         let control_chain = chain
             .as_ref()
