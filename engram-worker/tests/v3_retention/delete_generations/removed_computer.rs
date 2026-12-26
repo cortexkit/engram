@@ -58,16 +58,19 @@ fn a_removed_computers_newest_backup_goes_with_its_head_and_last_copies() {
     seed(&t, now);
     assert_eq!(
         listed(&t),
-        json!([[1, "retained", null], [2, "retained", null]]),
-        "neither the newest backup nor a last copy blocks"
+        json!([
+            [1, "retained", "holds_last_copy"],
+            [2, "retained", "holds_last_copy"]
+        ]),
+        "the newest backup is held by its last copies, not for being the newest"
     );
 
-    let newest = wire(&t, &[(2, id16(2))]);
+    let all = wire(&t, &[(1, id16(1)), (2, id16(2))]);
     expect(&t.pin(60, 2, now + HOUR), 200);
     assert_eq!(listed(&t)[1], json!([2, "retained", "in_use"]));
     refused(
         &t,
-        &newest,
+        &all,
         "restore_point_in_use",
         json!({"ranks":[rank_refusal(2, "in_use")]}),
     );
@@ -79,56 +82,106 @@ fn a_removed_computers_newest_backup_goes_with_its_head_and_last_copies() {
         "CREATE TRIGGER refuse_control_append BEFORE INSERT ON v2_control_chain \
          WHEN NEW.seq=1 BEGIN SELECT RAISE(ABORT,'test append failure'); END",
     );
-    expect(&send(&t, &newest), 500);
+    expect(&send(&t, &all), 500);
     assert_eq!(holds(&t), before);
     assert_eq!(t.state(DEVICE, 2), Some(0));
     t.sql("DROP TRIGGER refuse_control_append");
 
-    expect(&send(&t, &newest), 200);
+    expect(&send(&t, &all), 200);
+    assert_eq!(t.state(DEVICE, 1), Some(3));
     assert_eq!(t.state(DEVICE, 2), Some(3));
     assert_eq!(
         holds(&t),
         [
             json!([{"head":"","floors":0}]),
             json!([
-                {"entry":hex(&ENTRY).to_uppercase(),"rank":1,"released":0},
+                {"entry":hex(&ENTRY).to_uppercase(),"rank":1,"released":1},
                 {"entry":hex(&id16(21)).to_uppercase(),"rank":2,"released":2},
                 {"entry":hex(&OLD_FORM_ENTRY).to_uppercase(),"rank":2,"released":2},
             ]),
         ],
-        "only what the named backup held is let go"
     );
 
     t.fixture(json!({"action":"scan","watermark":1000}));
     expect(&t.run("GenerationRemoval"), 200);
-    assert_eq!(t.state(DEVICE, 2), None, "nothing holds the row any more");
-    t.retain();
-    assert_eq!(
-        listed(&t),
-        json!([[1, "retained", null]]),
-        "an older backup that was not named stays"
-    );
+    assert_eq!(listed(&t), json!([]), "nothing holds the rows any more");
 }
 
+/// Somebody who deletes the old backups of a sold laptop keeps what only one of
+/// them still has, whatever they delete first and however often retention runs
+/// in between. What is left then goes with one deletion.
 #[test]
-fn deleting_an_older_backup_leaves_what_the_newest_one_holds() {
+fn a_last_copy_goes_only_with_every_backup_of_a_removed_computer() {
     let (_h, t) = setup();
     let now = t.now();
     t.pause_at(now);
     seed(&t, now);
-    let [newest, _] = holds(&t);
-    expect(&send(&t, &wire(&t, &[(1, id16(1))])), 200);
-    assert_eq!(
-        holds(&t),
-        [
-            newest,
-            json!([
-                {"entry":hex(&ENTRY).to_uppercase(),"rank":1,"released":1},
-                {"entry":hex(&id16(21)).to_uppercase(),"rank":2,"released":0},
-            ]),
-        ]
+    // A backup on each side of the oldest one with a last copy, with nothing
+    // that isn't also in a newer one.
+    t.seed(DEVICE, 3, 0, None, now, false, false);
+    t.seed(DEVICE, 4, 2, None, now, false, false);
+    let held = |rank| rank_refusal(rank, "holds_last_copy");
+    let before = holds(&t);
+    for (ranks, reasons) in [
+        (vec![1], json!([held(1)])),
+        (vec![2], json!([held(2)])),
+        (vec![1, 2], json!([held(1), held(2)])),
+        (vec![3, 1, 4], json!([held(1)])),
+        (vec![1, 2, 3], json!([held(1), held(2)])),
+    ] {
+        let named: Vec<_> = ranks.iter().map(|&r| (r, id16(r as u8))).collect();
+        refused(
+            &t,
+            &wire(&t, &named),
+            "restore_point_holds_last_copy",
+            json!({ "ranks": reasons }),
+        );
+    }
+    assert_eq!(holds(&t), before);
+
+    let mut t = t;
+    let act = |t: &mut Test, named: &[(u64, [u8; 16])]| {
+        let record = wire(t, named);
+        expect(&send(t, &record), 200);
+        t.head = control::record_hash(&control::record_from_bytes(&record).unwrap());
+        t.seq += 1;
+    };
+    act(&mut t, &[(3, id16(3))]);
+    // The unprotected backup that is left goes by retention.
+    t.retain();
+    let left = json!([
+        [1, "retained", "holds_last_copy"],
+        [2, "retained", "holds_last_copy"],
+        [3, "removing", "removing"],
+        [4, "removing", "removing"]
+    ]);
+    assert_eq!(listed(&t), left);
+    refused(
+        &t,
+        &wire(&t, &[(1, id16(1))]),
+        "restore_point_holds_last_copy",
+        json!({"ranks":[held(1)]}),
     );
-    assert_eq!(t.state(DEVICE, 2), Some(0));
+    act(&mut t, &[(1, id16(1)), (2, id16(2))]);
+    t.fixture(json!({"action":"scan","watermark":1000}));
+    expect(&t.run("GenerationRemoval"), 200);
+    assert_eq!(listed(&t), json!([]));
+}
+
+#[test]
+fn the_only_backup_of_a_removed_computer_is_listed_as_deletable() {
+    let (_h, t) = setup();
+    let now = t.now();
+    t.pause_at(now);
+    report(&t, &t.key, 1);
+    t.seed(DEVICE, 1, 3, Some(0), now, false, false);
+    t.seed(DEVICE, 2, 0, None, now, true, true);
+    assert_eq!(
+        listed(&t),
+        json!([[1, "removing", "removing"], [2, "retained", null]]),
+        "a backup that is being removed doesn't count"
+    );
+    expect(&send(&t, &wire(&t, &[(2, id16(2))])), 200);
 }
 
 #[test]

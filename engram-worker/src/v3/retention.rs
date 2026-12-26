@@ -15,7 +15,7 @@ pub(super) use alarm_pages::pin_page;
 #[cfg(feature = "test-hooks")]
 use alarm_pages::scan_number;
 pub(crate) use delete_generations::DeleteGenerations;
-use delete_generations::{delete_blocker, DeleteBlocker};
+use delete_generations::{delete_blocker, may_take_last_copies, DeleteBlocker};
 
 const HOUR: u64 = 60 * 60 * 1000;
 const DAY: u64 = 24 * HOUR;
@@ -1302,11 +1302,18 @@ fn generation_response<B: SqlBackend>(req: &Request, rows: &SqlRows<B>) -> Resul
                 device: row.device.as_slice().try_into().map_err(|_| corrupt())?,
                 rank: row.rank,
             };
-            let blocked =
+            let mut blocked =
                 delete_blocker(rows, key, &row.manifest_id, state, sources.as_ref(), || {
                     legacy_rank_entries(rows, key.device, key.rank)
-                })?
-                .map(DeleteBlocker::reason);
+                })?;
+            // The list says what a deletion of this one alone would answer. The
+            // only backup that a removed computer has left can go like that.
+            if blocked == Some(DeleteBlocker::HoldsLastCopy)
+                && may_take_last_copies(rows, key.device, &BTreeSet::from([key.rank]))?
+            {
+                blocked = None;
+            }
+            let blocked = blocked.map(DeleteBlocker::reason);
             let state_name = match state {
                 GenerationState::Retained => "retained",
                 GenerationState::Quarantined(_) => "quarantined",

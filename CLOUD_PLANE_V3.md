@@ -203,8 +203,9 @@ waits through two days of quarantine and respects live pins and heads.
 An eligible retired generation enters Removing only after its floors no longer
 hold it and no pin/head blocks it. This pass never touches a head, also not that
 of a device that left the roster. Only a signed `DeleteGenerations` act can
-delete the head of a removed device: it releases the floors of the named
-generations and clears the stored head in the same transaction
+delete the head of a removed device: it clears the stored head in the same
+transaction, and releases the floors if it names all generations that the device
+has left
 ([the act and its checks](DESTRUCTIVE_AUTH.md#deletegenerations-act-and-refusals)).
 A device without a stored head reads as one that never published. See `retention` in
 [`v3/retention.rs`](engram-worker/src/v3/retention.rs#L524-L684).

@@ -40,12 +40,44 @@ fn on_roster<B: SqlBackend>(rows: &SqlRows<B>, device: Id) -> R<bool> {
     rows.device_enrolled(&device)
 }
 
-/// An incomplete source scan cannot establish that a generation is unused.
+/// Whether nothing of `device` stays once the generations in `named` are gone.
+/// One that is being removed already doesn't count.
+fn takes_everything<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    device: Id,
+    named: &BTreeSet<u64>,
+) -> R<bool> {
+    #[derive(Deserialize)]
+    struct Rank {
+        rank: u64,
+    }
+    // One more than is named proves that something stays.
+    let left = query::<_, Rank>(
+        rows,
+        "SELECT rank FROM v3_generations WHERE device=? AND state<>3 ORDER BY rank LIMIT ?",
+        &[blob(device), number(named.len() as u64 + 1)?],
+    )?;
+    Ok(left.iter().all(|row| named.contains(&row.rank)))
+}
+
+/// Whether deleting the generations in `named` together may take the last copies
+/// that they hold. A computer that was taken off the account never backs up
+/// again, so no newer backup would ever release them. They still stay as long as
+/// any backup of it does, so that something it had stopped backing up doesn't go
+/// unnoticed with an old one. Only a deletion of everything it has takes them.
+pub(super) fn may_take_last_copies<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    device: Id,
+    named: &BTreeSet<u64>,
+) -> R<bool> {
+    Ok(!on_roster(rows, device)? && takes_everything(rows, device, named)?)
+}
+
+/// What keeps one generation from being deleted by itself. An incomplete source
+/// scan cannot establish that a generation is unused.
 ///
-/// "Newest" and "holds the last copy" protect a computer that will back up
-/// again. A computer that was taken off the account never does, so nothing
-/// newer would ever release its last backup; there only a running restore or
-/// publication blocks. The roster is read only when one of the two would block.
+/// "Newest" protects a computer that will back up again, so it doesn't apply to
+/// one that was taken off the account. The roster is read only for a head.
 pub(super) fn delete_blocker<B: SqlBackend>(
     rows: &SqlRows<B>,
     key: GenerationKey,
@@ -68,9 +100,7 @@ pub(super) fn delete_blocker<B: SqlBackend>(
         || alarm_pages::live_pin(rows, key, rows.request_time())?
     {
         Some(DeleteBlocker::InUse)
-    } else if alarm_pages::active_floor_with_legacy(rows, key, legacy)?
-        && on_roster(rows, key.device)?
-    {
+    } else if alarm_pages::active_floor_with_legacy(rows, key, legacy)? {
         Some(DeleteBlocker::HoldsLastCopy)
     } else {
         None
@@ -127,8 +157,7 @@ impl DeleteGenerations {
         let sources = alarm_pages::sources(rows)?;
         let now = rows.request_time();
         let mut legacy = None;
-        let mut highest = None;
-        let mut ranks = Vec::new();
+        let mut refused = Vec::new();
         for &(rank, manifest) in &self.ranks {
             let key = GenerationKey {
                 device: self.device,
@@ -136,16 +165,26 @@ impl DeleteGenerations {
             };
             if let Some(reason) = first_blocker(rows, key, manifest, sources.as_ref(), &mut legacy)?
             {
-                highest = Some(highest.map_or(reason, |prior: DeleteBlocker| prior.min(reason)));
-                ranks.push(RankRefusal {
-                    generation: rank,
-                    reason: reason.reason(),
-                });
+                refused.push((rank, reason));
             }
         }
-        if let Some(reason) = highest {
+        let holds = |(_, reason): &(u64, DeleteBlocker)| *reason == DeleteBlocker::HoldsLastCopy;
+        if refused.iter().any(holds) {
+            let named = self.ranks.iter().map(|(rank, _)| *rank).collect();
+            if may_take_last_copies(rows, self.device, &named)? {
+                refused.retain(|row| !holds(row));
+            }
+        }
+        if let Some(highest) = refused.iter().map(|(_, reason)| *reason).min() {
+            let ranks = refused
+                .into_iter()
+                .map(|(generation, reason)| RankRefusal {
+                    generation,
+                    reason: reason.reason(),
+                })
+                .collect();
             return Ok(Some(DeleteRefusal {
-                code: reason.code(),
+                code: highest.code(),
                 detail: DeleteDetail::Ranks { ranks },
             }));
         }

@@ -147,7 +147,7 @@ and cannot use the chain's last eight reserved slots.
 | The generation is already Removing | `restore_point_deleted` | `{ranks: [{generation, reason}, ...]}`; reason `removing` |
 | The generation is the head of a computer on the roster | `restore_point_is_newest` | `{ranks: [{generation, reason}, ...]}`; reason `newest` |
 | A live restore pin or an open reservation protects the generation, or the open reservation scan exceeds its cap | `restore_point_in_use` | `{ranks: [{generation, reason}, ...]}`; reason `in_use` |
-| An active entry floor protects the generation of a computer on the roster | `restore_point_holds_last_copy` | `{ranks: [{generation, reason}, ...]}`; reason `holds_last_copy` |
+| An active entry floor protects the generation, and its computer is on the roster or keeps another generation | `restore_point_holds_last_copy` | `{ranks: [{generation, reason}, ...]}`; reason `holds_last_copy` |
 
 The Worker checks reader compatibility before the rank checks. Among the rank
 checks, the first match in table order determines each rank's reason. The
@@ -160,9 +160,11 @@ directly.
 
 A computer that was taken off the account gets no newer backup, so its head and
 its entry floors would hold its last backups for good. For a target device that
-isn't on the roster, those two checks therefore don't apply, and the act also
-releases the entry floors at the named ranks and clears the stored head if a
-named generation is the head. The roster is read in the transaction that takes
+isn't on the roster, the head check therefore doesn't apply. The entry floor check
+doesn't apply if the act names every generation of that device that isn't Removing
+yet: a last copy may go with everything, but not unnoticed with one old backup.
+The act also releases the entry floors at the named ranks and clears the stored
+head if a named generation is the head. The roster is read in the transaction that takes
 in the act, whatever the signer saw before. Generations that the act doesn't
 name stay and age by the retention policy. Only the signed act does this:
 leaving the roster alone changes no protection.
