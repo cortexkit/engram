@@ -1812,6 +1812,34 @@ fn whole_db_real_components_capture_and_pass_integrity_check() {
 }
 
 #[test]
+fn whole_db_snapshot_accepts_a_long_staging_destination() {
+    let temp = tempdir("long-snapshot");
+    let source = temp.join("source.db");
+    make_db(&source, 1);
+    // Both directory names fit, but the destination exceeds the legacy
+    // Windows path-length limit even under a short temporary root.
+    let staging = temp
+        .join("staging")
+        .join("a".repeat(130))
+        .join("b".repeat(130));
+    crate::private_fs::create_dir_all(&staging).unwrap();
+    let snapshot = staging.join("db-snapshot");
+    snapshot_db(&source, &snapshot, Duration::from_secs(10))
+        .unwrap_or_else(|error| panic!("snapshot to {}: {error:?}", snapshot.display()));
+
+    // Verify the output independently of SQLite reopening the long path.
+    let readback = temp.join("readback.db");
+    fs::copy(snapshot, &readback).unwrap();
+    let conn = Connection::open_with_flags(readback, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let value: String = conn
+        .query_row("SELECT v FROM t WHERE id = 1", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(value, "row-0");
+    drop(conn);
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
 fn one_step_snapshot_is_point_in_time_under_continuous_commits() {
     let tmp = tempdir("point-in-time");
     let source = tmp.join("source.db");
