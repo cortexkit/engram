@@ -1138,8 +1138,40 @@ fn a_wipe_that_an_older_version_recorded_is_not_reported_as_done_real_worker() {
         assert_eq!(acts_sent(&proxy), 1);
         let ready_at_ms = started["readyAtMs"].as_u64().unwrap();
         finish_and_find_nothing_left(&mut this, false, &proxy, ready_at_ms);
+        let store = this.other.store.as_ref().unwrap();
+        assert_eq!(
+            store.adopted_credit_wipe_at(account).unwrap(),
+            Some(2000),
+            "it must not clear anything after the wipe"
+        );
         this.close();
     }
+}
+
+/// That deletion was before the other computer's wipe. If it were taken for a new one
+/// later, it would clear what this computer makes from now on.
+#[test]
+fn a_wipe_by_another_computer_settles_an_older_deletion_for_lack_of_credit_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = after_a_credit_deletion(0xc8) else {
+        return;
+    };
+    let account = this.state.enrollment().unwrap().account_id;
+    this.wipe();
+    this.daily_check();
+    assert_eq!(this.store().adopted_credit_wipe_at(account).unwrap(), None);
+    let ks = this.state.enrollment().unwrap();
+    this.target.ensure_worker_token(&ks).unwrap();
+    let waits =
+        backup_wipe::adopt_pending_wipe(&this.state, &this.target, this.store(), &ks).unwrap();
+    assert_eq!(waits, None);
+    assert_eq!(
+        this.store().adopted_credit_wipe_at(account).unwrap(),
+        Some(2000)
+    );
+    this.back_up();
+    this.close();
 }
 
 /// A call during such a deletion joins it, and there is no signed act that the
@@ -1195,6 +1227,11 @@ fn a_call_that_joined_a_signed_wipe_does_not_name_an_older_deletion_real_worker(
     assert_eq!(journal().record_wire, theirs.record_wire);
     assert_eq!(journal().phase, "complete");
     assert!(!this.wipe_waiting(), "the signed wipe is dealt with");
+    assert_eq!(
+        this.store().adopted_credit_wipe_at(account).unwrap(),
+        Some(2000),
+        "it must not clear anything after the wipe"
+    );
     assert!(this
         .store()
         .newest_published_generation()

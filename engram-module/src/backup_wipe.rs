@@ -367,6 +367,10 @@ pub(crate) fn handle(
     // current head, so the keystore must learn it before the next publish.
     sync_chain(&target, &ks, kf)
         .map_err(|failure| landed_but_unreconciled("the backup wipe", failure))?;
+    // This asks the cloud, so it comes before the wipe is recorded as complete: if it
+    // fails, the wipe can be started again and goes on from here. The deletion itself
+    // can only be recorded as dealt with after that.
+    let earlier_deletion = unnoted_credit_deletion(state, &target, store, &ks)?;
     let result = json!({
         "wiped": true,
         "complete": true,
@@ -377,6 +381,9 @@ pub(crate) fn handle(
     store
         .advance_backup_wipe(&journal, Some(&result.to_string()))
         .map_err(store_error)?;
+    if let Some(deletion) = earlier_deletion {
+        deletion.note_after_wipe(state, store, &ks)?;
+    }
     SESSION_WRITER_WAKE.notify_one();
     Ok(result)
 }
@@ -622,10 +629,24 @@ pub(crate) fn adopt_pending_wipe(
             adopt_signed_wipe(state, target, store, ks, act, head.is_some())
         })
         .map_err(|failure| failure.reason)?;
-    Ok(match adopted {
-        Some(_) => None,
-        None => Some(WIPE_RECHECK),
-    })
+    if adopted.is_none() {
+        return Ok(Some(WIPE_RECHECK));
+    }
+    let nothing_left_to_clear = match head {
+        // Without the run guard, a backup may be running, and the file that names the
+        // newest uploaded backup may only be changed by the run that holds it.
+        Some(_) => guard.is_some(),
+        None => store
+            .newest_published_generation()
+            .map_err(store_error)?
+            .is_none(),
+    };
+    if nothing_left_to_clear {
+        if let Some(deletion) = unnoted_credit_deletion(state, target, store, ks)? {
+            deletion.note_after_wipe(state, store, ks)?;
+        }
+    }
+    Ok(None)
 }
 
 /// Clear what the wipe signed as `wire`, at `seq` of the signed history,
@@ -1058,6 +1079,23 @@ impl CreditDeletion {
         if let (Some(kf), Some(kept)) = (&state.keystore, self.kept) {
             crate::publication::newest_backup::outlived(store, kf, kept, None, Some(self.at));
         }
+    }
+
+    /// Note this deletion once a wipe is complete. This computer's records then
+    /// describe only what the cloud still has, so there is nothing left to clear. If
+    /// the deletion stayed unnoted, it would be taken for a new one later and would
+    /// clear what was made after the wipe.
+    fn note_after_wipe(
+        &self,
+        state: &EngramState,
+        store: &engram_store::EngramStore,
+        ks: &keystore::Keystore,
+    ) -> Result<(), (String, String)> {
+        self.keep_later_backup(state, store);
+        store
+            .skip_credit_wipe(ks.account_id, self.at)
+            .map(drop)
+            .map_err(store_error)
     }
 }
 
