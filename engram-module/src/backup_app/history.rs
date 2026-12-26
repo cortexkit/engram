@@ -242,6 +242,14 @@ pub(crate) fn completed(
                 )),
             )
         }
+        // The upload of a waiting backup in front of a project's. It is still
+        // staged and goes on later.
+        Err((code, sentence)) if code == super::STEPPED_ASIDE_CODE => (
+            trigger,
+            BackupRunOutcome::Staged,
+            Some(code.clone()),
+            Some(sentence.clone()),
+        ),
         // These are sentences this module wrote itself, without a path.
         Err((code, sentence))
             if code == super::credit::PAUSED

@@ -273,7 +273,12 @@ impl EngramState {
                 let due = read_fold_journal(store, session_ref)
                     .map(|journal| session_flush_due(&journal, true, session_wall_now_ms()))
                     .map_err(|e| ("writer_fold_failed".into(), e))?;
-                match if due {
+                let hold = due
+                    .then(|| self.upload_gate().hold(ks.account_id))
+                    .flatten();
+                match if let Some(hold) = hold {
+                    Ok(session::WriterOutcome::Held(hold))
+                } else if due {
                     self.drive_session_writer(&target, &ks, session_ref, false)
                 } else if let Some(reason) =
                     session::WriterDeferral::for_row(&engram_store::LeaseRow {

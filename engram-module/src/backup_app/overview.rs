@@ -34,7 +34,7 @@ pub(super) struct OverviewInputs {
     pub(super) run_paused: bool,
     pub(super) held_upload: Option<HeldUpload>,
     pub(super) credit: Option<super::credit::Reading>,
-    /// A staged backup waits because the network is metered.
+    /// A backup or a conversation waits because the network is metered.
     pub(super) metered_hold: bool,
     /// The account's backups are being deleted until then, so there is none.
     pub(super) wipe_ready_at_ms: Option<u64>,
@@ -115,7 +115,7 @@ impl OverviewInputs {
                 self.now_ms
             ));
         } else if self.metered_hold {
-            reply["code"] = json!("network_metered");
+            reply["code"] = json!(super::METERED_CODE);
             reply["sentence"] = json!(super::METERED_SENTENCE);
         }
         if let Some(credit) = self.credit {
@@ -213,7 +213,7 @@ impl EngramState {
             pause,
             credit: self.backup_usage_cache.credit.latest(account),
             metered_hold: cloud_configured
-                && stats.staged_unpublished > 0
+                && (stats.staged_unpublished > 0 || self.conversations_wait_to_upload())
                 && self.metered_network_holds_uploads(),
             wipe_ready_at_ms: self.backup_usage_cache.wipe_ready_at_ms(account, now_ms),
             last_backup_at,

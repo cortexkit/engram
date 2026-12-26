@@ -23,6 +23,22 @@ impl CloudTarget {
         self
     }
 
+    /// The uploads of this target end as soon as `stop` says so.
+    pub(crate) fn with_upload_stop(
+        mut self,
+        stop: std::sync::Arc<crate::upload_gate::UploadStop>,
+    ) -> Self {
+        self.upload_stop = Some(stop);
+        self
+    }
+
+    pub(super) fn refuse_stopped_upload(&self) -> Result<(), CloudError> {
+        match self.upload_stop.as_ref().and_then(|stop| stop.since()) {
+            Some(_) => Err(CloudError::SteppedAside),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn admit_credit_upload(&self, account: [u8; 16]) -> Result<(), CloudError> {
         if let Some(observer) = &self.usage_observer {
             observer

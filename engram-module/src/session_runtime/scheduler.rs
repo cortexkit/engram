@@ -1156,13 +1156,21 @@ impl EngramState {
             match preflight {
                 Ok((true, true, removable)) => remove = removable,
                 Ok((true, false, _)) => {
+                    // The last fold is an upload like any other. Without it the
+                    // lease isn't given back early, but it ends by itself.
+                    if self.upload_gate().hold(ks.account_id).is_some() {
+                        self.session_background
+                            .release_needs_upload()
+                            .insert(session_ref);
+                        return Ok(IdleSessionRelease::Deferred);
+                    }
                     // A byte-free head may never trigger an ordinary fold.
                     // Demand the same final fold as handoff, then let a later
                     // scheduler tick confirm its publication and settlement.
                     if let Err((code, detail)) =
                         self.drive_session_writer_in_store(target, ks, session_ref, true, store)
                     {
-                        if code == crate::backup_app::credit::PAUSED {
+                        if session_uploads_wait(&code) {
                             return Ok(IdleSessionRelease::Deferred);
                         }
                         self.restart_session_idle_observation(session_ref)?;
@@ -1980,10 +1988,35 @@ impl EngramState {
         };
         // A live lease can still need recovery or its final idle release.
         // A plain inactive row does not need a new Worker token.
+        let gate = self.upload_gate();
+        let account = ks.account_id;
+        let hold = std::cell::OnceCell::new();
+        // Asked only for a conversation that has something to upload, because it
+        // can take a look at the network.
+        let hold = || *hold.get_or_init(|| gate.hold(account));
+        let only_waits = |row: &engram_store::LeaseRow| {
+            row.state == engram_store::LeaseState::Active
+                && (has_records_to_upload(store, row.session_ref)
+                    || session_trim_pending(store, row.session_ref).unwrap_or(false)
+                    || store
+                        .session_discard_upload_pending(row.session_ref)
+                        .unwrap_or(false)
+                    || self
+                        .session_background
+                        .release_needs_upload()
+                        .contains(&row.session_ref))
+                && target.session_runtime(account).is_ok_and(|runtime| {
+                    runtime.lock().is_ok_and(|lease| {
+                        lease
+                            .has_live_binding(row.session_ref, row.classification_term.unwrap_or(0))
+                    })
+                })
+                && hold().is_some()
+        };
         let session_work = rows.iter().any(|row| {
             self.session_lane_for(row.session_ref)
                 .has_queued_verification()
-                || needs_lease_recovery(store, row)
+                || (needs_lease_recovery(store, row) && !only_waits(row))
                 || self.parked_check_due(&ks, row)
                 || (matches!(
                     row.state,
@@ -2148,6 +2181,9 @@ impl EngramState {
         };
         let ks = Arc::new(ks);
         let now = session_recovery_now_ms();
+        // After a refusal for lack of credit, one conversation finds out whether
+        // there is credit again. The others would only ask the cloud for nothing.
+        let one_at_most = self.backup_usage_cache.credit.refused_last(ks.account_id);
         for candidate in &rows {
             let mut row = candidate.clone();
             if history_errors.contains_key(&row.session_ref)
@@ -2196,6 +2232,11 @@ impl EngramState {
                     continue;
                 }
             };
+            if !idle {
+                self.session_background
+                    .release_needs_upload()
+                    .remove(&row.session_ref);
+            }
             if idle && row.state == engram_store::LeaseState::Inactive {
                 // A completed idle release needs only local health cleanup.
                 self.clear_released_session_health(row.session_ref);
@@ -2220,14 +2261,16 @@ impl EngramState {
                 }
             };
             let reason = scheduler.record_deferral(&row);
-            if self
-                .backup_usage_cache
-                .credit
-                .waiting(ks.account_id, session_wait_now_ms())
-            {
+            if !idle && (reason.is_some() || writer_ready(store, row.session_ref, now).is_none()) {
                 continue;
             }
-            if !idle && (reason.is_some() || writer_ready(store, row.session_ref, now).is_none()) {
+            // Giving back an idle lease is no upload, unless one has to come first.
+            let uploads = !idle
+                || self
+                    .session_background
+                    .release_needs_upload()
+                    .contains(&row.session_ref);
+            if uploads && hold().is_some() {
                 continue;
             }
             drop(_lane);
@@ -2238,6 +2281,9 @@ impl EngramState {
                     state.run_scheduled_session_upload(&target, &ks, &store, row.session_ref);
                 }),
             );
+            if one_at_most {
+                break;
+            }
         }
         // Recovery can have replaced an overdue lease with a freshly verified
         // one. Don't put the pre-recovery deadline back into the health cache.
@@ -2320,6 +2366,9 @@ impl EngramState {
         {
             return;
         }
+        let target = &target
+            .clone()
+            .with_upload_stop(self.upload_stop(ks.account_id));
         match self.release_idle_session_in_store(target, ks, session_ref, store) {
             Ok(IdleSessionRelease::Released | IdleSessionRelease::Deferred) => return,
             Ok(IdleSessionRelease::NotReady) => {}
@@ -2337,10 +2386,14 @@ impl EngramState {
         let Some(force_fold) = writer_ready(store, session_ref, session_recovery_now_ms()) else {
             return;
         };
+        // This job can have waited for others while a pause began.
+        if self.upload_gate().hold(ks.account_id).is_some() {
+            return;
+        }
         if let Err((code, detail)) =
             self.drive_scheduled_session_writer(target, ks, session_ref, force_fold, store, &guard)
         {
-            if code != crate::backup_app::credit::PAUSED {
+            if !session_uploads_wait(&code) {
                 self.log_session_recovery_failure(
                     session_ref,
                     &format!("writer: {code}: {detail}"),

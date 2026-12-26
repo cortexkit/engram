@@ -618,10 +618,10 @@ fn health_and_overview_name_the_metered_network_without_raising_severity() {
         assert_eq!(reply["code"], code);
         assert_eq!(reply["sentence"], METERED_SENTENCE);
 
-        state.settings = settings::Current::for_test(config::EngramConfig {
+        state.settings = Arc::new(settings::Current::for_test(config::EngramConfig {
             metered_upload_optin: true,
             ..Default::default()
-        });
+        }));
         state.settings.test_cloud_url("http://offline.invalid");
         let allowed = state.health_report_with_summary();
         assert_eq!((allowed.0, allowed.1), (plain.0, plain.1));
@@ -670,4 +670,80 @@ fn history_names_the_metered_network_for_scheduled_backups() {
     );
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A computer that waits for credit or another network asks the cloud nothing,
+/// and it looks at the network only if a backup waits for that.
+#[tokio::test(start_paused = true)]
+async fn a_computer_that_waits_makes_no_request_and_notices_the_end() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _kdf = kdf();
+    let hour = Duration::from_secs(3_600);
+    let (url, requests) = health_double(vec![(200, "{}".into()); 8]);
+    for staged in [0, 1] {
+        let (path, state) =
+            tokio::task::spawn_blocking(move || publish_staleness_fixture(Some(3_600), staged))
+                .await
+                .unwrap();
+        mark_cloud_enrollment(&state);
+        state.settings.test_cloud_url(&url);
+        let account = state.enrollment().unwrap().account_id;
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&looks);
+        *state.signals.test_network.lock().unwrap() = Some(Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            signals::Network::Unmetered
+        }));
+        let state = Arc::new(state);
+        let waits = |state: &Arc<EngramState>| {
+            let state = Arc::clone(state);
+            async move {
+                let look = capture::scheduler::held_backups_may_upload(&state);
+                tokio::time::timeout(hour, look).await.is_err()
+            }
+        };
+
+        // The latest look says metered, so the end of that isn't known yet.
+        on_a_metered_network(&state);
+        assert!(waits(&state).await, "the look is recent enough");
+        assert_eq!(looks.load(Ordering::SeqCst), 0);
+
+        let refusal = json!({"code":"credit_exhausted",
+            "detail":{"sinceMs":1,"deleteAfterMs":2_000_000_000_000u64}});
+        let refusal = super::credit::Exhausted::parse(402, &refusal.to_string()).unwrap();
+        let credit = &state.backup_usage_cache.credit;
+        let now = session_wait_now_ms();
+        state.signals.last.lock().unwrap().take();
+        credit.refused(account, now, refusal);
+        assert!(waits(&state).await, "a minute hasn't passed");
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert_eq!(looks.load(Ordering::SeqCst), 0);
+
+        // The minute is over.
+        credit.refused(account, now - 60_000, refusal);
+        let since = tokio::time::Instant::now();
+        assert_eq!(waits(&state).await, staged == 0, "{staged} waiting");
+        if staged > 0 {
+            assert!(since.elapsed() <= Duration::from_secs(70));
+        }
+        credit.admitted(account);
+
+        // The computer changes to another network after a while.
+        on_a_metered_network(&state);
+        let changing = Arc::clone(&state);
+        let change = async move {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            changing.signals.age();
+        };
+        let since = tokio::time::Instant::now();
+        let (waited, ()) = tokio::join!(waits(&state), change);
+        assert_eq!(waited, staged == 0);
+        assert_eq!(looks.load(Ordering::SeqCst), usize::from(staged > 0) * 2);
+        if staged > 0 {
+            assert!(since.elapsed() <= Duration::from_secs(610));
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

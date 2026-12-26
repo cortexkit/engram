@@ -271,6 +271,16 @@ impl Tracker {
             .is_some_and(|(deadline, _)| now < deadline)
     }
 
+    /// Whether the last upload was refused for lack of credit, also once it is
+    /// time to try again.
+    pub(crate) fn refused_last(&self, account: [u8; 16]) -> bool {
+        self.0.lock().is_ok_and(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|entry| entry.account == account && entry.retry.is_some())
+        })
+    }
+
     pub(crate) fn admitted(&self, account: [u8; 16]) -> bool {
         self.0
             .lock()

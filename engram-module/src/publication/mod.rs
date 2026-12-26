@@ -426,7 +426,10 @@ impl EngramState {
         params: &serde_json::Value,
         caller: engram_store::CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
-        let _guard = RunGuard::acquire(self, RunKind::Publish)?;
+        let guard = RunGuard::acquire(self, RunKind::Publish)?;
+        if caller == engram_store::CaptureCaller::Scheduler {
+            guard.nobody_asked();
+        }
         let scope = self.store.as_ref().zip(
             self.enrollment_checked()
                 .ok()
@@ -1104,20 +1107,25 @@ impl EngramState {
                 },
             );
             if matches!(result, Err(cloud::CloudError::SteppedAside)) {
-                let paused = self.upload_is_paused();
-                if paused {
-                    tracing::info!("an upload stopped because backups were paused");
-                    // The pause may already be over by now, and the scheduler
-                    // should then go on with this upload at once.
-                    self.backup_activity.pause_changed.notify_one();
-                } else {
-                    tracing::info!(
+                let held = self.upload_stopped_by();
+                match held {
+                    Some(UploadHold::Paused) => {
+                        tracing::info!("an upload stopped because backups were paused");
+                        // The pause may already be over by now, and the scheduler
+                        // should then go on with this upload at once.
+                        self.backup_activity.pause_changed.notify_one();
+                    }
+                    Some(_) => tracing::info!(
+                        "an upload stopped because the network is metered now; it continues on \
+                        another network"
+                    ),
+                    None => tracing::info!(
                         "an upload stopped to make way for a request; it continues later"
-                    );
+                    ),
                 }
                 return Err((
                     backup_app::STEPPED_ASIDE_CODE.into(),
-                    backup_app::stepped_aside_sentence(paused).into(),
+                    backup_app::stepped_aside_sentence(held).into(),
                 ));
             }
             if let Some(detail) = result.as_ref().err().and_then(cloud::credit_refusal) {

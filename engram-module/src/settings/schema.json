@@ -7,7 +7,7 @@
     "meteredUploadOptin": {
       "title": "Upload on metered networks",
       "type": "boolean",
-      "description": "Allow scheduled uploads on a metered network.",
+      "description": "Allow scheduled backups and conversations to upload on a metered network.",
       "default": false,
       "x-ck-apply": "live",
       "x-ck-layers": ["user"]

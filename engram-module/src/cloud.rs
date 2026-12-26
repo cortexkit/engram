@@ -225,6 +225,8 @@ pub struct CloudTarget {
     /// refusal run one sync and share the token it mints.
     stale_head_resync_lock: std::sync::Arc<std::sync::Mutex<()>>,
     usage_observer: Option<crate::backup_app::UsageObserver>,
+    /// Set for the conversation uploads that Engram makes by itself.
+    upload_stop: Option<std::sync::Arc<crate::upload_gate::UploadStop>>,
     sync_cleanup: Option<crate::generation_deletions::SyncCleanup>,
     membership: crate::enrollment::membership::Membership,
     account_gone: bool,
@@ -247,6 +249,7 @@ impl CloudTarget {
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             usage_observer: None,
+            upload_stop: None,
             sync_cleanup: None,
             membership: Default::default(),
             account_gone: false,
@@ -2835,6 +2838,11 @@ impl CloudTarget {
             return Err(CloudError::Http("invalid claim receipt count".into()));
         }
         accepted(expires_at)?;
+        let stoppable = self
+            .upload_stop
+            .as_ref()
+            .map(|stop| Ok::<_, CloudError>((stop, cut_off::CutOffClient::new()?)))
+            .transpose()?;
         for ((upload, claim), receipt) in uploads.iter().zip(&claims).zip(&receipts) {
             let header = ClaimHeader {
                 batch_id: batch_id.0,
@@ -2849,13 +2857,29 @@ impl CloudTarget {
                 "v3 session upload",
                 |_| Ok(()),
                 || {
-                    let reply = exchange(
-                        self.client()
-                            .put(format!("{}/o/{}", self.base_url, hex(&upload.object_id)))
+                    let url = format!("{}/o/{}", self.base_url, hex(&upload.object_id));
+                    let reply = if let Some((stop, wire)) = &stoppable {
+                        // An object that wasn't sent in full is sent again by the
+                        // next pass, as after a crash.
+                        self.refuse_stopped_upload()?;
+                        let request = wire
+                            .client()
+                            .put(url)
                             .bearer_auth(self.bearer()?)
                             .header(CLAIM_HEADER, &header)
-                            .body(upload.bytes.clone()),
-                    )?;
+                            .body(upload.bytes.clone());
+                        wire.send_unless_stopped(request, || stop.since())
+                            .ok_or(CloudError::SteppedAside)?
+                            .and_then(refuse_edge_loss)?
+                    } else {
+                        exchange(
+                            self.client()
+                                .put(url)
+                                .bearer_auth(self.bearer()?)
+                                .header(CLAIM_HEADER, &header)
+                                .body(upload.bytes.clone()),
+                        )?
+                    };
                     if reply.status != 200 {
                         return Err(AttemptError::UploadReply(CloudError::Rejected(
                             reply.status,

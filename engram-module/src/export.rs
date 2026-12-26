@@ -1416,7 +1416,9 @@ mod transport_tests {
         .unwrap();
         let state = crate::EngramState {
             operator: Default::default(),
-            settings: crate::settings::Current::for_test(crate::config::EngramConfig::default()),
+            settings: std::sync::Arc::new(crate::settings::Current::for_test(
+                crate::config::EngramConfig::default(),
+            )),
             signals: Default::default(),
             store: Some(store),
             keystore: Some(keystore::KeystoreFile::new(&path)),

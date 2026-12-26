@@ -768,25 +768,121 @@ fn staged_backlog(state: &EngramState) -> Option<(u64, bool)> {
     }
 }
 
-/// The scheduler's most recent signal sample, as `backup.status` reports it.
+/// How old a sample may be before somebody who has to decide looks again. An
+/// upload must stop within a minute after the network has become metered. On
+/// Linux each look starts programs, so it isn't done more often than that needs.
+pub(crate) const NETWORK_LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(50);
+
+/// The most recent signal sample, shared by everything that decides about
+/// uploads and reported by `backup.status`.
 ///
 /// Probes can block for their whole timeout, so a status read must never run
-/// one: it reports whatever the scheduler last sampled, and null until the
-/// first sample exists.
-#[derive(Debug, Default)]
+/// one: it reports the latest sample, and null until the first one exists.
+#[derive(Default)]
 pub(crate) struct SignalsSnapshot {
     pub(crate) last: std::sync::Mutex<Option<SignalsSample>>,
+    /// Held during a look, so that everybody who needs one shares it.
+    looking: std::sync::Mutex<()>,
+    /// Stands in for the network of the computer that runs the tests. Without
+    /// it, a test never looks at the real one.
+    #[cfg(test)]
+    pub(crate) test_network: std::sync::Mutex<Option<TestNetwork>>,
 }
+
+#[cfg(test)]
+pub(crate) type TestNetwork = Box<dyn FnMut() -> signals::Network + Send>;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SignalsSample {
+    /// By `session_wait_now_ms`, which goes on while the computer sleeps: it
+    /// can wake up on another network.
+    looked_at_ms: u64,
     pub(crate) sampled_at_unix: u64,
     pub(crate) power: signals::Sourced<signals::Power>,
     pub(crate) network_cost: signals::Sourced<signals::Network>,
 }
 
+impl SignalsSample {
+    pub(crate) fn is_metered(&self) -> bool {
+        self.network_cost.value == signals::Network::Metered
+    }
+
+    fn is_recent(&self) -> bool {
+        session_wait_now_ms().saturating_sub(self.looked_at_ms)
+            < NETWORK_LOOK_EVERY.as_millis() as u64
+    }
+}
+
 impl SignalsSnapshot {
-    /// Keep this tick's sample as the most recent one. A poisoned lock only
+    /// The latest sample, or a new one if that is too old to decide by.
+    pub(crate) fn current(&self) -> SignalsSample {
+        let recent = || {
+            self.last
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .filter(SignalsSample::is_recent)
+        };
+        if let Some(sample) = recent() {
+            return sample;
+        }
+        let _looking = self.looking.lock().unwrap_or_else(|p| p.into_inner());
+        // Somebody else may have looked while this waited.
+        if let Some(sample) = recent() {
+            return sample;
+        }
+        let (power, network_cost) = self.look();
+        self.record(unix_now_secs().max(0) as u64, power, network_cost)
+    }
+
+    #[cfg(not(test))]
+    fn look(
+        &self,
+    ) -> (
+        signals::Sourced<signals::Power>,
+        signals::Sourced<signals::Network>,
+    ) {
+        (
+            signals::sample_power_status(),
+            signals::sample_network_cost(),
+        )
+    }
+
+    #[cfg(test)]
+    fn look(
+        &self,
+    ) -> (
+        signals::Sourced<signals::Power>,
+        signals::Sourced<signals::Network>,
+    ) {
+        let last = *self.last.lock().unwrap_or_else(|p| p.into_inner());
+        let unknown = signals::Sourced {
+            value: signals::Power::Unknown,
+            source: None,
+        };
+        let mut network = self.test_network.lock().unwrap_or_else(|p| p.into_inner());
+        let network_cost = match (network.as_mut(), last) {
+            (Some(network), _) => signals::Sourced {
+                value: network(),
+                source: signals::NETWORK_COST_SOURCE,
+            },
+            (None, Some(last)) => last.network_cost,
+            (None, None) => signals::Sourced {
+                value: signals::Network::Unknown,
+                source: None,
+            },
+        };
+        (last.map_or(unknown, |last| last.power), network_cost)
+    }
+
+    /// Make the latest sample too old to decide by.
+    #[cfg(test)]
+    pub(crate) fn age(&self) {
+        if let Some(last) = self.last.lock().unwrap().as_mut() {
+            last.looked_at_ms = 0;
+        }
+    }
+
+    /// Keep this sample as the most recent one. A poisoned lock only
     /// means an earlier reader panicked; the sample itself is a plain value,
     /// so it is still worth reporting.
     pub(crate) fn record(
@@ -794,13 +890,15 @@ impl SignalsSnapshot {
         sampled_at_unix: u64,
         power: signals::Sourced<signals::Power>,
         network_cost: signals::Sourced<signals::Network>,
-    ) {
-        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
-        *last = Some(SignalsSample {
+    ) -> SignalsSample {
+        let sample = SignalsSample {
+            looked_at_ms: session_wait_now_ms(),
             sampled_at_unix,
             power,
             network_cost,
-        });
+        };
+        *self.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(sample);
+        sample
     }
 
     /// Whether the latest sample was a metered network. Before the first
@@ -809,7 +907,7 @@ impl SignalsSnapshot {
         self.last
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .is_some_and(|sample| sample.network_cost.value == signals::Network::Metered)
+            .is_some_and(|sample| sample.is_metered())
     }
 
     /// `backup.status.signals`: null before the first sample, otherwise the
@@ -833,8 +931,57 @@ impl SignalsSnapshot {
     }
 }
 
+/// How often the scheduler looks whether waiting backups may upload again,
+/// while missing credit or the network holds them. It asks the cloud nothing,
+/// and it looks at the network no more often than `NETWORK_LOOK_EVERY`.
+pub(crate) const HELD_LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How soon the scheduler comes back at the earliest for waiting backups that
+/// the cloud refused for lack of credit, if its last try didn't get so far as to
+/// be refused again.
+const CREDIT_LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Returns when backups that waited for credit or for another network may be
+/// uploaded, or may be tried again.
+pub(crate) async fn held_backups_may_upload(state: &Arc<EngramState>) {
+    let since = tokio::time::Instant::now();
+    let mut were_held = false;
+    loop {
+        tokio::time::sleep(HELD_LOOK_EVERY).await;
+        let look_state = Arc::clone(state);
+        let try_credit = since.elapsed() >= CREDIT_LOOK_EVERY;
+        let (held, may_upload) = tokio::task::spawn_blocking(move || {
+            // Nothing waits, so neither the cloud nor the network is asked.
+            if staged_backlog_count(&look_state).is_none_or(|count| count == 0) {
+                return (false, false);
+            }
+            let Some(ks) = look_state.reporting_enrollment(false).ok().flatten() else {
+                return (false, false);
+            };
+            let account = ks.state.account_id;
+            let gate = look_state.upload_gate();
+            let credit = &look_state.backup_usage_cache.credit;
+            let held = were_held
+                || matches!(
+                    gate.known_hold(account),
+                    Some(UploadHold::OutOfCredit | UploadHold::MeteredNetwork)
+                )
+                || (try_credit && credit.refused_last(account));
+            (held, held && gate.hold(account).is_none())
+        })
+        .await
+        .unwrap_or_default();
+        if may_upload {
+            return;
+        }
+        were_held = held;
+    }
+}
+
 /// Waits for the scheduler's next look. The end of a pause brings it forward:
-/// an upload that waited for it goes on then, not up to five minutes later.
+/// an upload that waited for it goes on then, not up to five minutes later. So
+/// do another network, and the time to try again after a refusal for lack of
+/// credit.
 async fn until_next_look(state: &Arc<EngramState>, every: std::time::Duration) {
     let next = tokio::time::Instant::now() + every;
     let pause = || {
@@ -866,6 +1013,7 @@ async fn until_next_look(state: &Arc<EngramState>, every: std::time::Duration) {
         tokio::select! {
             () = tokio::time::sleep_until(next) => return,
             () = ended => break,
+            () = held_backups_may_upload(state) => break,
             () = state.backup_activity.pause_changed.notified() => {
                 if pause().await.is_none() {
                     break;
@@ -969,7 +1117,6 @@ pub(crate) async fn scheduler_loop_with_params(
                         }
                         None => 0,
                     };
-                let now_unix = now_ms / 1000;
                 // A config that does not parse leaves metered uploads off,
                 // the conservative default; the parse error is logged so the
                 // operator's opt-in is not silently ignored.
@@ -977,13 +1124,14 @@ pub(crate) async fn scheduler_loop_with_params(
                     .settings
                     .get()
                     .is_ok_and(|cfg| cfg.metered_upload_optin);
-                // Sample each signal once: the scheduler inputs and the
-                // status's last sample then describe the same moment.
-                let power = signals::sample_power_status();
-                let network_cost = signals::sample_network_cost();
-                let flags =
-                    signals::to_scheduler_flags(power.value, network_cost.value, metered_optin);
-                state.signals.record(now_unix, power, network_cost);
+                // One sample for the scheduler inputs, the running uploads and
+                // the status, so that they agree.
+                let sample = state.signals.current();
+                let flags = signals::to_scheduler_flags(
+                    sample.power.value,
+                    sample.network_cost.value,
+                    metered_optin,
+                );
                 let inputs = engram_core::scheduler::SchedulerInputs {
                     now_ms,
                     on_ac: flags.on_ac,
@@ -1007,10 +1155,8 @@ pub(crate) async fn scheduler_loop_with_params(
                 let staged_backlog = staged_backlog_count(&state);
                 // `cloud_configured` answers from the params and config alone;
                 // building a target here only to drop it cost a client per tick.
-                let can_publish = matches!(
-                    engram_core::scheduler::upload_gate(&inputs),
-                    engram_core::scheduler::UploadGate::Upload
-                ) && state.cloud_configured(&scheduler_params);
+                let can_publish = state.upload_gate().hold(ks.account_id).is_none()
+                    && state.cloud_configured(&scheduler_params);
                 Some((inputs, prepared_capture, staged_backlog, can_publish))
             })
             .await

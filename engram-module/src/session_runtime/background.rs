@@ -36,6 +36,10 @@ pub(crate) struct SessionBackground {
     pub(crate) uploads: Arc<SessionJobs>,
     pub(crate) first_copy_room: super::container_replacement::room::FirstCopyRoom,
     worker_tokens: Mutex<Option<(String, Arc<cloud::WorkerTokenCache>)>>,
+    /// Idle conversations whose lease can only be given back after one more
+    /// upload, which waits. Known here so that they aren't looked up in the
+    /// cloud again and again meanwhile.
+    release_needs_upload: Mutex<HashSet<[u8; 16]>>,
 }
 
 impl Default for SessionBackground {
@@ -45,11 +49,18 @@ impl Default for SessionBackground {
             uploads: Arc::new(SessionJobs::new(JobKind::Upload)),
             first_copy_room: Default::default(),
             worker_tokens: Mutex::new(None),
+            release_needs_upload: Mutex::default(),
         }
     }
 }
 
 impl SessionBackground {
+    pub(super) fn release_needs_upload(&self) -> std::sync::MutexGuard<'_, HashSet<[u8; 16]>> {
+        self.release_needs_upload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Renewals and participant doors build targets with different request
     /// policies. Share their worker token for the same endpoint; the token
     /// cache also checks the device, control head and generation on lookup.
