@@ -99,11 +99,18 @@ pub(crate) fn sweep_temps(data_dir: &Path, locks: &Locks) -> Result<(), CleanupE
     })
 }
 
-pub(crate) fn sweep_orphans(
+/// Delete the files of archives whose writing was given up before the program
+/// ended. A file that the store doesn't know stays. An archive is often the
+/// only copy of a Fonso and is in no backup, and the store can be newer or
+/// older than it: `ck upgrade --undo` puts the store from before the update
+/// back, and a damaged store is replaced by an empty one. Importing the file
+/// makes the archive known again.
+pub(crate) fn sweep_given_up(
     data_dir: &Path,
     locks: &Locks,
     store: &EngramStore,
 ) -> Result<(), CleanupError> {
+    let mut unknown = 0u64;
     for_file_name(&data_dir.join("archives"), |path, name| {
         if let Some(id) = name
             .strip_suffix(".ckagent")
@@ -111,10 +118,22 @@ pub(crate) fn sweep_orphans(
         {
             let lock = locks.for_id(id);
             let _guard = lock.lock().unwrap();
-            unlink_unowned(store, id, path)?;
+            if store.archive_write_given_up(id)? {
+                unlink_unowned(store, id, path)?;
+            } else if store.archive_id_owner(id)?.is_none() {
+                unknown += 1;
+            }
         }
         Ok(())
-    })
+    })?;
+    if unknown != 0 {
+        tracing::warn!(
+            n_files = unknown,
+            "the archive folder has archives that the local database doesn't know; they stay \
+            there, and importing one makes it usable again"
+        );
+    }
+    Ok(())
 }
 
 fn for_file_name(

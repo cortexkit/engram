@@ -879,6 +879,34 @@ fn restart_does_not_record_an_account_publication_when_its_directory_sync_fails(
     assert!(!Paths::new(&dir.0, ID).published.exists());
 }
 
+/// After an update is undone, or a damaged database is replaced, the store no
+/// longer knows archives that were made or imported since. Their files are the
+/// only copies.
+#[test]
+fn restart_keeps_an_archive_that_the_store_does_not_know() {
+    let _kdf_slot = test_support::kdf();
+    let (dir, state) = setup();
+    let accounts = state.keystore.as_ref().unwrap();
+    accounts.enroll_for_test();
+    accounts.mark_cloud_account([0xaa; 16]).unwrap();
+    let unknown = Paths::new(&dir.0, OTHER).published;
+    fs::create_dir_all(unknown.parent().unwrap()).unwrap();
+    fs::write(&unknown, b"an archive").unwrap();
+
+    // The store does know that this one was given up, and the program ended
+    // before the file was gone.
+    let params = request(ID, &[], None);
+    call(&state, "cut.seal", &params).unwrap();
+    let given_up = Paths::new(&dir.0, ID).published;
+    fs::write(&given_up, b"half an archive").unwrap();
+    let store = state.store.as_ref().unwrap();
+    store.abort_archive_source(ID).unwrap();
+
+    recover_startup(&state, store, &dir.0).unwrap();
+    assert_eq!(fs::read(&unknown).unwrap(), b"an archive");
+    assert!(!given_up.exists());
+}
+
 #[test]
 fn restart_reads_stream_frames_again_before_recording_an_account_publication() {
     let _kdf_slot = test_support::kdf();

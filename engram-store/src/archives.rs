@@ -769,6 +769,24 @@ impl EngramStore {
         })
     }
 
+    /// Whether this store positively knows that writing the archive was given
+    /// up, so that a file of that name holds nothing anybody counts on. An ID
+    /// that the store has never seen isn't one of these: the store can be new,
+    /// or an older copy that was put back.
+    pub fn archive_write_given_up(&self, id: [u8; 16]) -> Result<bool, EngramStoreError> {
+        Ok(self.inner.with_conn(|conn| {
+            // An archive can still be called off after it was written. Its job
+            // then stays `written`, and only the cut says so.
+            Ok(archive_source(conn, id)?.is_some_and(|source| {
+                source.row.state == CutState::Aborted
+                    || matches!(
+                        source.job.state,
+                        ArchiveJobState::Failed | ArchiveJobState::Aborted
+                    )
+            }))
+        })?)
+    }
+
     /// Find jobs whose ownership survived a process restart.
     pub fn writing_archive_ids(&self) -> Result<Vec<[u8; 16]>, EngramStoreError> {
         Ok(self.inner.with_conn(|conn| {

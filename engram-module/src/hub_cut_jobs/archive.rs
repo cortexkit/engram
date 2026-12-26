@@ -380,7 +380,7 @@ pub(crate) fn recover_startup(
     let locks = &state.hub_cuts.archive_locks;
     cleanup::sweep_temps(data_dir, locks)?;
     crate::archive::import::recover(state, store, data_dir)?;
-    cleanup::sweep_orphans(data_dir, locks, store)?;
+    cleanup::sweep_given_up(data_dir, locks, store)?;
     let mut resume = Vec::new();
     for id in store.writing_archive_ids()? {
         let lock = locks.for_id(id);
