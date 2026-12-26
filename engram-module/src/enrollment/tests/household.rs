@@ -65,6 +65,9 @@ impl Home {
                 if path.is_dir() {
                     return walk(&path, forms);
                 }
+                if crate::secret_scan::is_held_lease(&path) {
+                    return false;
+                }
                 let bytes = std::fs::read(&path).unwrap();
                 forms
                     .iter()

@@ -231,7 +231,8 @@ install_ci_nats() {
       "https://github.com/nats-io/nats-server/releases/download/v2.15.3/$archive"
     printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c
     if is_windows; then
-      unzip -q "$archive"
+      # Not every Windows image has unzip. Windows' own tar reads ZIP files.
+      "$WINDIR/System32/tar.exe" -xf "$archive"
     else
       tar -xzf "$archive"
     fi

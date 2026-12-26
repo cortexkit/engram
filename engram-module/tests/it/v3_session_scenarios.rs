@@ -408,6 +408,15 @@ async fn session_door_participant_child() {
         manifest::ModuleManifest, Flags, Frame, ModuleHelloBody, Priority, PROTOCOL_VERSION,
     };
     use subc_transport::{read_frame, write_frame};
+    // Nobody reads this child's output, so its failure goes into a file.
+    std::panic::set_hook(Box::new(|panic| {
+        let path = std::path::PathBuf::from(std::env::var("DOOR_CONNECTION").unwrap());
+        let id = std::env::var("DOOR_PARTICIPANT_ID").unwrap();
+        let _ = std::fs::write(
+            path.with_extension(format!("{id}.panic")),
+            panic.to_string(),
+        );
+    }));
     let nonce = subc_os::launch_nonce::launch_nonce().unwrap().unwrap();
     let id = std::env::var("DOOR_PARTICIPANT_ID").unwrap();
     let path = std::path::PathBuf::from(std::env::var("DOOR_CONNECTION").unwrap());
@@ -553,14 +562,18 @@ async fn spawn_participant(
     .with_connection_file_path(&daemon.connection_file_path)
     .spawn(subc_daemon::ModuleSpec {
         module_id: id.into(),
-        program: "/bin/sh".into(),
-        args: vec![
-            "-c".into(),
-            format!(
-                "exec '{}' --exact v3_session_scenarios::session_door_participant_child --ignored --nocapture",
-                std::env::current_exe().unwrap().display()
-            ),
-        ],
+        program: std::env::current_exe().unwrap(),
+        args: [
+            "--exact",
+            "v3_session_scenarios::session_door_participant_child",
+            "--ignored",
+            "--nocapture",
+            // The daemon adds its own arguments, which the test program would refuse.
+            // After this they count as test names that match nothing.
+            "--",
+        ]
+        .map(Into::into)
+        .into(),
         env,
         reserved: true,
         reserved_prefixes: vec![],
@@ -577,7 +590,13 @@ async fn spawn_participant(
     while !identity_path.exists() {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "participant {id} never registered"
+            "participant {id} never registered: {}",
+            std::fs::read_to_string(
+                daemon
+                    .connection_file_path
+                    .with_extension(format!("{id}.panic"))
+            )
+            .unwrap_or_default()
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }

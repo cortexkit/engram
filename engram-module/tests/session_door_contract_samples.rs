@@ -448,9 +448,12 @@ async fn session_door_contract_samples_match_production_replies() {
     fs::create_dir_all(&scratch).unwrap();
     let temp = tempfile::Builder::new()
         .prefix("engram-session-door-samples-")
-        .tempdir_in(scratch.canonicalize().unwrap())
+        .tempdir_in(std::path::absolute(&scratch).unwrap())
         .unwrap();
-    let temp_dir = temp.path();
+    // The daemon writes its connection file only into an owner-only folder. On Windows,
+    // a new folder has the rights of the one around it.
+    let temp_dir = &temp.path().join("run");
+    cortexkit_lease::create_private_dir(temp_dir).unwrap();
     let data_home = temp_dir.join("data");
     seed_cut_reads(&data_home);
     let connection_file = temp_dir.join("subc-conn.json");
@@ -508,10 +511,12 @@ async fn session_door_contract_samples_match_production_replies() {
     fs::write(&script, "approve\n".repeat(32)).unwrap();
     config.operator_script = Some(script);
     config.operator_events = Some(temp_dir.join("operator.events"));
-    let task = tokio::spawn(subc_daemon::bootstrap::run_with_config(config));
+    let mut task = tokio::spawn(subc_daemon::bootstrap::run_with_config(config));
     let deadline = Instant::now() + WAIT;
     while !connection_file.is_file() || !identity_file.is_file() {
-        assert!(!task.is_finished(), "daemon exited during bootstrap");
+        if task.is_finished() {
+            panic!("daemon exited during bootstrap: {:?}", (&mut task).await);
+        }
         assert!(
             Instant::now() < deadline,
             "daemon or participant did not start: {}",
