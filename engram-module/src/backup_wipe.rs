@@ -592,7 +592,7 @@ pub(crate) fn adopt_wipe_by_another_device(
         Err(failure) if failure.reason.0 == "backup_wipe_not_landed" => return Ok(false),
         Err(error) => return Err(error),
     };
-    Ok(adopt_signed_wipe(state, target, store, ks, act, false)? == Some(true))
+    Ok(adopt_signed_wipe(state, target, store, ks, act, true)? == Some(true))
 }
 
 /// How soon to look again at a wipe that the cloud hasn't finished.
@@ -614,7 +614,9 @@ pub(crate) fn adopt_pending_wipe(
 ) -> Result<Option<std::time::Duration>, (String, String)> {
     // Only backup records need this guard, and only a computer that has
     // published has any that a wipe can have made wrong. A first backup may
-    // hold the slot for hours, which must not hold back every conversation.
+    // hold the slot for hours, which must not hold back every conversation. It can
+    // also be published while this runs, so without the guard no backup record is
+    // touched below, also if there is one by then.
     let guard = store
         .newest_published_generation()
         .map_err(store_error)?
@@ -646,7 +648,13 @@ pub(crate) fn adopt_pending_wipe(
             ) {
                 crate::publication::newest_backup::outlived(store, kf, manifest, Some(act.0), None);
             }
-            adopt_signed_wipe(state, target, store, ks, act, head.is_some())
+            let published = store.newest_published_generation().map_err(store_error)?;
+            if guard.is_none() && published.is_some() {
+                // The first backup finished since. The next look takes the guard.
+                return Ok(None);
+            }
+            let backups_gone = guard.is_some() && head.is_none();
+            adopt_signed_wipe(state, target, store, ks, act, backups_gone)
         })
         .map_err(|failure| failure.reason)?;
     if adopted.is_none() {
@@ -678,20 +686,24 @@ pub(crate) fn adopt_pending_wipe(
 /// read the wipe yet can still upload for as long as its token lasts, and
 /// older builds uploaded for longer. The cloud itself is the evidence: a
 /// conversation's records are kept only if the cloud has the head they name.
+///
+/// `backups_gone` says that the cloud has no backup of this computer. The caller
+/// holds the run guard since before it asked, so that no backup can have been
+/// published since.
 fn adopt_signed_wipe(
     state: &EngramState,
     target: &cloud::CloudTarget,
     store: &engram_store::EngramStore,
     ks: &keystore::Keystore,
     (seq, wire): (u64, Vec<u8>),
-    has_head: bool,
+    backups_gone: bool,
 ) -> Result<Option<bool>, CloudFailure> {
     let recorded = match store.backup_wipe_journal().map_err(store_error)? {
         Some(journal) if journal.phase != "complete" => return Ok(None),
         journal => journal.is_some_and(|journal| journal.record_wire == wire),
     };
     let backups = !recorded
-        && !has_head
+        && backups_gone
         && store
             .newest_published_generation()
             .map_err(store_error)?

@@ -874,6 +874,53 @@ fn a_first_backup_right_after_a_wipe_stays_noted_real_worker() {
     this.close();
 }
 
+/// The first backup is published after this computer asked the cloud for its
+/// newest one, and before it read which wipe there was. The backup is newer than
+/// the wipe, so its records have to stay.
+#[test]
+fn a_first_backup_that_finishes_during_the_look_at_a_wipe_keeps_its_records_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xc9) else {
+        return;
+    };
+    this.wipe();
+    this.daily_check();
+    assert!(this.wipe_waiting());
+    let ks = this.state.enrollment().unwrap();
+    this.target.ensure_worker_token(&ks).unwrap();
+    let proxy = RecordingProxy::start(this.worker.base_url()).unwrap();
+    let looks = cloud::CloudTarget::new(proxy.url(), String::new(), None);
+    looks.ensure_worker_token(&ks).unwrap();
+    let (state, params) = (Arc::clone(&this.state), this.params.clone());
+    let mut first_backup = Some(move || state.backup_run_management(&params).unwrap());
+    let (done, published) = std::sync::mpsc::channel();
+    proxy.set_fault(Some(Box::new(move |request| {
+        if request.path.contains("/chain") {
+            if let Some(back_up) = first_backup.take() {
+                done.send(back_up()).unwrap();
+            }
+        }
+        None
+    })));
+
+    let adopt = || backup_wipe::adopt_pending_wipe(&this.state, &looks, this.store(), &ks).unwrap();
+    assert_eq!(adopt(), Some(backup_wipe::WIPE_RECHECK));
+    assert_eq!(published.try_recv().unwrap()["published"], true);
+    let kept = || {
+        assert!(this.newest_backup_note().exists());
+        let newest = this.store().newest_published_generation().unwrap();
+        assert_eq!(newest.unwrap().device_seq, 1);
+    };
+    kept();
+    // The next look finds the backup in the cloud.
+    assert_eq!(adopt(), None);
+    assert!(!this.wipe_waiting());
+    this.state.adopt_newest_backup();
+    kept();
+    this.close();
+}
+
 /// A computer without a backup in the cloud finds out only at the upload.
 #[test]
 fn a_first_backup_during_a_wipe_is_refused_in_plain_words_real_worker() {
