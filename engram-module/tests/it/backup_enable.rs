@@ -45,7 +45,7 @@ impl Drop for Daemon {
 
 async fn start_daemon(worker_url: &str, account_url: &str) -> Daemon {
     let base = support::unique_temp_dir("backup-enable");
-    std::fs::create_dir_all(&base).unwrap();
+    engram_core::private_fs::create_dir_all(&base).unwrap();
     let base = std::fs::canonicalize(base).unwrap();
     let config_home = base.join("config");
     support::use_dev_cloud(&config_home, worker_url);
