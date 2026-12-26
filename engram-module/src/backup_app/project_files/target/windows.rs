@@ -90,6 +90,22 @@ impl Directory {
         }
     }
 
+    /// A name that is too long can't exist.
+    pub(super) fn exists(&self, name: &str) -> io::Result<bool> {
+        match fs::symlink_metadata(self.path.join(name)) {
+            Ok(_) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn create_file(&self, name: &str) -> io::Result<File> {
         OpenOptions::new()
             .write(true)

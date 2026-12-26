@@ -116,6 +116,15 @@ impl Directory {
         }
     }
 
+    /// A name that is too long can't exist.
+    pub(super) fn exists(&self, name: &str) -> io::Result<bool> {
+        match fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(Errno::NOENT | Errno::NAMETOOLONG) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(super) fn create_file(&self, name: &str) -> io::Result<File> {
         Ok(File::from(fs::openat(
             &self.0,

@@ -56,6 +56,8 @@ Project files can go back to their original checkout, if Fonsos and Projects sti
 
 You can copy a project's backed-up files from another of your computers into its folder on this computer. Files you changed or deleted here are kept as they are. If the other computer has a different version, it is saved next to yours, with the other computer's name in the file name. The same happens to a file that a third computer brought here last, even if you didn't change it, because the version arriving now may be older.
 
+It also happens to a database that was open here when its program ended. Then a file with the same name plus `-wal` or `-journal` still lies beside it and can hold your latest changes. If you want the other computer's version, close the program, move your database and that file to another folder, and rename the copy.
+
 A file that is replaced keeps its permissions on this computer. A new file gets the permissions it was backed up with, and a new folder gets ordinary folder permissions.
 
 ### Fonso session history

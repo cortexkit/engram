@@ -199,6 +199,87 @@ enum Decision {
     Conflict,
 }
 
+impl Decision {
+    /// Whether the incoming content is at its own place after the bring.
+    fn leaves_the_incoming(&self) -> bool {
+        matches!(self, Self::Unchanged | Self::New | Self::Update)
+    }
+}
+
+const LOG_SUFFIXES: [&str; 2] = ["-wal", "-journal"];
+
+/// Where SQLite looks for the logs of the database `file`.
+fn logs_of(file: &str) -> [String; 2] {
+    LOG_SUFFIXES.map(|suffix| format!("{file}{suffix}"))
+}
+
+/// The database that `file` would be a log of. macOS and Windows find a log
+/// under any spelling of its suffix.
+fn database_of(file: &str) -> Option<&str> {
+    LOG_SUFFIXES.iter().find_map(|suffix| {
+        let (database, end) = file.split_at_checked(file.len().checked_sub(suffix.len())?)?;
+        let is_log = end.eq_ignore_ascii_case(suffix) && !target::split(database).1.is_empty();
+        is_log.then_some(database)
+    })
+}
+
+/// The files that this bring puts here, and what earlier ones left.
+struct Incoming<'a> {
+    files: &'a BTreeMap<String, Item>,
+    baselines: &'a BTreeMap<String, FileBaseline>,
+    computer: [u8; 16],
+}
+
+impl Incoming<'_> {
+    /// What `decide` says about the file at `path` by itself. `None` if this
+    /// bring has no such file.
+    fn alone(&self, dir: Option<&target::Directory>, path: &str) -> io::Result<Option<Decision>> {
+        let Some(item) = self.files.get(path).filter(|item| can_arrive(path, item)) else {
+            return Ok(None);
+        };
+        let baseline = self.baselines.get(path);
+        Ok(Some(decide(
+            item.digest,
+            target::read(dir, target::split(path).1)?,
+            baseline.and_then(|baseline| baseline.digest),
+            baseline.is_some_and(|baseline| baseline.computer == Some(self.computer)),
+        )))
+    }
+
+    /// Whether `file` has only incoming logs beside it after the bring.
+    fn brings_all_logs(&self, dir: Option<&target::Directory>, file: &str) -> io::Result<bool> {
+        for log in logs_of(file) {
+            let brought = match self.alone(dir, &log)? {
+                Some(decision) => decision.leaves_the_incoming(),
+                None => !target::exists(dir, target::split(&log).1)?,
+            };
+            if !brought {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the file at `path` can be put in its place without mixing the
+    /// database of one computer with the log of another. SQLite replays the log
+    /// it finds beside a database, and the backup doesn't say which files are
+    /// databases, so only the names count.
+    fn fits_its_neighbours(&self, dir: Option<&target::Directory>, path: &str) -> io::Result<bool> {
+        if !self.brings_all_logs(dir, path)? {
+            return Ok(false);
+        }
+        let Some(database) = database_of(path) else {
+            return Ok(true);
+        };
+        Ok(match self.alone(dir, database)? {
+            Some(decision) => {
+                decision.leaves_the_incoming() && self.brings_all_logs(dir, database)?
+            }
+            None => !target::exists(dir, target::split(database).1)?,
+        })
+    }
+}
+
 /// `last` is what the last bring left here. Only the computer it came from
 /// may replace it: from any other one, an unedited local file can be newer than
 /// the incoming one.
@@ -235,6 +316,12 @@ fn safe(path: &str) -> bool {
 /// names that Windows reserves or changes, such as `aux.c` or `notes: plan.md`.
 fn fits_here(path: &str) -> bool {
     !cfg!(windows) || path.split('/').all(windows_component_ok)
+}
+
+/// Whether a bring can write this file at all. It leaves out links and names
+/// that this system can't hold.
+fn can_arrive(path: &str, item: &Item) -> bool {
+    item.kind == ItemKind::File && fits_here(path)
 }
 
 fn project_items(entries: Vec<Entry>) -> Result<BTreeMap<String, Item>, Error> {
@@ -378,6 +465,8 @@ fn verified_copy(
 
 struct Conflict<'a> {
     reserved: &'a BTreeSet<String>,
+    brought: &'a Incoming<'a>,
+    path: &'a str,
     baseline: &'a FileBaseline,
     /// The computer the incoming file comes from, and the file's digest.
     computer: [u8; 16],
@@ -399,7 +488,37 @@ impl Conflict<'_> {
                 };
                 (name, path)
             })
-            .filter(|(_, path)| !self.reserved.contains(&path_key(path)))
+            .filter(|(_, path)| {
+                // The names of a database and its logs belong together.
+                std::iter::once(path.as_str())
+                    .chain(logs_of(path).iter().map(String::as_str))
+                    .chain(database_of(path))
+                    .all(|path| !self.reserved.contains(&path_key(path)))
+            })
+    }
+
+    /// Whether the copy can go to `name`, where `current` is now. A person can
+    /// have opened an earlier copy of a database, so its log is looked for, too.
+    fn has_room(
+        &self,
+        dir: Option<&target::Directory>,
+        (name, path): (&str, &str),
+        current: Local,
+    ) -> io::Result<bool> {
+        if !self.acceptable(path, current) {
+            return Ok(false);
+        }
+        if current == Local::File(self.incoming) {
+            // Nothing is replaced.
+            return Ok(true);
+        }
+        let logs = logs_of(name);
+        for name in logs.iter().map(String::as_str).chain(database_of(name)) {
+            if target::exists(dir, name)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// An earlier copy is replaced only by the computer it came from. Two
@@ -530,7 +649,7 @@ pub(super) fn run(
         if bring {
             source.check_pin(record.generation)?;
         }
-        if item.kind != ItemKind::File || !fits_here(path) {
+        if !can_arrive(path, item) {
             report.push("skipped", path, None);
             continue;
         }
@@ -549,7 +668,7 @@ pub(super) fn run(
         let current = target::read(dir.as_ref(), name)
             .map_err(io_error)
             .map_err(at_file)?;
-        let baseline = baselines.entry(path.clone()).or_default();
+        let mut baseline = baselines.remove(path).unwrap_or_default();
         let stored = (bring && !moved.contains(path)).then(|| baseline.clone());
         let decision = decide(
             item.digest,
@@ -557,9 +676,27 @@ pub(super) fn run(
             baseline.digest,
             baseline.computer == Some(record.computer),
         );
+        let brought = Incoming {
+            files: &files,
+            baselines: &baselines,
+            computer: record.computer,
+        };
+        let decision = match decision {
+            Decision::New | Decision::Update
+                if !brought
+                    .fits_its_neighbours(dir.as_ref(), path)
+                    .map_err(io_error)
+                    .map_err(at_file)? =>
+            {
+                Decision::Conflict
+            }
+            decision => decision,
+        };
         let conflict = Conflict {
             reserved: &reserved,
-            baseline,
+            brought: &brought,
+            path,
+            baseline: &baseline,
             computer: record.computer,
             incoming: item.digest,
             label: &label,
@@ -575,10 +712,15 @@ pub(super) fn run(
             Decision::Conflict if !bring => {
                 let copy = conflict
                     .candidates()
-                    .find_map(|(name, copy)| match target::read(dir.as_ref(), &name) {
-                        Ok(current) if conflict.acceptable(&copy, current) => Some(Ok(copy)),
-                        Ok(_) => None,
-                        Err(error) => Some(Err(io_error(error))),
+                    .find_map(|(name, copy)| {
+                        let room = target::read(dir.as_ref(), &name).and_then(|current| {
+                            conflict.has_room(dir.as_ref(), (&name, &copy), current)
+                        });
+                        match room {
+                            Ok(true) => Some(Ok(copy)),
+                            Ok(false) => None,
+                            Err(error) => Some(Err(io_error(error))),
+                        }
                     })
                     .expect("there are always more suffixes")
                     .map_err(at_file)?;
@@ -611,19 +753,20 @@ pub(super) fn run(
         }
         if bring && list != "keptLocal" {
             if let Some(copy) = &copy {
-                record_copy(baseline, copy, item.digest, record.computer);
+                record_copy(&mut baseline, copy, item.digest, record.computer);
             } else {
                 baseline.digest = Some(item.digest);
                 baseline.computer = Some(record.computer);
             }
-            if !already_recorded(stored.as_ref(), baseline, record) {
+            if !already_recorded(stored.as_ref(), &baseline, record) {
                 #[cfg(test)]
                 RECORDED.set(RECORDED.get() + 1);
                 store
-                    .record_project_file(record, path, baseline)
+                    .record_project_file(record, path, &baseline)
                     .map_err(crate::store_error)?;
             }
         }
+        baselines.insert(path.clone(), baseline);
         report.push(list, path, copy.as_deref());
     }
     for (path, baseline) in baselines {
@@ -666,7 +809,13 @@ fn install(
         {
             return Err(unsafe_path(io::Error::other("parent was replaced")));
         }
-        if dir.read(conflict.name).map_err(io_error)? == current {
+        // The file can have been edited or opened during the download.
+        if dir.read(conflict.name).map_err(io_error)? == current
+            && conflict
+                .brought
+                .fits_its_neighbours(Some(dir), conflict.path)
+                .map_err(io_error)?
+        {
             temp.install(conflict.name).map_err(io_error)?;
             after_rename()?;
             return Ok((
@@ -684,7 +833,12 @@ fn install(
     };
     for (name, copy) in conflict.candidates() {
         let preimage = dir.read(&name).map_err(io_error)?;
-        if !conflict.acceptable(&copy, preimage) {
+        let has_room = || {
+            conflict
+                .has_room(Some(dir), (&name, &copy), preimage)
+                .map_err(io_error)
+        };
+        if !has_room()? {
             continue;
         }
         if preimage == Local::File(item.digest) {
@@ -702,7 +856,7 @@ fn install(
         {
             return Err(unsafe_path(io::Error::other("parent was replaced")));
         }
-        if dir.read(&name).map_err(io_error)? != preimage {
+        if dir.read(&name).map_err(io_error)? != preimage || !has_room()? {
             continue;
         }
         temp.expect("prepared conflict file")
@@ -1298,6 +1452,147 @@ mod tests {
         assert_eq!(report["conflictsCount"], 1);
         assert_eq!(f.get("a"), "late edit");
         assert_eq!(f.get("a.from-Other PC"), "incoming");
+    }
+
+    /// Bring a file twice, with `log` beside it in between, and return where
+    /// the second version is and what the report says.
+    fn bring_beside(f: &Fixture, log: &str) -> Value {
+        f.bring(&[("x.db", "v1")]);
+        f.put(log, "changes made here");
+        let preview = f.merge(&[("x.db", "v2")], false, None, json!({})).unwrap();
+        let report = f.bring(&[("x.db", "v2")]);
+        assert_eq!(preview["conflicts"], report["conflicts"], "{log}");
+        assert_eq!(f.get(log), "changes made here");
+        report
+    }
+
+    /// With a write-ahead log, a database can be edited while its own file
+    /// still has the bytes of the last bring.
+    #[test]
+    fn project_files_never_replaces_a_file_beside_a_log_that_stays() {
+        for log in ["x.db-wal", "x.db-journal"] {
+            let f = Fixture::new();
+            let report = bring_beside(&f, log);
+            assert_eq!(report["updatedCount"], 0, "{report}");
+            assert_eq!(
+                report["conflicts"],
+                json!([{"path":"x.db","copy":"x.db.from-Other PC"}])
+            );
+            assert_eq!(f.get("x.db"), "v1");
+            assert_eq!(f.get("x.db.from-Other PC"), "v2");
+
+            // The person opened the copy as well, and its log is still there.
+            let of_the_copy = log.replace("x.db", "x.db.from-Other PC");
+            f.put(&of_the_copy, "changes made here");
+            for (data, copy) in [
+                ("v3", "x.db.from-Other PC-2"),
+                ("v4", "x.db.from-Other PC-2"),
+            ] {
+                let report = f.bring(&[("x.db", data)]);
+                assert_eq!(report["conflicts"][0]["copy"], copy, "{report}");
+                assert_eq!(f.get(copy), data);
+            }
+            assert_eq!(f.get("x.db.from-Other PC"), "v2");
+
+            // Closing a database without changes removes its log.
+            fs::remove_file(f.target.join(log)).unwrap();
+            assert_eq!(f.bring(&[("x.db", "v5")])["updated"], json!(["x.db"]));
+            assert_eq!(f.get("x.db"), "v5");
+        }
+    }
+
+    /// These systems find the log of `x.db` under this name, too.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn project_files_finds_a_log_in_another_spelling() {
+        let f = Fixture::new();
+        assert_eq!(bring_beside(&f, "X.DB-WAL")["conflictsCount"], 1);
+        assert_eq!(f.get("x.db"), "v1");
+    }
+
+    #[test]
+    fn project_files_replaces_a_database_together_with_its_log() {
+        let f = Fixture::new();
+        f.bring(&[("x.db", "v1"), ("x.db-wal", "log 1")]);
+        let both = [("x.db", "v2"), ("x.db-wal", "log 2")];
+        let report = f.bring(&both);
+        assert_eq!(report["updated"], json!(["x.db", "x.db-wal"]), "{report}");
+        assert_eq!(f.get("x.db-wal"), "log 2");
+
+        // The log is gone on the other computer, and removals don't delete
+        // files here.
+        let report = f.bring(&[("x.db", "v3")]);
+        assert_eq!(report["removedOnSource"], json!(["x.db-wal"]));
+        assert_eq!(report["conflicts"][0]["copy"], "x.db.from-Other PC");
+        assert_eq!(
+            (f.get("x.db"), f.get("x.db-wal")),
+            ("v2".into(), "log 2".into())
+        );
+
+        // One of the two was edited here, so neither is replaced.
+        f.put("x.db-wal", "changes made here");
+        let report = f.bring(&[("x.db", "v4"), ("x.db-wal", "log 4")]);
+        assert_eq!(report["conflictsCount"], 2, "{report}");
+        assert_eq!(f.get("x.db"), "v2");
+        assert_eq!(f.get("x.db-wal"), "changes made here");
+    }
+
+    /// The log of another computer's database would change the one here.
+    #[test]
+    fn project_files_never_puts_a_log_beside_a_database_that_stays() {
+        let f = Fixture::new();
+        f.bring(&[("x.db", "v1")]);
+        f.put("x.db", "my edit");
+        f.put("notes", "only here");
+        let files = [
+            ("notes-journal", "log"),
+            ("x.db", "v1"),
+            ("x.db-wal", "log"),
+        ];
+        let preview = f.merge(&files, false, None, json!({})).unwrap();
+        for report in [preview, f.bring(&files)] {
+            assert_eq!(report["keptLocal"], json!(["x.db"]), "{report}");
+            assert_eq!(
+                report["conflicts"],
+                json!([
+                    {"path":"notes-journal","copy":"notes-journal.from-Other PC"},
+                    {"path":"x.db-wal","copy":"x.db-wal.from-Other PC"}
+                ])
+            );
+        }
+        assert_eq!(f.get("x.db"), "my edit");
+        for log in ["x.db-wal", "notes-journal"] {
+            assert!(!f.target.join(log).exists(), "{log}");
+        }
+    }
+
+    /// This bring has a file with the name that the log of the copy would have,
+    /// in a spelling that some systems take for the same name.
+    #[test]
+    fn project_files_never_names_a_copy_like_the_database_of_an_incoming_log() {
+        let f = Fixture::new();
+        f.put("x.db", "mine");
+        let files = [("x.db", "theirs"), ("x.db.FROM-other pc-WAL", "log")];
+        let report = f.bring(&files);
+        assert_eq!(
+            report["conflicts"],
+            json!([{"path":"x.db","copy":"x.db.from-Other PC-2"}])
+        );
+        assert_eq!(report["newFiles"], json!(["x.db.FROM-other pc-WAL"]));
+    }
+
+    #[test]
+    fn project_files_looks_for_a_log_again_before_install() {
+        let f = Fixture::new();
+        f.bring(&[("x.db", "v1")]);
+        let log = f.target.join("x.db-wal");
+        BEFORE_INSTALL.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || fs::write(log, "late").unwrap()))
+        });
+        let report = f.bring(&[("x.db", "v2")]);
+        assert_eq!(report["conflictsCount"], 1, "{report}");
+        assert_eq!(f.get("x.db"), "v1");
+        assert_eq!(f.get("x.db.from-Other PC"), "v2");
     }
 
     #[test]

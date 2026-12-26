@@ -44,6 +44,11 @@ pub(super) fn read(dir: Option<&native::Directory>, name: &str) -> io::Result<Lo
     dir.map_or(Ok(Local::Missing), |dir| dir.read(name))
 }
 
+/// Whether anything is called `name`, without reading it.
+pub(super) fn exists(dir: Option<&native::Directory>, name: &str) -> io::Result<bool> {
+    dir.map_or(Ok(false), |dir| dir.exists(name))
+}
+
 pub(super) struct Temp<'a> {
     dir: &'a native::Directory,
     name: String,

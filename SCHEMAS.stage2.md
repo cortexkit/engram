@@ -1349,11 +1349,16 @@ which are `{path, copy}`. A conflict leaves the destination alone and puts the
 incoming content beside it. A file changed on both sides is a conflict. So is a
 file that differs from the incoming one and was last brought from another
 computer, even if nobody edited it here: the incoming one may be older. The
-computer it came from can still update it. `removedOnSource` lists only files
+computer it came from can still update it. Some files belong together by their
+names: SQLite keeps the log of the database `x.db` in `x.db-wal` or
+`x.db-journal`, and an old log would change a new database. So a file isn't
+replaced or added beside such a log that this bring doesn't replace as well, and
+a log isn't put beside a file that stays as it is. Both are conflicts, also for
+ordinary files with such names. `removedOnSource` lists only files
 last brought from this same computer. `skipped` lists links, and on Windows
 also files whose name or folder name Windows can't hold; the rest is brought.
 An existing copy is replaced only if an earlier bring recorded it, its bytes
-are unchanged and it came from this same computer. A copy from another computer
+are unchanged, no log lies beside it, and it came from this same computer. A copy from another computer
 with the same name, or from one that wasn't recorded, stays, and the new one
 gets the next free name. If a crash completed a copy's rename but not its
 record, the next bring leaves that copy alone and may add another at the next
