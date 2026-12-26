@@ -1,5 +1,6 @@
 //! What every client for a server on the internet shares: which certificates it
-//! accepts, which proxy it takes, and how it names a fault of either.
+//! accepts, which proxy it takes, and how it names a fault of either or of this
+//! computer's clock.
 
 use std::error::Error;
 
@@ -50,22 +51,25 @@ fn proxy_for(url: &reqwest::Url) -> Option<proxy::Proxy> {
     proxy::for_target(url.scheme(), url.host_str()?, url.port_or_known_default()?)
 }
 
-/// What kept a request from getting past this computer's proxy.
+/// What on this computer kept a request from the cloud's service: its proxy, or its
+/// clock, by which every signed sign-in is refused as too old or too new.
 ///
 /// The retries and the schedule treat it like any other unreachable cloud, because
-/// it passes by itself when somebody changes the network. So it isn't a kind of
-/// error of its own there. The text of the lost connection carries it (`mark`), and
-/// only where people read the failure do its code and words take over
-/// (`name_proxy_fault`).
+/// it passes by itself when somebody changes the network or sets the clock. So it
+/// isn't a kind of error of its own there. The text of the failure carries it
+/// (`mark`), and only where people read the failure do its code and words take over
+/// (`name_local_fault`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProxyFault {
+pub(crate) enum LocalFault {
     Unreachable,
     Refused,
     SignIn,
+    /// Only after the cloud's answer proved it.
+    Clock,
 }
 
-impl ProxyFault {
-    const ALL: [Self; 3] = [Self::Unreachable, Self::Refused, Self::SignIn];
+impl LocalFault {
+    const ALL: [Self; 4] = [Self::Unreachable, Self::Refused, Self::SignIn, Self::Clock];
 
     /// The proxy's fault in a failed request, if it was the proxy's.
     pub(crate) fn of(error: &(dyn Error + 'static)) -> Option<Self> {
@@ -82,6 +86,7 @@ impl ProxyFault {
             Self::Unreachable => "cloud_proxy_unreachable",
             Self::Refused => "cloud_proxy_refused",
             Self::SignIn => "cloud_proxy_sign_in",
+            Self::Clock => "clock_wrong",
         }
     }
 
@@ -98,6 +103,10 @@ impl ProxyFault {
                 "The proxy that's set on this computer wants a sign-in that Backup and Restore \
                  doesn't have."
             }
+            Self::Clock => {
+                "This computer's clock is wrong, so Backup and Restore can't use the cloud. Turn on \
+                 automatic date and time."
+            }
         }
     }
 
@@ -105,7 +114,7 @@ impl ProxyFault {
         Self::ALL.into_iter().find(|fault| fault.code() == code)
     }
 
-    /// The text of a lost connection with this fault in it.
+    /// The text of a failure with this fault in it.
     pub(crate) fn mark(self, detail: &str) -> String {
         format!("[{}] {detail}", self.code())
     }
@@ -131,11 +140,11 @@ impl ProxyFault {
     }
 }
 
-/// The proxy's fault behind a refusal, if the refusal says no more than that the
+/// This computer's fault behind a refusal, if the refusal says no more than that the
 /// cloud couldn't be reached. Others keep their code, because it says what to do next:
 /// a deletion that is in the cloud but not yet here stays that, whatever kept this
 /// computer from reading it back.
-pub(crate) fn proxy_fault_behind(code: &str, detail: &str) -> Option<ProxyFault> {
+pub(crate) fn local_fault_behind(code: &str, detail: &str) -> Option<LocalFault> {
     let is_unreachable = matches!(
         code.strip_prefix("publish_").unwrap_or(code),
         "cloud_unreachable"
@@ -148,20 +157,21 @@ pub(crate) fn proxy_fault_behind(code: &str, detail: &str) -> Option<ProxyFault>
             | "cloud_genesis_failed"
             | "cloud_publish_failed"
             | "restore_pin_failed"
+            | "gateway_refused"
     ) || matches!(
         code,
         engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE | engram_store::TRANSIENT_DEDUP_READ_CODE
     );
     is_unreachable
-        .then(|| ProxyFault::marked_in(detail))
+        .then(|| LocalFault::marked_in(detail))
         .flatten()
 }
 
 /// A failure as people should read it. Only for what leaves the module or is shown:
 /// the code that comes in decides about retries and the schedule, the one that comes
 /// out doesn't.
-pub(crate) fn name_proxy_fault((code, detail): (String, String)) -> (String, String) {
-    match proxy_fault_behind(&code, &detail) {
+pub(crate) fn name_local_fault((code, detail): (String, String)) -> (String, String) {
+    match local_fault_behind(&code, &detail) {
         Some(fault) => (fault.code().into(), fault.message().into()),
         None => (code, detail),
     }
@@ -169,13 +179,13 @@ pub(crate) fn name_proxy_fault((code, detail): (String, String)) -> (String, Str
 
 /// The same for a log line that has only the code. It's all that a public report keeps.
 pub(crate) fn logged_code<'a>(code: &'a str, detail: &str) -> &'a str {
-    proxy_fault_behind(code, detail).map_or(code, |fault| fault.code())
+    local_fault_behind(code, detail).map_or(code, |fault| fault.code())
 }
 
 /// A sentence of our own for a failed read of the cloud. It leaves out the error, but
-/// not that the proxy was the reason.
+/// not that this computer's proxy or clock was the reason.
 pub(crate) fn read_failure(error: &impl std::fmt::Debug, sentence: &str) -> String {
-    match ProxyFault::marked_in(&format!("{error:?}")) {
+    match LocalFault::marked_in(&format!("{error:?}")) {
         Some(fault) => fault.mark(sentence),
         None => sentence.into(),
     }

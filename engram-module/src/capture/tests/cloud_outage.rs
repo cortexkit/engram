@@ -321,6 +321,49 @@ fn refusals_halt_the_schedule_after_three_also_with_offline_runs_between_them() 
     assert_eq!(f.waiting(), waiting, "a halted schedule makes no backup");
 }
 
+/// The real Worker judges the sign-in, so this also proves that its answer is still
+/// understood.
+#[test]
+fn a_wrong_clock_is_named_and_the_waiting_backup_goes_on_once_it_is_right() {
+    struct UsualClock;
+    impl Drop for UsualClock {
+        fn drop(&mut self) {
+            cloud::TEST_CLOCK_OFFSET_MS.set(0);
+        }
+    }
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xb7) else { return };
+    let _usual_clock = UsualClock;
+    f.unplug();
+    f.tick();
+    f.proxy.set_fault(None);
+    assert_eq!(f.waiting(), 1);
+
+    // Each upload signs in anew.
+    const TEN_MINUTES: i64 = 10 * 60 * 1000;
+    for offset in [-TEN_MINUTES, TEN_MINUTES] {
+        cloud::TEST_CLOCK_OFFSET_MS.set(offset);
+        let failure = f.state.backup_publish_inner(&f.params).unwrap_err();
+        let (code, message) = https::name_local_fault(failure.clone());
+        assert_eq!(code, "clock_wrong", "{failure:?}");
+        assert_eq!(message, https::LocalFault::Clock.message());
+        let (_, health, _) = f.state.health_report();
+        let sentence = message.trim_end_matches('.');
+        assert!(health.contains(sentence), "{health}");
+        // It passes like an outage, so it may not stop the schedule.
+        let run = capture::run::RunContext::new(engram_store::CaptureCaller::Scheduler);
+        let counted = f.state.outcome_for_the_count(&run, &Err(failure));
+        assert_eq!(
+            counted.unwrap().0,
+            engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE
+        );
+    }
+
+    cloud::TEST_CLOCK_OFFSET_MS.set(0);
+    assert!(f.upload_waiting());
+    assert_eq!(f.waiting(), 0);
+}
+
 #[test]
 fn after_a_proxy_refused_the_next_backup_comes_at_its_usual_time() {
     let server = test_proxy::server();
@@ -360,8 +403,8 @@ fn backs_up_behind_a_refusing_proxy() {
             .backup_run(&away, engram_store::CaptureCaller::Scheduler, environment)
             .unwrap_err();
         assert_eq!(code, "publish_cloud_health_failed", "{detail}");
-        let fault = https::ProxyFault::marked_in(&detail);
-        assert_eq!(fault, Some(https::ProxyFault::Refused), "{detail}");
+        let fault = https::LocalFault::marked_in(&detail);
+        assert_eq!(fault, Some(https::LocalFault::Refused), "{detail}");
         assert_eq!(f.waiting(), run);
         assert_eq!(f.streak(), 0);
     }

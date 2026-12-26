@@ -15,8 +15,8 @@ use plan::{Plan, Query, Selector};
 
 pub(crate) const OPERATION: &str = "backup.delete_restore_points";
 
-/// The cloud could not be read, said without the error but with the proxy if that
-/// was the reason.
+/// The cloud could not be read, said without the error but with this computer's
+/// proxy or clock if that was the reason.
 fn unreadable(error: &impl std::fmt::Debug, sentence: &str) -> Refusal {
     Refusal::new(
         "cloud_read_error",

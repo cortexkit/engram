@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::vault::AccountToken;
-use crate::https::ProxyFault;
+use crate::https::LocalFault;
 
 const ACCOUNT_URL: &str = "https://account.cortexkit.io";
 const ENABLE_PATH: &str = "/v1/machine/backup-enable";
@@ -29,7 +29,7 @@ pub(super) struct Client {
 pub(super) enum Error {
     Unavailable,
     /// The account service can't be reached because of this computer's proxy.
-    Proxy(ProxyFault),
+    Proxy(LocalFault),
     InvalidReply,
     Refused {
         status: u16,
@@ -241,7 +241,7 @@ impl Client {
 
 async fn send(request: reqwest::RequestBuilder) -> Result<Zeroizing<Vec<u8>>, Error> {
     let response = request.send().await.map_err(|error| {
-        ProxyFault::of(&error).map_or(Error::Unavailable, |fault| {
+        LocalFault::of(&error).map_or(Error::Unavailable, |fault| {
             fault.log(error.url());
             Error::Proxy(fault)
         })

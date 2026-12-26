@@ -16,7 +16,7 @@ fn error_frame(code: &str, message: &str) -> Value {
 
 #[test]
 fn a_reply_names_the_proxys_fault_in_place_of_an_unreachable_cloud() {
-    for fault in ProxyFault::ALL {
+    for fault in LocalFault::ALL {
         let detail = format!("GET /chain failed: Http({:?})", fault.mark("no tunnel"));
         for code in ["cloud_unreachable", "publish_cloud_health_failed"] {
             let error = error_frame(code, &detail);
@@ -36,7 +36,7 @@ fn a_reply_names_the_proxys_fault_in_place_of_an_unreachable_cloud() {
 #[test]
 fn a_proxys_fault_is_named_wherever_a_refusal_says_its_message() {
     use crate::backup_app::request_keys::Refusal;
-    for fault in ProxyFault::ALL {
+    for fault in LocalFault::ALL {
         let refusal = Refusal::from(("cloud_read_error".into(), fault.mark("no tunnel")));
         assert_eq!(refusal.code, fault.code());
         assert_eq!(refusal.detail, json!({"message": fault.message()}));
@@ -47,7 +47,7 @@ fn a_proxys_fault_is_named_wherever_a_refusal_says_its_message() {
         let mut error = json!({
             "code": "cloud_read_error", "message": text, "detail": {"message": text, "size": 3},
         });
-        crate::name_proxy_fault_in(&mut error);
+        crate::name_local_fault_in(&mut error);
         let expected = json!({"message": fault.message(), "size": 3});
         assert_eq!(error["detail"], expected);
     }
@@ -55,7 +55,7 @@ fn a_proxys_fault_is_named_wherever_a_refusal_says_its_message() {
 
 #[test]
 fn a_refusal_that_says_what_to_do_next_keeps_its_code() {
-    let detail = ProxyFault::Refused.mark("no tunnel");
+    let detail = LocalFault::Refused.mark("no tunnel");
     let error = error_frame("landed_unreconciled", &detail);
     assert_eq!(error["code"], "landed_unreconciled");
     // And without a proxy an unreachable cloud stays one.
@@ -69,8 +69,8 @@ fn a_refusal_that_says_what_to_do_next_keeps_its_code() {
 fn our_own_sentence_for_a_failed_read_keeps_the_proxys_fault() {
     let sentence = "Cloud restore points could not be read.";
     let lost = |text: String| crate::cloud::CloudError::Http(text);
-    let error = lost(ProxyFault::SignIn.mark("no tunnel"));
+    let error = lost(LocalFault::SignIn.mark("no tunnel"));
     let refusal = ("cloud_read_error".into(), read_failure(&error, sentence));
-    assert_eq!(name_proxy_fault(refusal).0, "cloud_proxy_sign_in");
+    assert_eq!(name_local_fault(refusal).0, "cloud_proxy_sign_in");
     assert_eq!(read_failure(&lost("reset".into()), sentence), sentence);
 }

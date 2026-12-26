@@ -13,7 +13,7 @@ use crate::{
         account_gone::{ceremony_pending, ACCOUNT_EXISTS},
         recovery_seal::{vault_genesis, RecoverySealKey},
     },
-    https::{proxy_fault_behind, ProxyFault},
+    https::{local_fault_behind, LocalFault},
     keystore::{backup_setup::PendingSetup, KeystoreError, KeystoreFile},
     EngramState,
 };
@@ -463,9 +463,9 @@ async fn make_room(state: &Arc<EngramState>, cancel: &CancellationToken) -> Resu
             "busy" if started.elapsed() < SHORT_WAIT => pause(cancel, SHORT_RETRY).await?,
             "keys_unavailable" | "keys_missing" => return Err(Setup::failure("vault_unavailable")),
             "cloud_unreachable" | "gateway_refused" => {
-                let fault = proxy_fault_behind(&code, &detail);
+                let fault = local_fault_behind(&code, &detail);
                 return Err(Setup::failure(
-                    fault.map_or("cloud_unavailable", ProxyFault::code),
+                    fault.map_or("cloud_unavailable", LocalFault::code),
                 ));
             }
             _ => return Err(Setup::failure("internal")),
@@ -482,14 +482,14 @@ enum Upload {
     AccountInactive,
     OldBackupCleanup { until_ms: Option<u64> },
     Refused,
-    NotPastProxy(ProxyFault),
+    NotPastProxy(LocalFault),
     Internal,
 }
 
 impl Upload {
     /// The end of an upload whose last request got no answer, and that can't be in
     /// the cloud.
-    fn unanswered(fault: Option<ProxyFault>) -> Self {
+    fn unanswered(fault: Option<LocalFault>) -> Self {
         fault.map_or(Self::Refused, Self::NotPastProxy)
     }
 }
@@ -882,7 +882,7 @@ fn retryable(setup: &Setup) -> bool {
     matches!(
         setup.reason,
         Some("vault_unavailable" | "cloud_unavailable")
-    ) || setup.reason.and_then(ProxyFault::from_code).is_some()
+    ) || setup.reason.and_then(LocalFault::from_code).is_some()
 }
 
 pub(super) fn account_failure(error: account::Error) -> Setup {

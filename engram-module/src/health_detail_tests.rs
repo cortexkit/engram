@@ -1362,7 +1362,7 @@ fn no_failed_upload_claims_to_be_retried_during_a_pause() {
 
 #[test]
 fn a_failed_session_upload_names_the_proxy_that_was_the_reason() {
-    use crate::https::ProxyFault;
+    use crate::https::LocalFault;
 
     let state = EngramState::default();
     state.refresh_health_cache();
@@ -1381,8 +1381,8 @@ fn a_failed_session_upload_names_the_proxy_that_was_the_reason() {
     };
     failed(1, None);
     assert_eq!(shown(), SESSION_UPLOAD_HEALTH_SUMMARY);
-    failed(2, Some(ProxyFault::SignIn));
-    assert_eq!(shown(), ProxyFault::SignIn.message());
+    failed(2, Some(LocalFault::SignIn));
+    assert_eq!(shown(), LocalFault::SignIn.message());
     // Another computer has that conversation now, so its failure doesn't count.
     state
         .session_progress_health
@@ -1407,7 +1407,7 @@ fn a_session_upload_behind_a_proxy_ends_in_its_sentence() {
 #[test]
 #[ignore = "runs in a child process with a proxy"]
 fn uploads_a_session_behind_a_proxy() {
-    use crate::https::{test_proxy::server_url, ProxyFault};
+    use crate::https::{test_proxy::server_url, LocalFault};
     use engram_store::{LeasePubOk, LeaseRow, LeaseState};
 
     let (path, state) = crate::test_support::ceremony_test_state();
@@ -1447,7 +1447,7 @@ fn uploads_a_session_behind_a_proxy() {
     state.refresh_health_cache();
     // The other problem is that this computer has no backup yet.
     let (_, _, _, summary) = state.health_report_with_summary();
-    let proxy = ProxyFault::Refused.message().trim_end_matches('.');
+    let proxy = LocalFault::Refused.message().trim_end_matches('.');
     assert_eq!(
         summary,
         Some(format!("{proxy}; and 1 other problem.")),

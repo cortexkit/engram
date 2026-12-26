@@ -1,7 +1,7 @@
 use super::usage::{forecast, Forecast};
 use super::*;
 use crate::health::{HealthSnapshot, PublishFailure};
-use crate::https::ProxyFault;
+use crate::https::LocalFault;
 use crate::management::{dispatch_management_op, BACKUP_OVERVIEW_OP, BACKUP_USAGE_OP};
 use crate::test_support::{
     ceremony_test_state, kdf, publish_staleness_fixture, upload_retry_fixture,
@@ -387,9 +387,9 @@ fn overview_health_and_history_name_the_proxy_that_stopped_an_upload() {
     let (path, state, account) = overview_fixture(None);
     let store = state.store.as_ref().unwrap();
     for fault in [
-        ProxyFault::Unreachable,
-        ProxyFault::Refused,
-        ProxyFault::SignIn,
+        LocalFault::Unreachable,
+        LocalFault::Refused,
+        LocalFault::SignIn,
     ] {
         for code in ["cloud_health_failed", "publish_upload_transient"] {
             let failure = (code.to_owned(), fault.mark("no tunnel"));

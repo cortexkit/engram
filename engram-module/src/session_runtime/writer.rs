@@ -365,7 +365,7 @@ impl EngramState {
         if let Ok(mut progress) = self.session_progress_health.lock() {
             match &result {
                 Err((_, reason)) if !credit_paused => {
-                    let fault = crate::https::ProxyFault::marked_in(reason);
+                    let fault = crate::https::LocalFault::marked_in(reason);
                     progress.upload_errors.insert(session_ref, fault);
                 }
                 _ => {

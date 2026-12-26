@@ -23,6 +23,8 @@ pub(crate) use backup_setup::WriteVerdict;
 mod cut_off;
 mod device_auth;
 pub(crate) use device_auth::WorkerTokenCache;
+#[cfg(test)]
+pub(crate) use device_auth::TEST_CLOCK_OFFSET_MS;
 mod device_name;
 mod http;
 mod lifecycle;

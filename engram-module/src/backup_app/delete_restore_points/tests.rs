@@ -397,7 +397,7 @@ fn a_deletion_names_the_proxy_that_kept_it_from_the_cloud() {
 #[test]
 #[ignore = "runs in a child process with a proxy"]
 fn deletes_behind_a_proxy() {
-    use crate::https::{test_proxy::server_url, ProxyFault};
+    use crate::https::{test_proxy::server_url, LocalFault};
     let seal_key = crate::enrollment::recovery_seal::RecoverySealKey {
         id: [1; 16],
         key: zeroize::Zeroizing::new([1; 32]),
@@ -411,7 +411,7 @@ fn deletes_behind_a_proxy() {
     state.keystore.as_ref().unwrap().write_legacy_for_test(&ks);
     state.settings.test_cloud_url(&server_url());
     let state = with_operator(state);
-    let fault = ProxyFault::Refused;
+    let fault = LocalFault::Refused;
 
     // The preview, as an app gets it.
     let shown = runtime().block_on(async {
@@ -446,7 +446,7 @@ fn deletes_behind_a_proxy() {
         assert_eq!(refusal.code, code);
         let message = refusal.detail["message"].as_str().unwrap().to_owned();
         assert_eq!(message, fault.mark(sentence));
-        let named = crate::https::name_proxy_fault((refusal.code, message));
+        let named = crate::https::name_local_fault((refusal.code, message));
         assert_eq!(named, (fault.code().into(), fault.message().into()));
     };
     names_the_proxy(

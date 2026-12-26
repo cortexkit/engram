@@ -1,7 +1,7 @@
 //! The only two writes authorized by a backup-enable attestation alone.
 
 use super::{exchange, hex, AttemptError, CloudError, CloudTarget};
-use crate::https::ProxyFault;
+use crate::https::LocalFault;
 use reqwest::header::HeaderValue;
 
 const ATTESTATION_HEADER: &str = "x-engram-enable-attestation";
@@ -12,7 +12,7 @@ pub(crate) enum WriteVerdict {
     AlreadyExists,
     Unanswered,
     /// Unanswered because of this computer's proxy.
-    NotPastProxy(ProxyFault),
+    NotPastProxy(LocalFault),
     ExpiredOrInvalid,
     NeedsCredit,
     AccountInactive,
@@ -142,7 +142,7 @@ fn setup_write(
     let reply = match exchange(request.header(ATTESTATION_HEADER, attestation)) {
         Ok(reply) => reply,
         Err(AttemptError::Transport(detail)) => {
-            return ProxyFault::marked_in(&detail)
+            return LocalFault::marked_in(&detail)
                 .map_or(WriteVerdict::Unanswered, WriteVerdict::NotPastProxy)
         }
         Err(_) => return WriteVerdict::Refused,
@@ -263,6 +263,6 @@ mod tests {
         let base = crate::https::test_proxy::server_url();
         let target = CloudTarget::for_backup_setup(base.clone()).unwrap();
         let verdict = setup_write(target.client().put(base), "jwt", |_, _| false, |_| true);
-        assert_eq!(verdict, WriteVerdict::NotPastProxy(ProxyFault::Refused));
+        assert_eq!(verdict, WriteVerdict::NotPastProxy(LocalFault::Refused));
     }
 }

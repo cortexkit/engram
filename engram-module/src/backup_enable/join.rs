@@ -16,7 +16,7 @@ use crate::{
         account_gone::{ceremony_pending, ACCOUNT_EXISTS},
         key_refresh::HISTORY_MISMATCH,
     },
-    https::{proxy_fault_behind, ProxyFault},
+    https::{local_fault_behind, LocalFault},
     EngramState,
 };
 use engram_store::{BackupRequestPending, BackupRequestUpdate};
@@ -974,12 +974,13 @@ fn keep_waiting(
 }
 
 /// What a failed step of this computer waits for, if a person can help with it:
-/// its vault, for example because it is locked, or the proxy in its settings.
+/// its vault, for example because it is locked, or its proxy or
+/// clock.
 pub(super) fn waiting_on((code, detail): &(String, String)) -> Option<&'static str> {
     if code == "keys_unavailable" {
         return Some(VAULT_UNAVAILABLE);
     }
-    proxy_fault_behind(code, detail).map(ProxyFault::code)
+    local_fault_behind(code, detail).map(LocalFault::code)
 }
 
 /// Install the keys from the other computer's answer. `None` means to try

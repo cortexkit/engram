@@ -224,8 +224,9 @@ pub(crate) struct HealthSnapshot {
     pub(crate) session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
     pub(crate) session_backup: SessionBackupStatus,
     pub(crate) session_phases: std::collections::BTreeMap<SessionBackupPhase, usize>,
-    /// The proxy's fault that kept a session's upload from the cloud.
-    pub(crate) session_upload_fault: Option<crate::https::ProxyFault>,
+    /// The fault of this computer's proxy or clock that kept a session's upload
+    /// from the cloud.
+    pub(crate) session_upload_fault: Option<crate::https::LocalFault>,
     pub(crate) local_sessions_only: bool,
     pub(crate) enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
@@ -715,7 +716,7 @@ fn waiting_for_worker_sentence(count: usize) -> String {
     )
 }
 
-/// The proxy stops every upload alike, so its fault is what a person has to know,
+/// This computer's proxy or clock stops every upload alike, so its fault is what a person has to know,
 /// also if another session failed for a different reason.
 fn session_upload_sentence(snap: &HealthSnapshot) -> &'static str {
     snap.session_upload_fault
@@ -831,7 +832,7 @@ pub(crate) fn paused_failure_sentence(code: &str) -> Option<&'static str> {
 fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
     use engram_core::cloud::v3::refusal::Refusal;
 
-    if let Some(fault) = crate::https::ProxyFault::from_code(&failure.code) {
+    if let Some(fault) = crate::https::LocalFault::from_code(&failure.code) {
         return fault.message().into();
     }
     match failure.code.as_str() {
@@ -899,7 +900,7 @@ pub(crate) fn backup_run_failure_sentence(code: &str, now_unix: u64, publishing:
             now_unix,
         );
     }
-    if let Some(fault) = crate::https::ProxyFault::from_code(code) {
+    if let Some(fault) = crate::https::LocalFault::from_code(code) {
         return fault.message().into();
     }
     match code {
@@ -2186,7 +2187,7 @@ impl EngramState {
                 }
             }
             Err(error) => {
-                let (code, _) = crate::https::name_proxy_fault(publish_phase_error(error.clone()));
+                let (code, _) = crate::https::name_local_fault(publish_phase_error(error.clone()));
                 let ready_at_ms = (code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE)
                     .then(|| cloud::backup_wipe_ready_at_ms(&error.1))
                     .flatten();

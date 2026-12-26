@@ -3,7 +3,7 @@ use std::time::Duration;
 use reqwest::blocking::{Client, ClientBuilder};
 
 use super::{AttemptError, CloudError, CloudTarget, CLOUD_REQUEST_TIMEOUT_MS};
-use crate::https::ProxyFault;
+use crate::https::LocalFault;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -28,7 +28,7 @@ pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
         source = cause.source();
     }
     // First, because the certificate of an `https://` proxy isn't the server's.
-    if let Some(fault) = ProxyFault::of(&error) {
+    if let Some(fault) = LocalFault::of(&error) {
         fault.log(error.url());
         AttemptError::Transport(fault.mark(&chain))
     } else if chain.contains("invalid peer certificate")

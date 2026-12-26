@@ -221,7 +221,7 @@ impl EngramState {
 
 /// Why the waiting backup didn't get into the cloud, as a sentence for the person.
 fn why(failure: (String, String), paused: bool) -> String {
-    let (code, _) = crate::https::name_proxy_fault(failure);
+    let (code, _) = crate::https::name_local_fault(failure);
     paused
         .then(|| crate::health::paused_failure_sentence(&code))
         .flatten()
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn a_proxy_that_holds_up_the_waiting_backup_is_named() {
-        let fault = crate::https::ProxyFault::Refused;
+        let fault = crate::https::LocalFault::Refused;
         let failure = |text: &str| ("publish_cloud_health_failed".into(), text.into());
         for paused in [false, true] {
             assert_eq!(

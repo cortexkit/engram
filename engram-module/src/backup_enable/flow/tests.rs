@@ -288,7 +288,7 @@ async fn unanswered_wrapper_put_never_needs_genesis_readback() {
 /// The person sees the proxy's fault, and everything else stays as without an answer.
 #[tokio::test(start_paused = true)]
 async fn a_proxys_fault_ends_the_upload_as_no_answer_does_but_names_itself() {
-    let fault = ProxyFault::Refused;
+    let fault = LocalFault::Refused;
     let mut writes = 0;
     let result = drive_upload(
         tokio::time::Instant::now(),
@@ -334,9 +334,9 @@ fn turning_on_tries_again_after_a_proxys_fault_as_after_an_unreachable_cloud() {
     let retried = |error| retryable(&account_failure(error));
     assert!(retried(account::Error::Unavailable));
     for fault in [
-        ProxyFault::Unreachable,
-        ProxyFault::Refused,
-        ProxyFault::SignIn,
+        LocalFault::Unreachable,
+        LocalFault::Refused,
+        LocalFault::SignIn,
     ] {
         assert!(retried(account::Error::Proxy(fault)), "{fault:?}");
     }

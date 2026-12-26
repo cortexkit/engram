@@ -85,6 +85,11 @@ pub fn retired_object_tombstone_token(body: &[u8]) -> Option<[u8; 16]> {
 /// client's 120s covers clock skew between client mint and DO receipt.
 pub const MAX_ENVELOPE_WINDOW_MS: u64 = 5 * 60 * 1_000;
 
+/// Why a request that is valid for too long is refused. The refusal of a sign-in
+/// carries this text to the client, which tells from it that its clock is ahead,
+/// so changing it takes that away from every installed client.
+pub const EXPIRY_TOO_FAR: &str = "envelope expiry exceeds the freshness window";
+
 /// Envelope freshness, both directions: not yet expired (DO clock) and
 /// not declaring a window beyond the server ceiling.
 fn check_envelope_freshness(req: &SignedReq, now_do_ms: u64) -> Result<(), GatewayError> {
@@ -92,9 +97,7 @@ fn check_envelope_freshness(req: &SignedReq, now_do_ms: u64) -> Result<(), Gatew
         return Err(GatewayError::Expired);
     }
     if req.expiry_do_ms.saturating_sub(now_do_ms) > MAX_ENVELOPE_WINDOW_MS {
-        return Err(GatewayError::Precondition(
-            "envelope expiry exceeds the freshness window",
-        ));
+        return Err(GatewayError::Precondition(EXPIRY_TOO_FAR));
     }
     Ok(())
 }

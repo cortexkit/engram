@@ -371,9 +371,9 @@ pub(crate) struct SessionProgressHealth {
     pub(crate) renewal_errors: std::collections::BTreeSet<[u8; 16]>,
     /// Start of each session's consecutive compare-and-set retries.
     pub(crate) recovery_retries: std::collections::BTreeMap<[u8; 16], tokio::time::Instant>,
-    /// With the proxy's fault, if that kept the upload from the cloud.
+    /// With the fault of this computer's proxy or clock, if that kept the upload from the cloud.
     pub(crate) upload_errors:
-        std::collections::BTreeMap<[u8; 16], Option<crate::https::ProxyFault>>,
+        std::collections::BTreeMap<[u8; 16], Option<crate::https::LocalFault>>,
     pub(crate) previous_lease_waits: std::collections::BTreeSet<[u8; 16]>,
     /// Sessions whose cloud copy a Worker that knows how has to replace first.
     pub(crate) waiting_for_worker: std::collections::BTreeSet<[u8; 16]>,

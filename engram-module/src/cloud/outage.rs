@@ -1,9 +1,10 @@
 use super::CloudError;
+use crate::https::LocalFault;
 
 impl CloudError {
     /// Whether the cloud gave no verdict: no reply arrived, the server failed or
-    /// was too busy, or it wants a newer sign-in, which the next attempt gets by
-    /// itself.
+    /// was too busy, it wants a newer sign-in, which the next attempt gets by
+    /// itself, or this computer's clock was wrong at that time.
     ///
     /// The schedule stops making backups after three failures that somebody has to
     /// deal with. An outage passes without that, so it isn't one of them.
@@ -11,6 +12,8 @@ impl CloudError {
         matches!(self, Self::Unanswered(_) | Self::UploadTransport { .. })
             || matches!(self.http_status(), Some(401 | 408 | 429 | 500..=599))
             || self.is_stale_head_mint_refusal()
+            || matches!(self, Self::Rejected(_, detail)
+                if LocalFault::marked_in(detail) == Some(LocalFault::Clock))
     }
 
     /// An error that only says in words what an earlier error or refusal was, and
@@ -49,6 +52,7 @@ mod tests {
             refused(429, "too many requests"),
             refused(500, "failed"),
             refused(503, "unavailable"),
+            refused(409, &LocalFault::Clock.mark("device_auth_fence:Expired")),
             publish(401, "invalid token"),
             publish(503, "unavailable"),
         ] {
@@ -64,6 +68,7 @@ mod tests {
             refused(403, r#"{"code":"device_not_enrolled"}"#),
             refused(404, "account not found"),
             refused(409, r#"{"code":"purge_followup_pending"}"#),
+            refused(409, r#"{"code":"device_auth_fence:NonceReplayed"}"#),
             publish(409, r#"{"code":"storage_ceiling_exceeded"}"#),
             publish(403, "request verification failed"),
         ] {

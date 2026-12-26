@@ -339,9 +339,9 @@ mod tests {
     fn the_list_names_a_proxy_that_kept_it_from_the_cloud() {
         let read = |text: String| {
             let failure = GenerationPage::read_with(None, |_| Err(cloud::CloudError::Http(text)));
-            crate::https::name_proxy_fault(failure.err().unwrap()).0
+            crate::https::name_local_fault(failure.err().unwrap()).0
         };
-        let fault = crate::https::ProxyFault::Refused;
+        let fault = crate::https::LocalFault::Refused;
         assert_eq!(read(fault.mark("no tunnel")), fault.code());
         assert_eq!(read("reset".into()), "cloud_read_error");
     }
