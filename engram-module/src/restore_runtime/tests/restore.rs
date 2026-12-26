@@ -193,6 +193,8 @@ mod private_target {
             let refusal = state.restore_run(&request(generation, root)).unwrap_err();
             assert_eq!(refusal.0, "restore_target_unsafe", "{refusal:?}");
             assert!(scratch_empty(&state));
+            let authors = state.store.as_ref().unwrap().restored_authors("claustrum");
+            assert!(authors.unwrap().is_empty(), "nothing was restored");
         }
         assert_eq!(fs::read(added.join("concurrent")).unwrap(), b"keep me");
         assert_eq!(fs::read_dir(&added).unwrap().count(), 1);
@@ -900,6 +902,49 @@ fn a_database_and_its_log_are_replaced_together_or_not_at_all() {
     assert!(files.iter().all(|name| read(name) == "backed up"));
     let expected = ["a.txt", "data.db", "data.db-wal", "data.db-more"].map(id);
     assert_eq!(*installed.borrow(), expected);
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A module may take over the conversations of the computer that made the backup
+/// only if it got that computer's data.
+#[test]
+fn only_a_restore_that_succeeded_says_whose_data_a_module_has() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    write_fleet_module(&home, "mod-a", "mod-a/tree", 1);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let restore = |fails: bool| {
+        RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_: &str, _: &Path| {
+                if fails {
+                    return Err("injected: the restore fails".into());
+                }
+                Ok(())
+            }))
+        });
+        let result = state.restore_run(&json!({
+            "generation": captured["generation"], "paths": ["mod-a/tree"],
+            "targetRoot": home.join("restored"),
+        }));
+        RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+        result
+    };
+    let authors = || {
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .restored_authors("mod-a")
+            .unwrap()
+    };
+    restore(true).unwrap_err();
+    assert!(authors().is_empty());
+    restore(false).unwrap();
+    let own = state.enrollment().unwrap().device_pseudonym;
+    assert_eq!(authors(), [own].into());
     drop(state);
     std::fs::remove_dir_all(home).unwrap();
 }

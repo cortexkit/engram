@@ -882,7 +882,7 @@ in [`engram-store/src/lib.rs`](engram-store/src/lib.rs#L205-L260),
 [`wipe_backup_plane_rows`](engram-store/src/lib.rs#L2807-L2948).
 
 Migration 88 adds `restored_module_authors` (whose backup each module's data was
-restored from, written before the first restored file is in place) and
+restored from, written once the restore has succeeded) and
 `lost_computers` (which other computers the account listed when this one
 recovered it). A backup wipe and a new place in the account keep both; unenroll
 and purge clear them.
