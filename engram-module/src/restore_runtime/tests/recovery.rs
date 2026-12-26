@@ -2488,7 +2488,7 @@ fn expired_originals_are_not_forgotten_when_their_drive_is_missing() {
     assert!(sweep.pruned_runs.is_empty());
     std::fs::rename(&unplugged, parent).unwrap();
     assert!(copy.is_dir());
-    let sweep = sweep_expired_copies(&state, expired + 2 * EXPIRED_COPY_SECOND_LOOK_SECS);
+    let sweep = state.sweep_restore_retention(expired + 2 * EXPIRED_COPY_SECOND_LOOK_SECS);
     assert_eq!(sweep.removed_pre_restore_copies, vec![copy.clone()]);
     assert_eq!(sweep.pruned_runs, [id]);
     drop(state);
