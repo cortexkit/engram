@@ -347,8 +347,10 @@ pub(crate) fn verify_local_session_extension(
         return Err(takeover_mismatch("cloud session coverage regressed"));
     }
     let retention = verified_retention_state(target, ks, token, cache)?;
+    // An earlier import can have stopped before all its records were here. Those
+    // are missing, not different, so the import has to run again.
     let local_ends = store
-        .session_stream_offsets(session_ref)
+        .session_stream_arrived_ends(session_ref)
         .map_err(store_error)?;
     let mut local_floors = BTreeMap::new();
     for label in local_ends.keys() {
