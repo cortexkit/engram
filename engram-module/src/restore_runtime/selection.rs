@@ -60,12 +60,21 @@ fn has_database_log(file: &Path) -> Result<bool, Refusal> {
 }
 
 impl RestoreSelection {
+    /// `entry` limits the search to that one entry. A path alone can mean two
+    /// things: `a/b/c` is the file `c` of the entry `a/b`, and also an entry of
+    /// that name. Without `entry`, the longest matching entry ID wins.
     pub(super) fn resolve(
         ids: impl IntoIterator<Item = String>,
         paths: Option<&[String]>,
-        entry_filter: Option<&str>,
+        entry: Option<&str>,
     ) -> Result<Self, Refusal> {
-        let ids = ids.into_iter().collect::<BTreeSet<_>>();
+        let ids = ids
+            .into_iter()
+            .filter(|id| entry.is_none_or(|entry| id == entry))
+            .collect::<BTreeSet<_>>();
+        if ids.is_empty() {
+            return Err(("not_found".into(), "no entries match".into()));
+        }
         let mut entries = BTreeMap::<String, Requested>::new();
         if let Some(paths) = paths {
             if paths.is_empty() {
@@ -106,12 +115,6 @@ impl RestoreSelection {
                     },
                 )
             }));
-        }
-        if let Some(filter) = entry_filter {
-            entries.retain(|entry, _| entry == filter);
-        }
-        if entries.is_empty() {
-            return Err(("not_found".into(), "no entries match".into()));
         }
         Ok(Self { entries })
     }
@@ -337,5 +340,49 @@ mod tests {
         assert!(selected.entries["owner/entry/nested"]
             .children
             .contains_key("file"));
+    }
+
+    /// A folder can hold a file whose path is also the ID of another entry.
+    #[test]
+    fn an_entry_tells_a_file_from_another_entry_of_the_same_name() {
+        let resolve = |path: &str, entry| {
+            RestoreSelection::resolve(
+                ["m/docs", "m/docs/index"].map(str::to_owned),
+                Some(&[path.to_owned()]),
+                entry,
+            )
+        };
+        let selected = |path, entry| {
+            let entries = resolve(path, entry).unwrap().entries;
+            assert_eq!(entries.len(), 1);
+            let (id, requested) = entries.into_iter().next().unwrap();
+            let children: Vec<_> = requested.children.into_keys().collect();
+            (id, requested.whole, children)
+        };
+        let file = |id: &str, path: &str| (id.to_owned(), false, vec![path.to_owned()]);
+        let whole = |id: &str| (id.to_owned(), true, Vec::<String>::new());
+
+        assert_eq!(
+            selected("m/docs/index", Some("m/docs")),
+            file("m/docs", "index")
+        );
+        assert_eq!(
+            selected("m/docs/index", Some("m/docs/index")),
+            whole("m/docs/index")
+        );
+        assert_eq!(
+            selected("m/docs/index/page", Some("m/docs")),
+            file("m/docs", "index/page")
+        );
+        // Without the entry, older callers get what they always got.
+        assert_eq!(selected("m/docs/index", None), whole("m/docs/index"));
+        assert_eq!(
+            selected("m/docs/index/page", None),
+            file("m/docs/index", "page")
+        );
+
+        let refused = |path, entry| resolve(path, Some(entry)).err().unwrap().0;
+        assert_eq!(refused("m/docs", "m/docs/index"), "restore_paths_unmatched");
+        assert_eq!(refused("m/docs", "m/other"), "not_found");
     }
 }

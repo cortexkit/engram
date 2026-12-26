@@ -1173,14 +1173,16 @@ action result.
   Browsing uses the published index, not staging or file content.
 - **`restoreOptions`** refer to the entry or child in the row.
   Each is `{kind, title, overwrites, operation, params}`. The `to_folder`
-  recipe calls `restore.start` with `{device: computer, generation,
+  recipe calls `restore.start` with `{device: computer, generation, entry,
   paths:[entry], targetRoot:"<chosen>"}`. `to_original` omits `targetRoot` and
   is offered for a repo in a bound checkout on this computer. Substitute the
   chosen destination, and add a fresh `requestKey` when calling
   `restore.start`. Child rows use the selector
   `<entry ID>/<relative child path>`. Both
-  `restore.start` and `restore.run` resolve the longest matching entry ID;
-  an unmatched entry or child is refused. A child file restore only writes
+  `restore.start` and `restore.run` look for `paths` only in `entry`, so a file
+  is never taken for another entry whose ID is the same text. Without `entry`
+  they resolve the longest matching entry ID. An unmatched entry or child is
+  refused. A child file restore only writes
   that file. If an old database log (`-wal` or `-journal`) lies beside the only
   file of an entry where it would go, the call is refused with
   `restore_whole_entry_required`, because the log could change the restored file.

@@ -284,7 +284,7 @@ fn children_page(
                 None => ("folder", Some("this folder in the original checkout, including files added since this restore point")),
             };
             let options = original.map_or_else(Vec::new, |description| {
-                path_options(key, &selector, to_original.then_some(description))
+                path_options(key, id, &selector, to_original.then_some(description))
             });
             let mut item = json!({"name":name, "kind":kind, "restoreOptions":options});
             if let Some((_, size)) = leaf.filter(|(kind, _)| *kind != ItemKind::Symlink) {
@@ -319,9 +319,18 @@ fn original_roots(
     }
 }
 
-fn path_options(key: GenerationKey, selector: &str, original: Option<&str>) -> Vec<Value> {
-    let computer = crate::hex16(&key.computer);
-    let params = json!({"device": computer, "generation": key.rank, "paths": [selector]});
+fn path_options(
+    key: GenerationKey,
+    entry: &str,
+    selector: &str,
+    original: Option<&str>,
+) -> Vec<Value> {
+    // `entry` keeps a file apart from another entry whose ID is the same text
+    // as this selector.
+    let params = json!({
+        "device": crate::hex16(&key.computer), "generation": key.rank, "entry": entry,
+        "paths": [selector],
+    });
     let mut to_folder = params.clone();
     to_folder["targetRoot"] = json!("<chosen>");
     let mut options = vec![json!({
@@ -353,6 +362,7 @@ impl RestoreOptions {
         let to_original = kind == "repo" && crate::repos::original_target(id, &self.roots).is_ok();
         let options = path_options(
             key,
+            id,
             id,
             to_original.then_some("the backed-up path in the original checkout"),
         );

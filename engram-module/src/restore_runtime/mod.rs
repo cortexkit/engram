@@ -322,7 +322,7 @@ impl EngramState {
     /// "allowDamaged": bool (optional, only with privateTarget: take a database
     /// that was already damaged when it was backed up, or can't be checked),
     /// "paths": ["..."] (optional entry IDs or entry ID/child paths),
-    /// "entry": "..." (legacy optional filter) }.
+    /// "entry": "..." (optional: look for the paths in this entry only) }.
     ///
     /// Generation numbers are per device, so the device is fixed before the
     /// number is looked up: the local ledger answers only for this device,
@@ -415,6 +415,7 @@ impl EngramState {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
         let requested_paths = parse_restore_paths(params)?;
+        let requested_entry = requested_entry(params)?;
         let seq = params["generation"].as_u64();
         let requested_device = requested_generation_device(params)?;
         // The local ledger holds only this device's generations (it has no
@@ -643,13 +644,12 @@ impl EngramState {
         }
         // Resolve selectors against the authenticated table before fetching
         // pieces: an unrelated entry's missing piece must not block restore.
-        let entry_filter = params["entry"].as_str();
-        let requested = (requested_paths.is_some() || entry_filter.is_some())
+        let requested = (requested_paths.is_some() || requested_entry.is_some())
             .then(|| {
                 RestoreSelection::resolve(
                     authenticated.entry_ids().into_iter().map(str::to_owned),
                     requested_paths.as_deref(),
-                    entry_filter,
+                    requested_entry,
                 )
             })
             .transpose()?;

@@ -17,6 +17,7 @@
                   "overwrites": "nothing outside that folder",
                   "params": {
                     "device": "00000000000000000000000000000001",
+                    "entry": "configs/tree",
                     "generation": 1,
                     "paths": [
                       "configs/tree/data.bin"
@@ -49,6 +50,7 @@
                   "overwrites": "nothing outside that folder",
                   "params": {
                     "device": "00000000000000000000000000000001",
+                    "entry": "configs/tree",
                     "generation": 1,
                     "paths": [
                       "configs/tree/notes"
@@ -80,6 +82,7 @@
                   "overwrites": "nothing outside that folder",
                   "params": {
                     "device": "00000000000000000000000000000001",
+                    "entry": "configs/tree",
                     "generation": 1,
                     "paths": [
                       "configs/tree"

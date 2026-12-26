@@ -873,14 +873,8 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
                 optional_bool(params, field)?;
             }
             let target = restore_runtime::restore_target_root(params)?;
-            let selectors = match (paths, params.get("entry")) {
-                (Some(paths), _) => Some(paths),
-                (None, Some(entry)) => Some(vec![entry
-                    .as_str()
-                    .ok_or_else(|| invalid("entry must be a string"))?
-                    .into()]),
-                (None, None) => None,
-            };
+            let entry = requested_entry(params)?;
+            let selectors = paths.or_else(|| entry.map(|entry| vec![entry.into()]));
             // A dry run creates only disposable preparation work, never installs.
             if params["dryRun"] == true {
                 return Ok(None);

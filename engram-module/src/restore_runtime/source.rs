@@ -448,6 +448,19 @@ pub(crate) fn parse_restore_paths(
         .map(Some)
 }
 
+/// The entry that a restore is limited to.
+pub(crate) fn requested_entry(
+    params: &serde_json::Value,
+) -> Result<Option<&str>, (String, String)> {
+    match params.get("entry") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(entry) => entry.as_str().map(Some).ok_or((
+            "invalid_request".to_string(),
+            "entry must be a string".to_string(),
+        )),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn select_restore_entries(
     entries: Vec<engram_core::commit::Entry>,

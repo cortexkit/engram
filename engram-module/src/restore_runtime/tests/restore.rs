@@ -629,6 +629,59 @@ fn a_file_goes_into_a_folder_behind_a_link_but_never_through_one_inside_it() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// The path of a file can also be the ID of another entry. The entry that comes
+/// with the path decides which of the two is restored.
+#[test]
+fn a_file_and_an_entry_of_the_same_name_are_restored_apart() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let source = home.join("same-name-source");
+    for (folder, file, bytes) in [
+        ("docs", "index", "a file"),
+        ("indexes", "page", "another entry"),
+    ] {
+        std::fs::create_dir_all(source.join(folder)).unwrap();
+        std::fs::write(source.join(folder).join(file), bytes).unwrap();
+    }
+    let descriptor = home.join("same-name-catalog.json");
+    let entry = |id: &str, path: &str| json!({"entry_id":id,"class":"portable","mechanism":"filetree","path":path});
+    let catalog = json!({"schema_version":1,"module_id":"single","entries":[
+        entry("single/docs", "docs"), entry("single/docs/index", "indexes"),
+    ]});
+    std::fs::write(&descriptor, catalog.to_string()).unwrap();
+    let run = state
+        .backup_run_management(&json!({
+            "descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true,
+        }))
+        .unwrap();
+    for (entry, restored, bytes, other) in [
+        (
+            "single/docs",
+            "single_docs/index",
+            "a file",
+            "single_docs_index",
+        ),
+        (
+            "single/docs/index",
+            "single_docs_index/page",
+            "another entry",
+            "single_docs",
+        ),
+    ] {
+        let root = home.join(entry.replace('/', "-"));
+        state
+            .restore_run(&json!({
+                "generation": run["generation"], "targetRoot": root, "entry": entry,
+                "paths": ["single/docs/index"],
+            }))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(restored)).unwrap(), bytes);
+        assert!(!root.join(other).exists(), "{entry}");
+    }
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn restoring_an_ordinary_file_by_its_path_only_writes_that_file() {
     let _kdf_slot = kdf();
