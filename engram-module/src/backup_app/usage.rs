@@ -2,9 +2,17 @@ use super::{EngramState, Refusal};
 use crate::{cloud, keystore, store_error};
 use engram_store::{BackupUsageSample, EngramStore};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 pub(super) const STATE_FRESH_MS: u64 = 10 * 60 * 1000;
+/// How long the overview waits for the usage. The rest of the page is on this
+/// computer, and a cloud that doesn't answer may not hold it up.
+#[cfg(not(test))]
+pub(super) const OVERVIEW_WAIT: Duration = Duration::from_secs(1);
+/// The tests of what the page says with an answer wait for it.
+#[cfg(test)]
+pub(super) const OVERVIEW_WAIT: Duration = Duration::from_secs(60);
 const DAY_MS: u64 = 86_400_000;
 const WINDOW_DAYS: u64 = 7;
 
@@ -67,8 +75,51 @@ pub(crate) struct UsageCache {
 struct CacheState {
     reading: Option<CachedReading>,
     watch_refresh: Option<([u8; 16], u64)>,
+    running: Option<([u8; 16], Arc<UsageRead>)>,
     /// The account's cloud is being emptied and takes backups again at this time.
     wipe_ready_at_ms: Option<([u8; 16], u64)>,
+}
+
+/// A read of the usage that runs in the background.
+#[derive(Default)]
+pub(super) struct UsageRead {
+    /// Set once the read has ended, without a reading if it failed.
+    ended: Mutex<Option<Option<UsageReading>>>,
+    changed: Condvar,
+}
+
+impl UsageRead {
+    /// The reading, if it comes in time.
+    pub(super) fn wait(&self, limit: Duration) -> Option<UsageReading> {
+        let ended = self.ended.lock().unwrap();
+        let (ended, _) = self
+            .changed
+            .wait_timeout_while(ended, limit, |ended| ended.is_none())
+            .unwrap();
+        (*ended).flatten()
+    }
+}
+
+/// Ends the read when it is dropped, so that a read that broke off leaves nobody
+/// waiting and the next one can start.
+struct RunningRead {
+    cache: UsageCache,
+    read: Arc<UsageRead>,
+    reading: Option<UsageReading>,
+}
+
+impl Drop for RunningRead {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.cache.state.lock() {
+            if matches!(&state.running, Some((_, running)) if Arc::ptr_eq(running, &self.read)) {
+                state.running = None;
+            }
+        }
+        if let Ok(mut ended) = self.read.ended.lock() {
+            *ended = Some(self.reading);
+        }
+        self.read.changed.notify_all();
+    }
 }
 
 impl UsageCache {
@@ -222,6 +273,52 @@ impl EngramState {
                 crate::https::read_failure(&error, "Cloud backup storage use could not be read."),
             )
         })
+    }
+
+    /// Read the usage in the background and tell the watches when it is there. One
+    /// read serves everybody who asks for this account meanwhile.
+    pub(super) fn read_usage_in_background(
+        &self,
+        target: cloud::CloudTarget,
+        ks: keystore::Keystore,
+    ) -> Arc<UsageRead> {
+        let read = Arc::new(UsageRead::default());
+        {
+            let mut state = self.backup_usage_cache.state.lock().unwrap();
+            if let Some((_, running)) = state
+                .running
+                .as_ref()
+                .filter(|(account, _)| *account == ks.account_id)
+            {
+                return Arc::clone(running);
+            }
+            state.running = Some((ks.account_id, Arc::clone(&read)));
+        }
+        let mut running = RunningRead {
+            cache: self.backup_usage_cache.clone(),
+            read: Arc::clone(&read),
+            reading: None,
+        };
+        let tell_watches = self.backup_activity.notifier();
+        #[cfg(test)]
+        let clock = super::TEST_NOW_MS.get();
+        let started = std::thread::Builder::new()
+            .name("engram-usage-read".into())
+            .spawn(move || {
+                crate::thread_protection::protect_current_thread("usage read");
+                #[cfg(test)]
+                super::TEST_NOW_MS.set(clock);
+                running.reading = Self::fetch_usage(&target, &ks).ok();
+                let is_new = running.reading.is_some();
+                drop(running);
+                if is_new {
+                    tell_watches();
+                }
+            });
+        if let Err(error) = started {
+            tracing::warn!(error = %error, "could not start reading the cloud storage use");
+        }
+        read
     }
 
     pub(crate) fn backup_usage(&self, params: &Value) -> Result<Value, Refusal> {

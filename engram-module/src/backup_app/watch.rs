@@ -163,7 +163,7 @@ async fn snapshot(
 ) -> Result<(Option<[u8; 16]>, Value), Refusal> {
     jobs::blocking(state, move |state| {
         let (account, mut reply) = state
-            .overview(&json!({}), false, transition)
+            .overview(&json!({}), None, transition)
             .map_err(Refusal::from)?;
         if let Some(setup) = setup {
             reply["setup"] = json!(setup);

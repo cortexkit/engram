@@ -1060,7 +1060,9 @@ action result.
   omitted while paused, out of credit, or failing. `usedBytes`, `limitBytes` and `fullBy` are
   available only after a successful cloud usage read for this account, and
   `fullBy` only when the forecast can compute it. A usage reading less than
-  ten minutes old can be reused. `progress` is present while backing up, and
+  ten minutes old can be reused. An older one is read again, but the reply waits
+  at most a second for that and then carries the earlier reading, if there is one.
+  The new reading arrives as a change of a watch, or in a later read. `progress` is present while backing up, and
   beside `paused` until the running backup has stopped.
   `backing_up`, `behind` and `up_to_date` can come without a `sentence`; every
   other state has one, and so will states added later, so an app can show it

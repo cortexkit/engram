@@ -74,7 +74,13 @@ impl BackupActivity {
     }
 
     pub(crate) fn notify(&self) {
-        self.changes.send_modify(|rev| *rev = rev.wrapping_add(1));
+        self.notifier()();
+    }
+
+    /// `notify` for a thread that outlives the call it was started in.
+    pub(super) fn notifier(&self) -> impl Fn() + Send + 'static {
+        let changes = self.changes.clone();
+        move || changes.send_modify(|rev| *rev = rev.wrapping_add(1))
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {

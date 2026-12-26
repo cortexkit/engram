@@ -179,6 +179,67 @@ fn overview_fixture(last_backup_at: Option<u64>) -> (std::path::PathBuf, EngramS
     (path, state, account)
 }
 
+#[test]
+fn a_slow_cloud_does_not_hold_up_the_overview_and_its_answer_reaches_the_watches() {
+    use crate::test_support::{mock_read_request, mock_respond};
+    use std::time::{Duration, Instant};
+    let _kdf = kdf();
+    let (path, state, _) = overview_fixture(Some(NOW - HOUR));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let params = json!({
+        "workerUrl": format!("http://{}", listener.local_addr().unwrap()),
+    });
+    let (answer, may_answer) = std::sync::mpsc::channel::<()>();
+    // The middle part of the token says when it expires.
+    let replies = [
+        json!({"token": "head.eyJleHAiOjk5OTk5OTk5OTl9.signature"}),
+        json!({"used_bytes": 300, "quota_bytes": 1000}),
+    ];
+    let cloud = std::thread::spawn(move || {
+        let mut paths = Vec::new();
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            paths.push(mock_read_request(&mut stream).1);
+            if paths.len() == 1 {
+                may_answer.recv().unwrap();
+            }
+            mock_respond(
+                &mut stream,
+                "application/json",
+                reply.to_string().as_bytes(),
+            );
+        }
+        paths
+    });
+    let look = || {
+        let wait = Some(Duration::from_millis(50));
+        with_test_clock(NOW + HOUR, || state.overview(&params, wait, None))
+            .unwrap()
+            .1
+    };
+
+    let watch = state.backup_activity.subscribe();
+    for _ in 0..3 {
+        let shown = look();
+        assert_eq!(shown["state"], "up_to_date");
+        assert_eq!(shown["usedBytes"], 100, "what was known before");
+    }
+    assert!(!watch.has_changed().unwrap());
+    answer.send(()).unwrap();
+    let paths = cloud.join().unwrap();
+    // A second read would have signed in before the first one asked for the usage.
+    assert!(paths[0].ends_with("/auth"), "{paths:?}");
+    assert!(paths[1].ends_with("/state"), "{paths:?}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !watch.has_changed().unwrap() {
+        assert!(Instant::now() < deadline, "the watches heard nothing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(look()["usedBytes"], 300);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 fn read_overview(state: &EngramState) -> Value {
     with_test_clock(NOW, || {
         dispatch_management_op(

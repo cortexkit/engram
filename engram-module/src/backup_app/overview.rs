@@ -211,13 +211,16 @@ impl EngramState {
     }
 
     pub(crate) fn backup_overview(&self, params: &Value) -> Result<Value, Refusal> {
-        self.overview(params, true, None).map(|(_, reply)| reply)
+        self.overview(params, Some(super::usage::OVERVIEW_WAIT), None)
+            .map(|(_, reply)| reply)
     }
 
+    /// With `usage_wait`, a usage reading that isn't fresh is read again, and the
+    /// overview waits at most that long for it. A later answer reaches the watches.
     pub(super) fn overview(
         &self,
         params: &Value,
-        refresh: bool,
+        usage_wait: Option<std::time::Duration>,
         transition: Option<super::progress::Transition>,
     ) -> Result<(Option<[u8; 16]>, Value), Refusal> {
         let recovery_problem = self
@@ -264,14 +267,23 @@ impl EngramState {
         let now_ms = now_ms();
         let cached = self.backup_usage_cache.latest(ks.account_id);
         // A usage refresh persists a sample; recovery may only read cached usage.
-        let (configured, reading, error) = if refresh && self.recovery_request_refusal().is_none() {
+        let usage_wait = usage_wait.filter(|_| self.recovery_request_refusal().is_none());
+        let (configured, reading, error) = if let Some(wait) = usage_wait {
             match self.cloud_target_for_publish(params) {
                 Ok(Some(target)) => {
                     let reading = if cached.is_some_and(|reading| reading_is_fresh(reading, now_ms))
                     {
                         cached
                     } else {
-                        Self::fetch_usage(&target, &ks).ok().or(cached)
+                        // The keys can't be copied, so the background gets its own.
+                        let own_keys = self
+                            .enrollment_checked()
+                            .ok()
+                            .flatten()
+                            .filter(|own| own.account_id == ks.account_id);
+                        own_keys
+                            .and_then(|own| self.read_usage_in_background(target, own).wait(wait))
+                            .or(cached)
                     };
                     (true, reading, None)
                 }
@@ -376,9 +388,7 @@ impl EngramState {
             .begin_watch_refresh(ks.account_id, now_ms())
         {
             if let Ok(Some(target)) = self.cloud_target_for_publish(&params) {
-                if Self::fetch_usage(&target, &ks).is_ok() {
-                    self.backup_activity.notify();
-                }
+                self.read_usage_in_background(target, ks);
             }
         }
     }
