@@ -38,6 +38,8 @@ TODO.md
 
 A listed path that doesn't exist is noted at backup time. A missing checkout is skipped, and its earlier backups are kept.
 
+The `.engram` file itself isn't part of the backup. In a git checkout it comes back with the checkout. In a folder without git, write it again after you restore the project, for example on a new computer. Until you do, that folder isn't backed up any more, and nothing tells you so.
+
 ### Restoring beside your live data
 
 A restore never writes module data over the live copy. It puts the restored files into a folder that you choose, and the modules go on with the data they have.
@@ -49,6 +51,8 @@ ck module stop thalamus-harness
 ~/.local/share/cortexkit/bin/ck-thalamus-harness restore-install <the restored store.db> --from-backup
 ck module start thalamus-harness
 ```
+
+The Credential Vault has a command of its own, `ck auth recover --from-backup`, but it can't finish yet. So its data can't be put back with one command in this version. See the [Credential Vault's page](https://docs.cortexkit.io/claustrum/).
 
 Project files can go back to their original checkout, if Fonsos and Projects still lists it, or to a folder you choose.
 
@@ -97,6 +101,14 @@ After approval, the new computer starts its first backup automatically. It can r
 If your backups still use a separate backup recovery code, update every enrolled computer and create a recovery key in the Credential Vault. Then request the move (`engram.recovery_move`) and approve it at this computer. The move replaces the recovery copy, not the backup keys. The old code stops working, but your other computers keep backing up without joining again.
 
 Removing a computer normally rotates the backup keys. On an unmoved account that has a vault recovery key, approving the rotation also moves backup recovery to the vault. If that account has no vault recovery key yet, it can still remove a computer and receive a replacement legacy code. Explicitly removing a computer without rotating leaves the recovery copy unchanged and the removed computer may still hold the old backup keys.
+
+### A computer you lost
+
+If a computer was lost, stolen or sold, remove it from your CortexKit account. **That doesn't take it out of your backup yet.** It still has the backup keys and still counts as one of your computers there. Whoever can use your user account on it can read the backups of all your computers, also those made later. It also goes on making backups, which count toward your storage limit.
+
+No CortexKit program has a button yet that removes a computer from the backup. Until there is one, write to [help@cortexkit.io](mailto:help@cortexkit.io) from the email address of your account.
+
+The backups of the lost computer stay in the cloud. You can restore them on any other computer that uses your backups. A new computer can too, once you have [added it](#add-a-second-computer).
 
 ### Recover after losing every computer
 
@@ -153,6 +165,7 @@ Actions that change or expose your backups ask the person at the computer to con
 ### macOS
 
 - File permission bits are restored. Special bits (set-user-ID, set-group-ID and sticky) are dropped on restore and listed in the restore report.
+- Only you can read a new folder that a restore creates for a module's data. A new folder of a project gets ordinary folder permissions. A folder that was there before keeps its own.
 - Backup and Restore treats a network as metered if macOS reports it as expensive (such as a phone hotspot) or uses Low Data Mode on it.
 
 ### Linux
@@ -195,17 +208,15 @@ If you replace the recovery key while removing a computer is unfinished, start t
 These actions ask the person at the computer to confirm before they start:
 
 - turning on backup or moving an existing account to the vault's recovery key
-- recovery after losing every computer
-- adding a computer, on both computers
-- removing a computer
-- leaving the backup account on this computer, which deletes local keys and staged backups
-- purging the backup account and all cloud backups
-- wiping cloud backups for a fresh start
-- changing retention or the storage limit
+- adding a computer, on the computer or phone that allows it
+- giving this computer an entry of its own when another computer backs up as this one
+- restoring, except a trial run, and bringing project files from another computer
 - exporting a backup with its encrypted recovery copy
-- releasing old backups
-- restoring, except a trial run
-- recording retired backup history by hand, and two repair steps for stuck session uploads
+- deleting backups
+- changing the storage limit, except when you raise it in the desktop app
+- finishing the removal of a computer, if the desktop app offers that
+
+Some other actions would ask as well, but no CortexKit program offers them yet: removing a computer from the backup, leaving the backup account on this computer, purging the account with all its cloud backups, wiping the cloud backups for a fresh start, changing how long backups are kept, releasing old backups, and recovery after losing every computer.
 
 Checking status, running a backup, checking a backup and normal session saving need no confirmation.
 
@@ -245,7 +256,7 @@ A backup also keeps the last copy of anything that later stopped being backed up
 
 You can delete single backups in the CortexKit desktop app. The person at the computer has to confirm it, because a deleted backup can't be brought back.
 
-A computer that uses your backup account always keeps its newest backup, and any backup that holds the last copy of something. A computer that you removed from the account makes no new backups, so you can delete all of its backups, the last one too. When you delete the last one, the question says that nothing of that computer stays in the cloud. Its conversations belong to your account and stay.
+A computer that uses your backup account always keeps its newest backup, and any backup that holds the last copy of something. A computer that you removed from the account makes no new backups, so you can delete all of its backups, the last one too. When you delete the last one, the question says that nothing of that computer stays in the cloud. Until then its name stays with its backups. Its conversations belong to your account and stay.
 
 A backup that a restore is using can't be deleted until the restore is done. The cloud frees the space a few days later.
 
@@ -315,7 +326,7 @@ The health summary is one line. It may show these sentences:
 - **"Backups are waiting because this network is metered. Connect to another network, or turn on Upload on metered networks."** Your system reports this network as metered, such as a phone hotspot, and [`/meteredUploadOptin`](#metereduploadoptin) is off. After three waiting backups, no new ones are made until they upload.
 - **"Capture halted after 3 consecutive capture failures."** Backups failed three times in a row. Backup and Restore now tries once a day, and at once when something changes, such as an update or a module's data. Look in the [log](#read-the-log) for the reason.
 - **"Not enough free disk space for the next backup: …"** The sentence says how much space the backup needs and how much is free. Make room on the disk, and the backup starts within five minutes.
-- **"Cloud backup is waiting: the storage limit is full (121.2 of 128.8 GB used)."** The new backup would exceed your account's storage limit. Raise the limit or keep fewer backups. Health shows the amount used and the limit when the cloud reports both.
+- **"Cloud backup is waiting: the storage limit is full (121.2 of 128.8 GB used)."** The new backup would exceed your account's storage limit. Raise the limit or delete older backups. Health shows the amount used and the limit when the cloud reports both.
 - **"Cloud backup paused: a backup wipe is finishing."** A wipe you started is still running in the cloud. Backups resume on their own.
 - **"Cloud backup paused: a backup wipe didn't finish. Start the wipe again to complete it."** A wipe of your cloud backups started but stopped before it finished, and backups wait until it does. Start the same wipe again, and backups resume once it completes.
 - **"Cloud backup retrying after an upload failed."** An upload failed and will be retried.
