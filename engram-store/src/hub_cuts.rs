@@ -1553,13 +1553,9 @@ impl EngramStore {
         }
         let held =
             self.with_visible_hub_history(session_ref, |conn| {
-                let mut q = conn.prepare(
-                    "SELECT w.bytes,i.sha_chaining,i.sha_tail FROM session_record_index i
-                 LEFT JOIN session_wal_records w ON i.session_ref=w.session_ref AND i.seq=w.seq
-                 WHERE i.session_ref=?1 AND i.seq=?2 AND i.stream=?3
-                   AND i.start_offset=?4 AND i.end_offset=?5",
-                )?;
                 let first = records.partition_point(|&(_, end)| end <= take.start);
+                let last = records.partition_point(|&(_, end)| end < take.end);
+                let wanted = &records[first..=last];
                 let start = first.checked_sub(1).map_or(floor, |i| records[i].1);
                 let state = match first.checked_sub(1) {
                     None => (chaining.to_vec(), tail.to_vec()),
@@ -1578,35 +1574,46 @@ impl EngramStore {
                         state
                     }
                 };
-                let mut rows = Vec::new();
+                // One cursor for the whole frame: a lookup for each record
+                // would hold the shared connection for thousands of queries
+                // when the records are small.
+                let mut q = conn.prepare(
+                    "SELECT i.seq,i.start_offset,i.end_offset,w.bytes,i.sha_chaining,i.sha_tail
+                 FROM session_record_index i INDEXED BY session_record_index_stream
+                 LEFT JOIN session_wal_records w ON w.session_ref=i.session_ref AND w.seq=i.seq
+                 WHERE i.session_ref=?1 AND i.stream=?2 AND i.end_offset>?3 AND i.end_offset<=?4
+                 ORDER BY i.end_offset,i.seq",
+                )?;
+                let mut found = q.query(params![
+                    session_ref,
+                    stream,
+                    sql_u64(start)?,
+                    sql_u64(records[last].1)?
+                ])?;
+                let mut rows = Vec::with_capacity(wanted.len());
                 let mut at = start;
-                for &(seq, end) in &records[first..] {
-                    if at >= take.end {
+                while let Some(row) = found.next()? {
+                    let Some(&(seq, end)) = wanted.get(rows.len()) else {
                         break;
-                    }
-                    let row = q
-                        .query_row(
-                            params![
-                                session_ref,
-                                sql_u64(seq)?,
-                                stream,
-                                sql_u64(at)?,
-                                sql_u64(end)?
-                            ],
-                            |r| {
-                                Ok((
-                                    r.get::<_, Option<Vec<u8>>>(0)?,
-                                    r.get::<_, Vec<u8>>(1)?,
-                                    r.get::<_, Vec<u8>>(2)?,
-                                ))
-                            },
-                        )
-                        .optional()?;
-                    let Some(row) = row else {
-                        return Ok(None);
                     };
+                    // Only a row that is exactly the frozen record counts. If
+                    // one is missing or changed, the list stays incomplete.
+                    if get_unsigned::<u64>(row, 0)? != seq
+                        || get_unsigned::<u64>(row, 1)? != at
+                        || get_unsigned::<u64>(row, 2)? != end
+                    {
+                        continue;
+                    }
+                    let row = (
+                        row.get::<_, Option<Vec<u8>>>(3)?,
+                        row.get::<_, Vec<u8>>(4)?,
+                        row.get::<_, Vec<u8>>(5)?,
+                    );
                     rows.push((seq, end, row));
                     at = end;
+                }
+                if rows.len() != wanted.len() {
+                    return Ok(None);
                 }
                 let fold_floor =
                     if rows.iter().any(|(_, _, (raw, _, _))| raw.is_none()) {
