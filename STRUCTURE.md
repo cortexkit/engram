@@ -61,7 +61,9 @@ checks a worker runs and which the head runs after merge.
   mechanisms go in `capture_db.rs`.
 - **A local table or column**: append a new entry to `MIGRATIONS` in
   `engram-store/src/lib.rs`. Never edit an existing migration. Add the access
-  methods on `EngramStore`.
+  methods on `EngramStore`. After an undone update the previous released program
+  uses the same database: if it can't live with the change, raise
+  `RELEASE_STORE_FORMAT` below the list (a test checks this).
 - **A management op**: add a `*_OP` constant and its dispatch in
   `engram-module/src/main.rs` and register it in `manifest()`. A destructive or
   secret-bearing op also gets an effect summary in `approval.rs` so it asks for

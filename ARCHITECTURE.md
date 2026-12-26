@@ -204,7 +204,9 @@ the time at which its data was read (`capture_stamp` in the signed root).
 backup the entry comes from, or that backup's capture time in the ledger if the
 root can't be read here or in the cloud. The staging journal doesn't
 store these times, because a program put back by an undone update refuses a
-journal with a field it doesn't know. A declared
+journal with a field it doesn't know. The same goes for the cause of a skip: the
+journal names every cause that the first released version doesn't know
+`file_unreadable`, and the generation's row in the store has the exact one. A declared
 portable source that has never been captured and is still absent shows only in
 metrics (`absentPortableSources[].everCaptured: false`).
 
@@ -955,7 +957,8 @@ route and no implemented server reconstruction from R2 mirrors. See
   computer rotates them. The new state file remembers the old entry until it is
   off the roster.
 - **A database that was replaced.** An undone update puts an earlier `store.db`
-  back, and a damaged one is replaced by an empty one. Then the ledger doesn't
+  back if the update changed `RELEASE_STORE_FORMAT`, and a damaged one is replaced
+  by an empty one. Then the ledger doesn't
   know the generations published since. A signature can't show that they are this
   device's own, because the copy of a disk holds the same key. So
   `newest-backup.json` in the data directory (`publication/newest_backup.rs`)

@@ -54,6 +54,13 @@ windows-arm64. Each `ck-engram-<target>.zip` holds the program and
 also carries a `.sha256` file per archive, the module page and
 `release-manifest.json`, which the CortexKit installer reads.
 
+That file declares a format number for `store.db`. Only if it differs from the
+installed release's does `ck upgrade` copy the database before the update, and
+`ck upgrade --undo` put that copy back. The number is `RELEASE_STORE_FORMAT` in
+`engram-store/src/lib.rs`: the oldest format whose program can still use the
+database, not the newest migration. `ck-engram --manifest` prints both, as
+`release_store_format` and `store_schema_version`.
+
 A tag is published only when all of this holds:
 
 - The tag equals the version in `Cargo.toml`, and its commit is on `master` with

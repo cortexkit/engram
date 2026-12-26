@@ -175,6 +175,18 @@ fn ck_engram_manifest_prints_registration_manifest_offline() {
     let manifest: subc_protocol::manifest::ModuleManifest =
         serde_json::from_str(stdout.trim_end()).expect("--manifest prints a ModuleManifest");
     let wire = serde_json::to_value(&manifest).expect("manifest serializes");
+    // The release script reads this member. It isn't part of the registration.
+    let mut printed: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
+    assert_eq!(
+        printed["provenance"]
+            .as_object_mut()
+            .unwrap()
+            .remove("release_store_format"),
+        Some(serde_json::json!(
+            engram_store::RELEASE_STORE_FORMAT.to_string()
+        ))
+    );
+    assert_eq!(printed, wire);
     assert_eq!(wire["module_id"], serde_json::json!("engram"));
     assert_eq!(
         wire["protocol_ver"],

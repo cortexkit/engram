@@ -165,10 +165,8 @@ pub(crate) fn main() -> std::process::ExitCode {
     // `ck-engram --manifest` prints the registration manifest as one JSON
     // line and exits 0 before thread protection, the TLS provider and any
     // store work, so `ck daemon lint` can read it offline with stdin closed.
-    // The value uses the same `manifest()` constructor and compact
-    // serialization the HELLO registration path sends.
     if cli::wants_manifest(&args) {
-        match serde_json::to_string(&manifest(DEFAULT_MODULE_ID)) {
+        match printed_manifest().map(|manifest| manifest.to_string()) {
             Ok(json) => {
                 println!("{json}");
                 std::process::exit(0);
@@ -1706,6 +1704,17 @@ fn manifest_provenance() -> ManifestProvenance {
             build_provenance_from_source(BuildGitShaSource::NeverDerived, None, Some(&schema))
         })
         .expect("provenance with no SHA and no lock digest has nothing to reject")
+}
+
+/// The registration manifest as `--manifest` prints it: with one more fact, for
+/// the release script (`scripts/release/assets.py`), which declares this number to
+/// the installer. The registration can't carry it, because the shared manifest type
+/// has no field for it. Readers of that type ignore it.
+fn printed_manifest() -> Result<serde_json::Value, serde_json::Error> {
+    let mut printed = serde_json::to_value(manifest(DEFAULT_MODULE_ID))?;
+    printed["provenance"]["release_store_format"] =
+        engram_store::RELEASE_STORE_FORMAT.to_string().into();
+    Ok(printed)
 }
 
 /// Map build.rs's stamps to a provenance source. No commit means the build had

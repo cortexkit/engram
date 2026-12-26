@@ -1409,6 +1409,26 @@ const MIGRATIONS: &[Migration] = &[
     project_files::KEPT_FILES_MIGRATION,
 ];
 
+/// The store format that a release declares in `release-manifest.json`. This is
+/// the oldest format whose program can still use this database, not the newest
+/// migration.
+///
+/// `ck upgrade` copies `store.db` before an update, and `ck upgrade --undo` puts
+/// that copy back, only if this number differs from the installed release's. An old
+/// copy does harm: everything saved since is gone, and after an upload the old
+/// program finds a backup in the cloud that it doesn't know, and stops.
+///
+/// So leave the number alone when you append a migration, as long as the previous
+/// released program can read and write the database as this one leaves it. As soon as
+/// it can't, set this to that migration's version.
+/// `migrations_after_the_declared_format_suit_the_previous_release` checks every
+/// migration after this number.
+pub const RELEASE_STORE_FORMAT: u32 = 91;
+
+#[cfg(test)]
+#[path = "release_format_tests.rs"]
+mod release_format_tests;
+
 mod backup_wipe;
 use backup_wipe::KEPT_TABLES as BACKUP_WIPE_KEPT_TABLES;
 pub use backup_wipe::{SessionCloudRecord, WipedSession};
