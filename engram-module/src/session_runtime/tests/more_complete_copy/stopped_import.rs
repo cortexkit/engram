@@ -14,10 +14,7 @@ impl Rig {
                 records += 1;
                 if records == next {
                     let disk = path.join("stopped.db");
-                    rusqlite::Connection::open(path.join("store.db"))
-                        .unwrap()
-                        .execute("VACUUM INTO ?1", [disk.to_str().unwrap()])
-                        .unwrap();
+                    snapshot_sqlite_db(&path.join("store.db"), &disk);
                     *taken.borrow_mut() = Some(disk);
                 }
             }));

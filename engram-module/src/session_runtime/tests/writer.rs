@@ -80,8 +80,7 @@ fn unenroll_clears_cloud_state_and_read_cache_while_local_history_continues() {
         );
     }
     assert!(cache_files(&cache_dir).is_empty());
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 /// The device stays enrolled in local-only mode after a purge, so the purge
@@ -156,8 +155,7 @@ fn completed_purge_keeps_session_history_and_continues_sequence_after_cloud_clea
             session_history_digest(b"abcd")
         );
     }
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -188,8 +186,7 @@ fn session_renewal_tick_with_worker_url_and_no_jwt_file_builds_target() {
         "renewal must reach worker-token mint rather than stop at target setup"
     );
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -234,8 +231,7 @@ fn poisoned_session_lane_recovers_without_disabling_registration() {
         &json!({"sessionRef":hex16(&[7;16]),"baseTokenHash":hex32(&[8;32])}),
     );
     assert!(result.is_ok(), "{result:?}");
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -261,8 +257,7 @@ fn session_read_does_not_wait_for_the_mutation_lane() {
         result.is_ok(),
         "read-only replay was blocked by a mutation lane"
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -347,8 +342,7 @@ fn session_writer_pass_reads_fold_journals_linearly_real_worker() {
         "one pass over {SESSIONS} sessions read {reads} fold journals; expected at most {}",
         3 * SESSIONS
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -767,8 +761,7 @@ fn session_writer_waits_for_unfinished_backup_wipe_real_worker() {
         .unwrap();
     assert_eq!(after.body.token_seq, before.body.token_seq);
     assert_eq!(after.body.last_seq, before.body.last_seq);
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -950,8 +943,7 @@ fn session_idle_release_reacquires_on_admit_real_worker() {
         ]),
         "the reacquired stream must contain each record exactly once"
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -1025,8 +1017,7 @@ fn session_idle_release_keeps_unuploaded_bytes_and_pending_cut_real_worker() {
         .json_body
         .as_ref()
         .is_some_and(|body| body["operation"] == "v3.container_release")));
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -1216,8 +1207,7 @@ fn session_idle_release_cloud_preflight_is_bounded_real_worker() {
         "a later quiet window must permit another attempt"
     );
     drop(_lane);
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -1288,8 +1278,7 @@ fn session_same_term_rebind_after_lost_local_binding_real_worker() {
             {"stream":"reserved:mc","offset":2,"walBytes":hex_bytes(b"bb")},
         ])
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -1363,8 +1352,7 @@ fn session_expired_backlog_recovers_on_writer_tick_real_worker() {
         state.session_read(&params).unwrap()["records"][0]["walBytes"],
         "deadbeef"
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -1483,8 +1471,7 @@ fn session_handoff_covers_records_after_previous_fold_real_worker() {
         .1,
         2
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -1567,8 +1554,7 @@ fn a_scheduled_pass_queues_the_foreign_history_check_real_worker() {
     state.session_writer_scheduler_tick(&target, &mut scheduler);
     assert_eq!(jobs.load(Ordering::SeqCst), 1, "the queue runs the check");
     assert!(!state.session_lane_for(marker).has_queued_verification());
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 /// When the lease row changes between the signed read and the guarded loss
@@ -1606,6 +1592,5 @@ fn a_changed_row_leaves_the_foreign_loss_to_recovery_real_worker() {
         "the concurrent change stands"
     );
     assert_eq!(store.lease_loss_cause(marker).unwrap(), None);
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }

@@ -233,9 +233,9 @@ impl Rig {
             quota,
         )
         .unwrap();
-        drop(fresh);
-        std::fs::remove_dir_all(path).unwrap();
+        close_state_and_remove_dir(fresh, &path);
         let enter = |state: &EngramState, keys: &keystore::Keystore| {
+            release_store_device_leases(state);
             let store = state.store.as_ref().unwrap();
             state
                 .with_session_clear(store, || store.clear_for_unenroll())

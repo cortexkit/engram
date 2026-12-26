@@ -1267,8 +1267,7 @@ pub(crate) mod fold_scale_worker {
             "inactive"
         );
         assert_eq!(replay(&target, &ks, id), expected);
-        drop(state);
-        std::fs::remove_dir_all(path).unwrap();
+        close_state_and_remove_dir(state, &path);
     }
 
     #[test]
@@ -1378,10 +1377,9 @@ pub(crate) mod fold_scale_worker {
             &allowed,
         );
         assert_eq!(replay(&other_target, &other_ks, id), expected);
-        drop(other);
-        drop(state);
-        std::fs::remove_dir_all(other_path).unwrap();
-        std::fs::remove_dir_all(path).unwrap();
+        drop(db);
+        close_state_and_remove_dir(other, &other_path);
+        close_state_and_remove_dir(state, &path);
     }
 
     #[test]
@@ -1552,8 +1550,7 @@ pub(crate) mod fold_scale_worker {
         assert_eq!(replay(&target, &ks, id), expected);
         let mut children = BTreeSet::new();
         assert_memberships(&worker, &ks, &plan, &mut children);
-        drop(state);
-        std::fs::remove_dir_all(path).unwrap();
+        close_state_and_remove_dir(state, &path);
     }
 
     fn prime_fold_timer(state: &EngramState, id: [u8; 16]) {
@@ -1732,8 +1729,7 @@ pub(crate) mod fold_scale_worker {
             session::writer::TAIL_BYTE_BUDGET
         );
         assert_eq!(replay(&target, &ks, id), vec![expected]);
-        drop(state);
-        std::fs::remove_dir_all(path).unwrap();
+        close_state_and_remove_dir(state, &path);
     }
 
     #[test]
@@ -1805,8 +1801,7 @@ pub(crate) mod fold_scale_worker {
         expected.push(append(&state, id, "host", vec![9; 100]));
         measured_production_fold(&state, &target, &ks, id, &proxy);
         assert_eq!(replay(&target, &ks, id), expected);
-        drop(state);
-        std::fs::remove_dir_all(path).unwrap();
+        close_state_and_remove_dir(state, &path);
     }
 
     #[test]
@@ -1928,8 +1923,7 @@ pub(crate) mod fold_scale_worker {
         );
         measured_production_fold(&state, &target, &ks, id, &proxy);
         assert_eq!(replay(&target, &ks, id), expected);
-        drop(state);
-        std::fs::remove_dir_all(path).unwrap();
+        close_state_and_remove_dir(state, &path);
     }
 
     #[test]
@@ -2112,10 +2106,8 @@ pub(crate) mod fold_scale_worker {
                 .unwrap(),
             offsets
         );
-        drop(other);
-        drop(state);
-        std::fs::remove_dir_all(other_path).unwrap();
-        std::fs::remove_dir_all(path).unwrap();
+        close_state_and_remove_dir(other, &other_path);
+        close_state_and_remove_dir(state, &path);
     }
 
     #[test]
@@ -2208,7 +2200,6 @@ pub(crate) mod fold_scale_worker {
             .len()
                 > archive_folds + mixed_folds
         );
-        drop(state);
-        std::fs::remove_dir_all(path).unwrap();
+        close_state_and_remove_dir(state, &path);
     }
 }
