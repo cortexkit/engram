@@ -303,8 +303,8 @@ impl StagingSource {
         });
         if let Some(reads) = &self.job_reads {
             for (id, result) in ids.iter().zip(&results) {
-                if let Ok(Some(wire)) = result {
-                    reads.piece(*id, wire.len() as u64);
+                if matches!(result, Ok(Some(_))) {
+                    reads.job.satisfied(*id);
                 }
             }
         }

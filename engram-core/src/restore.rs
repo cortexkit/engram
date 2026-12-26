@@ -629,8 +629,7 @@ fn data_piece_range<'a>(
 ///
 /// The tip is sealed as a `PageMap` object, not a `Chunk`, so anything that
 /// reads a manifest's data references must route an item this function
-/// accepts through [`fetch_page_map`] rather than through [`data_ref_parts`].
-#[cfg(feature = "capture-db")]
+/// accepts as a page map rather than through [`data_ref_parts`].
 pub fn page_map_tip(item: &crate::commit::Item) -> Option<&ObjRef> {
     match (item.kind, item.data.as_slice()) {
         (crate::commit::ItemKind::Db, [DataRef::Whole { obj }]) => Some(obj),

@@ -63,6 +63,8 @@ pub mod restore;
 mod restore_fs;
 #[cfg(feature = "client")]
 pub mod restore_handoff;
+#[cfg(feature = "client")]
+pub mod restore_inventory;
 #[cfg(all(feature = "client", windows))]
 mod restore_windows;
 pub mod roots;

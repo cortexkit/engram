@@ -1183,6 +1183,17 @@ pub struct LoadedManifest {
     pub entries: Vec<Entry>,
     pub references: Vec<ManifestRef>,
     pub piece_wires: BTreeMap<[u8; 16], Vec<u8>>,
+    #[cfg(feature = "client")]
+    selected_pieces: Vec<([u8; 16], u64)>,
+}
+
+#[cfg(feature = "client")]
+impl LoadedManifest {
+    /// Object IDs and wire lengths of the pieces opened for this selection.
+    /// `references` also lists the other pieces, without their wire lengths.
+    pub fn selected_pieces(&self) -> &[([u8; 16], u64)] {
+        &self.selected_pieces
+    }
 }
 
 #[cfg(feature = "client")]
@@ -1292,6 +1303,7 @@ fn load_unpieced(
             entries,
             references,
             piece_wires: BTreeMap::new(),
+            selected_pieces: Vec::new(),
         });
     }
     let (commit, entries): (SignedCommit, Vec<Entry>) = match verified {
@@ -1322,6 +1334,7 @@ fn load_unpieced(
         entries,
         references,
         piece_wires: BTreeMap::new(),
+        selected_pieces: Vec::new(),
     })
 }
 
@@ -1506,6 +1519,10 @@ pub fn load_entries_batched<'a>(
                 entries,
                 references,
                 piece_wires: wires,
+                selected_pieces: needed
+                    .into_iter()
+                    .map(|index| (root.pieces[index].object_id, root.pieces[index].wire_len))
+                    .collect(),
             })
         }
     }

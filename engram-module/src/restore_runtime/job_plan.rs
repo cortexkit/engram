@@ -1,12 +1,11 @@
 use super::source::{open_object_wire, requested_generation_device, StagingSource};
 use crate::backup_app::jobs::Job;
-use engram_core::commit::{DataRef, Entry, ObjRef};
+use engram_core::commit::{Entry, ObjRef};
 use engram_core::envelope::ObjectType;
-use engram_core::restore::{
-    fetch_page_map, page_map_tip, ObjectReadError, ObjectReadSource, RestoreError,
-};
+use engram_core::restore::{ObjectReadError, ObjectReadSource, RestoreError};
+use engram_core::restore_inventory::{inventory, Inventory, InventoryError, InventorySelection};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 type Refusal = (String, String);
@@ -42,7 +41,6 @@ pub(crate) fn validate_job_params(params: &Value, device: [u8; 16]) -> Result<()
 
 pub(crate) struct JobReads {
     pub(super) job: Arc<Job>,
-    pieces: Mutex<BTreeMap<[u8; 16], u64>>,
     maps: Mutex<MapCache>,
 }
 
@@ -60,7 +58,6 @@ impl JobReads {
         let remaining = TEST_MAP_CACHE_BYTES.get();
         Self {
             job,
-            pieces: Mutex::default(),
             maps: Mutex::new(MapCache {
                 remaining,
                 planning: true,
@@ -77,11 +74,6 @@ impl JobReads {
                 object_id: *id,
                 detail,
             })
-    }
-
-    pub(super) fn piece(&self, id: [u8; 16], bytes: u64) {
-        self.pieces.lock().unwrap().insert(id, bytes);
-        self.job.satisfied(id);
     }
 
     pub(super) fn fetch(
@@ -120,45 +112,31 @@ impl JobReads {
         &self,
         source: &StagingSource,
         entries: &[Entry],
-        root: [u8; 16],
-        root_bytes: u64,
+        selected_pieces: &[([u8; 16], u64)],
+        root: ([u8; 16], u64),
     ) -> Result<(), Refusal> {
-        // The resolver reports every piece named by the root, including
-        // pieces we did not fetch for a subset. Count only the selected reads.
-        let mut plan = std::mem::take(&mut *self.pieces.lock().unwrap());
-        plan.insert(root, root_bytes);
-        let mut tips = HashSet::new();
-        let mut include = |reference: &ObjRef| {
-            plan.insert(reference.object_id, reference.wire_len);
+        let failed = |message: &str| ("restore_failed".into(), format!("plan: {message}"));
+        let selection = InventorySelection {
+            entries,
+            selected_pieces,
         };
-        for item in entries.iter().flat_map(|entry| &entry.items) {
-            self.job.restore_boundary()?;
-            if let Some(tip) = page_map_tip(item) {
-                if tips.insert(tip.object_id) {
-                    let map = fetch_page_map(source, tip).map_err(|error| match error {
-                        RestoreError::ObjectReadUnavailable(error) => {
-                            super::object_read_refusal(&error, "plan")
-                        }
-                        other => ("restore_failed".into(), format!("plan: {other:?}")),
-                    })?;
-                    for object in &map.map_objects {
-                        include(object);
+        let total = match inventory(Ok(selection), root, source, || self.job.restore_boundary()) {
+            Ok(Inventory::Complete(total)) => total,
+            Ok(Inventory::PageMapUnreadable { failure, .. }) => {
+                return Err(match failure.into_restore_error() {
+                    Some(RestoreError::ObjectReadUnavailable(error)) => {
+                        super::object_read_refusal(&error, "plan")
                     }
-                    for slab in map.rows.values().filter_map(|row| row.slab.as_ref()) {
-                        include(&slab.to_obj_ref());
-                    }
-                }
-            } else {
-                for data in &item.data {
-                    include(match data {
-                        DataRef::Whole { obj } => obj,
-                        DataRef::Slice { slab, .. } => slab,
-                    });
-                }
+                    Some(other) => failed(&format!("{other:?}")),
+                    None => failed("page maps are unsupported"),
+                });
             }
-        }
+            Ok(Inventory::PieceUnreadable) => return Err(failed("index piece unreadable")),
+            Err(InventoryError::Interrupted(refusal)) => return Err(refusal),
+            Err(error) => return Err(failed(&format!("{error:?}"))),
+        };
         self.maps.lock().unwrap().planning = false;
-        self.job.plan(plan);
+        self.job.plan(total.into_transfer_objects());
         Ok(())
     }
 }
@@ -173,5 +151,127 @@ impl MapCache {
                 entry.insert(wire.into());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backup_app::jobs::{handle, RESTORE_START, RESTORE_STATUS};
+    use crate::test_support::{
+        capture_and_mark_published, fleet_backup_test_fixture, kdf, pieced_root_for_row,
+        run_journal, staging_dir_of, write_fleet_module,
+    };
+    use engram_core::filetree_pack::PACK_MEMBER_MAX;
+    use serde_json::json;
+    use std::{collections::BTreeSet, fs, time::Duration};
+    use subc_protocol::{session::OperatorConfirmReply, Frame, FrameType};
+
+    #[tokio::test]
+    async fn staged_restore_job_matches_ordinary_child_restore_and_counts_exact_wires() {
+        let _kdf = kdf();
+        let (home, mut state) = fleet_backup_test_fixture();
+        write_fleet_module(&home, "alpha", "alpha/state", 0x11);
+        write_fleet_module(&home, "beta", "beta/state", 0x22);
+        // Force a distinct object instead of sharing the selected file's pack.
+        fs::write(
+            home.join("alpha/tree/unselected.bin"),
+            vec![0x33; PACK_MEMBER_MAX as usize + 1],
+        )
+        .unwrap();
+        let (run, row) = capture_and_mark_published(&state, &json!({"captureOnly": true}));
+        let journal = run_journal(&state, &run);
+        let root = pieced_root_for_row(&state, &row);
+        assert_eq!(root.pieces.len(), 2);
+        let staging = staging_dir_of(&state, &row);
+        fs::remove_file(staging.join(crate::hex16(&root.pieces[1].object_id))).unwrap();
+
+        let alpha = &journal.entries["alpha/state"];
+        let child = alpha.iter().find(|item| item.path == "data.bin").unwrap();
+        let excluded = alpha
+            .iter()
+            .find(|item| item.path == "unselected.bin")
+            .unwrap();
+        let mut objects = BTreeSet::from([row.manifest_object_id, root.pieces[0].object_id]);
+        objects.extend(child.chunks.iter().map(|chunk| chunk.object_id));
+        assert!(excluded
+            .chunks
+            .iter()
+            .any(|chunk| !objects.contains(&chunk.object_id)));
+        let expected_bytes: u64 = objects
+            .iter()
+            .map(|id| fs::metadata(staging.join(crate::hex16(id))).unwrap().len())
+            .sum();
+
+        let mut params = json!({
+            "generation": row.device_seq,
+            "targetRoot": home.join("ordinary"),
+            "paths": ["alpha/state/data.bin"],
+        });
+        let ordinary = state.restore_run(&params).unwrap();
+        params["requestKey"] = json!("staged-child-inventory");
+        params["targetRoot"] = json!(home.join("job"));
+        state.operator = crate::operator_confirm::Connection::new(&["operator.confirm".into()]);
+        let state = Arc::new(state);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Frame>(2);
+        let flags = crate::control_flags();
+        let request = Frame::build(FrameType::Request, flags, 10, 2, 1, Vec::new()).unwrap();
+        let confirm = async {
+            let prompt = rx.recv().await.unwrap();
+            assert_eq!(prompt.header.ty, FrameType::Request);
+            let reply = Frame::build(
+                FrameType::Response,
+                flags,
+                0,
+                0,
+                prompt.header.corr,
+                serde_json::to_vec(&OperatorConfirmReply::confirmed()).unwrap(),
+            )
+            .unwrap();
+            assert!(state.operator.reply(&reply));
+        };
+        let (started, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(
+                handle(&state, &tx, &request, RESTORE_START, params),
+                confirm
+            )
+        })
+        .await
+        .expect("restore job approval and start");
+        let status_params = json!({"jobId": started.unwrap()["jobId"]});
+        let terminal = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let status = handle(&state, &tx, &request, RESTORE_STATUS, status_params.clone())
+                    .await
+                    .unwrap();
+                if matches!(
+                    status["phase"].as_str(),
+                    Some("done" | "failed" | "cancelled")
+                ) {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("restore job finished");
+        assert_eq!(terminal["phase"], "done", "{terminal}");
+        assert_eq!(terminal["bytesTotal"], expected_bytes);
+        assert_eq!(terminal["bytesDone"], expected_bytes);
+        assert_eq!(terminal["objectsTotal"], objects.len());
+        assert_eq!(terminal["objectsDone"], objects.len());
+        for field in ["generation", "restored", "paths", "origin", "warnings"] {
+            assert_eq!(terminal["result"][field], ordinary[field], "{field}");
+        }
+        for target in ["ordinary", "job"] {
+            let restored = home.join(target).join("alpha_state");
+            assert_eq!(
+                fs::read(restored.join("data.bin")).unwrap(),
+                vec![0x11; 96_000]
+            );
+            assert!(!restored.join("unselected.bin").exists());
+        }
+        drop(state);
+        fs::remove_dir_all(home).unwrap();
     }
 }

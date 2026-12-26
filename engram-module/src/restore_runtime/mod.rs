@@ -776,7 +776,7 @@ impl EngramState {
             echo_restore_paths(result, requested_paths.as_deref())
         };
         let piece_keys = pieced_keys_from_keystore(&ks);
-        let loaded = engram_core::commit::load_entries_batched(
+        let mut loaded = engram_core::commit::load_entries_batched(
             authenticated,
             &piece_keys,
             |ids| source.find_manifest_pieces(ids),
@@ -788,7 +788,7 @@ impl EngramState {
         )
         .map_err(manifest_entries_refusal)?;
         let verified_commit = loaded.commit.clone();
-        let mut entries = loaded.entries;
+        let mut entries = std::mem::take(&mut loaded.entries);
         if entries.is_empty() {
             return Err(("not_found".to_string(), "no entries match".to_string()));
         }
@@ -893,7 +893,12 @@ impl EngramState {
             refuse_mixed_database(&entry.entry_id, &targets, &labels)?;
         }
         if let Some(reads) = &source.job_reads {
-            reads.plan(&source, &entries, manifest_object_id, manifest_wire_len)?;
+            reads.plan(
+                &source,
+                &entries,
+                loaded.selected_pieces(),
+                (manifest_object_id, manifest_wire_len),
+            )?;
         }
         self.check_restore_recovery_paths(targets.values())?;
         if params["dryRun"].as_bool().unwrap_or(false) {
