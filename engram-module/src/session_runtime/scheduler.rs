@@ -19,13 +19,16 @@ thread_local! {
     static WALL_CLOCK_AHEAD_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-pub(crate) fn session_wall_now_ms() -> u64 {
+fn session_wall_now() -> std::time::Duration {
     let now = std::time::SystemTime::now();
     #[cfg(test)]
     let now = now + std::time::Duration::from_millis(WALL_CLOCK_AHEAD_MS.get());
     now.duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_millis() as u64)
-        .unwrap_or(0)
+        .unwrap_or_default()
+}
+
+pub(crate) fn session_wall_now_ms() -> u64 {
+    session_wall_now().as_millis() as u64
 }
 
 pub(super) fn session_recovery_now_ms() -> u64 {
@@ -36,21 +39,74 @@ pub(super) fn session_recovery_now_ms() -> u64 {
     session_wall_now_ms()
 }
 
+/// The time of `session_wait_now_ms`, with what both clocks said at the last
+/// look.
+struct WaitClock {
+    now: std::time::Duration,
+    wall: std::time::Duration,
+    monotonic: std::time::Instant,
+}
+
+impl WaitClock {
+    /// Go on by the time that has passed since the last look, by the clock that
+    /// says more.
+    fn read(
+        &mut self,
+        wall: std::time::Duration,
+        monotonic: std::time::Instant,
+    ) -> std::time::Duration {
+        let passed = monotonic
+            .saturating_duration_since(self.monotonic)
+            .max(wall.saturating_sub(self.wall));
+        *self = Self {
+            now: self.now.saturating_add(passed),
+            wall,
+            monotonic,
+        };
+        self.now
+    }
+}
+
+// A test sets the clock for its own thread, and must not end the waits of
+// others.
+#[cfg(test)]
+thread_local! {
+    static WAIT_CLOCK: std::sync::Mutex<Option<WaitClock>> = const { std::sync::Mutex::new(None) };
+}
+#[cfg(not(test))]
+static WAIT_CLOCK: std::sync::Mutex<Option<WaitClock>> = std::sync::Mutex::new(None);
+
 /// The clock for the waits that only this process knows: when to ask again for
-/// a session, look again for room, and the like. The computer's own clock can be
-/// put back, and a wait of a second that began while it was a day ahead would
-/// then last a day. This one only starts at that clock's time and never follows
-/// a change of it, so its times are good for nothing but comparing them with
-/// each other. A time that is saved has to come from `session_recovery_now_ms`.
+/// a session, look again for room, and the like. A wait ends as soon as one of
+/// the computer's two clocks says so. The one that shows the time can be put
+/// back, and a wait of a second that began while it was a day ahead would then
+/// last a day. On macOS and Linux the other one stands still while the computer
+/// sleeps, and a wait of minutes would only go on after waking. The times of
+/// this clock are good for nothing but comparing them with each other. A time
+/// that is saved has to come from `session_recovery_now_ms`.
 pub(crate) fn session_wait_now_ms() -> u64 {
     #[cfg(test)]
     if let Some(now) = cloud::SESSION_TEST_NOW_MS.get() {
         return now;
     }
-    static START: std::sync::OnceLock<(u64, std::time::Instant)> = std::sync::OnceLock::new();
-    let (wall_ms, started) =
-        START.get_or_init(|| (session_wall_now_ms(), std::time::Instant::now()));
-    wall_ms.saturating_add(started.elapsed().as_millis() as u64)
+    let read = |clock: &std::sync::Mutex<Option<WaitClock>>| {
+        let mut clock = clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (wall, monotonic) = (session_wall_now(), std::time::Instant::now());
+        clock
+            .get_or_insert(WaitClock {
+                now: wall,
+                wall,
+                monotonic,
+            })
+            .read(wall, monotonic)
+    };
+    #[cfg(test)]
+    let now = WAIT_CLOCK.with(read);
+    #[cfg(not(test))]
+    let now = read(&WAIT_CLOCK);
+    now.as_millis() as u64
 }
 
 #[derive(Default)]
@@ -2391,6 +2447,44 @@ mod tests {
         }
         let wake = scheduler.next_retry_at().unwrap();
         assert!(wake <= tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+    }
+
+    /// The clock that shows the time goes on while the computer sleeps, and the
+    /// other one doesn't.
+    #[test]
+    fn a_wait_also_ends_while_the_computer_sleeps() {
+        let mut scheduler = SessionWriterScheduler::default();
+        let held_elsewhere = [1; 16];
+        scheduler.pause_foreign_bind(held_elsewhere);
+        let deadline = scheduler.foreign_binds[&held_elsewhere].0;
+        assert!(deadline > session_wait_now_ms());
+        WALL_CLOCK_AHEAD_MS.set(60 * 60 * 1_000);
+        let after_waking = session_wait_now_ms();
+        WALL_CLOCK_AHEAD_MS.set(0);
+        assert!(after_waking >= deadline);
+    }
+
+    #[test]
+    fn the_clock_of_the_waits_follows_the_clock_that_says_more() {
+        let secs = std::time::Duration::from_secs;
+        let started = std::time::Instant::now();
+        let mut clock = WaitClock {
+            now: secs(1_000),
+            wall: secs(1_000),
+            monotonic: started,
+        };
+        for (wall, awake, now, what) in [
+            (1_010, 10, 1_010, "both go on"),
+            (4_610, 20, 4_610, "an hour of sleep"),
+            (610, 30, 4_620, "the clock is put back"),
+            (640, 60, 4_650, "and goes on from there"),
+        ] {
+            assert_eq!(
+                clock.read(secs(wall), started + secs(awake)),
+                secs(now),
+                "{what}"
+            );
+        }
     }
 
     #[test]
