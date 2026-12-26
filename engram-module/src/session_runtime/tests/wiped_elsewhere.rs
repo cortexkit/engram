@@ -1065,3 +1065,44 @@ fn a_wipe_that_joined_a_deletion_for_lack_of_credit_ends_with_it_real_worker() {
     assert!(!store.backup_wipe_unfinished().unwrap());
     this.close();
 }
+
+/// The deletion for lack of credit was long before the wipe that the call
+/// joined. Everything was wiped, so the reply must not say that later backups
+/// stay.
+#[test]
+fn a_call_that_joined_a_signed_wipe_does_not_name_an_older_deletion_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = after_a_credit_deletion(0xc4) else {
+        return;
+    };
+    let account = this.state.enrollment().unwrap().account_id;
+    // This computer asks while the other one's wipe is running.
+    let deadline = this.start_wipe().expect("this computer just uploaded");
+    let waiting = dispatch_management_op(&this.state, BACKUP_WIPE_OP, &this.params).unwrap();
+    assert_eq!(waiting["status"], "draining", "{waiting}");
+    let journal = || this.store().backup_wipe_journal().unwrap().unwrap();
+    assert_eq!(journal().phase, "joining");
+    this.finish_wipe(deadline);
+    assert_eq!(this.store().adopted_credit_wipe_at(account).unwrap(), None);
+    let ks = this.state.enrollment().unwrap();
+    ensure_worker_token_resyncing(&this.target, &ks, this.state.keystore.as_ref()).unwrap();
+    let cloud = this.target.get_state(&account).unwrap();
+    assert_eq!(cloud["credit"]["deletedForCreditAtMs"], 2000, "{cloud}");
+
+    let ended = dispatch_management_op(&this.state, BACKUP_WIPE_OP, &this.params).unwrap();
+    assert_eq!(ended["complete"], true, "{ended}");
+    let detail = ended["detail"].as_str().unwrap();
+    assert!(!detail.contains("lack of credit"), "{detail}");
+    let theirs = this.other.store.as_ref().unwrap().backup_wipe_journal();
+    let theirs = theirs.unwrap().unwrap();
+    assert_eq!(journal().record_wire, theirs.record_wire);
+    assert_eq!(journal().phase, "complete");
+    assert!(!this.wipe_waiting(), "the signed wipe is dealt with");
+    assert!(this
+        .store()
+        .newest_published_generation()
+        .unwrap()
+        .is_none());
+    this.close();
+}

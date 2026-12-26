@@ -285,13 +285,21 @@ pub(crate) fn handle(
 
         if journal.phase == "joining" {
             // The wipe that was waited for can be a deletion for lack of credit,
-            // which has no signed act to join. If it was a signed one, the
-            // history still shows it, and it is dealt with like any wipe that
-            // another computer sent.
-            if let Some(deletion) = unnoted_credit_deletion(state, &target, store, &ks)? {
-                return close_after_credit_deletion(state, store, &ks, &journal, &deletion);
+            // which has no signed act to join. A signed one that this computer
+            // hasn't dealt with comes first, because an unnoted deletion can be
+            // much older than the wait, and the reply would name the wrong reason.
+            let (_, history) =
+                verified_history(&target, ks.account_id).map_err(|failure| failure.reason)?;
+            let chain: Vec<_> = history.iter().map(|(record, _)| record.clone()).collect();
+            let signed = kf
+                .observe_cloud_wipe(ks.account_id, ks.device_pseudonym, &chain)
+                .map_err(keystore::ceremony_failure)?;
+            if !signed {
+                if let Some(deletion) = unnoted_credit_deletion(state, &target, store, &ks)? {
+                    return close_after_credit_deletion(state, store, &ks, &journal, &deletion);
+                }
             }
-            let (_, wire) = joined_act(&target, ks.account_id).map_err(|failure| failure.reason)?;
+            let (_, wire) = newest_wipe(&history).ok_or_else(no_signed_wipe)?;
             store
                 .bind_joined_backup_wipe(ks.account_id, &wire)
                 .map_err(store_error)?;
@@ -921,12 +929,14 @@ fn joined_act(
     account_id: [u8; 16],
 ) -> Result<(u64, Vec<u8>), CloudFailure> {
     let (_, history) = verified_history(target, account_id)?;
-    newest_wipe(&history).ok_or_else(|| {
-        CloudFailure::from((
-            "backup_wipe_not_landed".into(),
-            "the joined wipe has no signed act on the chain".into(),
-        ))
-    })
+    newest_wipe(&history).ok_or_else(|| no_signed_wipe().into())
+}
+
+fn no_signed_wipe() -> (String, String) {
+    (
+        "backup_wipe_not_landed".into(),
+        "the joined wipe has no signed act on the chain".into(),
+    )
 }
 
 /// What the cloud's history has at the place that the saved wipe was signed for.
