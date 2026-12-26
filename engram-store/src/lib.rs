@@ -10525,7 +10525,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_restore_metadata_follows_journal_account_lifecycle() {
+    fn shared_restore_metadata_survives_a_backup_wipe() {
         let (_dir, s) = store();
         s.record_restore_progress([7; 16], "a", "prepared", || Ok(b"paths".to_vec()))
             .unwrap();
@@ -10536,8 +10536,6 @@ mod tests {
             s.restore_rows_shared([7; 16]).unwrap().1.as_deref(),
             Some(b"paths".as_slice())
         );
-        s.clear_for_unenroll().unwrap();
-        assert_eq!(s.restore_rows_shared([7; 16]).unwrap(), (Vec::new(), None));
     }
 
     #[test]

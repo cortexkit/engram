@@ -1554,9 +1554,16 @@ mod transport_tests {
     }
 
     impl MissingPayloadCloud {
-        fn start(object_id: [u8; 16], ks: &keystore::Keystore) -> Self {
+        fn start(object_id: [u8; 16], generation: &GenerationRow, ks: &keystore::Keystore) -> Self {
             use std::io::{BufRead, Read};
             use std::sync::atomic::Ordering;
+            let generations = serde_json::json!({"rows": [{
+                "device": hex16(&ks.device_pseudonym),
+                "rank": generation.device_seq,
+                "manifest_id": hex16(&generation.manifest_object_id),
+            }], "next": null})
+            .to_string()
+            .into_bytes();
             let mut chain = (ks.genesis_wire.len() as u32).to_le_bytes().to_vec();
             chain.extend_from_slice(&ks.genesis_wire);
             let wrapper = ks.wrapper_wire.clone();
@@ -1608,6 +1615,8 @@ mod transport_tests {
                         ("200 OK", &chain)
                     } else if request.contains(&wrapper_path) {
                         ("200 OK", &wrapper)
+                    } else if request.contains("/generations?after=") {
+                        ("200 OK", &generations)
                     } else {
                         assert!(request.starts_with("GET "), "{request}");
                         assert!(request.contains(&hex16(&object_id)), "{request}");
@@ -1633,7 +1642,11 @@ mod transport_tests {
     impl Drop for MissingPayloadCloud {
         fn drop(&mut self) {
             self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            self.thread.take().unwrap().join().unwrap();
+            let answered = self.thread.take().unwrap().join();
+            // A second panic would end the whole test program.
+            if !std::thread::panicking() {
+                answered.unwrap();
+            }
         }
     }
 
@@ -1694,7 +1707,8 @@ mod transport_tests {
         } else {
             fs::remove_file(staging.join(&name)).unwrap();
         }
-        let cloud = MissingPayloadCloud::start(slab.object_id, &state.enrollment().unwrap());
+        let cloud =
+            MissingPayloadCloud::start(slab.object_id, &generation, &state.enrollment().unwrap());
         let output = path.join("export");
         let error = crate::dispatch_management_op(
             &state,
