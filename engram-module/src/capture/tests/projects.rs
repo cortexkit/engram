@@ -62,7 +62,6 @@ fn contents(journal: &engram_core::staging::Journal, id: &str) -> Vec<(String, [
         .collect()
 }
 
-#[cfg(unix)]
 fn digest(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
@@ -79,8 +78,8 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 /// Containers leave files of another user in project folders. The rest of the
-/// folder is backed up, and the earlier copy of such a file stays with it.
-#[cfg(unix)]
+/// folder is backed up, and the earlier copy of such a file stays with it. On
+/// Windows, a file that another program holds open is the common case.
 #[test]
 fn one_unreadable_file_costs_a_project_nothing_but_its_newest_version() {
     let _kdf_slot = kdf();
@@ -91,7 +90,18 @@ fn one_unreadable_file_costs_a_project_nothing_but_its_newest_version() {
     f.back_up();
     std::fs::write(root.join("docs/note"), b"second").unwrap();
     std::fs::write(root.join("docs/data"), b"newer").unwrap();
+    #[cfg(unix)]
     let guard = UnreadablePathGuard::new(&root.join("docs/data"));
+    #[cfg(windows)]
+    let guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(root.join("docs/data"))
+            .unwrap()
+    };
 
     let id = repos::entry_id(&root, "docs");
     for _ in 0..2 {

@@ -259,8 +259,20 @@ pub(in super::super) fn read_open_file(
     }
 }
 
+/// Whether the path turned into a link or a special file. Such a path is left
+/// out for good; every other error means that its data is there but can't be read.
 pub(super) fn refused_open(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotADirectory || platform::refused_open(error)
+}
+
+/// Whether another program has the path open for writing and lets nobody else
+/// read it meanwhile, which only Windows allows.
+pub(super) fn in_use(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    let code = Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32);
+    #[cfg(not(windows))]
+    let code: Option<i32> = None;
+    code.is_some() && error.raw_os_error() == code
 }
 
 #[cfg(unix)]
@@ -332,7 +344,6 @@ mod platform {
     use super::*;
     use std::fs::{self, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -388,7 +399,9 @@ mod platform {
         }
     }
 
-    pub(super) fn refused_open(error: &io::Error) -> bool {
-        error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+    /// Windows opens the link itself here, so a link shows in the kind of the
+    /// open handle and never as an error.
+    pub(super) fn refused_open(_: &io::Error) -> bool {
+        false
     }
 }

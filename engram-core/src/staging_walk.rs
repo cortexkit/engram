@@ -10,7 +10,7 @@ use super::{
 
 #[path = "staging_source.rs"]
 mod source;
-use source::{exceeds_plain_file_limit, refused_open, Kind};
+use source::{exceeds_plain_file_limit, in_use, refused_open, Kind};
 pub(super) use source::{read_open_file, FiletreeSource, SealRead};
 
 type PrunedPaths = BTreeSet<Vec<OsString>>;
@@ -375,7 +375,8 @@ fn walk_files_filtered(
     }
 
     let unreadable = |error: &std::io::Error| {
-        source.skips_unreadable() && error.kind() == std::io::ErrorKind::PermissionDenied
+        source.skips_unreadable()
+            && (error.kind() == std::io::ErrorKind::PermissionDenied || in_use(error))
     };
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {

@@ -195,7 +195,7 @@ metrics (`absentPortableSources[].everCaptured: false`).
 folder is absent or its config home cannot be resolved, engram reports
 `settings_source_absent` and backs up the rest without degrading health. A
 symlink in the folder is skipped and reported, as is a file this account can't
-read; if the folder itself is a symlink, the whole entry is set aside.
+read or, on Windows, another program holds open; if the folder itself is a symlink, the whole entry is set aside.
 Engram's own `store.db` is rebuildable and is not backed up.
 
 **Classes and mechanisms** (`catalog.rs`). Only `portable` entries are

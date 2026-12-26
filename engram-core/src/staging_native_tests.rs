@@ -258,6 +258,102 @@ mod windows {
         crate::restore_fs::remove(&base).unwrap();
     }
 
+    /// Many programs on Windows let nobody else read a file while they have it
+    /// open for writing. It must never be missing from a backup without a word.
+    /// (A program that only reads its file doesn't stop a backup, whatever it
+    /// asks for.)
+    #[test]
+    fn a_file_that_another_program_holds_open_is_reported_and_not_left_out_silently() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        #[derive(Default)]
+        struct SetAside(Vec<String>);
+        impl SourceFaults for SetAside {
+            fn set_aside(
+                &mut self,
+                fault: SourceFault,
+            ) -> Result<Option<Vec<StagedItem>>, StageError> {
+                self.0.push(fault.error.source_fault_text());
+                Ok(None)
+            }
+        }
+
+        let base = tempdir();
+        for folder in ["tree", "config/cortexkit"] {
+            fs::create_dir_all(base.join(folder)).unwrap();
+            fs::write(base.join(folder).join("free"), b"free").unwrap();
+            fs::write(base.join(folder).join("held"), b"held").unwrap();
+        }
+        let hold = |path: &str| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(base.join(path))
+                .unwrap()
+        };
+        let staging = Staging {
+            bmk: &[7; 32],
+            chunker_bmk_epoch0: &[7; 32],
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: base.join("stage"),
+        };
+        let mut next = 0u128;
+        let mut capture = |plan: &str| {
+            let mut faults = SetAside::default();
+            let journal = staging
+                .capture_pass_with_faults(
+                    &crate::catalog::plan(plan).unwrap(),
+                    CaptureRoots::new(&base, Some(&base.join("config"))),
+                    &mut || {
+                        next += 1;
+                        next.to_le_bytes()
+                    },
+                    None,
+                    CaptureHoldContext {
+                        hold: &mut NoCaptureHold,
+                        capture_id: "",
+                    },
+                    &mut NoPublishedHead,
+                    CapturePass::All,
+                    &mut faults,
+                )
+                .unwrap();
+            (journal, faults.0)
+        };
+
+        // A module's folder is one piece: without the file, the whole entry is
+        // at fault, and the caller keeps its earlier copy.
+        let module = r#"{"schema_version":1,"module_id":"m","entries":[{"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#;
+        let held = hold("tree/held");
+        let (journal, faults) = capture(module);
+        assert!(!journal.entries.contains_key("m/tree"));
+        assert!(
+            faults.len() == 1 && faults[0].contains("held"),
+            "{faults:?}"
+        );
+        drop(held);
+        let (journal, faults) = capture(module);
+        assert_eq!((journal.entries["m/tree"].len(), faults.len()), (2, 0));
+
+        // In a folder that a person fills, the rest is backed up, and the
+        // caller fills in the earlier copy of the file.
+        let settings = r#"{"schema_version":1,"module_id":"engram","entries":[{"entry_id":"engram/settings","class":"portable","mechanism":"filetree","root":"config-home","path":"cortexkit"}]}"#;
+        let held = hold("config/cortexkit/held");
+        let (journal, faults) = capture(settings);
+        assert!(faults.is_empty(), "{faults:?}");
+        assert_eq!(journal.entries["engram/settings"].len(), 1);
+        assert_eq!(journal.unreadable_items["engram/settings"], ["held"]);
+        assert!(journal.skip_reports["engram/settings"]
+            .iter()
+            .any(|(cause, reason)| *cause == CaptureSkipCause::FileUnreadable
+                && reason.contains("held")));
+        drop(held);
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn windows_capture_mode_records_only_readonly_and_directory_state() {
         let base = tempdir();
