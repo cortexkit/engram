@@ -395,6 +395,10 @@ pub(crate) fn export_generation_inner(
         target,
         job,
         unreadable: Default::default(),
+        maps: ExportedMaps {
+            dir: Some(dir),
+            written: Default::default(),
+        },
     };
     for entry in entries {
         for item in entry.items {
@@ -664,6 +668,41 @@ struct ExportSource<'a, T> {
     job: Option<&'a Job>,
     /// Objects the cloud failed to serve, as opposed to ones it doesn't have.
     unreadable: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>,
+    maps: ExportedMaps<'a>,
+}
+
+/// Page maps have to be read before the objects they name are known, and they
+/// belong to the export themselves. Each goes into the export directory with
+/// that first read, so that copying the payloads doesn't download it again.
+#[derive(Default)]
+struct ExportedMaps<'a> {
+    /// `None` for a source that only reads.
+    dir: Option<&'a Path>,
+    written: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>,
+}
+
+impl ExportedMaps<'_> {
+    fn written(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<[u8; 16]>> {
+        self.written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write(&self, id: [u8; 16], wire: &[u8]) {
+        let Some(dir) = self.dir else { return };
+        let mut written = self.written();
+        if written.contains(&id) {
+            return;
+        }
+        let path = dir.join(hex16(&id));
+        if write_new_file(&path, wire).is_ok() {
+            written.insert(id);
+        } else {
+            // The copy of the payloads writes it again, and reports the error
+            // if it is still there.
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 struct VerifiedObject {
@@ -746,6 +785,9 @@ impl<T: CloudObjectReader> engram_core::restore::ChunkSource for ExportSource<'_
     ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
         use engram_core::restore::{ObjectReadError, ObjectReadSource, RestoreError};
         if let Some(verified) = self.verified_object(object, object_type)? {
+            if object_type == ObjectType::PageMap {
+                self.maps.write(object.object_id, &verified.wire);
+            }
             return Ok(verified.plaintext);
         }
         let object_id = object.object_id;
@@ -1038,19 +1080,16 @@ fn copy_payloads(
             return;
         };
         let name = hex16(&object.object_id);
-        let wire = match source.verified_object(object, *object_type) {
-            Ok(object) => object.map(|verified| verified.wire),
-            Err(error) => {
-                failure
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get_or_insert(io(source.dir.join(&name), error));
-                return;
+        let outcome = if source.maps.written().contains(&object.object_id) {
+            Ok(Some(object.wire_len))
+        } else {
+            match source.verified_object(object, *object_type) {
+                Ok(Some(verified)) => {
+                    write_new_file(&dir.join(&name), &verified.wire).map(|()| Some(object.wire_len))
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(io(source.dir.join(&name), error)),
             }
-        };
-        let outcome = match wire {
-            Some(wire) => write_new_file(&dir.join(&name), &wire).map(|()| Some(wire.len())),
-            None => Ok(None),
         };
         let mut copied = copied
             .lock()
@@ -1058,7 +1097,7 @@ fn copy_payloads(
         match outcome {
             Ok(Some(len)) => {
                 copied.objects += 1;
-                copied.bytes = copied.bytes.saturating_add(len as u64);
+                copied.bytes = copied.bytes.saturating_add(len);
             }
             Ok(None) => copied.missing.push(name),
             Err(error) => {
@@ -1471,6 +1510,7 @@ mod transport_tests {
             keystore: &ks,
             target: &Offline,
             unreadable: Default::default(),
+            maps: Default::default(),
         };
         engram_core::restore::fetch_page_map(&source, tip)
             .unwrap()
@@ -1674,6 +1714,7 @@ mod transport_tests {
             keystore: &ks,
             target: &Absent,
             unreadable: Default::default(),
+            maps: Default::default(),
         };
         for kind in [ObjectType::Chunk, ObjectType::Slab, ObjectType::PageMap] {
             let object = seal_fixture_object(
@@ -1832,6 +1873,7 @@ mod transport_tests {
             keystore: &ks,
             target: &Offline,
             unreadable: Default::default(),
+            maps: Default::default(),
         };
         let mut base = PageMap::decode(&source.fetch(tip, ObjectType::PageMap).unwrap()).unwrap();
         let mut next = 0xAB00_u128;
@@ -1943,21 +1985,27 @@ mod transport_tests {
             .unwrap();
         let generation = store.generation(Some(seq)).unwrap().unwrap();
 
-        struct CloudObjects(std::collections::BTreeMap<String, Vec<u8>>);
+        struct CloudObjects {
+            objects: std::collections::BTreeMap<String, Vec<u8>>,
+            reads: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
+        }
         impl CloudObjectReader for CloudObjects {
             fn get_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
-                Ok(self.0.get(&hex16(id)).cloned())
+                let name = hex16(id);
+                *self.reads.lock().unwrap().entry(name.clone()).or_default() += 1;
+                Ok(self.objects.get(&name).cloned())
             }
         }
-        let cloud = CloudObjects(
-            exported_objects(&staging)
+        let cloud = CloudObjects {
+            objects: exported_objects(&staging)
                 .into_keys()
                 .map(|name| {
                     let bytes = fs::read(staging.join(&name)).unwrap();
                     (name, bytes)
                 })
                 .collect(),
-        );
+            reads: Default::default(),
+        };
         drop(db);
         fs::remove_dir_all(path.join("staging")).unwrap();
         fs::remove_dir_all(path.join("source")).unwrap();
@@ -1972,6 +2020,18 @@ mod transport_tests {
         )
         .unwrap();
         assert!(result.missing.is_empty(), "{result:?}");
+        let exported = exported_objects(&output);
+        assert_eq!(result.objects, exported.len() as u64);
+        assert_eq!(result.bytes, exported.values().sum::<u64>());
+        // The page maps are read to learn the slabs they name, and copied.
+        // One download has to serve both.
+        assert_eq!(
+            *cloud.reads.lock().unwrap(),
+            exported
+                .keys()
+                .map(|name| (name.clone(), 1))
+                .collect::<std::collections::BTreeMap<_, usize>>()
+        );
         drop(cloud);
 
         // The export directory and the recovery code are all restore reads.
@@ -2198,6 +2258,7 @@ mod transport_tests {
                     keystore: &ks,
                     target: &Offline,
                     unreadable: Default::default(),
+                    maps: Default::default(),
                 };
                 let map = engram_core::restore::fetch_page_map(&source, tip).unwrap();
                 map.rows
