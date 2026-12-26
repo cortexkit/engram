@@ -57,8 +57,9 @@ use state_file::FileShape;
 #[cfg(test)]
 use state_file::LegacyFile;
 pub(crate) use state_file::{
-    PersistedState, RecoveryMoveGate, RecoveryMoveState, RecoveryRenewalJournal,
-    RecoveryRenewalState, UnknownFields, VerifiedRecoveryCopy,
+    CompletedRecoveryCheck, PersistedState, RecoveryMoveGate, RecoveryMoveState,
+    RecoveryRenewalJournal, RecoveryRenewalState, UnknownFields, UploadLapses,
+    VerifiedRecoveryCopy,
 };
 use vault::{KeysVault, VaultError, VaultSession};
 
@@ -1813,6 +1814,50 @@ impl KeystoreFile {
         })
     }
 
+    pub(crate) fn record_completed_recovery_check(
+        &self,
+        account: [u8; 16],
+        device: [u8; 16],
+        keyset: [u8; 16],
+        check: CompletedRecoveryCheck,
+    ) -> Result<(), KeystoreError> {
+        self.update_state(|state| {
+            if (state.account_id, state.device_pseudonym, state.keyset_id)
+                != (account, device, keyset)
+                || state.cloud_purged
+            {
+                return Err(KeystoreError::Conflict(
+                    "the enrollment changed during the recovery key check",
+                ));
+            }
+            state.unknown.record_completed_recovery_check(check);
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn update_upload_lapses(
+        &self,
+        ks: &Keystore,
+        change: impl FnOnce(UploadLapses) -> UploadLapses,
+    ) -> Result<UploadLapses, KeystoreError> {
+        let mut lapses = UploadLapses::default();
+        self.update_state(|state| {
+            if (state.account_id, state.device_pseudonym) != (ks.account_id, ks.device_pseudonym)
+                || state.cloud_purged
+            {
+                return Err(KeystoreError::Conflict(
+                    "the backup enrollment changed during the upload",
+                ));
+            }
+            let before = state.unknown.upload_lapses();
+            lapses = change(before);
+            if before != lapses {
+                state.unknown.record_upload_lapses(lapses);
+            }
+            Ok(before != lapses)
+        })?;
+        Ok(lapses)
+    }
     /// Change this enrollment's recovery move record. A keystore enrolled in
     /// another account is refused rather than changed.
     pub(crate) fn update_recovery_move(

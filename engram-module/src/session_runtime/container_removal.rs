@@ -10,6 +10,9 @@
 use super::scheduler::{session_recovery_now_ms, session_wait_now_ms};
 use crate::session::device_lease::{self, removal::Removal};
 use crate::*;
+use engram_store::container_removal::{
+    CONTAINER_REMOVAL_MAX_WAIT_MS, CONTAINER_REPLACEMENT_MAX_WAIT_MS,
+};
 
 /// Removals retried in one scheduler tick. Each costs a few cloud requests on
 /// the thread that also starts every other session's work.
@@ -19,10 +22,9 @@ const PER_TICK: u32 = 4;
 /// six hours. Nobody waits for the result, but it must not be given up either.
 fn retry_delay_ms(failures: u32) -> u64 {
     let first = SESSION_WRITER_INTERVAL.as_millis() as u64;
-    let last = device_lease::worker_features::UNSUPPORTED_RECHECK.as_millis() as u64;
     first
         .saturating_mul(2u64.saturating_pow(failures))
-        .min(last)
+        .min(CONTAINER_REMOVAL_MAX_WAIT_MS)
 }
 
 /// The look for containers that were released although nothing is left in them:
@@ -72,7 +74,7 @@ impl ReleasedContainers {
 /// Nobody can write to a conversation before its old container is gone, so a
 /// failure is worth another attempt sooner.
 fn replacement_retry_delay_ms(failures: u32) -> u64 {
-    retry_delay_ms(failures).min(60_000)
+    retry_delay_ms(failures).min(CONTAINER_REPLACEMENT_MAX_WAIT_MS)
 }
 
 impl EngramState {
@@ -252,9 +254,7 @@ impl EngramState {
             Ok(Removal::Unsupported) if replacing => store.finish_container_removal(session),
             Ok(Removal::Unsupported) => store.retry_container_removal(
                 session,
-                now.saturating_add(
-                    device_lease::worker_features::UNSUPPORTED_RECHECK.as_millis() as u64,
-                ),
+                now.saturating_add(CONTAINER_REMOVAL_MAX_WAIT_MS),
             ),
             Err(error) => {
                 static LIMIT: LogLimit = LogLimit::new();
@@ -305,9 +305,7 @@ impl EngramState {
             let result = if !replacing && device_lease::removal::known_unsupported(target) {
                 store.retry_container_removal(
                     session,
-                    session_recovery_now_ms().saturating_add(
-                        device_lease::worker_features::UNSUPPORTED_RECHECK.as_millis() as u64,
-                    ),
+                    session_recovery_now_ms().saturating_add(CONTAINER_REMOVAL_MAX_WAIT_MS),
                 )
             } else {
                 let Ok(_lease) = session_door::VERIFY_LEASE_LANE.lock() else {

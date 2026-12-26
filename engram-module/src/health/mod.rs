@@ -289,6 +289,7 @@ pub(crate) struct HealthSnapshot {
     /// it happens, which is precisely when the pre-run counters are frozen
     /// and the operator asking "is a restart safe" has no other answer.
     pub(crate) publish: PublishHealth,
+    pub(crate) upload_lapses: keystore::UploadLapses,
     /// A failed attempt can leave a live reservation without an active upload.
     /// Cleared by later loop progress or a completed publication, not by refresh.
     pub(crate) last_publish_failure: Option<PublishFailure>,
@@ -1731,6 +1732,10 @@ impl EngramState {
         let mut summary_reasons = raw_session_problems;
         summary_reasons.extend(session_problems);
         summary_reasons.extend(health_text.summary_reasons);
+        if let Some(notice) = snap.upload_lapses.notice().filter(|_| !snap.account_gone) {
+            detail = format!("{detail} {notice}");
+            summary_reasons.push(notice);
+        }
         if summary_reasons.is_empty() {
             summary_reasons.extend(session_recovery);
         }
@@ -2698,6 +2703,11 @@ impl EngramState {
             computed_at: Some(std::time::Instant::now()),
             store_refresh_failure: None,
             publish,
+            upload_lapses: enrollment
+                .as_ref()
+                .map_or_else(Default::default, |enrolled| {
+                    enrolled.state.unknown.upload_lapses()
+                }),
             last_publish_failure,
             last_staged_retirement: None,
             last_verify,

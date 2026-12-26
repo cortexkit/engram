@@ -9,6 +9,17 @@ use crate::metering::{hour_start, HOUR_MS};
 
 pub(crate) const PATH: &str = "/meter-reads";
 const LOOKBACK_HOURS: i64 = 24;
+// Account intake refuses hours older than 48 hours. Leave room for the cron
+// offset and for the collection to finish before the oldest hours age out.
+const CATCH_UP_HOURS: i64 = 46;
+
+fn lookback_hours(current_hour: i64) -> i64 {
+    if current_hour.div_euclid(HOUR_MS).rem_euclid(24) == 12 {
+        CATCH_UP_HOURS
+    } else {
+        LOOKBACK_HOURS
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,7 +81,13 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     )
     .await
     {
-        console_error!("object request analytics collection skipped: {error}");
+        let scheduled_ms = event.schedule() as i64;
+        let oldest = hour_start(scheduled_ms) - CATCH_UP_HOURS * HOUR_MS;
+        let age_hours = (Date::now().as_millis() as i64).saturating_sub(oldest) / HOUR_MS;
+        console_error!(
+            "object request analytics collection failed; oldest possibly uncounted hour is \
+             {age_hours} hours old (starts at {oldest} ms UTC): {error}"
+        );
     }
 }
 
@@ -116,7 +133,7 @@ where
     // Finish querying before posting any counts. If a query fails, the whole
     // window can be retried next run without charging a partial window now.
     let mut counts = Vec::new();
-    for hours_ago in 1..=LOOKBACK_HOURS {
+    for hours_ago in 1..=lookback_hours(current_hour) {
         let source_hour = current_hour - hours_ago * HOUR_MS;
         let reply = query(endpoint.clone(), token.to_owned(), query_sql(source_hour)).await?;
         for row in reply.data {
@@ -134,15 +151,18 @@ where
             }
         }
     }
+    let mut oldest_failure = None;
     for (account, count) in counts {
         if let Err(error) = post(account, count).await {
-            console_error!(
-                "object request analytics report for hour {} failed: {error}",
-                count.source_hour
-            );
+            oldest_failure = Some((count.source_hour, error));
         }
     }
-    Ok(())
+    match oldest_failure {
+        Some((source_hour, error)) => Err(Error::RustError(format!(
+            "oldest failed report starts at {source_hour} ms UTC: {error}"
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn sql_request(endpoint: &str, token: &str, sql: String) -> Result<Request> {
@@ -324,6 +344,28 @@ mod tests {
                     }
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn noon_collection_looks_back_past_a_one_day_outage() {
+        let noon = SCHEDULED + 12 * HOUR_MS;
+        let mut queries = Vec::new();
+        block_on(collect_counts(
+            noon,
+            Some(ACCOUNT),
+            Some("read-token"),
+            |_, _, sql| {
+                queries.push(sql);
+                ready(Ok(SqlReply { data: vec![] }))
+            },
+            |_, _| ready(Ok(())),
+        ))
+        .unwrap();
+        assert_eq!(queries.len(), 46);
+        assert_eq!(
+            queries.last(),
+            Some(&query_sql(hour_start(noon) - 46 * HOUR_MS))
         );
     }
 

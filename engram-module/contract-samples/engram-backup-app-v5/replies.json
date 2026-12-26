@@ -613,6 +613,24 @@
         }
       }
     },
+    "export-status-interrupted-after-absence": {
+      "frame": "response",
+      "method": "export.status",
+      "reply": {
+        "result": {
+          "bytesDone": 0,
+          "objectsDone": 0,
+          "phase": "failed",
+          "refusal": {
+            "code": "interrupted_by_restart",
+            "detail": {
+              "message": "The job stopped when Backup and Restore restarted."
+            }
+          },
+          "startedAt": 1800000000000
+        }
+      }
+    },
     "history": {
       "frame": "response",
       "method": "backup.history",
@@ -950,6 +968,23 @@
           "sentence": "Cloud backup is paused: add credit to your CortexKit account. Your backups are deleted on 2030-02-20 unless credit is added.",
           "state": "out_of_credit",
           "usedBytes": 25019
+        }
+      }
+    },
+    "overview-paused-after-upload-lapses": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "paused",
+          "lastBackupAt": 1800000000000,
+          "paused": {},
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "Backups are paused until you resume them. The backup that was uploading goes on after that. Keep this computer on and online longer, until the backup finishes. The last upload sent 7 of 19 pieces before it had to start over.",
+          "state": "paused"
         }
       }
     },

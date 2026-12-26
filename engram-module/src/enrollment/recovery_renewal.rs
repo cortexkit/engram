@@ -3,8 +3,8 @@ use super::revoke::read_revoke_chain;
 use super::{admit_control_record, cloud_route_error, ensure_worker_token_resyncing, fill_random};
 use crate::cloud::CloudTarget;
 use crate::keystore::{
-    ceremony_failure, Keystore, KeystoreFile, PersistedState, RecoveryRenewalJournal,
-    RecoveryRenewalState,
+    ceremony_failure, CompletedRecoveryCheck, Keystore, KeystoreFile, PersistedState,
+    RecoveryRenewalJournal, RecoveryRenewalState,
 };
 use crate::EngramState;
 use ed25519_dalek::SigningKey;
@@ -18,12 +18,16 @@ use zeroize::Zeroizing;
 
 type Refusal = (String, String);
 const DAILY: Duration = Duration::from_secs(24 * 60 * 60);
+const HOURLY: Duration = Duration::from_secs(60 * 60);
+const FIRST_RETRY: Duration = Duration::from_secs(2 * 60);
+const MAX_RETRY: Duration = Duration::from_secs(30 * 60);
 /// How soon to look again while a recovery on this computer is unfinished.
 const AFTER_RECOVERY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Checked {
     Done,
+    NotDue,
     /// Put off until the recovery that is running here has finished.
     RecoveryUnfinished,
 }
@@ -64,56 +68,99 @@ pub(crate) fn health(state: &PersistedState) -> Option<RecoveryHealth> {
 }
 
 pub(crate) async fn run(state: Arc<EngramState>) {
-    let mut timer = daily_timer();
+    let mut delay = Duration::ZERO;
+    let mut retry = FIRST_RETRY;
+    let mut startup = true;
     let mut enrollment = state
         .keystore
         .as_ref()
         .map(KeystoreFile::subscribe_enrollment_changes);
     loop {
-        // Check a new enrollment without waiting until tomorrow's tick.
-        tokio::select! {
-            _ = timer.tick() => {},
+        let changed = tokio::select! {
+            _ = wait_for_check(delay) => false,
             _ = async {
                 if let Some(enrollment) = &mut enrollment { let _ = enrollment.changed().await; }
                 else { std::future::pending::<()>().await; }
-            } => {},
-        }
+            } => true,
+        };
         let state = Arc::clone(&state);
         let result = tokio::task::spawn_blocking(move || {
-            let result = check_enrollment(&state);
-            if let Err((code, detail)) = state.take_old_entry_off() {
-                tracing::warn!(
-                    code = %code,
-                    detail = %detail,
-                    "this computer's earlier entry is still on the account's list; trying again \
-                    tomorrow"
-                );
+            let result = check_scheduled(&state, changed);
+            // These other maintenance steps keep their startup and daily cadence,
+            // rather than making cloud requests on each local recovery-key check.
+            if startup || changed || result == Ok(Checked::Done) {
+                if let Err((code, detail)) = state.take_old_entry_off() {
+                    tracing::warn!(
+                        code = %code,
+                        detail = %detail,
+                        "this computer's earlier entry is still on the account's list; trying again \
+                         tomorrow"
+                    );
+                }
+                state.finish_owed_key_change();
             }
-            // The schedule does the same later. At a start, a removal that a
-            // crash interrupted goes on at once.
-            state.finish_owed_key_change();
             state.refresh_health_cache();
             result
         })
-        .await;
-        match result {
-            Ok(Ok(Checked::RecoveryUnfinished)) => timer.reset_after(AFTER_RECOVERY),
-            Ok(Err((code, detail))) => tracing::warn!(
-                code = %code,
-                detail = %detail,
-                "the check of the recovery key did not finish"
-            ),
-            _ => {}
-        }
+        .await
+        .unwrap_or_else(|error| Err(("recovery_check_stopped".into(), error.to_string())));
+        startup = false;
+        delay = match result {
+            Ok(Checked::RecoveryUnfinished) => AFTER_RECOVERY,
+            Ok(Checked::Done | Checked::NotDue) => {
+                retry = FIRST_RETRY;
+                HOURLY
+            }
+            Err((code, detail)) => {
+                tracing::warn!(code = %code, detail = %detail, "the check of the recovery key did not finish");
+                let delay = retry;
+                retry = (retry * 2).min(MAX_RETRY);
+                delay
+            }
+        };
     }
 }
 
-fn daily_timer() -> tokio::time::Interval {
-    let mut timer = tokio::time::interval(DAILY);
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    timer
+async fn wait_for_check(delay: Duration) {
+    // A laptop can spend most of a long wait asleep while Tokio's clock
+    // stands still. Recheck wall time without making any vault or cloud call.
+    const CLOCK_LOOK: Duration = Duration::from_secs(2 * 60);
+    let instant = tokio::time::Instant::now() + delay;
+    let wall = crate::backup_app::now_ms();
+    let delay_ms = delay.as_millis() as u64;
+    while let Some(left) = instant.checked_duration_since(tokio::time::Instant::now()) {
+        let wall_left = crate::backup_app::now_ms()
+            .checked_sub(wall)
+            .map_or(0, |elapsed| delay_ms.saturating_sub(elapsed));
+        let sleep = left.min(CLOCK_LOOK).min(Duration::from_millis(wall_left));
+        if sleep.is_zero() {
+            break;
+        }
+        tokio::time::sleep(sleep).await;
+    }
 }
 
+fn recovery_check_due(
+    check: Option<CompletedRecoveryCheck>,
+    key_id: Option<[u8; 16]>,
+    now_ms: u64,
+) -> bool {
+    check.is_none_or(|check| {
+        check.local_key_id != key_id
+            || now_ms
+                .checked_sub(check.at_ms)
+                .is_none_or(|age| age >= DAILY.as_millis() as u64)
+    })
+}
+
+pub(super) fn check_scheduled(
+    state: &EngramState,
+    enrollment_changed: bool,
+) -> Result<Checked, Refusal> {
+    check_enrollment_inner(state, &serde_json::Value::Null, Some(enrollment_changed))
+}
+
+#[cfg(test)]
 pub(crate) fn check_enrollment(state: &EngramState) -> Result<Checked, Refusal> {
     check_enrollment_for(state, &serde_json::Value::Null)
 }
@@ -124,12 +171,25 @@ pub(super) fn check_enrollment_for(
     state: &EngramState,
     params: &serde_json::Value,
 ) -> Result<Checked, Refusal> {
+    check_enrollment_inner(state, params, None)
+}
+
+fn check_enrollment_inner(
+    state: &EngramState,
+    params: &serde_json::Value,
+    scheduled: Option<bool>,
+) -> Result<Checked, Refusal> {
+    let skipped = if scheduled.is_some() {
+        Checked::NotDue
+    } else {
+        Checked::Done
+    };
     let (Some(kf), Some(store), Some(ks)) = (
         state.keystore.as_ref(),
         state.store.as_ref(),
         state.enrollment_checked()?,
     ) else {
-        return Ok(Checked::Done);
+        return Ok(skipped);
     };
     // Installing a recovered enrollment wakes this check while the recovery
     // still has a step to go. If it locked the copy to the vault's new key now,
@@ -145,17 +205,52 @@ pub(super) fn check_enrollment_for(
         return Ok(Checked::RecoveryUnfinished);
     }
     if ks.cloud_purged || !ks.is_cloud_enrollment() {
-        return Ok(Checked::Done);
+        return Ok(skipped);
     }
+    let observed = if let Some(force) = scheduled {
+        let key = state.recovery_seal_key();
+        let id = match &key {
+            Ok(key) => Some(key.id),
+            Err((code, _)) if code == "recovery_key_missing" => None,
+            Err(error) => return Err(error.clone()),
+        };
+        let last = ks.persisted().unknown.completed_recovery_check();
+        if !force && !recovery_check_due(last, id, crate::backup_app::now_ms()) {
+            return Ok(Checked::NotDue);
+        }
+        Some((key, id))
+    } else {
+        None
+    };
     let Some(target) = state.cloud_target_for_read(params)? else {
-        return Ok(Checked::Done);
+        return Ok(skipped);
     };
     ensure_worker_token_resyncing(&target, &ks, Some(kf)).map_err(cloud_route_error)?;
     let ks = kf
         .load()
         .map_err(ceremony_failure)?
         .ok_or_else(enrollment_changed)?;
-    check_all(&target, kf, store, ks, || state.recovery_seal_key())?;
+    let (account, device, keyset) = (ks.account_id, ks.device_pseudonym, ks.keyset_id);
+    check_all(&target, kf, store, ks, || match &observed {
+        Some((Ok(key), _)) => Ok(RecoverySealKey {
+            id: key.id,
+            key: key.key.clone(),
+        }),
+        Some((Err(error), _)) => Err(error.clone()),
+        None => state.recovery_seal_key(),
+    })?;
+    if let Some((_, id)) = observed {
+        kf.record_completed_recovery_check(
+            account,
+            device,
+            keyset,
+            CompletedRecoveryCheck {
+                at_ms: crate::backup_app::now_ms(),
+                local_key_id: id,
+            },
+        )
+        .map_err(ceremony_failure)?;
+    }
     Ok(Checked::Done)
 }
 
@@ -543,12 +638,19 @@ fn upload_copy(
 mod tests {
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn recovery_renewal_timer_checks_at_start_and_daily() {
-        let start = tokio::time::Instant::now();
-        let mut timer = daily_timer();
-        assert_eq!(timer.tick().await, start);
-        assert_eq!(timer.tick().await - start, Duration::from_secs(86_400));
-        assert_eq!(timer.tick().await - start, Duration::from_secs(172_800));
+    #[test]
+    fn recovery_renewal_uses_wall_time_and_the_vault_key_id() {
+        let day = 86_400_000;
+        let key = Some([1; 16]);
+        let last = Some(CompletedRecoveryCheck {
+            at_ms: day,
+            local_key_id: key,
+        });
+        assert!(recovery_check_due(None, key, day));
+        assert!(!recovery_check_due(last, key, day * 2 - 1));
+        assert!(recovery_check_due(last, key, day * 2));
+        assert!(recovery_check_due(last, key, day - 1));
+        assert!(recovery_check_due(last, Some([2; 16]), day));
+        assert!(recovery_check_due(last, None, day));
     }
 }

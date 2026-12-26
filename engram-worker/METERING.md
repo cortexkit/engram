@@ -87,7 +87,9 @@ represents one Worker request and at least one Class B operation, including GET
 points recorded before PUT metering. Failures to log a point undercount usage.
 
 At ten minutes past each UTC hour, the cron queries each of the last 24 complete
-hours using the `CF_ACCOUNT_ID` var and `ENGRAM_ANALYTICS_TOKEN` secret. The
+hours using the `CF_ACCOUNT_ID` var and `ENGRAM_ANALYTICS_TOKEN` secret. At
+12:10 UTC it queries 46 hours instead, leaving some room before the account's
+48-hour intake limit. The
 query weights each sampled point by `_sample_interval`, the number of original
 points it represents, so an hour in which Analytics Engine sampled is billed
 an estimate rather than an exact count. The account object adds the totals to
@@ -95,9 +97,10 @@ an estimate rather than an exact count. The account object adds the totals to
 for the combined source hour, pruning receipts older than 48 hours as it
 records new counts.
 Bytes are not added to `egress_bytes` or `restored_bytes`. A missing
-token or failed query logs and leaves counts unchanged; the next run queries
-the window again.
-A longer outage can lose counts outside that window. Points that become visible
+token or failed query leaves counts unchanged. A failed run logs an error with
+the age of the oldest hour in the catch-up window that might still be missing.
+The next run queries its window again. A longer outage can lose counts outside
+that window. Points that become visible
 after their account and hour were counted are not billed. Counts are dropped while
 an account is erased or purged, and source hours before or straddling a new
 enrollment's `metered_since` are discarded rather than billing the new

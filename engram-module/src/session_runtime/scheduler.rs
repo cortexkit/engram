@@ -2386,7 +2386,7 @@ pub(super) fn writer_ready(
     now: u64,
 ) -> Option<bool> {
     let journal = read_fold_journal(store, id).ok()?;
-    if journal.history_unrepairable.is_some()
+    if journal.writer_stop().is_some()
         || journal
             .writer_retry
             .is_some_and(|retry| writer_wait_running(retry.not_before_unix_ms, now))
@@ -2398,6 +2398,9 @@ pub(super) fn writer_ready(
                 .is_some_and(|(at, _)| writer_wait_running(at, now)))
     {
         return None;
+    }
+    if journal.history_unrepairable.is_some() {
+        return Some(!session_trim_pending(store, id).unwrap_or(false));
     }
     let pending = store.session_wal_watermark(id).unwrap_or(0) > journal.confirmed_last_seq;
     let recovering = store.pending_writer_fold_plan(id).ok().flatten().is_some()

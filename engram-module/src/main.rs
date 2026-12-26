@@ -325,6 +325,61 @@ pub(crate) async fn finish_egress(
     }
 }
 
+const BACKGROUND_RESTART_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn background_task<T, F>(
+    name: &'static str,
+    input: T,
+    run: impl Fn(T) -> F + Send + Sync + 'static,
+) -> tokio::task::JoinHandle<()>
+where
+    T: Clone + Send + Sync + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    use futures_util::FutureExt;
+    // Keep the worker inside the supervisor's future so aborting it on
+    // shutdown also drops the worker and its store reference.
+    tokio::spawn(async move {
+        loop {
+            let result = std::panic::AssertUnwindSafe(async { run(input.clone()).await })
+                .catch_unwind()
+                .await;
+            tracing::error!(
+                task = name,
+                panicked = result.is_err(),
+                "a background task stopped unexpectedly; restarting it"
+            );
+            tokio::time::sleep(BACKGROUND_RESTART_PAUSE).await;
+        }
+    })
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn background_task_restarts_after_a_panic_and_an_early_return() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let task = background_task("test", (tx, count), |(tx, count)| async move {
+        let run = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tx.send((run, tokio::time::Instant::now())).await.unwrap();
+        assert_ne!(run, 0, "first run panics");
+    });
+    let mut previous = tokio::time::Instant::now();
+    for expected in 0..3 {
+        let (run, started) = tokio::time::timeout(BACKGROUND_RESTART_PAUSE * 2, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run, expected);
+        if run > 0 {
+            assert!(started.duration_since(previous) >= BACKGROUND_RESTART_PAUSE);
+        }
+        previous = started;
+    }
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
 async fn supervisor_stop() {
     // The supervisor sends SIGTERM for a plain module stop, rather than a
     // control-channel goodbye. Use the same cleanup for both on Unix.
@@ -526,10 +581,22 @@ where
         backup_enable::start_recovery(&state),
         tokio::spawn(Arc::clone(&state).retry_vault()),
         tokio::spawn(enrollment::replace::resume(Arc::clone(&state))),
-        tokio::spawn(hub_cut_jobs::run(Arc::clone(&state), data_dir)),
-        tokio::spawn(archive::import::expiry_loop(Arc::clone(&state))),
-        tokio::spawn(cloud::object_read_metrics::log_hourly()),
+        background_task(
+            "archive import cleanup",
+            Arc::clone(&state),
+            archive::import::expiry_loop,
+        ),
+        background_task("object read metrics", (), |()| {
+            cloud::object_read_metrics::log_hourly()
+        }),
     ];
+    if state.store.is_some() {
+        background_tasks.push(background_task(
+            "hub jobs",
+            (Arc::clone(&state), data_dir),
+            |(state, dir)| hub_cut_jobs::run(state, dir),
+        ));
+    }
     background_tasks.extend(settings_task);
     let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {
         let result = joined
@@ -557,12 +624,14 @@ where
                         // as the module loop (aborted on exit) and shares the
                         // run guard with manual runs. See ARCHITECTURE.md Capture.
                         if allow_work {
-                            background_tasks.push(tokio::spawn(scheduler_loop(Arc::clone(&state))));
+                            background_tasks.push(background_task("backup schedule", Arc::clone(&state), scheduler_loop));
                             background_tasks.push(tokio::spawn(publication::uploaded_staging::free_disk_at_startup(Arc::clone(&state))));
-                            background_tasks.push(tokio::spawn(session_scheduler_loop(Arc::clone(&state))));
-                            background_tasks.push(tokio::spawn(enrollment::recovery_renewal::run(Arc::clone(&state))));
-                            background_tasks.push(tokio::spawn(backup_join::run(Arc::clone(&state))));
-                            background_tasks.push(tokio::spawn(backup_enable::refresh_keys(Arc::clone(&state))));
+                            background_tasks.push(background_task("conversation writer", Arc::clone(&state), session_scheduler_loop));
+                            background_tasks.push(background_task("recovery key check", Arc::clone(&state), enrollment::recovery_renewal::run));
+                            if state.store.is_some() {
+                                background_tasks.push(background_task("backup join", Arc::clone(&state), backup_join::run));
+                            }
+                            background_tasks.push(background_task("backup key refresh", Arc::clone(&state), backup_enable::refresh_keys));
                         }
                     }
                     frame = &mut read => break frame,

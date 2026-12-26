@@ -247,6 +247,31 @@ async fn backup_join_asks_nobody_while_the_other_computer_takes_no_request() {
 }
 
 #[tokio::test]
+async fn backup_join_keeps_a_sent_request_when_the_first_read_after_absence_fails() {
+    for confirm_by_known in [false, true] {
+        let (_directory, state) = fixture();
+        let mut attempt = attempt();
+        attempt.started_ms -= 3 * DAY_MS;
+        attempt.request = Some("already-sent".into());
+        attempt.confirm_by_ms = confirm_by_known.then_some(attempt.started_ms + DAY_MS);
+        assert!(way_back_tests::step_after_restart(&state, &mut attempt)
+            .await
+            .is_none());
+        let (_, _, saved) = journal(&state).unwrap().unwrap();
+        assert_eq!(saved.request, attempt.request);
+    }
+
+    let (_directory, state) = fixture();
+    let mut attempt = attempt();
+    attempt.started_ms -= 10 * DAY_MS;
+    attempt.request = Some("already-sent".into());
+    let ended = way_back_tests::step_after_restart(&state, &mut attempt)
+        .await
+        .unwrap();
+    assert_eq!(ended.reason, Some("timed_out"));
+}
+
+#[tokio::test]
 async fn backup_join_cancel_while_away_releases_setup_for_a_different_computer() {
     let (_directory, state) = fixture();
     let mut attempt = attempt();

@@ -1153,6 +1153,30 @@ impl EngramState {
                     condemned_object_ids,
                 } = lapse_recovery
                 {
+                    let uploaded = store
+                        .publication_upload_receipts(attempt.pub_id)
+                        .ok()
+                        .map(|receipts| receipts.len() as u64);
+                    let total = self
+                        .backup_activity
+                        .snapshot(Some(ks.account_id))
+                        .and_then(|progress| progress["objectsToUpload"].as_u64())
+                        .filter(|&total| {
+                            total > 0 && uploaded.is_none_or(|uploaded| uploaded <= total)
+                        });
+                    self.update_upload_lapses(kf, &ks, |before| {
+                        // Retrying local cleanup of this generation isn't a new lapse.
+                        if before.count > 0 && before.generation == generation.device_seq {
+                            before
+                        } else {
+                            keystore::UploadLapses {
+                                generation: generation.device_seq,
+                                count: before.count.saturating_add(1),
+                                uploaded,
+                                total,
+                            }
+                        }
+                    });
                     tracing::warn!(
                         pub_id = %hex16(&attempt.pub_id),
                         code = %code,
@@ -1301,6 +1325,27 @@ impl EngramState {
         Ok(Some(response))
     }
 
+    fn update_upload_lapses(
+        &self,
+        kf: &keystore::KeystoreFile,
+        ks: &keystore::Keystore,
+        change: impl FnOnce(keystore::UploadLapses) -> keystore::UploadLapses,
+    ) {
+        match kf.update_upload_lapses(ks, change) {
+            Ok(lapses) => {
+                if let Ok(mut snapshot) = self.health_cache.write() {
+                    if snapshot.account_id == Some(ks.account_id) {
+                        snapshot.upload_lapses = lapses;
+                    }
+                }
+                self.backup_activity.notify();
+            }
+            Err(error) => {
+                tracing::warn!(error = ?error, "could not remember uploads that had to start over")
+            }
+        }
+    }
+
     fn finish_landed_publication(
         &self,
         kf: &keystore::KeystoreFile,
@@ -1312,6 +1357,9 @@ impl EngramState {
             return;
         };
         self.backup_usage_cache.credit.published(ks.account_id);
+        if ks.persisted().unknown.upload_lapses().count != 0 {
+            self.update_upload_lapses(kf, ks, |_| keystore::UploadLapses::default());
+        }
         // A successful publish proves the dedup plan was sound, so clear the
         // consecutive-self-heal count; any degraded state lifts and the next
         // stale plan starts its bound from zero.

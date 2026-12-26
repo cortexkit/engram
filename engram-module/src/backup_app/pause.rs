@@ -21,7 +21,9 @@ fn validate_until(params: &Value, now: u64) -> Result<Option<u64>, Refusal> {
         .map(|until| {
             until
                 .as_u64()
-                .filter(|&until| until > now && until <= now.saturating_add(30 * DAY))
+                .filter(|&until| {
+                    until > now && until <= now.saturating_add(engram_store::MAX_BACKUP_PAUSE_MS)
+                })
                 .ok_or_else(|| Refusal::new("invalid_request", "until must be in the next 30 days"))
         })
         .transpose()

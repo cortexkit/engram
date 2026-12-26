@@ -1669,6 +1669,53 @@ fn paused_upload_replies(runtime: &tokio::runtime::Runtime, samples: &mut Sample
         None,
     ));
     assert_eq!(waits["result"]["sentence"], ending["result"]["sentence"]);
+    let keys = state.enrollment().unwrap();
+    state
+        .keystore
+        .as_ref()
+        .unwrap()
+        .update_upload_lapses(&keys, |_| crate::keystore::UploadLapses {
+            generation: 3,
+            count: 2,
+            uploaded: Some(7),
+            total: Some(19),
+        })
+        .unwrap();
+    state.refresh_health_cache();
+    let after_lapses = runtime.block_on(route.call(
+        samples,
+        "overview-paused-after-upload-lapses",
+        "backup.overview",
+        json!({}),
+        None,
+    ));
+    assert_eq!(after_lapses["result"]["state"], "paused");
+    assert!(after_lapses["result"]["sentence"]
+        .as_str()
+        .unwrap()
+        .contains("7 of 19 pieces"));
+    let then = super::now_ms() - 8 * 86_400_000;
+    let job_id = [0x45; 16];
+    store.with_backup_app_write(account, |write| {
+        write.insert_job(&engram_store::BackupJob {
+            job_id,
+            kind: engram_store::BackupJobKind::Export,
+            started_at_ms: then,
+            status: serde_json::to_vec(&json!({"phase":"planning", "startedAt":then, "bytesDone":0, "objectsDone":0})).unwrap(),
+        }, then)
+    }).unwrap();
+    super::jobs::recover_jobs(&state).unwrap();
+    let interrupted = runtime.block_on(route.call(
+        samples,
+        "export-status-interrupted-after-absence",
+        "export.status",
+        json!({"jobId":crate::hex16(&job_id)}),
+        None,
+    ));
+    assert_eq!(
+        interrupted["result"]["refusal"]["code"],
+        "interrupted_by_restart"
+    );
     let at = super::now_ms();
     super::history::record(
         &store,

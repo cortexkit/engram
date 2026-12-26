@@ -49,6 +49,10 @@ fn part(data_dir: &Path, id: Id) -> PathBuf {
     imports(data_dir).join(format!("{}.part", hex16(&id)))
 }
 
+fn idle_note(data_dir: &Path, id: Id) -> PathBuf {
+    part(data_dir, id).with_extension("idle")
+}
+
 fn internal(error: impl ToString) -> Refusal {
     ("internal_error".into(), error.to_string())
 }
@@ -404,6 +408,7 @@ fn commit_with(
         }
     };
     cleanup::unlink(&part).map_err(internal)?;
+    cleanup::unlink(&idle_note(&data_dir, id)).map_err(internal)?;
     Ok(json!({"archiveId": hex16(&archive_id)}))
 }
 
@@ -534,18 +539,25 @@ pub(crate) fn recover(
     };
     for entry in entries {
         let entry = entry?;
-        let id = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_suffix(".part"))
-            .and_then(wire_hex::decode::<16>);
-        if let Some(id) = id {
+        let name = entry.file_name();
+        let file = name.to_str().and_then(|name| name.rsplit_once('.'));
+        if let Some((id, kind)) =
+            file.and_then(|(id, kind)| Some((wire_hex::decode::<16>(id)?, kind)))
+        {
+            if !matches!(kind, "part" | "idle" | "idle-writing") {
+                continue;
+            }
             if !entry.file_type()?.is_file() {
                 continue;
             }
             let lock = state.hub_cuts.archive_uploads.parts.for_id(id);
             let _guard = lock.lock().unwrap();
-            if store.archive_upload(id)?.is_none() {
+            let upload = store.archive_upload(id)?;
+            if kind == "idle-writing"
+                || upload.is_none()
+                || kind == "idle"
+                    && upload.is_some_and(|upload| upload.state != ArchiveUploadState::Open)
+            {
                 let path = entry.path();
                 cleanup::unlink(&path).map_err(|error| CleanupError::at(&path)(error.into()))?;
             }
@@ -632,11 +644,35 @@ fn expire_at(
     let Some(cutoff) = now.checked_sub(IDLE_SECONDS) else {
         return Ok(());
     };
-    for id in store.idle_archive_uploads(cutoff)? {
+    for (id, last_activity) in store.idle_archive_uploads(cutoff)? {
         let lock = state.hub_cuts.archive_uploads.parts.for_id(id);
         let _guard = lock.lock().unwrap();
-        if store.expire_archive_upload(id, cutoff)? {
-            cleanup::unlink(&part(data_dir, id))?;
+        let note = idle_note(data_dir, id);
+        // A sleep or a clock jump may have made this the first look in days.
+        // Remember the observed activity too: any new upload invalidates it.
+        let mut bytes = [0; 16];
+        let seen = File::open(&note)
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .is_ok()
+            .then(|| {
+                (
+                    u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                    u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+                )
+            });
+        if let Some((observed, first)) =
+            seen.filter(|&(observed, first)| observed == last_activity && first <= now)
+        {
+            if now - first >= IDLE_SECONDS && store.expire_archive_upload(id, observed)? {
+                cleanup::unlink(&part(data_dir, id))?;
+                cleanup::unlink(&note)?;
+            }
+        } else {
+            bytes[..8].copy_from_slice(&last_activity.to_le_bytes());
+            bytes[8..].copy_from_slice(&now.to_le_bytes());
+            let writing = note.with_extension("idle-writing");
+            cleanup::unlink(&writing)?;
+            engram_core::durability::replace(&writing, &note, |file| file.write_all(&bytes))?;
         }
     }
     Ok(())

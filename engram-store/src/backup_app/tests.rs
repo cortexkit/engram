@@ -620,6 +620,45 @@ fn pause_and_recovery_code_records_update_in_place_and_pause_expires() {
 }
 
 #[test]
+fn pause_limits_are_checked_again_after_the_clock_moves_back() {
+    let (_dir, store) = store();
+    const MONTH: u64 = 30 * 24 * 60 * 60 * 1000;
+    let now = 2 * MONTH;
+    for (started_at_ms, until_at_ms) in [(now + 1, now + 2), (now, now + MONTH + 1)] {
+        store
+            .with_backup_app_write(ACCOUNT, |tx| {
+                tx.put_pause(BackupPause {
+                    started_at_ms,
+                    until_at_ms: Some(until_at_ms),
+                })
+            })
+            .unwrap();
+        assert_eq!(store.backup_pause(ACCOUNT, now).unwrap(), None);
+        assert!(store
+            .with_backup_app_write(ACCOUNT, |tx| tx.clear_expired_pause(now))
+            .unwrap());
+    }
+
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            tx.put_pause(BackupPause {
+                started_at_ms: now + MONTH,
+                until_at_ms: None,
+            })
+        })
+        .unwrap();
+    for look in [now, now + 1] {
+        assert_eq!(
+            store.backup_pause(ACCOUNT, look).unwrap(),
+            Some(BackupPause {
+                started_at_ms: now,
+                until_at_ms: None,
+            })
+        );
+    }
+}
+
+#[test]
 fn account_adoption_prunes_every_foreign_table_and_unenroll_clears_the_rest() {
     let (_dir, store) = store();
     // Keep an independent inventory so omitting a table from the pruner fails.

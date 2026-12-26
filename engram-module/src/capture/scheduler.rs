@@ -1014,6 +1014,12 @@ pub(crate) async fn scheduler_loop_with_params(
                 Some((inputs, prepared_capture, staged_backlog, can_publish))
             })
             .await
+            .inspect_err(|error| {
+                static LIMIT: crate::LogLimit = crate::LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::error!(error = %error, "a look at the backup schedule stopped unexpectedly");
+                }
+            })
         else {
             continue;
         };

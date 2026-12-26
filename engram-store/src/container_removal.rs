@@ -225,6 +225,9 @@ pub(crate) fn hold_unfinished(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub const CONTAINER_REMOVAL_MAX_WAIT_MS: u64 = 6 * 60 * 60 * 1000;
+pub const CONTAINER_REPLACEMENT_MAX_WAIT_MS: u64 = 60 * 1000;
+
 impl EngramStore {
     /// Whether `begin_container_removal` would accept this conversation now.
     pub fn container_removable(
@@ -309,7 +312,8 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    /// Removals to ask the cloud for at `now`, longest due first.
+    /// Removals to ask the cloud for at `now`, longest due first. A deadline
+    /// beyond the longest wait we save cannot still be running.
     pub fn due_container_removals(
         &self,
         now: u64,
@@ -318,10 +322,19 @@ impl EngramStore {
         self.inner
             .with_conn(|conn| {
                 conn.prepare_cached(
-                    "SELECT session_ref,token_object_id,failures FROM session_container_removals
-                     WHERE pending=1 AND retry_at_ms<=?1 ORDER BY retry_at_ms,session_ref LIMIT ?2",
+                    "SELECT session_ref,token_object_id,failures FROM session_container_removals r
+                     WHERE pending=1 AND (retry_at_ms<=?1 OR retry_at_ms>?3 OR
+                        (retry_at_ms>?4
+                         AND EXISTS(SELECT 1 FROM session_local_authority a WHERE a.session_ref=r.session_ref)
+                         AND NOT EXISTS(SELECT 1 FROM lease_state l WHERE l.session_ref=r.session_ref)))
+                     ORDER BY retry_at_ms,session_ref LIMIT ?2",
                 )?
-                .query_map(params![sql_u64(now)?, limit], |row| {
+                .query_map(params![
+                    sql_u64(now)?,
+                    limit,
+                    sql_u64(now)?.saturating_add(CONTAINER_REMOVAL_MAX_WAIT_MS as i64),
+                    sql_u64(now)?.saturating_add(CONTAINER_REPLACEMENT_MAX_WAIT_MS as i64),
+                ], |row| {
                     Ok(PendingContainerRemoval {
                         session: fixed_bytes(row.get(0)?, "invalid removal session")?,
                         token_object_id: fixed_bytes(row.get(1)?, "invalid removal token")?,

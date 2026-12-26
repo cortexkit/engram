@@ -532,13 +532,16 @@ impl EngramStore {
         })
     }
 
-    pub fn idle_archive_uploads(&self, cutoff: u64) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+    pub fn idle_archive_uploads(
+        &self,
+        cutoff: u64,
+    ) -> Result<Vec<([u8; 16], u64)>, EngramStoreError> {
         Ok(self.inner.with_conn(|conn| {
             let mut query = conn.prepare(
-                "SELECT upload_id FROM session_archive_import_uploads WHERE state='open' AND last_activity<=?1",
+                "SELECT upload_id,last_activity FROM session_archive_import_uploads WHERE state='open' AND last_activity<=?1",
             )?;
             let rows = query.query_map(params![sql_u64(cutoff)?], |row| {
-                fixed_bytes(row.get(0)?, "invalid archive upload ID")
+                Ok((fixed_bytes(row.get(0)?, "invalid archive upload ID")?, super::get_unsigned(row, 1)?))
             })?;
             rows.collect()
         })?)
@@ -549,12 +552,12 @@ impl EngramStore {
     pub fn expire_archive_upload(
         &self,
         id: [u8; 16],
-        cutoff: u64,
+        last_activity: u64,
     ) -> Result<bool, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             Ok(conn.execute(
-                "DELETE FROM session_archive_import_uploads WHERE upload_id=?1 AND state='open' AND last_activity<=?2",
-                params![id, sql_u64(cutoff)?],
+                "DELETE FROM session_archive_import_uploads WHERE upload_id=?1 AND state='open' AND last_activity=?2",
+                params![id, sql_u64(last_activity)?],
             )? == 1)
         })
     }

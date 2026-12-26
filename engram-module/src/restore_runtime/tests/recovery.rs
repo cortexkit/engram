@@ -2468,6 +2468,33 @@ fn restore_housekeeping_reads_each_run_once_however_many_copies_it_kept() {
     }
 }
 
+#[test]
+fn expired_originals_are_not_forgotten_when_their_drive_is_missing() {
+    let _kdf_slot = crate::test_support::kdf();
+    let fixture = [0xDB; 16];
+    let id = [0xD9; 16];
+    let (path, descriptor, _) = startup_restore_fixture(fixture, "committed", false, true);
+    let state = startup_restore_state(&path, &descriptor);
+    let store = state.store.as_ref().unwrap();
+    store.delete_restore_run(fixture).unwrap();
+    let copies = committed_run_with_sibling_copies(&path, store, id, 1);
+    let copy = copies.first().unwrap();
+    let parent = copy.parent().unwrap().parent().unwrap();
+    let unplugged = path.join("unplugged");
+    std::fs::rename(parent, &unplugged).unwrap();
+
+    let expired = restore_run_last_updated(&state, id) + PRE_RESTORE_COPY_RETENTION_SECS;
+    let sweep = sweep_expired_copies(&state, expired);
+    assert!(sweep.pruned_runs.is_empty());
+    std::fs::rename(&unplugged, parent).unwrap();
+    assert!(copy.is_dir());
+    let sweep = state.sweep_restore_retention(expired + 2 * EXPIRED_COPY_SECOND_LOOK_SECS);
+    assert_eq!(sweep.removed_pre_restore_copies, vec![copy.clone()]);
+    assert_eq!(sweep.pruned_runs, [id]);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 /// Runs of older versions record the consent in every row. One row that says no
 /// keeps the originals of the whole run.
 #[test]

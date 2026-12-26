@@ -47,6 +47,7 @@ const TABLES: [&str; 7] = [
     "deleted_restore_points",
 ];
 const DAY_MS: i64 = 86_400_000;
+pub const MAX_BACKUP_PAUSE_MS: u64 = 30 * DAY_MS as u64;
 const USAGE_DAYS: i64 = 90;
 const KEY_JOB_TTL_MS: i64 = 7 * DAY_MS;
 const REQUEST_KEY_CAP: u32 = 1_000;
@@ -312,13 +313,30 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    /// Unexpired jobs, newest first. Startup uses this bounded set for recovery.
+    /// Unexpired jobs, newest first.
     /// Leaves out a job this build can't read, such as one of a kind that
     /// only a newer build knows. Its row stays as it is.
     pub fn backup_jobs(
         &self,
         account_id: [u8; 16],
         now_ms: u64,
+    ) -> Result<Vec<BackupJob>, EngramStoreError> {
+        self.backup_jobs_started_after(account_id, sql_u64(now_ms)? - KEY_JOB_TTL_MS)
+    }
+
+    /// Startup must reconcile unfinished jobs even if the computer was off for
+    /// longer than the reply window. The table is already capped at 20 jobs.
+    pub fn backup_jobs_for_recovery(
+        &self,
+        account_id: [u8; 16],
+    ) -> Result<Vec<BackupJob>, EngramStoreError> {
+        self.backup_jobs_started_after(account_id, -1)
+    }
+
+    fn backup_jobs_started_after(
+        &self,
+        account_id: [u8; 16],
+        cutoff: i64,
     ) -> Result<Vec<BackupJob>, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
@@ -327,10 +345,8 @@ impl EngramStore {
                  WHERE account_id=?1 AND started_at_ms>?2 ORDER BY started_at_ms DESC, id DESC",
                 )?;
                 let jobs = query
-                    .query_map(
-                        params![account_id, sql_u64(now_ms)? - KEY_JOB_TTL_MS],
-                        |row| {
-                            Ok(decode_job(row)
+                    .query_map(params![account_id, cutoff], |row| {
+                        Ok(decode_job(row)
                                 .inspect_err(|error| {
                                     {
     // The app lists jobs often, and an unreadable one stays unreadable.
@@ -344,8 +360,7 @@ impl EngramStore {
 }
                                 })
                                 .ok())
-                        },
-                    )?
+                    })?
                     .filter_map(Result::transpose)
                     .collect::<rusqlite::Result<_>>()?;
                 Ok(jobs)
@@ -358,22 +373,37 @@ impl EngramStore {
         account_id: [u8; 16],
         now_ms: u64,
     ) -> Result<Option<BackupPause>, EngramStoreError> {
-        self.inner
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT started_at_ms, until_at_ms FROM backup_pause
-             WHERE account_id=?1 AND (until_at_ms IS NULL OR until_at_ms>?2)",
-                    params![account_id, sql_u64(now_ms)?],
-                    |row| {
-                        Ok(BackupPause {
-                            started_at_ms: get_unsigned(row, 0)?,
-                            until_at_ms: get_optional_unsigned(row, 1)?,
-                        })
-                    },
-                )
-                .optional()
-            })
-            .map_err(Into::into)
+        let now = sql_u64(now_ms)?;
+        let latest = now.saturating_add(MAX_BACKUP_PAUSE_MS as i64);
+        let read = |conn: &Connection| {
+            conn.query_row(
+                "SELECT started_at_ms, until_at_ms FROM backup_pause
+                 WHERE account_id=?1 AND (until_at_ms IS NULL OR
+                    (started_at_ms<=?2 AND until_at_ms>?2 AND until_at_ms<=?3))",
+                params![account_id, now, latest],
+                |row| {
+                    Ok(BackupPause {
+                        started_at_ms: get_unsigned(row, 0)?,
+                        until_at_ms: get_optional_unsigned(row, 1)?,
+                    })
+                },
+            )
+            .optional()
+        };
+        let pause = self.inner.with_conn(read)?;
+        let Some(future) = pause.filter(|pause| pause.started_at_ms > now_ms) else {
+            return Ok(pause);
+        };
+        // An open-ended pause is still intentional. Start counting its age
+        // at the first look, without replacing a pause changed in the meantime.
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE backup_pause SET started_at_ms=?2
+                 WHERE account_id=?1 AND until_at_ms IS NULL AND started_at_ms=?3",
+                params![account_id, now, sql_u64(future.started_at_ms)?],
+            )?;
+            read(conn)
+        })
     }
 
     /// The local timestamp only, never any recovery-code material.
@@ -637,16 +667,49 @@ impl BackupAppWrite<'_> {
         Ok(changed == 1)
     }
 
+    /// Make the outcome readable when an unfinished job was already too old
+    /// to appear in status. The original start remains in the reply itself.
+    pub fn finish_recovered_job(
+        &self,
+        job: &BackupJob,
+        status: &[u8],
+        now_ms: u64,
+    ) -> Result<(), EngramStoreError> {
+        let now = sql_u64(now_ms)?;
+        self.conn.execute(
+            "UPDATE backup_jobs SET status=?3, started_at_ms=CASE
+                WHEN started_at_ms<=?4 THEN ?5 ELSE started_at_ms END
+             WHERE account_id=?1 AND job_id=?2 AND status=?6",
+            params![
+                self.account_id,
+                job.job_id,
+                status,
+                now - KEY_JOB_TTL_MS,
+                now,
+                job.status
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Replacing a pause that is still active preserves when it began.
     pub fn put_pause(&self, pause: BackupPause) -> Result<(), EngramStoreError> {
         self.conn.execute(
             "INSERT INTO backup_pause(account_id, started_at_ms, until_at_ms) VALUES(?1, ?2, ?3)
              ON CONFLICT(account_id) DO UPDATE SET
                  started_at_ms=CASE
-                     WHEN backup_pause.until_at_ms IS NULL OR backup_pause.until_at_ms>excluded.started_at_ms
+                      WHEN backup_pause.started_at_ms<=excluded.started_at_ms AND
+                        (backup_pause.until_at_ms IS NULL OR
+                         (backup_pause.until_at_ms>excluded.started_at_ms AND
+                          backup_pause.until_at_ms-excluded.started_at_ms<=?4))
                      THEN backup_pause.started_at_ms ELSE excluded.started_at_ms END,
                  until_at_ms=excluded.until_at_ms",
-            params![self.account_id, sql_u64(pause.started_at_ms)?, pause.until_at_ms.map(sql_u64).transpose()?],
+            params![
+                self.account_id,
+                sql_u64(pause.started_at_ms)?,
+                pause.until_at_ms.map(sql_u64).transpose()?,
+                MAX_BACKUP_PAUSE_MS as i64
+            ],
         )?;
         Ok(())
     }
@@ -658,11 +721,17 @@ impl BackupAppWrite<'_> {
         )? == 1)
     }
 
-    /// Delete only a timed-out pause; a concurrent extension must survive.
+    /// Delete only an expired or impossible timed pause; a concurrent extension must survive.
     pub fn clear_expired_pause(&self, now_ms: u64) -> Result<bool, EngramStoreError> {
+        let now = sql_u64(now_ms)?;
         Ok(self.conn.execute(
-            "DELETE FROM backup_pause WHERE account_id=?1 AND until_at_ms<=?2",
-            params![self.account_id, sql_u64(now_ms)?],
+            "DELETE FROM backup_pause WHERE account_id=?1 AND until_at_ms IS NOT NULL
+             AND (until_at_ms<=?2 OR started_at_ms>?2 OR until_at_ms>?3)",
+            params![
+                self.account_id,
+                now,
+                now.saturating_add(MAX_BACKUP_PAUSE_MS as i64)
+            ],
         )? == 1)
     }
 

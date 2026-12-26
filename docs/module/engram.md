@@ -96,6 +96,8 @@ The storage limit is a ceiling, not a bill. The page shows the current storage p
 
 After approval, the new computer starts its first backup automatically. It can read everything in your account's backups, including backups from your other computers. The original computer keeps backing up, and both computers count toward the same storage limit. There is no second code to compare or recovery key to enter. If you no longer have any computer that backs up, see [Recover after losing every computer](#recover-after-losing-every-computer).
 
+If the new computer was off or could not connect, it keeps looking for the other computer's answer when it comes back. A finished answer is kept on the other computer for a week.
+
 ### Move existing backups to your vault's recovery key
 
 If your backups still use a separate backup recovery code, update every enrolled computer and create a recovery key in the Credential Vault. Then request the move (`engram.recovery_move`) and approve it at this computer. The move replaces the recovery copy, not the backup keys. The old code stops working, but your other computers keep backing up without joining again.
@@ -199,7 +201,9 @@ Your backup keys are stored in the Credential Vault. The rest of the setup, such
 
 The cloud keeps an encrypted recovery copy of your backup keys. The Credential Vault derives the key that locks it; Backup and Restore never sees the recovery words or stores the derived key. Setup gives every computer a recovery key of its own, and only one of them opens your backups: the key of the computer where you turned backup on. Keep that one. To use the same key everywhere, import it on your other computers with `ck auth recovery-key import`.
 
-If you replace your vault's recovery key, the computer that last matched the cloud copy renews it when it detects the change. On other computers, import the new recovery key when health says the keys differ. Until you do, such a computer can't remove another one from the backup, because the new backup keys would be locked to the old recovery key again. It can't remove one and keep the current backup keys either: the removed computer could go on reading your backups.
+If you replace your vault's recovery key, the computer that last matched the cloud copy checks for the change every hour while it is on. Keep it online with the vault unlocked so it can update the cloud copy.
+
+On other computers, import the new recovery key when health says the keys differ. Until you do, those computers can't remove another computer from the backup. Changing the backup keys would lock them to the old recovery key again. Keeping them would let the removed computer continue reading your backups.
 
 If you replace the recovery key while removing a computer is unfinished, start the same removal again. The confirmation tells you that the recovery key changed. The removal then finishes, and the recovery copy is locked to the new key. The same applies if backup recovery moved from the old recovery code to your vault's recovery key in the meantime.
 
@@ -342,6 +346,7 @@ The health summary is one line. It may show these sentences:
 - **"Cloud backup failing: local backup files are missing."** Files for a waiting backup are gone from the data folder.
 - **"Cloud backup retrying: a fresh backup is needed."** or **"Cloud backup retrying: the upload reservation expired."** Backup and Restore will make a new backup or try the upload again.
 - **"Cloud backup paused: the backup software needs an update."** Update CortexKit.
+- **"Keep this computer on and online longer, until the backup finishes."** Two uploads in a row ran out of time. Backup and Restore says how far the last upload got, for example: **"The last upload sent 7 of 19 pieces before it had to start over."** If it cannot tell, it says **"How far the last upload got is unknown."** Leave this computer on and connected until the next upload finishes.
 - **"Cloud backup failing: the latest attempt did not complete."** Check the verbose health output for the reason.
 - **"Backup verification failed."** The daily check found missing or damaged data in the cloud. The next backup uploads that data again, as long as it is still on this computer. Older backups keep the damage.
 - **"Daily backup check could not read the cloud."** or **"Backup verification was inconclusive."** The daily check couldn't finish. It runs again the next day.
