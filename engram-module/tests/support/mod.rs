@@ -267,6 +267,7 @@ pub(crate) struct TestDaemon {
     supervisor: subc_daemon::SupervisorHandle,
     forwarding: std::sync::Arc<subc_daemon::ForwardingTable>,
     task: tokio::task::JoinHandle<Result<(), subc_daemon::ServerError>>,
+    _temp_parent: tempfile::TempDir,
 }
 
 impl TestDaemon {
@@ -314,7 +315,6 @@ impl TestDaemon {
 impl Drop for TestDaemon {
     fn drop(&mut self) {
         self.task.abort();
-        let _ = std::fs::remove_dir_all(&self.temp_dir);
     }
 }
 
@@ -377,14 +377,36 @@ pub(crate) async fn start_daemon_with_operator_script(
     script: Option<&str>,
     limits: Option<subc_daemon::operator_confirm::OperatorLimits>,
 ) -> TestDaemon {
-    start_daemon_for_test(with_storage, supervisor, bind_budget, script, limits, None).await
+    start_daemon_for_test(
+        with_storage,
+        supervisor,
+        bind_budget,
+        script,
+        limits,
+        None,
+        &temp_root(),
+    )
+    .await
+}
+
+pub(crate) async fn start_daemon_with_operator_script_in(root: &Path, script: &str) -> TestDaemon {
+    start_daemon_for_test(true, None, None, Some(script), None, None, root).await
 }
 
 pub(crate) async fn start_daemon_for_backup_join(
     supervisor: subc_daemon::SupervisorHandle,
     machine: &str,
 ) -> TestDaemon {
-    start_daemon_for_test(true, Some(supervisor), None, None, None, Some(machine)).await
+    start_daemon_for_test(
+        true,
+        Some(supervisor),
+        None,
+        None,
+        None,
+        Some(machine),
+        &temp_root(),
+    )
+    .await
 }
 
 async fn start_daemon_for_test(
@@ -394,9 +416,16 @@ async fn start_daemon_for_test(
     script: Option<&str>,
     limits: Option<subc_daemon::operator_confirm::OperatorLimits>,
     machine: Option<&str>,
+    root: &Path,
 ) -> TestDaemon {
     assert_scripted_test_process();
-    let temp_dir = unique_temp_dir("engram-e2e-daemon");
+    // Reserve a fresh parent even if an earlier test process left files behind
+    // and its PID was recycled. Keep the path short for Windows.
+    let temp_parent = tempfile::Builder::new()
+        .prefix("eg")
+        .tempdir_in(root)
+        .unwrap();
+    let temp_dir = temp_parent.path().join("d");
     // The connection file must live in an owner-only directory, even when
     // this fixture's temporary parent has a broader Windows ACL.
     cortexkit_lease::create_private_dir(&temp_dir).unwrap();
@@ -463,6 +492,7 @@ async fn start_daemon_for_test(
         supervisor,
         forwarding,
         task,
+        _temp_parent: temp_parent,
     }
 }
 
