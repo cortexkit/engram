@@ -38,6 +38,9 @@ content-shaped dimension exists.
 | `egress_bytes` | counted | Bytes of object GET bodies when the request carries a restore pin, and of wrapper GET bodies, from the edge's meter post. R2 egress costs us nothing, but the contract registry lists the resource. | Exact for those bodies when the report lands; unpinned object GETs and account-object JSON responses are not counted. |
 | `worker_cpu_ms` | approximated | Not emitted: workers-rs exposes no trustworthy per-account CPU clock, and no value is fabricated. | n/a |
 
+Cloudflare's SQLite cursor `rows_read` and `rows_written` counters measure billed
+database work; SQLite's affected-row count is not a substitute.
+
 Successful standalone `v3.device_lease_renew` requests are excluded from the
 durable `worker_requests`, `do_requests`, and `do_sql_rows_*` totals reported
 to the account service. They update only the deadline on the existing device lease row and
