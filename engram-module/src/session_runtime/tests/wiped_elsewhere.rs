@@ -1105,9 +1105,8 @@ fn a_wipe_that_an_older_version_recorded_is_not_reported_as_done_real_worker() {
             params["keepGenerations"] = json!(5);
             this.state.retention_set(&params).unwrap();
         }
-        let backups = || {
-            let rows = this
-                .worker
+        let backups = |worker: &mut WorkerHarness| {
+            let rows = worker
                 .account_rows(account, "SELECT COUNT(*) FROM v3_generations")
                 .unwrap();
             rows[0][0].clone()
@@ -1119,7 +1118,7 @@ fn a_wipe_that_an_older_version_recorded_is_not_reported_as_done_real_worker() {
         assert_eq!(refused.0, "backup_wipe_fresh_required", "{refused:?}");
         assert_eq!(acts_sent(&proxy), 0);
         assert_eq!(store.backup_wipe_journal().unwrap(), recorded);
-        assert_eq!(backups().as_deref(), Some("1"));
+        assert_eq!(backups(&mut this.worker).as_deref(), Some("1"));
 
         // A new answer that doesn't reach the cloud leaves it just as open.
         proxy.set_fault(Some(Box::new(|request| {
@@ -1130,7 +1129,7 @@ fn a_wipe_that_an_older_version_recorded_is_not_reported_as_done_real_worker() {
         proxy.set_fault(None);
         let refused = ask_for_wipe(&this, &this.other, &proxy, false).unwrap_err();
         assert_eq!(refused.0, "backup_wipe_fresh_required", "{refused:?}");
-        assert_eq!(backups().as_deref(), Some("1"));
+        assert_eq!(backups(&mut this.worker).as_deref(), Some("1"));
         acts_sent(&proxy);
 
         let started = ask_for_wipe(&this, &this.other, &proxy, true).unwrap();
