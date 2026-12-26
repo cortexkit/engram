@@ -61,6 +61,8 @@ pub mod repo_backup;
 pub mod restore;
 #[cfg(feature = "client")]
 mod restore_fs;
+#[cfg(feature = "client")]
+pub mod restore_handoff;
 #[cfg(all(feature = "client", windows))]
 mod restore_windows;
 pub mod roots;
