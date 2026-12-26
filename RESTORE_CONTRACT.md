@@ -209,8 +209,10 @@ entry swap parks the old directory, including any live companions, together.
 
 A backup doesn't always record whether a file is a database. SQLite would replay
 an old log over a restored one. So a file that is restored on its own is refused
-if a `-wal` or `-journal` file lies beside it at the target. A log that the same
-request also restores is fine.
+if a `-wal` or `-journal` file lies beside it at the target. A log is refused as well
+if the database it would lie beside stays as it is, because it isn't the log of that
+one. A database and its log that the same request restores are fine, and so is a log
+without a database at the target.
 
 - For a file out of a folder, the refusal is `restore_whole_entry_required`. A
   restore of the whole entry moves the log away. It also replaces or deletes the
@@ -220,6 +222,9 @@ request also restores is fine.
   is only the file, so its restore can't move the log away. The person closes the
   program, moves the log to another folder if it is still there, and restores
   again.
+
+If the file is the log, the codes are the same, and the message asks to restore the
+database together with it.
 
 When supplied to `restore.run`, `targetRoot` must be an
 absolute path; a relative root is `invalid_request` and names `targetRoot`.

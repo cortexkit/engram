@@ -36,6 +36,7 @@ mod cloud_address;
 use cloud::object_read_metrics::ObjectReadCaller;
 mod config;
 mod cut_ops;
+mod database_logs;
 mod doctor;
 mod entry_floors;
 mod export;

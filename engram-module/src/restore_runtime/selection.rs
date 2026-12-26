@@ -1,6 +1,8 @@
 use super::{database_names::DatabaseRestoreNames, restore_plan_error};
+use crate::database_logs::{database_of, logs_of};
 use engram_core::commit::{Entry, ItemKind};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 type Refusal = (String, String);
@@ -24,46 +26,37 @@ fn unmatched(paths: &[impl AsRef<str>]) -> Refusal {
     )
 }
 
-fn whole_entry_required(entry: &str) -> Refusal {
-    (
-        "restore_whole_entry_required".into(),
-        format!(
-            "The log of an old database lies where this file would go, and it could change the \
-             restored file. Restore the whole entry {entry} instead. That moves the log away, and \
-             it also replaces or deletes the other files in that folder."
-        ),
-    )
-}
-
 fn beneath<'a>(path: &'a str, parent: &str) -> Option<&'a str> {
     path.strip_prefix(parent)?.strip_prefix('/')
 }
 
-fn old_log_in_the_way(log: &Path) -> Refusal {
-    (
-        "restore_database_log_present".into(),
-        format!(
-            "{} is the log of an old database and could change the restored file. Close the \
-             program that uses the database. If the log is still there, move it to another folder. \
-             Then run the restore again.",
-            log.display()
-        ),
-    )
+/// A file at the target that belongs to the restored one by its name, and that the
+/// restore leaves as it is.
+#[derive(Debug, PartialEq)]
+enum Neighbour {
+    Log(PathBuf),
+    Database(PathBuf),
 }
 
-/// The write-ahead log or rollback journal on disk beside the database file
-/// `file`, unless `replaced` says that the restore replaces it, too.
-fn old_database_log(
+/// Look for the logs of `file`, and for its database if `file` is a log. `replaced`
+/// says whether the restore replaces that path, too.
+fn neighbour_that_stays(
     file: &Path,
     replaced: impl Fn(&Path) -> bool,
-) -> Result<Option<PathBuf>, Refusal> {
-    for suffix in ["-wal", "-journal"] {
-        let mut path = file.as_os_str().to_owned();
-        path.push(suffix);
-        let path = PathBuf::from(path);
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) if replaced(&path) => {}
-            Ok(_) => return Ok(Some(path)),
+) -> Result<Option<Neighbour>, Refusal> {
+    // The name comes from the backup, where every name is text.
+    let Some(name) = file.file_name().and_then(OsStr::to_str) else {
+        return Ok(None);
+    };
+    let logs = logs_of(name).map(|log| Neighbour::Log(file.with_file_name(log)));
+    let database = database_of(name).map(|name| Neighbour::Database(file.with_file_name(name)));
+    for neighbour in logs.into_iter().chain(database) {
+        let (Neighbour::Log(path) | Neighbour::Database(path)) = &neighbour;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) if replaced(path) => {}
+            // A folder is no database.
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(Some(neighbour)),
             // Something else can be in the place of the file's folder. A name
             // that is too long with the suffix can't exist.
             Err(error)
@@ -84,14 +77,14 @@ fn old_database_log(
     Ok(None)
 }
 
-/// Refuse to put `entry` back beside the log of an old database if it is a
-/// single file. SQLite would replay that log over the restored file, and the
-/// backup doesn't say whether the file is a database.
+/// Refuse to put `entry` back if it is a single file and the restore would mix a
+/// database with a log that isn't its own. SQLite would replay the log over the
+/// database, and the backup doesn't say which files are databases.
 ///
 /// `targets` holds everything this restore replaces. The log of a program that
 /// is still running can appear at any time, so the caller asks again right
 /// before it installs the entry.
-pub(super) fn refuse_old_log(
+pub(super) fn refuse_mixed_database(
     entry: &str,
     targets: &BTreeMap<String, PathBuf>,
     labels: &ScopedPaths,
@@ -101,19 +94,45 @@ pub(super) fn refuse_old_log(
         // A folder is swapped as a whole, and its old logs go with it.
         return Ok(());
     }
-    let replaced = |log: &Path| targets.values().any(|target| target == log);
-    let Some(log) = old_database_log(&targets[entry], replaced)? else {
+    let file = &targets[entry];
+    let replaced = |path: &Path| targets.values().any(|target| target == path);
+    let Some(neighbour) = neighbour_that_stays(file, replaced)? else {
         return Ok(());
     };
-    Err(match labels.0.get(entry) {
+    // A project can have a single file as an entry. Restoring that entry moves
+    // nothing else away.
+    let folder = labels
+        .0
+        .get(entry)
+        .map(|label| label.entry.as_str())
+        .filter(|id| !is_one_file(id));
+    let code = match folder {
+        Some(_) => "restore_whole_entry_required",
+        None => "restore_database_log_present",
+    };
+    let message = match (neighbour, folder) {
         // Only a restore of the whole folder moves the log away. It also
         // replaces or deletes the other files in it, so the caller has to ask
         // for it: they named only this file.
-        Some(label) if !is_one_file(&label.entry) => whole_entry_required(&label.entry),
-        // A project can have a single file as an entry. Restoring that entry
-        // moves nothing else away, so the person has to do it.
-        _ => old_log_in_the_way(&log),
-    })
+        (Neighbour::Log(_), Some(folder)) => format!(
+            "The log of an old database lies where this file would go, and it could change the \
+             restored file. Restore the whole entry {folder} instead. That moves the log away, and \
+             it also replaces or deletes the other files in that folder."
+        ),
+        (Neighbour::Log(log), None) => format!(
+            "{} is the log of an old database and could change the restored file. Close the \
+             program that uses the database. If the log is still there, move it to another folder. \
+             Then run the restore again.",
+            log.display()
+        ),
+        (Neighbour::Database(database), _) => format!(
+            "The log {} doesn't belong to the database {} that is here now, and could change it. \
+             Restore the database together with its log, or leave the log out.",
+            file.display(),
+            database.display()
+        ),
+    };
+    Err((code.into(), message))
 }
 
 impl RestoreSelection {
@@ -386,7 +405,7 @@ mod tests {
     #[test]
     fn a_file_whose_name_leaves_no_room_for_a_suffix_has_no_log() {
         let file = std::env::temp_dir().join("x".repeat(253));
-        assert_eq!(old_database_log(&file, |_| false).unwrap(), None);
+        assert_eq!(neighbour_that_stays(&file, |_| false).unwrap(), None);
     }
 
     /// A folder can hold a file whose path is also the ID of another entry.

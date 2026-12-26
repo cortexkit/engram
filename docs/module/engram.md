@@ -130,7 +130,7 @@ If some data isn't read during a backup, the backup keeps the last copy of it. W
 
 Single files that couldn't be read can be older, too. So can the settings of a module whose backup list was rejected. Only the computer that made the backup names them, in its health and backup report.
 
-A project can list a single database file. If an old log of that database (its name plus `-wal` or `-journal`) lies beside the place where the file would go, the restore stops and names the log, because the log could change the restored file. Close the program that uses the database. If the log is still there, move it to another folder. Then restore again.
+A project can list a single database file. If an old log of that database (its name plus `-wal` or `-journal`) lies beside the place where the file would go, the restore stops and names the log, because the log could change the restored file. Close the program that uses the database. If the log is still there, move it to another folder. Then restore again. The log of a database can't be restored on its own either while the database is there. Restore both together.
 
 When a restore replaces files, it keeps the originals for at least seven days unless you ask it not to. The seven days go by the clock of this computer. If it was wrong during the restore, the originals can be deleted sooner, at the earliest about a day after the clock is right.
 

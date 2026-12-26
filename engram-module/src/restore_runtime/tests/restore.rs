@@ -829,6 +829,78 @@ fn a_file_that_a_project_lists_is_not_put_beside_an_old_log() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// The log of a backup would be replayed over the database that is here now, and
+/// that database isn't among the originals that a restore keeps.
+#[test]
+fn a_log_is_not_put_beside_a_database_that_stays() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    repos::tests::init_repo(&root, "data.db\ndata.db-wal\nnotes-journal\ntree/\n");
+    std::fs::create_dir_all(root.join("tree")).unwrap();
+    let files = [
+        "data.db",
+        "data.db-wal",
+        "notes-journal",
+        "tree/x.db",
+        "tree/x.db-journal",
+    ];
+    let put_all = |bytes: &str| {
+        for name in files {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+    };
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    put_all("backed up");
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let listed = |name: &str| repos::file_entry_id(&root, name);
+    let in_folder = |name: &str| format!("{}/{name}", repos::entry_id(&root, "tree"));
+    let restore = |paths: &[String]| {
+        state.restore_run(&json!({
+            "generation": captured["generation"], "paths": paths, "overwrite": true,
+        }))
+    };
+
+    // A folder beside the log is no database.
+    std::fs::create_dir(root.join("notes")).unwrap();
+    put_all("changed");
+    for (database, log, code) in [
+        (
+            listed("data.db"),
+            listed("data.db-wal"),
+            "restore_database_log_present",
+        ),
+        (
+            in_folder("x.db"),
+            in_folder("x.db-journal"),
+            "restore_whole_entry_required",
+        ),
+    ] {
+        let refusal = restore(&[listed("notes-journal"), log.clone()]).unwrap_err();
+        assert_eq!(refusal.0, code, "{refusal:?}");
+        assert!(
+            refusal.1.contains("Restore the database together with"),
+            "{refusal:?}"
+        );
+        assert!(files.iter().all(|name| read(name) == "changed"));
+        restore(&[database, log]).unwrap();
+        put_all("changed");
+    }
+    restore(&[listed("notes-journal")]).unwrap();
+    assert_eq!(read("notes-journal"), "backed up");
+
+    // Without a database there is nothing that the log could change.
+    std::fs::remove_file(root.join("tree/x.db")).unwrap();
+    restore(&[in_folder("x.db-journal")]).unwrap();
+    assert_eq!(read("tree/x.db-journal"), "backed up");
+    assert!(!root.join("tree/x.db").exists());
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// Web projects are full of names like this one. A project's `.engram` list refuses it
 /// as a pattern, but the folder that holds the file can be listed.
 #[test]

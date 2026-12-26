@@ -13,7 +13,7 @@ pub(crate) use job_plan::validate_job_params;
 
 use database_names::DatabaseRestoreNames;
 pub(crate) use journal::*;
-use selection::{refuse_old_log, RestoreSelection, ScopedPaths};
+use selection::{refuse_mixed_database, RestoreSelection, ScopedPaths};
 pub(crate) use source::*;
 
 use crate::generation_deletions::{
@@ -823,7 +823,7 @@ impl EngramState {
             None => (entries, ScopedPaths::default()),
         };
         for entry in &entries {
-            refuse_old_log(&entry.entry_id, &targets, &labels)?;
+            refuse_mixed_database(&entry.entry_id, &targets, &labels)?;
         }
         if let Some(reads) = &source.job_reads {
             reads.plan(&source, &entries, manifest_object_id, manifest_wire_len)?;
@@ -1076,7 +1076,7 @@ impl EngramState {
             });
             // Preparing can take hours, and a program can open its database in
             // the meantime.
-            refuse_old_log(&entry.entry_id, &run.targets, &labels).map_err(
+            refuse_mixed_database(&entry.entry_id, &run.targets, &labels).map_err(
                 |(code, mut message)| {
                     if !installed.is_empty() {
                         message.push_str(&format!(

@@ -3,6 +3,7 @@ use super::{
     target::{self, Local, Root, Temp},
     Error,
 };
+use crate::database_logs::{database_of, logs_of};
 use engram_core::{
     commit::{Entry, Item, ItemKind},
     native_paths::windows_component_ok,
@@ -205,23 +206,6 @@ impl Decision {
     fn leaves_the_incoming(&self) -> bool {
         matches!(self, Self::Unchanged | Self::New | Self::Update)
     }
-}
-
-const LOG_SUFFIXES: [&str; 2] = ["-wal", "-journal"];
-
-/// Where SQLite looks for the logs of the database `file`.
-fn logs_of(file: &str) -> [String; 2] {
-    LOG_SUFFIXES.map(|suffix| format!("{file}{suffix}"))
-}
-
-/// The database that `file` would be a log of. macOS and Windows find a log
-/// under any spelling of its suffix.
-fn database_of(file: &str) -> Option<&str> {
-    LOG_SUFFIXES.iter().find_map(|suffix| {
-        let (database, end) = file.split_at_checked(file.len().checked_sub(suffix.len())?)?;
-        let is_log = end.eq_ignore_ascii_case(suffix) && !target::split(database).1.is_empty();
-        is_log.then_some(database)
-    })
 }
 
 /// The files that this bring puts here, and what earlier ones left.
