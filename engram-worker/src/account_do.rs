@@ -45,6 +45,7 @@ const METERED_SINCE_OVERRIDE_VAR: &str = "USAGE_METERED_SINCE_OVERRIDE";
 /// after `metered_since` (`usage_rows::reseat_fold`). Unset in wrangler.toml.
 const RESEAT_FOLD_VAR: &str = "USAGE_RESEAT_FOLD";
 const PURGE_COMPLETION_PROBE_LIMIT: u32 = 1;
+const QUICK_ALARM_RETRIES_MS: [u64; 6] = [2_000, 4_000, 8_000, 16_000, 32_000, 64_000];
 
 #[derive(Debug, PartialEq, Eq)]
 struct PurgePage {
@@ -176,6 +177,7 @@ pub struct EngramAccountDo {
     test_wrapper_delete_failure: Cell<bool>,
     test_purge_list_failure: Cell<bool>,
     alarm_tasks_ready: Cell<bool>,
+    failed_alarm_passes: Cell<usize>,
     retired_stream_cleanup_armed: Cell<bool>,
     retired_stream_cleanup_complete: Cell<bool>,
     retired_agent_sync_cleanup_armed: Cell<bool>,
@@ -542,6 +544,7 @@ impl DurableObject for EngramAccountDo {
             test_wrapper_delete_failure: Cell::new(false),
             test_purge_list_failure: Cell::new(false),
             alarm_tasks_ready: Cell::new(false),
+            failed_alarm_passes: Cell::new(0),
             retired_stream_cleanup_armed: Cell::new(false),
             retired_stream_cleanup_complete: Cell::new(false),
             retired_agent_sync_cleanup_armed: Cell::new(false),
@@ -610,10 +613,7 @@ impl DurableObject for EngramAccountDo {
             Ok(response) => Ok(response),
             Err(error) => {
                 console_error!("account /alarm failed: {error}");
-                // The runtime owns exception retry and exponential backoff; a
-                // second fixed-delay alarm would override that retry policy.
-                // Cloudflare retries uncaught alarm exceptions with backoff
-                // (starting at two seconds, up to six retries).
+                // Still let the runtime retry if we couldn't save a wake.
                 Err(error)
             }
         }
@@ -1286,7 +1286,10 @@ impl EngramAccountDo {
                     .put("test_alarm_attempts", 0u64)
                     .await?;
                 crate::do_rows::storage(&self.state)
-                    .put("test_alarm_fail_once", true)
+                    .put(
+                        "test_alarm_failures",
+                        body["failures"].as_u64().unwrap_or(1),
+                    )
                     .await?;
                 crate::do_rows::storage(&self.state)
                     .put("test_alarm_probe", true)
@@ -1294,6 +1297,7 @@ impl EngramAccountDo {
                 if let Some(at) = body["runAt"].as_u64() {
                     let storage = crate::do_rows::storage(&self.state);
                     storage.delete_alarm().await?;
+                    self.failed_alarm_passes.set(QUICK_ALARM_RETRIES_MS.len());
                     let failed = self.alarm_inner_at(at).await.is_err();
                     return Response::from_json(
                         &serde_json::json!({"failed":failed,"scheduled":storage.get_alarm().await?}),
@@ -1698,12 +1702,11 @@ impl EngramAccountDo {
     async fn alarm_inner_at(&self, now: u64) -> Result<Response> {
         let result = self.alarm_work_at(now).await;
         if result.is_err() {
-            // The runtime stops retrying after a few minutes. Give uncovered
-            // failures a durable wake without writing anything on a good pass.
-            // Work that armed its own earlier retry keeps that deadline.
             if let Err(error) = self.rearm_failed_alarm(now).await {
                 console_error!("account alarm retry could not be scheduled: {error}");
             }
+        } else {
+            self.failed_alarm_passes.set(0);
         }
         // The hourly report is an alarm's last work. Registers that can't be
         // read fail every alarm long before that, and this is just the account
@@ -1724,8 +1727,18 @@ impl EngramAccountDo {
 
     async fn rearm_failed_alarm(&self, now: u64) -> Result<()> {
         let storage = crate::do_rows::storage(&self.state);
+        // Setting the next alarm can suppress the runtime's short retries.
+        // Store each of those wakes ourselves, then keep looking every fifteen
+        // minutes. Eviction can restart the short pauses but cannot lose a wake.
+        let failures = self.failed_alarm_passes.get();
+        let delay = QUICK_ALARM_RETRIES_MS
+            .get(failures)
+            .copied()
+            .unwrap_or(15 * 60 * 1000);
+        self.failed_alarm_passes
+            .set((failures + 1).min(QUICK_ALARM_RETRIES_MS.len()));
         let target = now
-            .saturating_add(15 * 60 * 1000)
+            .saturating_add(delay)
             .max(Date::now().as_millis().saturating_add(1)) as i64;
         if storage.get_alarm().await?.is_none_or(|at| at > target) {
             storage
@@ -1757,31 +1770,29 @@ impl EngramAccountDo {
                 .await?
                 .unwrap_or(0)
                 + 1;
-            if attempts == 1 {
-                crate::do_rows::storage(&self.state)
-                    .put("test_alarm_first_at", Date::now().as_millis())
-                    .await?;
-            } else if let Some(first) = crate::do_rows::storage(&self.state)
-                .get::<u64>("test_alarm_first_at")
+            let at = Date::now().as_millis();
+            if let Some(previous) = crate::do_rows::storage(&self.state)
+                .get::<u64>("test_alarm_attempt_at")
                 .await?
+                .filter(|_| attempts > 1)
             {
                 crate::do_rows::storage(&self.state)
-                    .put(
-                        "test_alarm_retry_delay",
-                        Date::now().as_millis().saturating_sub(first),
-                    )
+                    .put("test_alarm_retry_delay", at.saturating_sub(previous))
                     .await?;
             }
             crate::do_rows::storage(&self.state)
+                .put("test_alarm_attempt_at", at)
+                .await?;
+            crate::do_rows::storage(&self.state)
                 .put("test_alarm_attempts", attempts)
                 .await?;
-            if crate::do_rows::storage(&self.state)
-                .get::<bool>("test_alarm_fail_once")
+            let failures = crate::do_rows::storage(&self.state)
+                .get::<u64>("test_alarm_failures")
                 .await?
-                == Some(true)
-            {
+                .unwrap_or(0);
+            if failures > 0 {
                 crate::do_rows::storage(&self.state)
-                    .delete("test_alarm_fail_once")
+                    .put("test_alarm_failures", failures - 1)
                     .await?;
                 return Err(Error::RustError("injected early alarm failure".into()));
             }
