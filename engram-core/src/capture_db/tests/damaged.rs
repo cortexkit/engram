@@ -139,9 +139,8 @@ fn a_database_that_was_damaged_or_cant_be_checked_comes_back_as_it_was() {
         let live = dir.join("live.db");
         let original = database(&live, index);
         // A database that nobody has open is read only once it has settled.
-        let _open = Connection::open(&live).unwrap();
-        _open
-            .query_row("SELECT 1 FROM sqlite_schema", [], |_| Ok(()))
+        let open = Connection::open(&live).unwrap();
+        open.query_row("SELECT 1 FROM sqlite_schema", [], |_| Ok(()))
             .unwrap();
         let staging = staging(&[0x64; 32], &dir.join("stage"));
         let capture = staging
@@ -150,6 +149,8 @@ fn a_database_that_was_damaged_or_cant_be_checked_comes_back_as_it_was() {
         let entries = publication_split(&capture).entries;
         let source = StagedPageSource(&staging);
         comes_back_as_it_was(&dir, &entries, &source, &original, checked, says);
+        // Windows doesn't delete a file that is open.
+        drop(open);
         fs::remove_dir_all(dir).unwrap();
     }
 }
