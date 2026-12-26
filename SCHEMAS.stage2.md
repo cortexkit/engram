@@ -211,6 +211,13 @@ archive files of the old account still open here.
 | `copied` | Another computer backs up under this one's entry in the account, after a copied disk or a restored copy, so this one stopped. Top level is `failing` with `cloud_equivocation_detected` or `publish_cloud_equivocation_detected`. `engram.backup_join` gives this computer an entry of its own. |
 | `failed` | Setup could not finish. |
 
+Beside `removed`, `keys_lost` and `copied`, `waitingBackups: {count, newestAtMs}`
+says that this many backups still wait on this computer for their upload, and when
+the newest of them was made (Unix milliseconds). Getting back in deletes them and
+makes a new backup, so a page can say beside its button: "A backup from 9:14 that
+wasn't uploaded yet is replaced by a new one." The member is left out if none waits.
+The uploaded backups stay.
+
 `requestKey` and `quotaBytes` identify the running or last attempt when known.
 `off` can carry `reason`: `declined`, `timed_out`, `nobody_can_confirm`,
 `cancelled` or `interrupted`. `failed` can carry `update_required`,
@@ -304,13 +311,14 @@ checked. Then it is replaced in steps that survive a crash. If the vault locks i
 the middle, setup shows `setting_up` with `vault_unavailable` and goes on by
 itself. Uploaded backups stay in the cloud under the computer's old id, and its
 new backups start a new series. A backup that still waited here for its upload is
-deleted.
+deleted. As long as one waits, `waitingBackups` says so beside `removed` and
+`keys_lost`.
 
 After lost keys the account still lists the old id beside the new one, so
 `backup.computers` shows this computer twice for a while. The old one goes by
 itself after seven days in which nobody backed up under it. If somebody does, it
 belongs to another computer, for example the one whose disk was copied to set up
-this one, and stays.
+this one, and stays. Until then its row has `replacedBy` on this computer.
 
 **A computer that shares its entry with another one** (`copied`) gets an entry of
 its own with the same call, `engram.backup_join {requestKey}`, without `computer`.
@@ -473,6 +481,7 @@ changing the keys or recovery copy. A successful reply for that choice
 includes `revoked:true`, `rotationDeclined:true` and `complete:true`; the
 removed device may still hold the old keys. A retry of a recorded revoke uses
 the choice saved in its journal, even if the request supplies a different one.
+`recovery_key_outdated` refuses this choice, too.
 
 The question names the computer if this process has read its name from the
 cloud, and otherwise shows the first 8 characters of its ID. It also says that
@@ -480,13 +489,18 @@ the removed computer's backups stay until the person deletes them. It doesn't
 mention further computers of the account: they get the changed keys by
 themselves.
 
-A rotation is refused as `recovery_key_outdated` while this computer's vault
+A removal is refused as `recovery_key_outdated` while this computer's vault
 holds a recovery key the account has moved on from: it differs from the key on
-the current recovery copy and this computer's key never matched that copy. The
-startup and daily check runs once more before the refusal. If this computer's
-own record of the copy already shows it, the refusal comes before the person is
-asked, because the question says that the recovery key still works. A computer whose key
-matched the copy and was replaced since holds the newer key, and is not refused.
+the current recovery copy and this computer's key never matched that copy. This
+holds with `declineRotation:true` as well, because the removed computer would keep
+keys that open every backup. The startup and daily check runs once more before the
+refusal. If this computer's own record of the copy already shows it, the refusal
+comes before the person is asked. A computer whose key matched the copy and was
+replaced since holds the newer key, and is not refused. Neither is a removal with
+`declineRotation:true` that is in the account's history already: it goes on. So does
+a new one from a vault that has no recovery key at all, because then none is
+outdated. If the vault doesn't answer or the current copy can't be read, nobody can
+tell, and the removal is refused as one with a key change is.
 
 The vault's recovery key can also change while a revoke waits for its rotation.
 The confirmation then says so, and the confirmed call finishes the rotation that
@@ -579,7 +593,7 @@ samples](engram-module/contract-samples/engram-recover-vault-key-v1/README.md).
 | Refusal code | Operation | Meaning |
 | --- | --- | --- |
 | `recovery_copy_limit` | `engram.revoke` | The account has no free recovery copy slot (the Worker answered `wrapper_count_limit`). The revoke was not appended and its journal entry is dropped, so nothing is left half done. |
-| `recovery_key_outdated` | `engram.revoke` | This computer's vault does not have the recovery key that protects the backups now. Nothing changed. Import the current recovery key on this computer and try again, or use `declineRotation:true` for a removal that has not started. |
+| `recovery_key_outdated` | `engram.revoke` | This computer's vault does not have the recovery key that protects the backups now. Nothing changed. Import the current recovery key on this computer and try again. `declineRotation:true` is refused in the same way. |
 | `recovery_key_changed` | `engram.revoke` | The vault's recovery key changed again while the confirmed call ran. Ask for a new confirmation. |
 | `revoke_changed` | `engram.revoke` | The removal, or the recovery key it would use, is no longer what the person confirmed. Ask for a new confirmation. |
 | `rotation_unsettled` | `engram.revoke` | The key rotation prepared for this removal may still reach the account, so it was kept. Nothing changed. Try again later. |
@@ -1243,7 +1257,9 @@ Either a module's list keeps it out of backups, or it is the settings folder of 
 module whose list was rejected, so that nobody knows what the module keeps on this
 computer. An earlier copy of that folder is kept. The two have the same `cause`;
 only the `reason` tells them apart, so don't show every such skip as a module's
-wish. `git_unavailable` and `repo_git_refused`: a
+wish. If no backup has anything of a module's settings folder, the `reason` ends
+with `; no backup has a copy of it`, and health names the module in one sentence
+without being degraded for it. `git_unavailable` and `repo_git_refused`: a
   project was left out because Git isn't installed or refused its folder. Health
   is degraded for every project folder that was listed but left out, and
   `repoBackup.skips` has it until the next full backup. When Agents and Projects
@@ -1261,9 +1277,12 @@ wish. `git_unavailable` and `repo_git_refused`: a
   `manifestId`, `capturedAt`, `state`, `deletable`, and `deletableReason`. A deletable row
   has `deletableReason:null`. Otherwise the reason is `newest`, `in_use`,
   `holds_last_copy`, or `removing`; `not_available` means the Worker did not
-  report deletion eligibility. `newest` and `holds_last_copy` apply only to a
-  computer that is on the account: the points of a removed computer can all be
-  deleted. Use `deletable`, not `state`, for selection.
+  report deletion eligibility. `deletable` is about this point alone. `newest`
+  applies only to a computer that is on the account. For a removed computer,
+  `holds_last_copy` means that the point goes only together with all others of that
+  computer that aren't `removing` yet: `backup.delete_restore_points` for all of
+  them, or with a later `olderThan`, deletes them. The only point that such a
+  computer has left is `deletable`. Use `deletable`, not `state`, for selection.
   `retained` maps to `kept`, `quarantined` to `restorable_until`, and both
   `retired` and `removing` to `removing` (no longer restorable). Removed rows
   are not listed. `restorableUntil` requires a quarantined row and a deadline
@@ -1345,7 +1364,11 @@ wish. `git_unavailable` and `repo_git_refused`: a
   summary members except `state`. Its restore points are in `backup.list`, whose
   rows carry the same `computer`. The row goes with its last backup. The cloud
   deleted the names of computers that were removed before it could keep them, so
-  such a computer has no row. An older Worker keeps no name either. A removal
+  such a computer has no row. An older Worker keeps no name either. `replacedBy`,
+  with the ID of this computer's own row, marks the earlier entry of this computer,
+  which lost its keys and got a new entry. A page can say: "Old entry of this
+  computer, goes away by itself". Only that computer knows it, so no other one has
+  the mark. It is gone once the entry is, or once somebody else backs up under it. A removal
   that a person has to repeat, because the backup keys haven't changed for ten
   minutes and this computer can't finish that by itself, has a row in any case,
   also with `keyChangeOwed:true`, and with `name` if it is known.
@@ -1500,7 +1523,8 @@ Success is `{computer, delete: [{generation, manifestId, newBytes?}], keep:
 [{generation, reason}], remaining, freesAboutBytes?}`. `keep` lists the
 selected rows that cannot be deleted, using their deletion blocker as the
 reason. An explicit generation missing from the list has reason `changed`.
-`freesAboutBytes` is an estimate (display it as “about X GB”): the sum of
+`freesAboutBytes` is an upper limit (display it as “up to X GB”), because other
+backups can still use some of the data: the sum of
 `newBytes` for the selected `delete` rows, omitted if any value is unknown.
 Storage is reclaimed later by the sweep, not by this call.
 
@@ -1512,7 +1536,12 @@ Storage is reclaimed later by the sweep, not by this call.
   default). Treat the digest as opaque.
   `removesLast:true` says that nothing of that computer stays in the cloud
   after exactly this selection. It is judged by all of the computer's points as
-  the Worker lists them, and otherwise left out.
+  the Worker lists them, and otherwise left out. Only then does `delete` have the
+  points of a removed computer that hold a last copy. In every other selection they
+  are in `keep` with `holds_last_copy`. One call takes at most 256 points, so for a
+  computer with more of them, first the points without a last copy go. Once the rest
+  fits into one call, it goes as a whole. An older daemon keeps those points and
+  refuses with `restore_point_holds_last_copy` if they are named.
 - A real call with explicit `generations` refuses if any of them would be
   kept. With `olderThan`, it skips the `keep` rows. If there is nothing to
   delete it returns `deleted:false` without a prompt or control record.
@@ -1673,7 +1702,7 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `restore_point_deleted` | DeleteGenerations: the point is already Removing. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `removing`. A restore, export, or verify refused because of a signed deletion has no `detail.ranks`. |
 | `restore_point_is_newest` | DeleteGenerations: the point is the head of a computer on the account. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `newest`. |
 | `restore_point_in_use` | DeleteGenerations: a restore pin, open upload reservation, or local restore, export, or verify protects the point, or the reservation scan cannot rule out a source. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `in_use`. |
-| `restore_point_holds_last_copy` | DeleteGenerations: the point holds an active entry floor of a computer on the account. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `holds_last_copy`. |
+| `restore_point_holds_last_copy` | DeleteGenerations: the point holds an active entry floor. A removed computer's point is refused only as long as another point of that computer would stay. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `holds_last_copy`. |
 | `delete_not_supported_by_all_computers` | DeleteGenerations: at least one active computer has not reported a control-chain decoder version (`controlReader`), or its latest signed device-auth report gives a value below `1`, the first version that decodes the act. `detail` is `{computers: [hex pseudonym, ...]}`. |
 | `generation_required`, `restore_paths_unmatched` | Restore of another computer's point without a generation, or a requested restore path that matches no entry or item. |
 | `device_not_local`, `export_failed`, `export_cloud_not_configured` | Export from another computer, invalid/failed export (e.g. unknown generation or existing destination), or no cloud configured for export. |
