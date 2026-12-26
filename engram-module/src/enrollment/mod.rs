@@ -1254,9 +1254,17 @@ impl EngramState {
                     "sealed sync account generation exceeds the client range".into(),
                 )
             })?;
-            target
-                .mint_with_synced_head(&ks, synced.current_head, synced_generation)
-                .map_err(cloud_route_error)?;
+            if let Err(error) =
+                target.mint_with_synced_head(&ks, synced.current_head, synced_generation)
+            {
+                // The cloud accepts a sign-in only at its newest record, so
+                // another computer may have added one since the reading above.
+                if seen.is_none() && error.is_stale_head_mint_refusal() {
+                    seen = Some(synced.current_head);
+                    continue;
+                }
+                return Err(cloud_route_error(error));
+            }
             let cloud_wires = target
                 .get_chain(&pending.account_id, 0)
                 .map_err(cloud_route_error)?;

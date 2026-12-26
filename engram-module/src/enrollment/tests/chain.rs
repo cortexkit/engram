@@ -39,8 +39,8 @@ fn daemon_sync_folds_a_chain_with_delete_generations() {
     assert_eq!(updated.control_seq, 1);
 }
 
-/// A sync asks for the head, for the history and for the list of computers in
-/// turn. If another computer changes the account between two of them, the
+/// A sync asks for the head, for a sign-in at that head, for the history and for
+/// the list of computers in turn. If another computer changes the account between two of them, the
 /// answers differ, but they don't contradict each other. A history that was
 /// replaced does.
 #[test]
@@ -73,12 +73,14 @@ fn a_history_that_grew_during_a_sync_is_no_contradiction() {
         vec![genesis.clone(), first.clone()],
         Some(signer.verifying_key().to_bytes()),
     );
+    // Refuse a sign-in at an older head, as the Worker does.
+    cloud.state.lock().unwrap().judge_by_key = true;
     let sync = || {
         let target = cloud::CloudTarget::new(cloud.url.clone(), "test-jwt".into(), None);
         sync_chain(&target, &ks, kf)
     };
 
-    for answered in ["sync", "chain"] {
+    for answered in ["sync", "auth", "chain"] {
         cloud.state.lock().unwrap().chain = vec![genesis.clone(), first.clone()];
         let next = change(&first, 6);
         let head = control::record_hash(&next);
@@ -89,7 +91,7 @@ fn a_history_that_grew_during_a_sync_is_no_contradiction() {
         assert_eq!(sync(), Ok(head), "after {answered}");
     }
 
-    for answered in ["sync", "chain"] {
+    for answered in ["sync", "auth", "chain"] {
         cloud.state.lock().unwrap().chain = vec![genesis.clone(), first.clone()];
         let forked = change(&genesis, 7);
         cloud.state.lock().unwrap().after_answer = Some((

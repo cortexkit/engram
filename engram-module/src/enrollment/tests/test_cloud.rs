@@ -15,8 +15,8 @@ type CompetingRotation =
 
 pub(crate) struct CloudState {
     pub chain: Vec<control::ControlRecord>,
-    /// What happens to the history right after the next "sync" or "chain" was
-    /// answered, as by another computer.
+    /// What happens to the history right after the next "sync", "auth" or
+    /// "chain" was answered, as by another computer.
     pub after_answer: Option<(&'static str, AfterAnswer)>,
     pub sent: Vec<Vec<u8>>,
     pub refuse_append: bool,
@@ -365,6 +365,7 @@ fn serve(
                     .to_string()
                     .as_bytes(),
             );
+            state.answered("auth");
             json!({"token": format!("test.{claims}.test")})
         }
         ("GET", "roster") => {

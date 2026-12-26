@@ -397,42 +397,80 @@ fn a_computer_with_more_conversations_than_the_format_has_room_for_can_share_its
     );
 }
 
-/// Another computer changes the account between two requests of the join.
-#[test]
-fn a_join_reads_again_after_the_account_changed_in_the_middle() {
-    let _slot = kdf();
+/// Finish the join of the waiting computer. Right after the cloud `answered`,
+/// another computer puts the record that `change` makes in the history, after
+/// the first `kept` ones. Returns the head that the join ended at, and the head
+/// after the change.
+fn join_during_a_change(
+    answered: &'static str,
+    kept: usize,
+    change: impl FnOnce(&Fixture) -> (SigningKey, RecordBody),
+) -> (Result<[u8; 32], String>, [u8; 32]) {
     let f = Fixture::new();
     let reply = f.approve(&f.request).unwrap();
     let join_cloud = f.cloud.for_device(f.request.key);
-    let change = {
+    let (signer, body) = change(&f);
+    let changed = {
         let mut state = join_cloud.state.lock().unwrap();
-        let last = state.chain.last().unwrap();
-        let change = control::sign_record(
-            control::record_hash(last),
-            last.seq + 1,
-            &f.other,
-            RecordBody::GcPlan {
-                plan_digest: [3; 32],
-                sweep_epoch: 1,
-                ts: 2,
-            },
-        );
-        let head = control::record_hash(&change);
+        // Refuse a sign-in at an older head, as the Worker does.
+        state.judge_by_key = true;
+        let last = &state.chain[kept - 1];
+        let record = control::sign_record(control::record_hash(last), kept as u64, &signer, body);
+        let head = control::record_hash(&record);
         state.after_answer = Some((
-            "sync",
-            Box::new(move |chain: &mut Vec<control::ControlRecord>| chain.push(change)),
+            answered,
+            Box::new(move |chain: &mut Vec<control::ControlRecord>| {
+                chain.truncate(kept);
+                chain.push(record);
+            }),
         ));
         head
     };
     let joiner = f.request.device.state();
-    joiner
-        .enroll_complete(&json!({
-            "challengeBlob": f.request.challenge["challengeBlob"],
-            "approveBlob": reply["approveBlob"],
-            "workerUrl": join_cloud.url,
-        }))
-        .unwrap();
-    assert_eq!(joiner.enrollment().unwrap().control_head, change);
+    let joined = joiner.enroll_complete(&json!({
+        "challengeBlob": f.request.challenge["challengeBlob"],
+        "approveBlob": reply["approveBlob"],
+        "workerUrl": join_cloud.url,
+    }));
+    let joined = joined
+        .map(|_| joiner.enrollment().unwrap().control_head)
+        .map_err(|(code, _)| code);
+    (joined, changed)
+}
+
+/// Another computer changes the account between two requests of the join.
+#[test]
+fn a_join_reads_again_after_the_account_changed_in_the_middle() {
+    let _slot = kdf();
+    for answered in ["sync", "auth"] {
+        let (joined, changed) = join_during_a_change(answered, 3, |f| {
+            let body = RecordBody::GcPlan {
+                plan_digest: [3; 32],
+                sweep_epoch: 1,
+                ts: 2,
+            };
+            (f.other.clone(), body)
+        });
+        assert_eq!(joined, Ok(changed), "after {answered}");
+    }
+}
+
+/// Reading again must not accept a history without the record that the approval
+/// came with.
+#[test]
+fn a_join_refuses_a_history_that_was_replaced_in_the_middle() {
+    let _slot = kdf();
+    for answered in ["sync", "auth"] {
+        let (joined, _) = join_during_a_change(answered, 2, |f| {
+            let body = RecordBody::RosterAdd {
+                new_pubkey: f.request.key,
+                device_pseudonym: engram_core::cloud::sync::device_pseudonym(&f.request.key),
+                ts: 9,
+            };
+            (f.other.clone(), body)
+        });
+        assert_eq!(joined, Err("chain_fork".to_owned()), "after {answered}");
+    }
 }
 
 #[test]

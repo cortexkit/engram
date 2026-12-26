@@ -268,9 +268,10 @@ pub(crate) fn names_head(chain: &[engram_core::control::ControlRecord], head: &[
 /// The head, the history and the list of computers come from separate requests,
 /// and another computer can change the account between them. The answers then
 /// disagree although the cloud told the truth, so the first disagreement starts
-/// the reading again. `seen` are the heads that it was about, and is empty
-/// before that. The history that is read then has to contain them: one that only
-/// grew does, and a different one doesn't.
+/// the reading again. So does the refusal of a sign-in, which the cloud accepts
+/// only at its newest record. `seen` holds the heads that the first reading
+/// named, and is empty during that reading. The history that is read then has to
+/// contain them: one that only grew does, and a different one doesn't.
 fn sync_chain_from(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
@@ -298,9 +299,12 @@ fn sync_chain_from(
     // here, before the chain read that also yields its sequence number, would
     // leave a keystore whose head and sequence disagree whenever a later step
     // fails, and that is what the rollback check below reads as a rollback.
-    target
-        .mint_with_synced_head(ks, synced.current_head, synced_generation)
-        .map_err(|error| CloudFailure::sync("cloud_credential_failed", error))?;
+    if let Err(error) = target.mint_with_synced_head(ks, synced.current_head, synced_generation) {
+        if seen.is_empty() && error.is_stale_head_mint_refusal() {
+            return sync_chain_from(target, ks, kf, &[synced.current_head]);
+        }
+        return Err(CloudFailure::sync("cloud_credential_failed", error));
+    }
 
     let wires = target
         .get_chain(&ks.account_id, 0)
