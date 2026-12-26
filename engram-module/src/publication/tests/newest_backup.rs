@@ -442,6 +442,37 @@ fn only_a_readable_note_of_this_very_enrollment_counts() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// A program from before the note clears the list after a wipe and doesn't know that
+/// it has to delete the note, too.
+#[test]
+fn a_backup_that_an_older_program_saw_wiped_does_not_come_back() {
+    let _kdf = kdf();
+    for lack_of_credit in [false, true] {
+        let (path, state, later) = with_a_later_backup();
+        let store = state.store.as_ref().unwrap();
+        let keystore = state.keystore.as_ref().unwrap();
+        let ks = state.enrollment().unwrap();
+        if lack_of_credit {
+            assert!(store.adopt_credit_wipe(ks.account_id, 100).unwrap());
+        } else {
+            store.wipe_backup_plane().unwrap();
+            keystore.settle_cloud_wipe(ks.account_id, 5).unwrap();
+        }
+        assert!(path.join(FILE).exists());
+
+        state.adopt_newest_backup();
+        assert_eq!(newest(&state), 0, "lack of credit: {lack_of_credit}");
+        assert!(!path.join(FILE).exists());
+
+        // A backup from after the wipe is there.
+        remember(store, keystore, &ks, &later, None);
+        state.adopt_newest_backup();
+        assert_eq!(newest(&state), 3, "lack of credit: {lack_of_credit}");
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
 /// Otherwise the next start would bring back a backup of the enrollment that
 /// the person took off this computer.
 #[test]

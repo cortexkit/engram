@@ -57,6 +57,13 @@ fn newest_wipe(chain: &[ControlRecord], device: [u8; 16]) -> Option<u64> {
     None
 }
 
+impl super::PersistedState {
+    /// The newest wipe that this computer's upload records take into account.
+    pub(crate) fn settled_cloud_wipe(&self) -> Option<u64> {
+        CloudWipeState::read(self.unknown.fields()).settled
+    }
+}
+
 impl KeystoreFile {
     /// Note a wipe that `chain`, the account's verified history, records and
     /// this computer hasn't dealt with. Returns whether one is waiting.

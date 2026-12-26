@@ -23,6 +23,14 @@ const TEMPORARY: &str = "newest-backup.json.tmp";
 struct NewestBackup {
     account_id: [u8; 16],
     device_pseudonym: [u8; 16],
+    /// The newest wipe of the account's backups that this computer had dealt with
+    /// by then, as a position in the account's signed history.
+    #[serde(default)]
+    settled_wipe: Option<u64>,
+    /// The newest deletion for lack of credit that it had dealt with, in Unix
+    /// milliseconds.
+    #[serde(default)]
+    credit_deletion: Option<u64>,
     /// When the cloud confirmed the backup, in Unix seconds.
     published_at: u64,
     backup: GenerationRow,
@@ -45,6 +53,13 @@ pub(crate) fn remember(
     let note = NewestBackup {
         account_id: ks.account_id,
         device_pseudonym: ks.device_pseudonym,
+        // Not from `ks`, which can be hours old after a long upload.
+        settled_wipe: kf
+            .reporting_enrollment(false)
+            .ok()
+            .flatten()
+            .and_then(|report| report.state.settled_cloud_wipe()),
+        credit_deletion: store.adopted_credit_wipe_at(ks.account_id).ok().flatten(),
         published_at: unix_now_secs().max(0) as u64,
         backup: GenerationRow {
             published: true,
@@ -141,14 +156,30 @@ impl EngramState {
             return Ok(None);
         };
         // The vault may not answer yet at the start, and its keys aren't needed.
-        let enrolled = kf
+        let Some(enrolled) = kf
             .reporting_enrollment(false)
             .map_err(|error| format!("{error:?}"))?
-            .is_some_and(|report| {
-                report.state.account_id == note.account_id
-                    && report.state.device_pseudonym == note.device_pseudonym
-            });
-        if !enrolled {
+            .map(|report| report.state)
+            .filter(|state| {
+                state.account_id == note.account_id
+                    && state.device_pseudonym == note.device_pseudonym
+            })
+        else {
+            return Ok(None);
+        };
+        // A program from before the note clears the list after a wipe and leaves
+        // the note. The backup in it is gone from the cloud then.
+        let credit_deletion = store
+            .adopted_credit_wipe_at(note.account_id)
+            .map_err(|error| error.to_string())?;
+        if enrolled.settled_cloud_wipe() > note.settled_wipe
+            || credit_deletion > note.credit_deletion
+        {
+            forget(kf).map_err(|(_, detail)| detail)?;
+            tracing::info!(
+                "deleted the note of the newest uploaded backup, because the account's backups \
+                were wiped after it was written"
+            );
             return Ok(None);
         }
         let added = store

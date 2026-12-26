@@ -923,7 +923,11 @@ route and no implemented server reconstruction from R2 mirrors. See
   comparison with the cloud changes. Everything that clears the ledger on purpose
   deletes the file first: a backup wipe from any device, a deletion for lack of
   credit, unenroll, a replaced enrollment and one that is set aside. A purge
-  keeps the ledger and the file. An older program ignores the file.
+  keeps the ledger and the file. An older program ignores the file, also when it
+  clears the ledger. So the file names the newest wipe and the newest deletion for
+  lack of credit that the device had dealt with (`cloud_wipe.settled` in the state
+  file, `adopted_credit_wipe_at_ms` in the store). If either is later at the start,
+  boot recovery deletes the file and doesn't use it.
 - **Two computers with one entry.** After a copied disk, or a data directory put
   back from a copy, two devices hold one device key, and publication stops the one
   whose head the other has passed (`cloud_equivocation_detected`). No other
