@@ -674,6 +674,10 @@ fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), 
     crate::private_fs::open_options()
         .create_new(true)
         .open(dest)?;
+    // The private file now exists. Give SQLite the verbatim Windows path so
+    // it has room for its journal suffix even under a long data directory.
+    #[cfg(windows)]
+    let dest = fs::canonicalize(dest)?;
     let mut dst = Connection::open(dest)
         .map_err(|e| DbCaptureError::Snapshot(format!("open snapshot dest: {e}")))?;
     #[cfg(any(test, feature = "test-support"))]
@@ -743,6 +747,9 @@ fn copy_failed(error: &rusqlite::Error) -> bool {
 
 /// Run `PRAGMA integrity_check` on the finished snapshot before chunking it.
 pub(crate) fn integrity_check(db: &Path) -> Result<(), DbCaptureError> {
+    // Reopen the snapshot with the same spelling used by snapshot_db.
+    #[cfg(windows)]
+    let db = fs::canonicalize(db)?;
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| DbCaptureError::Snapshot(format!("open snapshot for check: {e}")))?;
     let result: String = conn

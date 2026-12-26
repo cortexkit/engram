@@ -1827,6 +1827,7 @@ fn whole_db_snapshot_accepts_a_long_staging_destination() {
     snapshot_db(&source, &snapshot, Duration::from_secs(10))
         .unwrap_or_else(|error| panic!("snapshot to {}: {error:?}", snapshot.display()));
 
+    integrity_check(&snapshot).unwrap();
     // Verify the output independently of SQLite reopening the long path.
     let readback = temp.join("readback.db");
     fs::copy(snapshot, &readback).unwrap();
