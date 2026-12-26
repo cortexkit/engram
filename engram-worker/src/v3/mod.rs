@@ -74,34 +74,59 @@ pub(crate) fn json_route(endpoint: &str, body: &serde_json::Value) -> RouteProbe
     }
 }
 
-pub(crate) async fn request_route(req: &worker::Request) -> Result<RouteProbe> {
+/// Find the route of a request. A session request names its operation only in
+/// the body, so the decoded body comes back too and its handler doesn't decode
+/// it a second time.
+pub(crate) async fn request_route(
+    req: &mut worker::Request,
+) -> Result<(RouteProbe, Option<serde_json::Value>)> {
     let path = req.path();
     let parts: Vec<_> = path.trim_matches('/').split('/').collect();
     let method = req.method().to_string();
     if let Some(route) = routes::served_route(&method, &path, "") {
-        return Ok(RouteProbe::Matched(route));
+        return Ok((RouteProbe::Matched(route), None));
     }
     let ["a", _, endpoint @ ("publish" | "session" | "restore")] = parts.as_slice() else {
-        return Ok(RouteProbe::NotV3);
+        return Ok((RouteProbe::NotV3, None));
     };
     if req.method() != worker::Method::Post {
-        return Ok(RouteProbe::NotV3);
+        return Ok((RouteProbe::NotV3, None));
     }
     match routes::header_route(
         endpoint,
         req.headers().get(routes::OPERATION_HEADER)?.as_deref(),
         req.headers().get("content-type")?.as_deref(),
     ) {
-        Ok(Some(route)) => return Ok(RouteProbe::Matched(route)),
-        Err(_) => return Ok(RouteProbe::InvalidRequest),
+        Ok(Some(route)) => return Ok((RouteProbe::Matched(route), None)),
+        Err(_) => return Ok((RouteProbe::InvalidRequest, None)),
         Ok(None) => {}
     }
-    let mut peek = req.clone()?;
-    let body = match peek.json::<serde_json::Value>().await {
-        Ok(body) => body,
-        Err(_) => return Ok(RouteProbe::NotV3),
+    // Only the handlers behind this function read a session body, so it can be
+    // consumed here. The others decode the original again, each in its own way.
+    let session = *endpoint == "session";
+    let body = if session {
+        req.json::<serde_json::Value>().await
+    } else {
+        req.clone()?.json::<serde_json::Value>().await
     };
-    Ok(json_route(endpoint, &body))
+    let Ok(body) = body else {
+        return Ok((RouteProbe::NotV3, None));
+    };
+    let route = json_route(endpoint, &body);
+    Ok((route, session.then_some(body)))
+}
+
+/// The body of a session or lease request: the one its route was found in, or,
+/// for the session-index URLs that name their operation themselves, the one
+/// still unread. `None` if it isn't JSON.
+pub(crate) async fn session_request_body(
+    req: &mut worker::Request,
+    decoded: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    match decoded {
+        Some(body) => Some(body),
+        None => req.json().await.ok(),
+    }
 }
 
 /// Re-check, inside the SQL transaction that would commit it, every account

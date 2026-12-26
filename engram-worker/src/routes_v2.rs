@@ -304,11 +304,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         return Some(response);
     }
     match crate::v3::request_route(req).await {
-        Ok(crate::v3::RouteProbe::Matched(route)) => {
-            return Some(dispatch_v3(route, req, rows, account_do).await)
+        Ok((crate::v3::RouteProbe::Matched(route), body)) => {
+            return Some(dispatch_v3(route, body, req, rows, account_do).await)
         }
-        Ok(crate::v3::RouteProbe::NotV3) => {}
-        Ok(crate::v3::RouteProbe::InvalidRequest) => {
+        Ok((crate::v3::RouteProbe::NotV3, _)) => {}
+        Ok((crate::v3::RouteProbe::InvalidRequest, _)) => {
             return Some(crate::typed_error(400, "invalid_request"))
         }
         Err(error) => return Some(Err(error)),
@@ -574,6 +574,7 @@ mod state_head_tests {
 
 async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
     route: crate::v3::routes::Route,
+    session_body: Option<serde_json::Value>,
     req: &mut Request,
     rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
@@ -606,14 +607,18 @@ async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
         | Route::ContainerRelease
         | Route::ContainerRemove
         | Route::ContainerTake
-        | Route::ContainerRead => v3::leases::handle(route, req, rows, account_do).await,
+        | Route::ContainerRead => {
+            v3::leases::handle(route, session_body, req, rows, account_do).await
+        }
         Route::SessionClaimBatch
         | Route::SessionCas
         | Route::IndexDeclare
         | Route::IndexChunk
         | Route::IndexFinalize
         | Route::CutHandoff
-        | Route::CutTakeover => v3::sessions::handle(route, req, rows, account_do).await,
+        | Route::CutTakeover => {
+            v3::sessions::handle(route, session_body, req, rows, account_do).await
+        }
         Route::ReleaseEntryFloors
         | Route::RetentionPolicySet
         | Route::DeleteGenerations

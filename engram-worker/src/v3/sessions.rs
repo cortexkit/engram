@@ -906,13 +906,13 @@ fn mutate<B: SqlBackend>(
 
 pub(crate) async fn handle<B: SqlBackend + 'static>(
     route: Route,
+    body: Option<serde_json::Value>,
     req: &mut Request,
     rows: &SqlRows<B>,
     account: &EngramAccountDo,
 ) -> Result<Response> {
-    let body = match req.json::<serde_json::Value>().await {
-        Ok(b) => b,
-        Err(_) => return response::<Reply>(Err(Refusal::InvalidInput)),
+    let Some(body) = super::session_request_body(req, body).await else {
+        return response::<Reply>(Err(Refusal::InvalidInput));
     };
     account.test_v3_body_pause().await?;
     // No await follows until this request's transactions commit, so this
