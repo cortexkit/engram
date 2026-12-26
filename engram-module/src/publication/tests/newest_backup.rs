@@ -522,6 +522,28 @@ fn a_backup_that_an_older_program_saw_wiped_does_not_come_back() {
     }
 }
 
+/// Numbers start again after a wipe. The backup that the earlier database lists under
+/// the number of the newest one is gone.
+#[test]
+fn a_database_from_before_a_wipe_goes_on_from_the_backup_after_it() {
+    let _kdf = kdf();
+    let (path, state, mut later) = with_a_later_backup();
+    let store = state.store.as_ref().unwrap();
+    let keystore = state.keystore.as_ref().unwrap();
+    let ks = state.enrollment().unwrap();
+    later.device_seq = 1;
+    keystore.settle_cloud_wipe(ks.account_id, 5).unwrap();
+    remember(store, keystore, &ks, &later, None);
+    // As the earlier database had it.
+    store.note_backups_after_wipe(None).unwrap();
+
+    state.adopt_newest_backup();
+    let newest = store.newest_published_generation().unwrap().unwrap();
+    assert_eq!((newest.device_seq, newest.pub_id), (1, later.pub_id));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 /// Otherwise the next start would bring back a backup of the enrollment that
 /// the person took off this computer.
 #[test]

@@ -12,7 +12,7 @@
 //! nothing that the other computer uploaded later.
 
 use crate::*;
-use engram_store::{GenerationRow, GenerationTrigger};
+use engram_store::{EarlierWipes, GenerationRow, GenerationTrigger};
 
 pub(crate) const FILE: &str = "newest-backup.json";
 const TEMPORARY: &str = "newest-backup.json.tmp";
@@ -50,15 +50,22 @@ pub(crate) fn remember(
     generation: &GenerationRow,
     uploads: Option<(u64, u64)>,
 ) {
+    // Not from `ks`, which can be hours old after a long upload.
+    let settled_wipe = kf
+        .reporting_enrollment(false)
+        .ok()
+        .flatten()
+        .map(|report| report.state.settled_cloud_wipe());
+    if let Some(Err(error)) = settled_wipe.map(|wipe| store.note_backups_after_wipe(wipe)) {
+        tracing::warn!(
+            error = %error,
+            "could not note the newest backup wipe in the database"
+        );
+    }
     let note = NewestBackup {
         account_id: ks.account_id,
         device_pseudonym: ks.device_pseudonym,
-        // Not from `ks`, which can be hours old after a long upload.
-        settled_wipe: kf
-            .reporting_enrollment(false)
-            .ok()
-            .flatten()
-            .and_then(|report| report.state.settled_cloud_wipe()),
+        settled_wipe: settled_wipe.flatten(),
         credit_deletion: store.adopted_credit_wipe_at(ks.account_id).ok().flatten(),
         published_at: unix_now_secs().max(0) as u64,
         backup: GenerationRow {
@@ -197,7 +204,16 @@ impl EngramState {
             return Ok(None);
         }
         let deleted = store
-            .adopt_published_generation(&note.backup, note.trigger, note.published_at)
+            .adopt_published_generation(
+                &note.backup,
+                note.trigger,
+                note.published_at,
+                &EarlierWipes {
+                    account_id: note.account_id,
+                    wipe: note.settled_wipe,
+                    credit_deletion: note.credit_deletion,
+                },
+            )
             .map_err(|error| error.to_string())?;
         Ok(deleted.map(|deleted| (note.backup.device_seq, deleted)))
     }

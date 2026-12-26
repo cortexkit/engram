@@ -41,7 +41,7 @@ pub use generation_capture::{FullBackupSize, GenerationScope, GenerationTrigger}
 mod log_limit;
 pub use log_limit::LogLimit;
 mod newest_backup;
-pub use newest_backup::COPIED_COMPUTER_CODE;
+pub use newest_backup::{EarlierWipes, COPIED_COMPUTER_CODE};
 mod retention;
 mod revoke_journal;
 pub use retention::*;

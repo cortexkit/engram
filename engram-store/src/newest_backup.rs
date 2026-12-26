@@ -2,8 +2,9 @@
 //! earlier copy of the database was put back or an empty one took its place.
 
 use super::{
-    clear_publication_rows, fixed_bytes, get_unsigned, sql_u64, store_conflict, EngramStore,
-    EngramStoreError, GenerationRow, GenerationTrigger, GENERATION_COLUMNS,
+    backup_wipe, clear_publication_rows, fixed_bytes, get_optional_unsigned, get_unsigned, sql_u64,
+    store_conflict, EngramStore, EngramStoreError, GenerationRow, GenerationTrigger,
+    GENERATION_COLUMNS,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -86,6 +87,55 @@ pub(super) fn end_copied_state(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// What had last removed all backups of the account when a backup was uploaded, as
+/// far as this computer had dealt with it.
+#[derive(Clone, Copy, Debug)]
+pub struct EarlierWipes {
+    pub account_id: [u8; 16],
+    /// A wipe, as a position in the account's signed history.
+    pub wipe: Option<u64>,
+    /// A deletion for lack of credit, in Unix milliseconds.
+    pub credit_deletion: Option<u64>,
+}
+
+/// Remove the uploaded backups that this database lists, if it is a copy from before
+/// one of `wipes`. They are gone from the cloud, and their numbers may belong to
+/// other backups by now. Waiting ones stay: the program that ran on the copy may have
+/// made them after the wipe.
+///
+/// `backups_after_wipe` is the wipe before the newest backup here. A database that
+/// was last used before that column existed doesn't say, and keeps its list.
+fn remove_wiped_backups(conn: &Connection, wipes: &EarlierWipes) -> rusqlite::Result<()> {
+    let (after_wipe, credit_deletion): (Option<u64>, Option<u64>) = conn.query_row(
+        "SELECT backups_after_wipe,
+                CASE WHEN adopted_credit_wipe_account=?1 THEN adopted_credit_wipe_at_ms END
+         FROM generation_seq_watermark WHERE id=1",
+        [wipes.account_id],
+        |row| {
+            Ok((
+                get_optional_unsigned(row, 0)?,
+                get_optional_unsigned(row, 1)?,
+            ))
+        },
+    )?;
+    let Some(after_wipe) = after_wipe else {
+        return Ok(());
+    };
+    let wipe = wipes.wipe.unwrap_or(0);
+    if wipe <= after_wipe && wipes.credit_deletion <= credit_deletion {
+        return Ok(());
+    }
+    conn.execute("DELETE FROM generations WHERE published=1", [])?;
+    conn.execute(
+        "UPDATE generation_seq_watermark SET backups_after_wipe=?1 WHERE id=1",
+        [sql_u64(wipe.max(after_wipe))?],
+    )?;
+    if let Some(at) = wipes.credit_deletion {
+        backup_wipe::advance_credit_marker(conn, wipes.account_id, sql_u64(at)?)?;
+    }
+    Ok(())
+}
+
 fn json<T: serde::Serialize>(value: &Option<T>) -> Result<Option<Vec<u8>>, EngramStoreError> {
     value
         .as_ref()
@@ -101,9 +151,23 @@ impl EngramStore {
         self.with_conn_fenced(end_copied_state)
     }
 
+    /// Note the newest wipe that this computer has dealt with, before an uploaded
+    /// backup is recorded. If a copy of this database is put back after a later wipe,
+    /// that shows that its backups are gone (see `remove_wiped_backups`).
+    pub fn note_backups_after_wipe(&self, wipe: Option<u64>) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE generation_seq_watermark SET backups_after_wipe=?1 WHERE id=1",
+                [sql_u64(wipe.unwrap_or(0))?],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Add an uploaded backup that this database doesn't know, so that the next
     /// one builds on it and gets a number above it. `published_at` is in Unix
-    /// seconds. The caller vouches that the cloud confirmed `row`.
+    /// seconds, and `wipes` is from the time of the upload. The caller vouches that
+    /// the cloud confirmed `row`. Uploaded backups that a later wipe removed go first.
     ///
     /// Returns `None`, changing nothing, if the database knows this backup or a
     /// newer uploaded one. It also does if this very backup waits here: then only
@@ -119,12 +183,14 @@ impl EngramStore {
         row: &GenerationRow,
         trigger: Option<GenerationTrigger>,
         published_at: u64,
+        wipes: &EarlierWipes,
     ) -> Result<Option<usize>, EngramStoreError> {
         let capture_skips = json(&row.capture_skips)?;
         let closure_entries = json(&row.generation_closure_entries)?;
         let entry_new = json(&row.entry_new)?;
         self.with_conn_fenced(|conn| {
             let seq = sql_u64(row.device_seq)?;
+            remove_wiped_backups(conn, wipes)?;
             let known: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM generations WHERE (published=1 AND device_seq>=?1)
                      OR (device_seq=?1 AND pub_id=?2 AND commit_hash=?3))",
@@ -207,6 +273,12 @@ mod tests {
         GenerationClosureAccounting, GenerationEntryNew,
     };
     use std::collections::BTreeMap;
+
+    const NO_WIPE: EarlierWipes = EarlierWipes {
+        account_id: [7; 16],
+        wipe: None,
+        credit_deletion: None,
+    };
 
     /// Record a backup that waits. All its identities are made of `byte`.
     fn waiting(store: &EngramStore, byte: u8) -> u64 {
@@ -298,7 +370,7 @@ mod tests {
 
         assert_eq!(
             store
-                .adopt_published_generation(&row, Some(GenerationTrigger::Manual), 60)
+                .adopt_published_generation(&row, Some(GenerationTrigger::Manual), 60, &NO_WIPE)
                 .unwrap(),
             Some(2)
         );
@@ -350,7 +422,9 @@ mod tests {
         let mut row = uploaded(9, 4);
         row.full_backup = false;
 
-        let deleted = store.adopt_published_generation(&row, None, 60).unwrap();
+        let deleted = store
+            .adopt_published_generation(&row, None, 60, &NO_WIPE)
+            .unwrap();
 
         assert_eq!(deleted, Some(2));
         let byte = |seq| {
@@ -365,13 +439,72 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Numbers start again after a wipe, so the old list can end above or below the
+    /// newest backup, and an old backup can have the number of a new one.
+    #[test]
+    fn the_uploaded_backups_of_a_database_from_before_a_wipe_go() {
+        let wipe = |wipe, credit_deletion| EarlierWipes {
+            wipe,
+            credit_deletion,
+            ..NO_WIPE
+        };
+        for newest in [2, 3, 5] {
+            for (noted, wipes, wiped) in [
+                (Some(None), wipe(Some(8), None), true),
+                (Some(Some(6)), wipe(Some(8), None), true),
+                (Some(Some(8)), wipe(Some(8), None), false),
+                (Some(Some(8)), wipe(Some(8), Some(900)), true),
+                // The program before that column wrote this list.
+                (None, wipe(Some(8), Some(900)), false),
+            ] {
+                let case = format!("{newest}, {noted:?}, {wipes:?}");
+                let (dir, store) = store();
+                for byte in 1..=4 {
+                    waiting(&store, byte);
+                }
+                for seq in 1..=3 {
+                    store.complete_publication(seq, 0, 0, 0, [0; 16]).unwrap();
+                }
+                if let Some(noted) = noted {
+                    store.note_backups_after_wipe(noted).unwrap();
+                }
+                let row = uploaded(9, newest);
+                let adopt = || {
+                    store
+                        .adopt_published_generation(&row, None, 60, &wipes)
+                        .unwrap()
+                };
+                adopt();
+
+                let known: Vec<_> = (1..=5)
+                    .filter_map(|seq| store.generation(Some(seq)).unwrap())
+                    .map(|row| row.pub_id[0])
+                    .collect();
+                // The waiting one goes only if the new one has a higher number.
+                let expected = match (wiped, newest) {
+                    (true, 5) => vec![9],
+                    (true, _) => vec![9, 4],
+                    (false, 5) => vec![1, 2, 3, 9],
+                    (false, _) => vec![1, 2, 3, 4],
+                };
+                assert_eq!(known, expected, "{case}");
+                counts_are_right(&store);
+                assert_eq!(adopt(), None, "{case}: nothing left to do");
+                let next = store.reserve_generation().unwrap();
+                assert!(next.device_seq() > 4, "{case}: no number is used twice");
+                drop(store);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn an_empty_database_goes_on_above_the_uploaded_backup() {
         let (dir, store) = store();
         let row = uploaded(9, 3);
         assert_eq!(
             store
-                .adopt_published_generation(&row, Some(GenerationTrigger::Manual), 60)
+                .adopt_published_generation(&row, Some(GenerationTrigger::Manual), 60, &NO_WIPE)
                 .unwrap(),
             Some(0)
         );
@@ -401,7 +534,11 @@ mod tests {
         // Only the note that this one was uploaded is missing.
         let before = rows();
         let own = before[2].clone().unwrap();
-        let adopt = |row: &GenerationRow| store.adopt_published_generation(row, None, 60).unwrap();
+        let adopt = |row: &GenerationRow| {
+            store
+                .adopt_published_generation(row, None, 60, &NO_WIPE)
+                .unwrap()
+        };
         assert_eq!(adopt(&own), None);
         assert_eq!(rows(), before);
 
@@ -499,7 +636,7 @@ mod tests {
         };
         assert!(active());
         assert!(store
-            .adopt_published_generation(&uploaded(9, 3), None, 60)
+            .adopt_published_generation(&uploaded(9, 3), None, 60, &NO_WIPE)
             .unwrap()
             .is_some());
         assert!(active());

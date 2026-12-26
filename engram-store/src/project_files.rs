@@ -90,6 +90,11 @@ pub(super) const MACHINE_MIGRATION: Migration = Migration {
 /// `EngramStore::note_shared_project_machines`. The program before this column can
 /// give a row another machine id. So this holds the id itself, too.
 ///
+/// `backups_after_wipe` is the newest wipe that this computer had dealt with before
+/// the newest uploaded backup of this database; see
+/// `EngramStore::note_backups_after_wipe`. It is missing until a program that knows
+/// it has uploaded one, and 0 if there was no wipe.
+///
 /// These are columns, not tables, because the program before them names the
 /// columns it writes, but refuses to delete the backups of a store that has a
 /// table it doesn't know.
@@ -100,6 +105,8 @@ pub(super) const KEPT_FILES_MIGRATION: Migration = Migration {
         ALTER TABLE restore_journal ADD COLUMN expiry_seen_at INTEGER;
         ALTER TABLE backup_wipe_journal ADD COLUMN credit_noted_act BLOB;
         ALTER TABLE project_file_machines ADD COLUMN shared_machine TEXT;
+        ALTER TABLE generation_seq_watermark ADD COLUMN backups_after_wipe INTEGER
+            CHECK(backups_after_wipe>=0);
     ",
 };
 

@@ -931,10 +931,18 @@ route and no implemented server reconstruction from R2 mirrors. See
   clears the ledger. So the file names the newest wipe and the newest deletion for
   lack of credit that the device had dealt with (`cloud_wipe.settled` in the state
   file, `adopted_credit_wipe_at_ms` in the store). If either is later at the start,
-  boot recovery deletes the file and doesn't use it. One case isn't covered: the
-  backups were wiped between the earlier `store.db` and the newest generation.
-  Generation numbers start again at 1 after a wipe, so the old ledger counts as the
-  newer one. The next backup then stops as below, and the same way out helps.
+  boot recovery deletes the file and doesn't use it.
+  The other way round, the earlier `store.db` can be from before a wipe, and the
+  file from after it. Generation numbers start again at 1 after a wipe, so nothing
+  can be told from them. The database therefore keeps the newest wipe before its
+  newest uploaded generation (`backups_after_wipe`). If the file names a later one,
+  or a later deletion for lack of credit, the same transaction removes the uploaded
+  generations from the ledger before it adds the new one. Waiting ones stay. A
+  `store.db` that no version with this column has published from doesn't say when
+  it is from, and keeps its list. If its newest number is higher than the one in the
+  file, the next backup stops as below, and the same way out helps. If it is lower,
+  backups from after the wipe with a number that the old list also has can be
+  restored only on another computer.
 - **Two computers with one entry.** After a copied disk, or a data directory put
   back from a copy, two devices hold one device key, and publication stops the one
   whose head the other has passed (`cloud_equivocation_detected`). No other

@@ -47,7 +47,7 @@ pub(super) const CREDIT_WIPE_MIGRATION: Migration = Migration {
     ",
 };
 
-fn advance_credit_marker(
+pub(super) fn advance_credit_marker(
     conn: &rusqlite::Connection,
     account_id: [u8; 16],
     deleted_at_ms: i64,
