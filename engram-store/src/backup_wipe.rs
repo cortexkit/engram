@@ -1,6 +1,6 @@
 use super::{
-    fixed_bytes, get_unsigned, hub_cuts, restored_authors, sql_u64, wipe_backup_plane_rows,
-    wipe_backup_rows, EngramStore, EngramStoreError, Migration,
+    fixed_bytes, get_unsigned, hub_cuts, restored_authors, retention, sql_u64,
+    wipe_backup_plane_rows, wipe_backup_rows, EngramStore, EngramStoreError, Migration,
 };
 use rusqlite::{params, OptionalExtension};
 
@@ -141,21 +141,24 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    /// The cloud has no head for a conversation although `record` names one.
+    /// The cloud has no head for a conversation although one is recorded here.
     /// Clear its cloud records as a wipe does, so that everything held here is
     /// uploaded again. This computer holds the conversation's empty container.
     ///
     /// Returns how many bytes are gone for good: they were dropped here after
     /// their upload, and no module discarded or trimmed them. Returns None,
     /// changing nothing, if the records changed since they were read or never
-    /// named a confirmed head.
+    /// described a head. `record` can lack one that a takeover has begun to bring
+    /// in: only the signed state is stored until all of its records are here.
     pub fn forget_missing_cloud_copy(
         &self,
         record: &SessionCloudRecord,
     ) -> Result<Option<u64>, EngramStoreError> {
         let session = record.session;
         self.with_session_change(Some(session), |conn| {
-            if record.confirmed.is_none() || session_cloud_record(conn, session)? != *record {
+            let described =
+                record.confirmed.is_some() || retention::confirmed_state(conn, session)?.is_some();
+            if !described || session_cloud_record(conn, session)? != *record {
                 return Ok(None);
             }
             let floors = |conn: &rusqlite::Connection| {

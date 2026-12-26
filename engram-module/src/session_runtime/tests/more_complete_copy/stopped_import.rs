@@ -152,3 +152,159 @@ fn a_stopped_import_does_not_hide_a_different_record_real_worker() {
     cloud::SESSION_TEST_NOW_MS.set(None);
     session::device_lease::TEST_INSTANCE_ID.set(None);
 }
+
+/// Another computer deletes all backups before the import runs again. That also
+/// clears what is recorded here about the cloud's copy, and only that said how
+/// much of the conversation is still missing.
+#[test]
+fn a_stopped_import_goes_on_after_a_wipe_cleared_its_records_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _folds = SmallFolds::new();
+    let _clock = RecoveryClock;
+    let started = first_process();
+    let (mut rig, mut second) = computers!(*b"stopped-and-wipe");
+    rig.on_both(&mut second);
+    let mut end = OLD + 2;
+    rig.goes_on(OLD, end);
+    rig.released();
+
+    // The last record is still missing.
+    rig.switch(&mut second);
+    let disk = rig.taken_until(end);
+    let ended = rig.started_again(&disk, started);
+    assert_eq!(rig.ends(), (end, end - 1));
+    rig.switch(&mut second);
+    rig.wipes(&second.state);
+    rig.switch(&mut second);
+    let waits =
+        crate::backup_wipe::adopt_pending_wipe(&rig.state, &rig.target, rig.store(), &rig.ks())
+            .unwrap();
+    assert_eq!(waits, None, "the wipe is dealt with");
+    assert_eq!(rig.store().session_confirmed_state(rig.id).unwrap(), None);
+    // What a module hears until the next import.
+    let offsets = json!({"durableOffset":(end - 1) * LEN,"cloudOffset":0,"cloudBackup":true});
+    assert_eq!(rig.door("session.offsets", json!({})), offsets);
+
+    // The other computer uploads the conversation again.
+    rig.switch(&mut second);
+    rig.bound();
+    rig.settle();
+    rig.released();
+    rig.switch(&mut second);
+    rig.bound();
+    assert_eq!(rig.ends(), (end, end));
+    rig.assert_whole(end);
+    rig.goes_on(end, end + 1);
+    end += 1;
+    rig.assert_whole(end);
+    rig.assert_stays_whole(&mut second, end);
+    ended.close();
+    second.close();
+    rig.close();
+    cloud::SESSION_TEST_NOW_MS.set(None);
+    session::device_lease::TEST_INSTANCE_ID.set(None);
+}
+
+/// The conversation was deleted on the other computer, and its copy in the cloud
+/// is gone. What had arrived here is kept and goes on right behind it.
+#[test]
+fn a_stopped_import_keeps_what_arrived_if_the_copy_is_gone_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _folds = SmallFolds::new();
+    let _clock = RecoveryClock;
+    let started = first_process();
+    let (mut rig, mut second) = computers!(*b"stopped-and-gone");
+    session_fix_acquire(&rig.state, &rig.target, rig.id);
+    session_fix_pub(&rig.state, rig.id, engram_store::LeasePubOk::Ok);
+    rig.goes_on(0, OLD);
+    rig.released();
+
+    rig.switch(&mut second);
+    let disk = rig.taken_until(4);
+    rig.released();
+    rig.switch(&mut second);
+    rig.bound();
+    assert_eq!(
+        rig.door("session.discard", json!({})),
+        json!({"floor":OLD * LEN})
+    );
+    rig.settle();
+    rig.released();
+    assert_eq!(rig.container(), None);
+
+    rig.switch(&mut second);
+    let ended = rig.started_again(&disk, started);
+    assert_eq!(rig.ends(), (OLD, 3));
+    rig.bound();
+    assert_eq!(rig.ends(), (3, 3));
+    rig.goes_on(3, 4);
+    rig.assert_whole(4);
+    assert_eq!(
+        rig.read_from_cloud(0)["bytes"],
+        hex_bytes(&said(0, 4))[..200]
+    );
+    ended.close();
+    second.close();
+    rig.close();
+    cloud::SESSION_TEST_NOW_MS.set(None);
+    session::device_lease::TEST_INSTANCE_ID.set(None);
+}
+
+/// The computer has never seen a finished head of the conversation, so only the
+/// signed state shows that the cloud's copy was replaced by one that starts
+/// earlier.
+#[test]
+fn a_stopped_import_goes_on_with_a_copy_that_starts_earlier_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _folds = SmallFolds::new();
+    let _clock = RecoveryClock;
+    let started = first_process();
+    let (mut rig, mut second) = computers!(*b"stopped-replaced");
+    rig.on_both(&mut second);
+    rig.wipes(&second.state);
+    let floor = rig.makes_a_short_copy(&second);
+
+    // First loses its own records and brings in the short copy.
+    let mut empty = rig.copy(None);
+    rig.switch(&mut empty);
+    let disk = rig.taken_until(1);
+    rig.released();
+    // Second has everything and replaces that copy.
+    rig.switch(&mut second);
+    rig.bound();
+    let mut end = OLD + 1;
+    rig.goes_on(OLD, end);
+    assert_eq!((rig.floor(), rig.signed_floor()), (0, 0));
+    rig.released();
+
+    rig.switch(&mut second);
+    let ended = rig.started_again(&disk, started);
+    assert_eq!(rig.ends(), (OLD, floor));
+    let record = rig.store().session_cloud_record(rig.id).unwrap();
+    assert_eq!(record.confirmed, None);
+    rig.bound();
+    assert_eq!(rig.ends(), (end, end));
+    rig.goes_on(end, end + 1);
+    end += 1;
+    assert_eq!(rig.signed_floor(), 0);
+    assert_eq!(
+        rig.door(
+            "session.read",
+            json!({"fromOffset":floor * LEN,"limit":end * LEN})
+        )["bytes"],
+        hex_bytes(&said(floor, end))
+    );
+    rig.released();
+    rig.switch(&mut second);
+    rig.bound();
+    rig.assert_whole(end);
+    for computer in [ended, empty, second] {
+        computer.close();
+    }
+    rig.close();
+    cloud::SESSION_TEST_NOW_MS.set(None);
+    session::device_lease::TEST_INSTANCE_ID.set(None);
+}

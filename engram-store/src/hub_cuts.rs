@@ -458,6 +458,7 @@ fn preserve_local_history(
 ) -> rusqlite::Result<()> {
     raise_sequence_floors(conn)?;
     promote_pruned_floors(conn, only)?;
+    retention::lower_ends_to_arrived(conn, only)?;
     // The clear discards cloud confirmation, not the local read floor.
     conn.execute(
         "INSERT OR IGNORE INTO session_local_only_floors(session_ref,stream)

@@ -755,7 +755,7 @@ impl EngramState {
         )
     }
 
-    /// The bound container has no head. If the records here name one, another
+    /// The bound container has no head. If one is recorded here, another
     /// computer discarded the conversation and removed its container, or this
     /// store is an old copy from before that. The records would keep every later
     /// upload from being confirmed, so drop them and start over with what is
@@ -770,7 +770,13 @@ impl EngramState {
         let record = store
             .session_cloud_record(session_ref)
             .map_err(store_error)?;
-        if record.confirmed.is_none() {
+        // A takeover that stopped has stored only the signed state so far.
+        let described = record.confirmed.is_some()
+            || store
+                .session_confirmed_state(session_ref)
+                .map_err(store_error)?
+                .is_some();
+        if !described {
             return Ok(());
         }
         #[cfg(test)]
@@ -954,8 +960,9 @@ impl EngramState {
                                 &token,
                                 &cache,
                             )?;
-                            // A computer that never wrote here can only tell
-                            // another container by floors or ends that went down.
+                            // A computer that never wrote here, or stopped while
+                            // it brought the conversation in, can only tell another
+                            // container by floors or ends that went down.
                             if !known_container
                                 && !store
                                     .continues_confirmed_state(

@@ -250,7 +250,89 @@ pub(crate) fn arrived_end(
         params![session, stream],
         |r| get_optional_unsigned(r, 0),
     )?;
-    Ok(indexed.unwrap_or(0).max(floor).min(end))
+    let mut arrived = indexed.unwrap_or(0).max(floor);
+    // Records from before the index existed have no index row until an import
+    // reaches them. They are here all the same.
+    let mut unindexed = conn.prepare(
+        "SELECT w.bytes FROM session_wal_records w WHERE w.session_ref=?1
+           AND NOT EXISTS(SELECT 1 FROM session_record_index i
+               WHERE i.session_ref=w.session_ref AND i.seq=w.seq)",
+    )?;
+    for bytes in unindexed.query_map([session], |row| row.get::<_, Vec<u8>>(0))? {
+        let bytes = bytes?;
+        if let Ok(frame) = engram_core::session_index::parse_record_frame(&bytes) {
+            if frame.stream == stream {
+                arrived = arrived.max(frame.offset.saturating_add(frame.payload.len() as u64));
+            }
+        }
+    }
+    Ok(arrived.min(end))
+}
+
+/// Before the signed states are deleted, take back the ends that a stopped
+/// import raised. Only the signed state tells such an end from a real one (see
+/// `arrived_end`). Without it, the missing records would look like different
+/// ones to every later takeover, and a new record would be added behind a gap.
+///
+/// The new end is a floor or the end of a record that is here, so the next
+/// record goes on from the SHA-256 state that is stored for it. A stream of
+/// which nothing arrived is forgotten, because this computer never had it.
+/// `only` limits this to one conversation; `None` means all of them.
+pub(crate) fn lower_ends_to_arrived(
+    conn: &rusqlite::Connection,
+    only: Option<[u8; 16]>,
+) -> rusqlite::Result<()> {
+    let unindexed = conn
+        .prepare(
+            "SELECT o.session_ref,o.stream FROM session_stream_offsets o
+             JOIN session_confirmed_state c ON c.session_ref=o.session_ref
+             LEFT JOIN session_stream_floors f
+               ON f.session_ref=o.session_ref AND f.stream=o.stream
+             WHERE (?1 IS NULL OR o.session_ref=?1) AND o.end_offset>COALESCE(f.floor,0)
+               AND NOT EXISTS(
+                   SELECT 1 FROM session_record_index i INDEXED BY session_record_index_stream
+                   WHERE i.session_ref=o.session_ref AND i.stream=o.stream
+                     AND i.end_offset=o.end_offset)",
+        )?
+        .query_map([only], |row| {
+            Ok((
+                fixed_bytes::<16>(row.get(0)?, "invalid stream-offset session")?,
+                row.get::<_, String>(1)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (session, stream) in unindexed {
+        let uploaded: u64 = conn
+            .query_row(
+                "SELECT uploaded_through FROM writer_upload_watermarks WHERE session_ref=?1",
+                [session],
+                |row| get_unsigned(row, 0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        // An import moves this mark only once every record is here, and an upload
+        // from here moves it together with the signed state. Then the end is
+        // real, although the records may be gone from here since.
+        if confirmed_state(conn, session)?.is_none_or(|state| uploaded >= state.last_seq) {
+            continue;
+        }
+        let arrived = arrived_end(conn, session, &stream)?;
+        if arrived > 0 {
+            conn.execute(
+                "UPDATE session_stream_offsets SET end_offset=?3
+                 WHERE session_ref=?1 AND stream=?2",
+                params![session, stream, sql_u64(arrived)?],
+            )?;
+            continue;
+        }
+        for table in ["session_stream_offsets", "session_stream_floors"] {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE session_ref=?1 AND stream=?2"),
+                params![session, stream],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_state(state: &SessionConfirmedState) -> rusqlite::Result<()> {

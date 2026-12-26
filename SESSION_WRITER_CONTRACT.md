@@ -727,9 +727,10 @@ hub or archive `cut.seal` refuses `cut_history_lost`, and the log has one warnin
 with the number of bytes.
 
 Another computer that knew the old container finds one whose signed headers don't
-lead to the head in its records, or whose floors or ends went down. It forgets
-its cloud records of that session and compares its history with the new
-container. A part that was lost there is readable again if the new container has
+lead to the head in its records, or whose floors or ends went down. The floors
+and ends also show it to a computer whose first import of the session stopped.
+It forgets its cloud records of that session and compares its history with the
+new container. A part that was lost there is readable again if the new container has
 it, but not what a module on that computer had trimmed or discarded. A trim that
 another computer had signed can come back into the cloud this way if this
 computer still has the records; the next trim removes them.
@@ -1431,6 +1432,13 @@ verification counts a stream only as far as its records have arrived and imports
 the rest again. The lease stays in takeover verification until then, so nothing
 is signed. A record that did arrive is still compared, and a different one
 refuses the takeover.
+
+If the records about the cloud's copy are cleared before that, for example by a
+backup wipe, the durable end goes back to what has arrived. `session.offsets`
+then reports that lower end with a `cloudOffset` of zero, and a new admission
+goes on there. The next takeover brings in the rest if the cloud has a copy
+again. A version without this rule left the higher end behind. A computer on
+which that has already happened still refuses to take the session over.
 
 ## Compaction plans and publication fencing
 

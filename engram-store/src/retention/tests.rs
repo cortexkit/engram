@@ -2181,3 +2181,106 @@ fn a_deletion_loses_also_after_an_import_that_stopped() {
     assert!(import.reopened);
     assert_eq!(deletion(s), (0, None));
 }
+
+/// Clearing the cloud's records deletes the signed state, and only that tells an
+/// end which the import raised from a real one.
+#[test]
+fn a_clear_during_an_import_goes_back_to_the_records_that_arrived() {
+    for clear in ["unenroll", "wipe", "missing copy"] {
+        // How many of the three records were here before, and how many after the
+        // import stopped.
+        for (known, here) in [(0, 0), (0, 2), (1, 1), (1, 2)] {
+            let case = format!("{clear}: {known} known, {here} here");
+            let f = Fixture::new();
+            let s = &f.store;
+            for _ in 0..known {
+                append(s, STREAM, &[b'a'; 50]);
+            }
+            lease(s, LeaseState::TakeoverVerify);
+            s.begin_takeover_import(SESSION, Some(&state(150, 3)), &ends(150))
+                .unwrap();
+            for n in 0..here {
+                s.import_session_record(SESSION, n + 1, &frame(STREAM, n * 50, &[b'a'; 50]))
+                    .unwrap();
+            }
+            match clear {
+                "unenroll" => s.clear_for_unenroll().unwrap(),
+                "wipe" => s.wipe_backup_plane().unwrap(),
+                _ => {
+                    let record = s.session_cloud_record(SESSION).unwrap();
+                    assert_eq!(record.confirmed, None, "{case}");
+                    assert_eq!(
+                        s.forget_missing_cloud_copy(&record).unwrap(),
+                        Some(0),
+                        "{case}"
+                    );
+                }
+            }
+            assert_eq!(s.session_confirmed_state(SESSION).unwrap(), None, "{case}");
+            let end = here * 50;
+            assert_eq!(
+                s.session_stream_offsets(SESSION)
+                    .unwrap()
+                    .get(STREAM)
+                    .copied(),
+                (end > 0).then_some(end),
+                "{case}"
+            );
+            assert_eq!(s.session_has_history(SESSION).unwrap(), end > 0, "{case}");
+            // The next record goes on right there, with the right SHA-256 state.
+            append(s, STREAM, &[b'a'; 50]);
+            let digest = s.session_stream_digest(SESSION, STREAM, end + 50).unwrap();
+            assert_eq!(
+                digest.expect("the record is indexed").digest,
+                running(&vec![b'a'; end as usize + 50]).finish(),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_clear_takes_no_end_below_a_floor_or_below_records_of_this_computer() {
+    let end_after = |s: &EngramStore| {
+        s.clear_for_unenroll().unwrap();
+        s.session_stream_offsets(SESSION).unwrap()[STREAM]
+    };
+    // Nothing arrived behind the floor that the cloud had signed.
+    let f = Fixture::new();
+    let s = &f.store;
+    let mut trimmed = state(150, 3);
+    trimmed.streams = vec![stream(STREAM, &[b'a'; 100], 150)];
+    mirror(s, &trimmed);
+    assert_eq!(end_after(s), 100);
+    append(s, STREAM, &[b'a'; 50]);
+    let digest = s.session_stream_digest(SESSION, STREAM, 150).unwrap();
+    assert_eq!(digest.unwrap().digest, running(&[b'a'; 150]).finish());
+
+    // An older version wrote two records without an index.
+    let f = Fixture::new();
+    let s = &f.store;
+    append(s, STREAM, &[b'a'; 50]);
+    append(s, STREAM, &[b'a'; 50]);
+    let sql = |s: &EngramStore, sql: &str| {
+        s.inner
+            .with_conn_fenced(|conn| conn.execute_batch(sql))
+            .unwrap();
+    };
+    sql(s, "DELETE FROM session_record_index");
+    mirror(s, &state(150, 3));
+    assert_eq!(end_after(s), 100);
+
+    // It has uploaded all three and keeps nothing that says so.
+    let f = Fixture::new();
+    let s = &f.store;
+    for _ in 0..3 {
+        append(s, STREAM, &[b'a'; 50]);
+    }
+    mirror(s, &state(150, 3));
+    s.put_writer_uploaded_through(SESSION, 3).unwrap();
+    sql(
+        s,
+        "DELETE FROM session_record_index; DELETE FROM session_wal_records;",
+    );
+    assert_eq!(end_after(s), 150);
+}
