@@ -2,6 +2,7 @@ pub(crate) mod cleanup;
 pub(crate) mod import;
 pub(crate) mod ops;
 pub(crate) mod tickets;
+pub(crate) mod unknown;
 
 #[cfg(test)]
 mod secrets_tests;

@@ -445,6 +445,28 @@ impl<R: Read> ArchiveReader<R> {
 }
 
 impl<R: Read + Seek> ArchiveReader<R> {
+    /// Check without a key that whole objects follow the header up to the end
+    /// of the file. A copy that was cut off or is still being written fails.
+    /// What the objects hold is authenticated only by [`Self::open`].
+    pub fn check_lengths(mut self) -> Result<(), OpenError> {
+        let damaged = |_: io::Error| OpenError::Damaged;
+        let mut next = self.reader.stream_position().map_err(damaged)?;
+        let eof = self.reader.seek(SeekFrom::End(0)).map_err(damaged)?;
+        loop {
+            self.reader.seek(SeekFrom::Start(next)).map_err(damaged)?;
+            let wire_length = read_length(&mut self.reader)?;
+            plain_length(wire_length)?;
+            next = next
+                .checked_add(LENGTH_LEN)
+                .and_then(|offset| offset.checked_add(wire_length))
+                .filter(|&next| next <= eof)
+                .ok_or(OpenError::Damaged)?;
+            if next == eof {
+                return Ok(());
+            }
+        }
+    }
+
     /// Check credential availability, account and epoch, then authenticate the
     /// wrapped key and manifest. This reads no stream lengths or frames.
     pub fn open(mut self, credentials: OpenKey<'_>) -> Result<OpenedArchive<R>, OpenError> {

@@ -308,6 +308,22 @@ pub(crate) fn insert_archive_job(
     Ok(())
 }
 
+/// Insert the record of a file that no cut of this store wrote.
+fn insert_archive_record(conn: &Connection, record: &ArchiveRecord) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO session_archive_records (archive_id,size,sha256,created_at,protection)
+         VALUES (?1,?2,?3,?4,?5)",
+        params![
+            record.archive_id,
+            sql_u64(record.size)?,
+            record.sha256,
+            sql_u64(record.created_at)?,
+            record.protection
+        ],
+    )?;
+    Ok(())
+}
+
 /// Read a source job by its cut ID within an existing transaction.
 pub(crate) fn archive_job(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<Option<ArchiveJob>> {
     conn.query_row(
@@ -603,12 +619,7 @@ impl EngramStore {
                  WHERE upload_id=?1 AND state='publishing' AND archive_id=?2 AND sha256=?3 AND size=?4",
                 params![upload_id, record.archive_id, record.sha256, sql_u64(record.size)?],
             )?)?;
-            conn.execute(
-                "INSERT INTO session_archive_records (archive_id,size,sha256,created_at,protection)
-                 VALUES (?1,?2,?3,?4,?5)",
-                params![record.archive_id, sql_u64(record.size)?, record.sha256, sql_u64(record.created_at)?, record.protection],
-            )?;
-            Ok(())
+            insert_archive_record(conn, record)
         })
     }
 
@@ -627,6 +638,19 @@ impl EngramStore {
                 params![upload_id, record.archive_id, record.sha256, sql_u64(record.size)?],
             )?)?;
             Ok(())
+        })
+    }
+
+    /// Record a published file that this store doesn't know. Returns `false` if
+    /// its ID has an owner by now. The caller holds the archive ID lock since
+    /// before it read the file.
+    pub fn add_archive_record(&self, record: &ArchiveRecord) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if archive_id_owner(conn, record.archive_id)?.is_some() {
+                return Ok(false);
+            }
+            insert_archive_record(conn, record)?;
+            Ok(true)
         })
     }
 

@@ -907,6 +907,63 @@ fn restart_keeps_an_archive_that_the_store_does_not_know() {
     assert!(!given_up.exists());
 }
 
+/// The database is lost, and the program starts with an empty one. A copy under
+/// the name of another archive and one that was cut off are not listed.
+#[tokio::test]
+async fn archives_that_the_store_does_not_know_are_in_the_list_again() {
+    let _kdf_slot = test_support::kdf();
+    let (dir, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let item = super::super::tests::append(store, "reserved:prefrontal", BYTES);
+    for (id, items) in [(ID, &[item][..]), (OTHER, &[][..])] {
+        let ticket = issue(&state, Purpose::Archive);
+        call(&state, "cut.seal", &request(id, items, Some(&ticket))).unwrap();
+        run_once(&state, &dir, id, File::sync_all, |_| {});
+    }
+    let written = store.archive_record(ID).unwrap().unwrap();
+    drop(state);
+    let path = Paths::new(&dir.0, ID).published;
+    let bytes = fs::read(&path).unwrap();
+    let renamed = Paths::new(&dir.0, [0x75; 16]).published;
+    fs::write(&renamed, &bytes).unwrap();
+    let cut_off = Paths::new(&dir.0, OTHER).published;
+    let rest = fs::read(&cut_off).unwrap();
+    fs::write(&cut_off, &rest[..rest.len() - 1]).unwrap();
+    for name in ["store.db", "store.db-wal", "store.db-shm"] {
+        cleanup::unlink(&dir.0.join(name)).unwrap();
+    }
+
+    let (_, state) = test_support::ceremony_test_state_at(dir.0.clone());
+    let state = Arc::new(state);
+    let store = state.store.as_ref().unwrap();
+    recover_startup(&state, store, &dir.0).unwrap();
+    // Reading the files doesn't hold up the start.
+    assert!(store.archive_records().unwrap().is_empty());
+    let worker = {
+        let (state, path) = (Arc::clone(&state), dir.0.clone());
+        tokio::spawn(async move { run(&state, &path).await })
+    };
+    tokio::time::timeout(super::super::Duration::from_secs(20), async {
+        while store.archive_records().unwrap().is_empty() {
+            tokio::time::sleep(super::super::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    worker.abort();
+    // By now every file has been looked at, also those the worker didn't reach.
+    add_unknown_archives(&state, &Arc::new(dir.0.clone())).await;
+
+    assert_eq!(store.archive_records().unwrap(), [written]);
+    let list = crate::archive::ops::list(&state).unwrap();
+    assert_eq!(list["archives"][0]["archiveId"], json!(crate::hex16(&ID)));
+    assert_eq!(list["archives"][0]["reason"], "password");
+    assert!(store.archive_available_for_restore(ID).unwrap());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(renamed.exists());
+    assert!(cut_off.exists());
+}
+
 #[test]
 fn restart_reads_stream_frames_again_before_recording_an_account_publication() {
     let _kdf_slot = test_support::kdf();

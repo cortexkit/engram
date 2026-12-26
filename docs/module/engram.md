@@ -128,7 +128,7 @@ When a restore replaces files, it keeps the originals for at least seven days un
 
 ### Fonso archive files
 
-The Alfonso desktop app lists your Fonso archive files. It can also copy, import and delete them. Each file shows whether this computer can open it. A file you have restored before is marked, and you can still restore it again.
+The Alfonso desktop app lists your Fonso archive files. It can also copy, import and delete them. Each file shows whether this computer can open it. A file you have restored before is marked, and you can still restore it again. If the local database was replaced, the files in the `archives` folder appear in the list again soon after the next start.
 
 Archive files are not part of the cloud backup. To keep one safe from losing this computer, save a copy somewhere else.
 

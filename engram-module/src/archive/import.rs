@@ -429,7 +429,7 @@ fn matching_file(path: &Path, size: u64, sha256: [u8; 32]) -> io::Result<Option<
     Ok(Some(file))
 }
 
-fn read_record(
+pub(super) fn read_record(
     file: File,
     size: u64,
     sha256: [u8; 32],

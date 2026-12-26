@@ -1624,7 +1624,11 @@ In `archive.list`, the envelope's `protection` is the kind this computer
 would write (`account_keys` or `password`; after a purge `password`, although
 older account-key files still open here). Rows are ordered by `createdAt`
 (Unix milliseconds) descending and then by `archiveId` ascending. Only a
-published archive has a row. A readable account-key row has `locked: false`
+published archive has a row. A file in the archive folder that the local
+database doesn't know, because it was copied there or the database was replaced
+or put back, gets its row soon after the next start. It gets none if it can't be
+read, was cut off or isn't named after its own archive ID, but it stays in the
+folder. A readable account-key row has `locked: false`
 and `label`; a locked row has no label and a `reason` of `password`,
 `protection_unavailable`, `account` or `damaged`. Missing files and size
 mismatches list as `damaged`. Listing checks the header and, for an unlocked
