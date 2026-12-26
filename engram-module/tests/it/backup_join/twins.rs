@@ -266,13 +266,25 @@ async fn two_computers(url: &str, jwt: &str) {
     // copy's own entry, which the person is asked about next, can't upload it.
     let waiting = copy.call("backup.run", json!({"stageOnly":true})).await;
     assert_eq!(waiting["published"], false, "{waiting}");
+    let staged_at_ms: i64 = rusqlite::Connection::open_with_flags(
+        data(&copy.daemon.home).join("store.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .query_row(
+        "SELECT created_at * 1000 FROM generations WHERE device_seq = ?1",
+        [waiting["generation"].as_i64().unwrap()],
+        |row| row.get(0),
+    )
+    .unwrap();
     let before = copy.setup();
 
     // The person says no.
     let declined = copy.call(JOIN, json!({"requestKey":"no"})).await;
     assert_eq!(
         declined["setup"],
-        json!({"state":"copied", "reason":"declined", "requestKey":"no"})
+        json!({"state":"copied", "reason":"declined", "requestKey":"no",
+            "waitingBackups":{"count":1,"newestAtMs":staged_at_ms}})
     );
     assert_eq!(copy.setup(), before);
     let asked = support::prompt_events(&copy.daemon.home.join("operator.events"));
