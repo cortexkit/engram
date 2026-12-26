@@ -403,6 +403,12 @@ pub trait AccountRows {
     fn registers(&self) -> R<Registers>;
     fn control_head(&self) -> R<[u8; 32]>;
     fn roster(&self) -> R<RosterState>;
+    /// Whether the roster lists this device now. Storage answers it with a
+    /// keyed lookup, because nearly every request asks and the roster grows
+    /// with the account's computers.
+    fn device_enrolled(&self, device: &Pseudonym) -> R<bool> {
+        Ok(self.roster()?.devices.contains(device))
+    }
     fn session_reseed_unacked(&self) -> R<bool>;
     /// The devices that must still confirm the latest reseed, sorted.
     fn reseed_pending(&self) -> R<Vec<Pseudonym>>;

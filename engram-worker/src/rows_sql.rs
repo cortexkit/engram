@@ -2514,6 +2514,17 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         })
     }
 
+    fn device_enrolled(&self, device: &Pseudonym) -> R<bool> {
+        let rows = self
+            .counting
+            .query_typed::<V2RosterSqlRow>(
+                "SELECT device FROM v2_roster WHERE device=?",
+                &[SqlParam::Blob(device.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(rows.first().is_some_and(|row| row.device == device))
+    }
+
     fn wrapper(&self, locator: &[u8; 32]) -> R<Option<WrapperRow>> {
         let rows = self
             .counting

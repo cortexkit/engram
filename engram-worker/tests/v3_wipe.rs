@@ -239,8 +239,8 @@ fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
     // before a purge and re-creation cannot write into the new account). The
     // membership check runs on reads as well as writes, so a request using a
     // removed device's unexpired token is refused before it can read account
-    // data; the check itself reads the roster, one row per enrolled device,
-    // and those rows are part of the count. Then come the
+    // data; the check itself looks up the device's one roster row, which is
+    // part of the count. Then come the
     // state registers, roster, control head and pending reseed acknowledgments.
     // The RecoveryRenew compatibility check adds two reads: the device's
     // v2_roster row and its v2_roster_keys binding. It has not reported a

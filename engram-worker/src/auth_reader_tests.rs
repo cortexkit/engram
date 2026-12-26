@@ -293,6 +293,10 @@ fn reporting_mint_leaves_legacy_roster_and_nonce_row_shapes_readable() {
     assert_eq!(bindings[0].device, DEVICE);
     assert_eq!(bindings[0].pubkey, key.verifying_key().to_bytes());
     assert_eq!(rows.roster().unwrap().devices, [DEVICE]);
+    let before = rows.counting().counters().snapshot().rows_read;
+    assert!(rows.device_enrolled(&DEVICE).unwrap());
+    assert_eq!(rows.counting().counters().snapshot().rows_read, before + 1);
+    assert!(!rows.device_enrolled(&[9; 16]).unwrap());
     let nonces = rows
         .counting()
         .query_typed::<LegacyNonce>("SELECT * FROM v2_nonces", &[])

@@ -37,12 +37,7 @@ impl DeleteBlocker {
 /// transaction decides, so a computer that is on the roster when the signed
 /// act lands is protected whatever the signer saw before.
 fn on_roster<B: SqlBackend>(rows: &SqlRows<B>, device: Id) -> R<bool> {
-    Ok(!query::<_, serde::de::IgnoredAny>(
-        rows,
-        "SELECT 1 FROM v2_roster WHERE device=? LIMIT 1",
-        &[blob(device)],
-    )?
-    .is_empty())
+    rows.device_enrolled(&device)
 }
 
 /// An incomplete source scan cannot establish that a generation is unused.

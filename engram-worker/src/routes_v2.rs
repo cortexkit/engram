@@ -137,7 +137,7 @@ pub(super) fn verified_roster(rows: &impl rows_sql::AccountRows) -> rows_sql::R<
 }
 
 fn require_enrolled(rows: &impl rows_sql::AccountRows, device: &[u8; 16]) -> rows_sql::R<()> {
-    if rows.roster()?.devices.contains(device) {
+    if rows.device_enrolled(device)? {
         Ok(())
     } else {
         Err(rows_sql::RowsError::Conflict("device_not_enrolled".into()))

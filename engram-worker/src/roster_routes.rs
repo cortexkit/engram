@@ -47,12 +47,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let Some(caller) = caller else {
         return Some(typed_error(403, "device_token_required"));
     };
-    let roster = match rows.roster() {
-        Ok(roster) => roster,
+    match rows.device_enrolled(&caller) {
+        Ok(true) => {}
+        Ok(false) => return Some(typed_error(403, "device_not_enrolled")),
         Err(error) => return Some(crate::internal_error("roster", &error)),
-    };
-    if !roster.devices.contains(&caller) {
-        return Some(typed_error(403, "device_not_enrolled"));
     }
     let request = match req.json::<RosterRequest>().await {
         Ok(request) => request,

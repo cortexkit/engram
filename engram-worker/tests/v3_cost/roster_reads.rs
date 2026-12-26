@@ -12,9 +12,10 @@ fn chain_rows_read(acct: &Acct, credential: V2Credential) -> u64 {
 
 /// The account sign-in carries no device, so the same chain read under it and
 /// under a worker token differs only by the membership check. That check
-/// reads the roster, one row per enrolled device.
+/// looks up the calling device, so it costs one row however many computers
+/// the account has.
 #[test]
-fn v3_cost_device_reads_pay_one_row_per_roster_device_for_membership() {
+fn v3_cost_device_reads_pay_one_row_for_membership_at_any_roster_size() {
     let harness =
         WorkerHarness::start(runtime_or_skip().expect("roster SQL requires workerd"), &[]).unwrap();
     let acct = open(&harness, [0x7c; 16], [0x7d; 32]);
@@ -59,8 +60,8 @@ fn v3_cost_device_reads_pay_one_row_per_roster_device_for_membership() {
         );
         assert_eq!(
             device - account,
-            devices,
-            "a device read adds one roster row per enrolled device"
+            1,
+            "the membership check reads only the calling device's roster row"
         );
     }
 }
