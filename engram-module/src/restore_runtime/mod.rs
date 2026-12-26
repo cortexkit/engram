@@ -859,6 +859,9 @@ impl EngramState {
         // The overwrite gate uses the verified preparation, including the
         // assembled file digest that is not available in a PageDb preview.
         let mut plan = Vec::new();
+        // Where each entry's changes are in the plan, so that installing an
+        // entry doesn't search the changes of all the others.
+        let mut entry_plans = Vec::with_capacity(entries.len());
         let mut damaged = std::collections::BTreeMap::new();
         for entry in &entries {
             let preparation = journal
@@ -871,10 +874,12 @@ impl EngramState {
                         format!("{}: missing verified preparation", entry.entry_id),
                     )
                 })?;
+            let start = plan.len();
             plan.extend(
                 run.plan_prepared_entry(&entry.entry_id, preparation)
                     .map_err(restore_plan_error)?,
             );
+            entry_plans.push(start..plan.len());
             let found = damaged::found(&entry.entry_id, preparation, &labels, true);
             if !found.is_empty() {
                 damaged.insert(entry.entry_id.clone(), found);
@@ -951,7 +956,7 @@ impl EngramState {
         let mut cleanup_pending = Vec::new();
         let mut retained_unconsented_data = Vec::new();
         let mut kept_copies = std::collections::BTreeMap::new();
-        for entry in &entries {
+        for (entry, entry_plan) in entries.iter().zip(entry_plans) {
             if let Some(job) = job {
                 job.restore_boundary()?;
             }
@@ -968,7 +973,7 @@ impl EngramState {
             let outcome = run
                 .install_entry_with_cleanup_handoff(
                     &entry.entry_id,
-                    &plan,
+                    &plan[entry_plan],
                     &mut journal,
                     || {
                         work_cleanup.disarm();

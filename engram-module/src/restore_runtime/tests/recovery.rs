@@ -66,6 +66,60 @@ fn live_entry_id_shapes_complete_an_ordinary_multi_entry_restore() {
     let _ = std::fs::remove_dir_all(target_root);
 }
 
+/// Each entry is installed against its own part of the plan. With another
+/// entry's part, its replaced and deleted files would look like files that
+/// appeared after the user agreed, and the restore would refuse or keep them.
+#[test]
+fn overwriting_several_entries_checks_each_against_its_own_plan() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    let entries = [("many/a", 0x11), ("many/b", 0x22), ("many/c", 0x33)];
+    let declarations =
+        entries.map(|(entry_id, byte)| (entry_id, entry_id.split_once('/').unwrap().1, byte));
+    write_fleet_module_entries(&data_home, "many", &declarations);
+    state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let generation = state
+        .store
+        .as_ref()
+        .unwrap()
+        .unpublished_generation(None)
+        .unwrap()
+        .unwrap();
+    let target_root = short_test_dir("own-plan");
+    let live = |entry_id: &str| {
+        target_root.join(engram_core::restore::restore_entry_key(entry_id).unwrap())
+    };
+    // Entries with one, two and three changes, so that a shifted part of the
+    // plan can't fit another entry.
+    for (extra, (entry_id, _)) in entries.iter().enumerate() {
+        std::fs::create_dir_all(live(entry_id)).unwrap();
+        std::fs::write(live(entry_id).join("data.bin"), entry_id.as_bytes()).unwrap();
+        for n in 0..extra {
+            std::fs::write(live(entry_id).join(format!("extra{n}")), b"live only").unwrap();
+        }
+    }
+
+    let result = state
+        .restore_run(&json!({
+            "generation": generation.device_seq,
+            "targetRoot": target_root,
+            "overwrite": true,
+            "keepBackup": false,
+            "captureOnly": true,
+        }))
+        .unwrap();
+
+    assert_eq!(result["retainedUnconsentedData"], json!([]));
+    for (entry_id, byte) in entries {
+        assert_single_file(&live(entry_id), "data.bin", &vec![byte; 96_000]);
+    }
+    drop(state);
+    let _ = std::fs::remove_dir_all(data_home);
+    let _ = std::fs::remove_dir_all(target_root);
+}
+
 // Windows-only: MAX_PATH applies to Win32 calls made without the \\?\
 // prefix; Unix path limits are far beyond this depth.
 #[cfg(windows)]
