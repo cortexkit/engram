@@ -68,7 +68,8 @@ pub(crate) struct MapObjectReader<'a> {
     pub(crate) cloud_factory: &'a dyn Fn() -> Option<cloud::CloudTarget>,
     pub(crate) cloud: std::cell::OnceCell<Option<cloud::CloudTarget>>,
     pub(crate) used_cloud: std::cell::Cell<bool>,
-    /// Whether a read failed only because the cloud gave no verdict.
+    /// Whether a read failed only because the cloud gave no verdict or couldn't be
+    /// asked.
     pub(crate) outage: std::cell::Cell<bool>,
 }
 
@@ -81,6 +82,9 @@ impl MapObjectReader<'_> {
     pub(crate) fn uploaded(&self, object_id: &[u8; 16], what: &str) -> Result<Vec<u8>, String> {
         let name = hex16(object_id);
         let Some(cloud) = self.cloud.get_or_init(|| (self.cloud_factory)()) else {
+            // That says nothing about the object. A computer that uses the cloud can
+            // be without a target for a while.
+            self.outage.set(true);
             return Err(format!(
                 "{what} {name} is not in local staging and no cloud target is configured"
             ));

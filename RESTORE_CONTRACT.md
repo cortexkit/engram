@@ -230,7 +230,9 @@ A database and its log that are restored as single files are installed one right
 the other, and only if neither has changed at the target since the restore was planned.
 The log is looked at again once the database is in place. If it has changed, or another
 log has appeared there, the database is put back, and the refusal says so. A single file
-is put back in the same way if a log appears beside it. Each file is still committed on
+is put back in the same way if a log appears beside it. The log stays. If a program made
+it for the restored database in that moment, it doesn't fit the one that is back, so close
+the program and move such a log away before the database is opened again. Each file is still committed on
 its own, so a short moment remains between the commit of the database and the swap of
 the log. With `keepBackup: false`, it is longer, because the original database is then
 read again before it is deleted. If the program writes to the log then, or this computer stops, the restored database lies
