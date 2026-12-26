@@ -260,6 +260,15 @@ async fn backup_join_keeps_a_sent_request_when_the_first_read_after_absence_fail
         let (_, _, saved) = journal(&state).unwrap().unwrap();
         assert_eq!(saved.request, attempt.request);
     }
+
+    let (_directory, state) = fixture();
+    let mut attempt = attempt();
+    attempt.started_ms -= 10 * DAY_MS;
+    attempt.request = Some("already-sent".into());
+    let ended = way_back_tests::step_after_restart(&state, &mut attempt)
+        .await
+        .unwrap();
+    assert_eq!(ended.reason, Some("timed_out"));
 }
 
 #[tokio::test]

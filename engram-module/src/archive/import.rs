@@ -544,7 +544,7 @@ pub(crate) fn recover(
         if let Some((id, kind)) =
             file.and_then(|(id, kind)| Some((wire_hex::decode::<16>(id)?, kind)))
         {
-            if !matches!(kind, "part" | "idle") {
+            if !matches!(kind, "part" | "idle" | "idle-writing") {
                 continue;
             }
             if !entry.file_type()?.is_file() {
@@ -553,7 +553,8 @@ pub(crate) fn recover(
             let lock = state.hub_cuts.archive_uploads.parts.for_id(id);
             let _guard = lock.lock().unwrap();
             let upload = store.archive_upload(id)?;
-            if upload.is_none()
+            if kind == "idle-writing"
+                || upload.is_none()
                 || kind == "idle"
                     && upload.is_some_and(|upload| upload.state != ArchiveUploadState::Open)
             {
@@ -669,10 +670,9 @@ fn expire_at(
         } else {
             bytes[..8].copy_from_slice(&last_activity.to_le_bytes());
             bytes[8..].copy_from_slice(&now.to_le_bytes());
-            let mut file = private_fs::create_file(&note)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            directory_barrier(&imports(data_dir))?;
+            let writing = note.with_extension("idle-writing");
+            cleanup::unlink(&writing)?;
+            engram_core::durability::replace(&writing, &note, |file| file.write_all(&bytes))?;
         }
     }
     Ok(())

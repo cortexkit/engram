@@ -186,12 +186,13 @@ impl Attempt {
     }
 
     fn reply_wait_expired(&self) -> bool {
-        // A yes can be collected for a day past the confirmation deadline;
-        // a finished answer then remains on the other computer for a week.
-        let retention = if self.request.is_some() {
-            crate::backup_join::RETENTION_MS
-        } else {
-            0
+        let retention = match (self.request.is_some(), self.confirm_by_ms) {
+            (false, _) => 0,
+            (true, Some(_)) => crate::backup_join::RETENTION_MS,
+            // We might have sent the request at the end of our first day.
+            // Allow time for its card and for the other computer to collect
+            // the approval before counting its week of keeping the answer.
+            (true, None) => 2 * DAY_MS + crate::backup_join::RETENTION_MS,
         };
         now_ms() >= self.ends_at_ms().saturating_add(retention)
     }
