@@ -2266,7 +2266,7 @@ fn idle_release_backing_off(store: &engram_store::EngramStore, id: [u8; 16], now
     read_fold_journal(store, id)
         .ok()
         .and_then(|journal| journal.idle_release_retry)
-        .is_some_and(|retry| now < retry.not_before_unix_ms)
+        .is_some_and(|retry| writer_wait_running(retry.not_before_unix_ms, now))
 }
 
 /// Replace the idle release backoff, writing the journal only if it changes.
@@ -2285,18 +2285,22 @@ fn update_idle_release_retry(
     write_fold_journal(store, session_ref, &journal)
 }
 
-fn writer_ready(store: &engram_store::EngramStore, id: [u8; 16], now: u64) -> Option<bool> {
+pub(super) fn writer_ready(
+    store: &engram_store::EngramStore,
+    id: [u8; 16],
+    now: u64,
+) -> Option<bool> {
     let journal = read_fold_journal(store, id).ok()?;
     if journal.history_unrepairable.is_some()
         || journal
             .writer_retry
-            .is_some_and(|retry| now < retry.not_before_unix_ms)
+            .is_some_and(|retry| writer_wait_running(retry.not_before_unix_ms, now))
         || (journal.replan_pending
             && store
                 .writer_schedule(id)
                 .ok()
                 .flatten()
-                .is_some_and(|(at, _)| now < at))
+                .is_some_and(|(at, _)| writer_wait_running(at, now)))
     {
         return None;
     }

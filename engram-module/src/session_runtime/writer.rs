@@ -1166,7 +1166,7 @@ impl EngramState {
         }
         if let Some((retry_at, _)) = store.writer_schedule(session_ref).map_err(store_error)? {
             let now = session_wall_now_ms();
-            if now < retry_at {
+            if writer_wait_running(retry_at, now) {
                 return Err((
                     "batch_floor".into(),
                     format!("retry in {}ms", retry_at - now),

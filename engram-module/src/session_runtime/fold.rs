@@ -82,7 +82,7 @@ impl WriterRetry {
         let failures = previous.map_or(0, |retry| retry.consecutive_failures);
         let delay = SESSION_WRITER_INTERVAL
             .saturating_mul(2u32.saturating_pow(failures.into()))
-            .min(std::time::Duration::from_secs(5 * 60));
+            .min(LONGEST_WRITER_WAIT);
         Self {
             not_before_unix_ms: now.saturating_add(delay.as_millis() as u64),
             force_fold,
@@ -106,13 +106,26 @@ pub(crate) fn request_session_flush(state: &EngramState, session: [u8; 16]) -> R
     Ok(())
 }
 
+/// The longest wait that the writer saves for a conversation, whether after a
+/// failure or because the cloud asked for one.
+const LONGEST_WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Whether a saved wait that ends at `until` is still running. A longer wait
+/// than there is means that the clock was put back, and waiting for the old time
+/// could take days.
+pub(crate) fn writer_wait_running(until: u64, now: u64) -> bool {
+    (1..=LONGEST_WRITER_WAIT.as_millis() as u64).contains(&until.saturating_sub(now))
+}
+
+/// A cycle that began in the future counts as over, for the same reason.
 pub(crate) fn session_flush_due(journal: &FoldRecoveryJournal, pending: bool, now: u64) -> bool {
     journal.flush_requested
         || journal.flush_backlog
         || (pending
             && journal
                 .cycle_started_unix_ms
-                .is_none_or(|last| now.saturating_sub(last) >= 5 * 60 * 1000))
+                .and_then(|last| now.checked_sub(last))
+                .is_none_or(|elapsed| elapsed >= 5 * 60 * 1000))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -714,7 +727,7 @@ pub(crate) fn recover_expired_fold_v3(
         ks,
         session,
         plan,
-        session_wall_now_ms().saturating_add(5 * 60 * 1000),
+        session_wall_now_ms().saturating_add(LONGEST_WRITER_WAIT.as_millis() as u64),
     )?;
     Ok(true)
 }

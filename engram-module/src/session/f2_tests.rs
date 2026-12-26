@@ -44,6 +44,8 @@ mod session_v3_f2 {
         assert!(!session_flush_due(&journal, true, 300_999));
         assert!(session_flush_due(&journal, true, 301_000));
         assert!(!session_flush_due(&journal, false, 301_000));
+        // The clock was put back after the cycle began.
+        assert!(session_flush_due(&journal, true, 500));
         journal.flush_backlog = true;
         assert!(session_flush_due(&journal, true, 1_001));
         journal.flush_backlog = false;
