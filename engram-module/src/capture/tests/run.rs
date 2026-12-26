@@ -238,16 +238,40 @@ fn malformed_descriptor_in_two_module_fleet_captures_the_valid_module() {
 /// that attempt has to put it on record.
 #[test]
 fn a_descriptor_that_breaks_before_the_recapture_is_recorded_once() {
+    let Some(modules) = modules_rejected_after_a_recapture([0xb6; 16], None) else {
+        return;
+    };
+    assert_eq!(modules, ["beta"]);
+}
+
+/// The same, but the first attempt met another rejected list already. The
+/// backup that comes out carries both modules forward, so both are named.
+#[test]
+fn a_recapture_names_the_modules_that_it_met_itself() {
+    let Some(modules) = modules_rejected_after_a_recapture([0xb7; 16], Some("gamma")) else {
+        return;
+    };
+    assert_eq!(modules, ["beta", "gamma"]);
+}
+
+/// The modules that are on record as rejected after a run that captured twice.
+/// The list of `broken_before` is broken for both attempts, and that of "beta"
+/// only for the second one. Returns None without a Worker runtime.
+fn modules_rejected_after_a_recapture(
+    account: [u8; 16],
+    broken_before: Option<&str>,
+) -> Option<Vec<String>> {
     let _kdf_slot = crate::test_support::kdf();
     let _serial = SESSION_FIX_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((_worker, home, state, mut params)) = fleet_worker_fixture([0xb6; 16]) else {
-        return;
-    };
+    let (_worker, home, state, mut params) = fleet_worker_fixture(account)?;
     register_test_roots(&state, vec![]);
     write_fleet_module(&home, "alpha", "alpha/state", 0x11);
     write_fleet_module(&home, "beta", "beta/state", 0x22);
+    if let Some(module) = broken_before {
+        write_fleet_module(&home, module, &format!("{module}/state"), 0x44);
+    }
     let first = state.backup_run_management(&params).unwrap();
     assert_eq!(first["published"], true, "{first}");
     let store = state.store.as_ref().unwrap();
@@ -257,6 +281,9 @@ fn a_descriptor_that_breaks_before_the_recapture_is_recorded_once() {
     // refuses that once, because the upload doesn't name where it comes from.
     write_fleet_module(&home, "alpha", "alpha/state", 0x33);
     params["testPublishWithoutSources"] = json!(true);
+    if let Some(module) = broken_before {
+        write_fleet_descriptor(&home, module, "{");
+    }
     let broken_home = home.clone();
     let mut broken = false;
     capture::run::capture_pass_test_hook::set(move |_, _, _| {
@@ -278,15 +305,15 @@ fn a_descriptor_that_breaks_before_the_recapture_is_recorded_once() {
     assert_eq!(rejection.count, 1);
     assert!(rejection.active());
     assert_eq!(rejection.rejected_generation, result["generation"].as_u64());
-    let modules: Vec<_> = rejection
+    let modules = rejection
         .modules
-        .iter()
-        .map(|module| module.module_id.as_str())
+        .into_iter()
+        .map(|module| module.module_id)
         .collect();
-    assert_eq!(modules, ["beta"]);
 
     drop(state);
     let _ = std::fs::remove_dir_all(home);
+    Some(modules)
 }
 
 #[cfg(unix)]

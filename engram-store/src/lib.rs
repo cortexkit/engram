@@ -3803,6 +3803,24 @@ impl EngramStore {
         &self,
         modules: &[(String, String)],
     ) -> Result<(), EngramStoreError> {
+        self.write_descriptor_rejection(modules, 1)
+    }
+
+    /// The same for a further attempt of a capture that is counted already. The
+    /// lists can have changed since, and the generation that comes out is about
+    /// the modules of the newest attempt.
+    pub fn update_descriptor_rejection(
+        &self,
+        modules: &[(String, String)],
+    ) -> Result<(), EngramStoreError> {
+        self.write_descriptor_rejection(modules, 0)
+    }
+
+    fn write_descriptor_rejection(
+        &self,
+        modules: &[(String, String)],
+        counted: i64,
+    ) -> Result<(), EngramStoreError> {
         if modules.is_empty() {
             return Err(EngramStoreError::InvalidData(
                 "descriptor rejection must name at least one module".into(),
@@ -3819,10 +3837,10 @@ impl EngramStore {
                      (id, rejection_count, last_rejected_at, rejected_generation)
                  VALUES (1, 1, unixepoch(), ?1)
                  ON CONFLICT(id) DO UPDATE SET
-                     rejection_count = descriptor_rejection_latch.rejection_count + 1,
+                     rejection_count = descriptor_rejection_latch.rejection_count + ?2,
                      last_rejected_at = excluded.last_rejected_at,
                      rejected_generation = excluded.rejected_generation",
-                params![rejected_generation],
+                params![rejected_generation, counted],
             )?;
             conn.execute("DELETE FROM descriptor_rejection_modules", [])?;
             let mut insert = conn.prepare(

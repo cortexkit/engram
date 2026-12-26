@@ -62,8 +62,8 @@ pub(crate) struct RunContext {
     /// Already captured again because the cloud no longer had, or no longer
     /// held for this upload, what the staged backup relied on. Once per run.
     recaptured_for_lost_objects: bool,
-    /// The rejected module lists of this run are on record, so a later attempt
-    /// must not count them again.
+    /// This run is on record as one with rejected module lists, so a later
+    /// attempt must not count it again.
     rejection_recorded: bool,
 }
 
@@ -572,31 +572,34 @@ impl EngramState {
                         }
                     }
                 }
-                if !invalid_descriptors.is_empty() && !run.rejection_recorded {
+                if !invalid_descriptors.is_empty() {
                     // Recorded before anything else can fail, so a capture that
                     // later stops for another reason still leaves the rejection
                     // on record. A generation produced below moves the record's
                     // position to itself; only a later capture with every
                     // descriptor valid resolves it. A run can capture more than
-                    // once, and a module's list can break between two attempts:
-                    // the first attempt that meets a rejection records it, and
-                    // `count` stays one per run.
-                    store
-                        .record_descriptor_rejection(&invalid_descriptors)
-                        .map_err(|error| {
-                            let details = invalid_descriptors
-                                .iter()
-                                .map(|(module_id, error)| format!("{module_id}: {error}"))
-                                .collect::<Vec<_>>()
-                                .join("; ");
-                            (
-                                "capture_failed".to_string(),
-                                format!(
-                                    "descriptors were rejected ({details}) and recording the \
-                                     rejection failed: {error}"
-                                ),
-                            )
-                        })?;
+                    // once, and the modules' lists can change between two
+                    // attempts: each attempt puts its own rejections on record,
+                    // and `count` stays one per run.
+                    let recorded = if run.rejection_recorded {
+                        store.update_descriptor_rejection(&invalid_descriptors)
+                    } else {
+                        store.record_descriptor_rejection(&invalid_descriptors)
+                    };
+                    recorded.map_err(|error| {
+                        let details = invalid_descriptors
+                            .iter()
+                            .map(|(module_id, error)| format!("{module_id}: {error}"))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        (
+                            "capture_failed".to_string(),
+                            format!(
+                                "descriptors were rejected ({details}) and recording the \
+                                 rejection failed: {error}"
+                            ),
+                        )
+                    })?;
                     run.rejection_recorded = true;
                 }
             }
