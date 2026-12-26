@@ -200,7 +200,7 @@ archive files of the old account still open here.
 | --- | --- |
 | `off` | Backup is off. While `setup` also has `checking: true`, Engram is still asking the account service whether the account has a backup already, so do not offer to turn one on. `checking` is left out once that is known, or when the service could not be asked. |
 | `needs_credit` | The account needs credit. |
-| `needs_account` | Sign in to CortexKit on the target computer. |
+| `needs_account` | Sign in to CortexKit on the target computer. This is also the state while that computer is still signed in with an account that was deleted: nothing but another sign-in helps then. |
 | `needs_recovery_key` | Create the target computer's Credential Vault recovery key. |
 | `waiting_for_person` | The vault is asking for confirmation. `confirmByMs` is when its question closes, in Unix milliseconds: two minutes after it was asked, or later if another question was open on this computer. |
 | `setting_up` | Checking the prerequisites, uploading, or resolving the outcome of an upload. |
