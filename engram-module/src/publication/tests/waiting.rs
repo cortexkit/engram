@@ -353,19 +353,6 @@ fn an_upload_that_ran_out_of_time_never_counts_as_a_stale_dedup_map() {
         f.write_module(200_001 + run as usize);
         let (code, _) = f.run(json!({ "workerUrl": proxy.url() })).unwrap_err();
         assert_eq!(code, engram_store::RESERVATION_ENDED_CODE, "run {run}");
-        let (_, detail, _, _) = f.state.health_report_with_summary();
-        let notice = "Keep this computer on and online longer";
-        assert_eq!(detail.contains(notice), run > 0, "{detail}");
-        if run == 1 {
-            let overview = f.state.backup_overview(&f.with(json!({}))).unwrap();
-            let sentence = overview["sentence"].as_str().unwrap();
-            assert!(
-                sentence.contains(notice)
-                    && (sentence.contains("The last upload sent 0")
-                        || sentence.contains("before any pieces were sent")),
-                "{sentence}"
-            );
-        }
     }
     let attempt = f.store().capture_attempt().unwrap().unwrap();
     assert_eq!(attempt.consecutive_failures, 0);
@@ -373,11 +360,47 @@ fn an_upload_that_ran_out_of_time_never_counts_as_a_stale_dedup_map() {
     proxy.set_fault(None);
     let reply = f.run(json!({ "workerUrl": proxy.url() })).unwrap();
     assert_eq!(reply["published"], true);
-    let (_, detail, _, _) = f.state.health_report_with_summary();
+}
+
+#[test]
+fn repeated_upload_lapses_report_progress_until_an_upload_finishes() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xd0) else { return };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    proxy.set_fault(Some(Box::new(|request| {
+        (request.method == "PUT").then_some(ProxyFault::ClaimExpired)
+    })));
+    let notice = "Keep this computer on and online longer";
+    let params = f.with(json!({"workerUrl":proxy.url()}));
+    for lapse in 1..=2 {
+        if lapse == 2 {
+            f.write_module(200_001);
+            assert_eq!(
+                f.run(json!({"captureOnly":true})).unwrap()["published"],
+                false
+            );
+        }
+        // Publish the prepared upload directly. The full backup call can
+        // recapture and lose a second reservation before returning.
+        let (code, _) = f.state.backup_publish(&params).unwrap_err();
+        assert_eq!(code, engram_store::RESERVATION_ENDED_CODE);
+        let (_, detail, _, _) = f.state.health_report_with_summary();
+        assert_eq!(detail.contains(notice), lapse == 2, "{detail}");
+    }
+    let overview = f.state.backup_overview(&f.with(json!({}))).unwrap();
+    let sentence = overview["sentence"].as_str().unwrap();
     assert!(
-        !detail.contains("Keep this computer on and online longer"),
-        "{detail}"
+        sentence.contains(notice) && sentence.contains("The last upload sent 0 of"),
+        "{sentence}"
     );
+
+    proxy.set_fault(None);
+    assert_eq!(
+        f.run(json!({"workerUrl":proxy.url()})).unwrap()["published"],
+        true
+    );
+    let (_, detail, _, _) = f.state.health_report_with_summary();
+    assert!(!detail.contains(notice), "{detail}");
 }
 
 #[test]
