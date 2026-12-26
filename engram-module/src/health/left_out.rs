@@ -6,6 +6,7 @@ use super::{
 };
 use crate::capture::set_aside::{PROJECTS_KEPT, PROJECTS_LOST};
 use crate::*;
+use engram_core::staging::{settings_without_a_copy, SettingsMissing};
 use engram_store::{GenerationCaptureSkip, GenerationCaptureSkipCause as Cause, GenerationRow};
 
 /// Omissions whose data was there to back up but could not be used.
@@ -26,6 +27,9 @@ pub(crate) struct LeftOut {
     folders_without_room: Vec<(String, String)>,
     files_without_disk_room: Vec<(String, String)>,
     folders_without_disk_room: Vec<(String, String)>,
+    /// Modules whose settings folder isn't in any backup. Health names them and
+    /// stays as it is: nothing is broken, but after a lost disk it is missing.
+    settings_without_a_copy: Vec<(String, SettingsMissing)>,
 }
 
 /// The name of a project's folder and the listed path in it, which is empty for
@@ -203,6 +207,11 @@ impl LeftOut {
             folders_without_room: skips_with_cause(skips, Cause::FolderOverBackupLimit),
             files_without_disk_room: skips_with_cause(skips, Cause::FilesOverDiskSpace),
             folders_without_disk_room: skips_with_cause(skips, Cause::FolderOverDiskSpace),
+            settings_without_a_copy: skips_with_cause(skips, Cause::NonPortablePathPruned)
+                .iter()
+                .filter_map(|(entry_id, report)| settings_without_a_copy(entry_id, report))
+                .map(|(module, why)| (module.to_owned(), why))
+                .collect(),
         }
     }
 
@@ -270,7 +279,42 @@ impl LeftOut {
             files,
             "Some files weren't backed up because of their names; the rest of the backup is fine.",
         ));
+        reasons.extend(self.settings_reason());
         reasons
+    }
+
+    fn settings_reason(&self) -> Option<HealthReason> {
+        let ((first, why), more) = self.settings_without_a_copy.split_first()?;
+        let first = module_name(first);
+        let detail = match more {
+            [] => {
+                let why = match why {
+                    SettingsMissing::ListRejected => "the module's backup list was rejected",
+                    SettingsMissing::KeptHere => "the module keeps it on this computer",
+                };
+                format!("The settings folder of {first} isn't in any backup: {why}")
+            }
+            [(second, _)] => format!(
+                "The settings folders of {first} and {} aren't in any backup",
+                module_name(second)
+            ),
+            more => format!(
+                "The settings folders of {first} and {} more modules aren't in any backup",
+                more.len()
+            ),
+        };
+        Some(HealthReason::operator(
+            detail,
+            "The settings folder of a module isn't in any backup.",
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn details(&self) -> Vec<String> {
+        self.reasons()
+            .into_iter()
+            .map(|reason| reason.detail)
+            .collect()
     }
 
     fn sources_reason(&self) -> Option<HealthReason> {
@@ -333,6 +377,51 @@ fn folders_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_folders_without_a_copy_share_one_sentence() {
+        let skip = |path: &str, rest: &str| GenerationCaptureSkip {
+            entry_id: "engram/settings".into(),
+            cause: Cause::NonPortablePathPruned,
+            reason: format!("path '{path}' {rest}"),
+            repo_limit: None,
+        };
+        let kept = "declared non-portable and not walked; no backup has a copy of it";
+        let vault = skip("/home/ada/.config/cortexkit/claustrum", kept);
+        let notes = skip("/home/ada/.config/cortexkit/notes", kept);
+        // Only a part of the folder, one with a copy, and somebody else's folder.
+        let quiet = [
+            skip("/home/ada/.config/cortexkit/aft/local", kept),
+            skip(
+                "/home/ada/.config/cortexkit/basal",
+                "declared non-portable and not walked",
+            ),
+            GenerationCaptureSkip {
+                entry_id: "notes/tree".into(),
+                ..notes.clone()
+            },
+        ];
+        assert_eq!(LeftOut::of(&quiet).details(), Vec::<String>::new());
+        for (skips, sentence) in [
+            (
+                vec![vault.clone()],
+                "The settings folder of Credential Vault isn't in any backup: the module keeps it \
+                 on this computer",
+            ),
+            (
+                vec![vault.clone(), notes.clone()],
+                "The settings folders of Credential Vault and notes aren't in any backup",
+            ),
+            (
+                vec![vault, notes.clone(), notes],
+                "The settings folders of Credential Vault and 2 more modules aren't in any backup",
+            ),
+        ] {
+            let left_out = LeftOut::of(&skips);
+            assert!(!left_out.degrades_health());
+            assert_eq!(left_out.details(), [sentence]);
+        }
+    }
 
     #[test]
     fn each_reason_reads_as_a_sentence_about_the_project() {

@@ -42,7 +42,9 @@ use filetree_walk::{
     filetree_source_root, is_engram_settings, non_regular_skip_reason, read_open_file,
     walk_files_pruning, FiletreeSource, SealRead,
 };
-pub use filetree_walk::{share_settings_exclusions, SettingsExclusions};
+pub use filetree_walk::{
+    settings_without_a_copy, share_settings_exclusions, SettingsExclusions, SettingsMissing,
+};
 #[cfg(test)]
 use filetree_walk::{walk_files, walk_files_with_handoff};
 pub use filled::{last_copy_fits, LastCopy};

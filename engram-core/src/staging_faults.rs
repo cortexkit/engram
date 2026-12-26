@@ -147,10 +147,13 @@ impl Journal {
                     .entry(entry_id.to_owned())
                     .or_default()
                     .extend(super::filetree_item_path(root, path, basename));
-                "not read, because the list of its module was rejected and may keep parts of it on \
-                 this computer; if an earlier backup has a copy, that one is kept"
+                format!(
+                    "not read, because {} and may keep parts of it on this computer; if an earlier \
+                     backup has a copy, that one is kept",
+                    super::filetree_walk::LIST_REJECTED
+                )
             } else {
-                "declared non-portable and not walked"
+                "declared non-portable and not walked".into()
             };
             self.record_skip(
                 entry_id.to_owned(),

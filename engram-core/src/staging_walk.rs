@@ -27,7 +27,11 @@ fn folded_components(path: &Path) -> Vec<OsString> {
         .collect()
 }
 
-const SETTINGS_ENTRY: &str = "engram/settings";
+/// How a report names a module's settings folder that wasn't read, because nobody
+/// knows what the module keeps on this computer.
+pub(super) const LIST_REJECTED: &str = "the list of its module was rejected";
+
+pub(super) const SETTINGS_ENTRY: &str = "engram/settings";
 /// The settings of all modules, inside the configuration folder.
 const SETTINGS_FOLDER: &str = "cortexkit";
 
@@ -83,6 +87,78 @@ impl SettingsExclusions {
             let path = folded_components(&Path::new(SETTINGS_FOLDER).join(&item.path));
             !excluded.iter().any(|excluded| path.starts_with(excluded))
         });
+    }
+}
+
+/// Ends the report of a module's settings folder that the backup doesn't have at
+/// all, not even in an earlier copy.
+const NO_COPY: &str = "; no backup has a copy of it";
+
+/// Why the settings folder of a module isn't in any backup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsMissing {
+    /// Its list was rejected, so nobody knows what it keeps on this computer.
+    ListRejected,
+    /// Its list keeps the whole folder on this computer.
+    KeptHere,
+}
+
+/// The name of a settings folder that `report` says wasn't walked, if that is all
+/// a module has there and not only a part of it.
+fn module_folder(report: &str) -> Option<&str> {
+    let (path, _) = report.strip_prefix("path '")?.rsplit_once("' ")?;
+    let path = Path::new(path);
+    let inside = path.parent()?.file_name()? == SETTINGS_FOLDER;
+    path.file_name()?.to_str().filter(|_| inside)
+}
+
+/// The module whose settings folder no backup has, from the report of a skip of
+/// `entry_id`. `None` for every other report, also of one that an earlier version
+/// wrote.
+pub fn settings_without_a_copy<'a>(
+    entry_id: &str,
+    report: &'a str,
+) -> Option<(&'a str, SettingsMissing)> {
+    if entry_id != SETTINGS_ENTRY {
+        return None;
+    }
+    let module = module_folder(report.strip_suffix(NO_COPY)?)?;
+    let why = if report.contains(LIST_REJECTED) {
+        SettingsMissing::ListRejected
+    } else {
+        SettingsMissing::KeptHere
+    };
+    Some((module, why))
+}
+
+impl super::Journal {
+    /// Say in the reports which modules' settings folders no backup has. This
+    /// comes after earlier copies were filled in. Without `knows_earlier`, that
+    /// one couldn't be read, so nothing is said about a folder that it may have.
+    pub fn report_settings_without_a_copy(&mut self, knows_earlier: bool) {
+        let Some(reports) = self.skip_reports.get_mut(SETTINGS_ENTRY) else {
+            return;
+        };
+        let items = self.entries.get(SETTINGS_ENTRY);
+        for (cause, report) in reports {
+            if *cause != super::CaptureSkipCause::NonPortablePathPruned
+                || report.ends_with(NO_COPY)
+                || (!knows_earlier && report.contains(LIST_REJECTED))
+            {
+                continue;
+            }
+            let Some(module) = module_folder(report) else {
+                continue;
+            };
+            let copied = items.into_iter().flatten().any(|item| {
+                item.path
+                    .strip_prefix(module)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            });
+            if !copied {
+                report.push_str(NO_COPY);
+            }
+        }
     }
 }
 

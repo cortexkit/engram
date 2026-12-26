@@ -232,6 +232,53 @@ fn the_settings_backup_leaves_out_what_a_module_keeps_on_this_computer() {
     fs::remove_dir_all(data_home).unwrap();
 }
 
+/// What health says about settings folders that no backup has.
+fn settings_without_a_copy(state: &EngramState) -> Option<String> {
+    let store = state.store.as_ref().unwrap();
+    let newest = store.generation(None).unwrap().unwrap();
+    let left_out = crate::health::LeftOut::of(newest.capture_skips.as_deref().unwrap());
+    assert!(!left_out.degrades_health(), "it says so without a warning");
+    left_out
+        .details()
+        .into_iter()
+        .find(|detail| detail.starts_with("The settings folder"))
+}
+
+/// Health names a module that keeps all of its settings here. Nobody would notice
+/// before this computer is lost.
+#[test]
+fn health_names_a_settings_folder_that_its_module_keeps_out_as_a_whole() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    startup::catalog::write_catalog(&data_home.join("engram")).unwrap();
+    let live = settings_with_a_local_part();
+    declare_local_settings(&data_home);
+    let params = json!({"captureOnly": true});
+    state.backup_run_management(&params).unwrap();
+    assert_eq!(
+        settings_without_a_copy(&state),
+        None,
+        "only a part is left out"
+    );
+
+    let catalog = data_home.join("example/engram-catalog.json");
+    let whole = fs::read_to_string(&catalog)
+        .unwrap()
+        .replace("cortexkit/example/local", "cortexkit/example");
+    fs::write(&catalog, whole).unwrap();
+    let capture = state.backup_run_management(&params).unwrap();
+    // The copy from the backup before goes, too.
+    assert_eq!(backed_up_settings(&state, &capture), ["example.jsonc"]);
+    assert_eq!(
+        settings_without_a_copy(&state).as_deref(),
+        Some("The settings folder of example isn't in any backup: the module keeps it on this computer")
+    );
+
+    fs::remove_dir_all(live).unwrap();
+    drop(state);
+    fs::remove_dir_all(data_home).unwrap();
+}
+
 /// The last backup is from before the module kept the file to this computer. Its copy
 /// stands in for what can't be read now, and must not bring that file back.
 #[cfg(unix)]
@@ -325,6 +372,18 @@ fn a_rejected_list_does_not_bring_local_settings_into_the_backup() {
         assert_eq!(omission["cause"], "non_portable_path_pruned");
         let reason = omission["reason"].as_str().unwrap();
         assert!(reason.contains("its module was rejected"), "{reason}");
+        let named = settings_without_a_copy(&state);
+        if has_earlier_copy {
+            assert_eq!(named, None);
+        } else {
+            assert_eq!(
+                named.as_deref(),
+                Some(
+                    "The settings folder of example isn't in any backup: the module's backup list \
+                     was rejected"
+                )
+            );
+        }
 
         fs::remove_dir_all(live).unwrap();
         drop(state);

@@ -71,27 +71,38 @@ pub(crate) fn keep_projects_without_a_list(
 }
 
 /// Fill in the earlier copies of single files that couldn't be read, but of none
-/// that a module keeps out of backups by now.
+/// that a module keeps out of backups by now. Then report which modules' settings
+/// folders no backup has.
 pub(crate) fn keep_unreadable_files(
     journal: &mut engram_core::staging::Journal,
     settings_exclusions: &SettingsExclusions,
     base: impl FnOnce(&[&str]) -> Result<Option<CarryBase>, (String, String)>,
 ) {
+    let known = fill_in_earlier_copies(journal, settings_exclusions, base);
+    journal.report_settings_without_a_copy(known);
+}
+
+/// `false` if the previous backup couldn't be read.
+fn fill_in_earlier_copies(
+    journal: &mut engram_core::staging::Journal,
+    settings_exclusions: &SettingsExclusions,
+    base: impl FnOnce(&[&str]) -> Result<Option<CarryBase>, (String, String)>,
+) -> bool {
     use engram_core::staging::CaptureSkipCause::FileUnreadable;
     let entries: Vec<String> = journal.unreadable_items.keys().cloned().collect();
     if entries.is_empty() {
-        return;
+        return true;
     }
     let base = match base(&entries.iter().map(String::as_str).collect::<Vec<_>>()) {
         Ok(Some(base)) => base,
-        Ok(None) => return,
+        Ok(None) => return true,
         Err((_, reason)) => {
             tracing::warn!(
                 detail = %reason,
                 "files that could not be read are left out without an earlier copy, because the \
                 previous backup could not be read"
             );
-            return;
+            return false;
         }
     };
     for entry_id in entries {
@@ -113,6 +124,7 @@ pub(crate) fn keep_unreadable_files(
             reason.push_str("; earlier copies that exist are kept");
         }
     }
+    true
 }
 
 pub(crate) struct SetAside<'a> {
