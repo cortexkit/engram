@@ -548,7 +548,18 @@ pub(crate) fn verify_root_with_available_chain(
     verifier: Option<&ManifestVerifier>,
     ks: &keystore::Keystore,
 ) -> Result<engram_core::commit::AuthenticatedManifest, (String, String)> {
-    let verification = match verifier {
+    verify_root_with_available_chain_typed(object_id, plaintext, expected, verifier, ks)
+        .map_err(|error| manifest_root_verification_refusal(error, verifier.is_some()))
+}
+
+pub(crate) fn verify_root_with_available_chain_typed(
+    object_id: [u8; 16],
+    plaintext: &[u8],
+    expected: &engram_core::commit::CommitRef,
+    verifier: Option<&ManifestVerifier>,
+    ks: &keystore::Keystore,
+) -> Result<engram_core::commit::AuthenticatedManifest, engram_core::commit::ManifestResolveError> {
+    match verifier {
         Some(verifier) => verifier.verify_root_object(object_id, plaintext, expected, None),
         None => {
             let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
@@ -566,21 +577,22 @@ pub(crate) fn verify_root_with_available_chain(
                 &roster_keys,
             )
         }
-    };
-    match verification {
-        Err(engram_core::commit::ManifestResolveError::UnauthorizedSignature)
-            if verifier.is_none() =>
-        {
-            Err((
-                "authorization_unavailable_offline".into(),
-                "manifest signer is not in the current roster; connect to the cloud to verify its historical authorization".into(),
-            ))
-        }
-        Err(error) => Err((
+    }
+}
+
+pub(crate) fn manifest_root_verification_refusal(
+    error: engram_core::commit::ManifestResolveError,
+    has_verifier: bool,
+) -> (String, String) {
+    match error {
+        engram_core::commit::ManifestResolveError::UnauthorizedSignature if !has_verifier => (
+            "authorization_unavailable_offline".into(),
+            "manifest signer is not in the current roster; connect to the cloud to verify its historical authorization".into(),
+        ),
+        error => (
             "object_corrupt".into(),
             format!("manifest resolver: {error}"),
-        )),
-        Ok(authenticated) => Ok(authenticated),
+        ),
     }
 }
 

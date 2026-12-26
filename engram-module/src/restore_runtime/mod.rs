@@ -1,5 +1,7 @@
 pub(crate) mod damaged;
 pub(crate) mod database_names;
+#[cfg(test)]
+mod handoff_source;
 pub(crate) mod identity;
 pub(crate) mod job_plan;
 pub(crate) mod journal;
@@ -615,14 +617,7 @@ impl EngramState {
                         chain.check(device, rank, oid)?;
                     }
                     let (row, oid) = row.zip(oid).ok_or_else(missing)?;
-                    let hash = row
-                        .get("commit_hash")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(hex_to_32)
-                        .ok_or((
-                            "cloud_unreachable".to_string(),
-                            "generation commit_hash is malformed".to_string(),
-                        ))?;
+                    let hash = crate::generation_deletions::generation_commit_hash(&row)?;
                     (
                         oid,
                         hash,

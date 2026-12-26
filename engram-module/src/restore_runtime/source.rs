@@ -230,6 +230,27 @@ pub(crate) fn open_object_wire(
         .map_err(|_| engram_core::restore::RestoreError::ObjectCorrupt(object.object_id))
 }
 
+pub(super) enum ManifestRootReadError {
+    Unavailable((String, String)),
+    Invalid(&'static str),
+    KeyUnavailable,
+    Verification(ManifestResolveError),
+}
+
+impl ManifestRootReadError {
+    fn restore_refusal(self, has_verifier: bool) -> (String, String) {
+        match self {
+            Self::Unavailable(refusal) => refusal,
+            Self::Invalid(message) => ("object_corrupt".into(), message.into()),
+            Self::KeyUnavailable => (
+                "keystore_corrupt".into(),
+                "generation BMK is unavailable".into(),
+            ),
+            Self::Verification(error) => manifest_root_verification_refusal(error, has_verifier),
+        }
+    }
+}
+
 impl StagingSource {
     pub(crate) fn read_manifest_root(
         &self,
@@ -238,14 +259,26 @@ impl StagingSource {
         expected_key_epoch: Option<u32>,
         verifier: Option<&ManifestVerifier>,
     ) -> Result<(AuthenticatedManifest, u64), (String, String)> {
+        self.read_manifest_root_checked(object_id, commit_hash, expected_key_epoch, verifier)
+            .map_err(|error| error.restore_refusal(verifier.is_some()))
+    }
+
+    pub(super) fn read_manifest_root_checked(
+        &self,
+        object_id: [u8; 16],
+        commit_hash: [u8; 32],
+        expected_key_epoch: Option<u32>,
+        verifier: Option<&ManifestVerifier>,
+    ) -> Result<(AuthenticatedManifest, u64), ManifestRootReadError> {
         use engram_core::envelope::{self, Encoding, ObjectContext};
         let wire = read_manifest_wire_pinned(
             &self.staging_dir.join(hex16(&object_id)),
             self.cloud.as_ref(),
             &object_id,
             self.restore_pin.as_ref(),
-        )?;
-        let corrupt = |message: &str| ("object_corrupt".into(), message.into());
+        )
+        .map_err(ManifestRootReadError::Unavailable)?;
+        let corrupt = ManifestRootReadError::Invalid;
         let header = envelope::parse_header(&wire)
             .map_err(|_| corrupt("manifest envelope header is invalid"))?;
         if header.object_type != ObjectType::Manifest || header.encoding != Encoding::Zstd {
@@ -260,10 +293,9 @@ impl StagingSource {
             ));
         }
         let ks = &self.keystore;
-        let bmk = ks.bmk_ref_for_epoch(key_epoch).ok_or((
-            "keystore_corrupt".into(),
-            "generation BMK is unavailable".into(),
-        ))?;
+        let bmk = ks
+            .bmk_ref_for_epoch(key_epoch)
+            .ok_or(ManifestRootReadError::KeyUnavailable)?;
         let ctx = ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -281,7 +313,8 @@ impl StagingSource {
             encoding_id: ctx.encoding as u8,
         };
         let root =
-            verify_root_with_available_chain(object_id, &plaintext, &expected, verifier, ks)?;
+            verify_root_with_available_chain_typed(object_id, &plaintext, &expected, verifier, ks)
+                .map_err(ManifestRootReadError::Verification)?;
         Ok((root, wire.len() as u64))
     }
 

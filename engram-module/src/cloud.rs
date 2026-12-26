@@ -3159,7 +3159,7 @@ impl CloudTarget {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     mod device_auth;
@@ -4362,14 +4362,14 @@ mod tests {
     }
 
     /// One scripted answer of `scripted_server`.
-    pub(super) enum Step {
+    pub(crate) enum Step {
         Reply(u16, Vec<u8>),
         /// Read the whole request, then close without replying: the client
         /// cannot tell whether the request applied.
         Drop,
     }
 
-    pub(super) fn json_step(status: u16, body: serde_json::Value) -> Step {
+    pub(crate) fn json_step(status: u16, body: serde_json::Value) -> Step {
         Step::Reply(status, body.to_string().into_bytes())
     }
 
@@ -4431,14 +4431,14 @@ mod tests {
         );
     }
 
-    pub(super) type SeenRequest = (String, String, Vec<u8>);
+    pub(crate) type SeenRequest = (String, String, Vec<u8>);
 
     /// A server double that answers each connection with the next step and
     /// records every request it read as (method, path, body). It stops when the
     /// script is spent or no request arrives for two seconds, so a test can
     /// script one step more than it expects and still see a request the
     /// client should never have sent.
-    pub(super) fn scripted_server(
+    pub(crate) fn scripted_server(
         script: Vec<Step>,
     ) -> (CloudTarget, std::thread::JoinHandle<Vec<SeenRequest>>) {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -4482,7 +4482,7 @@ mod tests {
 
     /// Give the target a cached worker token, so device-token routes send it
     /// instead of trying to mint one from the double.
-    pub(super) fn with_cached_worker_token(target: &CloudTarget) {
+    pub(crate) fn with_cached_worker_token(target: &CloudTarget) {
         let credentials = MintCreds {
             device_seed: [1; 32].into(),
             account_id: [2; 16],

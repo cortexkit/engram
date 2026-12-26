@@ -125,6 +125,16 @@ pub(crate) fn generation_manifest_id(row: &serde_json::Value) -> Result<Id, Read
         ))
 }
 
+pub(crate) fn generation_commit_hash(row: &serde_json::Value) -> Result<[u8; 32], ReadError> {
+    row["commit_hash"]
+        .as_str()
+        .and_then(crate::hex_to_32)
+        .ok_or((
+            "cloud_unreachable".into(),
+            "generation commit_hash is malformed".into(),
+        ))
+}
+
 pub(crate) fn cloud_read_error(error: crate::cloud::CloudError) -> ReadError {
     match error {
         crate::cloud::CloudError::CertificateUnverified => crate::https::certificate_refusal(),
