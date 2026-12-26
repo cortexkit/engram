@@ -388,6 +388,7 @@ fn serve(
         }
         ("GET", "state") => json!({
             "calling_device_head": null,
+            "roster": roster.devices.values().map(crate::hex16).collect::<Vec<_>>(),
             "used_bytes": 0,
             "quota_bytes": 10_000_000,
             "recovery_renew_readers_pending": state.readers_pending.iter().map(crate::hex16).collect::<Vec<_>>(),

@@ -101,7 +101,9 @@ key when enrolling for cloud backup, seals a format-2 recovery copy, and returns
 no code. `localOnly:true` in development does not need an account token or
 cloud recovery copy. Older local-only enrollments keep working.
 
-A removed device cannot mint its own worker token. To erase that device's
+A removed device cannot mint its own worker token. `engram.purge` on it refuses
+with `device_not_enrolled` and records nothing, because the account and its
+backups go on without that device. To erase that device's
 local enrollment without purging the live account, call `engram.unenroll`
 with `confirmPhrase:"delete my local engram enrollment"`, a fresh
 `accountJwt`, and no `workerUrl`. Before
