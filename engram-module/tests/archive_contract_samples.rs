@@ -209,7 +209,7 @@ struct SampleDaemon {
 impl SampleDaemon {
     async fn start(worker_url: Option<&str>) -> Self {
         let temp_dir = support::unique_temp_dir("engram-desktop-samples");
-        fs::create_dir_all(&temp_dir).unwrap();
+        cortexkit_lease::create_private_dir(&temp_dir).unwrap();
         let connection_file = temp_dir.join("subc-conn.json");
         let config_home = temp_dir.join("config");
         if let Some(worker_url) = worker_url {
@@ -259,10 +259,15 @@ impl SampleDaemon {
         fs::write(&script, "approve\n".repeat(32)).unwrap();
         config.operator_script = Some(script);
         config.operator_events = Some(temp_dir.join("operator.events"));
-        let task = tokio::spawn(subc_daemon::bootstrap::run_with_config(config));
+        let mut task = tokio::spawn(subc_daemon::bootstrap::run_with_config(config));
         let deadline = Instant::now() + WAIT;
         while !connection_file.is_file() {
-            assert!(!task.is_finished(), "sample daemon exited during bootstrap");
+            if task.is_finished() {
+                panic!(
+                    "sample daemon exited during bootstrap: {:?}",
+                    (&mut task).await
+                );
+            }
             assert!(Instant::now() < deadline, "sample daemon did not start");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
