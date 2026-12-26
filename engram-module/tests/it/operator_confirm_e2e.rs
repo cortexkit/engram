@@ -396,7 +396,11 @@ async fn decline_preserves_state(method: &str, kind: Setup) {
     match method {
         "restore.run" => {
             assert!(text.contains("magic-context/store"));
-            assert!(shows_path(text, &params["targetRoot"]));
+            let target = &params["targetRoot"];
+            assert!(
+                shows_path(text, target),
+                "restore confirmation for {target}: {text}"
+            );
             assert!(text.contains("existing files are replaced or deleted, without a copy"));
         }
         "engram.retention_set" => {
