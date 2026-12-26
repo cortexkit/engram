@@ -217,6 +217,53 @@ fn peer_deletion_refuses_every_reader_even_after_retention_purged_the_row() {
     assert_eq!(cold.restore_run(&request).unwrap_err().0, "not_found");
 }
 
+/// A computer can sleep for longer than its hold on a backup lasts. The restore
+/// goes on afterwards if the cloud still has the backup, and only then.
+#[test]
+fn a_hold_that_ran_out_is_set_again_only_for_a_backup_that_is_still_there() {
+    let _kdf = test_support::kdf();
+    let (worker, path, state, capture) = test_support::upload_retry_fixture([0xD3; 16]).unwrap();
+    let _home = crate::session::TestDirectory(path.clone());
+    let newest = |content: u8| {
+        std::fs::write(
+            path.join("upload-source/tree/data.bin"),
+            vec![content; 96_000],
+        )
+        .unwrap();
+        let run = state.backup_run_management(&capture).unwrap();
+        assert_eq!(run["published"], true, "{run}");
+        let store = state.store.as_ref().unwrap();
+        store.newest_published_generation().unwrap().unwrap()
+    };
+    let (removed, kept) = (newest(0x33), newest(0x34));
+    let ks = state.enrollment().unwrap();
+    let target = cloud::CloudTarget::new(worker.base_url(), String::new(), None);
+    target.ensure_worker_token(&ks).unwrap();
+    let ends = crate::session_wall_now_ms() + 2_000;
+    let hold = |rank| {
+        cloud::CloudRestorePin::acquire_until(
+            target.clone(),
+            ks.account_id,
+            ks.device_pseudonym,
+            rank,
+            ends,
+        )
+        .unwrap()
+    };
+    let (on_removed, on_kept) = (hold(removed.device_seq), hold(kept.device_seq));
+    while crate::session_wall_now_ms() <= ends {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    on_kept.ensure_valid().unwrap();
+    peer_deletes_first_generation(&state, &worker, &removed);
+    let refused = on_removed.ensure_valid();
+    let Err(cloud::CloudError::Rejected(409, body)) = &refused else {
+        panic!("the backup is gone: {refused:?}");
+    };
+    assert!(body.contains("generation_not_restorable"), "{body}");
+}
+
 #[test]
 fn local_only_readers_keep_their_unknown_generation_errors() {
     let _kdf = test_support::kdf();

@@ -546,24 +546,53 @@ const RESTORE_PIN_TTL_MS: u64 = 60 * 60 * 1000;
 const PIN_RELEASE_ON_DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const RESTORE_PIN_RENEW_AFTER_MS: u64 = RESTORE_PIN_TTL_MS * 2 / 3;
 
-fn restore_pin_renew_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
-    last.is_none_or(|previous| {
-        now.saturating_duration_since(previous)
-            >= std::time::Duration::from_millis(RESTORE_PIN_RENEW_AFTER_MS)
+/// When a restore pin was last set or renewed, by both clocks. On macOS and
+/// Linux the monotonic one stands still while the computer sleeps, and the pin
+/// runs out in the cloud all the same. The wall clock can be set back.
+#[derive(Clone, Copy)]
+struct PinRenewal {
+    wall_ms: u64,
+    monotonic: std::time::Instant,
+}
+
+impl PinRenewal {
+    fn now() -> Self {
+        Self {
+            wall_ms: now_ms(),
+            monotonic: std::time::Instant::now(),
+        }
+    }
+}
+
+/// Whether to renew, which is as soon as one of the clocks says so.
+fn restore_pin_renew_due(last: Option<PinRenewal>, now: PinRenewal) -> bool {
+    last.is_none_or(|last| {
+        now.wall_ms.saturating_sub(last.wall_ms) >= RESTORE_PIN_RENEW_AFTER_MS
+            || now.monotonic.saturating_duration_since(last.monotonic)
+                >= std::time::Duration::from_millis(RESTORE_PIN_RENEW_AFTER_MS)
     })
 }
 
-/// RAII guard for a cloud restore's explicit object closure. A failed
-/// renewal is terminal: callers must stop before reading unpinned data.
+/// The cloud doesn't renew a pin that ran out, and forgets it after a while.
+fn restore_pin_ran_out(error: &CloudError) -> bool {
+    let CloudError::Rejected(status, body) = error else {
+        return false;
+    };
+    matches!(
+        (*status, typed_refusal_code(body).as_deref()),
+        (409, Some("pin_expired_renew_refused")) | (404, Some("pin"))
+    )
+}
+
+/// RAII guard for a cloud restore's explicit object closure. If the pin can't
+/// be kept or set again, callers must stop before reading unpinned data.
 #[derive(Clone)]
 pub struct CloudRestorePin {
     account_id: [u8; 16],
     device: [u8; 16],
     rank: u64,
     pin_id: [u8; 16],
-    /// Monotonic renewal bookkeeping; wall-clock rollback must not delay
-    /// renewal of an active restore pin.
-    last_renewed: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    last_renewed: std::sync::Arc<std::sync::Mutex<Option<PinRenewal>>>,
     released: std::sync::Arc<RestorePinRelease>,
 }
 
@@ -1474,9 +1503,30 @@ impl CloudRestorePin {
         device: [u8; 16],
         rank: u64,
     ) -> Result<Self, CloudError> {
+        let pin = Self::unset(target, account_id, device, rank);
+        pin.set(false)?;
+        Ok(pin)
+    }
+
+    /// A pin that ends at `expires_at`, as if the computer had slept since its
+    /// last renewal.
+    #[cfg(test)]
+    pub(crate) fn acquire_until(
+        target: CloudTarget,
+        account_id: [u8; 16],
+        device: [u8; 16],
+        rank: u64,
+        expires_at: u64,
+    ) -> Result<Self, CloudError> {
+        let pin = Self::unset(target.clone(), account_id, device, rank);
+        target.restore_pin_set(account_id, pin.pin_id, device, rank, expires_at)?;
+        Ok(pin)
+    }
+
+    fn unset(target: CloudTarget, account_id: [u8; 16], device: [u8; 16], rank: u64) -> Self {
         let mut pin_id = [0u8; 16];
         getrandom::getrandom(&mut pin_id).expect("OS CSPRNG");
-        let pin = Self {
+        Self {
             released: std::sync::Arc::new(RestorePinRelease {
                 target: Some(target),
                 account_id,
@@ -1488,9 +1538,7 @@ impl CloudRestorePin {
             rank,
             pin_id,
             last_renewed: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        };
-        pin.set(false)?;
-        Ok(pin)
+        }
     }
 
     pub fn ensure_valid(&self) -> Result<(), CloudError> {
@@ -1506,30 +1554,36 @@ impl CloudRestorePin {
 
     fn set(&self, renew: bool) -> Result<(), CloudError> {
         let mut last = self.last_renewed.lock().expect("restore pin mutex");
-        if renew && !restore_pin_renew_due(*last, std::time::Instant::now()) {
+        // Read before the request: its answer may take a while, and the pin
+        // ends counted from here.
+        let now = PinRenewal::now();
+        if renew && !restore_pin_renew_due(*last, now) {
             return Ok(());
         }
-        let expires_at = now_ms().saturating_add(RESTORE_PIN_TTL_MS);
-        if renew {
-            self.released
-                .target
-                .as_ref()
-                .expect("live restore pin target")
-                .restore_pin_renew(self.account_id, self.pin_id, expires_at)?;
-        } else {
-            self.released
-                .target
-                .as_ref()
-                .expect("live restore pin target")
-                .restore_pin_set(
-                    self.account_id,
-                    self.pin_id,
-                    self.device,
-                    self.rank,
-                    expires_at,
-                )?;
+        let expires_at = now.wall_ms.saturating_add(RESTORE_PIN_TTL_MS);
+        let target = self
+            .released
+            .target
+            .as_ref()
+            .expect("live restore pin target");
+        let renewed = renew
+            && match target.restore_pin_renew(self.account_id, self.pin_id, expires_at) {
+                Ok(()) => true,
+                // It ran out while the computer slept. The cloud sets it again
+                // only as long as it still has everything of this backup.
+                Err(error) if restore_pin_ran_out(&error) => false,
+                Err(error) => return Err(error),
+            };
+        if !renewed {
+            target.restore_pin_set(
+                self.account_id,
+                self.pin_id,
+                self.device,
+                self.rank,
+                expires_at,
+            )?;
         }
-        *last = Some(std::time::Instant::now());
+        *last = Some(now);
         Ok(())
     }
 }
@@ -3072,6 +3126,7 @@ mod tests {
 
     mod device_auth;
     mod publish_refusal;
+    mod restore_pin;
     mod upload_lanes;
 
     #[test]
@@ -4265,17 +4320,6 @@ mod tests {
         );
     }
 
-    use super::{restore_pin_renew_due, RESTORE_PIN_RENEW_AFTER_MS};
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn restore_renewal_is_due_after_monotonic_interval() {
-        let monotonic_now = Instant::now();
-        let last = monotonic_now - Duration::from_millis(RESTORE_PIN_RENEW_AFTER_MS + 1);
-        assert!(restore_pin_renew_due(Some(last), monotonic_now));
-        assert!(restore_pin_renew_due(None, monotonic_now));
-    }
-
     /// One scripted answer of `scripted_server`.
     pub(super) enum Step {
         Reply(u16, Vec<u8>),
@@ -5099,7 +5143,7 @@ mod paging_and_pin_tests {
             device: [2; 16],
             rank: 1,
             pin_id: [3; 16],
-            last_renewed: Arc::new(std::sync::Mutex::new(Some(std::time::Instant::now()))),
+            last_renewed: Arc::new(std::sync::Mutex::new(Some(PinRenewal::now()))),
             released: Arc::new(RestorePinRelease {
                 target: None,
                 account_id: [1; 16],
