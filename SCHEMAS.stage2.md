@@ -284,6 +284,9 @@ when the wait is over, and can be cancelled meanwhile. On success setup becomes
 `timed_out`, `cancelled`, `not_paired`, `interrupted`, `update_required`,
 `cloud_unavailable`, `vault_unavailable`, `old_keys_unreadable` (as in `failed`,
 and before the other computer is asked, except as said below) or `internal`.
+Once the request was sent, a failed read by itself does not return setup to
+`needs_approval`. Setup keeps checking for the other computer's answer while
+that answer can still be kept there.
 
 **A computer that fell out of the backup** joins in the same way, with a new
 device key. An attempt that ends without success returns to `removed` or
@@ -932,6 +935,11 @@ string, "pubOk": string, "term": u64, "tokenLastSeq": u64,
 "tokenLastHash": "<64 hex>"|null, "durableWatermark": u64|null,
 "ackThroughSeq": u64, "acquireId": "<32 hex>"|null }] }`.
 
+A conversation stopped by this version can report `writerError: {code, message}`.
+A different version gives a recorded stop another try. A failed cloud version
+read, a cloud version that's too old for the first copy, or full reservations
+leave the upload waiting to retry rather than recording a stop.
+
 ### `session.register`
 
 Request: `{ "sessionRef": "<32 hex>" }`
@@ -1156,6 +1164,10 @@ action result.
   `backing_up`, `behind` and `up_to_date` can come without a `sentence`; every
   other state has one, and so will states added later, so an app can show it
   for a state it does not know.
+  After two uploads in a row have to start over because they ran out of time,
+  `sentence` also asks the person to keep this computer on and online until
+  the backup finishes, and reports how far the last upload got when known.
+  This notice does not change `state` or `code`. A completed upload clears it.
   `recoveryKey` is `{set:true, id}` for a format-2 recovery copy, with its
   32-character lowercase hexadecimal id from the current copy's frame.
   Format 1 and local-only accounts report `{set:false, id:null}`. If the
@@ -1581,9 +1593,11 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   A successful job's `result` is the unchanged `restore.run` or
   `engram.export_generation` result. A failed job has `refusal: {code, detail}`
   instead. A restore recovered to completion after restart can report `done`
-  with `recovered:true` and no `result`. Jobs are account-scoped and kept for
-  at most 7 days and at most 20 jobs. A restart before install records
-  `interrupted_by_restart`; during restore install the journal determines the
+  with `recovered:true` and no `result`. Jobs are account-scoped and capped
+  at 20. Status is available for 7 days from the start; if an unfinished job
+  was already older than that at restart, its recovered status is available
+  for 7 days from recovery without changing `startedAt`. A restart before
+  install records `interrupted_by_restart`; during restore install the journal determines the
   final status, including the refusal code if recovery fails.
 - **`restore.cancel {jobId, requestKey}`** and **`export.cancel {jobId,
   requestKey}`** return the current status. Cancellation is cooperative at
@@ -1761,6 +1775,9 @@ and [archive refusals](SESSION_WRITER_CONTRACT.md#archive-management-refusals).
 | `archive.import_status` | `{uploadId}` | `{landed, size, state}` |
 | `archive.import_commit` | `{uploadId, sha256}` | `{archiveId}` |
 | `archive.delete` | `{archiveId}` | `{}` |
+
+An unfinished archive import is deleted only after two checks at least a day
+apart both find that it has been idle for at least a day.
 
 An archive ticket is a bearer secret (64 lowercase hex digits). It binds on
 its first admitted cut, expires after 15 minutes unused and is dropped when

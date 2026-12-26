@@ -416,6 +416,60 @@ fn a_recovered_computer_moves_the_copy_to_the_new_recovery_key_of_its_vault() {
 }
 
 #[test]
+fn scheduled_recovery_check_keeps_its_last_completion_and_checks_a_changed_key_early() {
+    use crate::backup_app::with_test_clock;
+
+    let (server, _, key) = format_two_cloud();
+    let fresh = Fresh::new();
+    fresh
+        .state
+        .recover(&key_request(&server.url, &key))
+        .unwrap();
+    let _device = serve_recovered(&fresh, &server);
+    let start = 1_800_000_000_000;
+    let check = |fresh: &Fresh, now| {
+        with_test_clock(now, || {
+            recovery_renewal::check_scheduled(&fresh.state, false)
+        })
+    };
+    assert_eq!(
+        check(&fresh, start).unwrap(),
+        recovery_renewal::Checked::Done
+    );
+    let fresh = fresh.restart();
+    let _device = serve_recovered(&fresh, &server);
+    let reads = || server.state.lock().unwrap().requests.len();
+    let before = reads();
+    let hour = 60 * 60 * 1000;
+    assert_eq!(
+        check(&fresh, start + hour).unwrap(),
+        recovery_renewal::Checked::NotDue
+    );
+    assert_eq!(
+        reads(),
+        before,
+        "an unchanged key needs no hourly cloud read"
+    );
+    assert!(recovery_seal::with_test_reply(b"{}", || check(&fresh, start + 2 * hour)).is_err());
+    let completed = fresh
+        .state
+        .enrollment()
+        .unwrap()
+        .persisted()
+        .unknown
+        .completed_recovery_check()
+        .unwrap();
+    assert_eq!(completed.at_ms, start, "a failed check is not a completion");
+    assert_eq!(
+        with_new_vault_key(|| check(&fresh, start + 2 * hour + 120_000)).unwrap(),
+        recovery_renewal::Checked::Done
+    );
+    assert!(reads() > before);
+    assert!(opened_by_new_key(&fresh));
+    fresh.cleanup();
+}
+
+#[test]
 fn a_recovered_computer_with_a_new_recovery_key_can_lock_out_the_lost_one() {
     let (server, source, key) = format_two_cloud();
     let fresh = Fresh::new();

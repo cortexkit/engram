@@ -28,6 +28,7 @@ pub(super) struct OverviewInputs {
     pub(super) now_ms: u64,
     pub(super) progress: Option<Value>,
     pub(super) health_problem: Option<Value>,
+    pub(super) upload_lapse_notice: Option<String>,
     pub(super) pause: Option<BackupPause>,
     /// Backups were paused while the running backup was already working. A
     /// backup that somebody starts during a pause isn't held by it.
@@ -106,6 +107,11 @@ impl OverviewInputs {
         } else if self.metered_hold {
             reply["code"] = json!("network_metered");
             reply["sentence"] = json!(super::METERED_SENTENCE);
+        }
+        if let Some(notice) = self.upload_lapse_notice {
+            reply["sentence"] = json!(reply["sentence"]
+                .as_str()
+                .map_or_else(|| notice.clone(), |sentence| format!("{sentence} {notice}"),));
         }
         if let Some(credit) = self.credit {
             reply["credit"] = json!(credit.status);
@@ -199,6 +205,14 @@ impl EngramState {
             run_paused,
             held_upload,
             health_problem: self.backup_health_problem_at(account, cloud_configured, now_ms, pause),
+            upload_lapse_notice: self
+                .health_cache
+                .read()
+                .ok()
+                .filter(|snap| {
+                    snap.account_id == Some(account) && cloud_configured && !snap.account_gone
+                })
+                .and_then(|snap| snap.upload_lapses.notice()),
             pause,
             credit: self.backup_usage_cache.credit.latest(account),
             metered_hold: cloud_configured
