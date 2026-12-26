@@ -14,7 +14,6 @@
 //! startup or Worker-build failure is a test failure; there is no simulated
 //! fallback. The pinned Wrangler resolves configuration and manages local R2;
 //! one direct Miniflare runtime serves requests without Wrangler's HTTP proxy.
-//! Set ENGRAM_RUNTIME_PROXY=1 only for transport comparisons with wrangler dev.
 //! All listeners bind to `127.0.0.1`, and every R2 management command includes
 //! `--local`, so the harness cannot address a deployed Worker or remote bucket.
 //!
@@ -210,7 +209,6 @@ impl<T> Drop for ScenarioGuard<'_, T> {
 /// test; since 4.130 the proxy retries a GET or HEAD that hit this, and any
 /// other failed request is answered with a 500 while the dev server keeps
 /// running (workers-sdk pull requests 15207 and 15252).
-/// `engram-worker/tests/proxy-idle-race.sh` reproduces it against any Wrangler.
 const WRANGLER_VERSION: &str = "4.151.3";
 const JWT_KID: &str = "engram-real-worker-e2e";
 const JWT_SEED: [u8; 32] = [0xA5; 32];
@@ -1149,7 +1147,7 @@ pub struct WorkerHarness {
     port: u16,
     jwks: Option<LocalJwks>,
     worker: Option<WorkerProcess>,
-    /// How many times this harness has started Wrangler; every start after
+    /// How many times this harness has started the runtime; every start after
     /// the first is a restart and is marked as one in the log.
     wrangler_starts: usize,
     spawn_log_start: u64,
@@ -1533,123 +1531,48 @@ impl WorkerHarness {
         } else {
             format!("RESTART (start #{})", self.wrangler_starts)
         };
-        let proxy_runtime = std::env::var_os("ENGRAM_RUNTIME_PROXY").is_some();
-        let runtime_name = if proxy_runtime {
-            "wrangler"
-        } else {
-            "direct Miniflare"
-        };
         evidence::record(
             &self.root,
             &format!(
-                "harness {kind}: starting {runtime_name} on port {} (Worker builds in this process: {builds})",
+                "harness {kind}: starting direct Miniflare on port {} (Worker builds in this process: {builds})",
                 self.port
             ),
         );
         let stderr = log
             .try_clone()
             .map_err(|error| format!("clone Wrangler log handle: {error}"))?;
-        // ENGRAM_RUNTIME_PROXY retains Wrangler's forwarding proxy for comparing
-        // idle-boundary and unread-body failures against the direct runtime.
-        // Normal tests address Miniflare's user runtime directly, so mutations
-        // cannot fail on a stale pooled socket in an extra forwarding hop.
-        let mut command = if proxy_runtime {
-            Command::new(&self.wrangler)
-        } else {
-            Command::new("node")
-        };
-        if proxy_runtime {
-            command
-                .current_dir(&build.dir)
-                .arg("dev")
-                .arg("--local")
-                .arg("--ip")
-                .arg("127.0.0.1")
-                .arg("--port")
-                .arg(self.port.to_string())
-                .arg("--inspector-port")
-                // Keep the inspector kernel-allocated at bind time. A port
-                // selected then released here can be taken by Miniflare's
-                // loopback server before workerd starts, leaving runtime.ready
-                // waiting forever for the inspector's listen event.
-                .arg("0")
-                .arg("--persist-to")
-                .arg(&self.persist_dir)
-                // The derived config: no `[build]`, so this start compiles nothing.
-                .arg("--config")
-                .arg(&build.config)
-                // A second worker in the same process: the stand-in for the
-                // account service's usage ingest, which the engram Worker's
-                // USAGE_INGEST service binding resolves to by service name.
-                .arg("--config")
-                .arg(
-                    self.manifest_dir
-                        .join("tests/usage-ingest-stub/wrangler.toml"),
-                )
-                .arg("--var")
-                .arg(format!("ACCOUNT_JWKS_URL:{jwks_url}"))
-                .arg("--var")
-                .arg("ENGRAM_ENFORCE_ATTESTATION:0")
-                .arg("--var")
-                .arg(format!(
-                    "ENGRAM_CLOUD_PLANE_VERSION:{}",
-                    self.bindings.cloud_plane_version
-                ))
-                .arg("--var")
-                .arg(format!("RECEIPT_KEY:{}", hex(&RECEIPT_KEY)))
-                // `--log-level debug` captures runtime diagnostics for failure bundles:
-                // Wrangler prints workerd's debug and info lines too, not only its
-                // warnings, and makes miniflare start workerd with `--verbose`.
-                // miniflare still drops some workerd lines (stack dumps, for
-                // one), which is why workerd's raw output is also copied by the
-                // wrapper below. Wrangler's whole stdout and stderr go to
-                // `wrangler.log`.
-                .arg("--log-level")
-                .arg("debug")
-                .arg("--show-interactive-dev-session=false");
-            if self.bindings.worker_token_seed {
-                command
-                    .arg("--var")
-                    .arg(format!("WORKER_TOKEN_SEED:{}", hex(&WORKER_TOKEN_SEED)));
-            }
-            if self.bindings.test_row_counters {
-                command.arg("--var").arg("TEST_ROW_COUNTERS:1");
-            }
-            if self.credit {
-                command.arg("--var").arg("ENGRAM_CREDIT:1");
-            }
-        } else {
-            let mut bindings = serde_json::json!({
-                "ACCOUNT_JWKS_URL": jwks_url,
-                "ENGRAM_ENFORCE_ATTESTATION": "0",
-                "ENGRAM_CLOUD_PLANE_VERSION": self.bindings.cloud_plane_version.to_string(),
-                "RECEIPT_KEY": hex(&RECEIPT_KEY),
-            });
-            if self.bindings.worker_token_seed {
-                bindings["WORKER_TOKEN_SEED"] = hex(&WORKER_TOKEN_SEED).into();
-            }
-            if self.bindings.test_row_counters {
-                bindings["TEST_ROW_COUNTERS"] = "1".into();
-            }
-            if self.test_clock {
-                bindings["TEST_CLOCK"] = "1".into();
-            }
-            if self.credit {
-                bindings["ENGRAM_CREDIT"] = "1".into();
-            }
-            command
-                .current_dir(&build.dir)
-                .arg(self.manifest_dir.join("tests/direct-runtime.cjs"))
-                .arg(&build.config)
-                .arg(
-                    self.manifest_dir
-                        .join("tests/usage-ingest-stub/wrangler.toml"),
-                )
-                .arg(&self.persist_dir)
-                .arg(self.port.to_string())
-                .arg("0")
-                .arg(bindings.to_string());
+        // Address the user runtime directly rather than adding a forwarding hop.
+        let mut command = Command::new("node");
+        let mut bindings = serde_json::json!({
+            "ACCOUNT_JWKS_URL": jwks_url,
+            "ENGRAM_ENFORCE_ATTESTATION": "0",
+            "ENGRAM_CLOUD_PLANE_VERSION": self.bindings.cloud_plane_version.to_string(),
+            "RECEIPT_KEY": hex(&RECEIPT_KEY),
+        });
+        if self.bindings.worker_token_seed {
+            bindings["WORKER_TOKEN_SEED"] = hex(&WORKER_TOKEN_SEED).into();
         }
+        if self.bindings.test_row_counters {
+            bindings["TEST_ROW_COUNTERS"] = "1".into();
+        }
+        if self.test_clock {
+            bindings["TEST_CLOCK"] = "1".into();
+        }
+        if self.credit {
+            bindings["ENGRAM_CREDIT"] = "1".into();
+        }
+        command
+            .current_dir(&build.dir)
+            .arg(self.manifest_dir.join("tests/direct-runtime.cjs"))
+            .arg(&build.config)
+            .arg(
+                self.manifest_dir
+                    .join("tests/usage-ingest-stub/wrangler.toml"),
+            )
+            .arg(&self.persist_dir)
+            .arg(self.port.to_string())
+            .arg("0")
+            .arg(bindings.to_string());
         command
             .env("CI", "1")
             .env("NO_COLOR", "1")
@@ -1666,9 +1589,6 @@ impl WorkerHarness {
             )
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
-        if self.test_clock && proxy_runtime {
-            command.arg("--var").arg("TEST_CLOCK:1");
-        }
         // miniflare runs `MINIFLARE_WORKERD_PATH` in place of its bundled
         // workerd; the wrapper copies workerd's raw output, which Wrangler
         // filters, into `workerd.log`.
@@ -1682,7 +1602,7 @@ impl WorkerHarness {
         }
         let child = command
             .spawn()
-            .map_err(|error| format!("start Wrangler: {error}"))?;
+            .map_err(|error| format!("start direct Miniflare: {error}"))?;
         // Install Drop before recording metadata, so even a filesystem error
         // after spawn tears down the process group.
         let pgid = child.id() as i32;
@@ -3232,7 +3152,7 @@ mod cascade_tests {
         let workerd = started
             .runtime()
             .expect("wrapper recorded the Worker runtime");
-        // The default runtime is one direct Miniflare process: there is no
+        // The harness uses one direct Miniflare process: there is no
         // Wrangler dev proxy in front of the Worker runtime.
         assert!(started.proxy().is_none(), "{started:?}");
         assert_ne!(
