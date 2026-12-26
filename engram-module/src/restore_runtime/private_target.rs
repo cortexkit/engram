@@ -27,6 +27,8 @@ use {
     },
 };
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+pub(super) mod handoff_publication;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -111,6 +113,13 @@ impl PrivateTarget {
     }
 
     pub(super) fn restore(self, request: Request<'_>) -> Result<Value, Refusal> {
+        Self::restore_using(request, |output| self.publish(output))
+    }
+
+    fn restore_using(
+        request: Request<'_>,
+        publish: impl FnOnce(&mut Directory) -> Result<(), Refusal>,
+    ) -> Result<Value, Refusal> {
         let Request {
             restore_root,
             restore_id,
@@ -227,7 +236,7 @@ impl PrivateTarget {
                 hook();
             }
         });
-        self.publish(&mut output)?;
+        publish(&mut output)?;
         let mut result = json!({
             "generation": generation_label,
             "origin": origin.json(),
@@ -346,6 +355,8 @@ struct Node {
 enum Payload {
     Directory(Directory),
     File(PathBuf, restore::PreparedNode),
+    #[cfg(test)]
+    Descriptor,
 }
 
 impl Directory {
@@ -356,7 +367,7 @@ impl Directory {
         });
         match &mut node.payload {
             Payload::Directory(dir) => Ok(dir),
-            Payload::File(..) => Err(failed("overlapping private restore output paths")),
+            _ => Err(failed("overlapping private restore output paths")),
         }
     }
 
@@ -420,12 +431,11 @@ impl Directory {
                     check_root(&fd, geteuid().as_raw())?;
                     dir.check_contents(&fd)?;
                 }
-                Payload::File(_, prepared)
-                    if !prepared.symlink && Mode::from_raw_mode(actual.st_mode) != PRIVATE_FILE =>
-                {
+                Payload::File(_, prepared) if prepared.symlink => {}
+                _ if Mode::from_raw_mode(actual.st_mode) != PRIVATE_FILE => {
                     return Err(unsafe_target());
                 }
-                Payload::File(..) => {}
+                _ => {}
             }
         }
         if count != self.0.len() {
@@ -478,21 +488,11 @@ impl Directory {
                     std::fs::set_permissions(&*src, std::fs::Permissions::from_mode(0o600))
                         .map_err(failed)?;
                     let source = File::open(src).map_err(failed)?;
-                    let fd = fs::openat(
-                        parent,
-                        name,
-                        OFlags::RDWR
-                            | OFlags::CREATE
-                            | OFlags::EXCL
-                            | OFlags::NOFOLLOW
-                            | OFlags::CLOEXEC,
-                        PRIVATE_FILE,
-                    )
-                    .map_err(creating)?;
-                    node.created = Some(fs::fstat(&fd).map_err(failed)?);
-                    fs::fchmod(&fd, PRIVATE_FILE).map_err(failed)?;
-                    copy_verified(source, &File::from(fd), prepared)?;
+                    let dest = create_output_file(parent, name, &mut node.created)?;
+                    copy_verified(source, &dest, prepared)?;
                 }
+                #[cfg(test)]
+                Payload::Descriptor => return Err(failed("descriptor is written after content")),
             }
         }
         fs::fsync(parent).map_err(failed)
@@ -514,7 +514,7 @@ impl Directory {
                     dir.rollback(&fd);
                     AtFlags::REMOVEDIR
                 }
-                Payload::File(..) => AtFlags::empty(),
+                _ => AtFlags::empty(),
             };
             if let Err(error) = fs::unlinkat(parent, name, flags) {
                 tracing::warn!(
@@ -525,6 +525,24 @@ impl Directory {
         }
         let _ = fs::fsync(parent);
     }
+}
+
+#[cfg(unix)]
+fn create_output_file(
+    parent: &OwnedFd,
+    name: &OsStr,
+    created: &mut Option<Created>,
+) -> Result<File, Refusal> {
+    let fd = fs::openat(
+        parent,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        PRIVATE_FILE,
+    )
+    .map_err(creating)?;
+    *created = Some(fs::fstat(&fd).map_err(failed)?);
+    fs::fchmod(&fd, PRIVATE_FILE).map_err(failed)?;
+    Ok(fd.into())
 }
 
 fn copy_verified(
