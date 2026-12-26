@@ -520,9 +520,10 @@ fn restored_single_file(
 }
 
 /// SQLite replays whatever write-ahead log it finds beside a database file, so
-/// putting a database back must not leave the old log there.
+/// putting a database back must not leave the old log there. Only a restore of
+/// the whole entry takes it away, and the caller has to ask for that.
 #[test]
-fn restoring_a_database_by_its_file_path_leaves_no_old_log_beside_it() {
+fn restoring_a_database_beside_an_old_log_takes_its_whole_entry() {
     let _kdf_slot = kdf();
     let (home, state) = fleet_backup_test_fixture();
     let source = home.join("sqlite-source");
@@ -567,6 +568,17 @@ fn restoring_a_database_by_its_file_path_leaves_no_old_log_beside_it() {
         file.file_name().unwrap().to_str().unwrap()
     );
     let mut request = json!({"generation": generation, "targetRoot": root, "paths": [selector]});
+    for overwrite in [false, true] {
+        request["overwrite"] = json!(overwrite);
+        let refusal = state.restore_run(&request).unwrap_err();
+        assert_eq!(refusal.0, "restore_whole_entry_required", "{refusal:?}");
+        assert!(refusal.1.contains("single/data"), "{refusal:?}");
+        assert_eq!(std::fs::read(&note).unwrap(), b"added since");
+        assert!(beside("-wal").exists());
+    }
+
+    request["paths"] = json!(["single/data"]);
+    request["overwrite"] = json!(false);
     let refusal = state.restore_run(&request).unwrap_err();
     assert_eq!(refusal.0, "would_overwrite", "{refusal:?}");
     assert!(refusal.1.contains("note.txt"), "{refusal:?}");
@@ -636,6 +648,21 @@ fn restoring_an_ordinary_file_by_its_path_only_writes_that_file() {
         .unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"backed up");
     assert_eq!(std::fs::read(&sibling).unwrap(), b"added since");
+
+    // The name of a neighbour alone must not turn this into a replacement of
+    // the whole folder, also if the caller allows files to be replaced.
+    std::fs::write(&file, b"changed").unwrap();
+    let journal = file.with_file_name("notes-journal");
+    std::fs::write(&journal, b"a diary").unwrap();
+    let refusal = state
+        .restore_run(&json!({
+            "generation": generation, "targetRoot": root, "paths": ["single/data/notes"], "overwrite": true,
+        }))
+        .unwrap_err();
+    assert_eq!(refusal.0, "restore_whole_entry_required", "{refusal:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"changed");
+    assert_eq!(std::fs::read(&sibling).unwrap(), b"added since");
+    assert_eq!(std::fs::read(&journal).unwrap(), b"a diary");
     drop(state);
     std::fs::remove_dir_all(home).unwrap();
 }

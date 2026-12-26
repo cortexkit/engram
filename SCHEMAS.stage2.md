@@ -1181,7 +1181,10 @@ action result.
   `<entry ID>/<relative child path>`. Both
   `restore.start` and `restore.run` resolve the longest matching entry ID;
   an unmatched entry or child is refused. A child file restore only writes
-  that file. A folder restore mirrors the chosen subtree, including removing
+  that file. If an old database log (`-wal` or `-journal`) lies beside the only
+  file of an entry where it would go, the call is refused with
+  `restore_whole_entry_required`, because the log could change the restored file.
+  A restore of the whole entry moves the log away. A folder restore mirrors the chosen subtree, including removing
   files added within it since capture, subject to overwrite consent. Siblings
   outside the selected path are untouched. A link inside a restore point is
   restored with its folder, not on its own; its `restoreOptions` is empty.
@@ -1510,6 +1513,7 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `busy`, `restore_recovery_pending` | Start could not take the run slot or cannot run until restore recovery is resolved. `detail.jobId` is present when a job for this account holds the slot. |
 | `operator_declined`, `operator_presence_unavailable`, `operator_confirm_failed` | Confirmation was declined, presence could not be obtained, or confirmation failed. Pause/resume also report `detail.daemonCode` when confirmation refuses. |
 | `unknown_job` | Unknown, expired, wrong-account, or wrong-kind job id. |
+| `restore_whole_entry_required` | Restore of a single file with an old database log beside it at the target. Nothing was written. Restore the whole entry instead, which also replaces or deletes the other files in its folder. |
 | `restored_database_damaged` | `restore.run` with `privateTarget` and without `allowDamaged`: a database was already damaged when it was backed up, or couldn't be checked. `detail.damaged` names it. Nothing was written. |
 | `restore_installing` | Restore cancellation is too late to interrupt installation. |
 | `interrupted_by_restart` | Terminal job refusal when restart interrupted work before install. Other background refusals keep the existing restore/export classifications (for example `target_in_use`, `restore_failed`, or `export_incomplete`). |

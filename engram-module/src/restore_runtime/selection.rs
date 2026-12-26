@@ -24,6 +24,17 @@ fn unmatched(paths: &[impl AsRef<str>]) -> Refusal {
     )
 }
 
+fn whole_entry_required(entry: &str) -> Refusal {
+    (
+        "restore_whole_entry_required".into(),
+        format!(
+            "The log of an old database lies where this file would go, and it could change the \
+             restored file. Restore the whole entry {entry} instead. That moves the log away, and \
+             it also replaces or deletes the other files in that folder."
+        ),
+    )
+}
+
 fn beneath<'a>(path: &'a str, parent: &str) -> Option<&'a str> {
     path.strip_prefix(parent)?.strip_prefix('/')
 }
@@ -176,16 +187,17 @@ impl RestoreSelection {
                 scoped.push(entry);
                 continue;
             }
-            // SQLite would replay an old log over the file put back beside it.
-            // Restoring the whole entry moves the log away too, and names every
-            // other file in that folder in the plan the caller has to accept.
+            // SQLite would replay an old log over the file put back beside it, and
+            // the backup doesn't say whether this file is a database. Only a
+            // restore of the whole entry moves the log away. It also replaces or
+            // deletes the other files in that folder, so the caller has to ask
+            // for it: they named only one file.
             if let [item] = entry.items.as_slice() {
                 if !entry.entry_id.starts_with("repo/")
                     && !item.path.contains('/')
                     && has_database_log(&targets[&entry.entry_id].join(&item.path))?
                 {
-                    scoped.push(entry);
-                    continue;
+                    return Err(whole_entry_required(&entry.entry_id));
                 }
             }
             let base = targets
