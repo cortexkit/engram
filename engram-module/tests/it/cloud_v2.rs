@@ -5939,6 +5939,9 @@ async fn spawn_participant(
             "cloud_v2::session_door_participant_child",
             "--ignored",
             "--nocapture",
+            // The daemon adds its own arguments, which the test program would refuse.
+            // After this they count as test names that match nothing.
+            "--",
         ]
         .map(Into::into)
         .into(),

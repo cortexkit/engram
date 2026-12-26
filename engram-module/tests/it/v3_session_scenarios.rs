@@ -568,6 +568,9 @@ async fn spawn_participant(
             "v3_session_scenarios::session_door_participant_child",
             "--ignored",
             "--nocapture",
+            // The daemon adds its own arguments, which the test program would refuse.
+            // After this they count as test names that match nothing.
+            "--",
         ]
         .map(Into::into)
         .into(),
