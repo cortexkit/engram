@@ -230,6 +230,47 @@ fn a_scheduled_verify_that_cannot_run_is_recorded_as_skipped_never_ok() {
     );
 }
 
+/// A clock that ran ahead for a while dates a check far in the future. After the
+/// clock is right again, that check must not count as a recent one.
+#[test]
+fn a_check_dated_in_the_future_does_not_stop_the_daily_check() {
+    use engram_store::ScheduledVerifyOutcome as Outcome;
+    let _kdf_slot = crate::test_support::kdf();
+    let now = 1_900_000_000u64;
+    for outcome in [Outcome::Skipped, Outcome::Ok] {
+        let fixture = MixedGeneration::new();
+        let state = &fixture.state;
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .record_scheduled_verify(&engram_store::ScheduledVerifyRow {
+                attempted_at: now + 30 * 86_400,
+                outcome,
+                generation: Some(1),
+                source: Some("cloud".into()),
+                scope: None,
+                objects_checked: None,
+                encodings_json: None,
+                failure_count: 0,
+                failures_json: None,
+                skip_reason: (outcome == Outcome::Skipped)
+                    .then(|| "the clock was wrong".to_string()),
+            })
+            .unwrap();
+        let ran = state
+            .scheduled_verify_tick(&json!({}), now, true)
+            .unwrap_or_else(|| panic!("the check after {outcome:?} never ran"));
+        assert_eq!(ran.outcome, Outcome::Ok, "{ran:?}");
+        assert!(
+            state
+                .scheduled_verify_tick(&json!({}), now + 300, true)
+                .is_none(),
+            "a check with the right date counts again"
+        );
+    }
+}
+
 #[test]
 fn door_admit_refuses_once_the_device_grant_lapses_before_the_append() {
     let _kdf_slot = crate::test_support::kdf();

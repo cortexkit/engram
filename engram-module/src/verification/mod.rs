@@ -709,17 +709,22 @@ impl EngramState {
                 return None;
             }
         };
-        let age =
-            |row: &engram_store::ScheduledVerifyRow| now_unix.saturating_sub(row.attempted_at);
+        // A time in the future means that the clock was wrong then, not that the
+        // check is new. Counting it as new would stop the checks until that date.
+        let younger_than = |row: &engram_store::ScheduledVerifyRow, limit: u64| {
+            now_unix
+                .checked_sub(row.attempted_at)
+                .is_some_and(|age| age < limit)
+        };
         if last_run
             .as_ref()
-            .is_some_and(|row| age(row) < SCHEDULED_VERIFY_INTERVAL_SECS)
+            .is_some_and(|row| younger_than(row, SCHEDULED_VERIFY_INTERVAL_SECS))
         {
             return None;
         }
         if last_attempt.as_ref().is_some_and(|row| {
             row.outcome == engram_store::ScheduledVerifyOutcome::Skipped
-                && age(row) < SCHEDULED_VERIFY_RETRY_SECS
+                && younger_than(row, SCHEDULED_VERIFY_RETRY_SECS)
         }) {
             return None;
         }
