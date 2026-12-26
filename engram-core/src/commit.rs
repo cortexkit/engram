@@ -1120,26 +1120,41 @@ pub enum ManifestResolveError {
     #[error("index piece fetch failed: {0}")]
     PieceReadUnavailable(crate::restore::ObjectReadError),
     /// The piece fetcher reported absence (HTTP 404 or local `NotFound`).
-    #[error("index piece is missing")]
-    PieceMissing,
+    #[error("index piece is missing: {0:02x?}")]
+    PieceMissing([u8; 16]),
     /// The fetched wire's length or BLAKE3 does not match the root row.
     /// A different valid sealing of the same plaintext is still rejected
     /// here, before any open is attempted.
-    #[error("index piece wire does not match its root row")]
-    PieceWireMismatch,
+    #[error("index piece wire does not match its root row: {0:02x?}")]
+    PieceWireMismatch([u8; 16]),
     /// The piece wire did not open under its root row's object id, key
     /// epoch and encoding.
-    #[error("index piece failed to open")]
-    PieceOpenFailed,
+    #[error("index piece failed to open: {0:02x?}")]
+    PieceOpenFailed([u8; 16]),
     /// The opened plaintext's length or `piece_digest` does not match the
     /// root row.
-    #[error("index piece digest does not match its root row")]
-    PieceDigestMismatch,
+    #[error("index piece digest does not match its root row: {0:02x?}")]
+    PieceDigestMismatch([u8; 16]),
     /// No base key is available for the piece row's key epoch (for example a
     /// piece sealed before a rotation whose older key has been forgotten).
     /// A missing key is never reported as tampering.
     #[error("index piece key is unavailable for epoch {0}")]
     PieceKeyUnavailable(u32),
+}
+
+impl ManifestResolveError {
+    /// The index piece that is missing or damaged, if that is what this error
+    /// is about. A piece that could not be read, or whose key is unavailable,
+    /// may be intact.
+    pub fn damaged_piece(&self) -> Option<[u8; 16]> {
+        match self {
+            Self::PieceMissing(id)
+            | Self::PieceWireMismatch(id)
+            | Self::PieceOpenFailed(id)
+            | Self::PieceDigestMismatch(id) => Some(*id),
+            _ => None,
+        }
+    }
 }
 
 fn manifest_control_head(plaintext: &[u8]) -> Result<[u8; 32], ManifestResolveError> {

@@ -362,7 +362,7 @@ pub(super) fn read_entries(
     )
     .map_err(|error| match error {
         ManifestResolveError::PieceFetchFailed(sentence) => ("cloud_read_error".into(), sentence),
-        ManifestResolveError::PieceMissing => (
+        ManifestResolveError::PieceMissing(_) => (
             "objects_unavailable".into(),
             "A cloud index piece is no longer available.".into(),
         ),

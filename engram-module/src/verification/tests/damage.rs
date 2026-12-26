@@ -109,6 +109,94 @@ fn the_backup_after_a_failed_check_leaves_the_damage_behind() {
     drop(worker);
 }
 
+/// The contents list of a backup is stored in pieces, and a backup uses each
+/// piece whose content hasn't changed again. For something that nobody edits, a
+/// lost piece would otherwise be named by every backup from then on.
+#[test]
+fn the_backup_after_a_failed_check_replaces_every_lost_piece_of_the_contents_list() {
+    let _kdf_slot = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, data_home, state, params)) = fleet_worker_fixture([0xe6; 16]) else {
+        return;
+    };
+    for (module, entry_id, byte) in [
+        ("alpha", "alpha/tree", 0x11),
+        ("beta", "beta/tree", 0x22),
+        ("gamma", "gamma/tree", 0x33),
+    ] {
+        write_fleet_module(&data_home, module, entry_id, byte);
+    }
+    let store = state.store.as_ref().unwrap();
+    // The pieces that hold each entry in the backup just made.
+    let back_up = || {
+        let run = state.backup_run_management(&params).unwrap();
+        assert_eq!(run["published"], true);
+        let row = store
+            .generation(run["generation"].as_u64())
+            .unwrap()
+            .unwrap();
+        let root = pieced_root_for_row(&state, &row);
+        move |entry_id: &str| -> BTreeSet<[u8; 16]> {
+            root.entries
+                .iter()
+                .find(|entry| entry.entry_id == entry_id)
+                .unwrap()
+                .spans
+                .iter()
+                .map(|span| root.pieces[span.piece as usize].object_id)
+                .collect()
+        }
+    };
+    let before = back_up();
+    let lost: BTreeSet<_> = before("alpha/tree")
+        .union(&before("gamma/tree"))
+        .copied()
+        .collect();
+    assert_eq!(lost.len(), 2);
+    assert!(lost.is_disjoint(&before("beta/tree")));
+
+    let ks = state.enrollment().unwrap();
+    let target = state
+        .cloud_worker_target(&params, &ks, state.keystore.as_ref())
+        .unwrap();
+    *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(LossyCloud {
+        target,
+        lost: lost.clone(),
+    }));
+    let now = backup_app::now_ms() / 1000;
+    let check = state.scheduled_verify_tick(&params, now, true).unwrap();
+    assert_eq!(
+        check.outcome,
+        engram_store::ScheduledVerifyOutcome::Failed,
+        "{check:?}"
+    );
+
+    let after = back_up();
+    for entry_id in ["alpha/tree", "gamma/tree"] {
+        assert!(
+            after(entry_id).is_disjoint(&lost),
+            "{entry_id} is named by a lost piece again"
+        );
+    }
+    assert_eq!(
+        after("beta/tree"),
+        before("beta/tree"),
+        "an undamaged piece is used again"
+    );
+    let next_day = now + SCHEDULED_VERIFY_INTERVAL_SECS;
+    let check = state
+        .scheduled_verify_tick(&params, next_day, true)
+        .unwrap();
+    assert_eq!(
+        check.outcome,
+        engram_store::ScheduledVerifyOutcome::Ok,
+        "{check:?}"
+    );
+    drop(worker);
+}
+
 /// One check can meet both. Data that only couldn't be read is still in the
 /// cloud, and uploading it again would cost the person hours on a slow line.
 #[test]

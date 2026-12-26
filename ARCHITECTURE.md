@@ -361,8 +361,10 @@ both forever.
   length and BLAKE3 (`PieceWireMismatch`), the key for the row's epoch
   (`PieceKeyUnavailable`), envelope open (`PieceOpenFailed`), plaintext length
   and digest (`PieceDigestMismatch`), and segments against spans
-  (`PieceLayoutMismatch`). A selection naming every entry also checks
-  `state_root`. Cloud reads of selected pieces use ordered windows of at most
+  (`PieceLayoutMismatch`). A missing or damaged piece is named in its refusal,
+  and the daily check then looks at the pieces after it too, so that the next
+  backup reuses none of the damaged ones. A selection naming every entry also
+  checks `state_root`. Cloud reads of selected pieces use ordered windows of at most
   eight. Export and the post-publish index cache retain verified ciphertext.
   No caller decodes pieces outside the loader.
 - *Sources.* Restore, capture reuse and local-source verify
