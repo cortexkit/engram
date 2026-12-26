@@ -12,6 +12,7 @@ mod plain_file_limits;
 mod projects;
 mod published_base;
 mod repos;
+mod restored_json;
 mod retry;
 mod run;
 mod scheduler;

@@ -1,5 +1,6 @@
 use super::project::ProjectCapture;
 use crate::*;
+use engram_core::{catalog::EntryRoot, path_identity::filesystem_path_comparison_key};
 use engram_store::{BackupRunTrigger, CaptureCaller, GenerationScope, GenerationTrigger};
 
 /// Record which phase a running capture is in. The phase is a progress
@@ -675,6 +676,17 @@ impl EngramState {
         };
         let mut absent_sources: Vec<AbsentPortableSource> = Vec::new();
         for (module_id, plan, source_root) in &mut capture_set {
+            // A restore marker is local to the module's data root. Omit it before
+            // preflight so an absent or unreadable marker can't trigger carry.
+            // Earlier backups don't record source placement; an item with this
+            // name in a carried entry may be ordinary data from another path.
+            plan.include.retain(|entry| {
+                entry.root != EntryRoot::Data
+                    || !entry
+                        .rel_path
+                        .to_str()
+                        .is_some_and(|path| filesystem_path_comparison_key(path) == "restored.json")
+            });
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
                     .with_workspaces(&repo_discovery.roots);
