@@ -1,3 +1,4 @@
+use crate::restore_runtime::RESTORE_AFTER_ENTRY_COMMIT;
 use crate::test_support::*;
 use crate::*;
 
@@ -909,7 +910,7 @@ fn restore_journal_write_failures_have_their_own_code_and_preserve_originals() {
 #[test]
 fn restore_post_swap_journal_failures_park_prepared_and_restore_preimage() {
     let _kdf_slot = crate::test_support::kdf();
-    for failed_state in ["installed", "validated_offline", "committed"] {
+    for failed_write in ["installed", "validated_offline", "committed", "author"] {
         for absent in [false, true] {
             let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
             if absent {
@@ -918,10 +919,23 @@ fn restore_post_swap_journal_failures_park_prepared_and_restore_preimage() {
                 std::fs::write(live_entry.join("data.bin"), b"original").unwrap();
             }
             let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
-            conn.execute_batch(&format!(
+            if failed_write == "author" {
+                // A failed author insert must never leave the entry committed, even
+                // briefly before filesystem rollback writes its own journal state.
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_restore_author BEFORE INSERT ON restored_module_authors
+                     BEGIN SELECT RAISE(FAIL, 'author unavailable'); END;
+                     CREATE TRIGGER reject_late_rollback BEFORE UPDATE ON restore_journal
+                     WHEN OLD.state = 'committed' AND NEW.state = 'rolled_back'
+                     BEGIN SELECT RAISE(FAIL, 'failed author insert left a committed row'); END;",
+                )
+                .unwrap();
+            } else {
+                conn.execute_batch(&format!(
                 "CREATE TRIGGER fail_restore_record BEFORE INSERT ON restore_journal
-                 WHEN NEW.state = '{failed_state}' BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;"
-            )).unwrap();
+                 WHEN NEW.state = '{failed_write}' BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;"
+                )).unwrap();
+            }
             let error = state
                 .restore_run(&json!({
                     "generation": generation, "targetRoot": target_root,
@@ -930,13 +944,20 @@ fn restore_post_swap_journal_failures_park_prepared_and_restore_preimage() {
                 .unwrap_err();
             assert_eq!(
                 error.0, "restore_journal_failed",
-                "{failed_state}: {error:?}"
+                "{failed_write}: {error:?}"
             );
             assert_eq!(
                 latest_restore_state(&conn),
                 "rolled_back",
-                "failed transition: {failed_state}"
+                "failed write: {failed_write}"
             );
+            assert!(state
+                .store
+                .as_ref()
+                .unwrap()
+                .restored_authors("configs")
+                .unwrap()
+                .is_empty());
             let scratch = journal_failure_scratch(&target_root);
             assert_single_file(
                 &scratch.join("tmp/configs_tree"),
@@ -1252,6 +1273,7 @@ fn restore_journal_plan_bytes_are_linear_in_entry_count() {
         let plan_bytes = serde_json::to_vec(&detail).unwrap().len() as u64;
         let mut journal = StoreJournal {
             job: None,
+            origin: None,
             store: &store,
             restore_id: [42; 16],
             detail,
@@ -1319,6 +1341,7 @@ fn restore_journal_preparation_evidence_survives_reopen_and_progress() {
     };
     let mut journal = StoreJournal {
         job: None,
+        origin: None,
         store: &store,
         restore_id: id,
         detail,
@@ -1385,6 +1408,7 @@ fn restore_recovery_before_park_leaves_zero_unrecovered_runs() {
     store.delete_restore_run(id).unwrap();
     let mut journal = StoreJournal {
         job: None,
+        origin: None,
         store: &store,
         restore_id: id,
         detail,
@@ -1443,6 +1467,7 @@ fn seed_shared_startup_restore(
     store.delete_restore_run(restore_id).unwrap();
     let mut journal = StoreJournal {
         job: None,
+        origin: None,
         store,
         restore_id,
         detail,
@@ -2392,6 +2417,7 @@ fn committed_run_with_sibling_copies(
     assert_eq!(copies.len(), count);
     let mut journal = StoreJournal {
         job: None,
+        origin: None,
         store,
         restore_id,
         detail,
@@ -2564,6 +2590,7 @@ fn store_journal_read_failure_is_not_an_empty_success() {
     .unwrap();
     let journal = StoreJournal {
         job: None,
+        origin: None,
         store: &store,
         restore_id,
         detail,
@@ -3468,6 +3495,7 @@ fn startup_retires_readonly_original_and_restored_trees() {
         store.delete_restore_run(id).unwrap();
         let mut journal = StoreJournal {
             job: None,
+            origin: None,
             store: &store,
             restore_id: id,
             detail,
@@ -3842,30 +3870,11 @@ async fn startup_without_pending_restore_runs_leaves_completed_data_untouched() 
 }
 
 #[test]
-fn a_restore_notes_whose_backup_it_is_before_the_first_file_is_in_place() {
-    struct Hook;
-    impl Drop for Hook {
-        fn drop(&mut self) {
-            RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| hook.borrow_mut().take());
-        }
-    }
+fn restored_authors_survive_a_restart_at_the_journal_commit() {
+    struct Interrupted;
     let _kdf_slot = crate::test_support::kdf();
-    let (path, state, generation, target_root, _) = restore_safety_fixture(true);
+    let (path, state, generation, target_root, live) = restore_safety_fixture(true);
     let own = state.enrollment().unwrap().device_pseudonym;
-    let authors = || {
-        let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
-        let mut rows = db
-            .prepare("SELECT module_id,author FROM restored_module_authors")
-            .unwrap();
-        let rows = rows
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        rows
-    };
     let run = |extra: &str, value: bool| {
         state.restore_run(&json!({
             "generation": generation,
@@ -3876,25 +3885,63 @@ fn a_restore_notes_whose_backup_it_is_before_the_first_file_is_in_place() {
     };
     run("dryRun", true).unwrap();
     assert_eq!(run("overwrite", false).unwrap_err().0, "would_overwrite");
-    assert!(authors().is_empty(), "nothing was restored");
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .restored_authors("configs")
+        .unwrap()
+        .is_empty());
 
-    let (seen, before_install) = std::sync::mpsc::channel();
+    // The refused overwrite can leave a prepared row for its own run.
+    let active_journal_state = |db: &rusqlite::Connection| {
+        db.query_row(
+            "SELECT state FROM restore_journal WHERE state != 'prepared'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
     let database = path.join("store.db");
-    let _hook = Hook;
-    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move |_: &str, _: &std::path::Path| {
-            let count = rusqlite::Connection::open(&database)
-                .unwrap()
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_, _| {
+            let db = rusqlite::Connection::open(&database).unwrap();
+            assert_eq!(active_journal_state(&db), "installed");
+            let count = db
                 .query_row("SELECT count(*) FROM restored_module_authors", [], |row| {
                     row.get::<_, i64>(0)
                 })
                 .unwrap();
-            seen.send(count).unwrap();
+            assert_eq!(count, 0, "the swap is not yet committed");
+            Ok(())
         }));
     });
-    run("overwrite", true).unwrap();
-    assert_eq!(before_install.try_iter().collect::<Vec<_>>(), [1]);
-    assert_eq!(authors(), [("configs".to_owned(), own.to_vec())]);
+    RESTORE_AFTER_ENTRY_COMMIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| std::panic::panic_any(Interrupted)));
+    });
+    let interrupted =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run("overwrite", true)));
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| *hook.borrow_mut() = None);
+    RESTORE_AFTER_ENTRY_COMMIT.with(|hook| *hook.borrow_mut() = None);
+    assert!(interrupted.unwrap_err().is::<Interrupted>());
+    drop(state);
+
+    let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    assert_eq!(active_journal_state(&db), "committed");
+    drop(db);
+    let (_, state) = ceremony_test_state_at(path.clone());
+    assert_eq!(
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .restored_authors("configs")
+            .unwrap(),
+        [own].into(),
+        "the author must already be durable at the committed journal transition"
+    );
+    boot_recovery(&state).unwrap();
+    assert_single_file(&live, "data.bin", &vec![0x5a; 96_000]);
 
     drop(state);
     let _ = std::fs::remove_dir_all(path);

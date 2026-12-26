@@ -37,6 +37,9 @@ std::thread_local! {
     // Runs after the swap and can reject the replacement during validation.
     pub(crate) static RESTORE_AFTER_ENTRY_SWAP: std::cell::RefCell<Option<RestoreAfterSwapHook>> =
         const { std::cell::RefCell::new(None) };
+    // Runs after the journal commits, before the installer can clean up.
+    static RESTORE_AFTER_ENTRY_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     // Runs when the verified prepared tree hands cleanup over to the install,
     // just before Installing is recorded, so a test can change the live target
     // after the final revalidation scan.
@@ -987,6 +990,7 @@ impl EngramState {
             store,
             restore_id,
             job: job.map(Arc::as_ref),
+            origin: Some(origin),
             detail: RestoreJournalDetail {
                 paths: requested_paths.clone(),
                 target_root: target_root.map(PathBuf::from).unwrap_or_default(),
@@ -1276,7 +1280,6 @@ impl EngramState {
                 None => labels.selector(&entry.entry_id).to_owned(),
             });
         }
-        RestoredData::of(origin, &entries).remember(store)?;
         // Keep the work directory available for boot recovery when undo is
         // still pending. The remover also preserves retained safety copies.
         if cleanup_pending.is_empty() {
