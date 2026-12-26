@@ -1,6 +1,6 @@
 use super::super::list::{Blocker, Generation, GenerationPage, GenerationState};
 use super::{invalid, Cloud, Refusal};
-use crate::enrollment::device_name::in_words;
+use crate::enrollment::device_name::{in_words, known_in_words};
 use crate::{cloud, hex16, hex32};
 use engram_core::control::DELETE_GENERATIONS_MAX;
 use serde::{Deserialize, Serialize};
@@ -274,12 +274,14 @@ impl Plan {
             .map_err(Into::into);
         }
         let device = hex16(&self.device);
-        let local = (self.device == own)
-            .then(crate::enrollment::device_name::system_name)
-            .flatten()
-            .map(|name| crate::operator_confirm::quoted(&name))
-            .filter(|name| name.chars().count() <= 38);
-        let who = local.map_or_else(|| device.clone(), |name| format!("{name} ({device})"));
+        let who = if self.device == own {
+            crate::enrollment::device_name::system_name()
+                .map(|name| crate::operator_confirm::quoted(&name))
+                .filter(|name| name.chars().count() <= 38)
+                .map_or_else(|| device.clone(), |name| format!("{name} ({device})"))
+        } else {
+            known_in_words(&self.device, 73).unwrap_or_else(|| device.clone())
+        };
         let date = |ms| {
             i64::try_from(ms)
                 .ok()
@@ -412,6 +414,45 @@ mod tests {
         let summary = plan.summary([0; 16]).unwrap();
         assert!(summary.len() <= 200 && summary.contains("Delete 256 restore points"));
         assert!(summary.contains(&"11".repeat(16)) && summary.contains("freeing about"));
+    }
+
+    #[test]
+    fn a_question_names_another_computer_and_still_fits_with_a_long_name() {
+        let device = [0xE5; 16];
+        let record = |name: &str| {
+            let ks = crate::enrollment::recovery_seal::vault_genesis(
+                [1; 16],
+                None,
+                crate::enrollment::recovery_seal::RecoverySealKey {
+                    id: [2; 16],
+                    key: zeroize::Zeroizing::new([3; 32]),
+                },
+            )
+            .unwrap();
+            let key = ks.bmk_ref_for_epoch(0).unwrap();
+            let sealed =
+                engram_core::device_name::seal(key, &ks.keyset_id, &ks.account_id, device, 0, name);
+            let reply = json!({"names": [sealed.unwrap()]});
+            crate::enrollment::device_name::roster_names(&ks, &reply);
+        };
+        let query = Query {
+            device,
+            selector: Selector::OlderThan(u64::MAX),
+            dry_run: true,
+        };
+        let rows = (1..=256)
+            .map(|rank| (rank, row(rank, rank, Value::Null, json!(3_000_000_000_u64))))
+            .collect();
+        let plan = Plan::resolve(&query, 8, rows).unwrap();
+        record("Hallway laptop");
+        assert_eq!(
+            plan.summary([0; 16]).unwrap(),
+            "Delete 256 restore points of \"Hallway laptop\" from 1970-01-01 to 1970-01-01, \
+             freeing about 768.0 GB?"
+        );
+        record(&format!("Hallway {}", "x".repeat(56)));
+        let question = plan.summary([0; 16]).unwrap();
+        assert!(question.contains("of \"Hallway"), "{question}");
     }
 
     #[test]

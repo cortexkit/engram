@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 
 #[cfg(unix)]
 mod project_files;
+mod removal;
 #[cfg(unix)]
 mod vault_restore;
 
@@ -1126,6 +1127,7 @@ fn backup_app_contract_samples_match_production_replies() {
     runtime.block_on(credit_replies(&mut route, &mut samples, account));
     recovery_move_reply(&worker, &runtime, &mut samples, &params);
     credit_enable_replies(worker_runtime, &runtime, &mut samples, &params);
+    removal::replies(&worker, &runtime, &mut samples, &params);
     drop(route);
     fs::remove_dir_all(&path).unwrap();
     samples.check(&v4);

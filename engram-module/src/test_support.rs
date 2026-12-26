@@ -2962,6 +2962,52 @@ pub(crate) fn upload_retry_fixture(marker: [u8; 16]) -> Option<UploadRetryFixtur
     Some((worker, path, state, params))
 }
 
+/// Joins another computer, called `name`, to the account of `first` and backs it
+/// up once. Returns its folder and its ID.
+pub(crate) fn join_with_a_backup(
+    first: &EngramState,
+    worker: &engram_worker_harness::WorkerHarness,
+    source: &serde_json::Value,
+    name: &'static str,
+) -> (std::path::PathBuf, String) {
+    use enrollment::device_name::TEST_NAME;
+    struct Reset(Option<&'static str>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NAME.set(self.0);
+        }
+    }
+    let (path, joining) = ceremony_test_state();
+    let account = first.enrollment().unwrap().account_id;
+    let url = worker.base_url();
+    let request = joining
+        .enroll_request(&json!({"accountId": hex16(&account)}))
+        .unwrap();
+    let challenge = first
+        .enroll_challenge(&json!({"requestBlob": request["requestBlob"]}))
+        .unwrap();
+    let approval = first
+        .enroll_approve(&json!({
+            "confirm": true, "challengeId": challenge["challengeId"], "workerUrl": url,
+        }))
+        .unwrap();
+    let _reset = Reset(TEST_NAME.replace(Some(name)));
+    let complete = joining
+        .enroll_complete(&json!({
+            "challengeBlob": challenge["challengeBlob"],
+            "approveBlob": approval["approveBlob"], "workerUrl": url,
+        }))
+        .unwrap();
+    let mut capture = source.clone();
+    capture.as_object_mut().unwrap().remove("accountJwt");
+    assert_eq!(
+        joining.backup_run_management(&capture).unwrap()["published"],
+        true
+    );
+    let id = complete["devicePseudonym"].as_str().unwrap().to_owned();
+    (path, id)
+}
+
 pub(crate) fn v3_verification_after_expiry(foreign_holder: bool) {
     use session::lease_driver::{CloudLeaseTransport, LeaseTransport};
     struct Reset;

@@ -1338,12 +1338,16 @@ wish. `git_unavailable` and `repo_git_refused`: a
   for the others. `restorePoints` counts the restore points the cloud keeps,
   without those being deleted or about to expire. It always comes from the
   cloud read, for this computer too. Unknown summaries are
-  omitted. A removed computer isn't listed here; its restore points are in
-  `backup.list` until they are deleted. The exception is a removal that a person
-  has to repeat, because the backup keys haven't changed for ten minutes and
-  this computer can't finish that by itself: then the list has the row
-  `{computer, thisComputer:false, machine:null, removed:true, keyChangeOwed:true}`,
-  with `name` if this process has read it before. It is no member of the backup.
+  omitted. A removed computer is no member of the backup any more. As long as the
+  cloud holds a backup of it, the list has the row
+  `{computer, thisComputer:false, machine:null, removed:true, name}`, with the
+  summary members except `state`. Its restore points are in `backup.list`, whose
+  rows carry the same `computer`. The row goes with its last backup. The cloud
+  deleted the names of computers that were removed before it could keep them, so
+  such a computer has no row. An older Worker keeps no name either. A removal
+  that a person has to repeat, because the backup keys haven't changed for ten
+  minutes and this computer can't finish that by itself, has a row in any case,
+  also with `keyChangeOwed:true`, and with `name` if it is known.
   `engram.revoke` for it finishes the removal, and the row is gone once the keys
   have changed. If the unfinished removal is of a computer that is still on the
   list, its ordinary row has `keyChangeOwed:true`. For a known summary, `state` is `up_to_date` if the last backup
@@ -1519,9 +1523,9 @@ Storage is reclaimed later by the sweep, not by this call.
   the points as removing at once. `landed_unreconciled` means the deletion
   landed but that local sync failed.
   If the selection is all that is left of a removed computer, the prompt says
-  that nothing of that computer stays in the cloud, and it names the computer
-  if this daemon has read its name since it started. Otherwise it shows the
-  start of its ID.
+  that nothing of that computer stays in the cloud. The prompt names another
+  computer by its name. If that can't be read, it shows the ID, or the start of
+  it.
   The act is all or nothing. Retry a lost reply with the same `requestKey`
   and parameters to get the first answer without signing a second deletion.
   For a new attempt after a rank refusal, preview again with a new key.

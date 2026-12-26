@@ -110,6 +110,21 @@
         "message": "No backup directory matches this path."
       }
     },
+    "computer-removal": {
+      "frame": "response",
+      "method": "engram.revoke",
+      "reply": {
+        "result": {
+          "complete": true,
+          "keyEpoch": 1,
+          "revoked": true,
+          "rotation": "landed"
+        }
+      },
+      "request": {
+        "devicePseudonym": "33333333333333333333333333333333"
+      }
+    },
     "computers": {
       "frame": "response",
       "method": "backup.computers",
@@ -162,6 +177,37 @@
               "keyChangeOwed": true,
               "machine": null,
               "removed": true,
+              "thisComputer": false
+            }
+          ]
+        }
+      }
+    },
+    "computers-removed-computer": {
+      "frame": "response",
+      "method": "backup.computers",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "addedAt": 1799999940000,
+              "computer": "00000000000000000000000000000001",
+              "lastBackupAt": 1800000000000,
+              "lastGeneration": 1,
+              "machine": null,
+              "name": "Example computer",
+              "restorePoints": 1,
+              "state": "up_to_date",
+              "thisComputer": true
+            },
+            {
+              "computer": "33333333333333333333333333333333",
+              "lastBackupAt": 1800000000000,
+              "lastGeneration": 1,
+              "machine": null,
+              "name": "Example peer",
+              "removed": true,
+              "restorePoints": 1,
               "thisComputer": false
             }
           ]

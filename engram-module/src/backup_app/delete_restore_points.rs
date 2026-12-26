@@ -1,6 +1,7 @@
 use super::jobs::blocking;
 use super::request_keys::{storage, Answer, Refusal, RequestKey, Scope};
 use crate::enrollment::chain::{landed_but_unreconciled, sync_chain};
+use crate::enrollment::device_name;
 use crate::{cloud, hex16, keystore, EngramState, RunGuard};
 use engram_core::control::LifecycleAct;
 use engram_store::{BackupRequestPending, BackupRequestUpdate};
@@ -190,11 +191,25 @@ fn prepare(
         match params.get("viewDigest") {
             Some(approved) if approved.as_str() != Some(&digest) => Err(plan.changed()),
             _ if plan.is_empty() => Ok(plan.reply(Some(false))),
-            Some(_) => return confirm(plan, cloud.ks.device_pseudonym),
+            Some(_) => {
+                learn_name(&cloud, plan.device);
+                return confirm(plan, cloud.ks.device_pseudonym);
+            }
             None => Err(invalid("viewDigest from the dry run is required")),
         }
     };
     Ok(Prepared::Reply(request.commit(scope, |_, _| Ok(answer))))
+}
+
+/// The question says whose backups go. After a restart nothing may have read the
+/// names yet. A name that can't be read shows as the start of the computer's ID.
+fn learn_name(cloud: &Cloud, device: [u8; 16]) {
+    if device == cloud.ks.device_pseudonym || device_name::known(&device).is_some() {
+        return;
+    }
+    if let Ok(reply) = cloud.target.get_roster(&cloud.ks.account_id) {
+        device_name::roster_names(&cloud.ks, &reply);
+    }
 }
 
 fn confirm(plan: Plan, signer: [u8; 16]) -> Result<Prepared, Refusal> {

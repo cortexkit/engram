@@ -1,58 +1,5 @@
 use super::*;
-use crate::enrollment::device_name;
 use crate::management::{dispatch_management_op, BACKUP_COMPUTERS_OP, BACKUP_LIST_OP};
-
-fn named<T>(name: &'static str, run: impl FnOnce() -> T) -> T {
-    struct Reset(Option<&'static str>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            device_name::TEST_NAME.set(self.0);
-        }
-    }
-    let _reset = Reset(device_name::TEST_NAME.replace(Some(name)));
-    run()
-}
-
-/// Joins a second computer to the account of `first` and backs it up once.
-fn second_computer_with_a_backup(
-    first: &EngramState,
-    worker: &WorkerHarness,
-    source: &Value,
-) -> (std::path::PathBuf, String) {
-    let (path, second) = test_support::ceremony_test_state();
-    let account = first.enrollment().unwrap().account_id;
-    let url = worker.base_url();
-    let request = second
-        .enroll_request(&json!({"accountId": hex16(&account)}))
-        .unwrap();
-    let challenge = first
-        .enroll_challenge(&json!({"requestBlob": request["requestBlob"]}))
-        .unwrap();
-    let approval = first
-        .enroll_approve(&json!({
-            "confirm": true, "challengeId": challenge["challengeId"], "workerUrl": url,
-        }))
-        .unwrap();
-    // The names that were read are kept for the whole process, so this one must
-    // not appear in any other test.
-    let complete = named("Attic laptop", || {
-        second.enroll_complete(&json!({
-            "challengeBlob": challenge["challengeBlob"],
-            "approveBlob": approval["approveBlob"], "workerUrl": url,
-        }))
-    })
-    .unwrap();
-    let mut capture = source.clone();
-    capture.as_object_mut().unwrap().remove("accountJwt");
-    assert_eq!(
-        second.backup_run_management(&capture).unwrap()["published"],
-        true
-    );
-    (
-        path,
-        complete["devicePseudonym"].as_str().unwrap().to_owned(),
-    )
-}
 
 #[test]
 fn the_last_restore_point_of_a_removed_computer_goes_and_the_question_says_so() {
@@ -60,7 +7,10 @@ fn the_last_restore_point_of_a_removed_computer_goes_and_the_question_says_so() 
     let (worker, path, state, source) =
         test_support::upload_retry_fixture([0xD7; 16]).expect("a real Worker is required");
     let _home = crate::session::TestDirectory(path.clone());
-    let (other_path, laptop) = second_computer_with_a_backup(&state, &worker, &source);
+    // The names that were read are kept for the whole process, so this one must
+    // not appear in any other test.
+    let (other_path, laptop) =
+        test_support::join_with_a_backup(&state, &worker, &source, "Attic laptop");
     let _other_home = crate::session::TestDirectory(other_path);
     let url = json!(worker.base_url());
     let listed = |state: &EngramState| {
@@ -71,28 +21,41 @@ fn the_last_restore_point_of_a_removed_computer_goes_and_the_question_says_so() 
         );
         list.unwrap()["items"].clone()
     };
-    let shows_laptop = |state: &EngramState| {
-        dispatch_management_op(state, BACKUP_COMPUTERS_OP, &json!({"workerUrl": url})).unwrap()
-            ["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["computer"] == laptop.as_str())
+    let laptop_row = |state: &EngramState| {
+        let computers =
+            dispatch_management_op(state, BACKUP_COMPUTERS_OP, &json!({"workerUrl": url})).unwrap();
+        let rows = computers["items"].as_array().unwrap();
+        rows.iter()
+            .find(|item| item["computer"] == laptop.as_str())
+            .cloned()
     };
-    assert!(shows_laptop(&state), "this read also learns the name");
+    let member = laptop_row(&state).expect("a computer in the backup is listed");
+    assert_eq!(member["name"], "Attic laptop");
+    assert!(member.get("removed").is_none(), "{member}");
     assert_eq!(listed(&state)[0]["deletableReason"], "newest");
 
     let removed = state
         .revoke(&json!({"confirm": true, "devicePseudonym": laptop, "workerUrl": url}))
         .unwrap();
     assert_eq!(removed["complete"], true);
-    assert!(!shows_laptop(&state));
+    // The removal changed the keys, and the name is still sealed with the old one.
+    assert_eq!(removed["rotation"], "landed");
+    assert_eq!(
+        laptop_row(&state).expect("its backup is still here"),
+        json!({
+            "computer": laptop, "thisComputer": false, "machine": null, "removed": true,
+            "name": "Attic laptop", "restorePoints": 1, "lastGeneration": member["lastGeneration"],
+            "lastBackupAt": member["lastBackupAt"],
+        })
+    );
     let rows = listed(&state);
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["deletable"], true, "the Worker allows it: {rows}");
 
     let account = state.enrollment().unwrap().account_id;
     let state = with_operator(state);
+    // As after a restart: nothing has read the names yet.
+    crate::enrollment::device_name::forget(&crate::hex_to_16(&laptop).unwrap());
     runtime().block_on(async {
         let mut act = json!({
             "requestKey": "preview", "computer": laptop, "workerUrl": url, "dryRun": true,
@@ -131,5 +94,38 @@ fn the_last_restore_point_of_a_removed_computer_goes_and_the_question_says_so() 
     hook(json!({"operation":"retention_fixture","data":{"action":"scan","watermark":1000}}));
     hook(json!({"operation":"run_alarm","task":"GenerationRemoval"}));
     assert_eq!(listed(&state), json!([]));
-    assert!(!shows_laptop(&state));
+    assert_eq!(
+        laptop_row(&state),
+        None,
+        "the name went with the last backup"
+    );
+}
+
+/// A computer that joins later never saw the removed one, and gets the old keys
+/// with the new ones.
+#[test]
+fn a_computer_that_joins_later_reads_the_name_of_a_removed_one() {
+    let _kdf = test_support::kdf();
+    let (worker, path, state, source) =
+        test_support::upload_retry_fixture([0xD8; 16]).expect("a real Worker is required");
+    let _home = crate::session::TestDirectory(path);
+    let (cellar_path, cellar) =
+        test_support::join_with_a_backup(&state, &worker, &source, "Cellar laptop");
+    let _cellar_home = crate::session::TestDirectory(cellar_path);
+    let url = json!(worker.base_url());
+    let removed = state
+        .revoke(&json!({"devicePseudonym": cellar, "workerUrl": url}))
+        .unwrap();
+    assert_eq!(removed["rotation"], "landed");
+    let later = test_support::join_with_a_backup(&state, &worker, &source, "Porch desktop");
+    let later_home = crate::session::TestDirectory(later.0);
+    let (_, later) = test_support::ceremony_test_state_at(later_home.0.clone());
+    crate::enrollment::device_name::forget(&crate::hex_to_16(&cellar).unwrap());
+    let computers =
+        dispatch_management_op(&later, BACKUP_COMPUTERS_OP, &json!({"workerUrl": url})).unwrap();
+    let rows = computers["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{computers}");
+    let row = rows.iter().find(|row| row["computer"] == cellar.as_str());
+    assert_eq!(row.unwrap()["name"], "Cellar laptop");
+    assert_eq!(row.unwrap()["removed"], true);
 }

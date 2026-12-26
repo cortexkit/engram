@@ -2,6 +2,7 @@ use super::list::{GenerationPage, GenerationState};
 use super::{EngramState, Refusal};
 use crate::enrollment::{device_name, ensure_worker_token_resyncing};
 use crate::{hex16, store_error};
+use engram_core::device_name::ComputerMetadata;
 use engram_store::EngramStore;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,7 +29,7 @@ impl Summary {
         })
     }
 
-    fn add_to(&self, item: &mut Value, now: u64) {
+    fn add_state_to(&self, item: &mut Value, now: u64) {
         item["state"] = json!(if self
             .last_backup
             .is_some_and(|at| now.saturating_sub(at) < BEHIND_MS)
@@ -37,6 +38,9 @@ impl Summary {
         } else {
             "behind"
         });
+    }
+
+    fn add_to(&self, item: &mut Value) {
         if let Some(kept) = self.kept {
             item["restorePoints"] = json!(kept);
         }
@@ -47,6 +51,29 @@ impl Summary {
             item["lastGeneration"] = json!(generation);
         }
     }
+}
+
+/// The computers in `metadata` that were removed from the backup. The cloud
+/// keeps a removed computer's name for as long as it has a backup of it.
+///
+/// `reply` is the answer that the names came with. A computer that joined a
+/// moment ago isn't in the local `roster` yet, but the cloud's own list has it.
+/// Without that list nobody counts as removed.
+fn removed(
+    roster: &BTreeSet<[u8; 16]>,
+    reply: Option<&Value>,
+    metadata: BTreeMap<[u8; 16], ComputerMetadata>,
+) -> BTreeMap<[u8; 16], String> {
+    let Some(listed) = reply.and_then(|reply| reply["devices"].as_array()) else {
+        return BTreeMap::new();
+    };
+    metadata
+        .into_iter()
+        .filter(|(device, _)| {
+            !roster.contains(device) && !listed.iter().any(|id| *id == hex16(device))
+        })
+        .map(|(device, computer)| (device, computer.name))
+        .collect()
 }
 
 fn cloud_summaries(
@@ -99,7 +126,8 @@ impl EngramState {
             .as_ref()
             .and_then(|target| target.get_roster(&ks.account_id).ok());
         // Refreshing a token at a stale head may have verified and saved a new roster.
-        // Only the local, verified membership selects rows, never the name reply.
+        // Only the local, verified membership selects the rows of its members,
+        // never the name reply.
         let ks = target
             .as_ref()
             .and_then(|_| self.enrollment_checked().ok().flatten())
@@ -118,6 +146,11 @@ impl EngramState {
             .iter()
             .map(|(_, device)| *device)
             .collect();
+        let mut members: BTreeMap<_, _> = roster
+            .iter()
+            .filter_map(|device| Some((*device, metadata.remove(device)?)))
+            .collect();
+        let removed = removed(&roster, names_reply.as_ref(), metadata);
         let added_at = self
             .keystore
             .as_ref()
@@ -133,7 +166,10 @@ impl EngramState {
                 })
                 .ok()
             })
-            .map(|page| cloud_summaries(&roster, page))
+            .map(|page| {
+                let named = roster.iter().chain(removed.keys()).copied().collect();
+                cloud_summaries(&named, page)
+            })
             .unwrap_or_default();
         let mut local = self.store.as_ref().map(Summary::local).transpose()?;
         if let Some(local) = &mut local {
@@ -143,7 +179,7 @@ impl EngramState {
         let mut items = Vec::with_capacity(roster.len());
         for computer in roster {
             let this = computer == own;
-            let record = metadata.remove(&computer);
+            let record = members.remove(&computer);
             let machine = record.as_ref().and_then(|record| record.machine.as_deref());
             let mut item =
                 json!({"computer": hex16(&computer), "thisComputer": this, "machine": machine});
@@ -163,7 +199,21 @@ impl EngramState {
             } else {
                 cloud.get(&computer)
             } {
-                summary.add_to(&mut item, now);
+                summary.add_state_to(&mut item, now);
+                summary.add_to(&mut item);
+            }
+            items.push(item);
+        }
+        // A person who looks for a backup of a removed computer, or deletes it,
+        // has to see whose it is. Such a computer makes no more backups, so it
+        // has no `state`, and it needs no `machine`: nothing goes on with it.
+        for (computer, name) in removed {
+            let mut item = json!({
+                "computer": hex16(&computer), "thisComputer": false, "machine": null,
+                "removed": true, "name": name,
+            });
+            if let Some(summary) = cloud.get(&computer) {
+                summary.add_to(&mut item);
             }
             items.push(item);
         }
@@ -188,5 +238,38 @@ impl EngramState {
             }
         }
         Ok(json!({"items": items}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_computer_that_no_list_has_counts_as_removed() {
+        let [here, joined, gone] = [[1u8; 16], [2; 16], [3; 16]];
+        let names = || {
+            let name = |id: [u8; 16]| {
+                let name = format!("Computer {}", id[0]);
+                (
+                    id,
+                    ComputerMetadata {
+                        name,
+                        machine: None,
+                    },
+                )
+            };
+            BTreeMap::from([here, joined, gone].map(name))
+        };
+        let roster = BTreeSet::from([here]);
+        // `joined` was added a moment ago, and only the cloud knows it so far.
+        let reply = json!({"devices": [hex16(&here), hex16(&joined)]});
+        assert_eq!(
+            removed(&roster, Some(&reply), names()),
+            BTreeMap::from([(gone, "Computer 3".into())])
+        );
+        // An answer that doesn't say who is on the list proves nothing.
+        assert!(removed(&roster, Some(&json!({})), names()).is_empty());
+        assert!(removed(&roster, None, names()).is_empty());
     }
 }
