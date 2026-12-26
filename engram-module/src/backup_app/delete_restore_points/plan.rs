@@ -65,14 +65,20 @@ impl Query {
     }
 
     pub fn plan(&self, cloud: &Cloud) -> Result<Plan, Refusal> {
-        let rows = read_rows(cloud, self.device, &self.selector)?;
+        let mut rows = read_rows(cloud, self.device, &self.selector)?;
+        let all = if rows
+            .values()
+            .any(|row| matches!(row.blocked, Some(None | Some(Blocker::HoldsLastCopy))))
+        {
+            read_rows(cloud, self.device, &Selector::OlderThan(u64::MAX))?
+        } else {
+            BTreeMap::new()
+        };
+        allow_last_copies(&mut rows, &all);
         let mut plan = Plan::resolve(self, cloud.ks.account_generation, rows)?;
         // The Worker blocks the newest point of every computer on the account,
         // so a plan can only cover all points of a computer that was removed.
-        if !plan.is_empty() {
-            let all = read_rows(cloud, self.device, &Selector::OlderThan(u64::MAX))?;
-            plan.removes_last = plan.covers(&all);
-        }
+        plan.removes_last = !plan.is_empty() && plan.covers(&all);
         Ok(plan)
     }
 }
@@ -113,6 +119,27 @@ fn read_rows(
         }
         let Some(next) = next else { return Ok(found) };
         after = next;
+    }
+}
+
+/// What holds a last copy goes only together with everything that its computer
+/// still has in the cloud, and then nothing keeps it. `all` is what the computer
+/// has. The Worker decides by the same rule. It never applies to a computer that is
+/// still in the backup, because the newest backup of that one can't be selected.
+fn allow_last_copies(selected: &mut BTreeMap<u64, Generation>, all: &BTreeMap<u64, Generation>) {
+    let can_go =
+        |row: &&Generation| matches!(row.blocked, Some(None | Some(Blocker::HoldsLastCopy)));
+    let going = selected.values().filter(can_go).count();
+    let everything = all.values().all(|row| {
+        row.state == GenerationState::Removing
+            || selected.get(&row.rank).as_ref().is_some_and(can_go)
+    });
+    if everything && going <= DELETE_GENERATIONS_MAX {
+        for row in selected.values_mut() {
+            if row.blocked == Some(Some(Blocker::HoldsLastCopy)) {
+                row.blocked = Some(None);
+            }
+        }
     }
 }
 
@@ -294,7 +321,7 @@ impl Plan {
         let first = date(self.points.iter().map(|p| p.captured_at).min().unwrap());
         let last = date(self.points.iter().map(|p| p.captured_at).max().unwrap());
         let frees = self.estimate.map_or_else(String::new, |bytes| {
-            format!(", freeing about {}", crate::approval::human_bytes(bytes))
+            format!(", freeing up to {}", crate::approval::human_bytes(bytes))
         });
         crate::operator_confirm::summary(format!(
             "Delete {} restore points of {who} from {first} to {last}{frees}?",
@@ -305,7 +332,11 @@ impl Plan {
 
     pub fn recheck(&self, cloud: &Cloud) -> Result<(), Refusal> {
         let ranks = self.points.iter().map(|p| p.rank).collect();
-        let rows = read_rows(cloud, self.device, &Selector::Ranks(ranks))?;
+        let mut rows = read_rows(cloud, self.device, &Selector::Ranks(ranks))?;
+        if self.removes_last {
+            let all = read_rows(cloud, self.device, &Selector::OlderThan(u64::MAX))?;
+            allow_last_copies(&mut rows, &all);
+        }
         let mut keep = Vec::new();
         for point in &self.points {
             let reason = match rows.get(&point.rank) {
@@ -413,7 +444,7 @@ mod tests {
         );
         let summary = plan.summary([0; 16]).unwrap();
         assert!(summary.len() <= 200 && summary.contains("Delete 256 restore points"));
-        assert!(summary.contains(&"11".repeat(16)) && summary.contains("freeing about"));
+        assert!(summary.contains(&"11".repeat(16)) && summary.contains("freeing up to"));
     }
 
     #[test]
@@ -448,7 +479,7 @@ mod tests {
         assert_eq!(
             plan.summary([0; 16]).unwrap(),
             "Delete 256 restore points of \"Hallway laptop\" from 1970-01-01 to 1970-01-01, \
-             freeing about 768.0 GB?"
+             freeing up to 768.0 GB?"
         );
         record(&format!("Hallway {}", "x".repeat(56)));
         let question = plan.summary([0; 16]).unwrap();
@@ -479,6 +510,60 @@ mod tests {
             ])
         );
     }
+    #[test]
+    fn last_copies_go_only_with_everything_that_a_computer_has() {
+        let held = json!("holds_last_copy");
+        let rows = |rows: &[(u64, &Value)]| {
+            rows.iter()
+                .map(|(rank, blocker)| (*rank, row(*rank, *rank, (*blocker).clone(), json!(10))))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let (free, used) = (Value::Null, json!("in_use"));
+        let all = rows(&[(1, &held), (2, &free), (3, &held)]);
+        for (selected, all, lifted) in [
+            (all.clone(), all.clone(), true),
+            (rows(&[(1, &held), (2, &free)]), all.clone(), false),
+            (rows(&[(1, &held), (3, &held)]), all.clone(), false),
+            // The deletion can't have the one that a restore reads.
+            (
+                rows(&[(1, &held), (2, &used), (3, &held)]),
+                rows(&[(1, &held), (2, &used), (3, &held)]),
+                false,
+            ),
+            // The newest of a computer that is still in the backup.
+            (
+                rows(&[(1, &held), (3, &json!("newest"))]),
+                rows(&[(1, &held), (3, &json!("newest"))]),
+                false,
+            ),
+        ] {
+            let blocked = |rows: &BTreeMap<u64, Generation>| {
+                rows.values()
+                    .filter(|row| row.blocked == Some(Some(Blocker::HoldsLastCopy)))
+                    .count()
+            };
+            let (mut selected, before) = (selected.clone(), blocked(&selected));
+            allow_last_copies(&mut selected, &all);
+            assert_eq!(blocked(&selected), if lifted { 0 } else { before });
+        }
+        // One that is being removed is as good as gone.
+        let mut left = all.clone();
+        left.get_mut(&2).unwrap().state = GenerationState::Removing;
+        left.get_mut(&2).unwrap().blocked = Some(Some(Blocker::Removing));
+        let mut selected = rows(&[(1, &held), (3, &held)]);
+        allow_last_copies(&mut selected, &left);
+        assert!(selected.values().all(|row| row.blocked == Some(None)));
+
+        // More than one deletion takes: what holds a last copy waits for the end.
+        let mut many = (1..=257)
+            .map(|rank| (rank, row(rank, rank, Value::Null, json!(10))))
+            .collect::<BTreeMap<_, _>>();
+        many.get_mut(&1).unwrap().blocked = Some(Some(Blocker::HoldsLastCopy));
+        let mut selected = many.clone();
+        allow_last_copies(&mut selected, &many);
+        assert!(selected[&1].blocked == Some(Some(Blocker::HoldsLastCopy)));
+    }
+
     #[test]
     fn removes_last_only_if_every_other_point_is_already_going() {
         let select = |ranks: &[u64]| Query {

@@ -43,7 +43,7 @@ impl Blocker {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct Generation {
     #[serde(deserialize_with = "hex_id")]
     pub(super) device: [u8; 16],
