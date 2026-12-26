@@ -202,7 +202,7 @@ impl Incoming<'_> {
         let now = (self.now)();
         if let Some(first) = self
             .store
-            .backup_join_rate_start(&computer.id, now.saturating_sub(HOUR_MS))
+            .backup_join_rate_start(&computer.id, now.saturating_sub(HOUR_MS), now)
             .map_err(store_error)?
         {
             let mut error = CallRefusal::new(
@@ -617,7 +617,12 @@ pub(crate) async fn run(state: Arc<EngramState>) {
         }
         if state.recovery_request_refusal().is_none() {
             let _guard = state.backup_join_incoming.lock.lock().await;
-            let _ = incoming.tick().await;
+            if let Err((code, detail)) = incoming.tick().await {
+                static LIMIT: crate::LogLimit = crate::LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(code = %code, detail = %detail, "could not check requests to join backups; trying again later");
+                }
+            }
         }
     }
 }

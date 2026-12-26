@@ -847,15 +847,36 @@ async fn backup_join_requests_that_a_person_allowed_do_not_count_for_the_limit()
     ] {
         two.phase = phase;
         save(&f.store, &two).unwrap();
-        let limit = f.store.backup_join_rate_start(PEER, NOW - HOUR_MS).unwrap();
+        let limit = f
+            .store
+            .backup_join_rate_start(PEER, NOW - HOUR_MS, NOW)
+            .unwrap();
         assert_eq!(limit, None);
     }
     for phase in [Phase::Pending, Phase::TimedOut, Phase::Withdrawn] {
         two.phase = phase;
         save(&f.store, &two).unwrap();
-        let limit = f.store.backup_join_rate_start(PEER, NOW - HOUR_MS).unwrap();
+        let limit = f
+            .store
+            .backup_join_rate_start(PEER, NOW - HOUR_MS, NOW)
+            .unwrap();
         assert_eq!(limit, Some(NOW));
     }
+}
+
+#[tokio::test]
+async fn backup_join_requests_from_a_clock_that_was_ahead_do_not_count() {
+    let f = Fixture::new();
+    f.seal("allowed").await;
+    CLOCK.set(NOW + 1000);
+    for id in ["one", "two", "three"] {
+        assert_eq!(f.file(id).await.unwrap()["state"], "waiting_for_person");
+        f.double.cards.lock().unwrap().answer("deny", None, None);
+        f.tick().await;
+        assert_eq!(f.status(id).await["state"], "declined");
+    }
+    CLOCK.set(NOW);
+    assert_eq!(f.file("four").await.unwrap()["state"], "waiting_for_person");
 }
 
 #[tokio::test]

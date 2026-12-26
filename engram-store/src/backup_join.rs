@@ -189,7 +189,7 @@ impl EngramStore {
         })
     }
 
-    /// When the third-newest request of `computer` since `since_ms` came, if there
+    /// When the third-newest request of `computer` in `(since_ms, now_ms]` came, if there
     /// are that many. One that a person allowed doesn't count: this keeps a
     /// computer from flooding a person with cards, and that one was welcome.
     /// `failed` also comes only after a yes.
@@ -197,13 +197,15 @@ impl EngramStore {
         &self,
         computer: &str,
         since_ms: u64,
+        now_ms: u64,
     ) -> Result<Option<u64>, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.query_row(
                 "SELECT created_at_ms FROM backup_join_offers WHERE computer=?1 AND created_at_ms>?2
+                   AND created_at_ms<=?3
                    AND phase NOT IN ('authorized','approving','approved','failed')
                  ORDER BY created_at_ms DESC LIMIT 1 OFFSET 2",
-                params![computer, sql_u64(since_ms)?],
+                params![computer, sql_u64(since_ms)?, sql_u64(now_ms)?],
                 |row| get_unsigned(row, 0),
             ).optional()
         })
