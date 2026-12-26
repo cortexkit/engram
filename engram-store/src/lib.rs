@@ -13083,7 +13083,7 @@ mod tests {
                     if hub_cuts::is_kept_local_session_table(&table)
                         || table == UNENROLL_FLOORED_TABLE
                         || project_files::LOCAL_TABLES.contains(&table.as_str())
-                        // `finished_restores_outlive_the_enrollment`
+                        // `restores_outlive_the_enrollment`
                         || matches!(table.as_str(), "restore_journal" | "restore_run_details")
                     {
                         continue;
@@ -13117,10 +13117,12 @@ mod tests {
         assert_eq!(allocator, 0);
     }
 
-    /// The copy of the files that a restore replaced is deleted by its rows, so
-    /// they stay until then. A pause belongs to the account.
+    /// The rows of a restore are the only record of where it put the files it
+    /// replaced. A finished one deletes that copy by them, and an interrupted one
+    /// is undone by them, so they stay with their details. A pause belongs to the
+    /// account.
     #[test]
-    fn finished_restores_outlive_the_enrollment() {
+    fn restores_outlive_the_enrollment() {
         for replacing in [false, true] {
             let (_dir, s) = store();
             let account = [6; 16];
@@ -13130,6 +13132,7 @@ mod tests {
                         (1u8, ["committed", "committed"]),
                         (2, ["rolled_back", "committed"]),
                         (3, ["committed", "installing"]),
+                        (4, ["prepared", "prepared"]),
                     ] {
                         for (entry, state) in states.iter().enumerate() {
                             conn.execute(
@@ -13152,24 +13155,24 @@ mod tests {
                 })
             })
             .unwrap();
+            let restores = || {
+                s.inner
+                    .with_conn(|conn| {
+                        Ok((
+                            table_rows(conn, "restore_journal")?,
+                            table_rows(conn, "restore_run_details")?,
+                        ))
+                    })
+                    .unwrap()
+            };
+            let before = restores();
+            assert_eq!((before.0.len(), before.1.len()), (8, 4));
             if replacing {
                 s.clear_for_replacement(None, false).unwrap();
             } else {
                 s.clear_for_unenroll().unwrap();
             }
-            let ids = |table: &str| -> Vec<u8> {
-                s.inner
-                    .with_conn(|conn| {
-                        conn.prepare(&format!(
-                            "SELECT DISTINCT restore_id FROM {table} ORDER BY restore_id"
-                        ))?
-                        .query_map([], |row| Ok(row.get::<_, Vec<u8>>(0)?[0]))?
-                        .collect()
-                    })
-                    .unwrap()
-            };
-            assert_eq!(ids("restore_journal"), [1, 2]);
-            assert_eq!(ids("restore_run_details"), [1, 2]);
+            assert_eq!(restores(), before);
             assert_eq!(s.backup_pause(account, 2).unwrap().is_some(), replacing);
         }
     }

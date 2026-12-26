@@ -240,3 +240,6 @@ absent rather than creating an empty directory. Remove the undo, temp and discar
 copies once their contents are safe. Restart Engram. If it can verify the original at
 live, it records `RolledBack` and allows the owner to start. If health still
 reports the entry as ambiguous, leave the owner stopped. Do not edit the journal.
+The journal describes files on this computer, not the backup account. It stays
+when the computer leaves the backup or gets a new entry in it, and so does this
+protection.

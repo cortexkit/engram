@@ -1475,6 +1475,63 @@ fn ambiguous_restore_health_names_paths_and_manual_repair_allows_startup() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// The files of an interrupted restore stay on this computer when its backup
+/// setup goes away, so the record that names them has to stay, too.
+#[test]
+fn an_ambiguous_restore_stays_guarded_after_the_enrollment_is_gone() {
+    let _kdf_slot = crate::test_support::kdf();
+    for replacing in [false, true] {
+        let id = [0x4a; 16];
+        let (path, descriptor, live) = startup_restore_fixture(id, "installed", true, true);
+        upgrade_startup_fixture_to_shared(&descriptor, id);
+        let undo = path
+            .join("restore")
+            .join(hex16(&id))
+            .join("undo")
+            .join("configs_tree");
+        std::fs::write(live.join("data.bin"), b"owner wrote here").unwrap();
+        {
+            let store = engram_store::EngramStore::open(&descriptor).unwrap();
+            if replacing {
+                store.clear_for_replacement(None, false).unwrap();
+            } else {
+                store.clear_for_unenroll().unwrap();
+            }
+        }
+
+        let state = startup_restore_state(&path, &descriptor);
+        state.recover_pending_restore_runs().unwrap();
+        let refusal = state.check_restore_recovery_paths([&live]).unwrap_err();
+        assert_eq!(refusal.0, "restore_recovery_pending");
+        assert!(refusal.1.contains("configs_tree"), "{}", refusal.1);
+        state
+            .check_restore_recovery_paths([path.join("unrelated")])
+            .unwrap();
+        assert_eq!(
+            std::fs::read(live.join("data.bin")).unwrap(),
+            b"owner wrote here"
+        );
+        assert_eq!(
+            std::fs::read(undo.join("data.bin")).unwrap(),
+            b"pre-restore data"
+        );
+        drop(state);
+
+        // The repair that a person makes still ends it.
+        std::fs::rename(&live, path.join("saved-live")).unwrap();
+        std::fs::rename(&undo, &live).unwrap();
+        let state = startup_restore_state(&path, &descriptor);
+        state.recover_pending_restore_runs().unwrap();
+        state.check_restore_recovery_paths([&live]).unwrap();
+        assert_eq!(
+            state.store.as_ref().unwrap().restore_rows(id).unwrap()[0].state,
+            "rolled_back"
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
 fn seed_restore_unit_staging(
     home: &Path,
     store: &engram_store::EngramStore,
