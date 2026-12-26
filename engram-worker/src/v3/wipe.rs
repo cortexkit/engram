@@ -329,6 +329,11 @@ fn sql_page<B: SqlBackend>(
         if deleted < delete_limit {
             p.table += 1;
         }
+        if name == "v3_generations" {
+            // With its last backup goes the name of a removed computer. The
+            // computers on the list keep theirs.
+            rows.remove_unused_device_names()?;
+        }
     } else if !p.tasks_done {
         #[derive(Deserialize)]
         struct Task {
@@ -853,6 +858,50 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A wipe takes the last backup of every computer, so nobody needs the name
+    /// of a removed one afterwards. The others go on and keep theirs.
+    #[test]
+    fn a_wipe_drops_the_names_of_removed_computers_with_their_backups() {
+        use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
+        use std::sync::Arc;
+
+        let rows = SqlRows::new(CountingSql::new(
+            Arc::new(crate::test_sqlite::Sqlite::new()),
+            RequestCounters::new(Arc::new(InstanceGauge::new("wipe-names".into()))),
+        ));
+        rows.prepare_publish_schema().unwrap();
+        super::super::store::SqlStore::new(&rows).unwrap();
+        for sql in [
+            crate::rows_sql::DEVICE_NAMES_SCHEMA,
+            "INSERT INTO v2_roster(device) VALUES(x'01')",
+            "INSERT INTO v3_device_names VALUES(x'01',0,x'aa',1),(x'02',0,x'bb',1)",
+            "INSERT INTO v3_generations(device,rank,manifest_id,state,object_count,payload) VALUES(x'01',1,x'00',0,0,x''),(x'02',1,x'00',0,0,x'')",
+        ] {
+            exec(&rows, sql, &[]).unwrap();
+        }
+        let count = |table: &str| {
+            let sql = format!("SELECT COUNT(*) AS n FROM {table}");
+            query::<_, serde_json::Value>(&rows, &sql, &[]).unwrap()[0]["n"]
+                .as_u64()
+                .unwrap()
+        };
+        let mut progress = Progress::default();
+        while !rows.atomic(|| sql_page(&rows, &mut progress, 1)).unwrap().0 {
+            // One row at a time, so that a stop between two pages is seen, too.
+            assert_eq!(
+                count("v3_device_names"),
+                1 + u64::from(count("v3_generations") > 0)
+            );
+        }
+        assert_eq!(count("v3_generations"), 0);
+        let left = query::<_, serde_json::Value>(
+            &rows,
+            "SELECT hex(device) AS device FROM v3_device_names",
+            &[],
+        );
+        assert_eq!(left.unwrap()[0]["device"], "01");
     }
 
     #[test]

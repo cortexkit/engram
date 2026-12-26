@@ -2,9 +2,13 @@
 //! newer would ever release its last backup. `DEVICE` is on no roster here
 //! unless a test enrolls it.
 
-use super::{rank_refusal, refused, report, send, wire};
+use super::{append_roster, rank_refusal, refused, report, send, wire};
 use crate::{expect, id16, setup, Test, CLOCK_BASE, DAY, DEVICE, ENTRY, HOUR};
-use engram_core::cloud::v3::decide::QUARANTINE_GRACE_MS;
+use ed25519_dalek::SigningKey;
+use engram_core::{
+    cloud::{sync::device_pseudonym, v3::decide::QUARANTINE_GRACE_MS},
+    control::{self, LifecycleAct, RecordBody},
+};
 use engram_worker_harness::{hex, V2Credential};
 use serde_json::{json, Value};
 
@@ -174,4 +178,96 @@ fn being_off_the_roster_alone_never_lets_the_last_backup_go() {
     }
     assert_eq!(t.state(DEVICE, 1), Some(2));
     assert_eq!(t.state(DEVICE, 2), Some(0));
+}
+
+/// Whose backup it is has to be readable for as long as a person can restore or
+/// delete it.
+#[test]
+fn the_name_of_a_removed_computer_goes_with_its_last_backup() {
+    let (_h, mut t) = setup();
+    let now = t.now();
+    t.pause_at(now);
+    let own = device_pseudonym(t.key.verifying_key().as_bytes());
+    let keys = [44, 45].map(|seed| {
+        SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .to_bytes()
+    });
+    let [laptop, spare] = keys.map(|key| device_pseudonym(&key));
+    let mut listed = vec![own];
+    for (key, id) in keys.into_iter().zip([laptop, spare]) {
+        listed.push(id);
+        append_roster(
+            &mut t,
+            RecordBody::RosterAdd {
+                new_pubkey: key,
+                device_pseudonym: id,
+                ts: 2,
+            },
+            &listed,
+        );
+    }
+    t.sweep_fixture(json!({"action":"init"}));
+    t.sql("INSERT INTO v3_device_names SELECT device,0,device,1 FROM v2_roster");
+    let names = |t: &Test| -> Vec<String> {
+        let reply = t
+            .client
+            .get_v2(t.account, "roster", V2Credential::WorkerToken)
+            .unwrap();
+        let mut names: Vec<_> = expect(&reply, 200)["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name["device"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let sorted = |ids: &[[u8; 16]]| {
+        let mut ids: Vec<_> = ids.iter().map(|id| hex(id)).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(names(&t), sorted(&[own, laptop, spare]));
+    for (rank, head) in [(1, false), (2, true)] {
+        t.seed(laptop, rank, 0, None, now, head, false);
+    }
+
+    for (key, left) in keys.into_iter().zip([vec![own, spare], vec![own]]) {
+        append_roster(
+            &mut t,
+            RecordBody::RosterRevoke {
+                revoked_pubkey: key,
+                reason_class: 1,
+                ts: 3,
+            },
+            &left,
+        );
+    }
+    assert_eq!(names(&t), sorted(&[own, laptop]), "the spare had no backup");
+
+    report(&t, &t.key, 1);
+    for (rank, left) in [(1, vec![own, laptop]), (2, vec![own])] {
+        let record = control::sign_record(
+            t.head,
+            t.seq + 1,
+            &t.key,
+            RecordBody::Lifecycle(LifecycleAct::DeleteGenerations {
+                device: laptop,
+                ranks: vec![(rank, id16(rank as u8))],
+            }),
+        );
+        expect(&send(&t, &control::record_to_bytes(&record)), 200);
+        t.head = control::record_hash(&record);
+        t.seq += 1;
+        assert_eq!(
+            names(&t),
+            sorted(&[own, laptop]),
+            "backup {rank} is still being removed"
+        );
+        t.fixture(json!({"action":"scan","watermark":1000}));
+        expect(&t.run("GenerationRemoval"), 200);
+        assert_eq!(t.state(laptop, rank), None);
+        assert_eq!(names(&t), sorted(&left), "after backup {rank}");
+    }
 }

@@ -55,12 +55,38 @@ impl<B: SqlBackend> SqlRows<B> {
         Ok(())
     }
 
-    pub(super) fn remove_unrostered_device_names(&self) -> R<()> {
-        match self.counting().exec_direct(
-            "DELETE FROM v3_device_names WHERE device NOT IN (SELECT device FROM v2_roster)",
+    /// Drop the names of computers that nobody needs any more. The name of a
+    /// removed computer stays as long as the account holds a backup of it,
+    /// because a person can still restore or delete that backup and has to know
+    /// whose it is. Every step that takes a computer off the list or removes
+    /// its last backup calls this or `forget_device_name` in its transaction.
+    pub(crate) fn remove_unused_device_names(&self) -> R<()> {
+        const UNLISTED: &str =
+            "DELETE FROM v3_device_names WHERE device NOT IN (SELECT device FROM v2_roster)";
+        match self.delete_device_names(
+            &format!("{UNLISTED} AND NOT EXISTS (SELECT 1 FROM v3_generations g WHERE g.device=v3_device_names.device)"),
             &[],
         ) {
+            // An account from before v3 has no such backups.
+            Err(RowsError::Storage(error)) if error.contains("no such table: v3_generations") => {
+                self.delete_device_names(UNLISTED, &[])
+            }
+            done => done,
+        }
+    }
+
+    /// The same for one computer, right after some of its backups were removed.
+    pub(crate) fn forget_device_name(&self, device: [u8; 16]) -> R<()> {
+        self.delete_device_names(
+            "DELETE FROM v3_device_names WHERE device=?1 AND NOT EXISTS (SELECT 1 FROM v3_generations WHERE device=?1) AND NOT EXISTS (SELECT 1 FROM v2_roster WHERE device=?1)",
+            &[SqlParam::Blob(device.to_vec())],
+        )
+    }
+
+    fn delete_device_names(&self, sql: &str, params: &[SqlParam]) -> R<()> {
+        match self.counting().exec_direct(sql, params) {
             Ok(_) => Ok(()),
+            // The first name creates the table.
             Err(error) if error.contains("no such table: v3_device_names") => Ok(()),
             Err(error) => Err(RowsError::Storage(error)),
         }

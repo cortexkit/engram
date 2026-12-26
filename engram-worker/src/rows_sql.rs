@@ -1835,7 +1835,7 @@ impl<B: SqlBackend> SqlRows<B> {
                 .map(|device| vec![SqlParam::Blob(device.to_vec())])
                 .collect::<Vec<_>>();
             self.write_values("INSERT INTO v2_roster(device) VALUES", &values, "", false)?;
-            self.remove_unrostered_device_names()?;
+            self.remove_unused_device_names()?;
             return Ok(());
         }
         if let Effect::SetReseedPending(devices) = effect {
