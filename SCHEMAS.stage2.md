@@ -65,17 +65,18 @@ records its signed wipe act before sending it. Without a local journal, a
 default call may start only the first clean start of an unready account. A
 ready account refuses with `backup_wipe_fresh_required`; a running wipe is
 joined without signing another act. The join intent is durable while the
-cloud wipe runs, and is bound to the verified act after completion.
+cloud wipe runs, and is bound to the verified act after completion. If the
+running wipe was a deletion for lack of credit, there is no such act, and the
+join intent is removed instead.
 Calls without `fresh` resume
 that same act, including local clearing and control-chain synchronization;
 after completion they return its recorded result without another cloud wipe.
 If another record took the act's place in the account's history before it
 landed, a resume signs the same wipe for the new end of the history, without
 asking again. If that history already has another wipe at or after this place,
-the resume joins it instead. A resume never sends an act after a deletion for
-lack of credit that this device hasn't noted yet: it refuses with
-`backup_wipe_fresh_required`, and only `fresh:true` can then wipe what was
-backed up since.
+the resume joins it instead. A deletion for lack of credit since then counts as
+the recorded wipe, too: the resume sends no act, completes the record and keeps
+what was backed up after that deletion. Only `fresh:true` can wipe that.
 One call waits up to ten minutes for the cloud wipe; a longer wipe finishes on
 a later call. When the resume finds this device already has a publication
 head on the wiped account, it records the wipe complete without clearing local

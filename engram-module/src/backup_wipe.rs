@@ -105,25 +105,29 @@ pub(crate) fn handle(
 
     // A signed act names its place in the account's history. Once another
     // record has it, the act can never land, so nothing is left to resume, and
-    // a new wipe that the person asked for may take its journal over. The same
-    // goes for an act that is no longer sent on its own, because the cloud
-    // deleted the backups for lack of credit in the meantime.
+    // a new wipe that the person asked for may take its journal over. A wipe
+    // that a deletion for lack of credit made unnecessary is closed first, and
+    // the new one is then recorded as after any finished wipe.
     let abandoned = match &saved {
         Some(saved) if fresh && saved.phase == "prepared" => {
-            let answers = matches!(
+            if !matches!(
                 cloud_wipe(&target, ks.account_id)?,
                 CloudWipe::Answering { .. }
-            );
-            let replaceable = answers
-                && match act_place(&target, saved)? {
-                    ActPlace::Landed => false,
-                    ActPlace::Taken => true,
-                    ActPlace::Free => unnoted_credit_deletion(&target, store, ks.account_id)?,
-                };
-            if !replaceable {
+            ) {
                 return Err(incomplete());
             }
-            Some(saved.clone())
+            let place = act_place(&target, saved)?;
+            if place == ActPlace::Landed {
+                return Err(incomplete());
+            }
+            match unnoted_credit_deletion(state, &target, store, &ks)? {
+                Some(deletion) => {
+                    close_after_credit_deletion(state, store, &ks, saved, &deletion)?;
+                    None
+                }
+                None if place == ActPlace::Taken => Some(saved.clone()),
+                None => return Err(incomplete()),
+            }
         }
         _ => None,
     };
@@ -137,6 +141,12 @@ pub(crate) fn handle(
             CloudWipe::Running | CloudWipe::Draining { .. } => (Vec::new(), "joining", true),
             CloudWipe::Answering { ready: true } if !fresh => return Err(("backup_wipe_fresh_required".into(), "the account already completed a wipe; use fresh=true to explicitly request another destructive wipe".into())),
             CloudWipe::Answering { .. } => {
+                // A deletion for lack of credit that isn't noted when this wipe
+                // is resumed counts as newer than the wipe, so an older one has
+                // to be noted before the wipe is recorded.
+                if let Some(deletion) = unnoted_credit_deletion(state, &target, store, &ks)? {
+                    note_credit_deletion(state, store, &ks, &deletion)?;
+                }
                 let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
                 (target.prepare_backup_wipe(ks.account_id, &signer).map_err(cloud_route_error)?, "prepared", false)
             }
@@ -168,7 +178,12 @@ pub(crate) fn handle(
                 ActPlace::Taken => {}
                 ActPlace::Free => {
                     if resumed {
-                        refuse_after_credit_deletion(&target, store, ks.account_id)?;
+                        if let Some(deletion) = unnoted_credit_deletion(state, &target, store, &ks)?
+                        {
+                            return close_after_credit_deletion(
+                                state, store, &ks, &journal, &deletion,
+                            );
+                        }
                     }
                     let Err(error) =
                         target.post_signed_lifecycle_act(&ks.account_id, &journal.record_wire)
@@ -200,7 +215,12 @@ pub(crate) fn handle(
                     // Before the new act is saved: an older version sends a
                     // saved act without looking for such a deletion.
                     if resumed {
-                        refuse_after_credit_deletion(&target, store, ks.account_id)?;
+                        if let Some(deletion) = unnoted_credit_deletion(state, &target, store, &ks)?
+                        {
+                            return close_after_credit_deletion(
+                                state, store, &ks, &journal, &deletion,
+                            );
+                        }
                     }
                     wire
                 }
@@ -254,6 +274,13 @@ pub(crate) fn handle(
         }
 
         if journal.phase == "joining" {
+            // The wipe that was waited for can be a deletion for lack of credit,
+            // which has no signed act to join. If it was a signed one, the
+            // history still shows it, and it is dealt with like any wipe that
+            // another computer sent.
+            if let Some(deletion) = unnoted_credit_deletion(state, &target, store, &ks)? {
+                return close_after_credit_deletion(state, store, &ks, &journal, &deletion);
+            }
             let (_, wire) = joined_act(&target, ks.account_id).map_err(|failure| failure.reason)?;
             store
                 .bind_joined_backup_wipe(ks.account_id, &wire)
@@ -261,9 +288,13 @@ pub(crate) fn handle(
             journal.record_wire = wire;
         } else {
             if act_place(&target, &journal)? != ActPlace::Landed {
-                // The wipe that was waited for can be another computer's. It did
-                // what the recorded one was meant to do.
+                // The wipe that was waited for can be another computer's or a
+                // deletion for lack of credit. Either did what the recorded one
+                // was meant to do.
                 let NextAct::Joined(wire) = next_act(&target, &ks, &journal)? else {
+                    if let Some(deletion) = unnoted_credit_deletion(state, &target, store, &ks)? {
+                        return close_after_credit_deletion(state, store, &ks, &journal, &deletion);
+                    }
                     return Err((
                         "backup_wipe_not_landed".into(),
                         "the ready cloud does not contain the recorded wipe act".into(),
@@ -689,11 +720,24 @@ fn adopt_credit_wipe(
     {
         return Ok(false);
     }
+    clear_after_credit_deletion(state, store, ks, || {
+        store.adopt_credit_wipe(ks.account_id, at)
+    })
+}
+
+/// Run `clear`, which removes the records of uploads that a deletion for lack of
+/// credit made wrong and returns whether it did, and what has to follow it.
+fn clear_after_credit_deletion(
+    state: &EngramState,
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    clear: impl FnOnce() -> Result<bool, engram_store::EngramStoreError>,
+) -> Result<bool, (String, String)> {
     if let Some(kf) = state.keystore.as_ref() {
         crate::publication::newest_backup::forget(kf)?;
     }
     let adopted = state.with_session_clear(store, || {
-        let adopted = store.adopt_credit_wipe(ks.account_id, at)?;
+        let adopted = clear()?;
         if adopted {
             session::device_lease::forget_account(ks.account_id, ks.device_pseudonym);
         }
@@ -956,46 +1000,99 @@ fn next_act(
     )))
 }
 
-/// Refuse to send a wipe that the person agreed to in an earlier call if the
-/// cloud may have deleted the backups since then. What the account has now can
-/// all be newer than that agreement.
-fn refuse_after_credit_deletion(
-    target: &cloud::CloudTarget,
-    store: &engram_store::EngramStore,
-    account_id: [u8; 16],
-) -> Result<(), (String, String)> {
-    if unnoted_credit_deletion(target, store, account_id)? {
-        return Err((
-            "backup_wipe_fresh_required".into(),
-            "the cloud deleted the backups for lack of credit after this wipe was recorded; use \
-             fresh=true to wipe what was backed up since then"
-                .into(),
-        ));
-    }
-    Ok(())
+/// A deletion for lack of credit that this computer hasn't noted yet.
+struct CreditDeletion {
+    /// When the cloud deleted the backups, in the cloud's time.
+    at: u64,
+    /// Whether it removed what this computer's records describe. It didn't if
+    /// this computer has a backup in the cloud, which must be newer, or if it
+    /// joined the account later.
+    clears: bool,
 }
 
-/// Whether the cloud deleted the backups for lack of credit and this computer
-/// hasn't noted it. Such a deletion leaves no record in the signed history, and
-/// it isn't noted while a wipe is unfinished, so it can be newer than the wipe.
+/// The cloud's last deletion for lack of credit, if this computer hasn't noted
+/// it. Such a deletion leaves no record in the signed history. One that came
+/// before a wipe is noted when the wipe is recorded, and none is noted while a
+/// wipe is unfinished, so the one found on a resume is newer than the wipe.
 ///
 /// A backup of this computer in the cloud doesn't rule that out: older versions
 /// also uploaded while a wipe was unfinished.
 fn unnoted_credit_deletion(
+    state: &EngramState,
     target: &cloud::CloudTarget,
     store: &engram_store::EngramStore,
-    account_id: [u8; 16],
-) -> Result<bool, (String, String)> {
-    let cloud = target.get_state(&account_id).map_err(cloud_route_error)?;
+    ks: &keystore::Keystore,
+) -> Result<Option<CreditDeletion>, (String, String)> {
+    let cloud = target
+        .get_state(&ks.account_id)
+        .map_err(cloud_route_error)?;
     let Some(at) = crate::backup_app::credit::Status::read(&cloud)
         .and_then(|status| status.deleted_for_credit_at_ms)
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(store
-        .adopted_credit_wipe_at(account_id)
+    if store
+        .adopted_credit_wipe_at(ks.account_id)
         .map_err(store_error)?
-        .is_none_or(|noted| noted < at))
+        .is_some_and(|noted| noted >= at)
+    {
+        return Ok(None);
+    }
+    let clears = crate::backup_app::credit::completed_deletion(&cloud).is_some()
+        && !joined_after(state, target, store, ks, at)?;
+    Ok(Some(CreditDeletion { at, clears }))
+}
+
+/// Take a deletion for lack of credit into account while no wipe is unfinished.
+fn note_credit_deletion(
+    state: &EngramState,
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    deletion: &CreditDeletion,
+) -> Result<(), (String, String)> {
+    if deletion.clears {
+        adopt_credit_wipe(state, store, ks, deletion.at)?;
+    } else {
+        store
+            .skip_credit_wipe(ks.account_id, deletion.at)
+            .map_err(store_error)?;
+    }
+    Ok(())
+}
+
+/// End a recorded wipe that hasn't deleted anything, because the cloud has
+/// deleted the backups for lack of credit since. That removed what the person
+/// agreed to lose. Sending the wipe now would also remove what was backed up
+/// after it.
+fn close_after_credit_deletion(
+    state: &EngramState,
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    journal: &engram_store::BackupWipeJournal,
+    deletion: &CreditDeletion,
+) -> Result<serde_json::Value, (String, String)> {
+    let result = json!({
+        "wiped": true,
+        "complete": true,
+        "resumed": true,
+        "detail": "the cloud had already deleted the backups for lack of credit, so the recorded wipe was closed without being sent; backups that were made after that deletion stay",
+    });
+    let close = || {
+        store.close_backup_wipe_after_credit_deletion(
+            journal,
+            &result.to_string(),
+            deletion.at,
+            deletion.clears,
+        )
+    };
+    if deletion.clears {
+        clear_after_credit_deletion(state, store, ks, || close().map(|()| true))?;
+    } else {
+        close().map_err(store_error)?;
+        // Conversations waited while the wipe was unfinished.
+        SESSION_WRITER_WAKE.notify_one();
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
