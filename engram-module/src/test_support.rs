@@ -2370,6 +2370,40 @@ pub(crate) fn ceremony_test_storage_descriptor(
     }
 }
 
+/// Wait until the store's writer lease is free to take, then drop that lease.
+///
+/// A restore's pin release runs on a detached thread that holds a `CloudTarget`
+/// clone carrying store handles; the writer lease is held until that thread's
+/// store drops. Use after dropping the fixture's own state and before removing
+/// the directory on Windows. Panics after 45s if the lease is still held, or on
+/// any lease error other than contention.
+pub(crate) fn wait_for_store_closed(store_dir: &std::path::Path) {
+    let descriptor = ceremony_test_storage_descriptor(store_dir);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        match cortexkit_store::acquire_store_lease(&descriptor) {
+            Ok(lease) => {
+                drop(lease);
+                return;
+            }
+            Err(cortexkit_store::StoreError::Lease(cortexkit_store::LeaseError::Held {
+                ..
+            })) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "store writer lease at {} is still held",
+                    store_dir.display()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => panic!(
+                "store writer lease at {} failed: {error:?}",
+                store_dir.display()
+            ),
+        }
+    }
+}
+
 /// Opens a test store and keystore under one isolated fixture directory.
 pub(crate) fn ceremony_test_state() -> (std::path::PathBuf, EngramState) {
     ceremony_test_state_at(ceremony_test_dir())

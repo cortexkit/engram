@@ -423,10 +423,18 @@ async fn boot_reconciles_job_states_and_replays_an_unanswered_start() {
 fn a_crash_after_the_restore_doesnt_lose_that_a_database_was_damaged() {
     use crate::restore_runtime::tests::damaged::{backed_up, Damaged};
     let _kdf_slot = crate::test_support::kdf();
-    let f = backed_up("b");
-    let request = |target: &str| f.request(&f.home.join(target));
-    let (interrupted, uninterrupted) = (request("interrupted"), request("uninterrupted"));
-    let Damaged { home, state, .. } = f;
+    // A partial-move remainder (`..`) keeps its source database connection open
+    // until the end of `f`'s scope. End that scope here so the source database
+    // closes before restore writes into `home` and cleanup removes `home`.
+    let (home, state, interrupted, uninterrupted) = {
+        let f = backed_up("b");
+        let (interrupted, uninterrupted) = (
+            f.request(&f.home.join("interrupted")),
+            f.request(&f.home.join("uninterrupted")),
+        );
+        let Damaged { home, state, .. } = f;
+        (home, state, interrupted, uninterrupted)
+    };
     let restore = |state: &EngramState, id, params: &Value| {
         let scope = Scope::read(state).unwrap();
         let now = now_ms();

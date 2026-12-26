@@ -905,6 +905,7 @@ fn pieced_two_generation_reuse_restores_from_cloud_alone() {
         );
     }
     drop(state);
+    crate::test_support::wait_for_store_closed(&path);
     std::fs::remove_dir_all(path).unwrap();
     drop(worker);
 }
@@ -1014,7 +1015,10 @@ fn pieced_retention_piece_survives_while_reused_and_unreferenced_after_last_ref(
     // closure/support tables as every other object type (proven for
     // claims in engram-worker/tests/it/index_piece.rs); this test proves
     // the module side: survival while reused and unreferenced afterwards.
+    // `target` carries store handles for sync cleanup and usage reports.
+    drop(target);
     drop(state);
+    crate::test_support::wait_for_store_closed(&path);
     std::fs::remove_dir_all(path).unwrap();
     drop(worker);
 }
@@ -1510,6 +1514,7 @@ fn entorhinal_down_skips_repos_but_module_data_still_publishes() {
         vec![0x42; 96_000]
     );
     drop(state);
+    crate::test_support::wait_for_store_closed(&path);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -1728,6 +1733,8 @@ fn repo_over_backup_limit_carries_published_copy_and_restores_it() {
     let status = state.status(&json!({}));
     assert_eq!(status["repoBackup"]["skips"][0]["carried"], false);
     drop(state);
+    // This fixture keeps its store in `engram/` under the data home.
+    crate::test_support::wait_for_store_closed(&path.join("engram"));
     std::fs::remove_dir_all(path).unwrap();
     drop(worker);
 }
@@ -1953,7 +1960,7 @@ fn repo_budget_content_estimates_keep_repos_that_geometric_reserves_evicted() {
     let _kdf_slot = crate::test_support::kdf();
     let (data_home, state) = fleet_backup_test_fixture();
     // Enough pages for the geometric reserve to span many 1,024-page slabs.
-    let _store = write_fleet_sparse_page_db_module(&data_home, "sparse", 12_000, 100);
+    let sparse_db = write_fleet_sparse_page_db_module(&data_home, "sparse", 12_000, 100);
     let root = repos::tests::unlinked_dir(&data_home).join("repo");
     repos::tests::init_repo(&root, "a\nb\n");
     for name in ["a", "b"] {
@@ -2023,8 +2030,9 @@ fn repo_budget_content_estimates_keep_repos_that_geometric_reserves_evicted() {
         used <= limit,
         "published closure {used} over the limit {limit}"
     );
+    drop(sparse_db);
     drop(state);
-    let _ = std::fs::remove_dir_all(data_home);
+    std::fs::remove_dir_all(data_home).unwrap();
 }
 
 /// When module data alone is over the limit, no repo entry can make room:
