@@ -274,6 +274,36 @@ fn restore_verify_and_export_of_a_published_backup_read_its_data_from_the_cloud(
     assert!(detail.contains("could not be read"), "{detail}");
 }
 
+/// The cloud can't hold a backup that it doesn't know. What this computer has of
+/// it is enough together with the uploaded backup that the rest is reused from,
+/// which has to be held instead.
+#[test]
+fn a_waiting_backup_can_be_restored_while_the_cloud_answers() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xe9) else { return };
+    let (first, _) = f.stage();
+    f.restore(&first, "before-any-upload").unwrap();
+    f.publish();
+
+    touch_a_few_pages(&f.database, 2);
+    let (waiting, _) = f.stage();
+    assert!(!waiting.published);
+    f.proxy.take_requests();
+    f.restore(&waiting, "waiting").unwrap();
+    let requests = f.proxy.take_requests();
+    let asked_to_hold: Vec<_> = requests
+        .iter()
+        .filter_map(|request| request.json_body.as_ref())
+        .filter(|body| body["operation"] == "pin_set")
+        .map(|body| body["rank"].as_u64().unwrap())
+        .collect();
+    assert_eq!(asked_to_hold, [waiting.device_seq, first.device_seq]);
+    assert!(
+        !object_reads(requests).is_empty(),
+        "the unchanged file comes from the uploaded backup"
+    );
+}
+
 #[test]
 fn a_lost_commit_reply_keeps_every_object_until_the_cloud_confirms() {
     let _guards = serial();

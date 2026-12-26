@@ -254,6 +254,47 @@ fn restore_row(
     store.generation(rank)
 }
 
+/// Ask the cloud to delete nothing that the restore of this backup reads.
+///
+/// A backup that waits to upload is unknown to the cloud, unless only the reply
+/// to its upload was lost. What this computer doesn't have of it is what it
+/// reuses from the uploaded backup before it, so that one is held instead, or
+/// the newest one if that one is gone. If the cloud can hold none of them,
+/// nothing it still has is safe from deletion, but the restore can work without
+/// it. An object that is missing then stops it before it changes any file.
+fn hold_cloud_data(
+    target: &cloud::CloudTarget,
+    store: &engram_store::EngramStore,
+    account_id: [u8; 16],
+    device: [u8; 16],
+    rank: u64,
+    waiting: bool,
+) -> Result<Option<cloud::CloudRestorePin>, (String, String)> {
+    let mut ranks = vec![rank];
+    if waiting {
+        let uploaded = [
+            store.publication_head_before(rank).map_err(store_error)?,
+            store.newest_publication_head().map_err(store_error)?,
+        ];
+        for head in uploaded.into_iter().flatten() {
+            if !ranks.contains(&head.device_seq) {
+                ranks.push(head.device_seq);
+            }
+        }
+    }
+    for rank in ranks {
+        match cloud::CloudRestorePin::acquire_generation(target.clone(), account_id, device, rank) {
+            Ok(pin) => return Ok(Some(pin)),
+            Err(cloud::CloudError::Rejected(409, body))
+                if waiting
+                    && cloud::typed_refusal_code(&body).as_deref()
+                        == Some("generation_not_restorable") => {}
+            Err(error) => return Err(("restore_pin_failed".into(), format!("{error:?}"))),
+        }
+    }
+    Ok(None)
+}
+
 fn private_target_requested(params: &serde_json::Value) -> Result<bool, (String, String)> {
     match params.get("privateTarget") {
         None => Ok(false),
@@ -557,18 +598,19 @@ impl EngramState {
 
         // V2 restore pins the retained generation row before its first object
         // GET; the server scheduler treats that generation as one closure.
-        let restore_pin = cloud
-            .as_ref()
-            .map(|target| {
-                cloud::CloudRestorePin::acquire_generation(
-                    target.clone(),
-                    ks.account_id,
-                    generation_device,
-                    generation_label,
-                )
-            })
-            .transpose()
-            .map_err(|error| ("restore_pin_failed".to_string(), format!("{error:?}")))?;
+        let restore_pin = match cloud.as_ref() {
+            Some(target) => hold_cloud_data(
+                target,
+                store,
+                ks.account_id,
+                generation_device,
+                generation_label,
+                local
+                    .as_ref()
+                    .is_some_and(|generation| !generation.published),
+            )?,
+            None => None,
+        };
 
         // Read + open + verify the manifest (decode is parse-only; the
         // verification here is the authority: signature against the

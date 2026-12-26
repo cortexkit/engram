@@ -21,7 +21,9 @@ Once a generation is published, this computer keeps its index but not its data
 objects, so restoring one needs the cloud. A `dryRun` of the newest generation
 can still run without it. Without `generation`, a restore takes this computer's
 newest published generation, or its newest one if none is published yet: one
-that still waits to upload shares data with published ones.
+that still waits to upload shares data with published ones. If such a
+waiting generation is restored by number, the cloud can't pin it, so the pin
+holds the published generation before it, whose data it reuses.
 
 If Engram cannot read an object it needs from staging or the cloud, the call
 fails with `cloud_read_error` or `local_read_error`, with `detail.object` and
