@@ -12,13 +12,16 @@ use rusqlite::{types::Value, Connection, ToSql};
 /// know. A unique index can refuse the rows that it writes.
 const HARMLESS_NEW_OBJECTS: &[(&str, &str)] = &[];
 
+/// SQL and its values.
+type Statement = (&'static str, &'static [&'static dyn ToSql]);
+
 /// The SQL with which the previous released program (commit `71dab732`) reads and
 /// writes the tables that have been changed since, by table. After a release, or for a further table, copy
 /// the statements from that release's source again: a statement that names no
 /// columns fails as soon as its table has a new one.
 ///
 /// They run in this order. `?1` and so on are the values beside them.
-const PREVIOUS_RELEASE: &[(&str, &[(&str, &[&dyn ToSql])])] = &[
+const PREVIOUS_RELEASE: &[(&str, &[Statement])] = &[
     (
         "project_file_baselines",
         &[
