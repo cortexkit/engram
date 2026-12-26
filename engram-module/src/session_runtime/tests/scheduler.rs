@@ -3524,6 +3524,15 @@ fn restart_recovery_never_takes_a_foreign_binding_real_worker() {
         store.put_lease_state(&row).unwrap();
         let mut scheduler = SessionWriterScheduler::default();
         state.session_writer_scheduler_tick(&observed, &mut scheduler);
+        if state_before == LeaseState::TakeoverVerify {
+            // A stopped import must leave verification so a later write can
+            // request a normal takeover. Recovery never takes ownership back.
+            row.state = LeaseState::LocalOnly;
+            assert_eq!(
+                store.lease_loss_cause(id).unwrap(),
+                Some(engram_store::LeaseLossCause::ForeignHolder)
+            );
+        }
         assert_eq!(store.get_lease_state(id).unwrap(), Some(row));
         assert_eq!(scheduler.retry_after[&id], start + LEASE_TTL_MS + 30_001);
         let progress = state.session_progress_health.lock().unwrap();
