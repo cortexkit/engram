@@ -479,7 +479,7 @@ async fn backup_join_of_a_copied_computer_ends_if_the_shared_entry_was_removed()
     for removed in [false, true] {
         let (_directory, app) = enrolled().await;
         stop_as_a_copy(&app.state);
-        let mut attempt = Attempt::own_entry(&app.state, "request".into());
+        let mut attempt = Attempt::own_entry(&app.state, "request".into(), Vec::new());
         cloud_says(&app.state, removed);
         let ended = step_after_restart(&app.state, &mut attempt).await;
         let Some(ended) = ended else {
@@ -652,7 +652,7 @@ async fn backup_join_says_which_waiting_backups_an_entry_of_its_own_deletes() {
     })
     .await
     .unwrap();
-    assert_eq!(answer["setup"], copied("interrupted", "request"));
+    assert_eq!(answer["setup"], copied("backup_added", "request"));
     assert!(journal(&app.state).unwrap().is_none());
 
     let answer = own_entry::start(&app.state, json!({"requestKey":"request"}), |question| {
@@ -666,6 +666,34 @@ async fn backup_join_says_which_waiting_backups_an_entry_of_its_own_deletes() {
     .unwrap();
     app.state.backup_setup.stop();
     assert_eq!(answer["setup"]["state"], "setting_up", "{answer}");
+}
+
+/// The entry can be made long after the yes, for example once the internet is
+/// back. A backup that was made meanwhile must not go with the others.
+#[tokio::test]
+async fn backup_join_deletes_no_backup_that_was_made_after_the_yes() {
+    for added in [false, true] {
+        let (_directory, app) = enrolled().await;
+        stop_as_a_copy(&app.state);
+        stage_a_backup(&app.state, 1);
+        let mut attempt = Attempt::own_entry(&app.state, "request".into(), vec![[1; 16]]);
+        if added {
+            stage_a_backup(&app.state, 2);
+        }
+        cloud_says(&app.state, false);
+        let ended = step_after_restart(&app.state, &mut attempt).await;
+        let store = app.state.store.as_ref().unwrap();
+        let left = store.list_unpublished_generations().unwrap().len();
+        if added {
+            let ended = attempt.ended(ended.unwrap(), &app.state);
+            assert!(ended.state == State::Copied);
+            assert_eq!(ended.reason, Some("backup_added"));
+            assert_eq!(left, 2);
+        } else {
+            assert!(ended.is_none(), "it only waits for the cloud");
+            assert_eq!(left, 1);
+        }
+    }
 }
 
 #[tokio::test]

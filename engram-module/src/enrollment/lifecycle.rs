@@ -1118,7 +1118,7 @@ impl EngramState {
                 bootstrap.note_old_entry(key);
             }
             let mut ceremonies = ceremony_guard.open(kf).map_err(ceremony_failure)?;
-            self.replace_enrollment(&ceremony_guard, &mut ceremonies, &bootstrap)?;
+            self.replace_enrollment(&ceremony_guard, &mut ceremonies, &bootstrap, None)?;
             bootstrap
         } else {
             kf.store_recovered(&bootstrap)

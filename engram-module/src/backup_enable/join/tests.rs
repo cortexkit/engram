@@ -25,6 +25,7 @@ pub(super) fn attempt() -> Attempt {
         fell_out: None,
         old_id: None,
         own_entry: false,
+        agreed_to_lose: None,
         retry_at_ms: None,
     }
 }

@@ -1001,20 +1001,22 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.enroll_complete_for(params, Joining::Operator)
+        self.enroll_complete_for(params, Joining::Operator, None)
     }
 
     pub(crate) fn enroll_join_complete(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.enroll_complete_for(params, Joining::App)
+        self.enroll_complete_for(params, Joining::App, None)
     }
 
+    /// `run` is the guard that keeps other runs out, if the caller holds it.
     fn enroll_complete_for(
         &self,
         params: &serde_json::Value,
         joining: Joining,
+        run: Option<RunGuard>,
     ) -> Result<serde_json::Value, (String, String)> {
         let guard = ceremony_lock();
         let already_enrolled = || {
@@ -1352,7 +1354,7 @@ impl EngramState {
             if old.is_shared() {
                 ks.note_shared_identity();
             }
-            self.replace_enrollment(&guard, &mut ceremonies, &ks)?;
+            self.replace_enrollment(&guard, &mut ceremonies, &ks, run)?;
             // Not among the steps that survive a crash: like after a recovery,
             // the set fills again by itself.
             store

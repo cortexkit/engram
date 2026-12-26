@@ -23,6 +23,9 @@ type Refusal = (String, String);
 /// conversations. Nobody can write to them here in that time.
 const LET_GO_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// A backup waits here for its upload that the person didn't agree to lose.
+pub(crate) const BACKUP_ADDED: &str = "backup_added";
+
 /// Why this computer needs a new place in the backup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FellOut {
@@ -229,14 +232,16 @@ impl EngramState {
 
     /// Put `ks` in the place of the enrollment here. After an error, either the
     /// old enrollment is untouched, or the replacement is noted and
-    /// `resume` finishes it.
+    /// `resume` finishes it. `run` is the guard that keeps other runs
+    /// out, if the caller holds it.
     pub(super) fn replace_enrollment(
         &self,
         guard: &CeremonyGuard,
         ceremonies: &mut Ceremonies<'_>,
         ks: &keystore::Keystore,
+        run: Option<RunGuard>,
     ) -> Result<(), Refusal> {
-        let replaced = self.replace_enrollment_inner(guard, ceremonies, ks);
+        let replaced = self.replace_enrollment_inner(guard, ceremonies, ks, run);
         if replaced.is_err() {
             self.replacement.wake();
         }
@@ -248,9 +253,13 @@ impl EngramState {
         guard: &CeremonyGuard,
         ceremonies: &mut Ceremonies<'_>,
         ks: &keystore::Keystore,
+        run: Option<RunGuard>,
     ) -> Result<(), Refusal> {
         let (store, kf) = self.store_and_keystore()?;
-        let _run = RunGuard::acquire_over_upload(self, RunKind::Backup)?;
+        let _run = match run {
+            Some(run) => run,
+            None => RunGuard::acquire_over_upload(self, RunKind::Backup)?,
+        };
         let setup_scope = crate::backup_enable::setup_scope(kf);
         ceremonies.hold_replacement(ks).map_err(ceremony_failure)?;
         let mut begun = Ok(());
@@ -306,12 +315,34 @@ impl EngramState {
     /// signs the new entry, so the caller has asked the person at this computer
     /// first. Nothing about the shared entry changes. Repeating the call goes on
     /// where an earlier one stopped.
-    pub(crate) fn make_own_entry(&self) -> Result<(), Refusal> {
+    ///
+    /// The new entry can't upload what waits here, so that is deleted. `agreed`
+    /// has the backups that the person agreed to lose, or is `None` if an older
+    /// version asked and didn't note them. Refuses with `BACKUP_ADDED` if another
+    /// one waits by now.
+    pub(crate) fn make_own_entry(&self, agreed: Option<&[[u8; 16]]>) -> Result<(), Refusal> {
         let account = self
             .enrollment_checked()?
             .ok_or(("not_enrolled".into(), "backup is off".into()))?
             .account_id;
         let (store, _) = self.store_and_keystore()?;
+        // Held until the waiting backups are gone, so none can be added after the
+        // comparison. It comes before the entry is signed, because an entry that
+        // the account has and this computer doesn't use would stay in the list.
+        let run = RunGuard::acquire_over_upload(self, RunKind::Backup)?;
+        if let Some(agreed) = agreed {
+            let waiting = store.list_unpublished_generations().map_err(store_error)?;
+            if waiting
+                .iter()
+                .any(|backup| !agreed.contains(&backup.pub_id))
+            {
+                return Err((
+                    BACKUP_ADDED.into(),
+                    "Another backup was made since you agreed. Nothing was deleted. Try again."
+                        .into(),
+                ));
+            }
+        }
         let own = Joining::Own;
         let request = self.enroll_request_for(&json!({"accountId": hex16(&account)}), own)?;
         let digest = decode_fixed_blob(&request, "requestDigest")?;
@@ -340,7 +371,7 @@ impl EngramState {
             "challengeBlob": challenge,
             "approveBlob": approved["approveBlob"].take(),
         });
-        let completed = self.enroll_complete_for(&blobs, own);
+        let completed = self.enroll_complete_for(&blobs, own, Some(run));
         crate::backup_join::scrub_reply(&mut blobs);
         completed.map(|_| ())
     }

@@ -16,7 +16,10 @@ use crate::{
         jobs,
         request_keys::{Answer, Refusal, RequestKey},
     },
-    enrollment::{replace::FellOut, unenroll::count},
+    enrollment::{
+        replace::{FellOut, BACKUP_ADDED},
+        unenroll::count,
+    },
     operator_confirm, EngramState,
 };
 use engram_store::EngramStore;
@@ -164,9 +167,9 @@ async fn agreed(
     } else {
         let key = key.clone();
         let recorded = jobs::blocking(&state, move |state| {
-            record(state, &binding, key, token, &asked_about)
+            record(state, &binding, key, token, asked_about)
         });
-        question.ended = (!recorded.await??).then_some("interrupted");
+        question.ended = (!recorded.await??).then_some(BACKUP_ADDED);
     }
     drop(question);
     Ok(calls::reply(state.backup_setup.snapshot()))
@@ -226,13 +229,14 @@ fn admit(state: &Arc<EngramState>, binding: &RequestKey, key: &str) -> Result<Ad
 
 /// Start, unless a backup was made while the question was open. The person
 /// didn't agree to delete that one, so nothing is recorded, and they are asked
-/// again when they press the button again.
+/// again when they press the button again. One can still be made before the entry
+/// is, so the attempt keeps what they agreed to.
 fn record(
     state: &Arc<EngramState>,
     binding: &RequestKey,
     key: String,
     token: CancellationToken,
-    asked_about: &[[u8; 16]],
+    asked_about: Vec<[u8; 16]>,
 ) -> Result<bool, Refusal> {
     let scope = calls::ledger(state)?;
     if waiting(&scope.store)?
@@ -241,7 +245,7 @@ fn record(
     {
         return Ok(false);
     }
-    let attempt = Attempt::own_entry(state, key);
+    let attempt = Attempt::own_entry(state, key, asked_about);
     binding.record_pending(
         &scope,
         serde_json::to_vec(&attempt).map_err(crate::backup_app::request_keys::storage)?,
@@ -251,18 +255,20 @@ fn record(
 }
 
 /// Make the entry, or go on where a crash interrupted it. `None` means to try
-/// again: the person has agreed, and nothing they could do is missing.
+/// again: the person has agreed, and nothing they could do is missing. Without
+/// internet that can go on for days, and the nightly backup is made meanwhile.
 pub(super) async fn step(
     state: &Arc<EngramState>,
     attempt: &Attempt,
 ) -> Result<Option<Setup>, Refusal> {
     let shared = attempt.old_id.clone();
+    let agreed = attempt.agreed_to_lose.clone();
     let made = jobs::blocking(state, move |state| {
         let id = calls::enrolled_id(state);
         if id.is_some() && id != shared {
             return Ok(());
         }
-        state.make_own_entry()
+        state.make_own_entry(agreed.as_deref())
     })
     .await?;
     Ok(match made {
@@ -272,6 +278,8 @@ pub(super) async fn step(
         Err(_) if state.fell_out() == Some(FellOut::Removed) => {
             Some(join::needs_approval("interrupted"))
         }
+        // The person has to agree to lose that one, too.
+        Err((code, _)) if code == BACKUP_ADDED => Some(join::needs_approval(BACKUP_ADDED)),
         // Missing keys come from another computer by themselves.
         Err((code, _)) if crate::backup_join::is_permanent(&code) && code != "keys_out_of_date" => {
             Some(join::needs_approval("internal"))

@@ -312,11 +312,16 @@ here for their upload, the question says how many will be deleted. The uploaded
 ones stay.
 
 Without a yes nothing is recorded or changed, and setup is `copied` again with
-`reason`: `declined`, `timed_out`, `cancelled`, `interrupted` (the app closed, or
-another backup was made while the question was open) or `nobody_can_confirm`. The same request key can ask again. For 30 seconds after a
+`reason`: `declined`, `timed_out`, `cancelled`, `interrupted` (the app closed),
+`backup_added` or `nobody_can_confirm`. The same request key can ask again. For 30 seconds after a
 person's no the daemon asks nothing, and a call returns with `declined` at once.
-After a yes, setup can end in `copied` with `computers_disagree` or `internal`, or
+After a yes, setup can end in `copied` with `computers_disagree`, `backup_added` or `internal`, or
 in `removed` with `interrupted` if another computer removed the shared entry.
+
+`backup_added` means that another backup was made here before the new entry was,
+either while the question was open or after the yes. The person hasn't agreed to
+lose that one, so nothing was deleted. A page can say: "Another backup was made
+since you agreed. Nothing was deleted. Try again."
 
 The entry that both used stays as it is, with its key and its uploaded backups. The other
 computer goes on with it and never shows `copied` because of this: only a

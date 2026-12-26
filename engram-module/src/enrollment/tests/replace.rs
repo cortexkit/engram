@@ -981,11 +981,11 @@ fn a_copied_computer_gets_an_entry_beside_the_shared_one_in_steps_that_survive_a
 
         if let Some(step) = step {
             crash_at(step);
-            home.b.state.make_own_entry().unwrap_err();
+            home.b.state.make_own_entry(None).unwrap_err();
             crash_and_restart(&mut home, step, &before, &what);
         }
         if matches!(step, None | Some(CrashPoint::ReplacementKeys)) {
-            home.b.state.make_own_entry().unwrap();
+            home.b.state.make_own_entry(None).unwrap();
         }
 
         assert_new_place(&home, &old, &before, &what);
@@ -1025,7 +1025,7 @@ fn a_signed_entry_of_its_own_gets_into_the_history_later() {
         crate::test_support::stop_as_a_copy(&home.b.state);
         let shared = home.b.load().device_pseudonym;
         home.cloud.state.lock().unwrap().refuse_append = true;
-        home.b.state.make_own_entry().unwrap_err();
+        home.b.state.make_own_entry(None).unwrap_err();
         home.cloud.state.lock().unwrap().refuse_append = false;
         let chain = home.chain();
         if overtaken {
@@ -1033,14 +1033,14 @@ fn a_signed_entry_of_its_own_gets_into_the_history_later() {
             // that shares the entry can do that, too, at the same moment.
             let another = ed25519_dalek::SigningKey::from_bytes(&[0x74; 32]);
             home.append(&home.b.signer(), addition(&another));
-            let (code, _) = home.b.state.make_own_entry().unwrap_err();
+            let (code, _) = home.b.state.make_own_entry(None).unwrap_err();
             assert!(!crate::backup_join::is_permanent(&code), "{code}");
             assert_eq!(home.b.load().device_pseudonym, shared);
-            home.b.state.make_own_entry().unwrap();
+            home.b.state.make_own_entry(None).unwrap();
         } else {
             let tomorrow = (now_micros() / 1_000) as i64 + 24 * 60 * 60 * 1_000;
             APPROVAL_CLOCK.with_borrow_mut(|clock| *clock = Some(Box::new(move || tomorrow)));
-            let made = home.b.state.make_own_entry();
+            let made = home.b.state.make_own_entry(None);
             APPROVAL_CLOCK.with_borrow_mut(|clock| *clock = None);
             made.unwrap();
         }

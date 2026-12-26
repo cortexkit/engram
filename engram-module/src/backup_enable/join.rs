@@ -92,6 +92,10 @@ pub(super) struct Attempt {
     /// has confirmed that here, and no other computer takes part.
     #[serde(default)]
     own_entry: bool,
+    /// The backups that waited here for their upload when the person agreed to
+    /// lose them for an entry of its own.
+    #[serde(default)]
+    pub(super) agreed_to_lose: Option<Vec<[u8; 16]>>,
     /// The other computer refused the request because of too many before it, and
     /// takes the next one at this time.
     #[serde(default)]
@@ -99,7 +103,7 @@ pub(super) struct Attempt {
 }
 
 impl Attempt {
-    pub(super) fn own_entry(state: &EngramState, key: String) -> Self {
+    pub(super) fn own_entry(state: &EngramState, key: String, waiting: Vec<[u8; 16]>) -> Self {
         Self {
             key,
             named: None,
@@ -114,6 +118,7 @@ impl Attempt {
             fell_out: Some(State::Copied),
             old_id: calls::enrolled_id(state),
             own_entry: true,
+            agreed_to_lose: Some(waiting),
             retry_at_ms: None,
         }
     }
@@ -389,6 +394,7 @@ fn start_locked(
         fell_out: way_back.map(|setup| setup.state),
         old_id: calls::enrolled_id(state),
         own_entry: false,
+        agreed_to_lose: None,
         retry_at_ms: None,
     };
     binding.record_pending(
