@@ -332,6 +332,43 @@ fn a_rejected_list_does_not_bring_local_settings_into_the_backup() {
     }
 }
 
+/// The only earlier copy is of the folder that isn't read. The file that can't be
+/// read is new, so the report must not count a copy for it.
+#[cfg(unix)]
+#[test]
+fn the_report_of_an_unreadable_file_counts_no_copies_of_a_rejected_modules_folder() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    startup::catalog::write_catalog(&data_home.join("engram")).unwrap();
+    let live = settings_with_a_local_part();
+    declare_local_settings(&data_home);
+    let params = json!({"captureOnly": true});
+    state.backup_run_management(&params).unwrap();
+
+    fs::write(data_home.join("example/engram-catalog.json"), b"{").unwrap();
+    fs::write(live.join("new.jsonc"), b"{}\n").unwrap();
+    let locked = UnreadablePathGuard::new(&live.join("new.jsonc"));
+    let capture = state.backup_run_management(&params).unwrap();
+    drop(locked);
+    assert_eq!(
+        backed_up_settings(&state, &capture),
+        ["example.jsonc", "example/window.json"]
+    );
+    let skip = capture["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skip| skip["cause"] == "file_unreadable")
+        .expect("the reply names the file");
+    let reason = skip["reason"].as_str().unwrap();
+    assert!(reason.contains("'new.jsonc'"), "{reason}");
+    assert!(!reason.contains(|ch: char| ch.is_ascii_digit()), "{reason}");
+
+    fs::remove_dir_all(live).unwrap();
+    drop(state);
+    fs::remove_dir_all(data_home).unwrap();
+}
+
 /// The list is fine, but it lies in the folder of another module, so it can't be
 /// used. The settings folder belongs to the module that the list names.
 #[test]

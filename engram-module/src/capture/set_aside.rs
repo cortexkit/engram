@@ -103,7 +103,9 @@ pub(crate) fn keep_unreadable_files(
             .flatten()
             .find(|(cause, _)| *cause == FileUnreadable);
         if let (1.., Some((_, reason))) = (kept, report) {
-            reason.push_str(&format!("; earlier copies kept: {kept}"));
+            // Without a number: the kept copies can also belong to a settings
+            // folder that isn't read because its module's list was rejected.
+            reason.push_str("; earlier copies that exist are kept");
         }
     }
 }
