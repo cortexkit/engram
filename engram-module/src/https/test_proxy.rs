@@ -245,20 +245,19 @@ pub(crate) fn run_child(test: &str, server: SocketAddr, variables: &[(&str, &str
     }
     pem.push_str("-----END CERTIFICATE-----\n");
     std::fs::write(&authority, pem).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap());
-    child
+    let output = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", test])
         .env_clear()
         // Winsock needs SystemRoot even in the isolated child.
         .envs(std::env::var_os("SystemRoot").map(|folder| ("SystemRoot", folder)))
         .env("SSL_CERT_FILE", &authority)
         .env(SERVER_ADDRESS, server.to_string())
-        .envs(variables.iter().copied());
-    // With no temporary folder in the environment, Windows falls back to
-    // its system directory, where an ordinary test process cannot write.
-    #[cfg(windows)]
-    child.env("TEMP", temp.path()).env("TMP", temp.path());
-    let output = child.output().unwrap();
+        .envs(variables.iter().copied())
+        // Otherwise Windows may fall back to its unwritable system directory.
+        .env("TEMP", temp.path())
+        .env("TMP", temp.path())
+        .output()
+        .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),

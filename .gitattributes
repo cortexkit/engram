@@ -1,1 +1,2 @@
 engram-module/doctor-manifest.json -text
+engram-core/tests/vectors/** -text

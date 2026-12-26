@@ -409,14 +409,23 @@ fn repo_discovery_timeout_bounds_capture_and_status_and_preserves_other_roots() 
         .unwrap()
         .parse::<i32>()
         .unwrap();
-    let alive = std::process::Command::new("/bin/kill")
+    // The caller and the Git worker share a deadline. The caller can report
+    // the timeout before the worker gets its turn to kill and reap the child.
+    let reap_deadline = Instant::now() + Duration::from_secs(5);
+    while std::process::Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .unwrap()
-        .success();
-    assert!(!alive, "the timed-out Git child was killed and reaped");
+        .success()
+    {
+        assert!(
+            Instant::now() < reap_deadline,
+            "Git child {pid} still alive"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let started = Instant::now();
     let status = state.status(&json!({}));
