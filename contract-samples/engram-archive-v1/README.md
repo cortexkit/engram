@@ -6,6 +6,10 @@ filename identifies the scenario. Replays and different causes that produce
 the same wire reply normally share a sample. The hub-source abort samples
 include a failed cut's second abort to record its repeat reply explicitly.
 
+`status-upload-interrupted.json` records a hub upload that waits for its next
+attempt after it lost the hub, and `status-upload-not-in-backup.json` one that
+ended because its computer was removed from the backup.
+
 These are not runnable requests. `<ticket>` never represents a live bearer
 secret. `<upload-id>`, `<id-XX>` and `0` stand in for upload IDs, cut or archive
 IDs and `createdAt` respectively. Non-empty ciphertext chunks and ciphertext

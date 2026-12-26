@@ -67,8 +67,25 @@ locally mirrored confirmed commit.
 
 Agents and Projects mints a fresh `cutId` (16 random bytes, encoded in hex).
 Each step is idempotent on that ID and its result is recorded before the next
-step starts. After sleep or a crash, resume from the recorded state. A timeout
-alone neither clears the move nor activates the destination.
+step starts. After sleep or a crash, resume from the recorded state: read
+`cut.status` on each computer and go on with the step it shows. Don't seal again
+under a new ID while the source's cut is `pending`. A timeout alone neither clears
+the move nor activates the destination.
+
+What Engram had begun goes on by itself after sleep, a lost connection or a
+restart:
+
+- An upload starts again from the beginning. Meanwhile `cut.status` says `pending`
+  with `upload.state: "queued"`, its counters are back at zero, and there is no
+  `failure`. Only a hub that confirms nothing for 24 hours ends it, as
+  `hub_unavailable`. Time in which the computer slept or Engram didn't run doesn't
+  count. See the [upload states](SESSION_WRITER_CONTRACT.md#hub-cut-path).
+- A receiver goes on importing after a restart and skips streams that it has. If the
+  hub doesn't answer, it stops after four tries with a retryable
+  `hub_unavailable`: repeat the identical `cut.takeover`.
+- An archive under the account's keys is written again after a restart. One with a
+  password can't go on, because its key was only in memory: it fails as
+  `interrupted`. Abort it and ask for the password again.
 
 On `session-door`, hub cut operations admit only `reserved:entorhinal`;
 other callers get `caller_forbidden`. The
@@ -91,6 +108,7 @@ steps as follows:
    `session.cover`: without cloud backup that offset stays zero, and the move
    would never go on. The files reach the hub only after the seal. Poll
    `cut.status` until the cut is sealed before forwarding the cut credentials.
+   Stop polling on `failed`, not on counters that go back to zero.
 2. Start `cut.takeover` on the receiver before staging any imports. If the job
    failure is retryable, repeat the identical takeover request. Wait for
    `taken`, then stage the participant imports and activate the move. The
@@ -120,5 +138,5 @@ admission: neither implicitly releases a trim reservation.
 
 Release is explicit on each computer. An unreleased cut keeps its local
 reservation across restarts. Agents and Projects resumes from the recorded
-move state and local `cut.status`; an interrupted upload or an unknown cut
+move state and local `cut.status`; a waiting upload or an unknown cut
 does not prove a move is complete.

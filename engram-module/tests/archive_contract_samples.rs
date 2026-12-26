@@ -740,6 +740,39 @@ async fn source_samples(
         )
         .await;
     assert_eq!(repeat, failed);
+    // An upload that waits for its next attempt, and one that ended because this
+    // computer was removed from the backup.
+    db.execute(
+        "UPDATE session_hub_upload_jobs SET object_count=1,failure_detail='object write' WHERE cut_id=?1",
+        [[0x17_u8; 16]],
+    )
+    .unwrap();
+    device
+        .door
+        .sample(
+            samples,
+            "status-upload-interrupted",
+            "cut.status",
+            json!({"cutId":id(0x17)}),
+            None,
+        )
+        .await;
+    db.execute(
+        "UPDATE session_hub_upload_jobs SET object_count=1,failure_code='cut_history_lost',
+         failure_detail='not in the backup' WHERE cut_id=?1",
+        [[0x16_u8; 16]],
+    )
+    .unwrap();
+    device
+        .door
+        .sample(
+            samples,
+            "status-upload-not-in-backup",
+            "cut.status",
+            json!({"cutId":id(0x16)}),
+            None,
+        )
+        .await;
     let pending = device
         .door
         .sample(
@@ -845,6 +878,11 @@ async fn source_samples(
             0x18,
             "status-write-history-untrusted",
             Some(("cut_history_untrusted", None)),
+        ),
+        (
+            0x19,
+            "status-write-not-in-backup",
+            Some(("cut_history_lost", Some("not in the backup"))),
         ),
     ] {
         seed_empty_cut(&db, n, true);
