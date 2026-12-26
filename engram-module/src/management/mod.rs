@@ -478,6 +478,26 @@ impl Drop for InFlightOp<'_> {
     }
 }
 
+/// Refuse a request because the table that says who sent it can't be read. A
+/// panic while it was locked leaves it like that until the next start.
+pub(crate) async fn refuse_unknown_caller(
+    writer: &mpsc::Sender<Frame>,
+    frame: &Frame,
+) -> Result<(), ModuleError> {
+    send_route_error(
+        writer,
+        frame.header.ver,
+        frame.header.channel,
+        frame.header.epoch,
+        frame.header.corr,
+        "internal_error",
+        "Engram can't tell which program sent this, because of an earlier internal failure. \
+         Nothing was done. Restart CortexKit and try again.",
+    )
+    .await
+}
+
+#[cfg(test)]
 pub(crate) async fn handle_management_request(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -521,6 +541,19 @@ pub(crate) async fn handle_management_request_from(
         return send_route_error_body(writer, ver, channel, epoch, corr, error).await;
     }
 
+    // A request keeps the caller that it came from if a route close removes the
+    // binding before the spawned handler starts.
+    let binding = match admitted_binding {
+        Some(binding) => Some(binding),
+        None => {
+            let routes = state.management_routes.lock();
+            let found = routes.map(|routes| routes.get(&channel).cloned());
+            let Ok(found) = found.map_err(drop) else {
+                return refuse_unknown_caller(writer, &frame).await;
+            };
+            found
+        }
+    };
     let archive_ticket = request.method == archive::tickets::TICKET_OP;
     if request.method == session_door::OFFSETS_WATCH {
         return session_offsets_watch::start(frame, writer, state, request.params).await;
@@ -530,14 +563,9 @@ pub(crate) async fn handle_management_request_from(
         request.method.as_str(),
         backup_join::REQUEST | backup_join::STATUS
     ) {
-        let computer = {
-            let routes = state.management_routes.lock().unwrap();
-            admitted_binding
-                .as_ref()
-                .or_else(|| routes.get(&channel))
-                .filter(|binding| binding.epoch == epoch)
-                .and_then(|binding| binding.join_computer.clone())
-        };
+        let computer = binding
+            .filter(|binding| binding.epoch == epoch)
+            .and_then(|binding| binding.join_computer);
         let Some(computer) = computer else {
             return send_route_error(
                 writer,
@@ -560,11 +588,9 @@ pub(crate) async fn handle_management_request_from(
         };
     }
     let (forbidden, trusted_desktop, project_desktop, paired, peer, local_module) = {
-        let routes = state.management_routes.lock().unwrap();
-        // A paired request keeps its original restrictions if a route close
-        // removes the binding before the spawned handler starts.
-        let binding = admitted_binding.as_ref().or_else(|| routes.get(&channel));
-        let forbidden = binding.is_some_and(|binding| {
+        let binding = binding.as_ref();
+        // Without a binding nobody knows who calls, so it isn't the operator.
+        let forbidden = binding.is_none_or(|binding| {
             binding.epoch != epoch
                 || binding.scoped
                 || matches!(

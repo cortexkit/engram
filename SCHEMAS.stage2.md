@@ -4,6 +4,11 @@ All requests are `{ "method": string, "params": object }` on the module
 management route. Responses are `{ "result": object }`; a rejected request
 is a typed route error. Hex strings are lowercase and fixed-width.
 
+A request on a connection that the daemon hasn't bound refuses with
+`caller_forbidden`. If Engram can't tell whose connection it is, because of an earlier
+internal failure, every request refuses with `internal_error` until Engram is
+restarted.
+
 ## Common reply limit
 
 All management and `session-door` replies are capped at

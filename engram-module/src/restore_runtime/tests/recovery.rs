@@ -1690,6 +1690,7 @@ async fn restore_run_refuses_overlapping_install_targets_including_selection_all
             serde_json::to_vec(&json!({"method":RESTORE_RUN_OP,"params":params})).unwrap(),
         )
         .unwrap();
+        crate::test_support::bind_operator(&state, 7, 1);
         handle_management_request(request, &tx, &state)
             .await
             .unwrap();

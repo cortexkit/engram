@@ -1335,6 +1335,7 @@ pub(crate) async fn presence_refusal(
     )
     .unwrap();
     let (tx, mut rx) = mpsc::channel::<Frame>(1);
+    bind_operator(state, 3, 0);
     handle_management_request(request, &tx, state)
         .await
         .unwrap();
@@ -1738,6 +1739,7 @@ pub(crate) async fn backup_status_wire_reply(
     )
     .unwrap();
     let (tx, mut rx) = mpsc::channel::<Frame>(1);
+    bind_operator(state, 3, 0);
     handle_management_request(request, &tx, state)
         .await
         .unwrap();
