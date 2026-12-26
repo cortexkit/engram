@@ -2,7 +2,7 @@
 //! on this computer and their uploads wait. Leases and hand-offs go on.
 use super::container_removal::{is_remove, operation, Rig};
 use super::session_status::{serial, SAID};
-use crate::backup_app::{now_ms, METERED_SENTENCE};
+use crate::backup_app::now_ms;
 use crate::test_support::*;
 use crate::*;
 use engram_worker_harness::proxy::{ProxiedRequest, ProxyFault};
@@ -126,7 +126,12 @@ fn conversations_are_saved_here_and_wait_with_their_uploads_real_worker() {
                     .session_writer_scheduler_tick(&rig.target, &mut scheduler);
             }
         });
-        let asked: Vec<_> = sent.iter().map(|r| (&r.method, &r.path)).collect();
+        // A checkpoint and a trim ask for the version of the cloud, as always.
+        let asked: Vec<_> = sent
+            .iter()
+            .filter(|request| request.path != "/health")
+            .map(|request| (&request.method, &request.path))
+            .collect();
         assert!(asked.is_empty(), "{reason:?}: {asked:?}");
         assert_eq!(
             connection.looks.load(Ordering::SeqCst),
@@ -135,11 +140,8 @@ fn conversations_are_saved_here_and_wait_with_their_uploads_real_worker() {
         );
         assert_eq!(rig.lease(), Some(engram_store::LeaseState::Active));
         rig.assert_healthy();
-        let (status, summary, detail) = rig.state.health_report();
-        assert_eq!(status, HealthStatus::Ok, "{summary}");
-        assert!(detail.get("backupProblem").is_none(), "{detail}");
-        let named = summary.contains(METERED_SENTENCE.trim_end_matches('.'));
-        assert_eq!(named, reason == Reason::Metered, "{summary}");
+        // Health and the overview say so by this.
+        assert!(rig.state.conversations_wait_to_upload());
 
         hold(&rig.state, &connection, reason, false);
         for _ in 0..8 {
@@ -153,6 +155,7 @@ fn conversations_are_saved_here_and_wait_with_their_uploads_real_worker() {
         }
         assert_eq!(rig.door("session.offsets", json!({})), offsets(all, all));
         assert!(!session_trim_pending(rig.store(), rig.id).unwrap());
+        assert!(!rig.state.conversations_wait_to_upload());
         rig.close();
     }
 }

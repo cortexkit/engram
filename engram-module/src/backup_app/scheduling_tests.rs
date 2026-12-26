@@ -581,6 +581,8 @@ fn health_and_overview_name_the_metered_network_without_raising_severity() {
     let _kdf = kdf();
     let key = include_bytes!("../enrollment/tests/recovery-derived-key-v1/success.json");
     for (staged, hours, overview_state, code) in [
+        // Only a conversation waits.
+        (0, 1, "up_to_date", "network_metered"),
         (1, 1, "up_to_date", "network_metered"),
         (1, 37, "behind", "network_metered"),
         (BACKPRESSURE_CAPTURE_LIMIT, 1, "failing", "capture_halted"),
@@ -592,6 +594,12 @@ fn health_and_overview_name_the_metered_network_without_raising_severity() {
         mark_cloud_enrollment(&state);
         state.settings.test_cloud_url("http://offline.invalid");
         state.refresh_health_cache();
+        state
+            .health_cache
+            .write()
+            .unwrap()
+            .session_backup
+            .uploads_waiting = staged == 0;
         let account = state.enrollment().unwrap().account_id;
         let overview = |state: &EngramState| {
             state
