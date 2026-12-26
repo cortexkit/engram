@@ -1688,6 +1688,9 @@ pub enum HubSourceReadError {
     /// `session_history_is_lost`.
     #[error("the source range was only in a cloud backup that has ended")]
     Lost,
+    /// The cloud still has the range, but not for this computer.
+    #[error("the source range is only in the cloud backup, and this computer was removed from it")]
+    Removed,
     #[error("the session's signed cloud history failed its check")]
     Untrusted,
     #[error("source record disagrees with the frozen index")]

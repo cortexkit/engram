@@ -237,20 +237,22 @@ pub(crate) fn source_status(store: &EngramStore, id: [u8; 16]) -> DoorResult<Val
             let mut value = json!({"state":cut.row.state,"handoff":handoff,"upload":{
                 "state":cut.upload_state,"objects":cut.objects,"objectCount":cut.object_count,"bytes":cut.bytes
             }});
-            if let Some(code) = cut.failure_code {
-                if code == MOVE_TOO_LARGE {
-                    value["upload"]["code"] = json!(code);
-                }
-                value["failure"] = json!({"code":code});
-                crate::cut_ops::add_sentence(&mut value["failure"], &code);
+            if let Some(detail) = &cut.failure_detail {
+                value["upload"]["detail"] = json!(detail);
             }
-            if let Some(detail) = cut.failure_detail {
-                let section = if cut.row.state == CutState::Failed {
-                    "failure"
-                } else {
-                    "upload"
-                };
-                value[section]["detail"] = json!(detail);
+            if let Some(code) = cut.failure_code {
+                let mut failure = json!({"code":code});
+                let detail = cut.failure_detail.as_deref();
+                if let Some(detail) = detail {
+                    failure["detail"] = json!(detail);
+                }
+                crate::cut_ops::add_sentence(&mut failure, &code, detail);
+                // Agents and Projects looks for the reason in `upload`, and
+                // newer readers in `failure`.
+                for (key, member) in failure.as_object().expect("built as an object") {
+                    value["upload"][key] = member.clone();
+                }
+                value["failure"] = failure;
             }
             value
         }
@@ -484,6 +486,9 @@ impl From<HubSourceReadError> for UploadStop {
         match error {
             HubSourceReadError::Gone => Self::failed("cut_range_not_local", step, error),
             HubSourceReadError::Lost => Self::failed("cut_history_lost", step, error),
+            HubSourceReadError::Removed => {
+                Self::failed("cut_history_lost", crate::cut_ops::NOT_IN_BACKUP, error)
+            }
             HubSourceReadError::Untrusted => Self::failed("cut_history_untrusted", step, error),
             HubSourceReadError::Mismatch => Self::failed("cut_digest_mismatch", step, error),
             // These messages may contain cloud response bodies; log only the error class.

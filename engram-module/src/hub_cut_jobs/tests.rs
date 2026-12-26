@@ -586,7 +586,7 @@ async fn oversized_upload_never_seals_a_key_or_publishes_and_repeated_failures_d
         driver.tick(store, &access).await.unwrap();
         assert_eq!(
             source_status(store, id).unwrap(),
-            json!({"state":"failed","handoff":{"state":"not_started"},"upload":{"state":"failed","code":"hub_move_too_large","objects":0,"objectCount":2,"bytes":0},"failure":{"code":"hub_move_too_large","detail":"stream capacity"}})
+            json!({"state":"failed","handoff":{"state":"not_started"},"upload":{"state":"failed","code":"hub_move_too_large","detail":"stream capacity","objects":0,"objectCount":2,"bytes":0},"failure":{"code":"hub_move_too_large","detail":"stream capacity"}})
         );
         assert!(store.session_cut_fence(SESSION).unwrap().is_none());
         assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
@@ -691,7 +691,7 @@ async fn mid_upload_refusal_leaves_receipts_and_deletes_even_the_incomplete_obje
     result.unwrap();
     assert_eq!(
         source_status(store, ID).unwrap(),
-        json!({"state":"failed","handoff":{"state":"not_started"},"upload":{"state":"failed","objects":1,"objectCount":3,"bytes":43+FRAME_WIRE_LEN},"failure":{"code":"cut_store_full","detail":"object write"}})
+        json!({"state":"failed","handoff":{"state":"not_started"},"upload":{"state":"failed","code":"cut_store_full","detail":"object write","objects":1,"objectCount":3,"bytes":43+FRAME_WIRE_LEN},"failure":{"code":"cut_store_full","detail":"object write"}})
     );
     assert!(store.session_cut_fence(SESSION).unwrap().is_none());
     assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
@@ -949,9 +949,10 @@ fn seal_checks_whole_containers_and_self_receiver_and_fences_unlisted_new_stream
     );
 }
 
-mod ended_backup;
+pub(super) mod ended_backup;
 pub(super) mod lifecycle;
 mod real_nats;
+pub(super) mod refused_sign_in;
 mod releases;
 mod removed_computer;
 

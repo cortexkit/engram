@@ -131,7 +131,7 @@ pub(super) fn wrong_offset(
         };
         let target = state
             .session_door_cloud_target(&ks)
-            .ok_or_else(|| refusal("lease_unavailable"))?;
+            .map_err(|_| refusal("lease_unavailable"))?;
         require_free(state, &ks, store, &target, session, module_of(stream)).map(drop)
     };
     check().err().unwrap_or(mismatch)
@@ -183,7 +183,7 @@ pub(super) fn status(state: &EngramState, session: [u8; 16], stream: &str) -> Re
     };
     let target = state
         .session_door_cloud_target(&ks)
-        .ok_or_else(|| refusal("unavailable"))?;
+        .map_err(|_| refusal("unavailable"))?;
     let (place, container) = in_cloud(state, &ks, store, &target, session, module_of(stream))?;
     let in_use = container.is_some_and(|c| !c.released && c.holder_lease_unexpired);
     Ok(match place {

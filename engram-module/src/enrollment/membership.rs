@@ -31,7 +31,7 @@ pub(crate) enum Out {
 }
 
 impl Out {
-    fn of(refusal: &CloudError) -> Option<Self> {
+    pub(crate) fn of(refusal: &CloudError) -> Option<Self> {
         if refusal.is_device_not_enrolled_refusal() {
             Some(Self::Removed)
         } else if refusal.is_account_gone_refusal() {
@@ -74,12 +74,19 @@ impl Membership {
         });
     }
 
+    /// Why the cloud last refused `device`, if it did and hasn't let it sign in
+    /// since.
+    pub(crate) fn out(&self, device: Id) -> Option<Out> {
+        let noted = *self.0.out.borrow();
+        noted.filter(|(id, _)| *id == device).map(|(_, out)| out)
+    }
+
     pub(crate) fn is_removed(&self, device: Id) -> bool {
-        *self.0.out.borrow() == Some((device, Out::Removed))
+        self.out(device) == Some(Out::Removed)
     }
 
     pub(crate) fn account_is_gone(&self, device: Id) -> bool {
-        *self.0.out.borrow() == Some((device, Out::AccountGone))
+        self.out(device) == Some(Out::AccountGone)
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Option<(Id, Out)>> {

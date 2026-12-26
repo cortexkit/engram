@@ -1440,6 +1440,62 @@ async fn an_archive_whose_history_cannot_be_read_waits_longer_after_each_try() {
     writer.abort();
 }
 
+#[test]
+fn an_archive_ends_only_when_the_cloud_refuses_this_computer_for_good() {
+    use super::super::tests::{
+        ended_backup::long_conversation,
+        refused_sign_in::{computer, say, FOR_GOOD, FOR_NOW},
+    };
+    let _kdf_slot = test_support::kdf();
+    for (answer, sentence, removed) in FOR_GOOD {
+        let (dir, state, cloud) = computer(FOR_NOW[0]);
+        let store = state.store.as_ref().unwrap();
+        let wanted = request(ID, &[long_conversation(store)], None);
+        call(&state, "cut.seal", &wanted).unwrap();
+        for unavailable in FOR_NOW {
+            say(&cloud, unavailable);
+            run_once(&state, &dir, ID, flush_writer, |_| {});
+            assert_eq!(
+                status(store, ID).unwrap()["archive"],
+                json!({"state":"writing"}),
+                "{unavailable:?}"
+            );
+        }
+
+        say(&cloud, answer);
+        run_once(&state, &dir, ID, flush_writer, |_| {});
+        let mut archive = status(store, ID).unwrap()["archive"].take();
+        let message = archive["message"].take();
+        assert!(message.as_str().unwrap().contains(sentence), "{message}");
+        let mut expected = json!({"state":"failed","code":"cut_history_lost","message":null});
+        if removed {
+            expected["detail"] = json!("not in the backup");
+        }
+        assert_eq!(archive, expected, "{answer:?}");
+        assert!(!Paths::new(&dir.0, ID).temp.exists());
+        assert!(!Paths::new(&dir.0, ID).published.exists());
+    }
+}
+
+#[test]
+fn a_removed_computer_archives_a_conversation_that_is_complete_here() {
+    use super::super::tests::{
+        append,
+        refused_sign_in::{computer, REMOVED},
+    };
+    let _kdf_slot = test_support::kdf();
+    let (dir, state, cloud) = computer(REMOVED);
+    let store = state.store.as_ref().unwrap();
+    let item = append(store, "reserved:prefrontal", BYTES);
+    call(&state, "cut.seal", &request(ID, &[item], None)).unwrap();
+    run_once(&state, &dir, ID, flush_writer, |_| {});
+    assert_eq!(
+        status(store, ID).unwrap()["archive"],
+        json!({"state":"written"})
+    );
+    assert!(cloud.state.lock().unwrap().requests.is_empty());
+}
+
 /// A leftover file that this user can't delete, as after a crash while a
 /// scanner held it. The folder is writable again when this is dropped.
 #[cfg(unix)]
@@ -1558,6 +1614,10 @@ fn an_archive_says_why_the_history_is_gone() {
         assert_eq!(outcome(Failure::index(missing)), code);
         assert_eq!(outcome(Failure::io("write")(io::Error::other(error))), code);
     }
+    assert_eq!(
+        Failure::io("write")(io::Error::other(Error::Removed)).outcome(),
+        ("cut_history_lost", Some("not in the backup"))
+    );
     let other = UploadStop::failed("cut_digest_mismatch", "manifest", "other");
     assert_eq!(outcome(Failure::index(other)), "verify_failed");
 }

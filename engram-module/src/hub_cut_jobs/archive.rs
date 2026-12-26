@@ -262,7 +262,7 @@ pub(crate) fn status(store: &EngramStore, id: Id) -> DoorResult<Value> {
     let mut archive = json!({"state":archive_state});
     if let Some(code) = job.failure_code {
         archive["code"] = json!(code);
-        cut_ops::add_sentence(&mut archive, &code);
+        cut_ops::add_sentence(&mut archive, &code, job.failure_detail.as_deref());
     }
     if let Some(detail) = job.failure_detail {
         archive["detail"] = json!(detail);
@@ -492,6 +492,8 @@ enum Failure {
     Verify(&'static str),
     Interrupted(Option<&'static str>),
     Source(&'static str),
+    /// The history is in the cloud backup, which no longer lists this computer.
+    Removed,
     Retry(String),
 }
 
@@ -516,6 +518,7 @@ impl Failure {
                 match source {
                     HubSourceReadError::Gone => Self::Source("cut_range_not_local"),
                     HubSourceReadError::Lost => Self::Source("cut_history_lost"),
+                    HubSourceReadError::Removed => Self::Removed,
                     HubSourceReadError::Untrusted => Self::Source("cut_history_untrusted"),
                     HubSourceReadError::Mismatch => Self::Source("cut_digest_mismatch"),
                     HubSourceReadError::Unavailable(message) => Self::Retry(message.clone()),
@@ -535,6 +538,7 @@ impl Failure {
             Self::Verify(step) => ("verify_failed", Some(step)),
             Self::Interrupted(detail) => ("interrupted", detail),
             Self::Source(code) => (code, None),
+            Self::Removed => ("cut_history_lost", Some(cut_ops::NOT_IN_BACKUP)),
             Self::Retry(_) => unreachable!("a read that can succeed later fails no archive"),
         }
     }

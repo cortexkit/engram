@@ -81,6 +81,42 @@ fn a_lost_history_is_refused_until_the_same_account_is_back_real_worker() {
     assert_eq!(sealed["archive"]["state"], "writing", "{sealed}");
 }
 
+/// A conversation whose older part is only in the cloud backup.
+pub(in crate::hub_cut_jobs) fn long_conversation(store: &EngramStore) -> CutItem {
+    append(store, A, b"abc");
+    store
+        .append_session_record(SESSION, A, Some(3), 3, |offset| {
+            crate::session::records::encode(&crate::session::records::Record {
+                stream: A.into(),
+                offset,
+                bytes: b"def".to_vec(),
+            })
+        })
+        .unwrap();
+    store
+        .put_lease_state(&engram_store::LeaseRow {
+            session_ref: SESSION,
+            state: engram_store::LeaseState::Active,
+            classification_term: Some(1),
+            classification_token_hash: Some([0; 32]),
+            classification_cloud_durable: Some(true),
+            pub_ok: engram_store::LeasePubOk::Ok,
+            last_token_hash: None,
+            acquire_id: None,
+            ack_through_seq: 2,
+            renewal_deadline_unix_ms: None,
+        })
+        .unwrap();
+    complete_fold(store, 1, 1);
+    assert!(store.read_held_session_wal(SESSION, 1).unwrap().is_none());
+    CutItem {
+        session_ref: SESSION,
+        stream: A.into(),
+        end_offset: 6,
+        digest: Sha256::digest(b"abcdef").into(),
+    }
+}
+
 /// The cloud backup ends between the seal of a move and its upload. Nothing can
 /// bring the older part back, and the person reads why the move fails.
 #[tokio::test]
@@ -88,38 +124,7 @@ async fn a_move_that_loses_its_history_with_the_cloud_backup_says_so() {
     for ends in [true, false] {
         let (_dir, descriptor, state) = setup();
         let store = state.store.as_ref().unwrap();
-        append(store, A, b"abc");
-        store
-            .append_session_record(SESSION, A, Some(3), 3, |offset| {
-                crate::session::records::encode(&crate::session::records::Record {
-                    stream: A.into(),
-                    offset,
-                    bytes: b"def".to_vec(),
-                })
-            })
-            .unwrap();
-        store
-            .put_lease_state(&engram_store::LeaseRow {
-                session_ref: SESSION,
-                state: engram_store::LeaseState::Active,
-                classification_term: Some(1),
-                classification_token_hash: Some([0; 32]),
-                classification_cloud_durable: Some(true),
-                pub_ok: engram_store::LeasePubOk::Ok,
-                last_token_hash: None,
-                acquire_id: None,
-                ack_through_seq: 2,
-                renewal_deadline_unix_ms: None,
-            })
-            .unwrap();
-        complete_fold(store, 1, 1);
-        assert!(store.read_held_session_wal(SESSION, 1).unwrap().is_none());
-        let item = CutItem {
-            session_ref: SESSION,
-            stream: A.into(),
-            end_offset: 6,
-            digest: Sha256::digest(b"abcdef").into(),
-        };
+        let item = long_conversation(store);
         let sealed = store
             .enrollment_scope()
             .unwrap()

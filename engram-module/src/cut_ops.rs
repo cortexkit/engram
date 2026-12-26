@@ -19,10 +19,19 @@ fn storage(e: impl std::fmt::Display) -> Value {
 fn store(state: &EngramState) -> Result<&EngramStore> {
     state.store.as_ref().ok_or_else(|| refusal("unavailable"))
 }
+/// The detail of a `cut_history_lost` that a person can put right: the history
+/// is still in the cloud backup, which no longer lists this computer.
+pub(crate) const NOT_IN_BACKUP: &str = "not in the backup";
+
 /// What a person reads when a move or an archive ends for good because of the
 /// history itself. The caller passes it on as it is.
-fn sentence(code: &str) -> Option<&'static str> {
+fn sentence(code: &str, detail: Option<&str>) -> Option<&'static str> {
     match code {
+        "cut_history_lost" if detail == Some(NOT_IN_BACKUP) => Some(
+            "This Fonso can't be moved or archived: the older part of a long conversation is \
+             only in the cloud backup, and this computer was removed from it. Let this computer \
+             back into the backup, then try again. The chat itself goes on working here.",
+        ),
         "cut_history_lost" => Some(
             "This Fonso can't be moved or archived: the older part of a long conversation was \
              only in the cloud backup, and that has ended. The chat itself goes on working here.",
@@ -36,8 +45,8 @@ fn sentence(code: &str) -> Option<&'static str> {
 }
 
 /// Give a refusal or a failure with this code its sentence, if it has one.
-pub(crate) fn add_sentence(answer: &mut Value, code: &str) {
-    if let Some(sentence) = sentence(code) {
+pub(crate) fn add_sentence(answer: &mut Value, code: &str, detail: Option<&str>) {
+    if let Some(sentence) = sentence(code, detail) {
         answer["message"] = json!(sentence);
     }
 }
@@ -52,7 +61,7 @@ pub(crate) fn row(outcome: CutOutcome) -> Result<CutRow> {
             end,
         } => {
             let mut refusal = json!({"error":code,"sessionRef":session_ref.map(|v|crate::hex16(&v)),"stream":stream,"endOffset":end});
-            add_sentence(&mut refusal, &code);
+            add_sentence(&mut refusal, &code, None);
             Err(refusal)
         }
     }

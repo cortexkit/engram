@@ -1703,7 +1703,7 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
             }
             let target = state
                 .session_door_cloud_target(&ks)
-                .ok_or_else(|| refusal("lease_unavailable"))?;
+                .map_err(|_| refusal("lease_unavailable"))?;
             state
                 .drive_session_writer(&target, &ks, session_ref, false)
                 .map_err(route_error)?;
@@ -1928,7 +1928,7 @@ fn cloud_head(state: &EngramState, session_ref: [u8; 16]) -> Result<Option<Cloud
     };
     let target = state
         .session_door_cloud_target(&ks)
-        .ok_or_else(|| refusal("lease_unavailable"))?;
+        .map_err(|_| refusal("lease_unavailable"))?;
     let cache = read_cache(state, &ks, session_ref).map_err(route_error)?;
     let token = crate::read_current_session_token_cached(
         &target,
@@ -4201,6 +4201,7 @@ mod tests {
 
         reader
             .session_door_cloud_target(&ks)
+            .ok()
             .unwrap()
             .age_worker_token(u64::MAX);
         assert_eq!(

@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::{
     cloud::CloudTarget,
+    enrollment::{cloud_route_error, membership::Out, WorkerTargetUnavailable},
     keystore::Keystore,
     session::{
         read_cache::ReadCache,
@@ -74,8 +75,29 @@ impl Reader {
             .map_err(|(_, message)| Error::Unavailable(message))?
             .filter(|ks| ks.is_cloud_enrollment() && !ks.cloud_purged)
             .ok_or(Error::Gone)?;
+        self.fetch_as(state, &ks, session, stream, seqs)
+            .map_err(|error| {
+                // A read can also use a sign-in from before the cloud refused
+                // this computer. Then only the note about the refusal says why.
+                match (&error, state.membership.out(ks.device_pseudonym)) {
+                    (Error::Unavailable(_), Some(out)) => refused_for_good(out),
+                    // An account that is gone also looks like missing data.
+                    (Error::Gone, Some(Out::AccountGone)) => refused_for_good(Out::AccountGone),
+                    _ => error,
+                }
+            })
+    }
+
+    fn fetch_as(
+        &mut self,
+        state: &EngramState,
+        ks: &Keystore,
+        session: [u8; 16],
+        stream: &str,
+        seqs: &[u64],
+    ) -> Result<BTreeMap<u64, Vec<u8>>, Error> {
         if self.0.is_none() {
-            self.0 = Some(Cloud::open(state, &ks, session, stream)?);
+            self.0 = Some(Cloud::open(state, ks, session, stream)?);
         }
         let cloud = self.0.as_mut().expect("opened on first use");
         if (ks.account_id, ks.device_pseudonym) != (cloud.account, cloud.device) {
@@ -83,7 +105,7 @@ impl Reader {
         }
         cloud
             .records
-            .read(&cloud.target, &ks, stream, Some(&cloud.cache), seqs)
+            .read(&cloud.target, ks, stream, Some(&cloud.cache), seqs)
             .map_err(fold_error)
     }
 }
@@ -95,9 +117,19 @@ impl Cloud {
         session: [u8; 16],
         stream: &str,
     ) -> Result<Self, Error> {
-        let target = state
-            .session_door_cloud_target(ks)
-            .ok_or_else(|| Error::Unavailable("cloud target is unavailable".into()))?;
+        let target =
+            state
+                .session_door_cloud_target(ks)
+                .map_err(|unavailable| match unavailable {
+                    WorkerTargetUnavailable::MintFailed(refusal) => match Out::of(&refusal) {
+                        Some(out) => refused_for_good(out),
+                        None => Error::Unavailable(cloud_route_error(refusal).1),
+                    },
+                    WorkerTargetUnavailable::NotConfigured
+                    | WorkerTargetUnavailable::ConfigInvalid(_) => Error::Unavailable(
+                        "the cloud can't be used with the current settings".into(),
+                    ),
+                })?;
         let cache = session_door::read_cache(state, ks, session)
             .map_err(|(_, message)| Error::Unavailable(message))?;
         let (_, token) = crate::read_current_session_token_classified(
@@ -135,6 +167,15 @@ impl Cloud {
     }
 }
 
+/// The cloud holds the only copy of the missing records, and it won't let this
+/// computer sign in again.
+fn refused_for_good(out: Out) -> Error {
+    match out {
+        Out::Removed => Error::Removed,
+        Out::AccountGone => Error::Lost,
+    }
+}
+
 fn fold_error(error: FoldReadError) -> Error {
     match error {
         FoldReadError::Gone(_) => Error::Gone,
@@ -149,10 +190,14 @@ pub(super) fn door_error(error: Error) -> Value {
         Error::Gone | Error::Lost => serde_json::json!({"error":"cut_range_not_local"}),
         Error::Untrusted => {
             let mut refusal = serde_json::json!({"error":"cut_history_untrusted"});
-            crate::cut_ops::add_sentence(&mut refusal, "cut_history_untrusted");
+            crate::cut_ops::add_sentence(&mut refusal, "cut_history_untrusted", None);
             refusal
         }
         Error::Mismatch => serde_json::json!({"error":"cut_digest_mismatch"}),
+        // Once this computer is back in the backup, the same read works again.
+        Error::Removed => {
+            serde_json::json!({"error":"unavailable","message":crate::backup_app::REMOVED_COMPUTER_SENTENCE})
+        }
         Error::Unavailable(message) => serde_json::json!({"error":"unavailable","message":message}),
         Error::Store(error) => super::door_store(error),
     }
