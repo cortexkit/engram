@@ -332,6 +332,27 @@ fn a_rejected_list_does_not_bring_local_settings_into_the_backup() {
     }
 }
 
+/// The list is fine, but it lies in the folder of another module, so it can't be
+/// used. The settings folder belongs to the module that the list names.
+#[test]
+fn a_list_in_a_renamed_folder_does_not_bring_local_settings_into_the_backup() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    startup::catalog::write_catalog(&data_home.join("engram")).unwrap();
+    let live = settings_with_a_local_part();
+    declare_local_settings(&data_home);
+    fs::rename(data_home.join("example"), data_home.join("example-old")).unwrap();
+
+    let capture = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    assert_eq!(backed_up_settings(&state, &capture), ["example.jsonc"]);
+
+    fs::remove_dir_all(live).unwrap();
+    drop(state);
+    fs::remove_dir_all(data_home).unwrap();
+}
+
 /// Engram's own list is the one that names the settings. Without it the earlier copy
 /// is carried, which is from before the module kept the file to this computer.
 #[test]

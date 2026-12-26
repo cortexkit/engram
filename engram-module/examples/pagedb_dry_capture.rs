@@ -626,9 +626,9 @@ fn run_in(options: &Options, scratch: &Path) -> Result<Vec<EntryReport>> {
     for module in discovered.modules {
         let (module, plan) = match module {
             fleet::ModuleCatalog::Enrolled { data_dir, plan, .. } => (data_dir, plan),
-            fleet::ModuleCatalog::Invalid { module_id, error } => {
-                return Err(format!("catalog {module_id}: {error}").into())
-            }
+            fleet::ModuleCatalog::Invalid {
+                module_id, error, ..
+            } => return Err(format!("catalog {module_id}: {error}").into()),
             fleet::ModuleCatalog::NotEnrolled { .. } | fleet::ModuleCatalog::SkippedCopy { .. } => {
                 continue
             }

@@ -208,7 +208,12 @@ backups, and of an earlier copy that stands in for something that isn't read.
 Backups made before keep it. While a module's list is rejected, nobody knows which
 paths these are, so its whole folder there isn't read and is reported. The items of
 the folder in the earlier backup are carried unchanged. A file beside the folder,
-such as `cortexkit/<module id>.jsonc`, is always backed up.
+such as `cortexkit/<module id>.jsonc`, is always backed up. A list that lies in the
+folder of another module is rejected, too. It then counts as rejected for the module
+it names as well, unless that one has a usable list in its own folder. A module
+without any list never said what it keeps back, so its settings folder is backed up
+whole. That is also so after its data folder was deleted, until it writes its list
+again.
 Engram's own `store.db` is rebuildable and is not backed up.
 
 **Classes and mechanisms** (`catalog.rs`). Only `portable` entries are

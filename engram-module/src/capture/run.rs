@@ -480,6 +480,9 @@ impl EngramState {
         // each one's last good entries are carried forward below, and the
         // rejection is recorded durably so status and health stay loud.
         let mut invalid_descriptors: Vec<(String, String)> = Vec::new();
+        // Modules that a rejected descriptor names, although it lies in the
+        // directory of another one.
+        let mut claimed_modules: Vec<String> = Vec::new();
         match (
             project,
             params["descriptorPath"].as_str(),
@@ -541,7 +544,11 @@ impl EngramState {
                                 }));
                             }
                         }
-                        fleet::ModuleCatalog::Invalid { module_id, error } => {
+                        fleet::ModuleCatalog::Invalid {
+                            module_id,
+                            claimed_module_id,
+                            error,
+                        } => {
                             tracing::warn!(
                                 module_id = %module_id,
                                 error = %error,
@@ -551,6 +558,7 @@ impl EngramState {
                                 "module": module_id, "status": "invalid", "error": error,
                             }));
                             invalid_descriptors.push((module_id, error));
+                            claimed_modules.extend(claimed_module_id);
                         }
                         fleet::ModuleCatalog::SkippedCopy {
                             directory,
@@ -634,7 +642,8 @@ impl EngramState {
             capture_set.iter_mut().map(|(_, plan, _)| plan),
             invalid_descriptors
                 .iter()
-                .map(|(module_id, _)| module_id.as_str()),
+                .map(|(module_id, _)| module_id.as_str())
+                .chain(claimed_modules.iter().map(String::as_str)),
         );
         // A portable entry whose source is absent is checked here, before any
         // staging exists, with one stat per entry. In fleet mode it no longer

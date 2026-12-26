@@ -331,7 +331,7 @@ fn unreadable_descriptor_metadata_is_invalid_and_not_captured() {
     assert!(
         discovery.modules.iter().any(|module| matches!(
             module,
-            fleet::ModuleCatalog::Invalid { module_id, error }
+            fleet::ModuleCatalog::Invalid { module_id, error, .. }
                 if module_id == "beta" && error.contains("descriptor metadata")
         )),
         "permission uncertainty must be invalid, not not-enrolled: {:?}",

@@ -428,7 +428,9 @@ impl EngramState {
                 fleet::ModuleCatalog::Enrolled { plan, .. } => {
                     used.extend(plan.include.into_iter().map(|entry| entry.entry_id));
                 }
-                fleet::ModuleCatalog::Invalid { module_id, error } => {
+                fleet::ModuleCatalog::Invalid {
+                    module_id, error, ..
+                } => {
                     tracing::warn!(
                         reason = "backup_list_unreadable",
                         module_id = %module_id,

@@ -311,7 +311,9 @@ pub(crate) fn capture_environment(
                                 hasher.update(module_id.as_bytes());
                                 hasher.update(&(stores as u64).to_le_bytes());
                             }
-                            fleet::ModuleCatalog::Invalid { module_id, error } => {
+                            fleet::ModuleCatalog::Invalid {
+                                module_id, error, ..
+                            } => {
                                 hasher.update(module_id.as_bytes());
                                 hasher.update(error.as_bytes());
                             }

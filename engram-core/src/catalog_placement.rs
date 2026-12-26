@@ -446,9 +446,15 @@ pub fn preflight_with_config_home(
     // leaves out.
     let rejected: Vec<String> = read
         .iter()
-        .filter_map(|(directory, _, outcome, _)| match outcome {
-            Read::Settled(Finding::Rejected(_) | Finding::Unreadable(_)) => Some(directory.clone()),
-            _ => None,
+        .flat_map(|(directory, _, outcome, _)| match outcome {
+            Read::Settled(Finding::Rejected(_) | Finding::Unreadable(_)) => {
+                vec![directory.clone()]
+            }
+            // Neither module has a usable list, unless the named one has its own.
+            Read::Misplaced(claimed) if !enrolled.contains(claimed) => {
+                vec![directory.clone(), claimed.clone()]
+            }
+            _ => Vec::new(),
         })
         .collect();
     share_settings_exclusions(
@@ -1140,6 +1146,42 @@ mod tests {
         );
         assert_eq!(report.matches("settings backup, as").count(), 1, "{report}");
         assert_eq!(preflight.exit_code(), 0, "a warning is no failure");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Capture doesn't read the settings folder of such a module, so the report has
+    /// to say so.
+    #[test]
+    fn preflight_names_the_settings_of_a_module_whose_list_is_in_a_renamed_folder() {
+        let root = tempdir();
+        write_descriptor(&root, "example-old", "example");
+        write_descriptor(&root, "notes", "notes");
+        write_descriptor(&root, "notes-copy", "notes");
+        std::fs::create_dir_all(root.join("engram")).unwrap();
+        std::fs::write(
+            root.join("engram").join(DESCRIPTOR_FILENAME),
+            r#"{"schema_version":1,"module_id":"engram","entries":[
+                {"entry_id":"engram/settings","class":"portable","mechanism":"filetree","root":"config-home","path":"cortexkit"}
+            ]}"#,
+        )
+        .unwrap();
+        let config = root.join("config");
+        let preflight =
+            preflight_with_config_home(&root, ScanCoverage::WholeFleet, Some(&config)).unwrap();
+        let unread = preflight
+            .directories
+            .iter()
+            .find_map(|found| match &found.finding {
+                Finding::Enrolled(plan) if plan.module_id == "engram" => {
+                    Some(plan.settings_exclusions.unread().to_vec())
+                }
+                _ => None,
+            });
+        assert_eq!(
+            unread.unwrap(),
+            ["example-old", "example"].map(|module| Path::new("cortexkit").join(module)),
+            "the copy of an enrolled module changes nothing"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

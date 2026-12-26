@@ -65,7 +65,13 @@ pub enum ModuleCatalog {
     /// Descriptor present or expected but unreadable/rejected. The module is
     /// not captured; fleet capture carries its last good entries forward from
     /// the generation it builds on and records the rejection loudly.
-    Invalid { module_id: String, error: String },
+    Invalid {
+        module_id: String,
+        /// The module that the descriptor names, if that is another one than its
+        /// directory. Nothing says then what that module keeps on this computer.
+        claimed_module_id: Option<String>,
+        error: String,
+    },
     /// A descriptor naming a module that is enrolled from its OWN directory:
     /// a copy of that module's directory, not a module. Capture passes over it.
     ///
@@ -147,6 +153,7 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
     let mut walked = Vec::new();
     for (link, error) in unreadable_links {
         walked.push(Walked::Classified(ModuleCatalog::Invalid {
+            claimed_module_id: None,
             module_id: link
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -176,6 +183,7 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
             Err(error) => {
                 walked.push(Walked::Classified(ModuleCatalog::Invalid {
                     module_id,
+                    claimed_module_id: None,
                     error: format!(
                         "reading descriptor metadata {}: {error}",
                         descriptor_path.display()
@@ -187,11 +195,13 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
         let outcome = match std::fs::read_to_string(&descriptor_path) {
             Err(e) => Walked::Classified(ModuleCatalog::Invalid {
                 module_id,
+                claimed_module_id: None,
                 error: format!("unreadable descriptor: {e}"),
             }),
             Ok(json) => match engram_core::catalog::plan(&json) {
                 Err(e) => Walked::Classified(ModuleCatalog::Invalid {
                     module_id,
+                    claimed_module_id: None,
                     error: format!("descriptor rejected: {e:?}"),
                 }),
                 Ok(plan) => {
@@ -285,6 +295,7 @@ fn settle_module_id_mismatches(walked: Vec<Walked>) -> Vec<ModuleCatalog> {
                         ModuleCatalog::Invalid {
                             error: reason,
                             module_id: misplaced.directory,
+                            claimed_module_id: Some(misplaced.claimed_module_id),
                         }
                     }
                 }
@@ -486,7 +497,7 @@ mod tests {
             matches!(&found[1], ModuleCatalog::Invalid { module_id, .. } if module_id == "broken")
         );
         assert!(
-            matches!(&found[2], ModuleCatalog::Invalid { module_id, error } if module_id == "evilmod" && error.contains("does not match")),
+            matches!(&found[2], ModuleCatalog::Invalid { module_id, error, .. } if module_id == "evilmod" && error.contains("does not match")),
             "mismatch must fail loud: {:?}",
             found[2]
         );
@@ -582,7 +593,7 @@ mod tests {
         let found = discovery.modules;
         assert_eq!(found.len(), 1);
         assert!(
-            matches!(&found[0], ModuleCatalog::Invalid { module_id, error }
+            matches!(&found[0], ModuleCatalog::Invalid { module_id, error, .. }
                 if module_id == "claustrum-premigration-20260919-185240"
                     && error.contains("does not match directory")
                     && error.contains("renamed module")),
@@ -659,7 +670,7 @@ mod tests {
         assert!(
             discovery.modules.iter().any(|module| matches!(
                 module,
-                ModuleCatalog::Invalid { module_id, error }
+                ModuleCatalog::Invalid { module_id, error, .. }
                     if module_id == "claustrum-premigration-20260919-185240"
                         && error.contains("descriptor rejected")
             )),
@@ -731,7 +742,7 @@ mod tests {
                 ),
                 ScanPlacement::Fatal { reason } => assert!(
                     daemon.modules.iter().any(|module| matches!(module,
-                        ModuleCatalog::Invalid { module_id, error }
+                        ModuleCatalog::Invalid { module_id, error, .. }
                             if module_id == directory && error == reason)),
                     "the tool calls {directory} fleet-fatal; the daemon must too, \
                      word for word: {:?}",

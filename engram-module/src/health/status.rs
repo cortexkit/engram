@@ -985,7 +985,9 @@ impl EngramState {
                                 }));
                             }
                         }
-                        fleet::ModuleCatalog::Invalid { module_id, error } => {
+                        fleet::ModuleCatalog::Invalid {
+                            module_id, error, ..
+                        } => {
                             if let Some(count) = invalid_descriptor_count.as_mut() {
                                 *count += 1;
                             }
