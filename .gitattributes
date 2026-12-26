@@ -1,2 +1,4 @@
 engram-module/doctor-manifest.json -text
-engram-core/tests/vectors/** -text
+# Tests and callers compare these files byte for byte, including line endings.
+**/tests/vectors/** -text
+**/contract-samples/** -text
