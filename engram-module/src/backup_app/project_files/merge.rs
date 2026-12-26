@@ -88,6 +88,34 @@ impl Page {
         })?;
         Ok(Some(Self { list, after, limit }))
     }
+
+    /// Whether this page depends on the local file at `path`. Finding out means
+    /// reading the whole file, and a project can hold gigabytes.
+    fn needs_local(
+        &self,
+        path: &str,
+        incoming: [u8; 32],
+        baseline: Option<&FileBaseline>,
+        computer: [u8; 16],
+    ) -> bool {
+        // Which name a conflict copy gets depends on the copies before it, so
+        // that list starts from the first file on every page.
+        if self.list != "conflicts" && self.after.as_deref().is_some_and(|after| path <= after) {
+            return false;
+        }
+        let last = baseline.and_then(|baseline| baseline.digest);
+        // What `decide` can still answer, whatever the local file holds.
+        match self.list {
+            "newFiles" => last.is_none(),
+            "updated" => {
+                last.is_some_and(|last| last != incoming)
+                    && baseline.is_some_and(|baseline| baseline.computer == Some(computer))
+            }
+            "keptLocal" => last == Some(incoming),
+            "conflicts" => last != Some(incoming),
+            _ => false,
+        }
+    }
 }
 
 impl Report {
@@ -119,6 +147,15 @@ impl Report {
             bucket.items.push(item);
             bucket.bytes += bytes;
         }
+    }
+
+    /// Whether the requested page has all its items and knows that more follow.
+    fn page_is_done(&self) -> bool {
+        self.page.as_ref().is_some_and(|page| {
+            self.buckets
+                .get(page.list)
+                .is_some_and(|bucket| bucket.more)
+        })
     }
 
     pub(super) fn outcome(&self, at: u64) -> Value {
@@ -471,11 +508,19 @@ pub(super) fn run(
     let label = source_label(record);
     let mut reader = FileItemReader::default();
     for (path, item) in &files {
+        if report.page_is_done() {
+            break;
+        }
         if bring {
             source.check_pin(record.generation)?;
         }
         if item.kind != ItemKind::File || !fits_here(path) {
             report.push("skipped", path, None);
+            continue;
+        }
+        if report.page.as_ref().is_some_and(|page| {
+            !page.needs_local(path, item.digest, baselines.get(path), record.computer)
+        }) {
             continue;
         }
         // Whatever stops here, the person needs to know at which file.
@@ -1370,5 +1415,62 @@ mod tests {
             .project_file_baselines(f.target.to_str().unwrap())
             .unwrap()
             .is_empty());
+    }
+
+    /// Every page of a list on its own, and how many local files it read.
+    fn pages(f: &Fixture, files: &[(&str, &str)], list: &str) -> (Vec<Value>, Vec<usize>) {
+        let (mut items, mut reads, mut after) = (Vec::new(), Vec::new(), Value::Null);
+        loop {
+            target::FILES_READ.set(0);
+            let params = json!({"list":list,"limit":2,"after":after});
+            let mut page = f.merge(files, false, None, params).unwrap();
+            reads.push(target::FILES_READ.get());
+            items.extend(page[list].as_array().unwrap().iter().cloned());
+            after = page["next"].take();
+            if after.is_null() {
+                return (items, reads);
+            }
+        }
+    }
+
+    #[test]
+    fn project_files_paged_preview_reads_only_the_files_a_page_depends_on() {
+        let f = Fixture::new();
+        let names = ["a", "b", "c", "d", "e"];
+        f.bring(&[&names.map(|name| (name, "v1"))[..], &[("gone", "v1")]].concat());
+        let next = names.map(|name| (name, "v2"));
+        let whole = f.merge(&next, false, None, json!({})).unwrap();
+
+        // Each page reads its two files and the one that shows that more follow.
+        let (updated, reads) = pages(&f, &next, "updated");
+        assert_eq!(json!(updated), whole["updated"]);
+        assert_eq!(updated.len(), 5);
+        assert_eq!(reads, [3, 3, 1]);
+        // The records alone answer these.
+        for (list, items) in [("removedOnSource", 1), ("keptLocal", 0), ("newFiles", 0)] {
+            let (found, reads) = pages(&f, &next, list);
+            assert_eq!(json!(found), whole[list]);
+            assert_eq!((found.len(), reads), (items, vec![0]), "{list}");
+        }
+
+        // The two long names are cut to the same name for their copies, so the
+        // second one's name depends on a file of an earlier page.
+        let long = ["a", "b"].map(|end| "x".repeat(250) + end);
+        for name in ["b", "d", long[0].as_str(), long[1].as_str()] {
+            f.put(name, "mine");
+        }
+        let next = [
+            ("b", "v2"),
+            ("c", "v2"),
+            ("d", "v2"),
+            (long[0].as_str(), "v2"),
+            (long[1].as_str(), "v2"),
+        ];
+        let whole = f.merge(&next, false, None, json!({})).unwrap();
+        let (conflicts, _) = pages(&f, &next[2..], "conflicts");
+        assert_ne!(conflicts[1]["copy"], conflicts[2]["copy"]);
+        let (conflicts, _) = pages(&f, &next, "conflicts");
+        assert_eq!(json!(conflicts), whole["conflicts"]);
+        assert_eq!(conflicts.len(), 4);
     }
 }
