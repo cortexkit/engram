@@ -232,6 +232,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["state"],
     ),
     (
+        "alarm_failure_leaves_a_durable_wake_without_a_client_rearm",
+        alarm_failure_leaves_a_durable_wake_without_a_client_rearm,
+        &["state"],
+    ),
+    (
         "purge_followup_refuses_reenrollment_until_sweep_finishes",
         purge_followup_refuses_reenrollment_until_sweep_finishes,
         &["purge", "wrapper"],
@@ -4473,6 +4478,42 @@ fn alarm_retries_an_early_failure(harness: &ScenarioMutex<WorkerHarness>) -> Res
             )?;
             assert_response(&response, 200, "alarm probe")?;
             Ok(response.json()?["attempts"].as_u64() >= Some(2))
+        },
+    )
+}
+
+fn alarm_failure_leaves_a_durable_wake_without_a_client_rearm(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = Account::create(&harness, 0xa5, 1_000_000)?;
+    let quiet = |body| {
+        account.client.post_v2(
+            account.id,
+            "test-usage?alarm-probe-only=1",
+            &body,
+            V2Credential::AccountJwt,
+        )
+    };
+    // Invoke the handler by hand so the runtime cannot supply its own retry.
+    // Give it an earlier start time so the fifteen-minute wake is seconds away.
+    let started = now_ms() - 15 * 60 * 1000 + 2_000;
+    let response = quiet(serde_json::json!({"op":"alarm_fail_once", "runAt":started}))?;
+    assert_response(&response, 200, "manual failing alarm")?;
+    let result = response.json()?;
+    assert_equal(result["failed"].as_bool(), Some(true), "the alarm failed")?;
+    assert_equal(
+        result["scheduled"].as_u64(),
+        Some(started + 15 * 60 * 1000),
+        "durable fallback",
+    )?;
+    wait_for(
+        &account,
+        "fallback wake without a request rearming it",
+        |_| {
+            let response = quiet(serde_json::json!({"op":"alarm_attempts"}))?;
+            assert_response(&response, 200, "alarm attempt count")?;
+            Ok(response.json()?["attempts"].as_u64() == Some(2))
         },
     )
 }

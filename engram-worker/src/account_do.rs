@@ -973,14 +973,20 @@ impl EngramAccountDo {
 
         if crate::test_hooks_enabled(&self.env) {
             let path = req.path();
-            if path.ends_with("/test-usage") {
-                test_response = Some(self.test_usage_route(&mut req, &rows).await);
-            }
             let query = req
                 .url()
                 .ok()
                 .and_then(|url| url.query().map(str::to_string))
                 .unwrap_or_default();
+            if path.ends_with("/test-usage") {
+                let result = self.test_usage_route(&mut req, &rows).await;
+                // The alarm test must be able to observe the object without
+                // letting normal request bookkeeping supply the next alarm.
+                if query == "alarm-probe-only=1" {
+                    return self.attach_test_counters(result?, &counters);
+                }
+                test_response = Some(result);
+            }
             // Lets the real-Worker suite prove that a panic inside this object
             // reaches the log with its message. Only the test binding enables it.
             if query.contains("test_panic=1") {
@@ -1285,6 +1291,14 @@ impl EngramAccountDo {
                 crate::do_rows::storage(&self.state)
                     .put("test_alarm_probe", true)
                     .await?;
+                if let Some(at) = body["runAt"].as_u64() {
+                    let storage = crate::do_rows::storage(&self.state);
+                    storage.delete_alarm().await?;
+                    let failed = self.alarm_inner_at(at).await.is_err();
+                    return Response::from_json(
+                        &serde_json::json!({"failed":failed,"scheduled":storage.get_alarm().await?}),
+                    );
+                }
                 rows_sql::usage_rows::set_drain_deadline(rows, Some(Date::now().as_millis() + 100))
                     .map_err(|e| Error::RustError(e.to_string()))?;
                 Response::from_json(&serde_json::json!({"status":"armed"}))
@@ -1683,6 +1697,14 @@ impl EngramAccountDo {
 
     async fn alarm_inner_at(&self, now: u64) -> Result<Response> {
         let result = self.alarm_work_at(now).await;
+        if result.is_err() {
+            // The runtime stops retrying after a few minutes. Give uncovered
+            // failures a durable wake without writing anything on a good pass.
+            // Work that armed its own earlier retry keeps that deadline.
+            if let Err(error) = self.rearm_failed_alarm(now).await {
+                console_error!("account alarm retry could not be scheduled: {error}");
+            }
+        }
         // The hourly report is an alarm's last work. Registers that can't be
         // read fail every alarm long before that, and this is just the account
         // that has something to report. However often the alarm is retried, at
@@ -1698,6 +1720,21 @@ impl EngramAccountDo {
             self.maybe_send_account_state(&mut rows, now).await;
         }
         result
+    }
+
+    async fn rearm_failed_alarm(&self, now: u64) -> Result<()> {
+        let storage = crate::do_rows::storage(&self.state);
+        let target = now
+            .saturating_add(15 * 60 * 1000)
+            .max(Date::now().as_millis().saturating_add(1)) as i64;
+        if storage.get_alarm().await?.is_none_or(|at| at > target) {
+            storage
+                .set_alarm(ScheduledTime::new(js_sys::Date::new(
+                    &worker::wasm_bindgen::JsValue::from_f64(target as f64),
+                )))
+                .await?;
+        }
+        Ok(())
     }
 
     async fn alarm_work_at(&self, now: u64) -> Result<Response> {
