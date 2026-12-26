@@ -1021,15 +1021,19 @@ impl LeaseDriver<CloudLeaseTransport> {
             .map_err(DriverError::Transport)?;
         if read.holder != self.transport.holder() && read.holder != [0; 16] {
             self.store.invalidate_session_history(self.session_ref)?;
-            if self.state.lease == LeaseState::Parked {
-                // Another computer goes on with the session. From here on it is
-                // an ordinary lease loss, so the door can take the session
-                // again once it is free.
+            if self.state.lease == LeaseState::Parked
+                || (self.state.lease == LeaseState::TakeoverVerify
+                    && !self.store.session_takeover_is_requested(self.session_ref)?)
+            {
+                // Another computer holds the session. Retire the stale lease,
+                // not any records of an unfinished import. The door can ask
+                // to take it again once free; recovery must not take it back.
                 self.store.put_lease_loss_cause(
                     self.session_ref,
                     Some(engram_store::LeaseLossCause::ForeignHolder),
                 )?;
                 self.state.lease = LeaseState::LocalOnly;
+                self.acquire_id = None;
                 self.persist()?;
             }
             return Err(DriverError::ForeignHolder);
