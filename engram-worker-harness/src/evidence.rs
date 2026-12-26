@@ -133,17 +133,15 @@ fn shell_quote(path: &Path) -> String {
 /// Write the script that Wrangler is told to run as `workerd`
 /// (`MINIFLARE_WORKERD_PATH`) and return its path.
 ///
-/// One `wrangler dev` runs two `workerd` processes, and restarts either of
-/// them on its own: the Worker runtime, and the proxy that listens on the
-/// harness's port and forwards to the runtime. Every one of them goes through
-/// this script. It stamps the start with its pid and arguments, then `exec`s
-/// the real binary, so `workerd` keeps the pid, the control pipe on fd 3 and
-/// the config on stdin exactly as miniflare set them up. Its stdout and
-/// stderr still reach miniflare unchanged; `tee` only adds a copy in
-/// `workerd.log` and in `workerd-<pid>.log`. When `workerd` exits, the stderr
-/// copy sees end-of-file and stamps the time, so a runtime that died or was
-/// restarted inside one `wrangler dev` shows up in the timeline even though
-/// the harness never restarted anything.
+/// Every `workerd` the runtime starts goes through this script, also one that
+/// replaces a crashed process. It stamps the start with its pid and arguments,
+/// then `exec`s the real binary, so `workerd` keeps the pid, the control pipe
+/// on fd 3 and the config on stdin exactly as miniflare set them up. Its
+/// stdout and stderr still reach miniflare unchanged; `tee` only adds a copy
+/// in `workerd.log` and in `workerd-<pid>.log`. When `workerd` exits, the
+/// stderr copy sees end-of-file and stamps the time, so a process that died or
+/// was replaced shows up in the timeline even though the harness never
+/// restarted anything.
 #[cfg(unix)]
 pub(crate) fn write_workerd_wrapper(wrangler: &Path) -> Result<PathBuf, String> {
     cached_workerd_wrapper(&real_workerd(wrangler)?)
@@ -232,72 +230,42 @@ pub(crate) fn write_workerd_wrapper(_wrangler: &Path) -> Result<PathBuf, String>
     Err("workerd output capture needs a Unix shell".into())
 }
 
-/// Processes recorded by the workerd wrapper's timestamped startup log lines.
-/// A harness start or stop line resets the list to the current runtime session.
-/// With Wrangler's proxy enabled, the proxy listens on the requested harness
-/// port and the user runtime chooses another port. With direct Miniflare, the
-/// sole process is the user runtime and listens on the harness port.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct Workerds {
-    pub runtimes: Vec<u32>,
-    pub proxies: Vec<u32>,
-}
-
-impl Workerds {
-    #[cfg(all(test, unix))]
-    pub fn runtime(&self) -> Option<u32> {
-        self.runtimes.last().copied()
-    }
-
-    pub fn proxy(&self) -> Option<u32> {
-        self.proxies.last().copied()
-    }
-}
-
-pub(crate) fn workerds(root: &Path, port: u16) -> Workerds {
+/// The `workerd` processes started since the harness last started or stopped
+/// the runtime, read from the wrapper's timestamped startup log lines. A start
+/// or stop line written by the harness begins a new list, so a process from
+/// before a restart never counts.
+pub(crate) fn workerds(root: &Path) -> Vec<u32> {
     let text = fs::read_to_string(root.join(WORKERD_LOG)).unwrap_or_default();
-    let proxy_socket = format!("--socket-addr=entry=127.0.0.1:{port} ");
-    let mut found = Workerds::default();
-    let mut direct = false;
+    let mut found = Vec::new();
     for line in text.lines().filter(|line| line.starts_with("=== ")) {
         let Some((_, rest)) = line.split_once(" workerd pid ") else {
-            // A harness marker: Wrangler was (re)started or stopped.
-            found = Workerds::default();
-            direct = line.contains("starting direct Miniflare");
+            // The harness (re)started or stopped the runtime.
+            found.clear();
             continue;
         };
-        let Some((pid, args)) = rest.split_once(" starting: ") else {
+        let Some((pid, _)) = rest.split_once(" starting: ") else {
             continue;
         };
-        let Ok(pid) = pid.parse() else {
-            continue;
-        };
-        if !direct && args.contains(&proxy_socket) {
-            found.proxies.push(pid);
-        } else {
-            found.runtimes.push(pid);
+        if let Ok(pid) = pid.parse() {
+            found.push(pid);
         }
     }
     found
 }
 
-/// A `workerd` started under the harness's current Wrangler that has since
-/// exited, if any. Wrangler replaces a crashed runtime by itself, so a
-/// request can fail because of a dead runtime while its replacement is
-/// already up; any exit inside one Wrangler run therefore counts.
+/// A `workerd` started under the harness's current runtime that has since
+/// exited, if any. A crashed runtime can be replaced on its own, so a request
+/// can fail because of a dead `workerd` while its replacement is already up;
+/// any exit inside one run therefore counts.
 #[cfg(unix)]
-pub(crate) fn dead_workerd(root: &Path, port: u16) -> Option<u32> {
-    let found = workerds(root, port);
-    found
-        .runtimes
-        .iter()
-        .chain(&found.proxies)
-        .copied()
+pub(crate) fn dead_workerd(root: &Path) -> Option<u32> {
+    workerds(root)
+        .into_iter()
         .find(|pid| !super::process_alive(*pid))
 }
 
 #[cfg(not(unix))]
-pub(crate) fn dead_workerd(_root: &Path, _port: u16) -> Option<u32> {
+pub(crate) fn dead_workerd(_root: &Path) -> Option<u32> {
     None
 }
 
@@ -318,36 +286,25 @@ pub(crate) fn tail(path: &Path, count: usize) -> (usize, String) {
 
 /// The last lines of `workerd`'s own output, headed for a failure message.
 ///
-/// 60 lines from each Worker runtime the current Wrangler started (the last
-/// three at most), and 20 from its latest proxy. Wrangler replaces a crashed
-/// runtime by itself, so the latest runtime alone would hide the crash; and
-/// each tail is read from that process's own log, so the proxy's flood of
-/// "Network connection lost" after the runtime dies cannot push the
-/// runtime's last words out of view.
-pub(crate) fn workerd_tail(root: &Path, port: u16) -> String {
-    let found = workerds(root, port);
-    let runtimes = &found.runtimes[found.runtimes.len().saturating_sub(3)..];
-    let mut shown: Vec<(&str, Option<u32>, usize)> = runtimes
+/// 60 lines from each `workerd` of the current runtime, the last three at
+/// most. A crashed runtime can be replaced on its own, so the latest process
+/// alone would hide the crash; and each tail is read from that process's own
+/// log, so the replacement's output cannot push the crash out of view.
+pub(crate) fn workerd_tail(root: &Path) -> String {
+    let found = workerds(root);
+    if found.is_empty() {
+        return "--- no Worker runtime workerd output was captured ---".into();
+    }
+    found[found.len().saturating_sub(3)..]
         .iter()
-        .map(|pid| ("Worker runtime", Some(*pid), 60))
-        .collect();
-    if runtimes.is_empty() {
-        shown.push(("Worker runtime", None, 60));
-    }
-    shown.push(("proxy", found.proxy(), 20));
-    let mut out = Vec::new();
-    for (role, pid, count) in shown {
-        match pid {
-            Some(pid) => {
-                let (lines, text) = tail(&root.join(format!("workerd-{pid}.log")), count);
-                out.push(format!(
-                    "--- last {lines} lines of workerd's own output ({role}, pid {pid}) ---\n{text}"
-                ));
-            }
-            None => out.push(format!("--- no {role} workerd output was captured ---")),
-        }
-    }
-    out.join("\n")
+        .map(|pid| {
+            let (lines, text) = tail(&root.join(format!("workerd-{pid}.log")), 60);
+            format!(
+                "--- last {lines} lines of workerd's own output (Worker runtime, pid {pid}) ---\n{text}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Every harness and wrapper marker in the Wrangler log: when each runtime
@@ -562,9 +519,9 @@ mod tests {
     }
 
     #[test]
-    fn process_roles_follow_the_runtime_topology_after_restart() {
+    fn only_workerds_of_the_current_start_are_listed() {
         let root = std::env::temp_dir().join(format!(
-            "engram-process-roles-{}-{}",
+            "engram-workerd-list-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -572,27 +529,17 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&root).unwrap();
-        let direct = "=== now harness start: starting direct Miniflare on port 1234 ===\n\
-            === now workerd pid 42 starting: serve --socket-addr=entry=127.0.0.1:1234 --verbose ===\n";
-        fs::write(root.join(WORKERD_LOG), direct).unwrap();
-        assert_eq!(
-            workerds(&root, 1234),
-            Workerds {
-                runtimes: vec![42],
-                proxies: vec![]
-            }
+        let first = "=== now harness start: starting direct Miniflare on port 1234 ===\n\
+            === now workerd pid 42 starting: serve --socket-addr=entry=127.0.0.1:1234 --verbose ===\n\
+            === now workerd pid 43 starting: serve --socket-addr=entry=127.0.0.1:1234 --verbose ===\n";
+        fs::write(root.join(WORKERD_LOG), first).unwrap();
+        assert_eq!(workerds(&root), [42, 43]);
+        let restarted = format!(
+            "{first}=== now harness RESTART: starting direct Miniflare on port 1234 ===\n\
+            === now workerd pid 44 starting: serve --socket-addr=entry=127.0.0.1:1234 --verbose ===\n"
         );
-        let proxy = format!("{direct}=== now harness RESTART: starting wrangler on port 1234 ===\n\
-            === now workerd pid 43 starting: serve --socket-addr=entry=127.0.0.1:1234 --verbose ===\n\
-            === now workerd pid 44 starting: serve --socket-addr=entry=127.0.0.1:0 --verbose ===\n");
-        fs::write(root.join(WORKERD_LOG), proxy).unwrap();
-        assert_eq!(
-            workerds(&root, 1234),
-            Workerds {
-                runtimes: vec![44],
-                proxies: vec![43]
-            }
-        );
+        fs::write(root.join(WORKERD_LOG), restarted).unwrap();
+        assert_eq!(workerds(&root), [44]);
         fs::remove_dir_all(root).unwrap();
     }
 

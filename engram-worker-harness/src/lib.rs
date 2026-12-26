@@ -1731,9 +1731,9 @@ impl WorkerHarness {
                 .unwrap_or_else(|p| p.into_inner())
                 .try_wait()
         });
-        let workerd = match evidence::dead_workerd(&self.root, self.port) {
+        let workerd = match evidence::dead_workerd(&self.root) {
             Some(pid) => format!("workerd pid {pid} has exited"),
-            None => format!("workerds {:?}", evidence::workerds(&self.root, self.port)),
+            None => format!("workerds {:?}", evidence::workerds(&self.root)),
         };
         let runtime = serde_json::json!({
             "owner_pid": std::process::id(),
@@ -1741,7 +1741,7 @@ impl WorkerHarness {
             "worker_port": self.port,
             "inspector_port": 0,
             "wrangler_starts": self.wrangler_starts,
-            "workerds": format!("{:?}", evidence::workerds(&self.root, self.port)),
+            "workerds": format!("{:?}", evidence::workerds(&self.root)),
         });
         let metadata = fs::write(self.root.join("RUNTIME.json"), runtime.to_string())
             .err()
@@ -1753,7 +1753,7 @@ impl WorkerHarness {
             "real Worker on port {} at {reason}: process {exited:?}, {workerd}\n{}\n--- last {count} lines of the Wrangler log ---\n{wrangler_tail}\n{}\n{kept}",
             self.port,
             evidence::timeline(&self.root),
-            evidence::workerd_tail(&self.root, self.port),
+            evidence::workerd_tail(&self.root),
         )
     }
 
@@ -2352,12 +2352,6 @@ impl WorkerClient {
             return plain;
         };
         let root = self.log_path.parent().unwrap_or(Path::new("."));
-        let port = self
-            .base_url
-            .rsplit(':')
-            .next()
-            .and_then(|port| port.parse().ok())
-            .unwrap_or(0);
         // A dying workerd drops its connections before its parent reaps it,
         // and until then it still counts as alive; so a request can fail a
         // moment before the death is visible. Look again for up to a second.
@@ -2367,7 +2361,7 @@ impl WorkerClient {
         let exited = loop {
             let exited = worker.lock().unwrap_or_else(|p| p.into_inner()).try_wait();
             if matches!(exited, Ok(Some(_)))
-                || evidence::dead_workerd(root, port).is_some()
+                || evidence::dead_workerd(root).is_some()
                 || Instant::now() >= deadline
             {
                 break exited;
@@ -2378,7 +2372,7 @@ impl WorkerClient {
             Ok(Some(status)) => format!("local Worker runtime exited ({status})"),
             // Wrangler can outlive its workerd for a while, or replace it; a
             // dead workerd is the runtime failing all the same.
-            _ => match evidence::dead_workerd(root, port) {
+            _ => match evidence::dead_workerd(root) {
                 Some(pid) => format!(
                     "local Worker runtime's workerd (pid {pid}) has exited, Wrangler still running; {plain};"
                 ),
@@ -2396,7 +2390,7 @@ impl WorkerClient {
             "{what} during {scenario}; last runtime restart owner: {}\n{}\n--- last {count} lines of the Wrangler log ---\n{tail}\n{}\n{kept}",
             self.runtime_gate.as_ref().map_or("untracked standalone runtime", |gate| gate.restart_owner()),
             evidence::timeline(root),
-            evidence::workerd_tail(root, port)
+            evidence::workerd_tail(root)
         )
     }
 
@@ -3148,13 +3142,9 @@ mod cascade_tests {
         let mut harness = WorkerHarness::start(wrangler, &[]).unwrap();
         let client = harness.client_for_account([0x9A; 16]).unwrap();
         let wrangler_pid = harness.worker.as_ref().unwrap().child.lock().unwrap().id();
-        let started = evidence::workerds(&harness.root, harness.port);
-        let workerd = started
-            .runtime()
+        let workerd = *evidence::workerds(&harness.root)
+            .last()
             .expect("wrapper recorded the Worker runtime");
-        // The harness uses one direct Miniflare process: there is no
-        // Wrangler dev proxy in front of the Worker runtime.
-        assert!(started.proxy().is_none(), "{started:?}");
         assert_ne!(
             workerd, wrangler_pid,
             "the pid must be workerd's, not Wrangler's"
