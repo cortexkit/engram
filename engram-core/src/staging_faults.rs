@@ -30,6 +30,16 @@ pub trait SourceFaults {
     /// last good copy, or `None` if there is no copy. An error ends the
     /// capture.
     fn set_aside(&mut self, fault: SourceFault) -> Result<Option<Vec<StagedItem>>, StageError>;
+
+    /// The items of the last good copy of a folder that people fill, or `None` if
+    /// there is no copy. Its source is fine, but the backup has no room for it.
+    fn last_copy(&mut self, _entry_id: &str) -> Result<Option<Vec<StagedItem>>, StageError> {
+        Ok(None)
+    }
+
+    /// The copy that this returned for `entry_id` doesn't fit into the backup
+    /// either, so nothing stands in for the entry.
+    fn copy_left_out(&mut self, _entry_id: &str) {}
 }
 
 /// For a capture that asked for exactly these entries: any fault ends it.
@@ -285,6 +295,15 @@ impl CaptureRoots<'_> {
         entry: &crate::catalog::PlannedEntry,
         now: std::time::SystemTime,
     ) -> Result<PageDbClosureNeed, StageError> {
+        if entry.filled_by_people {
+            // It takes what the others leave. An estimate would take room from
+            // them, and capture reports whatever is wrong with the source.
+            return Ok(PageDbClosureNeed {
+                floor: 0,
+                estimate: 0,
+                weight: 0,
+            });
+        }
         let is_settings = is_engram_settings(plan, entry);
         match self.filetree_pack_reserve(plan, entry, now, is_settings) {
             // Capture looks at these sources again, in case they appear or

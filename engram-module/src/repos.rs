@@ -262,6 +262,7 @@ fn filetree_entry(entry_id: String, rel_path: PathBuf, root_index: usize) -> Pla
         validate_hook: None,
         exclude_tables: Vec::new(),
         capture: None,
+        filled_by_people: false,
     }
 }
 

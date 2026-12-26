@@ -19,6 +19,25 @@
 //! Triggers that cross between excluded and kept tables are reported as
 //! warnings, not refused.
 //!
+//! A portable `filetree` entry whose folder people and agents fill with
+//! whatever they like declares `"filled_by_people": true`. The module then
+//! doesn't decide what lies in the folder, so nothing in it may cost another
+//! entry its backup:
+//!
+//! - It is captured after everything else and only takes the room that is left
+//!   of the object limit. Small files come first, then the large ones from the
+//!   smallest to the largest. Files that don't fit are left out. If not even the
+//!   small files fit, nothing new is taken and the last copy stays if it fits.
+//! - Of files that a computer that ignores case can't tell apart, only the first
+//!   in byte order is backed up. In any other folder one such pair sets the
+//!   whole entry aside.
+//! - A file that can't be read is left out alone, and links are reported.
+//!
+//! The backup's report names the files that were left out. Don't declare it for
+//! data that is only useful as a whole. It is refused on every other class and
+//! mechanism. An older engram ignores it and treats the entry like any other
+//! folder.
+//!
 //! Capture ignores entry keys it does not know, so a misspelled key (for
 //! example `excludeTables` for `exclude_tables`) silently does nothing. For
 //! `exclude_tables` that means every table is backed up. The catalog
@@ -202,6 +221,11 @@ pub struct EntryDecl {
     /// captured filetree entry and runs after every WholeDb and PageDb entry.
     #[serde(default, deserialize_with = "deserialize_capture")]
     pub capture: Option<String>,
+    /// Portable `filetree` only: people and agents put into this folder what
+    /// they like. It takes the room that all other entries leave, and single
+    /// files that can't be backed up are left out instead of the folder.
+    #[serde(default)]
+    pub filled_by_people: bool,
     /// Every key this build does not know, by name. Capture ignores them, as
     /// it always has; the catalog pre-flight warns about each one, because a
     /// misspelled key is otherwise invisible.
@@ -261,6 +285,11 @@ pub enum CatalogError {
         entry_id: String,
         reason: String,
     },
+    /// `filled_by_people` on an entry that isn't a captured folder.
+    InvalidFilledByPeople {
+        entry_id: String,
+        reason: String,
+    },
 }
 
 /// A walkable capture plan: portable entries have validated root-relative
@@ -312,6 +341,9 @@ pub struct PlannedEntry {
     pub exclude_tables: Vec<String>,
     /// Requested timing for a captured filetree entry.
     pub capture: Option<CaptureOrder>,
+    /// People fill this folder (see `EntryDecl::filled_by_people`). Only ever
+    /// true for a filetree entry.
+    pub filled_by_people: bool,
 }
 
 /// Parse and validate a descriptor into a capture plan (fail-closed).
@@ -359,6 +391,16 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
         }
         validate_exclude_tables(&e)?;
         let capture = validate_capture(&e)?;
+        if e.filled_by_people
+            && (e.class, e.mechanism) != (Class::Portable, Some(CaptureMechanism::Filetree))
+        {
+            return Err(CatalogError::InvalidFilledByPeople {
+                entry_id: e.entry_id,
+                reason: "filled_by_people is only valid on portable filetree entries, whose files \
+                         can be left out one by one"
+                    .into(),
+            });
+        }
         match e.class {
             Class::Portable => {
                 let Some(mechanism) = e.mechanism else {
@@ -393,6 +435,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                     validate_hook: e.validate_hook,
                     exclude_tables: e.exclude_tables.unwrap_or_default(),
                     capture,
+                    filled_by_people: e.filled_by_people,
                 });
             }
             c @ (Class::DeviceLocal | Class::Rebuild | Class::Excluded) => {
@@ -854,6 +897,38 @@ mod tests {
             plan(&null),
             Err(CatalogError::Malformed(reason)) if reason.contains("capture must be a string")
         ));
+    }
+
+    #[test]
+    fn filled_by_people_is_limited_to_captured_filetrees() {
+        let entry = |rest: &str| base(&format!(r#"{{"entry_id":"thalamus/files",{rest}}}"#));
+        let folder = r#""class":"portable","mechanism":"filetree","path":"files""#;
+        for (rest, expected) in [
+            (folder.to_string(), false),
+            (format!(r#"{folder},"filled_by_people":false"#), false),
+            (format!(r#"{folder},"filled_by_people":true"#), true),
+        ] {
+            let json = entry(&rest);
+            assert_eq!(plan(&json).unwrap().include[0].filled_by_people, expected);
+            assert_eq!(unknown_entry_keys(&json).unwrap(), [], "a known key");
+        }
+        for rest in [
+            r#""class":"portable","mechanism":"whole-db","path":"a.db""#,
+            r#""class":"portable","mechanism":"page-db","path":"a.db","writer_interaction":"read-transaction-live""#,
+            r#""class":"rebuild","mechanism":"filetree","path":"files""#,
+            r#""class":"device-local","path":"files""#,
+        ] {
+            let json = entry(&format!(r#"{rest},"filled_by_people":true"#));
+            assert!(
+                matches!(
+                    plan(&json),
+                    Err(CatalogError::InvalidFilledByPeople { ref entry_id, ref reason })
+                        if entry_id == "thalamus/files"
+                            && reason.contains("only valid on portable filetree entries")
+                ),
+                "{rest}"
+            );
+        }
     }
 
     #[test]

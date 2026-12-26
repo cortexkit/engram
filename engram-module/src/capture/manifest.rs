@@ -417,6 +417,8 @@ pub(crate) struct AbsentPortableSource {
     pub(crate) module_id: String,
     pub(crate) entry_id: String,
     pub(crate) path: std::path::PathBuf,
+    /// Its last copy only gets the room that everything else leaves.
+    pub(crate) filled_by_people: bool,
 }
 
 /// The entries of `module_id` in `base`, ready to be published again by a

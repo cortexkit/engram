@@ -23,6 +23,11 @@ mod config_home_tests;
 mod faults;
 #[path = "staging_walk.rs"]
 mod filetree_walk;
+#[path = "staging_filled.rs"]
+mod filled;
+#[cfg(all(test, feature = "capture-db"))]
+#[path = "staging_filled_tests.rs"]
+mod filled_tests;
 #[path = "staging_journal.rs"]
 mod journal_codec;
 #[cfg(test)]
@@ -38,6 +43,7 @@ use filetree_walk::{
 pub use filetree_walk::{share_settings_exclusions, SettingsExclusions};
 #[cfg(test)]
 use filetree_walk::{walk_files, walk_files_with_handoff};
+pub use filled::{last_copy_fits, LastCopy};
 
 /// A filetree member's range inside a pack, or a legacy database slab range.
 /// Current PageDb rows live in page maps and do not use this direct slice.
@@ -479,7 +485,9 @@ pub use budget::BudgetedHeadMaps;
 ///
 /// A fleet capture uses [`FLEET_CAPTURE_PASSES`]: unbudgeted entries first,
 /// ordinary filetrees next, PageDb entries after those, then filetrees marked
-/// `after_databases`. The named sequence documents the late filetree guarantee.
+/// `after_databases`, and at the very end the folders that people fill, which
+/// only get the room that all others leave. The named sequence documents these
+/// guarantees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapturePass {
     All,
@@ -487,6 +495,7 @@ pub enum CapturePass {
     FiletreeOnly,
     PageDbOnly,
     AfterDatabasesFiletreeOnly,
+    FilledByPeopleOnly,
 }
 
 /// The fleet's capture-pass order. Promise: an after_databases filetree
@@ -494,19 +503,23 @@ pub enum CapturePass {
 /// generation has finished reading its source.
 /// Within each pass, a module's entries are captured serially in its catalog's
 /// `entries` array order, never reordered by entry id: one entry's source walk
-/// finishes before the next starts. The current directory-name order across
+/// finishes before the next starts. Only the folders that people fill are in
+/// order of their entry ids. The current directory-name order across
 /// modules is not part of this promise.
-pub const FLEET_CAPTURE_PASSES: [CapturePass; 4] = [
+pub const FLEET_CAPTURE_PASSES: [CapturePass; 5] = [
     CapturePass::Unbudgeted,
     CapturePass::FiletreeOnly,
     CapturePass::PageDbOnly,
     CapturePass::AfterDatabasesFiletreeOnly,
+    CapturePass::FilledByPeopleOnly,
 ];
 
 impl CapturePass {
     fn walks(self, entry: &crate::catalog::PlannedEntry) -> bool {
         match self {
             CapturePass::All => true,
+            CapturePass::FilledByPeopleOnly => entry.filled_by_people,
+            _ if entry.filled_by_people => false,
             CapturePass::Unbudgeted => !matches!(
                 entry.mechanism,
                 CaptureMechanism::Filetree | CaptureMechanism::PageDb
@@ -591,6 +604,10 @@ pub struct Journal {
     /// earlier copy stands in for them.
     #[serde(skip)]
     pub unreadable_items: BTreeMap<String, Vec<String>>,
+    /// Item paths, per entry, that were left out because the backup has no room
+    /// for them. The skip report shows only as many as fit into it.
+    #[serde(skip)]
+    pub files_without_room: BTreeMap<String, Vec<String>>,
     /// When the data of each entry taken over from an earlier backup was read,
     /// in Unix microseconds. An entry that isn't named here was read by this
     /// capture. Never written to the journal file, whose older readers refuse a
@@ -666,6 +683,7 @@ impl From<JournalRead> for Journal {
             page_db_exclusions: read.page_db_exclusions,
             filetree: read.filetree,
             unreadable_items: BTreeMap::new(),
+            files_without_room: BTreeMap::new(),
             carried_read_at: BTreeMap::new(),
             capture_cost: read.capture_cost,
             complete: read.complete,
@@ -708,6 +726,15 @@ pub enum CaptureSkipCause {
     /// Files in a folder a person fills that this account can't read. The rest
     /// of the folder was captured.
     FileUnreadable,
+    /// Files in a folder that people fill whose names a computer that ignores
+    /// case can't tell from those of other files there. The rest was captured.
+    NamePairLeftOut,
+    /// Files in a folder that people fill that were too much for the object
+    /// limit. The rest of the folder was captured.
+    FilesOverBackupLimit,
+    /// A folder that people fill, of which nothing new was captured, because not
+    /// even its small files fit under the object limit.
+    FolderOverBackupLimit,
 }
 
 /// How long capture waits for a writer to get out of the way — an owner
@@ -1376,7 +1403,13 @@ impl Staging<'_> {
 
         // Filtering preserves catalog declaration order. Keep each source walk
         // synchronous so it finishes before the next entry in this pass starts.
-        for entry in plan.include.iter().filter(|entry| pass.walks(entry)) {
+        let mut entries: Vec<_> = plan
+            .include
+            .iter()
+            .filter(|entry| pass.walks(entry))
+            .collect();
+        entries.sort_by(|a, b| filled::capture_rank(a).cmp(&filled::capture_rank(b)));
+        for entry in entries {
             let is_settings = is_engram_settings(plan, entry);
             // A quiesce-required entry is read only inside an owner-granted
             // hold: taken here, immediately before the walk, and released after
@@ -1402,11 +1435,19 @@ impl Staging<'_> {
                 } else {
                     Ok(None)
                 };
+            let mut minted = Vec::new();
+            let mut mint = || {
+                let id = mint_object_id();
+                if entry.filled_by_people {
+                    minted.push(id);
+                }
+                id
+            };
             let walked = held.and_then(|held| {
                 let walked = self.capture_one_entry(
                     entry,
                     roots,
-                    mint_object_id,
+                    &mut mint,
                     dedup,
                     &gear,
                     &mut journal,
@@ -1444,6 +1485,14 @@ impl Staging<'_> {
                     } else {
                         return Err(error);
                     }
+                }
+                Err(error)
+                    if entry.filled_by_people
+                        && (error.is_source_fault()
+                            || matches!(error, StageError::GenerationClosureOverCap(_))) =>
+                {
+                    self.discard_staged(&minted)?;
+                    self.keep_last_copy(plan, entry, error, &mut journal, head_maps, faults)?;
                 }
                 Err(error) if error.is_source_fault() => {
                     let fault = SourceFault {
@@ -1536,11 +1585,14 @@ impl Staging<'_> {
                     let root = filetree_source_root(base, &entry.rel_path)?;
                     let is_settings = is_engram_settings(plan, entry);
                     let prunes = roots.filetree_prunes(plan, &root);
-                    let report_links = is_settings || matches!(entry.root, EntryRoot::Workspace(_));
+                    let report_links = is_settings
+                        || entry.filled_by_people
+                        || matches!(entry.root, EntryRoot::Workspace(_));
                     let expected_file = crate::repo_backup::root_is_file(&entry.entry_id);
                     let mut source = FiletreeSource::open(base)
                         .map_err(|error| StageError::Io(error).at_source(base))?
-                        .skipping_unreadable(report_links);
+                        .skipping_unreadable(report_links)
+                        .taking_what_fits(entry.filled_by_people);
                     let mut walked =
                         walk_files_pruning(&source, &root, report_links, &prunes, expected_file)
                             .map_err(|error| error.at_source(&root))?;
@@ -1589,7 +1641,26 @@ impl Staging<'_> {
                             format!("files with names not representable by portable restore paths were skipped:{evidence} {omitted} additional paths omitted"));
                     }
                     // A nonempty tree may need a piece; an empty tree uses no payload either.
-                    let cap = head_maps.nonempty_entry_cap(&entry.entry_id);
+                    let mut cap = head_maps.nonempty_entry_cap(&entry.entry_id);
+                    if entry.filled_by_people {
+                        cap = cap.map(filled::without_reserve);
+                        let (kept, same_names) =
+                            filled::first_of_same_names(&entry.entry_id, candidates);
+                        candidates = kept;
+                        if !same_names.is_empty() {
+                            journal.record_skip(
+                                entry.entry_id.clone(),
+                                CaptureSkipCause::NamePairLeftOut,
+                                bounded_path_report(
+                                    "were left out, because a computer that ignores upper and \
+                                     lower case can't tell their names from others in the folder: ",
+                                    &root,
+                                    declared_basename.as_deref(),
+                                    &same_names,
+                                ),
+                            );
+                        }
+                    }
                     let (items, status) = self.capture_filetree_candidates(
                         &entry.entry_id,
                         &entry.rel_path,
@@ -1622,7 +1693,13 @@ impl Staging<'_> {
                         walked.unreadable,
                         items.is_empty(),
                     )?;
-                    if is_settings || matches!(entry.root, EntryRoot::Workspace(_)) {
+                    if !source.without_room.is_empty() {
+                        journal.leave_out_files(
+                            &entry.entry_id,
+                            std::mem::take(&mut source.without_room),
+                        );
+                    }
+                    if report_links {
                         // A vanished root must not become an empty restorable
                         // entry, even when the walker tolerates disappearing files.
                         refuse_symlink_root(base, &entry.rel_path)
@@ -1842,6 +1919,8 @@ impl Staging<'_> {
     ///
     /// With a `cap`, the whole entry must fit it: the large-file chunks are
     /// sealed first and counted exactly, and the packs get what they leave.
+    /// A source that takes what fits goes the other way round: the packs first,
+    /// then the large files that still have room (`staging_filled.rs`).
     #[allow(clippy::too_many_arguments)]
     fn capture_filetree_candidates(
         &self,
@@ -1890,6 +1969,9 @@ impl Staging<'_> {
         let mut to_pack: Vec<PackMember> = Vec::new();
         // Empty or large at the stat: settled by the sealing read below.
         let mut unsettled: Vec<PackMember> = Vec::new();
+        // Large files of a folder that only takes what fits: they come last.
+        let packs_first = source.takes_what_fits();
+        let mut large: Vec<PackMember> = Vec::new();
         for (file, item_path) in candidates {
             let opened = source.open_regular(&file, &item_path);
             let Some(Some((handle, metadata))) = source.readable(&file, opened)? else {
@@ -1905,6 +1987,10 @@ impl Staging<'_> {
                 prefetched: None,
                 moved: false,
             };
+            if packs_first && member.len > crate::filetree_pack::PACK_MEMBER_MAX {
+                large.push(member);
+                continue;
+            }
             if member.len == 0 || member.len > crate::filetree_pack::PACK_MEMBER_MAX {
                 unsettled.push(member);
                 continue;
@@ -1952,6 +2038,10 @@ impl Staging<'_> {
                     member.len = bytes.len() as u64;
                     member.prefetched = Some(bytes);
                     to_pack.push(member);
+                }
+                Some(SealRead::Large(prefix, file)) if packs_first => {
+                    member.len = prefix.len() as u64 + file.limit();
+                    large.push(member);
                 }
                 Some(SealRead::Large(prefix, file)) => {
                     let staged = self.stage_large_file(
@@ -2104,6 +2194,14 @@ impl Staging<'_> {
                 let bytes = match source.readable(&member.file, read)? {
                     None | Some(SealRead::Skipped) => continue,
                     Some(SealRead::Small(bytes)) => bytes,
+                    Some(SealRead::Large(prefix, file)) if packs_first => {
+                        large.push(PackMember {
+                            len: prefix.len() as u64 + file.limit(),
+                            prefetched: None,
+                            ..member
+                        });
+                        continue;
+                    }
                     Some(SealRead::Large(prefix, file)) => {
                         let staged = self.stage_large_file(
                             prefix,
@@ -2140,6 +2238,20 @@ impl Staging<'_> {
                 self.seal_pack(&mut stream, &mut items, mint_object_id)?;
                 status.packs_written += 1;
             }
+        }
+
+        if packs_first {
+            status.large_files += self.capture_large_files_that_fit(
+                large,
+                source,
+                &mut items,
+                mint_object_id,
+                gear,
+                dedup,
+                &mut local_chunks,
+                cap,
+                charged,
+            )?;
         }
 
         for item in &mut items {
@@ -2205,6 +2317,7 @@ impl Staging<'_> {
             dedup,
             local,
             Some(source_path),
+            None,
         )?;
         item.path = item_path;
         Ok(item)
@@ -2367,9 +2480,12 @@ impl Staging<'_> {
             dedup,
             &mut Default::default(),
             None,
+            None,
         )
     }
 
+    /// With a `room`, every object has to fit into it, also one that is reused.
+    #[allow(clippy::too_many_arguments)]
     fn stage_stream_with_local(
         &self,
         reader: &mut dyn std::io::Read,
@@ -2378,7 +2494,14 @@ impl Staging<'_> {
         dedup: Option<&DedupMap>,
         local: &mut std::collections::HashMap<[u8; 32], ChunkRef>,
         source_path: Option<&Path>,
+        mut room: Option<&mut filled::ObjectRoom<'_>>,
     ) -> Result<StagedItem, StageError> {
+        let mut take = |chunk: ChunkRef| -> Result<ChunkRef, StageError> {
+            if let Some(room) = room.as_deref_mut() {
+                room.take(chunk.object_id)?;
+            }
+            Ok(chunk)
+        };
         let mut stream = gear.stream();
         let mut hasher = blake3::Hasher::new();
         let mut chunks = Vec::new();
@@ -2398,11 +2521,21 @@ impl Staging<'_> {
             raw_len += n as u64;
             hasher.update(&buf[..n]);
             for piece in stream.feed(&buf[..n]) {
-                chunks.push(self.seal_chunk(&piece, mint_object_id, dedup, local)?);
+                chunks.push(take(self.seal_chunk(
+                    &piece,
+                    mint_object_id,
+                    dedup,
+                    local,
+                )?)?);
             }
         }
         for piece in stream.finish() {
-            chunks.push(self.seal_chunk(&piece, mint_object_id, dedup, local)?);
+            chunks.push(take(self.seal_chunk(
+                &piece,
+                mint_object_id,
+                dedup,
+                local,
+            )?)?);
         }
         Ok(StagedItem {
             path: String::new(),
@@ -3853,6 +3986,7 @@ mod sweep_tests {
                 validate_hook: None,
                 exclude_tables: Vec::new(),
                 capture: None,
+                filled_by_people: false,
             }],
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
@@ -4881,6 +5015,7 @@ mod capture_hold_tests {
                 validate_hook: None,
                 exclude_tables: Vec::new(),
                 capture: None,
+                filled_by_people: false,
             }],
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),

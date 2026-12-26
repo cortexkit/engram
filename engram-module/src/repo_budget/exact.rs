@@ -35,6 +35,15 @@ pub(crate) fn fit_index(
     if index.closure_len() <= limit {
         return Ok(index);
     }
+    if leave_out_largest(
+        journal,
+        &budget.filled_by_people,
+        limit,
+        staging_dir,
+        |journal| Ok(build(journal)?.closure_len()),
+    )? {
+        index = build(journal)?;
+    }
 
     let mut evicted = BTreeSet::new();
     let mut carry_candidates = Vec::new();

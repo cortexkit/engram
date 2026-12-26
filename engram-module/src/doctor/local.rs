@@ -146,6 +146,7 @@ fn read_catalog(dir: &Path) -> Option<Catalog> {
             CatalogError::PortableEntryIdCollision { .. } => "portable_entry_id_collision",
             CatalogError::InvalidExcludeTables { .. } => "invalid_exclude_tables",
             CatalogError::InvalidCapture { .. } => "invalid_capture",
+            CatalogError::InvalidFilledByPeople { .. } => "invalid_filled_by_people",
         }),
     })
 }

@@ -5,7 +5,9 @@ use engram_core::staging::GenerationClosureOverCap;
 use engram_store::{GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip};
 
 mod exact;
+mod filled;
 pub(crate) use exact::{fit_index, PackedCaptureIndex};
+pub(crate) use filled::{leave_out_largest, refresh_skips};
 
 /// A fresh object can be shared by an omitted entry and a retained one. Only
 /// remove staged files absent from every retained entry, including copies
@@ -111,6 +113,9 @@ pub(crate) struct RepoBudget {
     /// Entries outside a targeted capture are mandatory, not candidates for
     /// repo eviction. The new restore point must still contain them unchanged.
     pub(crate) protected_entries: BTreeSet<String>,
+    /// Folders that people fill. They only get the room that everything else
+    /// leaves, so their files go before any project folder.
+    pub(crate) filled_by_people: BTreeSet<String>,
     pub changed: bool,
     replan: Option<String>,
     /// Diagnostics of omissions made in place, without a restart, written by

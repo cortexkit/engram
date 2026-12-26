@@ -123,6 +123,7 @@ mod install_handoff;
 #[path = "restore/planning.rs"]
 mod planning;
 pub use planning::validate_restore_item_paths;
+pub(crate) use planning::RestorableItemPaths;
 pub use planning::{plan_restore_preview, validate_entries_for_restore, RestorePreview};
 #[path = "restore/rollback.rs"]
 mod rollback;

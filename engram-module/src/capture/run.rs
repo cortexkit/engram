@@ -706,8 +706,13 @@ impl EngramState {
                     path = %path.display(),
                     "a module's data is missing; it is left out of this backup"
                 );
+                let filled_by_people = plan
+                    .include
+                    .iter()
+                    .any(|entry| entry.entry_id == entry_id && entry.filled_by_people);
                 plan.include.retain(|entry| entry.entry_id != entry_id);
                 absent_sources.push(AbsentPortableSource {
+                    filled_by_people,
                     module_id: module_id.clone(),
                     entry_id,
                     path,
@@ -833,6 +838,14 @@ impl EngramState {
                         .map(|(entry_id, (module_id, _))| (entry_id.as_str(), module_id.as_str())),
                 ),
         )?;
+
+        // The copy of a folder that people fill waits until everything else has
+        // its room.
+        let copies_for_last: Vec<_> = absent_sources
+            .iter()
+            .filter(|source| source.filled_by_people)
+            .filter_map(|source| carried.entries.remove_entry(&source.entry_id))
+            .collect();
 
         // Before the published head is read, which can cost cloud requests: the
         // scheduler comes back every few minutes while the disk is full.
@@ -1294,7 +1307,12 @@ impl EngramState {
          -> Result<(), (String, String)> {
             #[cfg(test)]
             capture_pass_test_hook::notify(pass, false, journal);
-            for (module_id, plan, source_root) in &capture_set {
+            let mut modules: Vec<_> = capture_set.iter().collect();
+            if pass == engram_core::staging::CapturePass::FilledByPeopleOnly {
+                // In the order of the entry ids, which start with the module's.
+                modules.sort_by_key(|(module_id, ..)| format!("{module_id}/"));
+            }
+            for (module_id, plan, source_root) in modules {
                 let roots =
                     engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
                         .with_workspaces(&repo_discovery.roots);
@@ -1380,6 +1398,7 @@ impl EngramState {
                 journal.page_db_deaths.extend(one.page_db_deaths);
                 journal.filetree.extend(one.filetree);
                 journal.unreadable_items.extend(one.unreadable_items);
+                journal.files_without_room.extend(one.files_without_room);
                 // Carry every module's skipped entries into the fleet
                 // journal so the honesty report is complete across modules. Causes
                 // travel separately from prose so a later reader never has to infer
@@ -1438,10 +1457,39 @@ impl EngramState {
             .with_charged(charged)
             .with_piece_groups(fixed_groups);
         // The named sequence's remaining passes include ordinary filetrees,
-        // PageDb, and finally filetrees that declare `capture=after_databases`.
+        // PageDb, filetrees that declare `capture=after_databases`, and finally
+        // the folders that people fill.
         for pass in fleet_passes {
             capture_pass(pass, &mut budgeted, &mut journal, repo_budget)?;
         }
+        for (entry_id, (module_id, items)) in copies_for_last {
+            use engram_core::staging::PageDbHeadMaps as _;
+            if engram_core::staging::last_copy_fits(&mut budgeted, &entry_id, &items) {
+                budgeted
+                    .record_closure(&entry_id, &items)
+                    .map_err(|error| ("generation_closure_over_cap".into(), error.to_string()))?;
+                journal.entries.insert(entry_id.clone(), items.clone());
+                carried_times.note(&mut journal, &entry_id);
+                carried.entries.insert(entry_id, (module_id, items));
+            } else {
+                carried
+                    .unreadable
+                    .insert(entry_id, super::set_aside::COPY_WITHOUT_ROOM.into());
+            }
+        }
+        repo_budget.filled_by_people = capture_set
+            .iter()
+            .flat_map(|(_, plan, _)| &plan.include)
+            .filter(|entry| entry.filled_by_people)
+            .map(|entry| &entry.entry_id)
+            .chain(
+                absent_sources
+                    .iter()
+                    .filter(|source| source.filled_by_people)
+                    .map(|source| &source.entry_id),
+            )
+            .cloned()
+            .collect();
         let fragmentation_slack = budgeted.fragmentation_slack();
         drop(budgeted);
         drop(published_head_maps);
@@ -1573,6 +1621,15 @@ impl EngramState {
                     engram_core::staging::CaptureSkipCause::FileUnreadable => {
                         engram_store::GenerationCaptureSkipCause::FileUnreadable
                     }
+                    engram_core::staging::CaptureSkipCause::NamePairLeftOut => {
+                        engram_store::GenerationCaptureSkipCause::NamePairLeftOut
+                    }
+                    engram_core::staging::CaptureSkipCause::FilesOverBackupLimit => {
+                        engram_store::GenerationCaptureSkipCause::FilesOverBackupLimit
+                    }
+                    engram_core::staging::CaptureSkipCause::FolderOverBackupLimit => {
+                        engram_store::GenerationCaptureSkipCause::FolderOverBackupLimit
+                    }
                     engram_core::staging::CaptureSkipCause::PlainFileOverLimit => {
                         engram_store::GenerationCaptureSkipCause::PlainFileOverLimit
                     }
@@ -1635,6 +1692,16 @@ impl EngramState {
             projection.insert("(index pieces)".into(), groups.len() as u64);
             projection
         };
+        // Earlier copies of files that couldn't be read were added after the
+        // folders that people fill took what was left.
+        let filled_by_people = repo_budget.filled_by_people.clone();
+        repo_budget::leave_out_largest(
+            &mut journal,
+            &filled_by_people,
+            closure_limit,
+            &staging_dir,
+            |journal| Ok(final_projection(journal).values().sum()),
+        )?;
         let projection = final_projection(&journal);
         let mut omitted_in_place = std::collections::BTreeSet::new();
         let repo_payload = projection
@@ -1864,6 +1931,7 @@ impl EngramState {
         // An omitted entry's object-limit skip replaces its capture-time skips.
         capture_skips.retain(|skip| !omitted_in_place.contains(&skip.entry_id));
         capture_skips.extend(repo_budget.skips(&journal, closure_limit));
+        repo_budget::refresh_skips(&journal, &filled_by_people, &mut capture_skips);
         let mut base_rows: std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> =
             match published_head.as_ref() {
                 Some(base) => {

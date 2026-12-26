@@ -772,9 +772,14 @@ impl Preflight {
                             }
                             None => "",
                         };
+                        let filled = if entry.filled_by_people {
+                            " filled_by_people"
+                        } else {
+                            ""
+                        };
                         let _ = writeln!(
                             out,
-                            "  {:<34} {:<12} {:<22} {}{}",
+                            "  {:<34} {:<12} {:<22} {}{}{filled}",
                             entry.entry_id,
                             format!("{:?}", entry.mechanism),
                             format!("{:?}", entry.writer_interaction),
@@ -1290,6 +1295,39 @@ mod tests {
         assert!(report.contains("missing portable entries  : 1"), "{report}");
         assert!(report.contains("ENTRY NOT CAPTURED"), "{report}");
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preflight_knows_folders_that_people_fill() {
+        let root = tempdir();
+        let module_dir = root.join("owner");
+        std::fs::create_dir_all(module_dir.join("files")).unwrap();
+        std::fs::write(module_dir.join("a.db"), b"").unwrap();
+        let report = |mechanism: &str, path: &str| {
+            std::fs::write(
+                module_dir.join(DESCRIPTOR_FILENAME),
+                format!(
+                    r#"{{"schema_version":1,"module_id":"owner","entries":[
+                        {{"entry_id":"owner/files","class":"portable","mechanism":"{mechanism}","path":"{path}","filled_by_people":true}}
+                    ]}}"#
+                ),
+            )
+            .unwrap();
+            let preflight = preflight(&root, ScanCoverage::WholeFleet).unwrap();
+            (preflight.exit_code(), preflight.report())
+        };
+        let (code, text) = report("filetree", "files");
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("capturable filled_by_people"), "{text}");
+        assert!(!text.contains("WARNING"), "{text}");
+        let (code, text) = report("whole-db", "a.db");
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("REJECTED owner: InvalidFilledByPeople")
+                && text.contains("only valid on portable filetree entries"),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

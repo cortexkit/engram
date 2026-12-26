@@ -64,6 +64,10 @@ pub(in super::super) struct FiletreeSource<'a> {
     /// Files left out because this account can't read them. `None` makes such
     /// a file a fault of the whole entry.
     unreadable: Option<Vec<PathBuf>>,
+    takes_what_fits: bool,
+    /// Item paths of files that were left out because the backup has no room for
+    /// them.
+    pub(in super::super) without_room: Vec<String>,
 }
 
 impl<'a> FiletreeSource<'a> {
@@ -78,6 +82,8 @@ impl<'a> FiletreeSource<'a> {
             refused: Vec::new(),
             oversized: Vec::new(),
             unreadable: None,
+            takes_what_fits: false,
+            without_room: Vec::new(),
         })
     }
 
@@ -88,6 +94,17 @@ impl<'a> FiletreeSource<'a> {
     pub(in super::super) fn skipping_unreadable(mut self, skip: bool) -> Self {
         self.unreadable = skip.then(Vec::new);
         self
+    }
+
+    /// Leave out the largest files if the folder doesn't fit into the backup, and
+    /// don't refuse it as a whole.
+    pub(in super::super) fn taking_what_fits(mut self, takes: bool) -> Self {
+        self.takes_what_fits = takes;
+        self
+    }
+
+    pub(in super::super) fn takes_what_fits(&self) -> bool {
+        self.takes_what_fits
     }
 
     pub(super) fn skips_unreadable(&self) -> bool {

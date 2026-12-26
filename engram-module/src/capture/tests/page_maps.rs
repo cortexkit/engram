@@ -185,6 +185,7 @@ fn removal_journal_captures_after_the_database_snapshot_it_describes() {
             engram_core::staging::CapturePass::FiletreeOnly,
             engram_core::staging::CapturePass::PageDbOnly,
             engram_core::staging::CapturePass::AfterDatabasesFiletreeOnly,
+            engram_core::staging::CapturePass::FilledByPeopleOnly,
         ],
         "after_databases must follow every database pass"
     );

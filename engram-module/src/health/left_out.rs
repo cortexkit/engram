@@ -17,6 +17,13 @@ pub(crate) struct LeftOut {
     /// (entry id, report) of folders that were backed up without some files.
     /// Health names them but stays as it is, as for files over the size limit.
     pub(crate) files: Vec<(String, String)>,
+    /// The same for files that had to give way to another file's name.
+    same_names: Vec<(String, String)>,
+    /// The same for files that didn't fit under the object limit.
+    files_without_room: Vec<(String, String)>,
+    /// (entry id, report) of folders of which nothing new fitted. Any one
+    /// degrades health: its backup stands still.
+    folders_without_room: Vec<(String, String)>,
 }
 
 /// The name of a project's folder and the listed path in it, which is empty for
@@ -189,26 +196,59 @@ impl LeftOut {
         Self {
             sources: unreadable_sources(skips),
             files: skips_with_cause(skips, Cause::FileUnreadable),
+            same_names: skips_with_cause(skips, Cause::NamePairLeftOut),
+            files_without_room: skips_with_cause(skips, Cause::FilesOverBackupLimit),
+            folders_without_room: skips_with_cause(skips, Cause::FolderOverBackupLimit),
         }
     }
 
     pub(crate) fn degrades_health(&self) -> bool {
-        !self.sources.is_empty()
+        !self.sources.is_empty() || !self.folders_without_room.is_empty()
     }
 
     pub(super) fn add_metrics(&self, metrics: &mut serde_json::Value) {
         metrics["unreadablePortableSources"] = sources_json(&self.sources);
-        metrics["unreadableFiles"] = self
-            .files
-            .iter()
-            .map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason}))
-            .collect();
+        for (name, skips) in [
+            ("unreadableFiles", &self.files),
+            ("sameNameFiles", &self.same_names),
+            ("filesOverBackupLimit", &self.files_without_room),
+            ("foldersOverBackupLimit", &self.folders_without_room),
+        ] {
+            metrics[name] = skips
+                .iter()
+                .map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason}))
+                .collect();
+        }
     }
 
     pub(super) fn reasons(&self) -> Vec<HealthReason> {
         let mut reasons = Vec::new();
         reasons.extend(self.sources_reason());
-        reasons.extend(self.files_reason());
+        reasons.extend(folders_reason(
+            &self.folders_without_room,
+            |label, reason| {
+                // The report's last part says what became of the last copy.
+                let copy = reason.rsplit("; ").next().unwrap_or(reason);
+                format!("The backup has no room for a folder in {label}; {copy}")
+            },
+            "A folder doesn't fit into the backup, so nothing new of it was backed up.",
+        ));
+        let files = |label: &str, reason: &str| format!("Files in {label} {reason}");
+        reasons.extend(folders_reason(
+            &self.files,
+            files,
+            "Some files couldn't be read and weren't backed up; the rest of the backup is fine.",
+        ));
+        reasons.extend(folders_reason(
+            &self.files_without_room,
+            files,
+            "Some files didn't fit into the backup; the rest of the backup is fine.",
+        ));
+        reasons.extend(folders_reason(
+            &self.same_names,
+            files,
+            "Some files weren't backed up because of their names; the rest of the backup is fine.",
+        ));
         reasons
     }
 
@@ -249,19 +289,24 @@ impl LeftOut {
         };
         Some(HealthReason::operator(detail, summary))
     }
+}
 
-    fn files_reason(&self) -> Option<HealthReason> {
-        let (entry, reason) = self.files.first()?;
-        let more = match self.files.len() - 1 {
-            0 => String::new(),
-            1 => ", and 1 more folder".into(),
-            count => format!(", and {count} more folders"),
-        };
-        Some(HealthReason::operator(
-            format!("Files in {} {reason}{more}", entry_label(entry)),
-            "Some files couldn't be read and weren't backed up; the rest of the backup is fine.",
-        ))
-    }
+/// One sentence about the first folder, with the number of the others.
+fn folders_reason(
+    skips: &[(String, String)],
+    sentence: impl Fn(&str, &str) -> String,
+    summary: &'static str,
+) -> Option<HealthReason> {
+    let (entry, reason) = skips.first()?;
+    let more = match skips.len() - 1 {
+        0 => String::new(),
+        1 => ", and 1 more folder".into(),
+        count => format!(", and {count} more folders"),
+    };
+    Some(HealthReason::operator(
+        format!("{}{more}", sentence(&entry_label(entry), reason)),
+        summary,
+    ))
 }
 
 #[cfg(test)]

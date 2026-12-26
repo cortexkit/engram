@@ -56,6 +56,16 @@ pub enum GenerationCaptureSkipCause {
     /// Git refused to work in the project's folder, for example because
     /// another user owns it. The project was left out.
     RepoGitRefused,
+    /// Files in a folder that people fill whose names a computer that ignores
+    /// case can't tell from those of other files there. The rest of the folder
+    /// was backed up; the row names the files.
+    NamePairLeftOut,
+    /// Files in a folder that people fill that did not fit under the object
+    /// limit. The rest of the folder was backed up; the row names the files.
+    FilesOverBackupLimit,
+    /// Nothing new of a folder that people fill fitted under the object limit.
+    /// The row says whether its last good copy was carried forward.
+    FolderOverBackupLimit,
     /// A cause written by a newer build. Skips are stored inside each
     /// generation row, so without this an older build (after a rollback)
     /// would fail to read the whole generation over one unknown word.
@@ -99,6 +109,9 @@ impl GenerationCaptureSkipCause {
             Self::FileUnreadable => "file_unreadable",
             Self::GitUnavailable => "git_unavailable",
             Self::RepoGitRefused => "repo_git_refused",
+            Self::NamePairLeftOut => "name_pair_left_out",
+            Self::FilesOverBackupLimit => "files_over_backup_limit",
+            Self::FolderOverBackupLimit => "folder_over_backup_limit",
             Self::Unrecognized => "unrecognized",
         }
     }

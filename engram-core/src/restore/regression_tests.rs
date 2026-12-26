@@ -124,6 +124,14 @@ fn rejects_aliases_in_implicit_parent_directories() {
     assert!(validate_restore_item_paths("m/tree", ["Docs/a", "Docs/b"]).is_ok());
 }
 
+#[test]
+fn a_refused_path_does_not_stand_in_the_way_of_later_ones() {
+    let mut paths = planning::RestorableItemPaths::new("m/tree");
+    paths.add("Docs/a").unwrap();
+    assert!(paths.add("docs/new/b").is_err());
+    paths.add("Docs/New/c").unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn prepared_reclaim_refuses_symlinked_tmp() {

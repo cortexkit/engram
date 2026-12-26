@@ -8,6 +8,9 @@
 use crate::*;
 use engram_core::staging::{SettingsExclusions, SourceFault, SourceFaults, StageError, StagedItem};
 
+/// Why nothing stands in for a folder that people fill, although there is a copy.
+pub(crate) const COPY_WITHOUT_ROOM: &str = "its last copy does not fit into this backup either";
+
 struct UnreadableSource {
     module_id: String,
     entry_id: String,
@@ -123,6 +126,8 @@ pub(crate) struct SetAside<'a> {
     /// The backup the copies come from, read when the first entry needs it.
     base: Option<Option<CarryBase>>,
     sources: Vec<UnreadableSource>,
+    /// Folders without room for anything new whose last copy stands in.
+    without_room: Vec<String>,
     /// Why no copy could be looked up, which ends the capture: a backup
     /// without the entry would otherwise replace the last one that has it.
     failure: Option<(String, String)>,
@@ -145,6 +150,7 @@ impl<'a> SetAside<'a> {
             settings_exclusions: SettingsExclusions::default(),
             base: None,
             sources: Vec::new(),
+            without_room: Vec::new(),
             failure: None,
         }
     }
@@ -169,6 +175,30 @@ impl<'a> SetAside<'a> {
             .iter()
             .filter(|source| source.copy_from.is_some())
             .map(|source| source.entry_id.as_str())
+            .chain(self.without_room.iter().map(String::as_str))
+    }
+
+    /// Read the backup that the copies come from, if it isn't read yet.
+    /// `None` if that failed, which ends the capture.
+    fn load_base(&mut self, entry_id: &str) -> Option<&Option<CarryBase>> {
+        if self.base.is_none() {
+            match self
+                .state
+                .carry_base_journal(self.store, self.ks, self.published, &[entry_id])
+            {
+                Ok(base) => self.base = Some(base),
+                Err(failure) => self.failure = Some(failure),
+            }
+        }
+        self.base.as_ref()
+    }
+
+    /// The last good copy of an entry and the generation it is from.
+    fn copy_of(&self, entry_id: &str) -> Option<(u64, Vec<StagedItem>)> {
+        let base = self.base.as_ref()?.as_ref()?;
+        let mut items = carried_items(base.journal.entries.get(entry_id)?, base.key_epoch);
+        self.settings_exclusions.remove_from(entry_id, &mut items);
+        Some((base.generation, items))
     }
 
     /// One generation skip row per entry left out: whose data it is, what is
@@ -201,32 +231,13 @@ impl SourceFaults for SetAside<'_> {
         if !self.allowed {
             return Err(fault.error);
         }
-        let base = match &mut self.base {
-            Some(base) => base,
-            unread => {
-                let entry = [fault.entry_id.as_str()];
-                match self
-                    .state
-                    .carry_base_journal(self.store, self.ks, self.published, &entry)
-                {
-                    Ok(base) => unread.insert(base),
-                    Err(failure) => {
-                        self.failure = Some(failure);
-                        return Err(fault.error);
-                    }
-                }
-            }
+        let Some(base) = self.load_base(&fault.entry_id) else {
+            return Err(fault.error);
         };
-        let copy = base.as_ref().and_then(|base| {
-            let items = base.journal.entries.get(&fault.entry_id)?;
-            let mut items = carried_items(items, base.key_epoch);
-            self.settings_exclusions
-                .remove_from(&fault.entry_id, &mut items);
-            Some((base.generation, items))
-        });
         let unreadable_copy = base
             .as_ref()
             .and_then(|base| base.why_unreadable(&fault.entry_id));
+        let copy = self.copy_of(&fault.entry_id);
         let text = fault.error.source_fault_text();
         if copy.is_some() {
             tracing::warn!(
@@ -259,5 +270,27 @@ impl SourceFaults for SetAside<'_> {
             unreadable_copy,
         });
         Ok(copy.map(|(_, items)| items))
+    }
+
+    fn last_copy(&mut self, entry_id: &str) -> Result<Option<Vec<StagedItem>>, StageError> {
+        if self.load_base(entry_id).is_none() {
+            // The capture ends with `failure`; this error is never shown.
+            return Err(StageError::Incomplete);
+        }
+        let copy = self.copy_of(entry_id);
+        if copy.is_some() {
+            self.without_room.push(entry_id.to_owned());
+        }
+        Ok(copy.map(|(_, items)| items))
+    }
+
+    fn copy_left_out(&mut self, entry_id: &str) {
+        self.without_room.retain(|kept| kept != entry_id);
+        for source in &mut self.sources {
+            if source.entry_id == entry_id {
+                source.copy_from = None;
+                source.unreadable_copy = Some(COPY_WITHOUT_ROOM.into());
+            }
+        }
     }
 }

@@ -226,8 +226,9 @@ impl CaptureRoots<'_> {
         let expected = crate::repo_backup::root_is_file(&entry.entry_id);
         let source =
             FiletreeSource::open(base).map_err(|error| StageError::Io(error).at_source(base))?;
-        let source = source
-            .skipping_unreadable(is_settings || matches!(entry.root, EntryRoot::Workspace(_)));
+        let source = source.skipping_unreadable(
+            is_settings || entry.filled_by_people || matches!(entry.root, EntryRoot::Workspace(_)),
+        );
         let walked = walk_files_pruning(&source, &root, false, &prunes, expected)
             .map_err(|error| error.at_source(&root))?;
         for file in walked.regular {
@@ -422,13 +423,25 @@ pub(super) fn bounded_path_report(
     basename: Option<&str>,
     paths: &[PathBuf],
 ) -> String {
+    bounded_name_report(
+        prefix,
+        paths.iter().map(|path| {
+            filetree_item_path(root, path, basename).unwrap_or_else(|| format!("{path:?}"))
+        }),
+    )
+}
+
+pub(super) fn bounded_name_report(
+    prefix: &str,
+    names: impl ExactSizeIterator<Item = String>,
+) -> String {
+    let count = names.len();
     const LIMIT: usize = 16 * 1024;
     // Reserve room for the omission count even when the path list is full.
     const COUNT_SPACE: usize = 64;
     let mut reason = String::from(prefix);
     let mut listed = 0;
-    for path in paths {
-        let name = filetree_item_path(root, path, basename).unwrap_or_else(|| format!("{path:?}"));
+    for name in names {
         if reason.len() + name.len() + 4 + COUNT_SPACE > LIMIT {
             break;
         }
@@ -440,12 +453,12 @@ pub(super) fn bounded_path_report(
         reason.push('\'');
         listed += 1;
     }
-    if listed < paths.len() {
+    if listed < count {
         use std::fmt::Write as _;
         if listed != 0 {
             reason.push_str("; ");
         }
-        let _ = write!(reason, "{} additional paths omitted", paths.len() - listed);
+        let _ = write!(reason, "{} additional paths omitted", count - listed);
     }
     reason
 }
