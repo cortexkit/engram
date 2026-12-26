@@ -398,6 +398,7 @@ fn record_copy(baseline: &mut FileBaseline, path: &str, digest: [u8; 32], comput
 #[cfg(test)]
 thread_local! {
     static AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECORDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BEFORE_INSTALL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -423,6 +424,21 @@ fn from_an_earlier_id(
         && baseline.computer.is_some_and(|id| !listed.contains(&id))
 }
 
+/// Whether the store already describes the file as `now` does. `stored` is what
+/// it holds. A bring that finds thousands of unchanged files must not write a
+/// transaction for each. The generation and the time of the bring don't count:
+/// nothing reads them per file, and the record of the whole bring has them.
+fn already_recorded(
+    stored: Option<&FileBaseline>,
+    now: &FileBaseline,
+    record: &ProjectFileSource,
+) -> bool {
+    stored == Some(now)
+        && (now.computer != Some(record.computer)
+            || (now.source_path.as_ref() == Some(&record.path)
+                && (record.machine.is_none() || now.machine == record.machine)))
+}
+
 /// `listed` holds the computers on the account's signed list.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
@@ -444,9 +460,12 @@ pub(super) fn run(
     let mut baselines = store
         .project_file_baselines(&record.target_root)
         .map_err(crate::store_error)?;
-    for baseline in baselines.values_mut() {
+    // The store still has these under the earlier id.
+    let mut earlier_ids = BTreeSet::new();
+    for (path, baseline) in &mut baselines {
         if from_an_earlier_id(baseline, record, listed) {
             baseline.computer = Some(record.computer);
+            earlier_ids.insert(path.clone());
         }
     }
     let label = source_label(record);
@@ -470,6 +489,7 @@ pub(super) fn run(
             .map_err(io_error)
             .map_err(at_file)?;
         let baseline = baselines.entry(path.clone()).or_default();
+        let stored = (bring && !earlier_ids.contains(path)).then(|| baseline.clone());
         let decision = decide(
             item.digest,
             current,
@@ -535,9 +555,13 @@ pub(super) fn run(
                 baseline.digest = Some(item.digest);
                 baseline.computer = Some(record.computer);
             }
-            store
-                .record_project_file(record, path, baseline)
-                .map_err(crate::store_error)?;
+            if !already_recorded(stored.as_ref(), baseline, record) {
+                #[cfg(test)]
+                RECORDED.set(RECORDED.get() + 1);
+                store
+                    .record_project_file(record, path, baseline)
+                    .map_err(crate::store_error)?;
+            }
         }
         report.push(list, path, copy.as_deref());
     }
@@ -1050,6 +1074,44 @@ mod tests {
             assert_eq!(second["removedOnSource"], json!([]), "{machines:?}");
             assert_eq!((plan.as_str(), edited.as_str()), ("v1", "my edit"));
         }
+    }
+
+    /// How many rows a bring writes, also when it only changes what the store
+    /// knows about a file.
+    #[test]
+    fn project_files_writes_a_row_only_when_something_about_the_file_changed() {
+        let f = Fixture::new();
+        f.put("conflict", "mine");
+        f.machine.set(Some("one"));
+        let files = [("a", "x"), ("b", "x"), ("conflict", "theirs")];
+        let written = |files: &[(&str, &str)]| {
+            RECORDED.set(0);
+            f.bring(files);
+            RECORDED.get()
+        };
+        assert_eq!(written(&files), 3);
+        assert_eq!(written(&files), 0);
+        assert_eq!(written(&[("a", "y"), files[1], files[2]]), 1);
+
+        // The computer now reports another machine id.
+        let files = [("a", "y"), files[1], files[2]];
+        f.machine.set(Some("two"));
+        assert_eq!(written(&files), 3);
+        assert_eq!(written(&files), 0);
+
+        // It left the account and is back with a new id.
+        f.from.set((5, "Other PC"));
+        f.listed.borrow_mut().insert([5; 16]);
+        assert_eq!(written(&files), 3);
+        assert_eq!(written(&files), 0);
+
+        // Another computer has the same files. It may update them from now on.
+        f.from.set((4, "Laptop"));
+        f.machine.set(None);
+        f.listed.borrow_mut().insert([4; 16]);
+        assert_eq!(written(&files[..2]), 2);
+        assert_eq!(written(&files[..2]), 0);
+        assert_eq!(f.bring(&[("a", "z")])["updated"], json!(["a"]));
     }
 
     #[test]

@@ -91,6 +91,8 @@ pub struct FileBaseline {
     pub computer: Option<[u8; 16]>,
     /// The machine id of that computer, if it had published one.
     pub machine: Option<String>,
+    /// The folder on that computer.
+    pub source_path: Option<String>,
     pub copies: BTreeMap<String, [u8; 32]>,
     /// The one computer each of these copies came from. A copy that is missing
     /// here came from several computers or from an unknown one.
@@ -117,7 +119,7 @@ impl EngramStore {
     ) -> Result<BTreeMap<String, FileBaseline>, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let mut query = conn.prepare(
-                "SELECT relative_path,digest,copies,computer,machine,copy_sources
+                "SELECT relative_path,digest,copies,computer,machine,copy_sources,source_path
                  FROM project_file_baselines
                  LEFT JOIN project_file_machines USING(target_root,computer)
                  WHERE target_root=?",
@@ -137,6 +139,7 @@ impl EngramStore {
                     digest: row.get(1)?,
                     computer: row.get(3)?,
                     machine: row.get(4)?,
+                    source_path: row.get(6)?,
                     copies,
                     copy_computers,
                 };
@@ -365,6 +368,7 @@ mod tests {
             digest: Some([9; 32]),
             computer: Some(source.computer),
             machine: source.machine.clone(),
+            source_path: Some(source.path.clone()),
             copies: [("x.from-Desktop".into(), [7; 32])].into(),
             copy_computers: [("x.from-Desktop".into(), source.computer)].into(),
         };
@@ -439,6 +443,7 @@ mod tests {
             digest: Some([digest; 32]),
             computer: Some(source.computer),
             machine: source.machine.clone(),
+            source_path: Some(source.path.clone()),
             copies: copies(copy),
             copy_computers: BTreeMap::from([("copy".to_owned(), [4; 16])])
                 .into_iter()
