@@ -228,12 +228,14 @@ database together with it.
 
 A database and its log that are restored as single files are installed one right after
 the other, and only if neither has changed at the target since the restore was planned.
-If one has, both stay as they are. Each is still committed on its own, so one moment
-remains: if the program writes to the log, or this computer stops, after the database
-was replaced and before the log is, the restored database lies beside the old log. That
-moment is as long as it takes to read the database. A refusal then names the database
-among the entries that are already committed. Run the restore again before a program
-opens the database.
+The log is looked at again once the database is in place. If it has changed, or another
+log has appeared there, the database is put back, and the refusal says so. A single file
+is put back in the same way if a log appears beside it. Each file is still committed on
+its own, so a short moment remains between the commit of the database and the swap of
+the log. With `keepBackup: false`, it is longer, because the original database is then
+read again before it is deleted. If the program writes to the log then, or this computer stops, the restored database lies
+beside the old log. A refusal names the database among the entries that are already
+committed. Run the restore again before a program opens the database.
 
 When supplied to `restore.run`, `targetRoot` must be an
 absolute path; a relative root is `invalid_request` and names `targetRoot`.

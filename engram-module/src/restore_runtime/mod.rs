@@ -167,6 +167,33 @@ fn name_committed(mut message: String, committed: &[String]) -> String {
     message
 }
 
+/// Refuse if a log changed or appeared beside `entry` while it was swapped in. `rest`
+/// holds the files that belong to it and are still to be installed.
+fn refuse_late_log<'a>(
+    run: &engram_core::restore::RestoreRun<'_>,
+    entry: &str,
+    mut rest: impl Iterator<
+        Item = (
+            &'a engram_core::commit::Entry,
+            &'a [engram_core::restore::PlannedChange],
+        ),
+    >,
+    labels: &ScopedPaths,
+) -> Result<(), (String, String)> {
+    refuse_mixed_database(entry, &run.targets, labels)?;
+    let Some((log, _)) = rest.find(|(other, plan)| !run.is_unchanged(&other.entry_id, plan)) else {
+        return Ok(());
+    };
+    Err((
+        "restore_plan_changed".into(),
+        format!(
+            "{} changed during the restore. Close the program that uses the database, and run the \
+             restore again.",
+            run.targets[&log.entry_id].display()
+        ),
+    ))
+}
+
 /// Map one entry's install failure in `restore.run` to its wire error.
 /// `committed` lists the entries of this run that committed before it. Every
 /// message names them.
@@ -1095,10 +1122,10 @@ impl EngramState {
         let groups = install_groups(&entries, &run.targets);
         let order = groups
             .iter()
-            .flat_map(|group| group.iter().map(move |&place| (group, place)));
+            .flat_map(|group| (0..group.len()).map(move |at| (group, at)));
         let planned = |place: usize| (&entries[place], &plan[entry_plans[place].clone()]);
-        for (group, place) in order {
-            if place == group[0] {
+        for (group, at) in order {
+            if at == 0 {
                 if let Some(job) = job {
                     job.restore_boundary()?;
                 }
@@ -1127,7 +1154,9 @@ impl EngramState {
                     }
                 }
             }
-            let (entry, entry_plan) = planned(place);
+            let (entry, entry_plan) = planned(group[at]);
+            // What a look during the swap has found. The install only takes a text.
+            let late_refusal = std::cell::RefCell::new(None);
             // Final verification leaves the scratch guards armed to reclaim
             // prepared plaintext on refusal. Once verification passes, the
             // handoff preserves scratch: after the Installing record it can
@@ -1156,7 +1185,13 @@ impl EngramState {
                                 hook(&entry.entry_id, &run.scratch_dirs[&entry.entry_id])
                             })
                         })?;
-                        Ok(())
+                        // Replacing a large database takes long enough for a program
+                        // to write to its log.
+                        let rest = group[at + 1..].iter().map(|&place| planned(place));
+                        refuse_late_log(&run, &entry.entry_id, rest, &labels).map_err(|refusal| {
+                            *late_refusal.borrow_mut() = Some(refusal);
+                            "a log changed during the swap".to_owned()
+                        })
                     },
                 )
                 .map_err(|error| {
@@ -1182,7 +1217,28 @@ impl EngramState {
                                 Some(RestoreState::Prepared | RestoreState::RolledBack)
                             )
                         });
-                    let refusal = restore_install_refusal(&entry.entry_id, error, &installed);
+                    let refusal = match late_refusal.take() {
+                        Some((code, message))
+                            if !unrecovered
+                                && matches!(error, RestoreError::ValidationFailed(_)) =>
+                        {
+                            // The original is back in its place, so the scratch folder
+                            // beside it holds nothing any more.
+                            let scratch = run.scratch_dirs[&entry.entry_id].clone();
+                            drop(ProvisionalDirectory::new(scratch));
+                            let live = run.targets[&entry.entry_id].display();
+                            let neither = if at == 0 && group.len() > 1 {
+                                " Neither the database nor its log was restored."
+                            } else {
+                                ""
+                            };
+                            let message = format!(
+                                "{live} had just been replaced and is back as it was.{neither} {message}"
+                            );
+                            (code, name_committed(message, &installed))
+                        }
+                        _ => restore_install_refusal(&entry.entry_id, error, &installed),
+                    };
                     if unrecovered {
                         // Leave the run's trees for recovery; the live owner must
                         // not restart while the journal and disk can disagree.

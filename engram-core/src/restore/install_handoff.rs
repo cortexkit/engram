@@ -1,3 +1,4 @@
+use super::rollback::plan_preimage_matches;
 use super::{
     new_destructive_consequences, InstallOutcome, PlannedChange, PreparedEntry, RestoreError,
     RestoreJournal, RestoreRun,
@@ -34,6 +35,14 @@ impl RestoreRun<'_> {
             entry_id: entry_id.to_string(),
             consequences,
         })
+    }
+
+    /// Whether the target of `entry_id` still is what the caller agreed to replace.
+    /// It needs no journal, so the validation of another entry can ask for it.
+    pub fn is_unchanged(&self, entry_id: &str, consented_plan: &[PlannedChange]) -> bool {
+        self.targets
+            .get(entry_id)
+            .is_some_and(|live| plan_preimage_matches(entry_id, live, Some(consented_plan), false))
     }
 
     /// Install, validate and commit one entry. The caller must stop the module

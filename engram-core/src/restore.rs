@@ -2123,7 +2123,26 @@ impl RestoreRun<'_> {
                 record(RestoreState::ValidatedOffline, journal)?;
             }
             Err(why) => {
-                self.rollback_entry_against_plan(entry_id, Some(consented_plan), true, journal)?;
+                // Move the new tree away instead of deleting it: if the program stops
+                // in between, recovery can go on from every step.
+                let put_back = self
+                    .rollback_failed_journal_write(
+                        entry_id,
+                        &preparation,
+                        consented_plan,
+                        original_was_absent,
+                    )
+                    .and_then(|()| journal.record(entry_id, RestoreState::RolledBack));
+                match put_back {
+                    Ok(()) => self.discard_rolled_back_temp(entry_id),
+                    // Somebody has already changed the new tree, for example.
+                    Err(_) => self.rollback_entry_against_plan(
+                        entry_id,
+                        Some(consented_plan),
+                        true,
+                        journal,
+                    )?,
+                }
                 return Err(RestoreError::ValidationFailed(why));
             }
         }

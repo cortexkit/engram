@@ -890,6 +890,35 @@ mod tests {
     }
 
     #[test]
+    fn rollback_after_a_refused_validation_resumes_at_boot_after_each_mutation() {
+        for original_absent in [false, true] {
+            let steps = ["move prepared live to temp"]
+                .into_iter()
+                .chain(undo_steps(original_absent).iter().copied())
+                .chain(["before RolledBack"]);
+            for step in steps {
+                with_entry(original_absent, |run, journal, plan| {
+                    interrupt(step, || {
+                        let _ = run.install_entry(
+                            ENTRY,
+                            plan,
+                            &mut InterruptedJournal {
+                                inner: journal,
+                                fail: None,
+                            },
+                            &|_| Err("refused".into()),
+                        );
+                    });
+                    assert_eq!(journal.0[ENTRY], RestoreState::Installed);
+                    assert_prepared_retained(run);
+                    assert_eq!(run.recover(plan, journal).unwrap().rolled_back, [ENTRY]);
+                    assert_original(run, original_absent);
+                });
+            }
+        }
+    }
+
+    #[test]
     fn boot_resumes_retiring_staging_after_partial_delete() {
         with_entry(false, |run, journal, plan| {
             journal.record(ENTRY, RestoreState::Installed).unwrap();

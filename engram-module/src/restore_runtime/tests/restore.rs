@@ -904,6 +904,97 @@ fn a_database_and_its_log_are_replaced_together_or_not_at_all() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// Replacing a large database takes a while. A log that is written or appears then
+/// must not end up beside the database of the backup.
+#[test]
+fn a_database_is_put_back_if_its_log_changes_during_the_swap() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    let files = ["a.txt", "data.db", "data.db-wal"];
+    repos::tests::init_repo(&root, &files.join("\n"));
+    let put_all = |bytes: &str| {
+        for name in files {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+    };
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    put_all("backed up");
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let id = |name: &str| repos::file_entry_id(&root, name);
+    let restore = || {
+        state.restore_run(&json!({
+            "generation": captured["generation"], "paths": files.map(id), "overwrite": true,
+        }))
+    };
+    let kept_originals = || {
+        let runs = std::fs::read_dir(home.join("engram/restore-backups")).unwrap();
+        runs.map(|run| std::fs::read_dir(run.unwrap().path()).unwrap().count())
+            .sum::<usize>()
+    };
+
+    let mut kept = 0;
+    for (late, code) in [
+        ("data.db-wal", "restore_plan_changed"),
+        ("data.db-journal", "restore_database_log_present"),
+    ] {
+        put_all("changed");
+        let (database, live, log) = (id("data.db"), root.join("data.db"), root.join(late));
+        RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |entry: &str, _: &Path| {
+                if entry == database {
+                    assert_eq!(std::fs::read(&live).unwrap(), b"backed up");
+                    std::fs::write(&log, b"written meanwhile").unwrap();
+                }
+                Ok(())
+            }))
+        });
+        let result = restore();
+        RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+        let (found, message) = result.unwrap_err();
+        assert_eq!(found, code, "{message}");
+        for part in [
+            root.join(late).display().to_string(),
+            "data.db had just been replaced and is back as it was. Neither the database".into(),
+            format!("stay committed: {}.", id("a.txt")),
+        ] {
+            assert!(message.contains(&part), "{part}: {message}");
+        }
+        assert!(!message.contains("before installation"), "{message}");
+        assert_eq!(read("data.db"), "changed");
+        assert_eq!(read(late), "written meanwhile");
+        assert_eq!(read("a.txt"), "backed up");
+        // The original is at its place, so there is no copy of it.
+        kept += 1;
+        assert_eq!(kept_originals(), kept, "only that of a.txt");
+        let left_over = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .find(|name| name.starts_with(".data.db"));
+        assert_eq!(left_over, None);
+
+        // Nothing has to be repaired before the next restore.
+        if late == "data.db-journal" {
+            std::fs::remove_file(root.join(late)).unwrap();
+        }
+        restore().unwrap();
+        assert!(files.iter().all(|name| read(name) == "backed up"));
+        kept += files.len();
+        assert_eq!(kept_originals(), kept);
+    }
+
+    drop(state);
+    let state = ceremony_test_state_at(home.join("engram")).1;
+    boot_recovery(&state).unwrap();
+    state.check_global_restore_recovery().unwrap();
+    assert!(files.iter().all(|name| read(name) == "backed up"));
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// The log of a backup would be replayed over the database that is here now, and
 /// that database isn't among the originals that a restore keeps.
 #[test]
