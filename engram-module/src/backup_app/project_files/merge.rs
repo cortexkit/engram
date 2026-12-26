@@ -500,12 +500,25 @@ pub(super) fn run(
     let mut baselines = store
         .project_file_baselines(&record.target_root)
         .map_err(crate::store_error)?;
-    // The store still has these under the earlier id.
-    let mut earlier_ids = BTreeSet::new();
+    let earlier_ids: BTreeSet<[u8; 16]> = baselines
+        .values()
+        .filter(|baseline| from_an_earlier_id(baseline, record, listed))
+        .filter_map(|baseline| baseline.computer)
+        .collect();
+    // The store still has these files under an earlier id. The conflict copies
+    // move, too: the computer may go on replacing the ones it left itself, also
+    // beside a file that another computer brought.
+    let mut moved = BTreeSet::new();
     for (path, baseline) in &mut baselines {
-        if from_an_earlier_id(baseline, record, listed) {
-            baseline.computer = Some(record.computer);
-            earlier_ids.insert(path.clone());
+        let ids = baseline
+            .computer
+            .iter_mut()
+            .chain(baseline.copy_computers.values_mut());
+        for id in ids {
+            if earlier_ids.contains(id) {
+                *id = record.computer;
+                moved.insert(path.clone());
+            }
         }
     }
     let label = source_label(record);
@@ -537,7 +550,7 @@ pub(super) fn run(
             .map_err(io_error)
             .map_err(at_file)?;
         let baseline = baselines.entry(path.clone()).or_default();
-        let stored = (bring && !earlier_ids.contains(path)).then(|| baseline.clone());
+        let stored = (bring && !moved.contains(path)).then(|| baseline.clone());
         let decision = decide(
             item.digest,
             current,
@@ -1211,6 +1224,37 @@ mod tests {
         assert_eq!(f.get(first), "third v2");
         assert_eq!(f.get("plan.from-Laptop-3"), "third v3");
         assert_eq!(f.get("plan"), "mine");
+    }
+
+    /// Computer 3 left the account's list and is back as computer 5. Its copies
+    /// are still its own: one beside a local file, and one beside a file that
+    /// computer 4 brought.
+    #[test]
+    fn project_files_of_a_computer_with_a_new_id_refreshes_its_own_conflict_copies() {
+        let f = Fixture::new();
+        f.put("mine", "mine");
+        f.from.set((4, "Desktop"));
+        f.bring(&[("theirs", "x")]);
+        let conflicts = json!([
+            {"path":"mine","copy":"mine.from-Laptop"},
+            {"path":"theirs","copy":"theirs.from-Laptop"}
+        ]);
+        f.machine.set(Some("one"));
+        for (computer, data) in [(3, "v1"), (5, "v1"), (5, "v2"), (5, "v3")] {
+            f.from.set((computer, "Laptop"));
+            *f.listed.borrow_mut() = [[4; 16], [computer; 16]].into();
+            let files = [("mine", data), ("theirs", data)];
+            let preview = f.merge(&files, false, None, json!({})).unwrap();
+            for report in [preview, f.bring(&files)] {
+                assert_eq!(report["conflicts"], conflicts, "{computer} {data}");
+            }
+            assert_eq!(f.get("mine.from-Laptop"), data);
+            assert_eq!(f.get("theirs.from-Laptop"), data);
+        }
+        assert_eq!(
+            (f.get("mine"), f.get("theirs")),
+            ("mine".into(), "x".into())
+        );
     }
 
     /// The program that recorded this copy didn't note its computer.
