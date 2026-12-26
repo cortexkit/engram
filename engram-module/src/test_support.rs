@@ -2406,7 +2406,21 @@ pub(crate) fn ceremony_test_state_at(
     path: std::path::PathBuf,
 ) -> (std::path::PathBuf, EngramState) {
     std::fs::create_dir_all(&path).unwrap();
-    let store = engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap();
+    let descriptor = ceremony_test_storage_descriptor(&path);
+    // A program that another test starts at this moment holds a copy of the lease's
+    // file until it runs, also after the computer of this test has stopped.
+    let mut tries = 0;
+    let store = loop {
+        match engram_store::EngramStore::open(&descriptor) {
+            Err(engram_store::EngramStoreError::Store(cortexkit_store::StoreError::Lease(
+                cortexkit_lease::LeaseError::Held { .. },
+            ))) if tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            opened => break opened.unwrap(),
+        }
+    };
     let keystore = keystore::KeystoreFile::new(&path);
     let connection_file_path = path.join("subc-conn.json");
     (

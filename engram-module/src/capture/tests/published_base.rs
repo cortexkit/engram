@@ -2,48 +2,67 @@
 //! is gone here.
 
 use crate::capture::published_base::Contents;
+use crate::https::test_proxy::{server_without, Listener};
 use crate::test_support::*;
 use crate::*;
 use engram_core::staging::StagedItem;
 
 /// The files of three modules in an uploaded backup, whose journal is gone. The
-/// database `spending` has a page map.
+/// database `spending` has a page map, which the cloud doesn't have any more.
 struct Uploaded {
     home: PathBuf,
     state: EngramState,
+    params: serde_json::Value,
     row: engram_store::GenerationRow,
     page_map: PathBuf,
+    cloud: Listener,
+    worker: engram_worker_harness::WorkerHarness,
 }
 
 impl Uploaded {
-    /// Without a cloud: everything else that was staged is still here.
-    fn new() -> Self {
-        let (home, state) = fleet_backup_test_fixture();
+    fn new(marker: u8) -> Option<Self> {
+        let (worker, home, state, mut params) = fleet_worker_fixture([marker; 16])?;
         write_modules(&home);
-        let (_, row) = capture_and_mark_published(&state, &json!({"captureOnly": true}));
+        let run = state.backup_run_management(&params).unwrap();
+        assert_eq!(run["published"], true, "{run}");
+        let store = state.store.as_ref().unwrap();
+        let row = store.newest_published_generation().unwrap().unwrap();
         let folder = staging_dir_of(&state, &row);
-        let page_map = folder.join(hex16(
-            &staged_page_map_tip(&state, &row, "spending/store").object_id,
-        ));
+        let tip = staged_page_map_tip(&state, &row, "spending/store").object_id;
         std::fs::remove_file(folder.join("journal.bin")).unwrap();
-        Self {
+        let data_dir = state.keystore.as_ref().unwrap().data_dir();
+        std::fs::remove_dir_all(data_dir.join(PAGE_MAP_CACHE_DIR)).unwrap();
+        let address = worker.base_url();
+        let address = address.strip_prefix("http://").unwrap().parse().unwrap();
+        let cloud = server_without(address, hex16(&tip));
+        params["workerUrl"] = json!(format!("http://{}", cloud.address));
+        Some(Self {
+            page_map: folder.join(hex16(&tip)),
             home,
             state,
+            params,
             row,
-            page_map,
-        }
+            cloud,
+            worker,
+        })
     }
 
     /// Take over what a backup of one project doesn't read itself.
     fn for_one_project(&self) -> Result<CarriedModules, (String, String)> {
         let ks = self.state.enrollment().unwrap();
         let verifier = VerifierCell::new();
-        let no_cloud = || None::<cloud::CloudTarget>;
+        let target = cloud::CloudTarget::new(
+            self.params["workerUrl"].as_str().unwrap().into(),
+            self.params["accountJwt"].as_str().unwrap().into(),
+            None,
+        );
+        target.ensure_worker_token(&ks).unwrap();
+        let cloud = || Some(target.clone());
         let base = PublishedBase::new(
             self.state.keystore.as_ref().unwrap(),
             &ks,
             Some(&self.row),
-            &no_cloud,
+            &cloud,
             &verifier,
         );
         self.state.carry_forward_other_projects(
@@ -55,7 +74,9 @@ impl Uploaded {
     }
 
     fn close(self) {
+        assert!(!self.cloud.requests().is_empty());
         drop(self.state);
+        drop(self.worker);
         std::fs::remove_dir_all(self.home).unwrap();
     }
 }
@@ -76,14 +97,19 @@ fn sorted(mut items: Vec<StagedItem>) -> Vec<StagedItem> {
 #[test]
 fn an_unreadable_page_map_costs_only_its_own_database() {
     let _kdf = kdf();
-    let uploaded = Uploaded::new();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(uploaded) = Uploaded::new(0xdc) else {
+        return;
+    };
     std::fs::write(&uploaded.page_map, b"damaged").unwrap();
     for module in ["notes", "spending"] {
         write_fleet_descriptor(&uploaded.home, module, "{");
     }
     let run = uploaded
         .state
-        .backup_run_management(&json!({"captureOnly": true}))
+        .backup_run_management(&uploaded.params)
         .unwrap();
     let made = run_journal(&uploaded.state, &run);
     let entries: Vec<_> = made.entries.keys().map(String::as_str).collect();
@@ -108,7 +134,12 @@ fn an_unreadable_page_map_costs_only_its_own_database() {
 #[test]
 fn a_backup_of_one_project_refuses_if_it_cannot_take_everything_else_over() {
     let _kdf = kdf();
-    let uploaded = Uploaded::new();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(uploaded) = Uploaded::new(0xdd) else {
+        return;
+    };
     let carried = uploaded.for_one_project().unwrap();
     for entry in ["alpha/tree", "notes/tree", "spending/store"] {
         assert!(carried.entries.contains_key(entry), "{entry}");
