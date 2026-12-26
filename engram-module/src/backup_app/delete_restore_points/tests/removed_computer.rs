@@ -21,14 +21,15 @@ fn the_last_restore_point_of_a_removed_computer_goes_and_the_question_says_so() 
         );
         list.unwrap()["items"].clone()
     };
-    let laptop_row = |state: &EngramState| {
-        let computers =
-            dispatch_management_op(state, BACKUP_COMPUTERS_OP, &json!({"workerUrl": url})).unwrap();
+    let row_for = |state: &EngramState, request: Value| {
+        let computers = dispatch_management_op(state, BACKUP_COMPUTERS_OP, &request).unwrap();
         let rows = computers["items"].as_array().unwrap();
         rows.iter()
             .find(|item| item["computer"] == laptop.as_str())
             .cloned()
     };
+    let laptop_row =
+        |state: &EngramState| row_for(state, json!({"workerUrl": url, "includeRemoved": true}));
     let member = laptop_row(&state).expect("a computer in the backup is listed");
     assert_eq!(member["name"], "Attic laptop");
     assert!(member.get("removed").is_none(), "{member}");
@@ -47,6 +48,11 @@ fn the_last_restore_point_of_a_removed_computer_goes_and_the_question_says_so() 
             "name": "Attic laptop", "restorePoints": 1, "lastGeneration": member["lastGeneration"],
             "lastBackupAt": member["lastBackupAt"],
         })
+    );
+    assert_eq!(
+        row_for(&state, json!({"workerUrl": url})),
+        None,
+        "an app that doesn't ask for it would take it for an ordinary computer"
     );
     let rows = listed(&state);
     assert_eq!(rows.as_array().unwrap().len(), 1);
@@ -121,8 +127,8 @@ fn a_computer_that_joins_later_reads_the_name_of_a_removed_one() {
     let later_home = crate::session::TestDirectory(later.0);
     let (_, later) = test_support::ceremony_test_state_at(later_home.0.clone());
     crate::enrollment::device_name::forget(&crate::hex_to_16(&cellar).unwrap());
-    let computers =
-        dispatch_management_op(&later, BACKUP_COMPUTERS_OP, &json!({"workerUrl": url})).unwrap();
+    let request = json!({"workerUrl": url, "includeRemoved": true});
+    let computers = dispatch_management_op(&later, BACKUP_COMPUTERS_OP, &request).unwrap();
     let rows = computers["items"].as_array().unwrap();
     assert_eq!(rows.len(), 3, "{computers}");
     let row = rows.iter().find(|row| row["computer"] == cellar.as_str());

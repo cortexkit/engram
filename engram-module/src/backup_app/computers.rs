@@ -110,6 +110,9 @@ fn cloud_summaries(
 
 impl EngramState {
     pub(crate) fn backup_computers(&self, params: &Value) -> Result<Value, Refusal> {
+        // An app that doesn't know such rows would show them as ordinary
+        // computers, with everything that belongs to one.
+        let include_removed = crate::approval::optional_bool(params, "includeRemoved")?;
         let ks = self.enrollment_checked()?.ok_or_else(super::not_enrolled)?;
         let own = ks.device_pseudonym;
         let target = self.cloud_target_for_publish(params);
@@ -150,7 +153,11 @@ impl EngramState {
             .iter()
             .filter_map(|device| Some((*device, metadata.remove(device)?)))
             .collect();
-        let removed = removed(&roster, names_reply.as_ref(), metadata);
+        let removed = if include_removed {
+            removed(&roster, names_reply.as_ref(), metadata)
+        } else {
+            BTreeMap::new()
+        };
         let added_at = self
             .keystore
             .as_ref()

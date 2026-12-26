@@ -47,13 +47,11 @@ pub(super) fn replies(
     samples.normalize(&mut request, "");
     samples.replies.get_mut(name).unwrap()["request"] = request;
 
-    let computers = runtime.block_on(route.call(
-        samples,
-        "computers-removed-computer",
-        "backup.computers",
-        json!({}),
-        None,
-    ));
+    let name = "computers-removed-computer";
+    let request = json!({"includeRemoved": true});
+    let computers =
+        runtime.block_on(route.call(samples, name, "backup.computers", request.clone(), None));
+    samples.replies.get_mut(name).unwrap()["request"] = request;
     let rows = computers["result"]["items"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     let row = rows.iter().find(|row| row["computer"] == laptop.as_str());

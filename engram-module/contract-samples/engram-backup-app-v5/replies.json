@@ -212,6 +212,9 @@
             }
           ]
         }
+      },
+      "request": {
+        "includeRemoved": true
       }
     },
     "computers-with-names": {

@@ -1324,7 +1324,7 @@ wish. `git_unavailable` and `repo_git_refused`: a
   two computers can share one entry after a disk was copied. If the number means
   another backup now, the call is refused with `restore_point_changed`. Read the
   list again then. Without `manifestId` the number alone decides.
-- **`backup.computers {}`** returns `{items}` from the locally verified roster
+- **`backup.computers {includeRemoved?}`** returns `{items}` from the locally verified roster
   on the ordinary local operator route or to a desktop app using a paired
   connection from another computer.
   Each row has `computer` and `thisComputer`, plus `addedAt` when the signed
@@ -1338,7 +1338,8 @@ wish. `git_unavailable` and `repo_git_refused`: a
   for the others. `restorePoints` counts the restore points the cloud keeps,
   without those being deleted or about to expire. It always comes from the
   cloud read, for this computer too. Unknown summaries are
-  omitted. A removed computer is no member of the backup any more. As long as the
+  omitted. A removed computer is no member of the backup any more. With
+  `includeRemoved:true`, and as long as the
   cloud holds a backup of it, the list has the row
   `{computer, thisComputer:false, machine:null, removed:true, name}`, with the
   summary members except `state`. Its restore points are in `backup.list`, whose

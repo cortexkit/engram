@@ -585,7 +585,7 @@ fn optional_number(params: &Value, field: &str) -> Result<Option<u64>, Refusal> 
     params.get(field).map(|_| number(params, field)).transpose()
 }
 
-fn optional_bool(params: &Value, field: &str) -> Result<bool, Refusal> {
+pub(crate) fn optional_bool(params: &Value, field: &str) -> Result<bool, Refusal> {
     params
         .get(field)
         .map(|value| {
