@@ -157,13 +157,25 @@ pub(crate) fn scan_tree(root: &Path, secrets: &[(String, Vec<u8>)]) -> Vec<Findi
             let kind = entry.file_type().unwrap();
             if kind.is_dir() {
                 pending.push(entry.path());
-            } else if kind.is_file() {
+            } else if kind.is_file() && !is_held_lease(&entry.path()) {
                 found.extend(scan_file(&entry.path(), secrets));
             }
         }
     }
     found.sort();
     found
+}
+
+/// Whether a running module holds this lease file. Windows lets nobody else read
+/// one meanwhile. The lease library writes it and never sees a key.
+pub(crate) fn is_held_lease(path: &Path) -> bool {
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    cfg!(windows)
+        && path
+            .extension()
+            .is_some_and(|extension| extension == "lease")
+        && std::fs::read(path)
+            .is_err_and(|error| error.raw_os_error() == Some(ERROR_LOCK_VIOLATION))
 }
 
 /// How many files `scan_tree` reads under `root`, so a test can show its scan
