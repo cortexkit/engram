@@ -674,7 +674,7 @@ impl EngramState {
                 ));
             }
         }
-        let journal = match resume_publication_journal(&ks, &bmk, generation.key_epoch, &staging_dir) {
+        let mut journal = match resume_publication_journal(&ks, &bmk, generation.key_epoch, &staging_dir) {
             Ok(journal) => journal,
             Err(engram_core::staging::StageError::Envelope(_)) => {
                 return self.recover_unusable_staging(params, generation, UnusableStaging::DamagedJournal);
@@ -689,22 +689,32 @@ impl EngramState {
         };
 
         // Journals written before publication could be resumed do not have an immutable cloud plan.
-        let (declaration, reused_object_ids, expected_head) = match &journal.publication {
-            Some(plan) => (
-                plan.declaration.clone(),
-                plan.pin_ids.clone(),
-                plan.expected_head.as_ref().map(|head| cloud::WireRefOwned {
-                    object_id: head.object_id,
-                }),
-            ),
-            None => {
-                return self.recover_unusable_staging(
-                    params,
-                    generation,
-                    UnusableStaging::LegacyJournal,
-                );
-            }
+        let Some(engram_core::staging::PublicationPlan {
+            mut declaration,
+            pin_ids: reused_object_ids,
+            expected_head: planned_head,
+            ..
+        }) = journal.publication.take()
+        else {
+            return self.recover_unusable_staging(
+                params,
+                generation,
+                UnusableStaging::LegacyJournal,
+            );
         };
+        // The journal lists every file of the backup. That can be tens of
+        // megabytes, and an upload can take hours, so what is needed from it
+        // later is taken now. The manifest takes its file and database items
+        // directly from the sealed staging journal, before deduplication changes
+        // any references.
+        let size_bytes = journal
+            .entries
+            .values()
+            .flatten()
+            .try_fold(0u64, |sum, item| sum.checked_add(item.raw_len))
+            .filter(|&size| i64::try_from(size).is_ok());
+        let page_db_deaths = page_db_head_deaths(&journal);
+        drop(journal);
         // Debug builds only: grow the binary declaration with entries sharing
         // the real closure, so a test can push the declaration across the
         // cloud's per-page byte limit and force a multi-page commit. Shared
@@ -712,9 +722,8 @@ impl EngramState {
         // reserves and receives nothing extra. Skipped-entry reasons are not
         // sent in the binary declaration pages, so inflating them would leave
         // the page count unchanged.
-        let declaration = match params["testInflateDeclarationBytes"].as_u64() {
+        match params["testInflateDeclarationBytes"].as_u64() {
             Some(padding) if cfg!(debug_assertions) => {
-                let mut declaration = declaration;
                 let objects: Vec<_> = declaration.closure.iter().map(|c| c.object_id).collect();
                 let entry_bytes = 21 + 16 * objects.len() as u64;
                 let mut remaining = padding;
@@ -744,10 +753,12 @@ impl EngramState {
                     remaining = remaining.saturating_sub(entry_bytes);
                     index += 1;
                 }
-                declaration
             }
-            _ => declaration,
-        };
+            _ => {}
+        }
+        // Journals of older versions can be in another order. The upload puts its
+        // own copy in order, unless this one already is.
+        declaration.normalize();
 
         // A fresh attempt starts cloud work only after validating its staging.
         // An interrupted attempt reuses the target that checked its remote head.
@@ -766,7 +777,7 @@ impl EngramState {
             ));
         }
         let newest = store.newest_publication_head().map_err(store_error)?;
-        if Self::generation_is_stale(Some(&journal), newest.as_ref()) {
+        if Self::base_is_stale(planned_head.as_ref(), newest.as_ref()) {
             if Self::superseded_only_by_a_partial_backup(store, generation, newest.as_ref()) {
                 return Err(("stale_publication_base".into(), "a partial backup was published after this full one was staged; the full one is kept until a new full backup is published".into()));
             }
@@ -999,14 +1010,6 @@ impl EngramState {
                 }
             })
         };
-        // The manifest takes its file and database items directly from the
-        // sealed staging journal, before deduplication changes any references.
-        let size_bytes = journal
-            .entries
-            .values()
-            .flatten()
-            .try_fold(0u64, |sum, item| sum.checked_add(item.raw_len))
-            .filter(|&size| i64::try_from(size).is_ok());
         // Keep local staged rows until reading the cloud head confirms whether
         // this exact publication succeeded or was superseded. Retire stale
         // plans only after that confirmation.
@@ -1055,11 +1058,13 @@ impl EngramState {
                     device_pseudonym: ks.device_pseudonym,
                     pub_id: attempt.pub_id,
                     rank: generation.device_seq,
-                    declaration: declaration.clone(),
-                    reused_object_ids: reused_object_ids.clone(),
+                    declaration: &declaration,
+                    reused_object_ids: &reused_object_ids,
                     store,
                     staging_dir: staging_dir.clone(),
-                    expected_head: expected_head.clone(),
+                    expected_head: planned_head.as_ref().map(|head| cloud::WireRefOwned {
+                        object_id: head.object_id,
+                    }),
                     head_checked_before_attempt: std::mem::take(&mut head_checked_before_attempt),
                     new_head: cloud::WireRefOwned {
                         object_id: generation.manifest_object_id,
@@ -1260,7 +1265,7 @@ impl EngramState {
                 uploaded_objects,
                 advanced_cursor.0,
                 advanced_cursor.1,
-                Some(&page_db_head_deaths(&journal)),
+                Some(&page_db_deaths),
             )
             .map_err(store_error)?;
         self.finish_landed_publication(kf, &ks, generation, &target);
@@ -1380,13 +1385,21 @@ impl EngramState {
             }
             Some(journal) => match &journal.publication {
                 None => false, // legacy journal: never stale by this predicate
-                Some(plan) => match (&plan.expected_head, newest_published) {
-                    (None, None) => false,   // planned against empty head, still empty → matches
-                    (None, Some(_)) => true, // planned against empty head, now a head exists → stale
-                    (Some(_), None) => true, // planned against a head, none exists now → stale
-                    (Some(planned), Some(pub_row)) => planned.object_id != pub_row.object_id,
-                },
+                Some(plan) => Self::base_is_stale(plan.expected_head.as_ref(), newest_published),
             },
+        }
+    }
+
+    /// The same for the head that a journal's plan expects.
+    fn base_is_stale(
+        planned: Option<&engram_core::staging::StagedCommitRef>,
+        newest_published: Option<&engram_store::PublicationHead>,
+    ) -> bool {
+        match (planned, newest_published) {
+            (None, None) => false,   // planned against empty head, still empty → matches
+            (None, Some(_)) => true, // planned against empty head, now a head exists → stale
+            (Some(_), None) => true, // planned against a head, none exists now → stale
+            (Some(planned), Some(pub_row)) => planned.object_id != pub_row.object_id,
         }
     }
 }

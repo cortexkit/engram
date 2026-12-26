@@ -2633,8 +2633,8 @@ fn v3_publication_bounds(
 /// mostly-reused generation need nearly twice its real space. The upload loop
 /// PUTs only claims in `object_ids`, so the reserved total and the bytes sent
 /// come from this one list and cannot disagree.
-fn publication_upload_plan(
-    claims: &[client_ops::PublishClaim],
+fn publication_upload_plan<'a>(
+    claims: impl IntoIterator<Item = &'a client_ops::PublishClaim>,
     reused_object_ids: &[[u8; 16]],
 ) -> Result<PublicationUploadPlan, CloudError> {
     let reused = reused_object_ids
@@ -3160,6 +3160,39 @@ mod tests {
             "unused".into(),
             None,
         );
+        let declaration = PublicationDeclaration {
+            entries: vec![PublicationEntry {
+                entry_pseudonym: [4; 16],
+                disposition: PublicationDisposition::Captured,
+                object_count: 65_535,
+            }],
+            closure: (1..65_536u128)
+                .map(|n| PublishClaim {
+                    object_id: n.to_be_bytes(),
+                    object_type: 0,
+                    wire_len: 1,
+                    wire_b3: [0; 32],
+                })
+                .collect(),
+            support: (1..65_536u128)
+                .map(|n| PublicationSupport {
+                    entry_pseudonym: [4; 16],
+                    object_id: n.to_be_bytes(),
+                })
+                .collect(),
+        };
+        let mut one_more = declaration.clone();
+        one_more.entries[0].object_count += 1;
+        one_more.closure.push(PublishClaim {
+            object_id: 65_536u128.to_be_bytes(),
+            object_type: 0,
+            wire_len: 1,
+            wire_b3: [0; 32],
+        });
+        one_more.support.push(PublicationSupport {
+            entry_pseudonym: [4; 16],
+            object_id: 65_536u128.to_be_bytes(),
+        });
         let mut args = PublishArgs {
             size_bytes: None,
             account_id: [1; 16],
@@ -3169,28 +3202,8 @@ mod tests {
             device_pseudonym: [2; 16],
             pub_id: [3; 16],
             rank: 1,
-            declaration: PublicationDeclaration {
-                entries: vec![PublicationEntry {
-                    entry_pseudonym: [4; 16],
-                    disposition: PublicationDisposition::Captured,
-                    object_count: 65_535,
-                }],
-                closure: (1..65_536u128)
-                    .map(|n| PublishClaim {
-                        object_id: n.to_be_bytes(),
-                        object_type: 0,
-                        wire_len: 1,
-                        wire_b3: [0; 32],
-                    })
-                    .collect(),
-                support: (1..65_536u128)
-                    .map(|n| PublicationSupport {
-                        entry_pseudonym: [4; 16],
-                        object_id: n.to_be_bytes(),
-                    })
-                    .collect(),
-            },
-            reused_object_ids: vec![],
+            declaration: &declaration,
+            reused_object_ids: &[],
             store: &store,
             staging_dir: directory.0.join("missing-staging"),
             expected_head: None,
@@ -3211,17 +3224,7 @@ mod tests {
             target.publish(&args),
             Err(CloudError::StagingRootMissing)
         ));
-        args.declaration.entries[0].object_count += 1;
-        args.declaration.closure.push(PublishClaim {
-            object_id: 65_536u128.to_be_bytes(),
-            object_type: 0,
-            wire_len: 1,
-            wire_b3: [0; 32],
-        });
-        args.declaration.support.push(PublicationSupport {
-            entry_pseudonym: [4; 16],
-            object_id: 65_536u128.to_be_bytes(),
-        });
+        args.declaration = &one_more;
         assert!(
             args.declaration.validate().is_ok(),
             "the old payload-only gate admitted this graph"
