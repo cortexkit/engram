@@ -237,7 +237,14 @@ impl Rig {
                 let mut copy = engram_core::private_fs::create_file(&destination).unwrap();
                 std::io::copy(&mut source, &mut copy).unwrap();
                 drop(copy);
+                #[cfg(windows)]
                 engram_core::private_fs::verify_private(&destination).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = destination.metadata().unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o600);
+                }
             }
         }
         if let Some(store) = store {
