@@ -102,14 +102,23 @@ class CiTests(unittest.TestCase):
         self.assertIn("ci-windows-worker.py stage", prepare["run"])
         self.assertEqual(upload["with"]["path"], "${{ runner.temp }}/engram-worker-upload/")
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
-        download, restore, ownership, run = jobs["tests"]["steps"][-4:]
-        self.assertEqual(ownership["if"], "matrix.suite == 'core'")
-        self.assertIn("engram-worker-harness --lib processes::windows::tests", ownership["run"])
+        download, restore, _, prepare_tests, run = jobs["tests"]["steps"][-5:]
         self.assertEqual(download["uses"], "actions/download-artifact@v4")
         self.assertEqual(download["with"]["name"], "${{ needs.worker.outputs.artifact }}")
         self.assertNotIn("run-id", download["with"])
         self.assertIn("ci-windows-worker.py restore", restore["run"])
-        self.assertIn('"$SUITE" windows-full', run["run"])
+        self.assertEqual(prepare_tests["shell"], "pwsh")
+        self.assertIn("ci-windows-tests.py prepare $plan $env:SUITE --bash $bash --part $env:PART", prepare_tests["run"])
+        self.assertEqual(run["shell"], "pwsh")
+        self.assertIn("ci-windows-tests.py run (Join-Path $env:TEMP 'tests.json')", run["run"])
+
+    def test_windows_ownership_tests_have_native_powershell_parent(self):
+        steps = workflow("windows.yml")["jobs"]["tests"]["steps"]
+        ownership, = [step for step in steps
+                      if "engram-worker-harness --lib processes::windows::tests" in step.get("run", "")]
+        self.assertEqual(ownership["if"], "matrix.suite == 'core'")
+        self.assertEqual(ownership["shell"], "pwsh")
+        self.assertEqual(ownership["run"], "cargo test --locked -p engram-worker-harness --lib processes::windows::tests")
 
     def test_every_build_job_has_rust_cache_and_runtime_has_npm_cache(self):
         for filename in ("ci.yml", "full-tests.yml"):
