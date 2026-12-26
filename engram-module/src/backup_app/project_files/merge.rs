@@ -450,7 +450,8 @@ fn after_rename() -> Result<(), Error> {
 /// Whether the file came from this source under an id it had before. A removed
 /// or emptied computer gets back into the backup with a new one. A copied
 /// computer shares its machine id with the original, so the old id must be off
-/// the account's list: two listed computers are never one.
+/// the account's list: two listed computers are never one. Nothing changes for
+/// a computer that kept its id, whether or not it is still on the list.
 fn from_an_earlier_id(
     baseline: &FileBaseline,
     record: &ProjectFileSource,
@@ -458,7 +459,9 @@ fn from_an_earlier_id(
 ) -> bool {
     baseline.machine.is_some()
         && baseline.machine == record.machine
-        && baseline.computer.is_some_and(|id| !listed.contains(&id))
+        && baseline
+            .computer
+            .is_some_and(|id| id != record.computer && !listed.contains(&id))
 }
 
 /// Whether the store already describes the file as `now` does. `stored` is what
@@ -1128,6 +1131,7 @@ mod tests {
         let f = Fixture::new();
         f.put("conflict", "mine");
         f.machine.set(Some("one"));
+        f.listed.borrow_mut().insert([3; 16]);
         let files = [("a", "x"), ("b", "x"), ("conflict", "theirs")];
         let written = |files: &[(&str, &str)]| {
             RECORDED.set(0);
@@ -1146,8 +1150,12 @@ mod tests {
 
         // It left the account and is back with a new id.
         f.from.set((5, "Other PC"));
-        f.listed.borrow_mut().insert([5; 16]);
+        *f.listed.borrow_mut() = [[5; 16]].into();
         assert_eq!(written(&files), 3);
+        assert_eq!(written(&files), 0);
+
+        // It left the account again, but its backups are still there.
+        f.listed.borrow_mut().clear();
         assert_eq!(written(&files), 0);
 
         // Another computer has the same files. It may update them from now on.
