@@ -566,10 +566,16 @@ fn a_database_from_before_a_wipe_goes_on_from_the_backup_after_it() {
     later.device_seq = 1;
     keystore.settle_cloud_wipe(ks.account_id, 5).unwrap();
     remember(store, keystore, &ks, &later, None);
+    state.adopt_newest_backup();
+    assert!(!keystore.cloud_wipe_waiting(), "this is the right database");
+
     // As the earlier database had it.
     store.note_backups_after_wipe(None).unwrap();
-
     state.adopt_newest_backup();
+    assert!(
+        keystore.cloud_wipe_waiting(),
+        "its conversations still have to be compared with the cloud"
+    );
     let newest = store.newest_published_generation().unwrap().unwrap();
     assert_eq!((newest.device_seq, newest.pub_id), (1, later.pub_id));
     drop(state);

@@ -98,14 +98,11 @@ pub struct EarlierWipes {
     pub credit_deletion: Option<u64>,
 }
 
-/// Remove the uploaded backups that this database lists, if it is a copy from before
-/// one of `wipes`. They are gone from the cloud, and their numbers may belong to
-/// other backups by now. Waiting ones stay: the program that ran on the copy may have
-/// made them after the wipe.
+/// Whether this database is a copy from before one of `wipes`.
 ///
 /// `backups_after_wipe` is the wipe before the newest backup here. A database that
-/// was last used before that column existed doesn't say, and keeps its list.
-fn remove_wiped_backups(conn: &Connection, wipes: &EarlierWipes) -> rusqlite::Result<()> {
+/// was last used before that column existed doesn't say, and counts as a newer one.
+fn is_from_before(conn: &Connection, wipes: &EarlierWipes) -> rusqlite::Result<bool> {
     let (after_wipe, credit_deletion): (Option<u64>, Option<u64>) = conn.query_row(
         "SELECT backups_after_wipe,
                 CASE WHEN adopted_credit_wipe_account=?1 THEN adopted_credit_wipe_at_ms END
@@ -118,17 +115,24 @@ fn remove_wiped_backups(conn: &Connection, wipes: &EarlierWipes) -> rusqlite::Re
             ))
         },
     )?;
-    let Some(after_wipe) = after_wipe else {
-        return Ok(());
-    };
-    let wipe = wipes.wipe.unwrap_or(0);
-    if wipe <= after_wipe && wipes.credit_deletion <= credit_deletion {
+    Ok(after_wipe.is_some_and(|after_wipe| {
+        wipes.wipe.unwrap_or(0) > after_wipe || wipes.credit_deletion > credit_deletion
+    }))
+}
+
+/// Remove the uploaded backups that this database lists, if it is a copy from before
+/// one of `wipes`. They are gone from the cloud, and their numbers may belong to
+/// other backups by now. Waiting ones stay: the program that ran on the copy may have
+/// made them after the wipe.
+fn remove_wiped_backups(conn: &Connection, wipes: &EarlierWipes) -> rusqlite::Result<()> {
+    if !is_from_before(conn, wipes)? {
         return Ok(());
     }
     conn.execute("DELETE FROM generations WHERE published=1", [])?;
     conn.execute(
-        "UPDATE generation_seq_watermark SET backups_after_wipe=?1 WHERE id=1",
-        [sql_u64(wipe.max(after_wipe))?],
+        "UPDATE generation_seq_watermark
+         SET backups_after_wipe=MAX(backups_after_wipe,?1) WHERE id=1",
+        [sql_u64(wipes.wipe.unwrap_or(0))?],
     )?;
     if let Some(at) = wipes.credit_deletion {
         backup_wipe::advance_credit_marker(conn, wipes.account_id, sql_u64(at)?)?;
@@ -149,6 +153,14 @@ impl EngramStore {
     /// database knows, or a wipe has left none.
     pub fn end_copied_state(&self) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(end_copied_state)
+    }
+
+    /// Whether this database is a copy from before one of `wipes`. Its records of
+    /// uploads then describe copies that are gone.
+    pub fn is_from_before(&self, wipes: &EarlierWipes) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| is_from_before(conn, wipes))
+            .map_err(Into::into)
     }
 
     /// Note the newest wipe that this computer has dealt with, before an uploaded
@@ -474,7 +486,9 @@ mod tests {
                         .adopt_published_generation(&row, None, 60, &wipes)
                         .unwrap()
                 };
+                assert_eq!(store.is_from_before(&wipes).unwrap(), wiped, "{case}");
                 adopt();
+                assert!(!store.is_from_before(&wipes).unwrap(), "{case}");
 
                 let known: Vec<_> = (1..=5)
                     .filter_map(|seq| store.generation(Some(seq)).unwrap())

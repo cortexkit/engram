@@ -126,6 +126,27 @@ impl KeystoreFile {
         })
     }
 
+    /// Let the newest settled wipe wait again, because the upload records were replaced
+    /// by ones from before it.
+    pub(crate) fn reopen_cloud_wipe(&self, account_id: [u8; 16]) -> Result<(), KeystoreError> {
+        self.update_state(|state| {
+            if state.account_id != account_id {
+                return Err(KeystoreError::Conflict(
+                    "the keystore is enrolled in another account",
+                ));
+            }
+            let before = CloudWipeState::read(state.unknown.fields());
+            let next = CloudWipeState {
+                pending: before.pending.max(before.settled),
+                ..before
+            };
+            if next != before {
+                next.record(&mut state.unknown);
+            }
+            Ok(next != before)
+        })
+    }
+
     /// Whether a wipe is waiting, as of the last time this process read or
     /// wrote the keystore file. A request that needs the answer has just read
     /// the file to check the enrollment, so it isn't read a second time.

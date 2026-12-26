@@ -945,7 +945,9 @@ route and no implemented server reconstruction from R2 mirrors. See
   can be told from them. The database therefore keeps the newest wipe before its
   newest uploaded generation (`backups_after_wipe`). If the file names a later one,
   or a later deletion for lack of credit, the same transaction removes the uploaded
-  generations from the ledger before it adds the new one. Waiting ones stay. A
+  generations from the ledger before it adds the new one. Waiting ones stay. The
+  wipe then counts as not dealt with again, so the conversations are compared with
+  the cloud and those whose copy is gone are uploaded once more. A
   `store.db` that no version with this column has published from doesn't say when
   it is from, and keeps its list. If its newest number is higher than the one in the
   file, the next backup stops as below, and the same way out helps. If it is lower,

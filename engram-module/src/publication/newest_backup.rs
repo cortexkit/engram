@@ -56,11 +56,8 @@ pub(crate) fn remember(
         .ok()
         .flatten()
         .map(|report| report.state.settled_cloud_wipe());
-    if let Some(Err(error)) = settled_wipe.map(|wipe| store.note_backups_after_wipe(wipe)) {
-        tracing::warn!(
-            error = %error,
-            "could not note the newest backup wipe in the database"
-        );
+    if settled_wipe.is_some_and(|wipe| !note_wipe_in_database(store, wipe)) {
+        return;
     }
     let note = NewestBackup {
         account_id: ks.account_id,
@@ -99,6 +96,9 @@ pub(crate) fn outlived(
     wipe: Option<u64>,
     credit_deletion: Option<u64>,
 ) {
+    if wipe.is_some() && !note_wipe_in_database(store, wipe) {
+        return;
+    }
     let data_dir = kf.data_dir();
     let update = || {
         let note = read(&data_dir)?.filter(|note| note.backup.manifest_object_id == manifest);
@@ -115,11 +115,21 @@ pub(crate) fn outlived(
             "could not note that the newest uploaded backup is from after a wipe"
         );
     }
-    if let Some(Err(error)) = wipe.map(|wipe| store.note_backups_after_wipe(Some(wipe))) {
-        tracing::warn!(
-            error = %error,
-            "could not note the newest backup wipe in the database"
-        );
+}
+
+/// Returns whether it worked. The note may only name a wipe that the database knows,
+/// or the next start would take this database for a copy from before the wipe and
+/// clear its list of backups.
+fn note_wipe_in_database(store: &engram_store::EngramStore, wipe: Option<u64>) -> bool {
+    match store.note_backups_after_wipe(wipe) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "could not note the newest backup wipe in the database"
+            );
+            false
+        }
     }
 }
 
@@ -238,17 +248,22 @@ impl EngramState {
             );
             return Ok(None);
         }
+        let wipes = EarlierWipes {
+            account_id: note.account_id,
+            wipe: note.settled_wipe,
+            credit_deletion: note.credit_deletion,
+        };
+        if store
+            .is_from_before(&wipes)
+            .map_err(|error| error.to_string())?
+        {
+            // This database also says that conversations are uploaded whose copies the
+            // wipe removed. Dealing with the wipe once more compares them.
+            kf.reopen_cloud_wipe(note.account_id)
+                .map_err(|error| format!("{error:?}"))?;
+        }
         let deleted = store
-            .adopt_published_generation(
-                &note.backup,
-                note.trigger,
-                note.published_at,
-                &EarlierWipes {
-                    account_id: note.account_id,
-                    wipe: note.settled_wipe,
-                    credit_deletion: note.credit_deletion,
-                },
-            )
+            .adopt_published_generation(&note.backup, note.trigger, note.published_at, &wipes)
             .map_err(|error| error.to_string())?;
         Ok(deleted.map(|deleted| (note.backup.device_seq, deleted)))
     }
