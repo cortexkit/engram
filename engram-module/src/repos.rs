@@ -313,10 +313,19 @@ fn require_real_git(
 /// The only variables of this process that Git gets, each by its name. Without
 /// the home folder Git doesn't read the person's settings, so the folder they
 /// allowed with `safe.directory`, as Git itself advises, would stay refused.
+/// On Windows, Git looks for that folder in `HOMEDRIVE` and `HOMEPATH` before
+/// `USERPROFILE`, and a company can put it on another drive.
 /// Without `PATH` a Git outside the system's default folders isn't found.
 /// Nothing else is passed on, because this process can hold secrets in its
 /// environment.
-const GIT_ENVIRONMENT: [&str; 4] = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "PATH"];
+const GIT_ENVIRONMENT: [&str; 6] = [
+    "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "PATH",
+];
 
 fn git_check(
     root: &Path,
@@ -928,19 +937,16 @@ pub(crate) mod tests {
         block.changed.notify_all();
     }
 
-    #[cfg(unix)]
     pub(crate) struct FakeGitGuard {
         root: PathBuf,
     }
 
-    #[cfg(unix)]
     impl Drop for FakeGitGuard {
         fn drop(&mut self) {
             test_roots().lock().unwrap().remove(&self.root);
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn install_fake_git(
         root: &Path,
         program: PathBuf,
@@ -1485,7 +1491,15 @@ pub(crate) mod tests {
             // The shell that runs the stand-in for Git sets these itself.
             .filter(|(name, _)| !["PWD", "OLDPWD", "SHLVL", "_"].contains(name))
             .collect();
-        for name in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "PATH"] {
+        let expected = [
+            "HOME",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "PATH",
+        ];
+        for name in expected {
             if let Some(value) = std::env::var_os(name) {
                 assert_eq!(
                     passed.get(name).copied(),
@@ -1496,10 +1510,34 @@ pub(crate) mod tests {
         }
         // This test itself runs with more variables than these, so passing the
         // whole environment on would show here.
-        let own = |name: &str| ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "PATH"].contains(&name);
+        let own = |name: &str| expected.contains(&name);
         assert!(std::env::vars_os().any(|(name, _)| name.to_str().is_some_and(|name| !own(name))));
         let others: Vec<_> = passed.keys().filter(|name| !own(name)).collect();
         assert!(others.is_empty(), "Git also got {others:?}");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_gets_the_variables_that_windows_keeps_the_home_folder_in() {
+        let base = temp();
+        let root = base.join("checkout");
+        fs::create_dir_all(&root).unwrap();
+        // It prints all its variables.
+        let program = base.join("git.cmd");
+        fs::write(&program, "@set\r\n").unwrap();
+        let timeout = Duration::from_secs(30);
+        let guard = install_fake_git(&root, program, timeout);
+        let output = git_check(&root, &["version"], Instant::now() + timeout, timeout).unwrap();
+        drop(guard);
+
+        let printed = String::from_utf8_lossy(&output.stdout);
+        for name in ["HOMEDRIVE", "HOMEPATH", "USERPROFILE"] {
+            let got = printed
+                .lines()
+                .any(|line| line.split_once('=').is_some_and(|(key, _)| key == name));
+            assert_eq!(got, std::env::var_os(name).is_some(), "{name}");
+        }
         fs::remove_dir_all(base).unwrap();
     }
 
