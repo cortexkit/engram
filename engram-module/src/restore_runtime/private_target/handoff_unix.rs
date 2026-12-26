@@ -166,28 +166,4 @@ fn check_extended_acl(_: &OwnedFd) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn check_extended_acl(fd: &OwnedFd) -> io::Result<()> {
-    use std::{ffi::c_void, os::fd::AsRawFd};
-
-    extern "C" {
-        fn acl_get_fd_np(fd: i32, acl_type: u32) -> *mut c_void;
-        fn acl_free(acl: *mut c_void) -> i32;
-    }
-    const ACL_TYPE_EXTENDED: u32 = 0x100;
-    // Darwin ACL grants are independent of the POSIX mode. Refuse an
-    // extended ACL rather than trying to interpret its grants or inheritance.
-    // SAFETY: fd is live; a non-null result is released exactly once.
-    unsafe {
-        let acl = acl_get_fd_np(fd.as_raw_fd(), ACL_TYPE_EXTENDED);
-        if !acl.is_null() {
-            acl_free(acl);
-            return Err(unsafe_directory());
-        }
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::NotFound {
-        Ok(())
-    } else {
-        Err(error)
-    }
-}
+use engram_core::durability::require_no_extended_acl as check_extended_acl;

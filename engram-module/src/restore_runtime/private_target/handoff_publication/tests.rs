@@ -502,6 +502,37 @@ fn native_case_equivalent_destination_is_never_replaced() {
 
 #[cfg(windows)]
 #[test]
+fn windows_rename_helper_rejects_non_component_names() {
+    use engram_core::windows_file::{open_directory_no_follow, rename_directory_no_replace};
+    let f = Fixture::new();
+    let source = f.parent.join("source");
+    private_dir(&source);
+    let src_handle = open_directory_no_follow(&source).unwrap();
+    let parent_handle = open_directory_no_follow(&f.parent).unwrap();
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "dir\\child",
+        "C:child",
+        "name:stream",
+        "name.",
+        "LPT1.txt",
+    ] {
+        let error = rename_directory_no_replace(
+            &src_handle,
+            &parent_handle,
+            &f.parent,
+            OsStr::new(invalid),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{invalid:?}");
+    }
+    assert_eq!(f.children(), [OsString::from("source")]);
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_refuses_reparse_ancestry_and_occupied_junction() {
     use crate::private_windows::windowstests::junction;
     let f = Fixture::new();

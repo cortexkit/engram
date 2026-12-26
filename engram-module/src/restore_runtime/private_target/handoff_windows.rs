@@ -2,16 +2,13 @@ use super::{Directory, Payload, PrivateTarget, StagingTarget};
 use crate::restore_runtime::private_target::windows::Pinned;
 use engram_core::windows_file::{
     directory_still_named, handle_full_identity, open_directory_no_follow,
-    open_locked_directory_no_follow, owner_dacl_snapshot, remove_open_file, FileIdentity,
+    open_locked_directory_no_follow, owner_dacl_snapshot, remove_open_file,
+    rename_directory_no_replace, FileIdentity,
 };
-use std::ffi::{c_void, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::{
-    ffi::OsStrExt,
-    fs::OpenOptionsExt,
-    io::{AsRawHandle, RawHandle},
-};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 const SHARE_READ_WRITE: u32 = 3;
@@ -152,7 +149,7 @@ impl Parent {
         dest: &OsStr,
         stage: &PrivateTarget,
     ) -> io::Result<()> {
-        rename_no_replace(&stage.0.file, &self.file, dest)
+        rename_directory_no_replace(&stage.0.file, &self.file, &self.path, dest)
     }
 
     pub(super) fn flush(&self) -> io::Result<()> {
@@ -253,53 +250,4 @@ fn unsafe_directory() -> io::Error {
 
 fn verify_private(file: &File) -> io::Result<()> {
     cortexkit_lease::verify_private_handle(file).map_err(|_| unsafe_directory())
-}
-
-#[repr(C)]
-struct FileRenameInfo {
-    replace_if_exists: u32,
-    root_directory: RawHandle,
-    file_name_length: u32,
-    file_name: [u16; 256],
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn SetFileInformationByHandle(
-        handle: RawHandle,
-        class: i32,
-        info: *const c_void,
-        len: u32,
-    ) -> i32;
-}
-
-fn rename_no_replace(source: &File, parent: &File, dest: &OsStr) -> io::Result<()> {
-    let name: Vec<_> = dest.encode_wide().collect();
-    let mut info = FileRenameInfo {
-        replace_if_exists: 0,
-        root_directory: parent.as_raw_handle(),
-        file_name_length: (name.len() * 2) as u32,
-        file_name: [0; 256],
-    };
-    let capacity = info.file_name.len();
-    if name.len() >= capacity {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    info.file_name[..name.len()].copy_from_slice(&name);
-    const FILE_RENAME_INFO_CLASS: i32 = 3;
-    // SAFETY: the live handles and the repr(C) buffer match FileRenameInfo.
-    // The target is a single validated name relative to the pinned parent.
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            source.as_raw_handle(),
-            FILE_RENAME_INFO_CLASS,
-            (&raw const info).cast(),
-            std::mem::size_of::<FileRenameInfo>() as u32,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
 }
