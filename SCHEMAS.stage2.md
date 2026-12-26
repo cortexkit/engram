@@ -330,7 +330,8 @@ in `removed` with `interrupted` if another computer removed the shared entry.
 
 `backup_added` means that another backup was made here before the new entry was,
 either while the question was open or after the yes. The person hasn't agreed to
-lose that one, so nothing was deleted. A page can say: "Another backup was made
+lose that one, so nothing was deleted. The new entry may be in the account by
+then, and the next yes goes on with it. A page can say: "Another backup was made
 since you agreed. Nothing was deleted. Try again."
 
 The entry that both used stays as it is, with its key and its uploaded backups. The other

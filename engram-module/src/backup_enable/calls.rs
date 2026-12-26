@@ -273,7 +273,7 @@ fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
         Refusal::new("busy", "Recovery or enrollment is running on this computer")
     })?;
     let gone = state.setup_of_a_gone_account().map(|old| old.account_id);
-    if ceremony_pending(&scope.store, gone).map_err(crate::store_error)? {
+    if ceremony_pending(&scope.store, gone, None).map_err(crate::store_error)? {
         return Err(Refusal::new(
             "busy",
             "Recovery or enrollment is pending on this computer",

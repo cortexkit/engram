@@ -216,7 +216,7 @@ fn admit(state: &Arc<EngramState>, binding: &RequestKey, key: &str) -> Result<Ad
             current,
         ));
     }
-    join::require_nothing_pending(state, &scope)?;
+    join::require_nothing_pending(state, &scope, calls::enrolled_account(state))?;
     let waiting = waiting(&scope.store)?;
     state
         .backup_setup

@@ -15,6 +15,7 @@ use crate::{
     enrollment::{
         account_gone::{ceremony_pending, ACCOUNT_EXISTS},
         key_refresh::HISTORY_MISMATCH,
+        replace::BACKUP_ADDED,
     },
     https::{local_fault_behind, LocalFault},
     keystore::{KeystoreError, OLD_KEYS_UNREADABLE},
@@ -371,6 +372,9 @@ fn start_locked(
                 current.clone(),
             )
         })?;
+    if way_back.is_some() {
+        forget_unused_entry(state, &scope)?;
+    }
     let _guard = crate::keystore::ceremony::try_lock().ok_or_else(|| {
         Refusal::new("busy", "Recovery or enrollment is running on this computer")
     })?;
@@ -380,7 +384,7 @@ fn start_locked(
             "Enrollment changed while backup join was starting",
         ));
     }
-    require_nothing_pending(state, &scope)?;
+    require_nothing_pending(state, &scope, None)?;
     let attempt = Attempt {
         key,
         named,
@@ -406,9 +410,36 @@ fn start_locked(
     Ok(calls::reply(state.backup_setup.snapshot()))
 }
 
-pub(super) fn require_nothing_pending(state: &EngramState, scope: &Scope) -> Result<(), Refusal> {
+/// An attempt to get an entry beside the shared one can end for a backup that was
+/// made meanwhile, and leaves its request for the next yes. If this computer then
+/// falls out of the backup, the shared key can't finish that request any more.
+fn forget_unused_entry(state: &EngramState, scope: &Scope) -> Result<(), Refusal> {
+    let store = &scope.store;
+    let request = store.pending_enrollment().map_err(crate::store_error)?;
+    let Some(account) = request
+        .map(|request| request.account_id)
+        .filter(|account| Some(*account) == calls::enrolled_account(state))
+    else {
+        return Ok(());
+    };
+    let joining = store
+        .pending_backup_join_request(scope.account)
+        .map_err(crate::store_error)?;
+    if joining.is_none() {
+        state.cancel_join_ceremony(account)?;
+    }
+    Ok(())
+}
+
+/// `going_on` is the account in which this computer may already have begun a new
+/// entry that the caller goes on with.
+pub(super) fn require_nothing_pending(
+    state: &EngramState,
+    scope: &Scope,
+    going_on: Option<[u8; 16]>,
+) -> Result<(), Refusal> {
     let gone = state.setup_of_a_gone_account().map(|old| old.account_id);
-    if ceremony_pending(&scope.store, gone).map_err(crate::store_error)?
+    if ceremony_pending(&scope.store, gone, going_on).map_err(crate::store_error)?
         || scope
             .store
             .pending_backup_join_request(scope.account)
@@ -1088,7 +1119,10 @@ async fn finish(
     mut setup: Setup,
 ) -> Result<Setup, Refusal> {
     if setup.state != State::On {
-        if let Some(account) = attempt.account {
+        // The new entry may be in the account's history by now, and only this
+        // request has its key. The person's next yes goes on with it.
+        let goes_on = setup.reason == Some(BACKUP_ADDED);
+        if let Some(account) = attempt.account.filter(|_| !goes_on) {
             jobs::blocking(state, move |state| state.cancel_join_ceremony(account)).await??;
         }
         setup.first_computer = state.backup_setup.snapshot().first_computer;

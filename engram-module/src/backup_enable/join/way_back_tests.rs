@@ -4,10 +4,15 @@ use super::*;
 use crate::{
     backup_enable::{contract_samples::Route, own_entry},
     cloud::CloudError,
+    enrollment::tests::{
+        household::{Home, Household},
+        test_cloud::TestCloud,
+    },
     keystore::vault::VaultError,
     operator_confirm,
-    test_support::{ceremony_test_state_at, desktop_management_bind_frame, stop_as_a_copy},
+    test_support::{ceremony_test_state_at, desktop_management_bind_frame, kdf, stop_as_a_copy},
 };
+use engram_core::control::RecordBody;
 use std::{collections::BTreeMap, future};
 
 pub(super) const OVERVIEW: &str = "backup.overview";
@@ -694,6 +699,101 @@ async fn backup_join_deletes_no_backup_that_was_made_after_the_yes() {
             assert_eq!(left, 1);
         }
     }
+}
+
+/// A copied computer whose attempt has added an entry to the account's history, and
+/// then ended for a backup that was made after the yes.
+async fn with_an_entry_that_it_does_not_use_yet() -> (tempfile::TempDir, TestCloud, Arc<EngramState>)
+{
+    let home = tokio::task::spawn_blocking(|| {
+        let _slot = kdf();
+        let mut home = Household::new();
+        home.b.state.keystore.as_mut().unwrap().machine =
+            Some("22222222222222222222222222222222".parse().unwrap());
+        stop_as_a_copy(&home.b.state);
+        stage_a_backup(&home.b.state, 1);
+        home.b.add_own_entry_and_stop();
+        stage_a_backup(&home.b.state, 2);
+        home
+    })
+    .await
+    .unwrap();
+    let Household { cloud, b, .. } = home;
+    let Home { directory, state } = b;
+    let state = Arc::new(state);
+    let mut attempt = Attempt::own_entry(&state, "first".into(), vec![[1; 16]]);
+    let ended = step_after_restart(&state, &mut attempt).await.unwrap();
+    assert_eq!(ended.reason, Some("backup_added"));
+    let (scope, pending, _) = journal(&state).unwrap().unwrap();
+    let shown = finish(&state, &scope, &pending, &attempt, ended)
+        .await
+        .unwrap();
+    assert!(shown.state == State::Copied);
+    (directory, cloud, state)
+}
+
+/// Nobody else has the key of that entry. If the next yes made another one, it would
+/// stay in the list as a computer that doesn't exist.
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_join_goes_on_with_the_entry_that_an_ended_attempt_has_added() {
+    let (_directory, cloud, state) = with_an_entry_that_it_does_not_use_yet().await;
+    let entries = || cloud.state.lock().unwrap().chain.len();
+    let (before, shared) = (entries(), calls::enrolled_id(&state));
+    // So that the new place doesn't begin with a backup.
+    let pause = engram_store::BackupPause {
+        started_at_ms: now_ms(),
+        until_at_ms: None,
+    };
+    let account = calls::enrolled_account(&state).unwrap();
+    let store = state.store.as_ref().unwrap();
+    store
+        .with_backup_app_write(account, |write| write.put_pause(pause))
+        .unwrap();
+
+    let answer = own_entry::start(&state, json!({"requestKey":"second"}), |question| {
+        assert!(
+            question.contains("2 backups not yet uploaded are deleted"),
+            "{question}"
+        );
+        future::ready(Ok(()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer["setup"]["state"], "setting_up", "{answer}");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while [None, shared.clone()].contains(&calls::enrolled_id(&state)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the entry was not taken");
+    state.backup_setup.stop();
+
+    assert_eq!(entries(), before, "no second entry");
+    let own = state.keystore.as_ref().unwrap().load().unwrap().unwrap();
+    let own = ed25519_dalek::SigningKey::from_bytes(&own.device_seed).verifying_key();
+    let cloud = cloud.state.lock().unwrap();
+    let RecordBody::RosterAdd { new_pubkey, .. } = &cloud.chain.last().unwrap().body else {
+        panic!("the newest record adds the entry");
+    };
+    assert_eq!(new_pubkey, own.as_bytes());
+}
+
+/// The shared key signs nothing any more once another computer has taken the shared
+/// entry off the list. What it began must not keep this computer from asking there.
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_join_forgets_an_entry_that_the_shared_key_can_no_longer_finish() {
+    let (_directory, _cloud, state) = with_an_entry_that_it_does_not_use_yet().await;
+    let store = state.store.as_ref().unwrap();
+    assert!(store.pending_enrollment().unwrap().is_some());
+    cloud_says(&state, true);
+    let _ = calls::overview_setup(&state);
+    other_computers_answer(&state);
+    let params = json!({"requestKey":"other"});
+    let started = super::tests::start_without_test_contention(&state, params).await;
+    state.backup_setup.stop();
+    assert_eq!(started.unwrap()["setup"]["state"], "setting_up");
+    assert!(store.pending_enrollment().unwrap().is_none());
 }
 
 #[tokio::test]

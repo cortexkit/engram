@@ -3,6 +3,7 @@
 
 use super::test_cloud::TestCloud;
 use crate::enrollment::recovery_seal::{vault_genesis, with_test_reply, RecoverySealKey};
+use crate::enrollment::Joining;
 use crate::test_support::ceremony_test_state_at;
 use crate::*;
 use ed25519_dalek::SigningKey;
@@ -12,7 +13,7 @@ use zeroize::Zeroizing;
 
 pub(super) const ACCOUNT: [u8; 16] = [0x96; 16];
 
-pub(super) struct Home {
+pub(crate) struct Home {
     pub directory: tempfile::TempDir,
     pub state: EngramState,
 }
@@ -48,6 +49,18 @@ impl Home {
         SigningKey::from_bytes(&self.load().device_seed)
     }
 
+    /// Get an entry beside the shared one into the account's history, and stop
+    /// before this computer has taken it.
+    pub fn add_own_entry_and_stop(&self) {
+        let own = Joining::Own;
+        let account = json!({"accountId": hex16(&ACCOUNT)});
+        let request = self.state.enroll_request_for(&account, own).unwrap();
+        let blob = json!({"requestBlob": request["requestBlob"]});
+        let challenge = self.state.enroll_challenge_for(&blob, own).unwrap();
+        let approval = json!({"challengeId": challenge["challengeId"], "confirm": true});
+        self.state.enroll_approve_for(&approval, own).unwrap();
+    }
+
     pub fn state_file(&self) -> Vec<u8> {
         std::fs::read(self.directory.path().join("keystore.json")).unwrap()
     }
@@ -75,7 +88,7 @@ impl Home {
     }
 }
 
-pub(super) struct Household {
+pub(crate) struct Household {
     pub cloud: TestCloud,
     pub a: Home,
     pub b: Home,

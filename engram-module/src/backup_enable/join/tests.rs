@@ -30,7 +30,10 @@ pub(super) fn attempt() -> Attempt {
     }
 }
 
-async fn start_without_test_contention(state: &Arc<EngramState>, params: Value) -> Answer {
+pub(super) async fn start_without_test_contention(
+    state: &Arc<EngramState>,
+    params: Value,
+) -> Answer {
     // Independent fixtures share the process-wide ceremony lock. A busy
     // result from that lock does not say anything about this fixture's setup.
     tokio::time::timeout(Duration::from_secs(60), async {
