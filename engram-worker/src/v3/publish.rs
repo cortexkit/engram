@@ -6,6 +6,7 @@ use crate::account_do::{
     rows_sql::{AccountRows, SqlBackend, SqlParam, SqlRows},
     EngramAccountDo,
 };
+use engram_core::client_ops::PublishClaim;
 use engram_core::cloud::v3::{
     claim::{self, ReceiptContext, ReceiptKeys},
     decide::{self, ClaimRequest, Receipts, UploadProof},
@@ -685,6 +686,14 @@ pub(crate) fn fixture_batch<B: SqlBackend>(
     });
     respond(result)
 }
+/// Whether a stored batch holds exactly this claim. Admission stores a batch
+/// only with strictly increasing object ids. An upload that names a claimed id
+/// with another type, length or digest was never claimed.
+fn holds_claim(claims: &[PublishClaim], upload: &PublishClaim) -> bool {
+    claims
+        .binary_search_by_key(&upload.object_id, |claim| claim.object_id)
+        .is_ok_and(|at| claims[at] == *upload)
+}
 fn prepare<B: SqlBackend>(
     rows: &SqlRows<B>,
     store: &SqlStore<'_, B>,
@@ -820,7 +829,7 @@ fn prepare<B: SqlBackend>(
         let batch = batches
             .get(&upload.batch_id)
             .ok_or(Refusal::AdditionWithoutClaim)?;
-        if !batch.claims.iter().any(|c| c == &upload.claim) {
+        if !holds_claim(&batch.claims, &upload.claim) {
             return Err(Refusal::AdditionWithoutClaim);
         }
         new_bytes = new_bytes
@@ -1126,9 +1135,9 @@ fn respond_commit_error<B: SqlBackend>(
                     Err(e) => Some(Err(e)),
                 })
                 .collect::<Decision<Vec<_>>>()?;
+            let uploaded: BTreeSet<Id> = p.uploads.iter().map(|u| u.object_id).collect();
             Ok(p.generation.full.into_iter().find(|id| {
-                !p.uploads.iter().any(|u| u.object_id == *id)
-                    && !sources.iter().any(|g| g.full.binary_search(id).is_ok())
+                !uploaded.contains(id) && !sources.iter().any(|g| g.full.binary_search(id).is_ok())
             }))
         })()
         .ok()
@@ -1213,6 +1222,40 @@ mod tests {
             sections: BTreeMap::new(),
             floors: BTreeSet::new(),
         }
+    }
+
+    #[test]
+    fn an_upload_matches_only_the_identical_claim() {
+        let claim = |n: u8| PublishClaim {
+            object_id: [n; 16],
+            object_type: 0,
+            wire_len: 64,
+            wire_b3: [n; 32],
+        };
+        let claims = [claim(2), claim(4), claim(6)];
+        for held in &claims {
+            assert!(holds_claim(&claims, held));
+        }
+        for absent in [1, 3, 7] {
+            assert!(!holds_claim(&claims, &claim(absent)));
+        }
+        for changed in [
+            PublishClaim {
+                object_type: 2,
+                ..claim(4)
+            },
+            PublishClaim {
+                wire_len: 65,
+                ..claim(4)
+            },
+            PublishClaim {
+                wire_b3: [6; 32],
+                ..claim(4)
+            },
+        ] {
+            assert!(!holds_claim(&claims, &changed), "{changed:?}");
+        }
+        assert!(!holds_claim(&[], &claim(2)));
     }
 
     #[test]
