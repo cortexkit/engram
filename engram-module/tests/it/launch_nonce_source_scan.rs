@@ -249,6 +249,20 @@ fn shipped_child_processes_start_with_a_cleared_environment() {
     );
 }
 
+/// Clearing a child's environment is worth nothing if the whole environment is
+/// put back in the same call. A child that needs a variable gets it by name.
+#[test]
+fn shipped_source_never_reads_the_whole_environment() {
+    let findings = scan_for(&workspace_root(), &SHIPPED_SRC_TREES, |line| {
+        line.contains("env::vars")
+    });
+    assert!(
+        findings.is_empty(),
+        "pass a child process only the variables it needs, each by its name:\n{}",
+        findings.join("\n")
+    );
+}
+
 /// The child-process scan finds a `Command::new` without `env_clear()`,
 /// including one whose only mention of it is a comment or a later statement,
 /// and passes a cleared one, one inside a test module, and prose.

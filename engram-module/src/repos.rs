@@ -310,6 +310,14 @@ fn require_real_git(
     ))
 }
 
+/// The only variables of this process that Git gets, each by its name. Without
+/// the home folder Git doesn't read the person's settings, so the folder they
+/// allowed with `safe.directory`, as Git itself advises, would stay refused.
+/// Without `PATH` a Git outside the system's default folders isn't found.
+/// Nothing else is passed on, because this process can hold secrets in its
+/// environment.
+const GIT_ENVIRONMENT: [&str; 4] = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "PATH"];
+
 fn git_check(
     root: &Path,
     args: &[&str],
@@ -319,6 +327,11 @@ fn git_check(
     run_bounded(
         Command::new(git_program(root))
             .env_clear()
+            .envs(
+                GIT_ENVIRONMENT
+                    .iter()
+                    .filter_map(|name| Some((name, std::env::var_os(name)?))),
+            )
             .arg("-C")
             .arg(root)
             .args(args),
@@ -1442,6 +1455,50 @@ pub(crate) mod tests {
         discover(Ok(vec![root.clone()]));
         assert!(started.exists());
         drop(guard);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Git needs the home folder for the person's own settings, for example a
+    /// folder they allowed, and `PATH` to be found. Every other variable stays
+    /// here, because one of them can be a secret.
+    #[cfg(unix)]
+    #[test]
+    fn git_gets_the_home_folder_and_path_and_nothing_else() {
+        let base = temp();
+        let root = base.join("checkout");
+        init_repo(&root, "docs/\n");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        let seen = base.join("environment");
+        let git = script(
+            &base.join("git"),
+            &format!("/usr/bin/env > '{}'; exit 1", seen.display()),
+        );
+        let guard = install_fake_git(&root, git, Duration::from_secs(10));
+        discover(Ok(vec![root.clone()]));
+        drop(guard);
+
+        let seen = fs::read_to_string(seen).unwrap();
+        let passed: std::collections::BTreeMap<_, _> = seen
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            // The shell that runs the stand-in for Git sets these itself.
+            .filter(|(name, _)| !["PWD", "OLDPWD", "SHLVL", "_"].contains(name))
+            .collect();
+        for name in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "PATH"] {
+            if let Some(value) = std::env::var_os(name) {
+                assert_eq!(
+                    passed.get(name).copied(),
+                    value.to_str(),
+                    "Git must get {name}"
+                );
+            }
+        }
+        // This test itself runs with more variables than these, so passing the
+        // whole environment on would show here.
+        let own = |name: &str| ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "PATH"].contains(&name);
+        assert!(std::env::vars_os().any(|(name, _)| name.to_str().is_some_and(|name| !own(name))));
+        let others: Vec<_> = passed.keys().filter(|name| !own(name)).collect();
+        assert!(others.is_empty(), "Git also got {others:?}");
         fs::remove_dir_all(base).unwrap();
     }
 
