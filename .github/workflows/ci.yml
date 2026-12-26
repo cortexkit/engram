@@ -173,6 +173,18 @@ jobs:
             runtime: 'true'
           - suite: worker-real
             runtime: 'true'
+          - suite: worker-targets
+            runtime: 'true'
+            part: '1/4'
+          - suite: worker-targets
+            runtime: 'true'
+            part: '2/4'
+          - suite: worker-targets
+            runtime: 'true'
+            part: '3/4'
+          - suite: worker-targets
+            runtime: 'true'
+            part: '4/4'
           - suite: harness
             runtime: 'true'
     defaults:

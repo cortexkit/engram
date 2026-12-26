@@ -58,7 +58,7 @@ class CiTests(unittest.TestCase):
             for suite in {row["suite"] for row in rows}:
                 with self.subTest(filename=filename, suite=suite):
                     jobs = [row for row in rows if row["suite"] == suite]
-                    if suite in ("module-unit", "module-it", "module-targets"):
+                    if suite in ("module-unit", "module-it", "module-targets", "worker-targets"):
                         self.assertGreater(len(jobs), 1)
                         self.assertCountEqual([row["part"] for row in jobs],
                                               [f"{i}/{len(jobs)}" for i in range(1, len(jobs) + 1)])
@@ -161,13 +161,31 @@ if "--exact" in args:
                 self.assertEqual(tests, [["test", "-p", "engram-module", "--test", "it", "--locked",
                                           "--", "--test-threads=1"]])
             smoke = [args for args in run("worker-real", "fast") if "--exact" in args]
-            self.assertEqual(len(smoke), 3)
+            self.assertEqual(len(smoke), 2)
             for args in smoke:
                 self.assertIn("--test-threads=1", args)
             full = run("worker-real", "full")[-1]
             self.assertNotIn("--skip", full)
             self.assertNotIn("--exact", full)
             self.assertIn("--test-threads=1", full)
+
+    def test_every_test_file_runs_in_some_suite(self):
+        script = (ROOT / "scripts/ci-tests.sh").read_text()
+        for package in ("engram-module", "engram-worker"):
+            self.assertIn(f"run_test_files {package}", script)
+        self.assertIn("--test real_worker_e2e", script)
+        for package in ("engram-core", "engram-store", "engram-worker-harness"):
+            self.assertRegex(script, rf"(?m)^  \w+\) cargo test -p {package}( --features test-support)? --locked ;;$")
+
+    def test_a_smoke_test_that_no_longer_exists_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo = Path(tmp) / "cargo"
+            cargo.write_text("#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out'\n")
+            cargo.chmod(0o755)
+            result = subprocess.run(["bash", str(ROOT / "scripts/ci-tests.sh"), "worker-real"], capture_output=True, text=True,
+                                    env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("didn't run", result.stderr)
 
 
 class WorkerToolsTests(unittest.TestCase):

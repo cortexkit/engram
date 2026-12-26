@@ -38,7 +38,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$target" in
-  archive_contract_samples|v3_*)
+  *_samples|*_conformance|*_credentials|*_enable|*_reserve|*_signed|cli_help|v3_*)
     if [ "$serial" != yes ]; then echo 'integration tests must run serially' >&2; exit 99; fi
     printf 'ran %s\n' "${targets[@]}"
     exit 0
@@ -131,10 +131,15 @@ check_parts module-unit full 6
 WINDIR='C:\\Windows' check_parts module-unit fast 4
 check_parts module-it fast 11
 check_parts module-it full 11
-check_parts module-targets fast 3
-check_parts module-targets full 3
+# Every test file of a package runs, except the one that has a suite of its own.
+module_files="$(find "$script_dir/../engram-module/tests" -maxdepth 1 -name '*.rs' | wc -l)"
+worker_files="$(find "$script_dir/../engram-worker/tests" -maxdepth 1 -name '*.rs' ! -name real_worker_e2e.rs | wc -l)"
+check_parts module-targets fast "$((module_files))"
+check_parts module-targets full "$((module_files))"
+check_parts worker-targets fast "$((worker_files))"
+check_parts worker-targets full "$((worker_files))"
 
-for suite in module-it module-targets; do
+for suite in module-it module-targets worker-targets; do
   if output="$(EXPECT_EXACT=yes run_ci "$suite" 99/99 2>&1)" ||
      [[ "$output" != *"empty test part 99/99 for $suite"* || "$output" == *'ran '* ]]; then
     printf 'self-test FAILED: an empty part must fail without executing tests\n%s\n' "$output" >&2

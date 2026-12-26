@@ -67,9 +67,17 @@ fn expect(response: &HttpResponse, status: u16) -> Value {
     response.json().unwrap_or(Value::Null)
 }
 impl Test {
+    /// Some steps go over a million files at once, which takes more than the
+    /// usual 15 seconds on GitHub's small machines.
     fn hook(&self, body: Value) -> HttpResponse {
         self.client
-            .post_v2(self.account, "test-v3", &body, V2Credential::AccountJwt)
+            .post_v2_with_timeout(
+                self.account,
+                "test-v3",
+                &body,
+                V2Credential::AccountJwt,
+                std::time::Duration::from_secs(120),
+            )
             .unwrap()
     }
     fn fixture(&self, data: Value) -> Value {

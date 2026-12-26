@@ -94,7 +94,10 @@ jobs:
                 "tests (module-unit, true, 3/8)", "tests (module-unit, true, 4/8)",
                 "tests (module-unit, true, 5/8)", "tests (module-unit, true, 6/8)",
                 "tests (module-unit, true, 7/8)", "tests (module-unit, true, 8/8)",
-                "tests (store, false)", "tests (worker-real, true)", "tests (worker-unit, true)"
+                "tests (store, false)", "tests (worker-real, true)",
+                "tests (worker-targets, true, 1/4)", "tests (worker-targets, true, 2/4)",
+                "tests (worker-targets, true, 3/4)", "tests (worker-targets, true, 4/4)",
+                "tests (worker-unit, true)"
               ]')
             if [[ "$green" == true ]]; then
               echo "Verified push CI run $run for $REVISION"

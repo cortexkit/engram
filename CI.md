@@ -25,19 +25,21 @@ On every branch push and pull request:
 - Parallel tests: core (including database and integration tests), store,
   module units except `tests::fold_scale_worker::` (8 parts), the complete
   `module-it` suite (8 parts), other module integration targets (2 parts), Worker native
-  units/integration, real-Worker smoke, and the Worker harness.
+  units/integration, real-Worker smoke, every other Worker test file (4 parts), and
+  the Worker harness.
 - The module unit jobs also check that `ck-engram --version` prints the expected
   version with an optional Git commit suffix.
 
 `bash scripts/ci-tests.sh <suite>` is the local fast slice. Suite names are `core`,
 `store`, `module-unit`, `module-it`, `module-targets`, `worker-unit`, `worker-real`,
-and `harness`. To run one CI part, use `bash scripts/ci-tests.sh module-unit 2/8`
+`worker-targets` and `harness`. To run one CI part, use `bash scripts/ci-tests.sh module-unit 2/8`
 or `bash scripts/ci-tests.sh module-it 2/8`. Parts use the binary's filtered test
-list and take turns picking from the sorted names; `module-targets` deals out its
-three test binaries instead. Without a part, the script runs the whole selected
+list and take turns picking from the sorted names; `module-targets` and
+`worker-targets` deal out whole test files instead, and find them in the package's
+`tests` folder, so a new file runs without being listed anywhere. Without a part, the script runs the whole selected
 slice. Module integration tests still run one at a time
-within each job. Worker smoke checks required-runtime refusal, missing-upload
-admission and device signatures, using `--exact` selection. Runtime skipping
+within each job. Worker smoke checks required-runtime refusal and device
+signatures, using `--exact` selection, and fails when a named test didn't run. Runtime skipping
 stays disabled.
 
 For a bug fix, add a test that fails without the fix and record that failure once

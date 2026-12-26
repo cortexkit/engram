@@ -2626,14 +2626,14 @@ fn v3_cost_session_flush_and_idle_day() {
     let idle = idle_day(&large);
     // Up to 25 retention passes update retry, cursor and next deadlines (175
     // writes). Five bounded sweep pages update retry/next deadlines, cursor
-    // and mark state and remove temporary state (51). Terminal reservation
+    // and mark state and remove temporary state (52). Terminal reservation
     // pruning stays scheduled through two expiry deadline updates (6).
     // Removing two named batches at scan completion advances the audit
-    // sequence once. At $1 per million writes, 232 per idle day is about
+    // sequence once. At $1 per million writes, 233 per idle day is about
     // $0.007 per month. No container flushes occur.
     idle.gate(
         "idle day including cleanup",
-        232,
+        233,
         None,
         None,
         Some(2),

@@ -19,7 +19,7 @@ esac
 if [ "$#" -gt 3 ]; then echo "$usage" >&2; exit 2; fi
 if [ -n "$part" ]; then
   case "$suite" in
-    module-unit|module-it|module-targets) ;;
+    module-unit|module-it|module-targets|worker-targets) ;;
     *) echo "test parts are not supported for $suite" >&2; exit 2 ;;
   esac
   if ! [[ "$part" =~ ^[1-9][0-9]{0,8}/[1-9][0-9]{0,8}$ ]] || (( ${part%/*} > ${part#*/} )); then
@@ -30,8 +30,44 @@ if [ -n "$part" ]; then
   part_total="${part#*/}"
 fi
 
+# Cargo also succeeds when no test has the given name, so a renamed test would
+# go unnoticed without the check of its result.
 exact_test() {
-  cargo test -p "$1" --test "$2" --locked -- --exact "$3" --test-threads=1
+  local out
+  out="$(cargo test -p "$1" --test "$2" --locked -- --exact "$3" --test-threads=1)" || { printf '%s\n' "$out"; return 1; }
+  printf '%s\n' "$out"
+  if ! grep -q '^test result: ok\. 1 passed; 0 failed' <<< "$out"; then
+    echo "the test $3 of $2 didn't run" >&2
+    return 1
+  fi
+}
+
+# Run the test files directly under <package>/tests, each of which is its own
+# binary, except the ones named after the package: other suites run those. The
+# list comes from the folder, so a new file can't be forgotten here. A part
+# takes whole binaries, because the tests inside one share a local Worker.
+run_test_files() {
+  local package="$1" file name excluded index=0
+  local selected=()
+  shift
+  for file in "$package"/tests/*.rs; do
+    name="$(basename "$file" .rs)"
+    for excluded in "$@"; do
+      if [ "$name" = "$excluded" ]; then continue 2; fi
+    done
+    if [ -z "$part" ] || (( index % part_total == part_index )); then
+      selected+=(--test "$name")
+      # Cargo refuses this file without its feature.
+      if [ "$name" = doctor_conformance ]; then selected+=(--features doctor-conformance); fi
+    fi
+    index=$((index + 1))
+  done
+  if [ -z "${selected[0]:-}" ]; then
+    echo "empty test part $part for $suite ($index test binaries)" >&2
+    return 1
+  fi
+  # Without --no-fail-fast one failing binary would hide the results of the rest.
+  cargo test -p "$package" --locked --no-fail-fast "${selected[@]}" -- --test-threads=1
 }
 
 test_options=()
@@ -252,22 +288,8 @@ case "$suite" in
     run_module_tests
     ;;
   module-targets)
-    # The daemon's integration targets outside `it`: archive wire samples,
-    # backup wipe and publish. Each is its own test binary, so `module-it`
-    # never runs them. A part takes whole binaries, because the tests inside
-    # one share a local Worker.
-    binaries=(archive_contract_samples v3_backup_wipe v3_publish)
-    test_target=(test -p engram-module --locked)
-    for index in "${!binaries[@]}"; do
-      if [ -z "$part" ] || (( index % part_total == part_index )); then
-        test_target+=(--test "${binaries[index]}")
-      fi
-    done
-    if [ "${#test_target[@]}" -eq 4 ]; then
-      echo "empty test part $part for $suite (${#binaries[@]} test binaries)" >&2
-      exit 1
-    fi
-    cargo "${test_target[@]}" -- --test-threads=1
+    # The daemon's integration tests outside `it`.
+    run_test_files engram-module
     ;;
   worker-unit)
     cargo test -p engram-worker --lib --test it --locked
@@ -278,11 +300,15 @@ case "$suite" in
     else
       for test in \
         required_runtime_mode_missing_exits_nonzero \
-        publish_page_missing_upload_is_refused_and_all_heads_counted \
         destructive_lifecycle_acts_need_a_device_signature; do
         exact_test engram-worker real_worker_e2e "$test"
       done
     fi
+    ;;
+  worker-targets)
+    # The cloud side's own rules, against the real local Worker: publish, quota,
+    # retention, deletion, conversations, wipe and purge.
+    run_test_files engram-worker real_worker_e2e
     ;;
   harness) cargo test -p engram-worker-harness --locked ;;
   *) echo "unknown CI test suite: $suite" >&2; exit 2 ;;

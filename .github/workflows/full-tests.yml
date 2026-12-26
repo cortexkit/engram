@@ -24,7 +24,7 @@ jobs:
       matrix:
         # GitHub's own runners are free for this public repository.
         runner: [ubuntu-24.04]
-        suite: [core, store, module-unit, module-it, module-targets, worker-unit, worker-real, harness]
+        suite: [core, store, module-unit, module-it, module-targets, worker-unit, worker-real, worker-targets, harness]
         include:
           - suite: module-unit
             runtime: 'true'
@@ -37,6 +37,8 @@ jobs:
           - suite: worker-unit
             runtime: 'true'
           - suite: worker-real
+            runtime: 'true'
+          - suite: worker-targets
             runtime: 'true'
           - suite: harness
             runtime: 'true'
