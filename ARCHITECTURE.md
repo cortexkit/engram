@@ -885,7 +885,8 @@ route and no implemented server reconstruction from R2 mirrors. See
   from a copy, two devices hold one device key, and publication stops the one
   whose head the other has passed (`cloud_equivocation_detected`). No other
   device can tell the two apart, so the stopped one adds itself: the daemon asks
-  the person at that computer first (`backup_enable/own_entry.rs`), then the
+  the person at that computer first (`backup_enable/own_entry.rs`) and says how
+  many backups that wait for their upload the change deletes. Then the
   device runs the join's ceremony with itself as approver. The shared key signs
   a `ROSTER_ADD` for a new key, and the replacement above installs it. The
   shared entry, its key and its head stay with the other device. Both have the

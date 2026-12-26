@@ -282,8 +282,9 @@ account and can't do more about it on their own: turning backup off here
 persists, a person can report it with `ck doctor --issue`. The old enrollment stays until the answer is
 checked. Then it is replaced in steps that survive a crash. If the vault locks in
 the middle, setup shows `setting_up` with `vault_unavailable` and goes on by
-itself. Older backups stay in the cloud under the computer's old id, and its new
-backups start a new series.
+itself. Uploaded backups stay in the cloud under the computer's old id, and its
+new backups start a new series. A backup that still waited here for its upload is
+deleted.
 
 After lost keys the account still lists the old id beside the new one, so
 `backup.computers` shows this computer twice for a while. The old one goes by
@@ -301,14 +302,18 @@ is missing, and so is `confirmByMs`: the daemon ends the question after a while,
 but doesn't say when. After a yes the call returns with `setting_up`, and the rest
 goes on in the background, also if the app closes.
 
+The new entry can't upload a backup that was made under the old one. If any wait
+here for their upload, the question says how many will be deleted. The uploaded
+ones stay.
+
 Without a yes nothing is recorded or changed, and setup is `copied` again with
-`reason`: `declined`, `timed_out`, `cancelled`, `interrupted` (the app closed) or
-`nobody_can_confirm`. The same request key can ask again. For 30 seconds after a
+`reason`: `declined`, `timed_out`, `cancelled`, `interrupted` (the app closed, or
+another backup was made while the question was open) or `nobody_can_confirm`. The same request key can ask again. For 30 seconds after a
 person's no the daemon asks nothing, and a call returns with `declined` at once.
 After a yes, setup can end in `copied` with `computers_disagree` or `internal`, or
 in `removed` with `interrupted` if another computer removed the shared entry.
 
-The entry that both used stays as it is, with its key and its backups. The other
+The entry that both used stays as it is, with its key and its uploaded backups. The other
 computer goes on with it and never shows `copied` because of this: only a
 computer whose backup was refused stops. This one starts a new series.
 
@@ -321,7 +326,8 @@ in the same step, so that either computer can go on with them at once.
 
 `copied` means that the newest backup under this computer's entry is one that it
 didn't make. A computer that was put back from its own older copy is in the same
-place, also if no second one exists, and the same call helps it and loses nothing.
+place, also if no second one exists, and the same call helps it. It loses no
+uploaded backup.
 So two computers can show `copied` at the same time, for example a copied one and
 the original after it was put back. Each needs its own press: an entry for one of
 them changes nothing for the other.

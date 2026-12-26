@@ -10,7 +10,9 @@ use crate::{
 use std::path::PathBuf;
 
 const JOIN: &str = "engram.backup_join";
-const QUESTION: &str = "Give this computer an entry of its own in your backups? Another computer uses the same one, after a copied disk or a restored copy. A new series starts; the backups made so far stay.";
+const QUESTION: &str = "Give this computer an entry of its own in your backups? Another computer uses the same one, after a copied disk or a restored copy. Uploaded backups stay; ";
+/// The refused upload left a backup behind that the new entry can't take over.
+const DELETED: &str = "not yet uploaded";
 /// A conversation that was on the disk when it was copied.
 const COMMON: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a";
 /// One that somebody began on a copy, before that had an entry of its own.
@@ -274,6 +276,7 @@ async fn two_computers(url: &str, jwt: &str) {
     let asked = support::prompt_events(&copy.daemon.home.join("operator.events"));
     let asked = asked.last().unwrap().to_string();
     assert!(asked.contains(QUESTION), "{asked}");
+    assert!(asked.contains(DELETED), "{asked}");
 
     // The daemon asks nothing for 30 seconds after a no.
     let soon = copy.call(JOIN, json!({"requestKey":"soon"})).await;
@@ -346,7 +349,7 @@ async fn two_computers(url: &str, jwt: &str) {
         .await;
     assert_eq!(shown["setup"], json!({"state":"on"}));
 
-    // The backups made so far can be restored from here, too.
+    // The uploaded backups can be restored from here, too.
     let target = copy.daemon.home.join("restored");
     let restore = json!({
         "device":shared, "generation":first["generation"], "targetRoot":target, "confirm":true,

@@ -19,7 +19,7 @@ pub(crate) struct UnenrollPlan {
 }
 
 /// A count for a question, which has little room.
-fn count(value: u64) -> String {
+pub(crate) fn count(value: u64) -> String {
     if value > 999 {
         "999+".into()
     } else {

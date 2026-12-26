@@ -615,12 +615,57 @@ async fn backup_join_copied_samples_match_management_frames() {
     crate::backup_join::record_samples("copied.json", samples.0);
 }
 
-#[test]
-fn backup_join_question_for_an_entry_of_its_own_fits() {
-    assert_eq!(
-        operator_confirm::summary(own_entry::QUESTION.into()).unwrap(),
-        own_entry::QUESTION
-    );
+/// Let a backup of this computer wait for its upload.
+fn stage_a_backup(state: &EngramState, id: u8) {
+    let store = state.store.as_ref().unwrap();
+    store
+        .record_generation_full(
+            store.reserve_generation().unwrap(),
+            [id; 16],
+            [id; 32],
+            [id; 16],
+            0,
+            engram_store::ChunkPolicy::ContentDefined,
+            1,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+}
+
+/// The new entry can't take over a backup that still waits here. The person has
+/// to agree to lose it, so one that is made after they were asked stops the
+/// change, and the next question counts it.
+#[tokio::test]
+async fn backup_join_says_which_waiting_backups_an_entry_of_its_own_deletes() {
+    let (_directory, app) = enrolled().await;
+    stop_as_a_copy(&app.state);
+    stage_a_backup(&app.state, 1);
+    let answer = own_entry::start(&app.state, json!({"requestKey":"request"}), |question| {
+        assert!(
+            question.contains("1 backup not yet uploaded is deleted"),
+            "{question}"
+        );
+        stage_a_backup(&app.state, 2);
+        future::ready(Ok(()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer["setup"], copied("interrupted", "request"));
+    assert!(journal(&app.state).unwrap().is_none());
+
+    let answer = own_entry::start(&app.state, json!({"requestKey":"request"}), |question| {
+        assert!(
+            question.contains("2 backups not yet uploaded are deleted"),
+            "{question}"
+        );
+        future::ready(Ok(()))
+    })
+    .await
+    .unwrap();
+    app.state.backup_setup.stop();
+    assert_eq!(answer["setup"]["state"], "setting_up", "{answer}");
 }
 
 #[tokio::test]
@@ -652,7 +697,10 @@ async fn backup_join_changes_nothing_on_a_copied_computer_without_a_yes() {
     ] {
         // The same key can ask again, because nothing was recorded.
         let answer = own_entry::start(&app.state, json!({"requestKey":"request"}), |question| {
-            assert_eq!(question, own_entry::QUESTION);
+            assert!(
+                question.ends_with("the backups made so far stay."),
+                "{question}"
+            );
             future::ready(Err(refusal))
         })
         .await
