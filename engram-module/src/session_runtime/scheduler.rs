@@ -80,14 +80,14 @@ fn renewal_identity(base_url: &str, ks: &keystore::Keystore) -> [u8; 32] {
 }
 
 /// Whether the Worker would refuse the same renewal mint again, so renewal
-/// should wait until the enrollment or the target changes. A 5xx or a 429
-/// describes the Worker at that moment, and a stale-head 409 is repaired by
-/// syncing; any other 4xx, `device_not_enrolled` among them, is about the
-/// credentials themselves. Transport losses are not refusals at all.
+/// should wait until the enrollment or the target changes. A reply that is no
+/// verdict, such as a timeout or a busy server, only describes that moment. If
+/// another computer changed the account, reading its history again repairs the
+/// refusal. Any other 4xx, `device_not_enrolled`
+/// among them, is about the credentials themselves. Transport losses are not
+/// refusals at all.
 fn renewal_mint_refusal_is_final(error: &cloud::CloudError) -> bool {
-    matches!(error, cloud::CloudError::Rejected(status, _)
-        if (400..500).contains(status) && *status != 429)
-        && !error.is_stale_head_mint_refusal()
+    matches!(error, cloud::CloudError::Rejected(400..=499, _)) && !error.is_outage()
 }
 
 fn needs_lease_recovery(store: &engram_store::EngramStore, row: &engram_store::LeaseRow) -> bool {

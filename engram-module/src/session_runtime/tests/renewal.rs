@@ -105,6 +105,7 @@ fn renewal_retries_after_a_server_side_mint_failure_real_worker() {
         (500, *b"renew-mint-500!!"),
         (503, *b"renew-mint-503!!"),
         (429, *b"renew-mint-429!!"),
+        (408, *b"renew-mint-408!!"),
     ] {
         let _kdf = kdf();
         let _serial = SESSION_FIX_TESTS
