@@ -105,7 +105,19 @@ fn retained_entry_floors_list_release_and_refuse_through_the_real_worker() {
         assert_eq!(events().len(), prompt_count);
         assert_no_lifecycle(&proxy);
         assert_eq!(chain().0, original_chain);
-        let released = rpc(&mut consumer, route, 9, RELEASE, selector("floorproof/old", first_rank)).await;
+        // After a backup wipe, the same number can belong to a later backup of
+        // this entry. The person who read the list didn't choose that one.
+        let from_list = |manifest: &Value| {
+            let mut request = selector("floorproof/old", first_rank);
+            request["entries"][0]["manifestId"] = manifest.clone();
+            request
+        };
+        let another = rpc_error(&mut consumer, route, 9, RELEASE, from_list(&json!("ab".repeat(16)))).await;
+        assert_eq!(another["code"], "floor_rank_stale", "{another}");
+        assert_eq!(events().len(), prompt_count);
+        assert_no_lifecycle(&proxy);
+        assert_eq!(chain().0, original_chain);
+        let released = rpc(&mut consumer, route, 10, RELEASE, from_list(&entry["manifestId"])).await;
         assert_eq!(released["result"]["released"], json!([entry]), "{released}");
         assert!(released["result"]["deletionNote"].as_str().unwrap().contains("grace"));
         assert_eq!(events().len(), prompt_count + 1);
@@ -122,19 +134,19 @@ fn retained_entry_floors_list_release_and_refuse_through_the_real_worker() {
         let state = generation_state(first_rank).as_u64().unwrap();
         assert!(state == 2 || state == 3, "retention must retire the released generation, got {state}");
         hook(json!({"operation":"clock_offset","offset_ms":0}));
-        let empty = rpc(&mut consumer, route, 10, LIST, list.clone()).await;
+        let empty = rpc(&mut consumer, route, 11, LIST, list.clone()).await;
         assert_eq!(empty["result"]["entries"], json!([]), "{empty}");
 
         catalog(&["keep"]);
-        let third = rpc(&mut consumer, route, 11, "backup.run", capture).await;
+        let third = rpc(&mut consumer, route, 12, "backup.run", capture).await;
         assert_eq!(third["result"]["published"], true, "{third}");
         proxy.take_requests();
-        let denied = rpc_error(&mut consumer, route, 12, RELEASE, selector("floorproof/next", &second["result"]["generation"])).await;
+        let denied = rpc_error(&mut consumer, route, 13, RELEASE, selector("floorproof/next", &second["result"]["generation"])).await;
         assert_eq!(denied["code"], "operator_declined", "{denied}");
         assert_eq!(events().len(), prompt_count + 2, "refusal asks exactly once");
         assert_no_lifecycle(&proxy);
         assert_eq!(chain().0, wires, "refusal did not append an act");
-        let remaining = rpc(&mut consumer, route, 13, LIST, list).await;
+        let remaining = rpc(&mut consumer, route, 14, LIST, list).await;
         assert_eq!(remaining["result"]["entries"][0]["entryId"], "floorproof/next");
     });
 }

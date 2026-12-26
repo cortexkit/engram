@@ -546,15 +546,18 @@ retired. No operator confirmation or account JWT is needed.
 
 The response is `{entries, sizeNote}`. Each entry has `entryId`, `device`
 (capturing device pseudonym), `deviceStatus` (`thisDevice`, `enrolledDevice`,
-or `removedDevice`), `rank`, `capturedAtMs` (Unix milliseconds), `objectCount`,
+or `removedDevice`), `rank`, `manifestId` (32 hex characters that name that
+backup for good), `capturedAtMs` (Unix milliseconds), `objectCount`,
 and `logicalBytes`. The daemon authenticates the generation's encrypted
 manifest and reads the selected entry: `objectCount` counts distinct objects
 directly referenced by its items (not indirect support), and `logicalBytes`
 is the sum of item lengths before compression. Neither measures stored bytes;
 shared objects may make the space actually freed smaller.
 
-`engram.release_entry_floors {entries:[{device, entryId, rank}]}` releases
-exactly the listed floors. Use the device, entry ID and rank from the list.
+`engram.release_entry_floors {entries:[{device, entryId, rank, manifestId?}]}`
+releases exactly the listed floors. Use the values from the list. A caller should
+send `manifestId`: numbers start over after a backup wipe, so the rank alone can
+mean a later backup of the same entry.
 The selectors must be nonempty and unique by device and entry ID; one act
 allows at most 1,024 selectors. A live entry refuses with
 `floor_entry_live`; a missing, already released or changed floor refuses with

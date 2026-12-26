@@ -58,6 +58,7 @@ pub(crate) struct RetainedEntry {
     pub(crate) device: String,
     pub(crate) device_status: DeviceStatus,
     rank: u64,
+    manifest_id: String,
     captured_at_ms: u64,
     object_count: usize,
     pub(crate) logical_bytes: u64,
@@ -69,6 +70,9 @@ struct SelectEntry {
     device: String,
     entry_id: String,
     rank: u64,
+    /// The backup that the list showed. Numbers start over after a backup wipe,
+    /// so the rank alone can mean a later backup of the same entry.
+    manifest_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -290,6 +294,7 @@ fn describe_floors(
                 device: floor.device.clone(),
                 device_status: floor.device_status,
                 rank: floor.rank,
+                manifest_id: floor.manifest_id.clone(),
                 captured_at_ms: entry.capture_stamp / 1_000,
                 object_count,
                 logical_bytes,
@@ -323,13 +328,15 @@ pub(crate) fn prepare_release(state: &EngramState, params: &Value) -> Result<Rel
         )));
     }
     let mut seen = BTreeSet::new();
+    let is_id = |id: &str| hex_to_16(id).is_some_and(|bytes| hex16(&bytes) == id);
     for entry in &request.entries {
-        if hex_to_16(&entry.device).is_none_or(|id| hex16(&id) != entry.device)
+        if !is_id(&entry.device)
+            || entry.manifest_id.as_deref().is_some_and(|id| !is_id(id))
             || entry.entry_id.is_empty()
             || entry.rank == 0
         {
             return Err(invalid(
-                "each entry needs a lowercase 32-hex device, entryId, and positive rank",
+                "each entry needs a lowercase 32-hex device, entryId, and positive rank; manifestId is optional and 32-hex, too",
             ));
         }
         if !seen.insert((&entry.device, &entry.entry_id)) {
@@ -345,10 +352,13 @@ pub(crate) fn prepare_release(state: &EngramState, params: &Value) -> Result<Rel
         let floor = target
             .entry_floor(&ks.account_id, &entry.device, &hex16(&pseudonym))
             .map_err(|error| floor_refusal(&error).unwrap_or_else(|| cloud_route_error(error)))?;
-        if floor.rank != entry.rank {
+        let same_backup = entry
+            .manifest_id
+            .is_none_or(|manifest| manifest == floor.manifest_id);
+        if floor.rank != entry.rank || !same_backup {
             return Err((
                 "floor_rank_stale".into(),
-                "the captured rank changed; list retained entries again".into(),
+                "the captured backup changed; list retained entries again".into(),
             ));
         }
         floors.push(EntryFloor {
