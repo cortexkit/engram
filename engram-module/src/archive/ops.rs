@@ -1,9 +1,10 @@
 use std::cell::OnceCell;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use engram_core::archive_file::{ArchiveLabel, ArchiveReader, OpenError, Protection};
+use engram_core::durability::directory_barrier;
 use engram_core::wire_hex;
 use engram_store::archives::ArchiveRecord;
 use engram_store::{EngramStore, EngramStoreError};
@@ -240,8 +241,19 @@ pub(crate) fn delete(state: &EngramState, params: &Value) -> Result<Value> {
     let (store, data_dir) = storage(state)?;
     let lock = state.hub_cuts.archive_locks.for_id(id);
     let _guard = lock.lock().unwrap();
-    store.delete_archive_record(id).map_err(delete_error)?;
-    cleanup::unlink(&cleanup::Paths::new(&data_dir, id).published).map_err(internal)?;
+    let paths = cleanup::Paths::new(&data_dir, id);
+    let remove_file = || match fs::remove_file(&paths.published) {
+        // An earlier deletion got this far, or somebody removed the file.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        // After a power failure the file must not be back without its record. Only the
+        // kind of the error goes on: its text names the folder, and with it the name of
+        // the person's account, and would end up in the reply.
+        Ok(()) => directory_barrier(&paths.folder).map_err(|error| io::Error::from(error.kind())),
+        refused => refused,
+    };
+    store
+        .delete_archive_record(id, remove_file)
+        .map_err(delete_error)?;
     Ok(json!({}))
 }
 

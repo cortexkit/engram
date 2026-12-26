@@ -678,9 +678,18 @@ impl EngramStore {
         })?)
     }
 
-    /// Delete an unreferenced record. The caller holds the archive ID lock
-    /// until it unlinks the file so a later publication can't lose its file.
-    pub fn delete_archive_record(&self, id: [u8; 16]) -> Result<(), EngramStoreError> {
+    /// Delete an unreferenced record together with its file. `remove_file` runs
+    /// inside the write transaction, after all checks: if it fails, the record
+    /// stays and the call can be repeated. If the program ends before the commit,
+    /// a record without a file is left, which can be deleted in the same way. A
+    /// file without a record would be listed as a new one after the next start.
+    /// The caller holds the archive ID lock, so no publication can put a new file
+    /// under this name meanwhile.
+    pub fn delete_archive_record(
+        &self,
+        id: [u8; 16],
+        remove_file: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let writing_cut = archive_writing_cut(conn, id)?
                 .ok_or_else(|| store_conflict("archive_not_found"))?;
@@ -707,7 +716,7 @@ impl EngramStore {
                 "DELETE FROM session_archive_records WHERE archive_id=?1",
                 params![id],
             )?;
-            Ok(())
+            remove_file().map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
         })
     }
 

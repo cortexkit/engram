@@ -558,6 +558,37 @@ async fn delete_checks_every_live_restore_cut_and_does_not_remove_its_link() {
     assert!(matches!(error, EngramStoreError::Conflict(e) if e.reason == "archive_not_found"));
 }
 
+/// Windows refuses to delete a file that another program has open. A folder in its
+/// place is refused by every system.
+#[tokio::test]
+async fn an_archive_whose_file_cannot_be_deleted_stays_and_can_be_deleted_later() {
+    let (dir, state) = fixture();
+    let bytes = password_archive(ARCHIVE, 1, b"");
+    let path = seed_import(&dir, ARCHIVE, 1, "password", false, &bytes);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    bind(&state, desktop_management_bind_frame()).await;
+    let params = json!({"archiveId": hex16(&ARCHIVE)});
+    refusal(&state, "archive.delete", params.clone(), "internal_error").await;
+    let store = state.store.as_ref().unwrap();
+    assert!(store.archive_record(ARCHIVE).unwrap().is_some());
+
+    // As after a crash between the two steps: the file is gone, its record isn't.
+    fs::remove_dir(&path).unwrap();
+    let listed = result(&state, "archive.list", json!({})).await;
+    assert_eq!(listed["archives"][0]["reason"], "damaged");
+    refusal(
+        &state,
+        "archive.read",
+        read_request(ARCHIVE, 0, 1),
+        "archive_not_found",
+    )
+    .await;
+    assert_eq!(result(&state, "archive.delete", params).await, json!({}));
+    let listed = result(&state, "archive.list", json!({})).await;
+    assert_eq!(listed["archives"], json!([]));
+}
+
 #[tokio::test]
 async fn archive_operations_require_the_desktop_stamp() {
     use crate::archive::import;

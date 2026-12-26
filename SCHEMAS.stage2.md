@@ -1672,6 +1672,12 @@ mismatches list as `damaged`. Listing checks the header and, for an unlocked
 row, its manifest; it does not verify stream frames. `spent` marks a prior
 restore acceptance, not a prohibition on restoring again.
 
+`archive.delete` removes the file and then its row. If the file can't be removed,
+for example because another program on Windows has it open, the call fails, the row
+stays and the call can be repeated. If the program ends between the two steps, the
+row stays without a file: it lists as `damaged`, a read refuses
+`archive_not_found`, and another `archive.delete` removes it.
+
 Offsets and lengths count raw bytes; `bytes` is lowercase hex. A read returns
 at most 1 MiB per call, clamps at the file end and returns empty `bytes` for
 `offset == totalSize`. An offset past the end or a length above the cap is
