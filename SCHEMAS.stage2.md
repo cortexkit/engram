@@ -991,7 +991,8 @@ cloud access is unavailable and a local copy covers the selected generation.
 refusal is not a reason to fall back. `export_incomplete` means the output
 directory was retained for inspection but is not a complete export. Its message
 names the objects that are missing or invalid. If the cloud doesn't answer at all
-for about a minute, the export stops asking it, copies what is on this computer,
+for about a minute, or for a few minutes if each request has to run into its
+timeout, the export stops asking it, copies what is on this computer,
 and gives only the number of the objects it left out for that.
 
 ## Backup app (`engram-backup-app-v5`)

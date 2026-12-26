@@ -104,10 +104,11 @@ fn a_run_stops_asking_a_cloud_that_does_not_answer() {
     let target = target.with_read_run(ReadRun::bounded_by(limit));
     with_cached_worker_token(&target);
     let read = |object| target.get_object(&[object; 16], ObjectReadCaller::Export);
-    // The answer to the last attempt stays the reason.
+    // The first read has all its attempts, and the answer to the last one stays the
+    // reason.
     assert!(matches!(read(1), Err(CloudError::Rejected(502, _))));
     let asked = target.object_read_metrics().json()["export"]["getAttempts"].clone();
-    assert!(asked.as_u64().unwrap() < u64::from(TRANSPORT_ATTEMPTS));
+    assert_eq!(asked, u64::from(TRANSPORT_ATTEMPTS));
     for object in 2..100 {
         assert!(matches!(read(object), Err(CloudError::NotAsked)));
     }

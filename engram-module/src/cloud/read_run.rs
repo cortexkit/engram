@@ -7,14 +7,20 @@
 //! that time, and the run would block restores and backups for hours, only to
 //! fail in the end.
 
+use super::TRANSPORT_ATTEMPTS;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// How long all reads of a run together may go without any answer from the cloud
-/// before the run stops asking. Several reads have used up all their attempts by
-/// then.
+/// before the run stops asking. Where connections fail at once, several reads have
+/// used up all their attempts by then.
 const SILENCE_LIMIT: Duration = Duration::from_secs(60);
+
+/// The most that one failed attempt adds to the silence. A connection that vanished
+/// while the computer slept fails only at the timeout of its request, or after an
+/// hour of sleep. That is one bad connection, and the next attempt opens a new one.
+const ATTEMPT_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(crate) struct ReadRun {
@@ -27,6 +33,9 @@ pub(crate) struct ReadRun {
 #[derive(Default)]
 struct Silence {
     lasted: Duration,
+    /// The failed attempts since the last answer. The run ends only after as many as
+    /// one read has, however long each of them took.
+    attempts: u32,
     counted_until: Option<Instant>,
     too_long: bool,
 }
@@ -63,20 +72,23 @@ impl ReadRun {
     pub(super) fn answered(&self, at: Instant) {
         let mut silence = self.silence();
         silence.lasted = Duration::ZERO;
+        silence.attempts = 0;
         silence.counted_until = Some(at);
     }
 
-    /// A read got no answer between `from` and `until`.
+    /// An attempt of a read got no answer between `from` and `until`.
     pub(super) fn unanswered(&self, from: Instant, until: Instant) {
         let mut silence = self.silence();
         let from = silence
             .counted_until
             .map_or(from, |counted| counted.max(from));
-        silence.lasted += until.saturating_duration_since(from);
+        silence.lasted += until.saturating_duration_since(from).min(ATTEMPT_LIMIT);
+        silence.attempts += 1;
         silence.counted_until = Some(from.max(until));
-        if self
-            .limit
-            .is_some_and(|limit| silence.lasted >= limit && !silence.too_long)
+        if silence.attempts >= TRANSPORT_ATTEMPTS
+            && self
+                .limit
+                .is_some_and(|limit| silence.lasted >= limit && !silence.too_long)
         {
             silence.too_long = true;
             tracing::warn!(
@@ -99,15 +111,19 @@ fn only_a_silence_without_any_answer_ends_a_run() {
     let start = Instant::now();
     let at = |seconds| start + Duration::from_secs(seconds);
 
-    // Eight reads that wait side by side for 50 seconds are 50 seconds of silence.
+    // Eight reads that wait side by side for 59 seconds are 59 seconds of silence.
     let run = ReadRun::bounded_by(Duration::from_secs(60));
-    for _ in 0..8 {
-        run.unanswered(at(0), at(50));
+    for second in 0..59 {
+        for _ in 0..8 {
+            run.unanswered(at(second), at(second + 1));
+        }
     }
     assert!(!run.is_over());
     // One of them gets an answer, so the count starts again.
-    run.answered(at(50));
-    run.unanswered(at(20), at(109));
+    run.answered(at(59));
+    for second in 59..118 {
+        run.unanswered(at(second - 1), at(second + 1));
+    }
     assert!(!run.is_over(), "59 seconds since the answer");
     // Work on this computer between two reads is no silence.
     run.unanswered(at(1000), at(1000));
@@ -123,5 +139,29 @@ fn only_a_silence_without_any_answer_ends_a_run() {
     run.unanswered(at(0), at(10_000));
     assert!(!run.is_over(), "a run without a limit");
     stop.cancel();
+    assert!(run.is_over());
+}
+
+#[cfg(test)]
+#[test]
+fn connections_that_vanished_do_not_end_a_run_at_once() {
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let run = ReadRun::bounded();
+
+    // The computer slept for an hour while eight reads were under way.
+    run.answered(at(0));
+    for _ in 0..8 {
+        run.unanswered(at(0), at(3600));
+    }
+    assert!(!run.is_over());
+    run.answered(at(3601));
+
+    // From now on every request runs into its timeout, one after the other.
+    for attempt in 0..TRANSPORT_ATTEMPTS {
+        assert!(!run.is_over(), "after {attempt} attempts");
+        let from = 3601 + 120 * u64::from(attempt);
+        run.unanswered(at(from), at(from + 120));
+    }
     assert!(run.is_over());
 }
