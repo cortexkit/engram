@@ -6,6 +6,7 @@ pub(crate) mod journal;
 #[cfg(any(unix, windows))]
 pub(crate) mod private_target;
 pub(crate) mod recovery;
+pub(crate) mod repeated_reads;
 mod selection;
 pub(crate) mod source;
 pub(crate) use job_plan::validate_job_params;
@@ -649,7 +650,7 @@ impl EngramState {
         if let Some(job) = job {
             job.restore_boundary()?;
         }
-        let source = StagingSource {
+        let mut source = StagingSource {
             staging_dir,
             staging_root: kf.data_dir().join("staging").into(),
             cloud: cloud.clone(),
@@ -661,6 +662,7 @@ impl EngramState {
                 std::collections::BTreeSet::new(),
             )),
             job_reads: job.map(|job| Arc::new(job_plan::JobReads::new(Arc::clone(job)))),
+            repeated: None,
         };
         let (authenticated, manifest_wire_len) = source.read_manifest_root(
             manifest_object_id,
@@ -869,6 +871,12 @@ impl EngramState {
                     })
             })
             .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
+        // The files of one pack are restored one after the other, so only
+        // chunks that several files share come up again.
+        source.repeated = repeated_reads::RepeatedReads::of(
+            repeated_reads::object_requests(entries.iter().flat_map(|entry| &entry.items))
+                .filter(|(_, kind)| *kind == engram_core::envelope::ObjectType::Chunk),
+        );
         let run = engram_core::restore::RestoreRun {
             scratch_dirs: scratch_dirs.clone(),
             targets: targets.clone(),

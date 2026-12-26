@@ -4,6 +4,7 @@ use crate::cloud::{CloudError, CloudRestorePin, CloudTarget};
 use crate::enrollment::device_name;
 use crate::generation_deletions::ReadChain;
 use crate::keystore::Keystore;
+use crate::restore_runtime::repeated_reads::{object_requests, RepeatedReads};
 use crate::restore_runtime::{manifest_entries_refusal, StagingSource, CLOUD_OBJECT_READS};
 use crate::{hex16, hex_bytes, hex_to_32, pieced_keys_from_keystore, store_error, EngramState};
 use engram_core::commit::{self, Entry, PieceLoadOptions, Selection};
@@ -166,6 +167,7 @@ pub(super) fn load(
             keystore: Arc::clone(&ks),
             missing_cloud_objects: Default::default(),
             job_reads: None,
+            repeated: None,
         };
         let (root, _) = source.read_manifest_root(
             row.manifest_id,
@@ -206,6 +208,11 @@ pub(super) fn load(
             },
         )
         .map_err(manifest_entries_refusal)?;
+        if bring {
+            source.repeated = RepeatedReads::of(object_requests(
+                loaded.entries.iter().flat_map(|entry| &entry.items),
+            ));
+        }
         let metadata = cloud
             .get_roster(&ks.account_id)
             .ok()

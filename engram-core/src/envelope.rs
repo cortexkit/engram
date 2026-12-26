@@ -39,7 +39,7 @@ impl Role {
 
 /// Object types (a header field). Closed set for fmt = 1;
 /// unknown values fail closed at decode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ObjectType {
     Chunk = 0,

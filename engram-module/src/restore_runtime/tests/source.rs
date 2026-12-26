@@ -43,6 +43,7 @@ fn staging_source_refuses_an_object_epoch_missing_from_the_keyring() {
     };
     let source = StagingSource {
         job_reads: None,
+        repeated: None,
         staging_dir: path.clone(),
         staging_root: path.clone().into(),
         cloud: None,
@@ -136,5 +137,64 @@ fn one_manifest_verifier_serves_a_whole_sweep() {
         1,
         "the chain is fetched and indexed once per sweep"
     );
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// The second read finds the staged file gone, so only kept contents can answer
+/// it. An object that the run doesn't come back to isn't kept.
+#[test]
+fn staging_source_keeps_only_the_contents_it_needs_again() {
+    let _kdf_slot = crate::test_support::kdf();
+    use engram_core::{
+        commit::ObjRef,
+        envelope::{seal, Encoding, ObjectContext, ObjectType},
+        restore::ChunkSource,
+    };
+
+    let (path, state, _, _) = backup_test_fixture();
+    let keystore = state.enrollment().unwrap();
+    let (key_epoch, key) = keystore.bmks[0];
+    let staging_dir = path.join("staging").join("repeated");
+    std::fs::create_dir_all(&staging_dir).unwrap();
+    let objects = [0xA1, 0xA2].map(|id| {
+        let context = ObjectContext {
+            account_id: keystore.account_id,
+            keyset_id: keystore.keyset_id,
+            object_id: [id; 16],
+            object_type: ObjectType::Chunk,
+            key_epoch,
+            encoding: Encoding::Zstd,
+        };
+        let wire = seal(&key, &context, &[id; 24], &[id; 9]).unwrap();
+        std::fs::write(staging_dir.join(hex16(&[id; 16])), &wire).unwrap();
+        ObjRef {
+            object_id: [id; 16],
+            digest: *blake3::hash(&[id; 9]).as_bytes(),
+            encoding_id: Encoding::Zstd as u8,
+            key_epoch,
+            raw_len: 9,
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(&wire).as_bytes(),
+        }
+    });
+    let [twice, once] = &objects;
+    let requests = [twice, once, twice].map(|object| (object, ObjectType::Chunk));
+    let source = StagingSource {
+        job_reads: None,
+        repeated: restore_runtime::repeated_reads::RepeatedReads::of(requests.into_iter()),
+        staging_dir: staging_dir.clone(),
+        staging_root: path.join("staging").into(),
+        cloud: None,
+        cloud_holds_objects: false,
+        restore_pin: None,
+        keystore: Arc::new(keystore),
+        missing_cloud_objects: Default::default(),
+    };
+    for object in &objects {
+        source.fetch(object, ObjectType::Chunk).unwrap();
+        std::fs::remove_file(staging_dir.join(hex16(&object.object_id))).unwrap();
+    }
+    assert_eq!(source.fetch(twice, ObjectType::Chunk).unwrap(), [0xA1; 9]);
+    assert!(source.fetch(once, ObjectType::Chunk).is_err());
     let _ = std::fs::remove_dir_all(path);
 }

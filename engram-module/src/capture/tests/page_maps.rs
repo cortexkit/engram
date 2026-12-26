@@ -727,6 +727,7 @@ fn pagedb_age_repack_expires_dead_versions_and_restores_exactly() {
     std::fs::remove_file(staging_dir_of(&state, &a_row).join(hex16(&a_slab))).unwrap();
     let source = StagingSource {
         job_reads: None,
+        repeated: None,
         staging_dir: staging_dir_of(&state, &b_row),
         staging_root: state
             .keystore

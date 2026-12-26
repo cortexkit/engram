@@ -86,6 +86,9 @@ pub(crate) struct StagingSource {
     pub(crate) keystore: Arc<keystore::Keystore>,
     pub(crate) missing_cloud_objects: Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>>,
     pub(crate) job_reads: Option<Arc<super::job_plan::JobReads>>,
+    /// Set once the run knows which files it reads, if it needs some objects
+    /// more than once.
+    pub(crate) repeated: Option<Arc<super::repeated_reads::RepeatedReads>>,
 }
 
 /// The staging root and, listed once on first use, the generation
@@ -324,7 +327,7 @@ impl StagingSource {
         }
     }
 
-    fn find_staged(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, ObjectReadError> {
+    fn ensure_pinned(&self, object_id: &[u8; 16]) -> Result<(), ObjectReadError> {
         if let Some(pin) = &self.restore_pin {
             // The pin is held cloud-side, so a failed renewal is a cloud read
             // failure even when the object itself is staged locally.
@@ -334,6 +337,11 @@ impl StagingSource {
                 detail: format!("restore pin renewal failed: {error:?}"),
             })?;
         }
+        Ok(())
+    }
+
+    fn find_staged(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, ObjectReadError> {
+        self.ensure_pinned(object_id)?;
         self.staging_root
             .read_optional(Some(&self.staging_dir), &hex16(object_id))
             .map_err(|detail| ObjectReadError {
@@ -491,11 +499,22 @@ pub(crate) fn echo_restore_paths(
 
 impl engram_core::restore::ChunkSource for StagingSource {
     fn fetch(&self, object: &ObjRef, object_type: ObjectType) -> Result<Vec<u8>, RestoreError> {
-        if let Some(reads) = &self.job_reads {
-            return reads.fetch(self, object, object_type);
-        }
-        let wire = self.find(&object.object_id);
-        self.open_fetched(object, object_type, wire)
+        let read = || {
+            if let Some(reads) = &self.job_reads {
+                return reads.fetch(self, object, object_type);
+            }
+            let wire = self.find(&object.object_id);
+            self.open_fetched(object, object_type, wire)
+        };
+        let Some(repeated) = &self.repeated else {
+            return read();
+        };
+        let may_reuse = || {
+            self.job_boundary(&object.object_id)
+                .and_then(|()| self.ensure_pinned(&object.object_id))
+                .map_err(RestoreError::ObjectReadUnavailable)
+        };
+        repeated.fetch(object, object_type, may_reuse, read)
     }
 
     fn read_ahead_width(&self) -> usize {

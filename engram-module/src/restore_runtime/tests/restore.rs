@@ -422,6 +422,7 @@ fn mixed_epoch_deduplicated_generation_restores_and_verifies_after_rotation() {
 
     let source = StagingSource {
         job_reads: None,
+        repeated: None,
         staging_dir: current,
         staging_root: staging_root.into(),
         cloud: None,

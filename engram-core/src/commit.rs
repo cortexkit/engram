@@ -40,7 +40,7 @@ pub struct CommitRef {
 }
 
 /// Chunk/slab object reference.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ObjRef {
     pub object_id: [u8; 16],
     pub digest: [u8; 32],
