@@ -889,7 +889,9 @@ Reruns without `fresh` resume the saved act, even after cloud
 completion; a fully completed rerun returns the saved result and does nothing
 destructive. An act whose place in the history another record took can no longer
 land: a rerun replaces it with a wipe that is in the history at or after that
-place, or else with the same wipe signed for the current head. Only
+place, or else with the same wipe signed for the current head. After a deletion
+for lack of credit, which leaves no record in the history, a rerun sends no act:
+its approval may be older than the backups made since. Only
 `fresh:true`, with operator confirmation, requests another wipe, and it refuses
 while the saved operation can still be resumed. Cloud readiness
 alone is not evidence of a new request. See

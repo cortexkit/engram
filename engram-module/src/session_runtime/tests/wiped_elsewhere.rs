@@ -789,3 +789,109 @@ fn a_first_backup_during_a_wipe_is_refused_in_plain_words_real_worker() {
     );
     this.close();
 }
+
+/// A deletion for lack of credit leaves no record in the signed history, so an
+/// act that was signed before it still has its place there. What the cloud has
+/// by now is newer than the person's answer, so it may only go after a new one.
+#[test]
+fn an_unsent_wipe_is_not_sent_after_a_deletion_for_lack_of_credit_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    for (marker, waits_on_the_uploading_computer, history_went_on) in [
+        (0xbc, false, false),
+        // Older versions also uploaded while a wipe was unfinished, so the
+        // computer with the unsent wipe can itself have a newer backup.
+        (0xbd, true, false),
+        (0xbe, false, true),
+    ] {
+        let bindings = engram_worker_harness::HarnessBindings {
+            credit: true,
+            ..Default::default()
+        };
+        let Some(mut this) =
+            fleet_worker_fixture_with_bindings([marker; 16], bindings).map(Computers::on)
+        else {
+            return;
+        };
+        let account = this.state.enrollment().unwrap().account_id;
+        // As the cloud notes a finished deletion, after credit was added again.
+        this.worker
+            .with_worker_stopped(|persist| {
+                let (db, _) = engram_worker_harness::open_account_do(persist, account)?;
+                db.execute_batch(
+                    r#"CREATE TABLE IF NOT EXISTS v3_credit (id INTEGER PRIMARY KEY CHECK(id=1),
+                        body TEXT NOT NULL, last_read_ms INTEGER, deleted_since_ms INTEGER,
+                        deleted_at_ms INTEGER);
+                    INSERT OR REPLACE INTO v3_credit VALUES(1,
+                        '{"mode":"prepaid","state":"ok","since_ms":null,"delete_after_ms":null,"version":9}',
+                        NULL, 1000, 2000);"#,
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        this.back_up();
+
+        let waiting = if waits_on_the_uploading_computer {
+            &*this.state
+        } else {
+            &this.other
+        };
+        let store = waiting.store.as_ref().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&waiting.enrollment().unwrap().device_seed);
+        let unsent = this.target.prepare_backup_wipe(account, &key).unwrap();
+        store.prepare_backup_wipe(account, &unsent, false).unwrap();
+        if history_went_on {
+            let mut params = this.params.clone();
+            params["keepGenerations"] = json!(5);
+            this.state.retention_set(&params).unwrap();
+        }
+
+        let proxy = RecordingProxy::start(this.worker.base_url()).unwrap();
+        let ask = |fresh: bool| {
+            let mut params = this.params.clone();
+            params["workerUrl"] = json!(proxy.url());
+            params["fresh"] = json!(fresh);
+            dispatch_management_op(waiting, BACKUP_WIPE_OP, &params)
+        };
+        let sent = || {
+            proxy
+                .take_requests()
+                .iter()
+                .filter(|request| request.method == "POST" && request.path.ends_with("/lifecycle"))
+                .count()
+        };
+        assert_eq!(ask(false).unwrap_err().0, "backup_wipe_fresh_required");
+        assert_eq!(sent(), 0, "nothing may be deleted without a new answer");
+        let saved = store.backup_wipe_journal().unwrap().unwrap();
+        assert_eq!(
+            saved.record_wire, unsent,
+            "a newly signed act would be sent by an older version"
+        );
+        let ks = this.state.enrollment().unwrap();
+        this.target.ensure_worker_token(&ks).unwrap();
+        let backup = this.store().newest_published_generation().unwrap().unwrap();
+        assert_eq!(
+            this.target
+                .read_publish_head(&account, &ks.device_pseudonym)
+                .unwrap(),
+            (Some(backup.manifest_object_id), Some(backup.commit_hash))
+        );
+
+        // The new answer covers the new backup too.
+        let started = ask(true).unwrap();
+        assert_eq!(started["status"], "draining", "{started}");
+        assert_eq!(sent(), 1);
+        this.reopen_cloud(started["readyAtMs"].as_u64().unwrap());
+        // That wipe has run, so finishing it needs no further answer, although
+        // this computer still hasn't noted the deletion.
+        let finished = ask(false).unwrap();
+        assert_eq!(finished["complete"], true, "{finished}");
+        assert_eq!(sent(), 0);
+        let left = this
+            .worker
+            .account_rows(account, "SELECT COUNT(*) FROM v3_generations")
+            .unwrap();
+        assert_eq!(left[0][0].as_deref(), Some("0"));
+        this.close();
+    }
+}
