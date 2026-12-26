@@ -72,9 +72,14 @@ join intent is removed instead.
 Calls without `fresh` resume
 that same act, including local clearing and control-chain synchronization;
 after completion they return its recorded result without another cloud wipe.
+As long as this computer doesn't know that the cloud has taken the act in, such
+a call asks the person again before it does anything, because the other computers
+may have backed up since. The question says that the wipe takes the backups and
+conversation copies of all computers up to now. After a no (`operator_declined`)
+nothing has changed: the wipe is still recorded, and this computer's uploads go on
+waiting for it. Once the cloud has taken the act in, later calls ask nothing.
 If another record took the act's place in the account's history before it
-landed, a resume signs the same wipe for the new end of the history, without
-asking again. If that history already has another wipe at or after this place,
+landed, a resume signs the same wipe for the new end of the history. If that history already has another wipe at or after this place,
 the resume joins it instead. A deletion for lack of credit since then counts as
 the recorded wipe, too: the resume sends no act, completes the record and keeps
 what was backed up after that deletion. Only `fresh:true` can wipe that. If a
@@ -138,11 +143,11 @@ a local diagnostic such as `unsupported_control_frame` for an older daemon).
 If the daemon supplies a reason, it is reported separately as `detail.reason`.
 Every failure refuses the operation. Approval authorizes only that one
 in-flight operation: legacy recovery-code redisplays and idempotent sets ask again,
-and no approval is cached. One operation asks once: a call without `fresh`
-that resumes this device's recorded, unfinished `engram.backup_wipe`, and an
-`engram.purge` call that resumes this device's recorded purge, ask nothing,
-because the person already approved that exact recorded act and the resume
-sends no new one. A fresh operation asks again. A question holds at most
+and no approval is cached. A call without `fresh` that goes on with an
+`engram.backup_wipe` that the cloud has taken in, and an `engram.purge` call that
+resumes this device's recorded purge, ask nothing, because they send no
+new act. A wipe that may not have reached the cloud asks again, and so does a
+fresh operation. A question holds at most
 200 characters. A long folder path or name loses its middle, shown as `...`,
 and a long list of restored parts becomes a complete count. Anything else that
 is too long is refused with `invalid_request`, never cut off. Values from the

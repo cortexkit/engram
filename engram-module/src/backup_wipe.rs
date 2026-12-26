@@ -177,12 +177,16 @@ pub(crate) fn handle(
 
     if journal.phase == "prepared" {
         let mut signed_again = false;
+        let mut accepted = false;
         while matches!(
             cloud_wipe(&target, ks.account_id)?,
             CloudWipe::Answering { .. }
         ) {
             match act_place(&target, &journal)? {
-                ActPlace::Landed => break,
+                ActPlace::Landed => {
+                    accepted = true;
+                    break;
+                }
                 ActPlace::Taken => {}
                 ActPlace::Free => {
                     if resumed {
@@ -197,6 +201,7 @@ pub(crate) fn handle(
                     let Err(error) =
                         target.post_signed_lifecycle_act(&ks.account_id, &journal.record_wire)
                     else {
+                        accepted = true;
                         break;
                     };
                     // A lost reply can hide an act that landed and started the wipe.
@@ -206,7 +211,10 @@ pub(crate) fn handle(
                         break;
                     }
                     match act_place(&target, &journal)? {
-                        ActPlace::Landed => break,
+                        ActPlace::Landed => {
+                            accepted = true;
+                            break;
+                        }
                         ActPlace::Taken => {}
                         ActPlace::Free => return Err(cloud_route_error(error)),
                     }
@@ -240,6 +248,18 @@ pub(crate) fn handle(
                 .map_err(store_error)?;
             journal.record_wire = wire;
             signed_again = true;
+        }
+        // From here on nothing more is sent, so a later call can go on without
+        // asking the person again. The running wipe can also be another one, and
+        // the history says whose it is. If it can't be read now, the act stays
+        // unconfirmed, and the next call asks.
+        if accepted || matches!(act_place(&target, &journal), Ok(ActPlace::Landed)) {
+            store
+                .await_accepted_backup_wipe(&journal)
+                .map_err(store_error)?;
+            journal.phase = "joining".into();
+            journal.record_wire.clear();
+            journal.credit_noted = false;
         }
     }
 

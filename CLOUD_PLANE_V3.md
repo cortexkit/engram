@@ -885,6 +885,10 @@ wipe from readiness. Its durable phases record cloud completion, local SQL
 clearing (atomically with that clearing), and the final result after staging
 cleanup and control-chain synchronization. While the op runs, its shared run
 guard excludes concurrent capture, publish and restore work on this device.
+Once the cloud has taken the act in, the journal moves from `prepared` to
+`joining`, the state of a computer that waits for a wipe it didn't send. A rerun
+in `prepared` asks the person again, because it may still send the act and delete
+what other computers have backed up since. Later phases ask nothing.
 Reruns without `fresh` resume the saved act, even after cloud
 completion; a fully completed rerun returns the saved result and does nothing
 destructive. An act whose place in the history another record took can no longer

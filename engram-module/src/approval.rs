@@ -654,12 +654,13 @@ pub(crate) fn prepare(
 }
 
 /// Whether `method` with `params` only resumes an operation this device has
-/// already recorded for its current account: a backup wipe journal that is
-/// not complete (without `fresh`), or a purge intent awaiting its sweep. The
-/// person approved that act when the operation started, so it is not asked again.
-/// A resumed wipe is sent only if it can't have run and no other wipe has
-/// completed since, so it removes nothing that the person hasn't agreed to lose.
-/// A fresh operation is asked about.
+/// already recorded for its current account: a wipe that the cloud has taken in
+/// (without `fresh`), or a purge intent awaiting its sweep. What is left of these
+/// deletes nothing in the cloud that the person hasn't agreed to lose.
+///
+/// A wipe that is only `prepared` may never have reached the cloud. The other
+/// computers went on backing up meanwhile, maybe for weeks, and sending it now
+/// would delete that, too. So the person is asked again, as for a fresh operation.
 fn resumes_recorded_operation(
     state: &EngramState,
     method: &str,
@@ -681,7 +682,8 @@ fn resumes_recorded_operation(
                     .backup_wipe_journal()
                     .map_err(store_error)?
                     .is_some_and(|journal| {
-                        journal.account_id == current.account_id && journal.phase != "complete"
+                        journal.account_id == current.account_id
+                            && !matches!(journal.phase.as_str(), "prepared" | "complete")
                     })
         }
         PURGE_OP => store
@@ -758,14 +760,12 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
         }
         BACKUP_WIPE_OP => {
             let fresh = optional_bool(params, "fresh")?;
-            let action = if fresh {
-                "start a new wipe of"
-            } else {
-                "resume or start a wipe of"
-            };
-            // Uploads resume by themselves afterwards. The question has no room
-            // for that, because it has to name what is lost for good.
-            format!("{action} cloud backups and conversation copies; keep the account, enrolled devices, Fonso records and memory streams; long conversations can't be moved or archived afterwards")
+            let action = if fresh { "start a new wipe of" } else { "wipe" };
+            // An unfinished wipe can be weeks old when it is asked about again,
+            // so the question says up to when and whose backups it takes. Uploads
+            // resume by themselves afterwards. There is no room for that, because
+            // the question has to name what is lost for good.
+            format!("{action} all backups and conversation copies of all computers up to now; account, computers, Fonso records and memory streams stay; long conversations can't be moved or archived afterwards")
         }
         UNENROLL_OP => {
             phrase(params, "confirmPhrase", "delete my local engram enrollment")?;
@@ -1546,11 +1546,8 @@ mod tests {
             "operator summaries must fit the daemon's prompt: {effect}"
         );
         for named in [
-            "cloud backups and conversation copies",
-            "keep the account",
-            "enrolled devices",
-            "Fonso records",
-            "memory streams",
+            "all backups and conversation copies of all computers up to now",
+            "account, computers, Fonso records and memory streams stay",
             "long conversations can't be moved or archived afterwards",
         ] {
             assert!(effect.contains(named), "{named}: {effect}");
@@ -1565,6 +1562,39 @@ mod tests {
             .unwrap()
             .contains("start a new wipe"));
         assert!(describe(&state, BACKUP_WIPE_OP, &json!({"fresh":"true"})).is_err());
+    }
+
+    #[test]
+    fn a_wipe_that_may_not_have_reached_the_cloud_asks_again_before_it_is_sent() {
+        use crate::test_support::{ceremony_test_state, enroll_local_only, kdf};
+        let _slot = kdf();
+        let (path, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        crate::test_support::mark_cloud_enrollment(&state);
+        let account = state.enrollment().unwrap().account_id;
+        let store = state.store.as_ref().unwrap();
+        let params = json!({"workerUrl": "http://127.0.0.1:9"});
+        let question = || prepare(&state, BACKUP_WIPE_OP, &params).unwrap();
+        let journal = || store.backup_wipe_journal().unwrap().unwrap();
+
+        store.prepare_backup_wipe(account, b"act", false).unwrap();
+        let asked = question().expect("other computers may have backed up since");
+        assert!(asked.contains("of all computers up to now"), "{asked}");
+        // The cloud has taken it in, so going on deletes nothing more there.
+        store.await_accepted_backup_wipe(&journal()).unwrap();
+        assert_eq!(journal().phase, "joining");
+        assert_eq!(question(), None);
+        store.bind_joined_backup_wipe(account, b"act").unwrap();
+        for phase in ["cloud_complete", "local_cleared"] {
+            assert_eq!(journal().phase, phase);
+            assert_eq!(question(), None, "{phase}");
+            let done = (phase == "local_cleared").then_some("{}");
+            store.advance_backup_wipe(&journal(), done).unwrap();
+        }
+        assert_eq!(journal().phase, "complete");
+        assert!(question().is_some());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
