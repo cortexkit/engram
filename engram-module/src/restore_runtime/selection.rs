@@ -374,7 +374,7 @@ mod tests {
             selected("m/docs/index/page", Some("m/docs")),
             file("m/docs", "index/page")
         );
-        // Without the entry, older callers get what they always got.
+        // Without `entry`, the longest matching entry ID is selected.
         assert_eq!(selected("m/docs/index", None), whole("m/docs/index"));
         assert_eq!(
             selected("m/docs/index/page", None),
