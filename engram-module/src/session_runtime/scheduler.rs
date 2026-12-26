@@ -2303,11 +2303,14 @@ fn writer_ready(store: &engram_store::EngramStore, id: [u8; 16], now: u64) -> Op
     let pending = store.session_wal_watermark(id).unwrap_or(0) > journal.confirmed_last_seq;
     let recovering = store.pending_writer_fold_plan(id).ok().flatten().is_some()
         || store.session_cas_intent_v3(id).ok().flatten().is_some();
+    // A takeover can set a compaction cursor to finish cleanup below a signed
+    // floor. It needs a writer pass even with no new records or local discard.
     if journal.writer_retry.is_none()
         && !recovering
         && !journal.replan_pending
         && !store.session_discard_upload_pending(id).unwrap_or(false)
         && !session_flush_due(&journal, pending, now)
+        && store.compaction_cursor(id).ok().flatten().is_none()
     {
         return None;
     }
