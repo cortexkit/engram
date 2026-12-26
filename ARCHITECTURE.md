@@ -918,7 +918,8 @@ route and no implemented server reconstruction from R2 mirrors. See
   An older program that runs in between does delete it, and entries to carry
   forward then come from the cloud. If account and device are the enrolled ones and the
   ledger's newest published number is lower, one transaction retires the waiting
-  generations up to that number and inserts the row as published. If this very
+  generations up to that number and inserts the row as published. A waiting full
+  generation with a lower number stays if the published one is partial. If this very
   generation waits, it stays, and the next publication finds it in the cloud. No
   comparison with the cloud changes. Everything that clears the ledger on purpose
   deletes the file first: a backup wipe from any device, a deletion for lack of

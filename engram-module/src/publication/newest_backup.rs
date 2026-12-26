@@ -135,7 +135,7 @@ impl EngramState {
     pub(crate) fn adopt_newest_backup(&self) {
         match self.try_adopt_newest_backup() {
             Ok(None) => {}
-            Ok(Some(generation)) => {
+            Ok(Some((generation, deleted))) => {
                 // As long as the database didn't know this backup, a run may have
                 // stopped at it as if another computer had made it. If there really
                 // is another computer, the next backup finds that out again.
@@ -145,6 +145,13 @@ impl EngramState {
                     "the local database was older than this computer's newest uploaded backup; \
                     going on from that backup"
                 );
+                if deleted > 0 {
+                    tracing::info!(
+                        n_generations = deleted,
+                        "deleted waiting backups that can no longer be uploaded, because a newer \
+                        one already is"
+                    );
+                }
             }
             Err(detail) => tracing::warn!(
                 detail = %detail,
@@ -154,7 +161,8 @@ impl EngramState {
         }
     }
 
-    fn try_adopt_newest_backup(&self) -> Result<Option<u64>, String> {
+    /// The number of the backup that was added, and how many waiting ones went.
+    fn try_adopt_newest_backup(&self) -> Result<Option<(u64, usize)>, String> {
         let (Some(store), Some(kf)) = (self.store.as_ref(), self.keystore.as_ref()) else {
             return Ok(None);
         };
@@ -188,9 +196,9 @@ impl EngramState {
             );
             return Ok(None);
         }
-        let added = store
+        let deleted = store
             .adopt_published_generation(&note.backup, note.trigger, note.published_at)
             .map_err(|error| error.to_string())?;
-        Ok(added.then_some(note.backup.device_seq))
+        Ok(deleted.map(|deleted| (note.backup.device_seq, deleted)))
     }
 }

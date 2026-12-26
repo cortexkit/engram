@@ -104,17 +104,21 @@ impl EngramStore {
     /// one builds on it and gets a number above it. `published_at` is in Unix
     /// seconds. The caller vouches that the cloud confirmed `row`.
     ///
-    /// Returns false, changing nothing, if the database knows this backup or a
+    /// Returns `None`, changing nothing, if the database knows this backup or a
     /// newer uploaded one. It also does if this very backup waits here: then only
     /// the note of its upload is missing, and the next upload asks the cloud and
-    /// writes it. Any other waiting backup up to this number is older than what
-    /// the cloud has, so it can never be uploaded, and it goes.
+    /// writes it.
+    ///
+    /// Any other waiting backup up to this number can never be uploaded, so it
+    /// goes. Returns how many did. A full one stays if only a partial one has
+    /// overtaken it, because nothing newer holds what it captured. It still goes if
+    /// it has the very number of `row`, which only one backup can have.
     pub fn adopt_published_generation(
         &self,
         row: &GenerationRow,
         trigger: Option<GenerationTrigger>,
         published_at: u64,
-    ) -> Result<bool, EngramStoreError> {
+    ) -> Result<Option<usize>, EngramStoreError> {
         let capture_skips = json(&row.capture_skips)?;
         let closure_entries = json(&row.generation_closure_entries)?;
         let entry_new = json(&row.entry_new)?;
@@ -127,12 +131,18 @@ impl EngramStore {
                 |found| found.get(0),
             )?;
             if known {
-                return Ok(false);
+                return Ok(None);
             }
             let waiting = conn
-                .prepare("SELECT device_seq FROM generations WHERE published=0 AND device_seq<=?1")?
-                .query_map([seq], |found| get_unsigned(found, 0))?
+                .prepare(
+                    "SELECT device_seq FROM generations WHERE published=0 AND
+                         (device_seq=?1 OR (device_seq<?1 AND (?2 OR NOT full_backup)))",
+                )?
+                .query_map(params![seq, row.full_backup], |found| {
+                    get_unsigned(found, 0)
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let deleted = waiting.len();
             for device_seq in waiting {
                 retire_generation(conn, device_seq, "older_than_the_uploaded_backup")?;
             }
@@ -183,7 +193,7 @@ impl EngramStore {
                   WHERE id=1",
                 [seq],
             )?;
-            Ok(true)
+            Ok(Some(deleted))
         })
     }
 }
@@ -285,9 +295,12 @@ mod tests {
         }
         let row = uploaded(9, 3);
 
-        assert!(store
-            .adopt_published_generation(&row, Some(GenerationTrigger::Manual), 60)
-            .unwrap());
+        assert_eq!(
+            store
+                .adopt_published_generation(&row, Some(GenerationTrigger::Manual), 60)
+                .unwrap(),
+            Some(2)
+        );
 
         assert_eq!(
             store.generation_with_trigger(3).unwrap(),
@@ -315,13 +328,52 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The program that ran on the earlier database may have made it after the
+    /// backup of one project was uploaded, and nothing else holds what it captured.
+    #[test]
+    fn a_waiting_full_backup_that_only_a_partial_one_overtook_stays() {
+        let (dir, store) = store();
+        waiting(&store, 1);
+        store.complete_publication(1, 0, 0, 0, [0; 16]).unwrap();
+        for byte in 2..=4 {
+            waiting(&store, byte);
+        }
+        store
+            .with_conn_fenced(|conn| {
+                conn.execute(
+                    "UPDATE generations SET full_backup=0 WHERE device_seq=2",
+                    [],
+                )
+            })
+            .unwrap();
+        let mut row = uploaded(9, 4);
+        row.full_backup = false;
+
+        let deleted = store.adopt_published_generation(&row, None, 60).unwrap();
+
+        assert_eq!(deleted, Some(2));
+        let byte = |seq| {
+            let row = store.generation(Some(seq)).unwrap();
+            row.map(|row| row.pub_id[0])
+        };
+        assert_eq!(byte(2), None, "a partial one");
+        assert_eq!(byte(3), Some(3), "a full one");
+        assert_eq!(byte(4), Some(9), "the number belongs to the uploaded one");
+        counts_are_right(&store);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn an_empty_database_goes_on_above_the_uploaded_backup() {
         let (dir, store) = store();
         let row = uploaded(9, 3);
-        assert!(store
-            .adopt_published_generation(&row, Some(GenerationTrigger::Manual), 60)
-            .unwrap());
+        assert_eq!(
+            store
+                .adopt_published_generation(&row, Some(GenerationTrigger::Manual), 60)
+                .unwrap(),
+            Some(0)
+        );
         counts_are_right(&store);
         let stats = store.generation_stats().unwrap();
         assert_eq!(stats.last_published, Some(3));
@@ -348,13 +400,14 @@ mod tests {
         // Only the note that this one was uploaded is missing.
         let before = rows();
         let own = before[2].clone().unwrap();
-        assert!(!store.adopt_published_generation(&own, None, 60).unwrap());
+        let adopt = |row: &GenerationRow| store.adopt_published_generation(row, None, 60).unwrap();
+        assert_eq!(adopt(&own), None);
         assert_eq!(rows(), before);
 
         store.complete_publication(3, 1, 1, 0, [0; 16]).unwrap();
         let before = rows();
         for row in [uploaded(9, 2), uploaded(9, 3)] {
-            assert!(!store.adopt_published_generation(&row, None, 60).unwrap());
+            assert_eq!(adopt(&row), None);
             assert_eq!(rows(), before);
         }
         counts_are_right(&store);
@@ -427,7 +480,8 @@ mod tests {
         assert!(active());
         assert!(store
             .adopt_published_generation(&uploaded(9, 3), None, 60)
-            .unwrap());
+            .unwrap()
+            .is_some());
         assert!(active());
         waiting(&store, 4);
         assert!(!active(), "the next full backup read the catalog");
