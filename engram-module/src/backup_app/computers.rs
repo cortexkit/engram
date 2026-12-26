@@ -178,6 +178,12 @@ impl EngramState {
                 cloud_summaries(&named, page)
             })
             .unwrap_or_default();
+        // Only this computer knows it: nothing in the account's history says that
+        // the two entries are one computer.
+        let own_old_entry = ks.old_entry().and_then(|old| {
+            let listed = ks.roster_devices.iter().find(|(key, _)| *key == old);
+            listed.map(|(_, device)| *device).filter(|id| *id != own)
+        });
         let mut local = self.store.as_ref().map(Summary::local).transpose()?;
         if let Some(local) = &mut local {
             local.kept = cloud.get(&own).and_then(|summary| summary.kept);
@@ -192,6 +198,9 @@ impl EngramState {
                 json!({"computer": hex16(&computer), "thisComputer": this, "machine": machine});
             if let Some(at) = added_at.get(&computer) {
                 item["addedAt"] = json!(at);
+            }
+            if own_old_entry == Some(computer) {
+                item["replacedBy"] = json!(hex16(&own));
             }
             let name = record.map(|record| record.name).or_else(|| {
                 (this && !ks.is_cloud_enrollment())

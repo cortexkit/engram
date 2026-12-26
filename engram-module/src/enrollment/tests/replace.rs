@@ -505,6 +505,33 @@ fn a_computer_that_lost_its_keys_takes_its_old_entry_off_and_no_key_changes() {
     assert_eq!(home.chain().len(), count, "once is enough");
 }
 
+/// Until the earlier entry goes, the list has this computer twice.
+#[test]
+fn the_list_of_computers_marks_the_own_old_entry() {
+    let _slot = kdf();
+    let home = Household::new();
+    let old = hex16(&home.b.load().device_pseudonym);
+    let marks = |home: &Home| {
+        let reply = home.state.backup_computers(&json!({})).unwrap();
+        let rows = reply["items"].as_array().unwrap().iter();
+        rows.filter(|row| row.get("replacedBy").is_some())
+            .map(|row| (row["computer"].clone(), row["replacedBy"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let copy = new_computer_from_the_files_of_b(&home);
+    let new = hex16(&copy.load().device_pseudonym);
+    assert_eq!(marks(&copy), [(json!(old), json!(new))]);
+    // Nothing in the account's history says that the two are one computer.
+    home.a.state.check_membership();
+    assert_eq!(marks(&home.a), []);
+
+    // Somebody else uses it, so it doesn't go away.
+    let start = copy.load().old_entry_quiet().unwrap().since_ms;
+    backed_up(&home, home.b.load().device_pseudonym, 5);
+    copy.state.take_old_entry_off_at(start + 1).unwrap();
+    assert_eq!(marks(&copy), []);
+}
+
 /// The cloud lists a backup of `device`.
 fn backed_up(home: &Household, device: [u8; 16], rank: u8) {
     let row = json!({

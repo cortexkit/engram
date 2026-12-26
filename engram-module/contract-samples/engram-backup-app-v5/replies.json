@@ -183,6 +183,37 @@
         }
       }
     },
+    "computers-own-old-entry": {
+      "frame": "response",
+      "method": "backup.computers",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "addedAt": 1799999940000,
+              "computer": "00000000000000000000000000000001",
+              "lastBackupAt": 1800000000000,
+              "lastGeneration": 2,
+              "machine": null,
+              "name": "Example computer",
+              "restorePoints": 1,
+              "state": "up_to_date",
+              "thisComputer": true
+            },
+            {
+              "addedAt": 1799999940000,
+              "computer": "22222222222222222222222222222222",
+              "machine": "0123456789abcdef0123456789abcdef",
+              "name": "Example peer",
+              "replacedBy": "00000000000000000000000000000001",
+              "restorePoints": 0,
+              "state": "behind",
+              "thisComputer": false
+            }
+          ]
+        }
+      }
+    },
     "computers-removed-computer": {
       "frame": "response",
       "method": "backup.computers",
@@ -410,6 +441,48 @@
           "keep": [],
           "remaining": 0,
           "removesLast": true,
+          "viewDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    "delete-preview-removed-computer-everything": {
+      "frame": "response",
+      "method": "backup.delete_restore_points",
+      "reply": {
+        "result": {
+          "computer": "66666666666666666666666666666666",
+          "delete": [
+            {
+              "generation": 4,
+              "manifestId": "6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a"
+            },
+            {
+              "generation": 5,
+              "manifestId": "67676767676767676767676767676767"
+            }
+          ],
+          "keep": [],
+          "remaining": 0,
+          "removesLast": true,
+          "viewDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    "delete-preview-removed-computer-keeps-last-copy": {
+      "frame": "response",
+      "method": "backup.delete_restore_points",
+      "reply": {
+        "result": {
+          "computer": "66666666666666666666666666666666",
+          "delete": [],
+          "freesAboutBytes": 0,
+          "keep": [
+            {
+              "generation": 4,
+              "reason": "holds_last_copy"
+            }
+          ],
+          "remaining": 0,
           "viewDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }
       }
@@ -1408,6 +1481,36 @@
               "computer": "66666666666666666666666666666666",
               "deletable": true,
               "deletableReason": null,
+              "generation": 5,
+              "manifestId": "11111111111111111111111111111111",
+              "state": "kept",
+              "thisComputer": false
+            }
+          ]
+        }
+      }
+    },
+    "restore-points-removed-computer-last-copies": {
+      "frame": "response",
+      "method": "backup.list",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "capturedAt": 1800000000000,
+              "computer": "66666666666666666666666666666666",
+              "deletable": false,
+              "deletableReason": "holds_last_copy",
+              "generation": 4,
+              "manifestId": "11111111111111111111111111111111",
+              "state": "kept",
+              "thisComputer": false
+            },
+            {
+              "capturedAt": 1800000000000,
+              "computer": "66666666666666666666666666666666",
+              "deletable": false,
+              "deletableReason": "holds_last_copy",
               "generation": 5,
               "manifestId": "11111111111111111111111111111111",
               "state": "kept",

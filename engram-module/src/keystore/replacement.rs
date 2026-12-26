@@ -124,6 +124,16 @@ impl KeystoreFile {
         })
     }
 
+    /// As after this computer lost its keys and got a new entry.
+    #[cfg(test)]
+    pub(crate) fn note_old_entry_for_test(&self, key: [u8; 32]) {
+        self.update_state(|state| {
+            state.unknown.insert(OLD_ENTRY, serde_json::json!(key));
+            Ok(true)
+        })
+        .unwrap();
+    }
+
     /// Note what was seen of backups under the earlier entry `key`.
     pub(crate) fn note_quiet_entry(
         &self,
