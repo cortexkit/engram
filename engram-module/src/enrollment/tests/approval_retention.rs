@@ -397,6 +397,44 @@ fn a_computer_with_more_conversations_than_the_format_has_room_for_can_share_its
     );
 }
 
+/// Another computer changes the account between two requests of the join.
+#[test]
+fn a_join_reads_again_after_the_account_changed_in_the_middle() {
+    let _slot = kdf();
+    let f = Fixture::new();
+    let reply = f.approve(&f.request).unwrap();
+    let join_cloud = f.cloud.for_device(f.request.key);
+    let change = {
+        let mut state = join_cloud.state.lock().unwrap();
+        let last = state.chain.last().unwrap();
+        let change = control::sign_record(
+            control::record_hash(last),
+            last.seq + 1,
+            &f.other,
+            RecordBody::GcPlan {
+                plan_digest: [3; 32],
+                sweep_epoch: 1,
+                ts: 2,
+            },
+        );
+        let head = control::record_hash(&change);
+        state.after_answer = Some((
+            "sync",
+            Box::new(move |chain: &mut Vec<control::ControlRecord>| chain.push(change)),
+        ));
+        head
+    };
+    let joiner = f.request.device.state();
+    joiner
+        .enroll_complete(&json!({
+            "challengeBlob": f.request.challenge["challengeBlob"],
+            "approveBlob": reply["approveBlob"],
+            "workerUrl": join_cloud.url,
+        }))
+        .unwrap();
+    assert_eq!(joiner.enrollment().unwrap().control_head, change);
+}
+
 #[test]
 fn own_rotation_reseals_with_a_fresh_nonce_and_the_joiner_completes() {
     let _slot = kdf();

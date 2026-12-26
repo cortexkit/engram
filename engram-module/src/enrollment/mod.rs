@@ -1239,48 +1239,64 @@ impl EngramState {
             "cloud_required".into(),
             "enrollment completion requires the cloud control plane".into(),
         ))?;
-        let synced = target.sync_state(&ks).map_err(cloud_route_error)?;
-        if synced.chain_tail.last().map(Vec::as_slice) != Some(synced.current_head.as_slice()) {
-            return Err((
-                "chain_invalid".into(),
-                "sealed sync reply did not end at its declared control head".into(),
-            ));
-        }
-        let synced_generation = u32::try_from(synced.account_generation).map_err(|_| {
-            (
-                "cloud_sync_failed".into(),
-                "sealed sync account generation exceeds the client range".into(),
-            )
-        })?;
-        target
-            .mint_with_synced_head(&ks, synced.current_head, synced_generation)
-            .map_err(cloud_route_error)?;
-        let cloud_wires = target
-            .get_chain(&pending.account_id, 0)
-            .map_err(cloud_route_error)?;
-        let cloud_chain = decode_verified_chain(&cloud_wires)?;
-        if cloud_chain.len() < transferred_chain.len()
-            || transferred_chain
-                .iter()
-                .zip(cloud_chain.iter())
-                .any(|(left, right)| {
-                    engram_core::control::record_to_bytes(left)
-                        != engram_core::control::record_to_bytes(right)
-                })
-        {
-            return Err((
-                "chain_fork".into(),
-                "approval chain is not a prefix of the cloud-served control chain".into(),
-            ));
-        }
-        let cloud_roster = engram_core::control::verify_chain(&cloud_chain)
-            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
-        if cloud_roster.head != synced.current_head {
-            return Err((
-                "chain_equivocation_detected".into(),
-                "paged chain head disagrees with the sealed sync response".into(),
-            ));
-        }
+        let mut seen: Option<[u8; 32]> = None;
+        let (synced_generation, cloud_chain, cloud_roster) = loop {
+            let synced = target.sync_state(&ks).map_err(cloud_route_error)?;
+            if synced.chain_tail.last().map(Vec::as_slice) != Some(synced.current_head.as_slice()) {
+                return Err((
+                    "chain_invalid".into(),
+                    "sealed sync reply did not end at its declared control head".into(),
+                ));
+            }
+            let synced_generation = u32::try_from(synced.account_generation).map_err(|_| {
+                (
+                    "cloud_sync_failed".into(),
+                    "sealed sync account generation exceeds the client range".into(),
+                )
+            })?;
+            target
+                .mint_with_synced_head(&ks, synced.current_head, synced_generation)
+                .map_err(cloud_route_error)?;
+            let cloud_wires = target
+                .get_chain(&pending.account_id, 0)
+                .map_err(cloud_route_error)?;
+            let cloud_chain = decode_verified_chain(&cloud_wires)?;
+            if cloud_chain.len() < transferred_chain.len()
+                || transferred_chain
+                    .iter()
+                    .zip(cloud_chain.iter())
+                    .any(|(left, right)| {
+                        engram_core::control::record_to_bytes(left)
+                            != engram_core::control::record_to_bytes(right)
+                    })
+            {
+                return Err((
+                    "chain_fork".into(),
+                    "approval chain is not a prefix of the cloud-served control chain".into(),
+                ));
+            }
+            let cloud_roster = engram_core::control::verify_chain(&cloud_chain)
+                .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+            if seen.is_some_and(|head| !names_head(&cloud_chain, &head)) {
+                return Err((
+                    "chain_equivocation_detected".into(),
+                    "the control chain lost a head that the cloud named shortly before".into(),
+                ));
+            }
+            if cloud_roster.head != synced.current_head {
+                // Another computer can change the account between the two reads.
+                // Its history then only grew, and a second reading agrees.
+                if seen.is_none() && names_head(&cloud_chain, &synced.current_head) {
+                    seen = Some(cloud_roster.head);
+                    continue;
+                }
+                return Err((
+                    "chain_equivocation_detected".into(),
+                    "paged chain head disagrees with the sealed sync response".into(),
+                ));
+            }
+            break (synced_generation, cloud_chain, cloud_roster);
+        };
         if cloud_roster.account_id != pending.account_id
             || cloud_roster.keyset_id != transfer.keyset_id
         {

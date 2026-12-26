@@ -39,6 +39,71 @@ fn daemon_sync_folds_a_chain_with_delete_generations() {
     assert_eq!(updated.control_seq, 1);
 }
 
+/// A sync asks for the head, for the history and for the list of computers in
+/// turn. If another computer changes the account between two of them, the
+/// answers differ, but they don't contradict each other. A history that was
+/// replaced does.
+#[test]
+fn a_history_that_grew_during_a_sync_is_no_contradiction() {
+    let _kdf_slot = kdf();
+    let (path, state) = ceremony_test_state();
+    let _home = crate::session::TestDirectory(path);
+    let claims =
+        engram_core::jwt::b64url_encode(json!({"sub": "ac".repeat(16)}).to_string().as_bytes());
+    state
+        .enroll_legacy(&json!({"accountJwt": format!("h.{claims}.s"), "quotaBytes": 10_000_000}))
+        .unwrap();
+    let kf = state.keystore.as_ref().unwrap();
+    let ks = kf.load().unwrap().unwrap();
+    let genesis = control::record_from_bytes(&ks.genesis_wire).unwrap();
+    let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+    let change = |after: &control::ControlRecord, keep_generations| {
+        control::sign_record(
+            control::record_hash(after),
+            after.seq + 1,
+            &signer,
+            RecordBody::Lifecycle(LifecycleAct::RetentionPolicySet {
+                keep_generations,
+                keep_days: None,
+            }),
+        )
+    };
+    let first = change(&genesis, 5);
+    let cloud = TestCloud::start(
+        vec![genesis.clone(), first.clone()],
+        Some(signer.verifying_key().to_bytes()),
+    );
+    let sync = || {
+        let target = cloud::CloudTarget::new(cloud.url.clone(), "test-jwt".into(), None);
+        sync_chain(&target, &ks, kf)
+    };
+
+    for answered in ["sync", "chain"] {
+        cloud.state.lock().unwrap().chain = vec![genesis.clone(), first.clone()];
+        let next = change(&first, 6);
+        let head = control::record_hash(&next);
+        cloud.state.lock().unwrap().after_answer = Some((
+            answered,
+            Box::new(move |chain: &mut Vec<control::ControlRecord>| chain.push(next)),
+        ));
+        assert_eq!(sync(), Ok(head), "after {answered}");
+    }
+
+    for answered in ["sync", "chain"] {
+        cloud.state.lock().unwrap().chain = vec![genesis.clone(), first.clone()];
+        let forked = change(&genesis, 7);
+        cloud.state.lock().unwrap().after_answer = Some((
+            answered,
+            Box::new(move |chain: &mut Vec<control::ControlRecord>| chain[1] = forked),
+        ));
+        assert_eq!(
+            sync().unwrap_err().0,
+            "chain_equivocation_detected",
+            "after {answered}"
+        );
+    }
+}
+
 #[test]
 fn sync_defers_staging_cleanup_during_a_running_restore() {
     let _kdf_slot = kdf();

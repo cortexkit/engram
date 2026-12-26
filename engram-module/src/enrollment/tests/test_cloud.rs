@@ -8,12 +8,16 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
+type AfterAnswer = Box<dyn FnOnce(&mut Vec<control::ControlRecord>) + Send>;
 type ObserveControlSend = Box<dyn FnMut(&[u8]) + Send>;
 type CompetingRotation =
     Box<dyn FnOnce(&[control::ControlRecord]) -> control::ControlRecord + Send>;
 
 pub(crate) struct CloudState {
     pub chain: Vec<control::ControlRecord>,
+    /// What happens to the history right after the next "sync" or "chain" was
+    /// answered, as by another computer.
+    pub after_answer: Option<(&'static str, AfterAnswer)>,
     pub sent: Vec<Vec<u8>>,
     pub refuse_append: bool,
     pub refuse_rotation: bool,
@@ -58,6 +62,14 @@ pub(crate) enum SyncFault {
     RouteMissing,
 }
 
+impl CloudState {
+    fn answered(&mut self, family: &str) {
+        if let Some((_, change)) = self.after_answer.take_if(|(after, _)| *after == family) {
+            change(&mut self.chain);
+        }
+    }
+}
+
 pub(crate) struct TestCloud {
     pub url: String,
     pub state: Arc<Mutex<CloudState>>,
@@ -70,6 +82,7 @@ impl TestCloud {
     pub fn start(chain: Vec<control::ControlRecord>, joiner: Option<[u8; 32]>) -> Self {
         let state = Arc::new(Mutex::new(CloudState {
             chain,
+            after_answer: None,
             sent: Vec::new(),
             refuse_append: false,
             refuse_rotation: false,
@@ -330,7 +343,7 @@ fn serve(
             assert!(roster.devices.contains_key(&request.device_public));
             let mut ephemeral = Zeroizing::new([0; 32]);
             getrandom::getrandom(&mut *ephemeral).unwrap();
-            json!(sync::verify_and_seal(
+            let reply = json!(sync::verify_and_seal(
                 sync_key,
                 &[sync::device_pseudonym(&request.device_public)].into(),
                 &request,
@@ -342,7 +355,9 @@ fn serve(
                 },
                 *ephemeral,
             )
-            .unwrap())
+            .unwrap());
+            state.answered("sync");
+            reply
         }
         ("POST", "auth") => {
             let claims = b64url_encode(
@@ -413,6 +428,7 @@ fn serve(
                 }
             }
             mock_respond(stream, "application/octet-stream", &bytes);
+            state.answered("chain");
             return;
         }
         ("POST", "roster" | "recovery") => {
