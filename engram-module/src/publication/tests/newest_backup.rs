@@ -463,7 +463,7 @@ fn only_a_readable_note_of_this_very_enrollment_counts() {
     };
     for member in ["account_id", "device_pseudonym"] {
         let mut foreign = body.clone();
-        foreign[member] = json!([0u8; 16]);
+        foreign[member] = json!(vec![0u8; 16]);
         assert_eq!(start_with(foreign.to_string().as_bytes()), 1, "{member}");
     }
     assert_eq!(start_with(b"{"), 1);
