@@ -769,3 +769,39 @@ async fn setup_ends_before_anybody_is_asked_when_the_folder_can_never_take_the_k
     assert_eq!(ended.setup.reason, Some("internal"));
     assert!(ended.pending.is_none());
 }
+
+/// Backup keys that only a newer version can read must not be deleted, so the new
+/// ones would find no place after the cloud has the new backup.
+#[tokio::test]
+async fn setup_ends_before_anybody_is_asked_when_the_vault_has_unreadable_old_keys() {
+    let (_directory, state) = fixture();
+    let vault = state.keystore.as_ref().unwrap().test_vault();
+    vault.set_item("keys", 7, br#"{"format":2}"#.to_vec());
+    // There is no service to talk to, so any call would only wait.
+    let mut attempt = attempt();
+    let ended = way_back_tests::step_after_restart(&state, &mut attempt)
+        .await
+        .expect("the join must not go on");
+    assert_eq!(ended.reason, Some("old_keys_unreadable"));
+    assert!(attempt.request.is_none());
+    state.backup_setup.finished(ended);
+
+    let ended = flow::attempt(
+        Arc::clone(&state),
+        "enable".into(),
+        1_000_000_000,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(ended.setup.state == State::Failed);
+    assert_eq!(ended.setup.reason, Some("old_keys_unreadable"));
+    assert!(ended.pending.is_none());
+
+    // An operator who carries the messages is told before there is one.
+    let refused = state
+        .enroll_request(&json!({"accountId": "11".repeat(16)}))
+        .unwrap_err();
+    assert_eq!(refused.0, "old_keys_unreadable");
+    let store = state.store.as_ref().unwrap();
+    assert!(store.pending_enrollment().unwrap().is_none());
+}

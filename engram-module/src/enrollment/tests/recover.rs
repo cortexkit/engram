@@ -188,6 +188,32 @@ fn daemon_recover_wrong_input_leaves_displaced_reset_and_local_state_untouched()
     fresh.cleanup();
 }
 
+/// The recovered keys would find no place at the end, and by then the account's
+/// history would name a computer that can't use them.
+#[test]
+fn daemon_recover_changes_nothing_while_the_vault_cant_give_up_old_keys() {
+    let (server, _, key) = format_two_cloud();
+    let fresh = Fresh::new();
+    let params = key_request(&server.url, &key);
+    let vault = fresh.state.keystore.as_ref().unwrap().test_vault();
+    vault.set_item("keys", 7, br#"{"format":2}"#.to_vec());
+    let refused = |code: &str| {
+        assert_eq!(fresh.state.recover(&params).unwrap_err().0, code);
+        assert_eq!(server.state.lock().unwrap().chain.len(), 1);
+        assert!(fresh.pending().is_none());
+    };
+    refused("old_keys_unreadable");
+    let locked = keystore::vault::VaultError::Unavailable("vault_locked".into());
+    vault.state().refuse_all = Some(locked);
+    refused("keys_unavailable");
+
+    vault.state().refuse_all = None;
+    vault.state().items.clear();
+    let reply = fresh.state.recover(&params).unwrap();
+    assert_completed(&fresh, &server.state.lock().unwrap().chain, &reply);
+    fresh.cleanup();
+}
+
 #[test]
 fn daemon_recover_vault_vector_replaces_the_bootstrap_key_on_the_real_worker() {
     use engram_worker_harness::{RuntimeAvailability, WorkerHarness};

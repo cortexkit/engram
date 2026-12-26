@@ -14,7 +14,7 @@ use crate::{
         recovery_seal::{vault_genesis, RecoverySealKey},
     },
     https::{local_fault_behind, LocalFault},
-    keystore::{backup_setup::PendingSetup, KeystoreError, KeystoreFile},
+    keystore::{backup_setup::PendingSetup, KeystoreError, KeystoreFile, OLD_KEYS_UNREADABLE},
     EngramState,
 };
 
@@ -200,6 +200,10 @@ async fn run_attempt(
     if !folder_takes_keys(&file).await {
         return Err(Setup::failure("internal"));
     }
+    // A vault that doesn't answer yet is waited for below.
+    if let Err(KeystoreError::KeysUnreadable(_)) = can_keep_keys(&file).await {
+        return Err(Setup::failure(OLD_KEYS_UNREADABLE));
+    }
     let unfinished = Arc::clone(state);
     if blocking(move || unfinished.finish_setting_aside())
         .await
@@ -233,6 +237,14 @@ async fn run_attempt(
         let (Some(account), Some(seal)) = (check.account, check.key) else {
             return Err(check.setup);
         };
+        // Now the vault has answered, and nobody has confirmed anything yet.
+        match can_keep_keys(&file).await {
+            Ok(()) => {}
+            Err(KeystoreError::KeysUnreadable(_)) => {
+                return Err(Setup::failure(OLD_KEYS_UNREADABLE));
+            }
+            Err(_) => return Err(Setup::failure("vault_unavailable")),
+        }
         let recovery_key_id = seal.id;
         let keys =
             vault_genesis(account, Some(quota), seal).map_err(|_| Setup::failure("internal"))?;
@@ -293,6 +305,13 @@ pub(super) async fn folder_takes_keys(file: &KeystoreFile) -> bool {
         );
     }
     !unsupported
+}
+
+/// Whether the new keys could be installed beside what the vault holds (see
+/// `check_can_keep_keys`).
+pub(super) async fn can_keep_keys(file: &KeystoreFile) -> Result<(), KeystoreError> {
+    let file = file.clone();
+    blocking(move || file.check_can_keep_keys()).await
 }
 
 enum Confirmation {

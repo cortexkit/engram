@@ -419,6 +419,11 @@ pub enum KeystoreError {
     /// that is not a keys item. Both copies are kept and nothing is stripped;
     /// a person has to decide which is right. The text names what differs.
     VaultConflict(String),
+    /// The vault holds backup keys of an earlier setup, or its list of them, in a
+    /// form that this version can't read. A new setup would have to delete them,
+    /// so it can't be installed. A newer version may be able to read them.
+    #[allow(dead_code)]
+    KeysUnreadable(String),
     /// The state file says enrolled and the vault answered `list` without a
     /// `keys` item. Not retryable: `engram.recover` with the recovery code is
     /// the only way to restore the keys.
@@ -444,12 +449,16 @@ impl From<VaultError> for KeystoreError {
     }
 }
 
+/// Why no new setup can begin on this computer: see
+/// `KeystoreError::KeysUnreadable`.
+pub(crate) const OLD_KEYS_UNREADABLE: &str = "old_keys_unreadable";
+
 /// The error code and detail a key failure is reported with, or `None` for a
 /// failure of the state file itself. These codes pass through to callers
 /// unchanged so that each one can say what to do: wait for the vault
 /// (`keys_unavailable`), have a person compare the copies
-/// (`keystore_vault_conflict`), recover with the recovery code
-/// (`keys_missing`), or retry the ceremony deliberately
+/// (`keystore_vault_conflict`), update this program (`old_keys_unreadable`),
+/// recover with the recovery code (`keys_missing`), or retry the ceremony deliberately
 /// (`module_secret_version_conflict`).
 pub(crate) fn vault_failure(error: &KeystoreError) -> Option<(String, String)> {
     let (code, detail) = match error {
@@ -460,6 +469,13 @@ pub(crate) fn vault_failure(error: &KeystoreError) -> Option<(String, String)> {
         KeystoreError::VaultConflict(detail) => (
             "keystore_vault_conflict",
             format!("the vault's backup keys disagree with the keystore: {detail}"),
+        ),
+        KeystoreError::KeysUnreadable(_) => (
+            OLD_KEYS_UNREADABLE,
+            "The Credential Vault holds backup keys from an earlier setup that this version can't \
+             read. Update CortexKit and try again. If that doesn't help, report it with \
+             `ck doctor --issue`."
+                .to_string(),
         ),
         KeystoreError::KeysMissing => (
             "keys_missing",
@@ -890,7 +906,7 @@ impl KeystoreFile {
     /// whose data folder was lost. Archive files may need those keys, and this
     /// can be their only copy, so they go into the earlier keys before the item
     /// is deleted. If they can't be read or kept, nothing is deleted and nothing
-    /// is enrolled.
+    /// is enrolled. `check_can_keep_keys` finds that out before anything begins.
     ///
     /// The fresh `keys` is put only after a `list` on the same session shows
     /// none, and is read back and compared before the file makes the enrollment

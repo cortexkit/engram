@@ -691,8 +691,11 @@ pub(crate) fn enrollment_load_failure(error: keystore::KeystoreError) -> (String
 /// right now all pass; keys that are gone or disagree with this enrollment
 /// don't.
 pub(crate) fn keys_can_load_later(error: &keystore::KeystoreError) -> bool {
-    use keystore::KeystoreError::{KeysMissing, Malformed, VaultConflict};
-    !matches!(error, KeysMissing | Malformed | VaultConflict(_))
+    use keystore::KeystoreError::{KeysMissing, KeysUnreadable, Malformed, VaultConflict};
+    !matches!(
+        error,
+        KeysMissing | KeysUnreadable(_) | Malformed | VaultConflict(_)
+    )
 }
 
 impl EngramState {

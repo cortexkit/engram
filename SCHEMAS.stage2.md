@@ -214,7 +214,14 @@ archive files of the old account still open here.
 `account_not_active`, `old_backup_cleanup`, `vault_unavailable`,
 `cloud_unavailable`, `cloud_proxy_unreachable`, `cloud_proxy_refused`,
 `cloud_proxy_sign_in`, `clock_wrong`, `cloud_certificate_date` (see
-[Refusal and health codes](#refusal-and-health-codes)) or `internal`. `old_backup_cleanup` means the account's
+[Refusal and health codes](#refusal-and-health-codes)), `old_keys_unreadable` or
+`internal`. `old_keys_unreadable` means that this computer's Credential Vault
+holds backup keys of an earlier setup in a form that this version can't read.
+Archive files may need them, so they are never deleted, and the setup ends before
+a person confirms anything. A page can say: "The Credential Vault holds backup
+keys from an earlier setup that this version can't read. Update CortexKit and try
+again. If that doesn't help, report it with `ck doctor --issue`." A locked vault is
+`vault_unavailable`. `old_backup_cleanup` means the account's
 backup was deleted a short time ago and the cloud still removes it. Trying again
 after `cleanupUntilMs` (Unix milliseconds) usually works; `cleanupUntilMs` is
 missing if the cloud didn't name a time. No other computer is involved, so the page must
@@ -272,7 +279,8 @@ this computer asks again. It asks nobody before that. Setup goes on by itself
 when the wait is over, and can be cancelled meanwhile. On success setup becomes
 `on`. Otherwise it returns to `needs_approval` with a reason: `declined`,
 `timed_out`, `cancelled`, `not_paired`, `interrupted`, `update_required`,
-`cloud_unavailable`, `vault_unavailable` or `internal`.
+`cloud_unavailable`, `vault_unavailable`, `old_keys_unreadable` (as in `failed`,
+and before the other computer is asked) or `internal`.
 
 **A computer that fell out of the backup** joins in the same way, with a new
 device key. An attempt that ends without success returns to `removed` or
@@ -541,6 +549,7 @@ samples](engram-module/contract-samples/engram-recover-vault-key-v1/README.md).
 | `wrapper_count_limit` | recovery copy upload | The Worker refuses a recovery copy PUT with this code when the account already holds the maximum number of copies and this upload found none to give up. |
 | `wrapper_missing` | rotation or renewal append | The Worker does not hold the recovery copy that the record names. Nothing landed. The daemon uploads the copy again and sends the same record once more; a later call or check goes on from there. |
 | `wrapper_hash_mismatch` | rotation or renewal append | The stored copy is not the one the record was signed for. Nothing landed. |
+| `old_keys_unreadable` | `engram.recover`, `engram.enroll_request` | The Credential Vault holds backup keys of an earlier setup that this version can't read, and the new keys need their place. Nothing is written. Update CortexKit and try again. |
 | `recovery_input_mismatch` | `engram.recover` | The credential kind does not match the current copy's format. Nothing is written. |
 | `recovery_changed` | `engram.recover` | The question named a new device key, and the computer now only lacks keys, or the other way round, for example because it was removed meanwhile. Nothing changed. Ask for a new confirmation. |
 | `recovery_key_wrong` | `engram.recover` | The supplied credential did not open the current copy. Nothing is written. |

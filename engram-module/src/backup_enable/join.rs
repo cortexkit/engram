@@ -17,6 +17,7 @@ use crate::{
         key_refresh::HISTORY_MISMATCH,
     },
     https::{local_fault_behind, LocalFault},
+    keystore::{KeystoreError, OLD_KEYS_UNREADABLE},
     EngramState,
 };
 use engram_store::{BackupRequestPending, BackupRequestUpdate};
@@ -780,6 +781,10 @@ async fn step(
             if !flow::folder_takes_keys(file).await {
                 return Ok(Some(needs_approval("internal")));
             }
+            // A vault that doesn't answer is waited for when the request is made.
+            if let Err(KeystoreError::KeysUnreadable(_)) = flow::can_keep_keys(file).await {
+                return Ok(Some(needs_approval(OLD_KEYS_UNREADABLE)));
+            }
         }
         let computer = match poll.call(modules.computers()).await? {
             Ok(list) => list
@@ -843,10 +848,10 @@ async fn step(
             }
         }
         if let Err(failure) = jobs::blocking(state, |state| state.make_room_for_a_join()).await? {
-            return Ok(if failure.0 == ACCOUNT_EXISTS {
-                Some(needs_approval("interrupted"))
-            } else {
-                keep_waiting(state, attempt, waiting_on(&failure))
+            return Ok(match failure.0.as_str() {
+                ACCOUNT_EXISTS => Some(needs_approval("interrupted")),
+                OLD_KEYS_UNREADABLE => Some(needs_approval(OLD_KEYS_UNREADABLE)),
+                _ => keep_waiting(state, attempt, waiting_on(&failure)),
             });
         }
         let account = attempt
@@ -869,6 +874,9 @@ async fn step(
                     || code == "already_enrolled" && attempt.fell_out.is_none() =>
             {
                 return Ok(Some(needs_approval("internal")));
+            }
+            Err((code, _)) if code == OLD_KEYS_UNREADABLE => {
+                return Ok(Some(needs_approval(OLD_KEYS_UNREADABLE)));
             }
             Err(failure) => return Ok(keep_waiting(state, attempt, waiting_on(&failure))),
         };

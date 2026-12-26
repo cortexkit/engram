@@ -790,6 +790,11 @@ impl EngramState {
                 }
             }
         }
+        if existing.is_none() {
+            // Before anything in the account changes: at the end the recovered
+            // keys need the place of those that the vault still holds.
+            kf.check_can_keep_keys().map_err(ceremony_failure)?;
+        }
         let effect = match &outdated {
             Some(_) => RecoveryEffect::MissingKeys,
             None => RecoveryEffect::NewDeviceKey,

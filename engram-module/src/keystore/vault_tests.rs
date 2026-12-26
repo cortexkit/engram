@@ -660,7 +660,7 @@ fn a_new_setup_never_deletes_keys_that_it_cannot_read() {
         None,
     );
     assert!(
-        matches!(refused, Err(KeystoreError::VaultConflict(_))),
+        matches!(refused, Err(KeystoreError::KeysUnreadable(_))),
         "{refused:?}"
     );
     assert!(!kf.exists());

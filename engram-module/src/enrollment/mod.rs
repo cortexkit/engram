@@ -536,6 +536,12 @@ impl EngramState {
                 "an enrollment request is already active for another account".into(),
             ));
         }
+        if joining != Joining::Own {
+            // Before anybody is asked to let this computer in: at the end its new
+            // keys need the place of those that the vault still holds. An entry
+            // beside a shared one has the same backup keys.
+            kf.check_can_keep_keys().map_err(ceremony_failure)?;
+        }
         let mut device_seed = zeroize::Zeroizing::new([0u8; 32]);
         let mut ephemeral_secret = zeroize::Zeroizing::new([0u8; 32]);
         getrandom::getrandom(&mut *device_seed)

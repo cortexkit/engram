@@ -136,7 +136,7 @@ fn read(session: &mut dyn VaultSession) -> Result<(Vec<EarlierKeys>, Option<u64>
     }
     let stored = session.get(ITEM)?;
     let sets = decode(&stored.value).map_err(|error| {
-        KeystoreError::VaultConflict(format!(
+        KeystoreError::KeysUnreadable(format!(
             "the earlier backup keys are unreadable ({error:?})"
         ))
     })?;
@@ -176,15 +176,22 @@ pub(super) fn keep(session: &mut dyn VaultSession, keys: &KeysItem) -> Result<()
     crash_point(CrashPoint::EarlierKeys)
 }
 
+/// The backup keys that the vault's `keys` item holds now, with the version of
+/// the item.
+fn stored(session: &mut dyn VaultSession) -> Result<(KeysItem, u64), KeystoreError> {
+    let stored = session.get(KEYS_ITEM_NAME)?;
+    let keys = KeysItem::decode(&stored.value).map_err(|error| {
+        KeystoreError::KeysUnreadable(format!("the backup keys are unreadable ({error:?})"))
+    })?;
+    Ok((keys, stored.version))
+}
+
 /// Keep the backup keys that the vault's `keys` item holds now. Returns the
 /// version of the item that was read.
 pub(super) fn keep_stored(session: &mut dyn VaultSession) -> Result<u64, KeystoreError> {
-    let stored = session.get(KEYS_ITEM_NAME)?;
-    let keys = KeysItem::decode(&stored.value).map_err(|error| {
-        KeystoreError::VaultConflict(format!("the backup keys are unreadable ({error:?})"))
-    })?;
+    let (keys, version) = stored(session)?;
     keep(session, &keys)?;
-    Ok(stored.version)
+    Ok(version)
 }
 
 impl KeystoreFile {
@@ -192,6 +199,20 @@ impl KeystoreFile {
     pub(crate) fn earlier_keys(&self) -> Result<Vec<EarlierKeys>, KeystoreError> {
         let mut session = self.custody.vault.open()?;
         Ok(read(session.as_mut())?.0)
+    }
+
+    /// Whether the backup keys that the vault holds now could be kept when a new
+    /// setup takes their place. Installing one needs that. Asked before a person
+    /// approves anything or the account changes, because after that the new keys
+    /// would be left without a computer that can use them. A vault without such
+    /// keys has nothing to keep; one that doesn't answer keeps its own error.
+    pub(crate) fn check_can_keep_keys(&self) -> Result<(), KeystoreError> {
+        let mut session = self.custody.vault.open()?;
+        if super::listed_keys(session.as_mut())?.is_some() {
+            stored(session.as_mut())?;
+            read(session.as_mut())?;
+        }
+        Ok(())
     }
 
     /// Keep the backup keys of the setup here, which is about to be set aside.
@@ -269,8 +290,45 @@ mod tests {
             .unwrap();
         assert!(matches!(
             keep(session.as_mut(), &keys(1, &[0])),
-            Err(KeystoreError::VaultConflict(_))
+            Err(KeystoreError::KeysUnreadable(_))
         ));
         assert_eq!(*session.get(ITEM).unwrap().value, newer);
+    }
+
+    #[test]
+    fn a_new_setup_is_refused_beforehand_only_if_it_would_have_to_keep_unreadable_keys() {
+        use crate::keystore::vault::VaultError;
+        let directory = tempfile::tempdir().unwrap();
+        let file = KeystoreFile::new(directory.path());
+        let vault = file.test_vault();
+        let newer = br#"{"format":2}"#.to_vec();
+        let readable = keys(1, &[0]).encode().to_vec();
+        for (held, earlier, refused) in [
+            (None, None, false),
+            (None, Some(&newer), false),
+            (Some(&readable), None, false),
+            (Some(&newer), None, true),
+            (Some(&readable), Some(&newer), true),
+        ] {
+            vault.state().items.clear();
+            for (name, value) in [(KEYS_ITEM_NAME, held), (ITEM, earlier)] {
+                if let Some(value) = value {
+                    vault.set_item(name, 1, value.clone());
+                }
+            }
+            let checked = file.check_can_keep_keys();
+            assert_eq!(
+                matches!(checked, Err(KeystoreError::KeysUnreadable(_))),
+                refused,
+                "{checked:?}"
+            );
+            assert_eq!(checked.is_err(), refused, "{checked:?}");
+        }
+        // A locked vault says nothing about what it holds.
+        vault.state().refuse_all = Some(VaultError::Unavailable("vault_locked".into()));
+        assert!(matches!(
+            file.check_can_keep_keys(),
+            Err(KeystoreError::KeysUnavailable(_))
+        ));
     }
 }

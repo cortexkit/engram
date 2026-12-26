@@ -948,7 +948,8 @@ route and no implemented server reconstruction from R2 mirrors. See
   holds the backup keys of enrollments that were set aside, or replaced by one
   with another keyset, each with its account and keyset id. A new enrollment
   that finds keys in the vault without a state file keeps them there as well. If
-  it can't read them, it refuses. They open archive files and nothing else. A file names the account and the epoch, not the
+  it can't read them, setup, join and recovery refuse before a person confirms or
+  the account changes. They open archive files and nothing else. A file names the account and the epoch, not the
   keyset, so the reader tries the current keys first and then every earlier set
   of that account. The device keys aren't kept. Only an unenroll after a purge,
   or of an account that is gone, erases the item.
