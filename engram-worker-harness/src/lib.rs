@@ -1157,7 +1157,6 @@ pub struct WorkerHarness {
     test_clock: bool,
     credit: bool,
     bindings: HarnessBindings,
-    session_databases: std::collections::BTreeMap<String, PathBuf>,
     /// Script Wrangler runs as `workerd` so its own output is kept (see
     /// `evidence`); `None` when it could not be written, with the reason in
     /// the log.
@@ -1285,7 +1284,6 @@ impl WorkerHarness {
             test_clock,
             credit,
             bindings,
-            session_databases: std::collections::BTreeMap::new(),
             workerd_wrapper,
         };
         for fixture in fixtures {
@@ -1336,18 +1334,6 @@ impl WorkerHarness {
 
     pub fn persist_dir(&self) -> &Path {
         &self.persist_dir
-    }
-
-    /// Open a child-process diagnostic log that will be copied into failure bundles.
-    pub fn diagnostic_log(&self, name: &str) -> std::io::Result<fs::File> {
-        assert!(
-            !name.is_empty() && !name.contains(['/', '\\']),
-            "diagnostic log needs a file name"
-        );
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.root.join(name))
     }
 
     /// Restarting the local runtime is the only supported way to force a cold
@@ -1484,43 +1470,6 @@ impl WorkerHarness {
         let value = result?;
         restart?;
         Ok(value)
-    }
-
-    /// Count session rows from the stored schema. Remember the database path
-    /// before purge: deleteAll can erase Miniflare's name row along with data,
-    /// so rediscovering by name afterwards would mistake lost identity for proof
-    /// that every application row was deleted.
-    pub fn session_row_residue(
-        &mut self,
-        account: [u8; 16],
-        session: [u8; 16],
-    ) -> Result<Vec<(String, i64)>, String> {
-        self.account_claims.claim(account);
-        let name = format!("{}:{}", hex(&account), hex(&session));
-        let known = self.session_databases.get(&name).cloned();
-        let (path, counts) = self.with_worker_stopped(|persist_dir| {
-            let (connection, path) = match known {
-                Some(path) => {
-                    match fs::metadata(&path) {
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((path, Vec::new())),
-                        Err(error) => return Err(error.to_string()),
-                        Ok(_) => {}
-                    }
-                    let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
-                    (connection, path)
-                }
-                None => open_named_do(persist_dir, &name)?,
-            };
-            let mut statement = connection.prepare("SELECT name FROM sqlite_master WHERE type='table' AND substr(name,1,3)='v2_' ORDER BY name").map_err(|e| e.to_string())?;
-            let names = statement.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-            let counts = names.into_iter().map(|name| {
-                let count = connection.query_row(&format!("SELECT COUNT(*) FROM \"{}\"", name.replace('"', "\"\"")), [], |row| row.get::<_, i64>(0)).map_err(|e| e.to_string())?;
-                Ok((name, count))
-            }).collect::<Result<Vec<_>, String>>()?;
-            Ok((path, counts))
-        })?;
-        self.session_databases.insert(name, path);
-        Ok(counts)
     }
 
     pub fn append_control_record_leaving_roster_projection_stale(
@@ -2362,76 +2311,6 @@ impl WorkerClient {
         )
     }
 
-    pub fn post_signed_operation(
-        &self,
-        account_id: [u8; 16],
-        body: Vec<u8>,
-    ) -> Result<HttpResponse, String> {
-        self.send(
-            self.authorized(
-                self.http
-                    .post(format!("{}/account/{}/op", self.base_url, hex(&account_id))),
-                false,
-            )
-            .body(body),
-        )
-    }
-
-    pub fn post_account_signed_operation(
-        &self,
-        account_id: [u8; 16],
-        body: Vec<u8>,
-    ) -> Result<HttpResponse, String> {
-        self.send(
-            self.authorized(
-                self.http
-                    .post(format!("{}/account/{}/op", self.base_url, hex(&account_id))),
-                true,
-            )
-            .body(body),
-        )
-    }
-
-    /// Post a signed operation carrying an engram-enable attestation header.
-    ///
-    /// The edge cannot forward the inbound request object, so it rebuilds one
-    /// and copies selected headers. Anything omitted from that copy vanishes
-    /// silently: the Durable Object sees absence, not a mismatch. This is the
-    /// only client surface that can observe whether the header survived the
-    /// rebuild, because the DO verifies the attestation on its own side.
-    pub fn post_account_signed_operation_with_attestation(
-        &self,
-        account_id: [u8; 16],
-        body: Vec<u8>,
-        attestation: &str,
-    ) -> Result<HttpResponse, String> {
-        self.send(
-            self.authorized(
-                self.http
-                    .post(format!("{}/account/{}/op", self.base_url, hex(&account_id))),
-                true,
-            )
-            .header("x-engram-enable-attestation", attestation)
-            .body(body),
-        )
-    }
-
-    pub fn purge_execute_with_worker_token(
-        &self,
-        account_id: [u8; 16],
-        cursor: Option<&str>,
-    ) -> Result<HttpResponse, String> {
-        let mut request = self.http.delete(format!(
-            "{}/account/{}/purge",
-            self.base_url,
-            hex(&account_id)
-        ));
-        if let Some(cursor) = cursor {
-            request = request.query(&[("cursor", cursor)]);
-        }
-        self.send(self.authorized(request, false))
-    }
-
     pub fn state(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
         self.send(
             self.authorized(
@@ -2442,34 +2321,12 @@ impl WorkerClient {
         )
     }
 
-    pub fn retain_test_row(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
-        self.send(self.authorized(
-            self.http.get(format!(
-                "{}/account/{}/state?test_retain=1",
-                self.base_url,
-                hex(&account_id)
-            )),
-            false,
-        ))
-    }
-
     /// Make the account object panic on purpose (the test binding only), so a
     /// trial can check that the panic's message reaches the runtime log.
     pub fn panic_test_object(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
         self.send(self.authorized(
             self.http.get(format!(
                 "{}/a/{}/state?test_panic=1",
-                self.base_url,
-                hex(&account_id)
-            )),
-            false,
-        ))
-    }
-
-    pub fn session_reseed_status(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
-        self.send(self.authorized(
-            self.http.get(format!(
-                "{}/account/{}/session-reseed-status",
                 self.base_url,
                 hex(&account_id)
             )),
@@ -3526,7 +3383,6 @@ mod runtime_gate_tests {
             test_clock: true,
             credit: false,
             bindings: HarnessBindings::default(),
-            session_databases: Default::default(),
             workerd_wrapper: None,
         };
         let gate = harness.runtime_gate();
