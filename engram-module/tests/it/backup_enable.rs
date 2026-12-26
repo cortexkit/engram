@@ -46,7 +46,8 @@ impl Drop for Daemon {
 async fn start_daemon(worker_url: &str, account_url: &str) -> Daemon {
     let base = support::unique_temp_dir("backup-enable");
     engram_core::private_fs::create_dir_all(&base).unwrap();
-    let base = std::fs::canonicalize(base).unwrap();
+    // Keep the shared temporary path: canonicalizing it again adds the
+    // Windows verbatim prefix to every path passed to the child process.
     let config_home = base.join("config");
     support::use_dev_cloud(&config_home, worker_url);
     let engram = ConfiguredModule {
