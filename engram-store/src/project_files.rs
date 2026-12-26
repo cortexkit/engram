@@ -96,8 +96,6 @@ pub struct FileBaseline {
     /// from.
     pub digest: Option<[u8; 32]>,
     pub computer: Option<[u8; 16]>,
-    /// The machine id of that computer, if it had published one.
-    pub machine: Option<String>,
     /// The folder on that computer.
     pub source_path: Option<String>,
     pub copies: BTreeMap<String, [u8; 32]>,
@@ -126,16 +124,14 @@ impl EngramStore {
     ) -> Result<BTreeMap<String, FileBaseline>, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let mut query = conn.prepare(
-                "SELECT relative_path,digest,copies,computer,machine,copy_sources,source_path
-                 FROM project_file_baselines
-                 LEFT JOIN project_file_machines USING(target_root,computer)
-                 WHERE target_root=?",
+                "SELECT relative_path,digest,copies,computer,copy_sources,source_path
+                 FROM project_file_baselines WHERE target_root=?",
             )?;
             let rows = query.query_map([root], |row| {
                 let copies: BTreeMap<String, [u8; 32]> = json_column(row, 2)?;
-                let sources: BTreeMap<String, CopySource> = match row.get_ref(5)? {
+                let sources: BTreeMap<String, CopySource> = match row.get_ref(4)? {
                     ValueRef::Null => BTreeMap::new(),
-                    _ => json_column(row, 5)?,
+                    _ => json_column(row, 4)?,
                 };
                 let copy_computers = sources
                     .into_iter()
@@ -145,13 +141,27 @@ impl EngramStore {
                 let baseline = FileBaseline {
                     digest: row.get(1)?,
                     computer: row.get(3)?,
-                    machine: row.get(4)?,
-                    source_path: row.get(6)?,
+                    source_path: row.get(5)?,
                     copies,
                     copy_computers,
                 };
                 Ok((row.get(0)?, baseline))
             })?;
+            rows.collect()
+        })
+    }
+
+    /// The machine id of each computer that brought files into this folder, if
+    /// it had published one. It includes computers that only left copies.
+    pub fn project_file_machines(
+        &self,
+        root: &str,
+    ) -> Result<BTreeMap<[u8; 16], String>, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let mut query = conn.prepare(
+                "SELECT computer,machine FROM project_file_machines WHERE target_root=?",
+            )?;
+            let rows = query.query_map([root], |row| Ok((row.get(0)?, row.get(1)?)))?;
             rows.collect()
         })
     }
@@ -180,6 +190,16 @@ impl EngramStore {
         let copy_sources = serde_json::to_string(&copy_sources).map_err(invalid)?;
         let copies = serde_json::to_string(&file.copies).map_err(invalid)?;
         self.with_conn_fenced(|conn| {
+            // Also for a computer that only leaves a copy, so that it can find
+            // the copy again under a new id.
+            if let Some(machine) = &source.machine {
+                conn.execute(
+                    "INSERT INTO project_file_machines(target_root,computer,machine)
+                     VALUES(?1,?2,?3)
+                     ON CONFLICT(target_root,computer) DO UPDATE SET machine=excluded.machine",
+                    params![source.target_root, source.computer, machine],
+                )?;
+            }
             if file
                 .computer
                 .is_some_and(|computer| computer != source.computer)
@@ -211,14 +231,6 @@ impl EngramStore {
                     copy_sources
                 ],
             )?;
-            if let Some(machine) = &source.machine {
-                conn.execute(
-                    "INSERT INTO project_file_machines(target_root,computer,machine)
-                     VALUES(?1,?2,?3)
-                     ON CONFLICT(target_root,computer) DO UPDATE SET machine=excluded.machine",
-                    params![source.target_root, source.computer, machine],
-                )?;
-            }
             Ok(())
         })
     }
@@ -378,7 +390,6 @@ mod tests {
         let baseline = FileBaseline {
             digest: Some([9; 32]),
             computer: Some(source.computer),
-            machine: source.machine.clone(),
             source_path: Some(source.path.clone()),
             copies: [("x.from-Desktop".into(), [7; 32])].into(),
             copy_computers: [("x.from-Desktop".into(), source.computer)].into(),
@@ -415,6 +426,10 @@ mod tests {
             .adopt_backup_wipe(account, b"signed-wipe", "{}", true, &[])
             .unwrap();
         store.clear_for_unenroll().unwrap();
+        assert_eq!(
+            store.project_file_machines("/project").unwrap(),
+            [(source.computer, source.machine.clone().unwrap())].into()
+        );
         assert_eq!(store.project_file_sources("project").unwrap(), &[source]);
         assert_eq!(
             store
@@ -458,7 +473,6 @@ mod tests {
         let baseline = |digest, copy, from_known_computer| FileBaseline {
             digest: Some([digest; 32]),
             computer: Some(source.computer),
-            machine: source.machine.clone(),
             source_path: Some(source.path.clone()),
             copies: copies(copy),
             copy_computers: BTreeMap::from([("copy".to_owned(), [4; 16])])
@@ -505,9 +519,12 @@ mod tests {
         }
         drop(old);
 
-        // The machine belongs to the computer, so files of both programs have
-        // it. That program doesn't note where a copy came from.
+        // That program doesn't note where a copy came from.
         let store = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(
+            store.project_file_machines("/project").unwrap(),
+            [(source.computer, source.machine.clone().unwrap())].into()
+        );
         assert_eq!(
             store.project_file_baselines("/project").unwrap(),
             [

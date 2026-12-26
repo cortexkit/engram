@@ -1,4 +1,5 @@
 use super::{
+    source::Listed,
     target::{self, Local, Root, Temp},
     Error,
 };
@@ -566,45 +567,59 @@ fn after_rename() -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether the file came from this source under an id it had before. A removed
-/// or emptied computer gets back into the backup with a new one. A copied
-/// computer shares its machine id with the original, so the old id must be off
-/// the account's list: two listed computers are never one. Nothing changes for
-/// a computer that kept its id, whether or not it is still on the list.
-fn from_an_earlier_id(
-    baseline: &FileBaseline,
+/// The ids that this source had before, among the ones that brought files into
+/// this folder. A removed or emptied computer gets back into the backup with a
+/// new id and is still the same machine.
+///
+/// A copied computer shares its machine id with the original. Two listed
+/// computers are never one, so a listed id is never an earlier one. If another
+/// listed computer has this machine id, too, nothing tells which of the two had
+/// the old id, and neither of them is taken for it.
+fn earlier_ids(
     record: &ProjectFileSource,
-    listed: &BTreeSet<[u8; 16]>,
-) -> bool {
-    baseline.machine.is_some()
-        && baseline.machine == record.machine
-        && baseline
-            .computer
-            .is_some_and(|id| id != record.computer && !listed.contains(&id))
+    listed: &Listed,
+    machines: &BTreeMap<[u8; 16], String>,
+) -> BTreeSet<[u8; 16]> {
+    let Some(machine) = &record.machine else {
+        return BTreeSet::new();
+    };
+    let is_shared = listed
+        .iter()
+        .any(|(id, other)| *id != record.computer && other.as_ref() == Some(machine));
+    if is_shared {
+        return BTreeSet::new();
+    }
+    machines
+        .iter()
+        .filter(|(id, other)| {
+            **id != record.computer && *other == machine && !listed.contains_key(*id)
+        })
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 /// Whether the store already describes the file as `now` does. `stored` is what
-/// it holds. A bring that finds thousands of unchanged files must not write a
-/// transaction for each. The generation and the time of the bring don't count:
-/// nothing reads them per file, and the record of the whole bring has them.
+/// it holds, and `machine` the machine id it has for the source. A bring that
+/// finds thousands of unchanged files must not write a transaction for each. The
+/// generation and the time of the bring don't count: nothing reads them per file,
+/// and the record of the whole bring has them.
 fn already_recorded(
     stored: Option<&FileBaseline>,
     now: &FileBaseline,
     record: &ProjectFileSource,
+    machine: Option<&String>,
 ) -> bool {
     stored == Some(now)
-        && (now.computer != Some(record.computer)
-            || (now.source_path.as_ref() == Some(&record.path)
-                && (record.machine.is_none() || now.machine == record.machine)))
+        && (record.machine.is_none() || machine == record.machine.as_ref())
+        && (now.computer != Some(record.computer) || now.source_path.as_ref() == Some(&record.path))
 }
 
-/// `listed` holds the computers on the account's signed list.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     root: &Root,
     store: &EngramStore,
     record: &ProjectFileSource,
-    listed: &BTreeSet<[u8; 16]>,
+    listed: &Listed,
     entries: Vec<Entry>,
     source: &impl MergeSource,
     bring: bool,
@@ -619,11 +634,10 @@ pub(super) fn run(
     let mut baselines = store
         .project_file_baselines(&record.target_root)
         .map_err(crate::store_error)?;
-    let earlier_ids: BTreeSet<[u8; 16]> = baselines
-        .values()
-        .filter(|baseline| from_an_earlier_id(baseline, record, listed))
-        .filter_map(|baseline| baseline.computer)
-        .collect();
+    let machines = store
+        .project_file_machines(&record.target_root)
+        .map_err(crate::store_error)?;
+    let earlier_ids = earlier_ids(record, listed, &machines);
     // The store still has these files under an earlier id. The conflict copies
     // move, too: the computer may go on replacing the ones it left itself, also
     // beside a file that another computer brought.
@@ -758,7 +772,8 @@ pub(super) fn run(
                 baseline.digest = Some(item.digest);
                 baseline.computer = Some(record.computer);
             }
-            if !already_recorded(stored.as_ref(), &baseline, record) {
+            let machine = machines.get(&record.computer);
+            if !already_recorded(stored.as_ref(), &baseline, record, machine) {
                 #[cfg(test)]
                 RECORDED.set(RECORDED.get() + 1);
                 store
@@ -886,6 +901,8 @@ mod tests {
         /// The machine id it published, and the ids on the account's list.
         machine: std::cell::Cell<Option<&'static str>>,
         listed: std::cell::RefCell<BTreeSet<[u8; 16]>>,
+        /// The machine ids of other computers on that list.
+        others: std::cell::RefCell<BTreeMap<[u8; 16], &'static str>>,
     }
 
     impl Fixture {
@@ -900,6 +917,7 @@ mod tests {
                 from: std::cell::Cell::new((3, "Other PC")),
                 machine: Default::default(),
                 listed: Default::default(),
+                others: Default::default(),
             }
         }
 
@@ -963,11 +981,17 @@ mod tests {
             let record = self.record();
             let root = Root::open(&self.target).unwrap();
             let mut report = Report::with_page(Page::parse(&params).unwrap());
+            let others = self.others.borrow();
+            let listed = self.listed.borrow();
+            let listed: Listed = listed
+                .iter()
+                .map(|id| (*id, others.get(id).copied().map(String::from)))
+                .collect();
             run(
                 &root,
                 &self.store,
                 &record,
-                &self.listed.borrow(),
+                &listed,
                 vec![entry],
                 &chunks,
                 bring,
@@ -1409,6 +1433,80 @@ mod tests {
             (f.get("mine"), f.get("theirs")),
             ("mine".into(), "x".into())
         );
+    }
+
+    /// Laptop is computer 3 and comes back as computer 5. No file here names it
+    /// as the one that brought it: it only left a copy, or another computer
+    /// brought the same files later.
+    #[test]
+    fn project_files_finds_the_copies_of_a_computer_that_no_file_names() {
+        let left_only_a_copy = |f: &Fixture| {
+            f.machine.set(Some("one"));
+            f.bring(&[("plan", "v1")]);
+        };
+        let its_files_came_again = |f: &Fixture| {
+            f.machine.set(Some("one"));
+            f.bring(&[("same", "x"), ("plan", "v1")]);
+            f.from.set((4, "Desktop"));
+            f.machine.set(Some("two"));
+            f.bring(&[("same", "x"), ("plan", "d")]);
+        };
+        let published_its_machine_later = |f: &Fixture| {
+            f.machine.set(None);
+            f.bring(&[("plan", "v1")]);
+            f.machine.set(Some("one"));
+            f.bring(&[("plan", "v1")]);
+        };
+        let comes_back = |before: &dyn Fn(&Fixture), other: Option<&'static str>| {
+            let f = Fixture::new();
+            *f.listed.borrow_mut() = [[3; 16], [4; 16]].into();
+            f.from.set((4, "Desktop"));
+            f.machine.set(Some("two"));
+            f.bring(&[("same", "x"), ("plan", "d")]);
+            f.from.set((3, "Laptop"));
+            before(&f);
+            assert_eq!(f.get("plan.from-Laptop"), "v1");
+
+            f.from.set((5, "Laptop"));
+            f.machine.set(Some("one"));
+            *f.listed.borrow_mut() = [[4; 16], [5; 16], [7; 16]].into();
+            *f.others.borrow_mut() = other
+                .map(|machine| ([7; 16], machine))
+                .into_iter()
+                .collect();
+            let report = f.bring(&[("plan", "v2")]);
+            let copy = report["conflicts"][0]["copy"].as_str().unwrap().to_owned();
+            assert_eq!(f.get(&copy), "v2");
+            assert_eq!(f.get("plan"), "d");
+            copy
+        };
+        let ways: [&dyn Fn(&Fixture); 3] = [
+            &left_only_a_copy,
+            &its_files_came_again,
+            &published_its_machine_later,
+        ];
+        for before in ways {
+            assert_eq!(comes_back(before, Some("three")), "plan.from-Laptop");
+            // A copied computer on the list has the same machine id. Perhaps the
+            // old id was the other one's, so its copy stays.
+            assert_eq!(comes_back(before, Some("one")), "plan.from-Laptop-2");
+        }
+    }
+
+    /// A copied computer never replaces the files of the one it shares its
+    /// machine id with, also under an id that one had before.
+    #[test]
+    fn project_files_of_a_copied_computer_stay_apart_from_the_other_one() {
+        let f = Fixture::new();
+        f.machine.set(Some("one"));
+        f.bring(&[("plan", "v1")]);
+        f.from.set((5, "Copy"));
+        *f.listed.borrow_mut() = [[5; 16], [7; 16]].into();
+        *f.others.borrow_mut() = [([7; 16], "one")].into();
+        let report = f.bring(&[("plan", "older")]);
+        assert_eq!(report["updatedCount"], 0, "{report}");
+        assert_eq!(f.get("plan"), "v1");
+        assert_eq!(f.get("plan.from-Copy"), "older");
     }
 
     /// The program that recorded this copy didn't note its computer.

@@ -1361,7 +1361,10 @@ also files whose name or folder name Windows can't hold; the rest is brought.
 An existing copy is replaced only if an earlier bring recorded it, its bytes
 are unchanged, no log lies beside it, and it came from this same computer. A copy from another computer
 with the same name, or from one that wasn't recorded, stays, and the new one
-gets the next free name. If a crash completed a copy's rename but not its
+gets the next free name. A computer that got back into the backup with a new id
+counts as the same one, by its machine id. It doesn't if another computer on the
+account has that machine id, too, as after copying a disk: then either of them
+can have had the old id. If a crash completed a copy's rename but not its
 record, the next bring leaves that copy alone and may add another at the next
 suffix. Source removals never delete local files. If a preview or a bring stops
 at a file, the message starts with that file's relative path. Files before it
