@@ -852,6 +852,7 @@ impl EngramState {
         let mut extension = None;
         let mut history_receipt = None;
         let mut exact_receipt = None;
+        let mut cloud_ends = std::collections::BTreeMap::new();
         let mut lost_bytes = 0;
         let verified = match read_verified_session_head(
             target,
@@ -970,13 +971,13 @@ impl EngramState {
                                     &ancestry_status,
                                 )?);
                             }
+                            cloud_ends = compared
+                                .cloud
+                                .streams
+                                .iter()
+                                .map(|stream| (stream.label.clone(), stream.end))
+                                .collect();
                             if let Some(state) = &compared.cloud.state {
-                                let ends = compared
-                                    .cloud
-                                    .streams
-                                    .iter()
-                                    .map(|stream| (stream.label.clone(), stream.end))
-                                    .collect();
                                 let lost = self.settle_copies(
                                     target,
                                     ks,
@@ -986,7 +987,7 @@ impl EngramState {
                                         token_object_id: blob.object_id,
                                         last_seq: compared.cloud.last_seq,
                                         state,
-                                        ends: &ends,
+                                        ends: &cloud_ends,
                                     },
                                     compared.behind,
                                     &mut before_write,
@@ -1032,6 +1033,7 @@ impl EngramState {
                             ks,
                             session_ref,
                             (&blob, &token),
+                            &cloud_ends,
                             &cache,
                             &mut before_write,
                         )?;

@@ -61,6 +61,91 @@ pub(super) fn cloud_target(
     .optional()
 }
 
+/// Where a stream was deleted here, if the cloud hasn't confirmed that yet and
+/// its copy, which goes from `cloud_floor` to `cloud_end`, has records that this
+/// computer doesn't have.
+///
+/// The cloud takes a deletion only from the computer that has the lease, which
+/// can be days later. Newer records in the cloud then mean that another computer
+/// went on with the conversation. It may have dropped its own copy of the older
+/// ones because the cloud has them, so signing the deletion now would take away
+/// the last copy of a conversation that is in use. Records that were written
+/// here after the deletion are no such sign: they are below the durable end.
+///
+/// Only a deletion that is queued for the cloud counts. Forgetting the cloud's
+/// copy also removes the queued floor, so one that an earlier container had
+/// confirmed never comes back.
+pub(crate) fn outrun_discard(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+    cloud_floor: u64,
+    cloud_end: u64,
+) -> rusqlite::Result<Option<u64>> {
+    let Some(target) = cloud_target(conn, session, stream)?.filter(|target| cloud_floor < *target)
+    else {
+        return Ok(None);
+    };
+    let end = conn
+        .query_row(
+            "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
+            params![session, stream],
+            |r| get_unsigned(r, 0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    Ok((cloud_end > end).then_some(target))
+}
+
+/// Before a takeover takes in a verified cloud history, forget the deletions
+/// that lose against it (see `outrun_discard`), and let those streams start
+/// where the signed history does. `state` has the signed floors, and `ends` the
+/// end of every stream in that history. Returns whether there was one.
+pub(crate) fn forget_outrun_discards(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    state: Option<&SessionConfirmedState>,
+    ends: &std::collections::BTreeMap<String, u64>,
+) -> rusqlite::Result<bool> {
+    let mut forgotten = false;
+    for (stream, end) in ends {
+        let signed = state
+            .and_then(|state| state.streams.iter().find(|s| s.label == *stream))
+            .filter(|s| s.floor > 0);
+        let floor = signed.map_or(0, |s| s.floor);
+        let Some(target) = outrun_discard(conn, session, stream, floor, *end)? else {
+            continue;
+        };
+        if let Some(signed) = signed {
+            conn.execute(
+                "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail)
+                 VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET
+                 floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
+                params![session, stream, sql_u64(floor)?, signed.sha_chaining, signed.sha_tail],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM session_stream_floors WHERE session_ref=?1 AND stream=?2",
+                params![session, stream],
+            )?;
+        }
+        conn.execute(
+            "DELETE FROM session_local_only_floors WHERE session_ref=?1 AND stream=?2",
+            params![session, stream],
+        )?;
+        forget_module_trim(conn, session, stream, floor)?;
+        let requested = trim_status(conn, session, stream)?.requested_floor;
+        forget_discard(conn, session, stream, floor)?;
+        // A request above the deletion is a trim of records that were written
+        // here afterwards. Its module has a checkpoint for it.
+        if requested > target {
+            request_floor(conn, session, stream, requested)?;
+        }
+        forgotten = true;
+    }
+    Ok(forgotten)
+}
+
 /// A closed source's signed mirror can still list cuts only the holder can
 /// release. Local hub reservations, unlike the mirror, still protect its WAL.
 fn check_cuts(conn: &rusqlite::Connection, session: [u8; 16]) -> rusqlite::Result<bool> {

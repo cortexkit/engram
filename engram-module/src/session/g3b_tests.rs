@@ -325,6 +325,7 @@ mod session_v3_g3b_import {
             &ks,
             id,
             (&blob, &token),
+            &Default::default(),
             &cache,
             &mut |_| Ok(None),
         );

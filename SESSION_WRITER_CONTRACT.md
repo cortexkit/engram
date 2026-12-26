@@ -620,6 +620,28 @@ A new discard while lease authority is uncertain still refuses `lease_acquiring`
 Signing waits until format 3 is available. The local prune runs in bounded
 batches and resumes after restart.
 
+The queued cloud discard can wait for days while another computer holds the
+session. If that computer goes on with the stream, the discard loses. When this
+computer takes the session over, and the verified cloud history of the stream
+ends after the durable end here, the takeover forgets the discard in the
+transaction that begins the import of the newer records. The stream then starts
+where the signed cloud history starts, and all of it is readable here. The other
+computer may have only the end of the conversation left, so signing the old
+floor would delete the last copy of the rest. The discard stays in every other
+case:
+
+- The cloud has nothing newer. Records that were admitted here after the discard
+  don't count, because the durable end here covers them.
+- The cloud has already confirmed the discard, also if another computer has made
+  a new container since then.
+- The discard was never queued for the cloud. It hides the stream here and
+  deletes nothing there.
+
+A `session.trim` above the discarded end stays requested. One below it was
+replaced by the discard and isn't requested again. The replies of
+`session.discard` don't change; a module sees the older part again in
+`session.read`.
+
 Cloud retention releases an entire payload object once every stream sharing
 that object in the session has discarded or trimmed past its ranges. This
 includes open slabs. Mixed slabs with a live range are never rewritten to
@@ -648,6 +670,12 @@ old head and takes it up again without uploading anything, and otherwise the
 removal is tried again later. With a Worker that doesn't know the operation, the
 container is released, and removed once the Worker knows it.
 
+A container that another computer wrote to is never removed this way. Locally, a
+removal needs a confirmed head in which the signed floor of every stream is its
+end, and no discard that is still waiting. The request names that head and the
+binding of this computer. If the container has another head or another holder by
+then, it stays, and the removal is called off.
+
 A module that gets its own older data back, for example on a computer restored
 from a backup, can admit such a session again. Engram's own store is not part of
 a backup, so the session is unknown there: it starts at offset zero and is
@@ -672,7 +700,8 @@ as its first copy, if all of this is true:
 
 - For every stream, the floor here is not above the cloud's, the end here is not
   below the cloud's, and the payload of every record in between is here. Records
-  that only the cloud has are imported first.
+  that only the cloud has are imported first. A stream whose waiting discard
+  loses against newer records counts as starting at the cloud's floor.
 - At least one stream has records here below the cloud's floor, and no module on
   this computer asked to trim or discard that far.
 - The cloud's head reserves no cut.

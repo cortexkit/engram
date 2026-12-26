@@ -57,6 +57,8 @@ macro_rules! computers {
     }};
 }
 
+mod unconfirmed_deletion;
+
 impl Rig {
     /// Go on with the conversation as its module does, up to record `to`, and
     /// fold everything.

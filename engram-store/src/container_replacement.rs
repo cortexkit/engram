@@ -187,11 +187,18 @@ fn compare(
     labels.extend(floors.keys().map(|label| (*label).to_owned()));
     labels.extend(cloud.ends.keys().cloned());
     for label in &labels {
-        let local = local_stream(conn, session, label)?;
+        let mut local = local_stream(conn, session, label)?;
         let cloud_floor = floors.get(label.as_str()).copied();
         let cloud_end = cloud.ends.get(label).copied();
         let in_cloud = cloud_floor.is_some() || cloud_end.is_some();
         let cloud_floor = cloud_floor.unwrap_or(0);
+        if let Some(cloud_end) = cloud_end {
+            // The import forgets such a deletion and adds everything that the
+            // cloud has of the stream, so it hides nothing.
+            if retention::outrun_discard(conn, session, label, cloud_floor, cloud_end)?.is_some() {
+                local.floor = cloud_floor;
+            }
+        }
         if stage == Stage::BeforeImport && (!local.known || !in_cloud) {
             // The import brings the whole stream, or the cloud has none of it.
             continue;
@@ -315,7 +322,9 @@ impl EngramStore {
     /// Prepare the import of the records that only the cloud has, without
     /// adopting its floors: the history here starts earlier and is going to
     /// replace the cloud's. A stream that this computer never had starts at the
-    /// cloud's floor. Returns false, changing nothing, if that isn't so any more.
+    /// cloud's floor, and so does one whose deletion here loses against newer
+    /// records in the cloud. Returns false, changing nothing, if the history here
+    /// can't replace the cloud's any more.
     pub fn begin_import_below_cloud_floors(
         &self,
         session: [u8; 16],
@@ -331,6 +340,7 @@ impl EngramStore {
                 "DELETE FROM session_verified_heads WHERE session_ref=?1",
                 [session],
             )?;
+            retention::forget_outrun_discards(conn, session, Some(cloud.state), cloud.ends)?;
             for stream in cloud.state.streams.iter().filter(|stream| stream.floor > 0) {
                 if local_stream(conn, session, &stream.label)?.known {
                     continue;

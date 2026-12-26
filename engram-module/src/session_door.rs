@@ -3387,13 +3387,14 @@ mod tests {
             .store
             .as_ref()
             .unwrap()
-            .put_takeover_confirmed_state(
+            .begin_takeover_import(
                 id,
-                &engram_store::SessionConfirmedState {
+                Some(&engram_store::SessionConfirmedState {
                     last_seq,
                     streams,
                     reservations: vec![],
-                },
+                }),
+                &Default::default(),
             )
             .unwrap();
         lease(state, id, LeaseState::Active);
@@ -3711,13 +3712,14 @@ mod tests {
                 .store
                 .as_ref()
                 .unwrap()
-                .put_takeover_confirmed_state(
+                .begin_takeover_import(
                     id,
-                    &engram_store::SessionConfirmedState {
+                    Some(&engram_store::SessionConfirmedState {
                         last_seq: 0,
                         streams: vec![],
                         reservations: vec![],
-                    },
+                    }),
+                    &Default::default(),
                 )
                 .unwrap_err(),
         );

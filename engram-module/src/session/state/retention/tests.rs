@@ -587,13 +587,14 @@ fn first_esc2_fold_refuses_broken_index_chain_and_excess_reservations() {
         .put_lease_state(&lease(engram_store::LeaseState::TakeoverVerify))
         .unwrap();
     f.store
-        .put_takeover_confirmed_state(
+        .begin_takeover_import(
             f.body.session_ref,
-            &engram_store::SessionConfirmedState {
+            Some(&engram_store::SessionConfirmedState {
                 last_seq: 1,
                 streams: vec![stream("S".into(), 1)],
                 reservations: vec![[254; 16]],
-            },
+            }),
+            &Default::default(),
         )
         .unwrap();
     f.store

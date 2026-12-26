@@ -555,6 +555,8 @@ pub(crate) fn import_above_local_history(
 /// Retention-aware session commits (ESC2) retain original sequences and signed
 /// stream floors, including gaps left by compaction. Older commits (ESC1)
 /// append only contiguous records beyond the already-uploaded sequence floor.
+/// `ends` is where every stream of the verified history ends.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn import_verified_session_head(
     store: &engram_store::EngramStore,
     target: &cloud::CloudTarget,
@@ -564,6 +566,7 @@ pub(crate) fn import_verified_session_head(
         &engram_core::cloud::token::TokenBlob,
         &engram_core::cloud::token::SignedToken,
     ),
+    ends: &std::collections::BTreeMap<String, u64>,
     cache: &session::read_cache::ReadCache,
     before_write: &mut impl FnMut(bool) -> Result<Option<serde_json::Value>, (String, String)>,
 ) -> Result<(), (String, String)> {
@@ -590,18 +593,19 @@ pub(crate) fn import_verified_session_head(
     store
         .invalidate_session_history(session_ref)
         .map_err(store_error)?;
-    if let Some(state) = &retention {
-        let lost_bytes = store
-            .put_takeover_confirmed_state(
-                session_ref,
-                &confirmed_session_state(state, token.body.last_seq),
-            )
-            .map_err(store_error)?;
-        EngramState::log_lost_records(session_ref, lost_bytes);
-    } else {
-        store
-            .reopen_lost_session_streams(session_ref)
-            .map_err(store_error)?;
+    let confirmed = retention
+        .as_ref()
+        .map(|state| confirmed_session_state(state, token.body.last_seq));
+    let import = store
+        .begin_takeover_import(session_ref, confirmed.as_ref(), ends)
+        .map_err(store_error)?;
+    EngramState::log_lost_records(session_ref, import.lost_bytes);
+    if import.reopened {
+        tracing::info!(
+            session = %hex16(&session_ref),
+            "another computer went on with a session that was deleted here before the cloud had \
+             confirmed that; it is kept"
+        );
     }
     let offsets = session::state::visit_records(
         target,
@@ -621,9 +625,11 @@ pub(crate) fn import_verified_session_head(
                 return Err("session verification lost its lease".into());
             }
             let encoded = session::records::encode(&record).map_err(|error| error.to_string())?;
-            if retention.is_some() {
+            if retention.is_some() || import.reopened {
                 // Compaction may have dropped whole slabs, so the history can
                 // have sequence gaps: import each record at its original seq.
+                // A deletion that is taken back can have removed records here
+                // that the cloud counts as uploaded.
                 // The store compares held records and refuses divergent bytes
                 // in the same transaction as any missing record/index writes.
                 return store
