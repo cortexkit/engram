@@ -191,7 +191,12 @@ fn still_used<B: SqlBackend>(rows: &SqlRows<B>, asked: &StartOver, now: u64) -> 
             .shown
             .iter()
             .find(|shown| shown.device == computer.device)
-            .is_none_or(|shown| last(computer) > last(shown))
+            .is_none_or(|shown| {
+                // Each on its own: a contact newer than the one that was shown
+                // counts also if the backup that was shown is newer still.
+                computer.newest_backup_at_ms > shown.newest_backup_at_ms
+                    || computer.last_contact_at_ms > shown.last_contact_at_ms
+            })
     });
     let recent =
         devices(&|computer| last(computer).is_some_and(|at| at > now.saturating_sub(RECENT_MS)));
@@ -223,6 +228,31 @@ fn describe<B: SqlBackend>(rows: &SqlRows<B>, genesis: &Genesis) -> R<Value> {
         "sessions": count("SELECT COUNT(*) AS n FROM v3_containers")?,
         "used_bytes": number("SELECT used_bytes AS n FROM v2_registers WHERE id=1")?,
     }))
+}
+
+/// Whether this attempt of the transaction may delete the backup. If not,
+/// `outcome` says why. An attempt that was rolled back may have left its own result
+/// there, so that is cleared before anything else.
+async fn may_start_over<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    asked: &StartOver,
+    now: u64,
+    removing: impl std::future::Future<Output = Result<bool>>,
+    outcome: &RefCell<Commit>,
+) -> Result<bool> {
+    outcome.replace(Commit::AccountChanged);
+    if removing.await? {
+        return Ok(false);
+    }
+    match find(rows, None, false, None).map_err(failed)? {
+        Found::Backup(genesis) if genesis.hash == asked.expected_genesis => {}
+        _ => return Ok(false),
+    }
+    if let Some(refusal) = still_used(rows, asked, now).map_err(failed)? {
+        outcome.replace(Commit::StillUsed(refusal));
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn refused(code: &str) -> Value {
@@ -318,18 +348,11 @@ impl EngramAccountDo {
         let now = worker::Date::now().as_millis();
         crate::do_rows::storage(&self.state)
             .transaction(move |txn| async move {
-                let removal = txn
-                    .get_multiple(vec!["purge_followup", "purge_usage_frozen", STARTED_OVER])
-                    .await?;
-                if removal.size() != 0 {
-                    return Ok(());
-                }
-                match find(&page, None, false, None).map_err(failed)? {
-                    Found::Backup(genesis) if genesis.hash == asked.expected_genesis => {}
-                    _ => return Ok(()),
-                }
-                if let Some(refusal) = still_used(&page, &asked, now).map_err(failed)? {
-                    *outcome.borrow_mut() = Commit::StillUsed(refusal);
+                let removing = async {
+                    let names = vec!["purge_followup", "purge_usage_frozen", STARTED_OVER];
+                    Ok(txn.get_multiple(names).await?.size() != 0)
+                };
+                if !may_start_over(&page, &asked, now, removing, &outcome).await? {
                     return Ok(());
                 }
                 // The alarm finds the account's objects by this id. An idle
@@ -348,5 +371,32 @@ impl EngramAccountDo {
             .await?;
         let committed = committed.replace(Commit::AccountChanged);
         Ok(committed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_attempt_that_stops_early_reports_nothing_of_an_earlier_one() {
+        let asked = StartOver {
+            account: String::new(),
+            expected_genesis: String::new(),
+            shown: Vec::new(),
+            although_recent: Vec::new(),
+        };
+        let gauge = Arc::new(rows_sql::InstanceGauge::new("start over".into()));
+        let rows = SqlRows::new(rows_sql::CountingSql::new(
+            Arc::new(rows_sql::MockSqlBackend::new()),
+            rows_sql::RequestCounters::new(gauge),
+        ));
+        for earlier in [Commit::Done, Commit::StillUsed(refused("computer_recent"))] {
+            let outcome = RefCell::new(earlier);
+            let removing = std::future::ready(Ok(true));
+            let goes_on = may_start_over(&rows, &asked, 0, removing, &outcome);
+            assert!(!futures_executor::block_on(goes_on).unwrap());
+            assert!(matches!(outcome.into_inner(), Commit::AccountChanged));
+        }
     }
 }

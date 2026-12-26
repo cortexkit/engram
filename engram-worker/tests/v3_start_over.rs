@@ -781,14 +781,14 @@ fn a_backup_with_a_computer_that_may_still_be_used_stays() {
     assert_eq!(show(&h, id)["state"], "present");
 
     // Both are longer ago now.
-    let age = |h: &mut WorkerHarness, days: i64| {
-        let at = now() as i64 - days * DAY;
+    let age = |h: &mut WorkerHarness, backup_days: i64, contact_days: i64| {
         h.with_worker_stopped(|dir| {
             let (db, _) = runtime::open_account_do(dir, id)?;
-            for sql in [
-                "UPDATE v3_generations SET published_at=?1",
-                "UPDATE v3_device_leases SET renewed_at=?1",
+            for (sql, days) in [
+                ("UPDATE v3_generations SET published_at=?1", backup_days),
+                ("UPDATE v3_device_leases SET renewed_at=?1", contact_days),
             ] {
+                let at = now() as i64 - days * DAY;
                 db.execute(sql, [at]).map_err(|error| error.to_string())?;
             }
             Ok(())
@@ -796,11 +796,18 @@ fn a_backup_with_a_computer_that_may_still_be_used_stays() {
         .unwrap();
         show(h, id)["computers"].clone()
     };
-    let shown = age(&mut h, 13);
+    let shown = age(&mut h, 13, 13);
     let old_client = Computer::new(&h, id, 32);
     old_client.pause_alarms();
     assert_eq!(ask(&h, &shown, &[]), refused("computer_recent"));
-    let shown = age(&mut h, 15);
+    // One of the two is newer than shown, and the other one is newer still.
+    for (earlier, later) in [((15, 20), (15, 17)), ((20, 15), (17, 15))] {
+        let shown = age(&mut h, earlier.0, earlier.1);
+        age(&mut h, later.0, later.1);
+        old_client.pause_alarms();
+        assert_eq!(ask(&h, &shown, &[]), refused("computers_changed"));
+    }
+    let shown = age(&mut h, 15, 15);
     assert_eq!(ask(&h, &shown, &[])["state"], "running");
 }
 
