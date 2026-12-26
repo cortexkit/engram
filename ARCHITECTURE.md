@@ -302,11 +302,13 @@ checkout to be a bound root in a fresh enumeration; otherwise the caller gives
 `targetRoot`, as mixed module and repo selections must.
 
 **Order and cadence.** A fleet capture runs `FLEET_CAPTURE_PASSES`: whole-db
-entries, ordinary filetrees, page-db entries, then filetrees marked
-`"capture": "after_databases"` (valid only on portable filetrees). So a late
+entries, ordinary filetrees (project folders among them), page-db entries,
+filetrees marked `"capture": "after_databases"` (valid only on portable
+filetrees), then folders that people fill. So a late
 entry's walk starts only after every database entry of the generation has
 finished reading its source. Within a pass, a module's entries are captured
-serially in its catalog's `entries` order. The scheduler (`scheduler.rs`, a
+serially in its catalog's `entries` order; the folders that people fill are in
+order of their entry ids instead. The scheduler (`scheduler.rs`, a
 five-minute sampler) runs a full capture once the last one is 24 hours old, and
 at 72 hours whatever the power state. No filesystem or session event triggers a
 capture: the event input is hard-wired off. On a metered network capture still
@@ -329,7 +331,38 @@ leaves out repo entries largest first (ties by entry id), carrying each one's
 newest published copy if that still fits. It records `repo_over_backup_limit`
 skips, names them in health, and publishes the rest. Module entries are never
 left out: if modules alone exceed the cap, the capture refuses
-`generation_closure_over_cap`.
+`generation_closure_over_cap`. The one exception is a folder that
+people fill.
+
+**Folders that people fill.** A portable filetree entry with
+`"filled_by_people": true` is a folder in which the module doesn't decide what
+lies. Nothing in it may cost another entry its backup (`staging_filled.rs`):
+
+- It is captured last, so every other count is exact by then, and it has no
+  part in the estimates that steer the others. It gets what is left of the
+  object cap, minus 64 objects for index pieces. Small files (packs) come first,
+  then the large ones from the smallest to the largest. The first that doesn't
+  fit ends it, and it and all larger ones are left out. Skip
+  `files_over_backup_limit`; an older copy of such a file isn't carried.
+- If not even the packs fit, or none of the files that have any content, nothing
+  new is taken and the last copy is carried if it fits. Skip
+  `folder_over_backup_limit`. The copies of such a folder that is missing or
+  can't be read wait for the same room.
+- If the packed index still needs more objects than the cap has, the largest
+  files of the folder that was captured last go first
+  (`repo_budget/filled.rs`), before any project folder is looked at.
+- Restore refuses two paths that a computer that ignores case can't tell apart.
+  In any other module folder such a pair sets the whole entry aside. Here the
+  first path in byte order stays, by the same rule of restore, and the others are
+  left out. Skip `name_pair_left_out`.
+- Files that can't be read are left out alone and links are reported, as in
+  project folders.
+
+Left-out files are only a note in health. A folder of which nothing new was
+backed up degrades it. In two cases capture can't tell such a folder from
+others and carries its last copy before anything is captured, like that of any
+module: in the backup of a single project, which reads no catalogs, and when the
+catalog of its module was rejected.
 
 **Staging.** Sealed objects, the manifest root, its newly sealed index pieces
 and an encrypted staging journal (`staging_journal.rs`, MessagePack, local
