@@ -105,7 +105,8 @@ fn offsets_signals_cover_trim_prune_takeover_and_compaction_journals() {
     lease(s, LeaseState::TakeoverVerify);
     let confirmed = s.session_confirmed_state(SESSION).unwrap().unwrap();
     check("takeover confirmation", &|| {
-        s.put_takeover_confirmed_state(SESSION, &confirmed).unwrap();
+        s.begin_takeover_import(SESSION, Some(&confirmed), &Default::default())
+            .unwrap();
     });
 }
 impl Fixture {
@@ -934,7 +935,8 @@ fn stream(label: &str, prefix: &[u8], end: u64) -> SessionStream {
 }
 fn mirror(s: &EngramStore, state: &SessionConfirmedState) {
     lease(s, LeaseState::TakeoverVerify);
-    s.put_takeover_confirmed_state(SESSION, state).unwrap();
+    s.begin_takeover_import(SESSION, Some(state), &Default::default())
+        .unwrap();
     lease(s, LeaseState::Active);
 }
 fn state(end: u64, seq: u64) -> SessionConfirmedState {
@@ -1727,7 +1729,7 @@ fn version_gate_refuses_every_local_retention_mutation_before_writing() {
         0
     );
     assert_code(
-        s.put_takeover_confirmed_state(SESSION, &state(200, 4)),
+        s.begin_takeover_import(SESSION, Some(&state(200, 4)), &Default::default()),
         "lease_not_takeover_verify",
     );
 }
@@ -1976,4 +1978,152 @@ fn prune_below_floor_waits_for_settled_attested_unreserved_head_and_keeps_stradd
         running(&[b'o'; 10]).finish()
     );
     assert_eq!(s.prune_session_below_floors(SESSION, 3).unwrap(), 0);
+}
+
+/// Two uploaded records that were deleted here while another computer has the
+/// lease, so that the cloud can't confirm it.
+fn deleted_while_held_elsewhere() -> Fixture {
+    let f = Fixture::new();
+    for _ in 0..2 {
+        append(&f.store, STREAM, &[b'a'; 50]);
+    }
+    mirror(&f.store, &state(100, 2));
+    lease(&f.store, LeaseState::Inactive);
+    f.store
+        .discard_session_stream(SESSION, STREAM, true, false)
+        .unwrap();
+    assert_eq!(deletion(&f.store), (100, Some(100)));
+    f
+}
+
+/// Where the stream starts here, and which deletion waits for the cloud.
+fn deletion(s: &EngramStore) -> (u64, Option<u64>) {
+    (
+        s.session_stream_read_floor(SESSION, STREAM)
+            .unwrap()
+            .map_or(0, |(floor, _)| floor),
+        s.session_cloud_discard_target(SESSION, STREAM).unwrap(),
+    )
+}
+
+fn ends(end: u64) -> std::collections::BTreeMap<String, u64> {
+    [(STREAM.to_owned(), end)].into()
+}
+
+#[test]
+fn newer_records_of_another_computer_win_against_a_deletion_the_cloud_never_got() {
+    // The head lists no floors, or the stream starts at one of these.
+    for signed in [None, Some(0), Some(50)] {
+        let f = deleted_while_held_elsewhere();
+        let s = &f.store;
+        lease(s, LeaseState::TakeoverVerify);
+        // The newer record isn't folded yet, so only the verified end shows it.
+        let head = signed.map(|floor| SessionConfirmedState {
+            last_seq: 3,
+            streams: vec![stream(STREAM, &[b'a'; 100][..floor], 100)],
+            reservations: vec![],
+        });
+        assert_eq!(
+            s.begin_takeover_import(SESSION, head.as_ref(), &ends(150))
+                .unwrap(),
+            TakeoverImport {
+                lost_bytes: 0,
+                reopened: true
+            }
+        );
+        let floor = signed.unwrap_or(0) as u64;
+        assert_eq!(deletion(s), (floor, None), "{signed:?}");
+        assert_eq!(
+            s.session_trim_status(SESSION, STREAM)
+                .unwrap()
+                .requested_floor,
+            floor
+        );
+        assert!(!s.session_floor_is_local_only(SESSION, STREAM).unwrap());
+        assert!(s.pending_session_discard_prunes().unwrap().is_empty());
+        assert_eq!(held_seqs(s), [1, 2]);
+        s.import_session_record(SESSION, 3, &frame(STREAM, 100, &[b'a'; 50]))
+            .unwrap();
+        assert_eq!(
+            s.session_stream_digest(SESSION, STREAM, 150)
+                .unwrap()
+                .unwrap()
+                .digest,
+            running(&[b'a'; 150]).finish()
+        );
+    }
+}
+
+#[test]
+fn a_deletion_stays_without_newer_records_or_once_the_cloud_confirmed_it() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Case {
+        NothingNewer,
+        WrittenHereAfterwards,
+        Confirmed,
+        /// The container that confirmed it is gone, and another computer began a
+        /// new one with everything it still had.
+        ConfirmedBefore,
+    }
+    for case in [
+        Case::NothingNewer,
+        Case::WrittenHereAfterwards,
+        Case::Confirmed,
+        Case::ConfirmedBefore,
+    ] {
+        let f = deleted_while_held_elsewhere();
+        let s = &f.store;
+        let (floor, end) = match case {
+            Case::NothingNewer => (0, 100),
+            Case::WrittenHereAfterwards => {
+                append(s, STREAM, &[b'a'; 50]);
+                (0, 150)
+            }
+            Case::Confirmed => (100, 150),
+            Case::ConfirmedBefore => {
+                let confirmed = SessionConfirmedState {
+                    last_seq: 2,
+                    streams: vec![stream(STREAM, &[b'a'; 100], 100)],
+                    reservations: vec![],
+                };
+                mirror(s, &confirmed);
+                s.clear_for_unenroll().unwrap();
+                (0, 150)
+            }
+        };
+        lease(s, LeaseState::TakeoverVerify);
+        let head = SessionConfirmedState {
+            last_seq: 3,
+            streams: vec![stream(STREAM, &[b'a'; 100][..floor], end)],
+            reservations: vec![],
+        };
+        let import = s
+            .begin_takeover_import(SESSION, Some(&head), &ends(end))
+            .unwrap();
+        assert!(!import.reopened, "{case:?}");
+        let queued = (case != Case::ConfirmedBefore).then_some(100);
+        assert_eq!(deletion(s), (100, queued), "{case:?}");
+    }
+}
+
+/// The module has a checkpoint for that, so it needs none of the older records.
+#[test]
+fn a_trim_above_a_forgotten_deletion_stays_requested() {
+    let f = deleted_while_held_elsewhere();
+    let s = &f.store;
+    for _ in 0..2 {
+        append(s, STREAM, &[b'a'; 50]);
+    }
+    mirror(s, &state(200, 4));
+    s.declare_session_checkpoint(SESSION, STREAM, 150, 200, 3)
+        .unwrap();
+    s.request_session_trim(SESSION, STREAM, 150, 3).unwrap();
+    lease(s, LeaseState::TakeoverVerify);
+    let import = s
+        .begin_takeover_import(SESSION, Some(&state(200, 5)), &ends(250))
+        .unwrap();
+    assert!(import.reopened);
+    assert_eq!(deletion(s), (0, None));
+    let trim = s.session_trim_status(SESSION, STREAM).unwrap();
+    assert_eq!((trim.requested_floor, trim.committed_floor), (150, 0));
 }

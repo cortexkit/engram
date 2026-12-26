@@ -353,8 +353,9 @@ fn a_floor_adopted_over_records_here_is_noted_as_lost_unless_they_were_trimmed()
             let cloud = cloud(&[(A, 2, 4), (B, 6, 9)]);
             if behind {
                 assert_eq!(
-                    s.put_takeover_confirmed_state(SESSION, &cloud.state)
-                        .unwrap(),
+                    s.begin_takeover_import(SESSION, Some(&cloud.state), &cloud.ends)
+                        .unwrap()
+                        .lost_bytes,
                     if trimmed { 40 } else { 60 }
                 );
             } else {
@@ -524,7 +525,7 @@ fn a_head_with_less_than_the_known_one_belongs_to_another_container() {
     };
     assert!(continues(Some(&known)) && continues(None), "nothing known");
     verifying(&s);
-    s.put_takeover_confirmed_state(SESSION, &known.state)
+    s.begin_takeover_import(SESSION, Some(&known.state), &known.ends)
         .unwrap();
     for (streams, same) in [
         (&[(A, 2, 4), (B, 1, 4)][..], true),
@@ -564,4 +565,45 @@ fn the_first_copy_counts_what_is_held_and_what_the_cloud_adds() {
             held + added
         );
     }
+}
+
+/// A stream was deleted here, and another computer went on with it before the
+/// cloud heard of that. The deletion is void, so it doesn't stand in the way of
+/// the older part of the other stream.
+#[test]
+fn a_deletion_that_lost_does_not_keep_a_replacement_from_joining_the_copies() {
+    let deleted = || {
+        let (dir, s) = store();
+        verifying(&s);
+        lease(&s, LeaseState::Inactive, TERM);
+        s.discard_session_stream(SESSION, B, true, false).unwrap();
+        lease(&s, LeaseState::TakeoverVerify, TERM);
+        assert_eq!(floor(&s, B), 4);
+        (dir, s)
+    };
+    let (_dir, s) = deleted();
+    let same_end = cloud(&[(A, 2, 4), (B, 1, 4)]);
+    assert_eq!(
+        compared(&s, &same_end, true),
+        CopyComparison::Kept { lost_bytes: 20 },
+        "the deletion still counts"
+    );
+
+    let (_dir, s) = deleted();
+    let mut cloud = cloud(&[(A, 2, 4), (B, 1, 5)]);
+    cloud.state.last_seq = 9;
+    assert_eq!(compared(&s, &cloud, true), CopyComparison::Here);
+    assert!(s
+        .begin_import_below_cloud_floors(SESSION, &cloud.compared())
+        .unwrap());
+    assert_eq!((floor(&s, A), floor(&s, B)), (0, 1));
+    assert_eq!(s.session_cloud_discard_target(SESSION, B).unwrap(), None);
+    let raw = engram_core::session_index::encode_record_frame(B, 4 * LEN, &payload(B, 4)).unwrap();
+    s.import_session_record(SESSION, 9, &raw).unwrap();
+    assert!(s
+        .begin_container_replacement(SESSION, TERM, &cloud.compared())
+        .unwrap());
+    assert_eq!((floor(&s, A), floor(&s, B)), (0, 1));
+    assert_eq!(s.session_wal_held_range(SESSION).unwrap(), Some((1, 9)));
+    assert!(s.pending_session_discard_prunes().unwrap().is_empty());
 }

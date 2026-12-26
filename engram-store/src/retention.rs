@@ -5,7 +5,10 @@ use super::*;
 
 mod discard;
 mod module_trims;
-pub(crate) use discard::{forget_discard, restart_discard, DISCARDS_TABLE, DISCARD_MIGRATION};
+pub(crate) use discard::{
+    forget_discard, forget_outrun_discards, outrun_discard, restart_discard, DISCARDS_TABLE,
+    DISCARD_MIGRATION,
+};
 pub(crate) use module_trims::{
     forget_module_trim, record_module_trim, reopen_at_module_trim, MODULE_TRIMS_MIGRATION,
     MODULE_TRIMS_TABLE,
@@ -83,6 +86,15 @@ pub struct CancelledSessionFloor {
 pub struct SealSessionCut {
     pub outcome: CutOutcome,
     pub cancelled_floors: Vec<CancelledSessionFloor>,
+}
+
+/// What `begin_takeover_import` changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TakeoverImport {
+    /// Bytes held here that the cloud's floors hide, see `adopt_confirmed_state`.
+    pub lost_bytes: u64,
+    /// A stream that was deleted here goes on, because another computer did.
+    pub reopened: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -870,21 +882,29 @@ impl EngramStore {
         })
     }
 
-    /// Persist an authenticated takeover snapshot before activating the lease or
-    /// importing its suffix. Checkpoints are deliberately not imported. Returns
-    /// how many bytes held here the cloud's floors hide, see
-    /// `adopt_confirmed_state`.
-    pub fn put_takeover_confirmed_state(
+    /// Prepare the import of a verified cloud history that has records which are
+    /// missing here, before the lease is activated. `state` has the signed floors
+    /// of the head, or is None if it lists none, and `ends` the end of every
+    /// stream together with the records that no fold has covered. Checkpoints are
+    /// deliberately not imported.
+    pub fn begin_takeover_import(
         &self,
         session: [u8; 16],
-        state: &SessionConfirmedState,
-    ) -> Result<u64, EngramStoreError> {
+        state: Option<&SessionConfirmedState>,
+        ends: &std::collections::BTreeMap<String, u64>,
+    ) -> Result<TakeoverImport, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
             let lease: Option<String> = conn.query_row("SELECT state FROM lease_state WHERE session_ref=?1",params![session],|r|r.get(0)).optional()?;
             if lease.as_deref()!=Some("takeover_verify") { return Err(store_conflict("lease_not_takeover_verify")); }
-            let lost=adopt_confirmed_state(conn,session,state,false)?;
+            // Read the durable ends first: adopting the state raises them.
+            let reopened=forget_outrun_discards(conn,session,state,ends)?;
+            let Some(state)=state else {
+                hub_cuts::lost::reopen_from_start(conn,session)?;
+                return Ok(TakeoverImport{lost_bytes:0,reopened});
+            };
+            let lost_bytes=adopt_confirmed_state(conn,session,state,false)?;
             conn.execute("INSERT INTO writer_fold_state(session_ref,compaction_cursor) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET compaction_cursor=excluded.compaction_cursor",params![session,if state.streams.iter().any(|s|s.floor>0) {Some(1i64)} else {None}])?;
-            Ok(lost)
+            Ok(TakeoverImport{lost_bytes,reopened})
         })
     }
 

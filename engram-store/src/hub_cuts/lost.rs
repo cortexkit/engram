@@ -182,11 +182,6 @@ impl EngramStore {
             .map(|lost| lost.is_some())
             .map_err(Into::into)
     }
-
-    /// See `reopen_from_start`.
-    pub fn reopen_lost_session_streams(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
-        self.with_session_change(Some(session), |conn| reopen_from_start(conn, session))
-    }
 }
 
 #[cfg(test)]
@@ -330,7 +325,10 @@ mod tests {
 
         // A session that was never trimmed has no floors in its commit.
         let (_dir, store, _) = ended("lost-same-account-untrimmed");
-        store.reopen_lost_session_streams(SESSION).unwrap();
+        store
+            .inner
+            .with_conn(|conn| reopen_from_start(conn, SESSION))
+            .unwrap();
         assert_eq!((floor(&store), lost(&store)), (0, None));
         assert!(!store.session_floor_is_local_only(SESSION, STREAM).unwrap());
 
