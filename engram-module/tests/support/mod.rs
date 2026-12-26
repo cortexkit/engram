@@ -487,38 +487,70 @@ enum ModuleChild {
 }
 
 impl ModuleChild {
-    fn start_kill(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Direct(child) => child.start_kill(),
-            Self::Supervised(module) => {
-                if let Some(pid) = module.status().unwrap().pid {
-                    #[cfg(unix)]
-                    rustix::process::kill_process(
-                        rustix::process::Pid::from_raw(pid as i32).unwrap(),
-                        rustix::process::Signal::KILL,
-                    )?;
-                    #[cfg(not(unix))]
-                    assert!(std::process::Command::new("taskkill")
-                        .args(["/F", "/T", "/PID", &pid.to_string()])
-                        .status()?
-                        .success());
-                }
+    fn kill_supervised(
+        module: &subc_daemon::SupervisedModule,
+        required: bool,
+    ) -> std::io::Result<()> {
+        use std::io::Error;
+
+        let status = module.status().map_err(Error::other)?;
+        let Some(pid) = status.pid else {
+            return if required {
+                Err(Error::other(
+                    "supervised module has no running process to kill",
+                ))
+            } else {
                 Ok(())
+            };
+        };
+        #[cfg(unix)]
+        rustix::process::kill_process(
+            rustix::process::Pid::from_raw(pid as i32)
+                .ok_or_else(|| Error::other("invalid supervised process ID"))?,
+            rustix::process::Signal::KILL,
+        )?;
+        #[cfg(windows)]
+        {
+            // The protected process grants only limited query, wait and terminate
+            // access. Check the supervisor's creation time on that same handle
+            // before stopping the module, not its descendants.
+            let start = status
+                .process_start_time
+                .ok_or_else(|| Error::other("supervised process has no recorded creation time"))?;
+            let process = subc_os::Process::open(pid)?
+                .ok_or_else(|| Error::other("supervised process is no longer present"))?;
+            if process.observe().map(|observation| observation.start_time) != Some(start) {
+                return Err(Error::other(
+                    "supervised process creation time did not match",
+                ));
+            }
+            if !process.terminate_with_exit_code(1)? {
+                return Err(Error::other("supervised process exited before termination"));
+            }
+            if !process.wait_for_exit(SETUP_TIMEOUT)? {
+                return Err(Error::other("terminated supervised process did not exit"));
             }
         }
+        Ok(())
     }
 
     async fn kill(&mut self) -> std::io::Result<()> {
         match self {
             Self::Direct(child) => child.kill().await,
-            Self::Supervised(_) => self.start_kill(),
+            Self::Supervised(module) => Self::kill_supervised(module, true),
         }
     }
 }
 
 impl Drop for ModuleProcess {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        let result = match &mut self.child {
+            ModuleChild::Direct(child) => child.start_kill(),
+            ModuleChild::Supervised(module) => ModuleChild::kill_supervised(module, false),
+        };
+        if let Err(error) = result {
+            eprintln!("could not terminate test module during cleanup: {error}");
+        }
     }
 }
 
@@ -1028,7 +1060,7 @@ pub(crate) async fn open_route_on(
     (daemon, module, consumer, route)
 }
 
-/// Kill the module with SIGKILL, as a crash would, and start a new module
+/// Force the module to exit, as a crash would, and start a new module
 /// process on the SAME daemon, so it finds the dead process's keystore and
 /// SQLite store exactly as they were left. Returns the new process and a fresh
 /// route to it; the old consumer's route died with the old process.
