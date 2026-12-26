@@ -219,8 +219,10 @@ test "${!#}" = 'https://github.com/nats-io/nats-server/releases/download/v2.15.3
 EOF
 cat > "$tmp/sha256sum" <<'EOF'
 #!/usr/bin/env bash
+set -eu
 read -r checksum archive
 test "$1:$checksum:$archive" = '-c:b202c46689a56b17e88939b6c53a25294021b000b9c7225209bcb1bbda347bad:nats-server-v2.15.3-windows-amd64.zip'
+echo "$archive: OK"
 EOF
 cat > "$tmp/cygpath" <<'EOF'
 #!/usr/bin/env bash

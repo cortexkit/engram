@@ -353,8 +353,8 @@ if [ "$windows_full" = yes ]; then
     *) echo "windows-full does not support $suite" >&2; exit 2 ;;
   esac
   # Never fall back to a runner-installed binary or the optional NATS test skips.
-  install_ci_nats
   start_windows_plan
+  install_ci_nats
   windows_message nats "$ENGRAM_NATS_SERVER"
 fi
 
