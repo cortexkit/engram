@@ -108,6 +108,13 @@ pub struct MisplacedDescriptor {
     pub claimed_module_id: String,
 }
 
+/// The module that a misplaced descriptor names, if there can be one with this id.
+/// An id is also the name of the module's folders, so one like `""` or `".."` names
+/// no module. As a path it would mean the folder of all modules.
+pub fn claimed_module(id: &str) -> Option<&str> {
+    crate::native_paths::windows_component_ok(id).then_some(id)
+}
+
 /// The verdict over a walk that covered the whole fleet: what capture does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FleetPlacement {
@@ -452,7 +459,10 @@ pub fn preflight_with_config_home(
             }
             // Neither module has a usable list, unless the named one has its own.
             Read::Misplaced(claimed) if !enrolled.contains(claimed) => {
-                vec![directory.clone(), claimed.clone()]
+                std::iter::once(directory.as_str())
+                    .chain(claimed_module(claimed))
+                    .map(str::to_owned)
+                    .collect()
             }
             _ => Vec::new(),
         })
@@ -1147,6 +1157,14 @@ mod tests {
         assert_eq!(report.matches("settings backup, as").count(), 1, "{report}");
         assert_eq!(preflight.exit_code(), 0, "a warning is no failure");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_claimed_module_has_the_name_of_one_folder() {
+        for id in ["", ".", "..", "a/b", "/", "a\\b", "C:"] {
+            assert_eq!(claimed_module(id), None, "{id:?}");
+        }
+        assert_eq!(claimed_module("example-2.old"), Some("example-2.old"));
     }
 
     /// Capture doesn't read the settings folder of such a module, so the report has

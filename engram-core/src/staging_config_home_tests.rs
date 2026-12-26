@@ -126,7 +126,9 @@ fn the_settings_folder_of_a_module_with_a_rejected_list_is_not_read() {
         ]}"#,
     )
     .unwrap();
-    let all = share_settings_exclusions([&mut engram], ["example"]);
+    // The other ids lead to the whole settings folder or out of it.
+    let rejected = ["", ".", "..", "../cortexkit", "/", "example"];
+    let all = share_settings_exclusions([&mut engram], rejected);
     assert_eq!(all.unread(), [Path::new("cortexkit/example")]);
     let data = root.join("data");
     let size = CaptureRoots::new(&data, Some(&config)).source_bytes(&engram);

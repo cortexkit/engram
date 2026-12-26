@@ -68,7 +68,8 @@ pub enum ModuleCatalog {
     Invalid {
         module_id: String,
         /// The module that the descriptor names, if that is another one than its
-        /// directory. Nothing says then what that module keeps on this computer.
+        /// directory and there can be one with this id. Nothing says then what that
+        /// module keeps on this computer.
         claimed_module_id: Option<String>,
         error: String,
     },
@@ -294,8 +295,11 @@ fn settle_module_id_mismatches(walked: Vec<Walked>) -> Vec<ModuleCatalog> {
                     engram_core::catalog_placement::FleetPlacement::Fatal { reason } => {
                         ModuleCatalog::Invalid {
                             error: reason,
+                            claimed_module_id: engram_core::catalog_placement::claimed_module(
+                                &misplaced.claimed_module_id,
+                            )
+                            .map(str::to_owned),
                             module_id: misplaced.directory,
-                            claimed_module_id: Some(misplaced.claimed_module_id),
                         }
                     }
                 }
@@ -601,6 +605,38 @@ mod tests {
             found[0]
         );
 
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The settings folder and the earlier backups are searched by the claimed id. An
+    /// empty one would match those of every module.
+    #[test]
+    fn only_an_id_that_can_be_a_folder_name_claims_a_module() {
+        let home = tempdir();
+        for (directory, claimed) in [("a", ""), ("b", "."), ("c", "x/y"), ("d", "example")] {
+            write_descriptor(&home, directory, claimed);
+        }
+        let claims: Vec<_> = discover(&home)
+            .modules
+            .into_iter()
+            .map(|module| match module {
+                ModuleCatalog::Invalid {
+                    module_id,
+                    claimed_module_id,
+                    ..
+                } => (module_id, claimed_module_id),
+                other => panic!("all of them are rejected: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            claims,
+            [
+                ("a".to_owned(), None),
+                ("b".to_owned(), None),
+                ("c".to_owned(), None),
+                ("d".to_owned(), Some("example".to_owned())),
+            ]
+        );
         let _ = std::fs::remove_dir_all(home);
     }
 

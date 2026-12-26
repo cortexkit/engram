@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::{
     refuse_symlink_root, CaptureMechanism, CapturePlan, CaptureRoots, EntryRoot, PageDbClosureNeed,
@@ -86,6 +86,18 @@ impl SettingsExclusions {
     }
 }
 
+/// Whether `path` is inside the settings folder. The folder itself doesn't count:
+/// left out, it would leave a backup without any settings.
+fn is_below_settings_folder(path: &Path) -> bool {
+    let folded = folded_components(path);
+    let folder = folded_components(Path::new(SETTINGS_FOLDER));
+    folded.len() > folder.len()
+        && folded.starts_with(&folder)
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
 /// Every path in the settings folder that `plan` declares as not portable, with the
 /// id of its entry.
 fn settings_paths(plan: &CapturePlan) -> impl Iterator<Item = (&str, &Path)> {
@@ -122,10 +134,12 @@ pub fn share_settings_exclusions<'a, 'b>(
         paths: plans
             .iter()
             .flat_map(|plan| SettingsExclusions::declared_by(plan).paths)
+            .filter(|path| is_below_settings_folder(path))
             .collect(),
         unread: rejected
             .into_iter()
             .map(|module_id| Path::new(SETTINGS_FOLDER).join(module_id))
+            .filter(|path| is_below_settings_folder(path))
             .collect(),
     };
     for plan in plans {
