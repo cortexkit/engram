@@ -44,7 +44,8 @@ printf 'pub fn value() -> u8 { 2 }\n' > "$outside/src/lib.rs"
 cargo generate-lockfile --manifest-path "$workspace/Cargo.toml" --quiet
 
 refresh_lock() {
-  cargo generate-lockfile --manifest-path "$workspace/Cargo.toml" --quiet
+  # Cargo reads the workspace's own .cargo/config.toml only from inside it.
+  (cd "$workspace" && cargo generate-lockfile --quiet)
 }
 expect_pass() {
   refresh_lock
@@ -103,5 +104,36 @@ cat >> "$workspace/first/Cargo.toml" <<'EOF'
 second = { path = "../second" }
 EOF
 expect_pass inside-path-dependency
+
+# A folder stands in for crates.io, so that the next cases need no network. The
+# resolved packages still name crates.io as their source.
+registry="$tmp/registry"
+mkdir -p "$registry" "$workspace/.cargo"
+cp -R "$outside" "$registry/outside-crate"
+printf '{"files":{}}\n' > "$registry/outside-crate/.cargo-checksum.json"
+cat > "$workspace/.cargo/config.toml" <<EOF
+[source.crates-io]
+replace-with = "folder"
+
+[source.folder]
+directory = "$registry"
+EOF
+echo 'outside-crate = "0.1"' >> "$workspace/first/Cargo.toml"
+expect_pass registry-dependency
+
+# The dependency tables stay the same, and only the override names a Git source.
+in_outside() {
+  git -C "$outside" -c user.name=selftest -c user.email=selftest@example.com \
+    -c commit.gpgsign=false "$@"
+}
+in_outside init --quiet
+in_outside add .
+in_outside commit --quiet -m fixture
+cat >> "$workspace/Cargo.toml" <<EOF
+
+[patch.crates-io]
+outside-crate = { git = "file://$outside" }
+EOF
+expect_fail git-patch "outside-crate from Git: git+file://"
 echo "all external path dependency self-tests passed"
 finished=1

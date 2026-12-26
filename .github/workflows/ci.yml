@@ -52,7 +52,7 @@ jobs:
         run: scripts/check-no-external-path-deps.selftest.sh
       - name: No external Cargo path dependencies
         run: scripts/check-no-external-path-deps.sh
-      - name: No dependency comes from a Git source
+      - name: No manifest declares a Git source
         run: scripts/check-path-dependencies.sh
       - uses: ./engram/.github/actions/setup-ci
         with:

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Keep Cargo path packages and local overrides inside this repository.
+# Keep Cargo path packages and local overrides inside this repository, and
+# refuse every package that comes from a Git source.
 set -euo pipefail
 repo_root="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 repo_root="$(cd "$repo_root" && pwd -P)"
@@ -36,6 +37,10 @@ def report(label, path):
 for package in packages:
     if package["source"] is None:
         report(f"package {package['name']}", package["manifest_path"])
+    elif package["source"].startswith("git+"):
+        # The resolved list also shows a Git source that no dependency table
+        # names, because an override in [patch] put it there.
+        violations.append(f"package {package['name']} from Git: {package['source']}")
 
 manifests = {os.path.join(root, "Cargo.toml")}
 manifests.update(package["manifest_path"] for package in workspace_packages)
@@ -68,9 +73,9 @@ if checked == 0:
     sys.exit(2)
 # Violations exit 3 so that a crash (exit 1) can't pass for a refusal.
 if violations:
-    print("external Cargo path dependencies FAILED:")
+    print("Cargo packages from outside the repository and the registry FAILED:")
     for violation in violations:
         print(f"  - {violation}")
     sys.exit(3)
-print("Cargo path dependency locations are inside the repository")
+print("Cargo path dependencies are inside the repository, and no package comes from Git")
 PY
