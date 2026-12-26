@@ -529,18 +529,24 @@ fn decline_revoke_preserves_store_and_disk() {
                 assert!(text.ends_with("(requested by a local program)"), "{text}");
                 // This computer's name was never read, so the question shows the
                 // start of its ID.
-                assert!(
-                    text.contains("remove computer 22222222 from your backups"),
-                    "{text}"
-                );
+                let removal = "remove computer 22222222";
                 if let Some(code) = enrolled["recoveryCode"].as_str() {
+                    assert!(
+                        text.contains(&format!("{removal} from your backups")),
+                        "{text}"
+                    );
                     assert!(text.contains("show a new recovery code"), "{text}");
                     assert!(
                         !text.contains(code),
                         "recovery codes must not enter presence prompts"
                     );
                 } else {
+                    assert!(
+                        text.contains(&format!("{removal} and change the backup keys")),
+                        "{text}"
+                    );
                     assert!(text.contains("your recovery key still works"), "{text}");
+                    assert!(text.contains("Move its Fonsos first"), "{text}");
                 }
             }
         });

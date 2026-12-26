@@ -49,6 +49,10 @@ pub(crate) fn routine_confirmation_operation(
     }
 }
 
+/// What a removal leaves behind on the removed computer, and what to do first.
+const LEAVES_CONVERSATIONS: &str =
+    ". Its backups stay. Move its Fonsos first: long conversations can't leave it afterwards.";
+
 /// How backup recovery changed since a pending removal started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyChange {
@@ -117,9 +121,23 @@ impl RevokePlan {
                 } else {
                     " from your backups and change the backup keys; your recovery key still works"
                 };
-                let words = |computer: &str| {
-                    format!("{effect} {computer}{keys}. Its backups stay until you delete them.")
+                // A long conversation is in the cloud with its older part, and
+                // a removed computer can't read that any more. A removal that
+                // goes on may have taken the computer off the list already, and
+                // the questions about an old recovery code have no room.
+                let starts = journal.is_none() && owed.is_none();
+                let vault_key_stays = change.is_none()
+                    && matches!(seal, Some(SealPlan::Vault(_)))
+                    && *moves_recovery == Some(false);
+                let (keys, after) = if starts && *decline_rotation {
+                    (keys, LEAVES_CONVERSATIONS)
+                } else if starts && vault_key_stays {
+                    let keys = " and change the backup keys; your recovery key still works";
+                    (keys, LEAVES_CONVERSATIONS)
+                } else {
+                    (keys, ". Its backups stay until you delete them.")
                 };
+                let words = |computer: &str| format!("{effect} {computer}{keys}{after}");
                 let room = SUMMARY_LIMIT.saturating_sub(width(&words("")));
                 let computer = hex_to_16(target).map_or_else(
                     || target.clone(),
@@ -1310,18 +1328,19 @@ mod tests {
         assert_eq!(
             ask(laptop, true, &[own, laptop, studio, mini]),
             "remove computer \"Laptop\" from your backups; the backup keys will not change. \
-             Its backups stay until you delete them."
+             Its backups stay. Move its Fonsos first: long conversations can't leave it afterwards."
         );
         // Two computers with one name, and one whose name was never read.
         assert_eq!(
             ask(studio, true, &[own, studio, mini]),
             "remove computer \"MacBook Pro\" (a2a2a2a2) from your backups; the backup keys will \
-             not change. Its backups stay until you delete them."
+             not change. Its backups stay. Move its Fonsos first: long conversations can't leave \
+             it afterwards."
         );
         assert_eq!(
             ask(unknown, true, &[own, unknown]),
             "remove computer a4a4a4a4 from your backups; the backup keys will not change. Its \
-             backups stay until you delete them."
+             backups stay. Move its Fonsos first: long conversations can't leave it afterwards."
         );
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
@@ -1374,10 +1393,25 @@ mod tests {
             let name = question.split('"').nth(1).unwrap();
             assert!(name.starts_with("Mira"), "{question}");
             assert!(name.ends_with("Studio"), "{question}");
-            assert!(
-                question.ends_with(". Its backups stay until you delete them."),
-                "{question}"
+            // The one question here that starts a removal and has room for it.
+            let warns = matches!(
+                plan,
+                RevokePlan::Remove {
+                    journal: None,
+                    owed: None,
+                    seal: Some(SealPlan::Vault(_)),
+                    moves_recovery: Some(false),
+                    change: None,
+                    ..
+                }
             );
+            let end = if warns {
+                " and change the backup keys; your recovery key still works. Its backups stay. \
+                 Move its Fonsos first: long conversations can't leave it afterwards."
+            } else {
+                ". Its backups stay until you delete them."
+            };
+            assert!(question.ends_with(end), "{question}");
             let loses_the_code = matches!(
                 plan,
                 RevokePlan::Remove {
