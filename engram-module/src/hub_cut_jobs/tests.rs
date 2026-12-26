@@ -141,16 +141,17 @@ async fn a_new_source_cut_wakes_the_idle_uploader_before_the_safety_poll() {
     seal(&state, ID, &[]).unwrap();
     assert!(store.hub_source_upload_pending(ID).unwrap());
 
-    // This fixture has no hub registration. A failed cut proves the uploader
-    // attempted it, without needing a live key service or object store.
+    // This fixture has no hub registration. A cut that waits for another
+    // attempt proves the uploader tried it, without needing a live key service
+    // or object store.
+    let attempted = || source_status(store, ID).unwrap()["upload"]["detail"] == "hub connect";
     tokio::time::timeout(Duration::from_millis(900), async {
-        while store.hub_source_upload_pending(ID).unwrap() {
+        while !attempted() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("a committed cut must wake the uploader before the safety poll");
-    assert_eq!(source_status(store, ID).unwrap()["state"], "failed");
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
 }
@@ -718,7 +719,7 @@ async fn mid_upload_refusal_leaves_receipts_and_deletes_even_the_incomplete_obje
 }
 
 #[tokio::test]
-async fn restart_fails_pending_uploads_and_releases_what_they_wrote() {
+async fn a_restart_goes_on_with_pending_uploads_and_releases_what_they_wrote() {
     let (_dir, descriptor, state) = setup();
     let store = state.store.as_ref().unwrap();
     let access = FixtureHub::default();
@@ -740,31 +741,35 @@ async fn restart_fails_pending_uploads_and_releases_what_they_wrote() {
     drop(state);
     let restarted = EngramStore::open(&descriptor).unwrap();
     restarted.recover_hub_source_uploads().unwrap();
-    for (id, count, bytes) in [(ID, 2, 43), (queued, 1, 0)] {
+    let mut begun = json!({"state":"queued","objects":0,"objectCount":2,"bytes":0});
+    begun["detail"] = json!("restart recovery");
+    let waiting = json!({"state":"queued","objects":0,"objectCount":1,"bytes":0});
+    for (id, upload) in [(ID, begun), (queued, waiting)] {
         assert_eq!(
             source_status(&restarted, id).unwrap(),
-            json!({"state":"failed","handoff":{"state":"not_started"},"upload":{"state":"failed","objects":0,"objectCount":count,"bytes":bytes},"failure":{"code":"cut_upload_interrupted","detail":"restart recovery"}})
+            json!({"state":"pending","handoff":{"state":"not_started"},"upload":upload})
         );
     }
-    assert!(restarted.session_cut_fence(SESSION).unwrap().is_none());
+    assert_eq!(
+        restarted.session_cut_fence(SESSION).unwrap(),
+        Some((ID, false))
+    );
     assert!(restarted
         .session_reserving_cuts(SESSION)
         .unwrap()
-        .is_empty());
+        .contains(&ID));
     let owed = owed_objects(&restarted);
     assert_eq!(owed.len(), 1);
     assert!(access.objects.has_chunks(&owed[0]));
-    let retry = [6; 16];
-    restarted
-        .seal_hub_session_cut(retry, &[item], AUTHOR, RECEIVER)
-        .unwrap();
-    // Let the new upload finish even though the previous cut's release failed.
+    // The new attempt doesn't wait until the hub has removed the old file.
     access
         .objects
         .inject(Operation::Release, Fault::Fail(HubError::Unavailable));
     let mut driver = Driver::default();
     driver.tick(&restarted, &access).await.unwrap();
-    assert_eq!(source_status(&restarted, retry).unwrap()["state"], "sealed");
+    for id in [ID, queued] {
+        assert_eq!(source_status(&restarted, id).unwrap()["state"], "sealed");
+    }
     let published = access.objects.published();
     assert!(!published.contains(&owed[0]));
     driver.tick(&restarted, &access).await.unwrap();
@@ -950,6 +955,7 @@ fn seal_checks_whole_containers_and_self_receiver_and_fences_unlisted_new_stream
 }
 
 pub(super) mod ended_backup;
+mod interrupted;
 pub(super) mod lifecycle;
 mod real_nats;
 pub(super) mod refused_sign_in;

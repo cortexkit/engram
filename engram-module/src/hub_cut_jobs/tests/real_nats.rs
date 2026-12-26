@@ -293,7 +293,7 @@ async fn a_move_finishes_while_nothing_on_the_hub_answers_its_releases() {
 }
 
 #[tokio::test]
-async fn a_restart_in_the_middle_of_an_upload_leaves_nothing_on_the_hub() {
+async fn a_restart_in_the_middle_of_an_upload_goes_on_and_leaves_nothing_on_the_hub() {
     let (federation, stream) = ready().await;
     let access = access(&federation, AUTHOR).await;
     let (_dir, descriptor, source) = setup();
@@ -318,22 +318,20 @@ async fn a_restart_in_the_middle_of_an_upload_leaves_nothing_on_the_hub() {
     };
     let store = source.store.as_ref().unwrap();
     store.recover_hub_source_uploads().unwrap();
-    assert_eq!(source_status(store, ID).unwrap()["state"], "failed");
+    assert_eq!(source_status(store, ID).unwrap()["state"], "pending");
     // The next attempt doesn't wait until the first one's file is gone.
-    let next = [5; 16];
-    seal(&source, next, &items).unwrap();
     Driver::default()
         .uploads(store, &access, &source.hub_cuts)
         .await
         .unwrap();
-    let status = source_status(store, next).unwrap();
+    let status = source_status(store, ID).unwrap();
     assert_eq!(status["state"], "sealed", "{status}");
-    let objects = sealed_objects(next, &status, 1);
+    let objects = sealed_objects(ID, &status, 1);
     assert!(!objects.contains(&interrupted));
 
     release_and_assert_gone(store, &access, &stream, &[interrupted]).await;
     assert_eq!(object_messages(&stream, &objects[0]).await, [3, 1]);
-    call_abort(&source, next);
+    call_abort(&source, ID);
     release_and_assert_gone(store, &access, &stream, &objects).await;
     assert_eq!(message_count(&stream).await, 0);
 }
@@ -762,7 +760,7 @@ enum Interrupt {
     LostConnection,
 }
 
-async fn interrupted_upload(interrupt: Interrupt, code: &str) {
+async fn interrupted_upload(interrupt: Interrupt) {
     let (mut federation, mut stream) = ready().await;
     // A killed leaf leaves the queued acks unanswered until their deadline;
     // the production 60 s would only slow this test down.
@@ -808,15 +806,25 @@ async fn interrupted_upload(interrupt: Interrupt, code: &str) {
     .expect("interrupted upload did not finish");
     result.unwrap();
     let status = source_status(store, ID).unwrap();
-    assert_eq!(status["state"], "failed", "{status}");
-    assert_eq!(status["failure"]["code"], code, "{status}");
-    let accepted = match interrupt {
-        // The small last frame fits after the second full frame is refused.
-        // Both belong to the same incomplete object.
-        Interrupt::DiscardNew => FRAME_WIRE_LEN + 19 + FRAME_WIRE_LEN - FRAME_PLAIN_LEN,
-        Interrupt::LostConnection => FRAME_WIRE_LEN,
-    };
-    assert_eq!(status["upload"]["bytes"], accepted, "{status}");
+    let mut upload = status["upload"].clone();
+    match interrupt {
+        Interrupt::DiscardNew => {
+            assert_eq!(status["state"], "failed", "{status}");
+            assert_eq!(status["failure"]["code"], "cut_store_full", "{status}");
+            // The small last frame fits after the second full frame is refused.
+            // Both belong to the same incomplete object.
+            let accepted = FRAME_WIRE_LEN + 19 + FRAME_WIRE_LEN - FRAME_PLAIN_LEN;
+            assert_eq!(upload["bytes"], accepted, "{status}");
+        }
+        Interrupt::LostConnection => {
+            assert_eq!(status["state"], "pending", "{status}");
+            assert_eq!(upload["detail"].take(), "object write", "{status}");
+            assert_eq!(
+                upload,
+                json!({"state":"queued","objects":0,"objectCount":2,"bytes":0,"detail":null})
+            );
+        }
+    }
     let deletes = store.hub_outstanding_deletes().unwrap();
     assert_eq!(deletes.len(), 1);
     assert_eq!(deletes[0].name, interrupted.to_string());
@@ -833,6 +841,14 @@ async fn interrupted_upload(interrupt: Interrupt, code: &str) {
     };
     release_and_assert_gone(store, &cleanup, &stream, &[interrupted]).await;
     assert_eq!(message_count(&stream).await, 2);
+    if let Interrupt::LostConnection = interrupt {
+        // The same cut goes on over the new connection.
+        driver.tick(store, &cleanup).await.unwrap();
+        let status = source_status(store, ID).unwrap();
+        assert_eq!(status["state"], "sealed", "{status}");
+        let objects = sealed_objects(ID, &status, 1);
+        assert_eq!(object_messages(&stream, &objects[0]).await, [3, 1]);
+    }
     let mut after = cleanup.0.get(&live).await.unwrap();
     assert_eq!(after.meta, live_meta);
     assert_eq!(after.chunks.next().await.unwrap().unwrap(), live_chunk);
@@ -840,7 +856,7 @@ async fn interrupted_upload(interrupt: Interrupt, code: &str) {
 
 #[tokio::test]
 async fn discard_new_after_the_first_chunk_fails_the_cut_and_releases_the_file() {
-    interrupted_upload(Interrupt::DiscardNew, "cut_store_full").await;
+    interrupted_upload(Interrupt::DiscardNew).await;
 }
 
 async fn assert_message_size_failure(
@@ -877,8 +893,8 @@ async fn hub_upload_reports_client_payload_limit_distinctly_from_store_full() {
 }
 
 #[tokio::test]
-async fn losing_the_leaf_after_the_first_chunk_fails_the_cut_and_releases_the_file() {
-    interrupted_upload(Interrupt::LostConnection, "hub_unavailable").await;
+async fn an_upload_goes_on_after_losing_the_leaf_and_releases_the_first_file() {
+    interrupted_upload(Interrupt::LostConnection).await;
 }
 
 #[tokio::test]

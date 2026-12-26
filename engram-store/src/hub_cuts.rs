@@ -175,6 +175,15 @@ pub(crate) const IMPORT_START_MIGRATION: Migration = Migration {
         CHECK(end_before IS NULL OR end_before>=0);",
 };
 
+pub(crate) const HUB_SILENCE_MIGRATION: Migration = Migration {
+    version: 93,
+    statements: "
+    -- How long the hub has confirmed nothing of this upload, in milliseconds.
+    -- Only time in which this computer was awake and trying counts.
+    ALTER TABLE session_hub_upload_jobs ADD COLUMN hub_silent_ms INTEGER NOT NULL DEFAULT 0
+        CHECK(hub_silent_ms>=0);",
+};
+
 pub(crate) const SEALED_KEY_SCHEME_MIGRATION: Migration = Migration {
     version: 76,
     statements: r#"
@@ -1892,6 +1901,26 @@ pub(crate) fn latch_source(
     cut_save(conn, row)
 }
 
+/// Queue the release of an ended attempt's files and let a new one start.
+fn requeue_source(
+    conn: &rusqlite::Connection,
+    id: [u8; 16],
+    detail: &str,
+    hub_silent_ms: u64,
+) -> rusqlite::Result<()> {
+    queue_source_deletes(conn, id, false)?;
+    conn.execute(
+        "DELETE FROM session_hub_object_tokens WHERE cut_id=?1",
+        params![id],
+    )?;
+    conn.execute(
+        "UPDATE session_hub_upload_jobs SET state='queued',objects=0,bytes=0,failure_detail=?2,hub_silent_ms=?3
+         WHERE cut_id=?1",
+        params![id, detail, sql_u64(hub_silent_ms)?],
+    )?;
+    Ok(())
+}
+
 fn fail_source(
     conn: &rusqlite::Connection,
     id: [u8; 16],
@@ -1971,33 +2000,69 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// How long the hub had confirmed nothing of this upload when the attempt
+    /// before this one ended. `None` if it has confirmed a part of this one.
+    pub fn hub_source_silence(
+        &self,
+        id: [u8; 16],
+    ) -> Result<Option<std::time::Duration>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT bytes,hub_silent_ms FROM session_hub_upload_jobs WHERE cut_id=?1",
+                    params![id],
+                    |row| Ok((get_unsigned(row, 0)?, get_unsigned(row, 1)?)),
+                )
+            })
+            .map(|(bytes, silent): (u64, u64)| {
+                (bytes == 0).then_some(std::time::Duration::from_millis(silent))
+            })
+            .map_err(Into::into)
+    }
+
     /// Queue the release of a partial attempt's files and let a new attempt
     /// start. Keep the cut pending and its history reserved. The new attempt
     /// writes under new names, so it does not wait for the old files to go.
+    /// `hub_silent` is how long the hub has confirmed nothing of this upload,
+    /// zero if it answered.
     pub fn reset_hub_source_upload(
         &self,
         id: [u8; 16],
         detail: &str,
+        hub_silent: std::time::Duration,
     ) -> Result<(), EngramStoreError> {
+        let hub_silent_ms = u64::try_from(hub_silent.as_millis()).unwrap_or(u64::MAX);
         self.with_conn_fenced(|conn| {
             if pending_source(conn, id)?.is_some() {
-                queue_source_deletes(conn, id, false)?;
-                conn.execute("DELETE FROM session_hub_object_tokens WHERE cut_id=?1", params![id])?;
-                conn.execute("UPDATE session_hub_upload_jobs SET state='queued',objects=0,bytes=0,failure_detail=?2 WHERE cut_id=?1", params![id, detail])?;
+                requeue_source(conn, id, detail, hub_silent_ms)?;
             }
             Ok(())
         })
     }
 
+    /// At a start no upload is running, so each one that had begun goes back
+    /// into the queue. Its content key and file names were only in memory, and
+    /// the next attempt makes new ones. An upload that had not begun, or that
+    /// was waiting for its next attempt, stays as it is.
     pub fn recover_hub_source_uploads(&self) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             for row in cut_rows(conn, HUB_UPLOADS_SQL)? {
-                fail_source(
-                    conn,
-                    row.cut_id,
-                    "cut_upload_interrupted",
-                    "restart recovery",
+                let id = row.cut_id;
+                let begun: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM session_hub_object_tokens WHERE cut_id=?1)",
+                    params![id],
+                    |row| row.get(0),
                 )?;
+                if !begun {
+                    continue;
+                }
+                let hub_silent_ms = conn.query_row(
+                    "SELECT CASE WHEN bytes>0 THEN 0 ELSE hub_silent_ms END
+                     FROM session_hub_upload_jobs WHERE cut_id=?1",
+                    params![id],
+                    |row| get_unsigned(row, 0),
+                )?;
+                requeue_source(conn, id, "restart recovery", hub_silent_ms)?;
             }
             conn.execute(
                 "UPDATE session_hub_outstanding_deletes SET held=0 WHERE held=1",
