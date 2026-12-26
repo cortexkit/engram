@@ -1034,9 +1034,10 @@ impl EngramState {
     }
 
     /// `backup.status.preRestoreCopies`: every directory under
-    /// `restore-backups/`, the state of its run, and when retention removes it.
-    /// `expiresUnix` is null when the copy is never removed automatically:
-    /// its restore run has not reached the Committed state, or the run's
+    /// `restore-backups/`, the state of its run, and in `expiresUnix` when its
+    /// seven days end. The copy is removed at least a day after that, once a
+    /// second look agrees. `expiresUnix` is null when the copy is never removed
+    /// automatically: its restore run has not reached the Committed state, or the run's
     /// recovery record cannot be read or does not record `keepBackup: true`
     /// (the user's consent to a temporary copy).
     pub(crate) fn pre_restore_copies_status(

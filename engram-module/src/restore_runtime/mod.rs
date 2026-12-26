@@ -863,14 +863,18 @@ impl EngramState {
         // The backup directory holds the pre-restore copy so an
         // operator can undo a bad restore by hand, most usefully shortly after
         // the restore. Once every entry of this run is Committed, the copy is
-        // kept for PRE_RESTORE_COPY_RETENTION_SECS (7 days) after the commit and
-        // then removed by `sweep_restore_retention` at boot or on a scheduler
-        // pass. A copy whose run rolled back or never resolved is never removed
+        // kept until this computer's clock shows PRE_RESTORE_COPY_RETENTION_SECS
+        // (7 days) after the commit. A look of `sweep_restore_retention`, at boot
+        // or on a scheduler pass, only notes that. A second look at least a day
+        // later removes the copy. If the clock was days behind during the restore,
+        // the copy can therefore go about a day after the clock is right.
+        // A copy whose run rolled back or never resolved is never removed
         // automatically, since it may be the only record of the prior state.
-        // The seven-day expiry requires recorded keepBackup consent. Unconsented safety
+        // This expiry requires recorded keepBackup consent. Unconsented safety
         // copies go to restore-unconsented/<id> and are never removed automatically;
         // backup.status.unconsentedRestoreCopies exposes them for operator cleanup.
-        // backup.status.preRestoreCopies lists opted-in copies and their expiry.
+        // backup.status.preRestoreCopies lists opted-in copies and when
+        // the seven days end.
         let backup_dir = kf.data_dir().join("restore-backups").join(&restore_hex);
 
         let scratch_dirs = targets

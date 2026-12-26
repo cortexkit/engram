@@ -60,7 +60,9 @@ pub(crate) struct RecoveredRestoreRun {
 
 /// How long a committed restore's pre-restore copy (`restore-backups/<id>/`)
 /// and a finished run's journal rows are kept after the run last changed
-/// state. See the retention comment in `restore_run`.
+/// state, by this computer's clock at both times. A copy stays longer, because a
+/// second look has to agree (`EXPIRED_COPY_SECOND_LOOK_SECS`). See the retention
+/// comment in `restore_run`.
 pub(crate) const PRE_RESTORE_COPY_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 
 /// How long after the first look that found a pre-restore copy expired a second

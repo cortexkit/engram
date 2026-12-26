@@ -126,7 +126,7 @@ A module's database can already be damaged when it is backed up. A restore gives
 
 If some data can't be read during a backup, the backup keeps the last copy of it. When you look into such a backup or restore from it, the answer names the data that is older than the backup, with the time at which it was read. Backups made by earlier versions don't have this information.
 
-When a restore replaces files, it keeps the originals for at least seven days unless you ask it not to.
+When a restore replaces files, it keeps the originals for at least seven days unless you ask it not to. The seven days go by the clock of this computer. If it was wrong during the restore, the originals can be deleted sooner, at the earliest about a day after the clock is right.
 
 ### Fonso archive files
 
