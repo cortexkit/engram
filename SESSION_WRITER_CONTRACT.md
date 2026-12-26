@@ -35,10 +35,15 @@ pub enum UploadError {
     InvalidInput(String),
     CloudPlaneVersionMismatch,
     StorageCeiling,
+    CreditExhausted(credit::Exhausted),
+    SteppedAside,
     BackupWipePending,
     Rejected(String),
 }
 ```
+
+`SteppedAside` is no answer of the cloud: the pass stopped itself because
+[uploads wait](#session-uploads-that-wait).
 
 `Rejected(String)` carries transport failures, malformed error responses and
 codes without a typed writer variant. It never consumes a pending tail claim.
@@ -395,6 +400,12 @@ the upload lane. Its latency is cloud upload time, which can exceed a minute
 for a large backlog. The pass it drives continues from what the earlier pass
 uploaded and does not upload those records again. An unknown session returns
 both offsets at zero with no cloud call.
+
+While [session uploads wait](#session-uploads-that-wait), `session.cover` runs no pass, waits for
+nothing and refuses nothing for that reason: it returns the coverage reached so
+far, so `cloudOffset` can be below `durableOffset`. Modules call it by
+themselves, so it follows the same rule as the periodic upload. A pass that it
+drives stops, and answers the same way, when that rule begins to hold.
 
 Door `session.offsets {sessionRef}` returns the same fields without running the
 writer or taking the upload lane, so it answers at once while an upload of the
@@ -780,6 +791,21 @@ that was marked as moved.
 
 The recorded replies are in the
 [session status samples](engram-module/contract-samples/engram-session-status-v1/README.md).
+
+### Session uploads that wait
+
+The periodic upload of a session waits while backups are paused, while the
+network is metered and `meteredUploadOptin` is off, and for 60 seconds after
+the cloud refused an upload for lack of credit. A pass that is running stops
+within about a minute; its journals let the next one go on from there. That is
+no failure and isn't counted as one. Everything local works meanwhile:
+`session.admit`, reads, checkpoints and trims are accepted, and a trim is signed
+with the next upload. What ends or protects something still reaches the cloud:
+binding a container before a write, renewing the device lease while a session
+has records that aren't uploaded, releasing an idle one, and `session.handoff`
+with the last fold it needs. Only an idle release that would need another
+upload first waits as well. After a refusal for lack of credit, one session at
+a time finds out whether there is credit again.
 
 ### Shared pre-dispatch refusals
 

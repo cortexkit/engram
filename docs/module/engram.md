@@ -62,7 +62,7 @@ A file that is replaced keeps its permissions on this computer. A new file gets 
 
 ### Fonso session history
 
-Modules save their Fonsos' conversation logs through Backup and Restore. Each log is written on this computer first. With cloud backup on, new history uploads about every five minutes.
+Modules save their Fonsos' conversation logs through Backup and Restore. Each log is written on this computer first. With cloud backup on, new history uploads about every five minutes. While [backups are paused](#pause-backups), the network is metered or your account is out of credit, it is still saved on this computer and uploads later.
 
 That history is what lets a Fonso move between your computers. Fonsos and Projects runs the move. It travels as encrypted data through CortexKit's shared storage, not through your backup account, so it works with or without cloud backup.
 
@@ -112,9 +112,13 @@ Run `ck health engram --verbose`. Its summary is one line, such as "Backed up 3 
 
 ### Pause backups
 
-Pause backups in the CortexKit desktop app, until a time you choose or until you resume them. A backup that is uploading stops within a minute, also one you started yourself. What it has uploaded is kept. A backup that is still reading your data finishes reading and waits. When the pause ends, the upload goes on at once from where it stopped.
+Pause backups in the CortexKit desktop app, until a time you choose or until you resume them. Every upload that is running stops within a minute, also a backup you started yourself and the backup of a single project. What it has uploaded is kept. A backup that is still reading your data finishes reading and waits. When the pause ends, the upload goes on at once from where it stopped.
 
-You can still start a backup yourself during a pause. Copying a project's files that you asked for goes on, and conversations are saved as usual.
+Conversations are saved on this computer as usual, but they don't upload during a pause. Moving a Fonso to another computer and copying a project's files between your computers go on. You can still start a backup yourself during a pause.
+
+### If you run out of credit
+
+**This isn't in force yet.** Today, no account is stopped for lack of credit, and no backup is deleted because of it. When it is in force: once your CortexKit account runs out of credit, nothing new uploads, neither backups nor conversations. Everything stays on this computer and waits. Reading your backups and restoring from them go on working. The backup page and `ck health engram` show the day on which your cloud backups will be deleted, 30 days after the credit ran out. After that day, nobody can bring them back. Add credit to your CortexKit account before then: uploads go on by themselves about a minute later.
 
 ### Restore
 
@@ -271,7 +275,7 @@ Backup and Restore never rewrites this file or makes a backup copy of it. If the
 
 ### `/meteredUploadOptin`
 
-Whether scheduled uploads may run on a metered network, such as a phone hotspot. When it's off, backups are made on this computer and wait to upload until you're on an unmetered network. After three waiting backups, no new ones are made until those have uploaded. This setting applies on macOS, Linux and Windows. If the system doesn't report the network cost, Backup and Restore treats it as unmetered.
+Whether scheduled backups and conversations may upload on a metered network, such as a phone hotspot. When it's off, backups are made and conversations are saved on this computer, and both wait to upload until you're on an unmetered network. A scheduled upload that is running stops within about a minute when this computer changes to a metered network, and later goes on from where it stopped. After three waiting backups, no new ones are made until those have uploaded. What you ask for yourself, such as **Back up now**, uploads anyway. This setting applies on macOS, Linux and Windows. If the system doesn't report the network cost, Backup and Restore treats it as unmetered.
 
 Default: `false`. Applies live.
 
@@ -312,7 +316,7 @@ The health summary is one line. It may show these sentences:
 - **"No cloud backup has completed yet."** Setup is done, but nothing has uploaded yet. The first upload creates the cloud copy of your account.
 - **"Cloud backup 2 days behind"** or **"Cloud backup is stale (last backed up 5 days ago)."** Uploads have fallen behind. Look for another sentence on the same line that explains why.
 - **"Capture halted while 3 backups await upload."** Backups are waiting for uploads to finish. Fix the upload problem, and backups resume.
-- **"Backups are waiting because this network is metered. Connect to another network, or turn on Upload on metered networks."** Your system reports this network as metered, such as a phone hotspot, and [`/meteredUploadOptin`](#metereduploadoptin) is off. After three waiting backups, no new ones are made until they upload.
+- **"Backups and conversations wait to upload because this network is metered. Connect to another network, or turn on Upload on metered networks."** Your system reports this network as metered, such as a phone hotspot, and [`/meteredUploadOptin`](#metereduploadoptin) is off. After three waiting backups, no new ones are made until they upload.
 - **"Capture halted after 3 consecutive capture failures."** Backups failed three times in a row. Backup and Restore now tries once a day, and at once when something changes, such as an update or a module's data. Look in the [log](#read-the-log) for the reason.
 - **"Not enough free disk space for the next backup: …"** The sentence says how much space the backup needs and how much is free. Make room on the disk, and the backup starts within five minutes.
 - **"Cloud backup is waiting: the storage limit is full (121.2 of 128.8 GB used)."** The new backup would exceed your account's storage limit. Raise the limit or keep fewer backups. Health shows the amount used and the limit when the cloud reports both.
