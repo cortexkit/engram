@@ -424,16 +424,16 @@ impl Incoming<'_> {
                     finished(&mut offer, Phase::TimedOut, (self.now)());
                     save(self.store, &offer)?;
                 }
-                Phase::Pending if read_answers && offer.card_id.is_none() => {
+                Phase::Pending if read_answers => {
                     if let Ok(computers) = self.modules.computers().await {
                         if computers.require(&owner(&offer)).is_ok() {
-                            let _ = consent::recover_filing(
-                                self.modules,
-                                self.store,
-                                &mut offer,
-                                self.now,
-                            )
-                            .await;
+                            let (modules, store) = (self.modules, self.store);
+                            let _ = if offer.card_id.is_none() {
+                                consent::recover_filing(modules, store, &mut offer, self.now).await
+                            } else {
+                                consent::replace_unknown_card(modules, store, &mut offer, self.now)
+                                    .await
+                            };
                         }
                     }
                 }

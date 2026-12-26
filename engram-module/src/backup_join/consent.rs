@@ -61,6 +61,35 @@ fn binding_matches(offer: &BackupJoinOffer, record: &Value) -> bool {
     record.get("binding") == Some(&json!({"request": &offer.request, "computer": &offer.computer}))
 }
 
+fn is_unknown_card(error: &Refusal) -> bool {
+    matches!(
+        error.0.as_str(),
+        "elicitation_not_found" | "elicitation_not_owner"
+    )
+}
+
+/// Ask again if Approvals no longer knows the card of `offer`, because an older
+/// state of its data was put back. Nobody could answer that card any more. Call
+/// this after `answers`, so that a card that was only settled isn't taken for one.
+pub(super) async fn replace_unknown_card(
+    modules: &dyn Modules,
+    store: &EngramStore,
+    offer: &mut BackupJoinOffer,
+    now: fn() -> u64,
+) -> Result<(), Refusal> {
+    match modules
+        .consent("consent.get", json!({"elicitation_id": &offer.card_id}))
+        .await
+    {
+        Err(error) if is_unknown_card(&error) => {
+            offer.card_id = None;
+            save(store, offer)?;
+            recover_filing(modules, store, offer, now).await
+        }
+        known => known.map(drop),
+    }
+}
+
 fn card_id(record: &Value) -> Result<&str, Refusal> {
     record["elicitation_id"]
         .as_str()
@@ -256,11 +285,7 @@ pub(super) async fn withdraw_duplicate(
             .await
         {
             Ok(_) => (),
-            Err(error)
-                if matches!(
-                    error.0.as_str(),
-                    "elicitation_not_found" | "elicitation_not_owner"
-                ) => {}
+            Err(error) if is_unknown_card(&error) => {}
             Err(error) => return Err(error),
         }
         offer.card_id = Some(answer.clone());
@@ -278,10 +303,25 @@ pub(super) async fn withdraw(
     let Some(card) = offer.card_id.as_deref() else {
         return Err(unavailable());
     };
-    let record = modules
+    match modules
         .consent("consent.withdraw", json!({"elicitation_id": card}))
-        .await?;
-    apply_record(store, offer, &record, now, false)?;
+        .await
+    {
+        Ok(record) => apply_record(store, offer, &record, now, false)?,
+        Err(error) if is_unknown_card(&error) => {
+            answers(modules, store, now).await?;
+            *offer = store
+                .backup_join_offer(&offer.request)
+                .map_err(crate::store_error)?
+                .ok_or_else(unavailable)?;
+            if offer.phase == Phase::Pending {
+                // Nobody can answer a card that Approvals doesn't know.
+                finished(offer, Phase::Withdrawn, now);
+                save(store, offer)?;
+            }
+        }
+        Err(error) => return Err(error),
+    }
     if offer.phase == Phase::Pending {
         return Err(unavailable());
     }

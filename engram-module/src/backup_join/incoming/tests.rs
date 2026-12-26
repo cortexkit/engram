@@ -940,6 +940,38 @@ async fn backup_join_goes_on_after_approvals_was_restored() {
     assert_eq!(f.store.backup_join_consent_cursor().unwrap(), 2);
 }
 
+/// An older state of Approvals that was put back doesn't know the open card.
+#[tokio::test]
+async fn backup_join_asks_again_when_approvals_no_longer_knows_the_card() {
+    let f = Fixture::new();
+    f.file("r").await.unwrap();
+    f.tick().await;
+    assert_eq!(f.double.cards.lock().unwrap().filed.len(), 1);
+
+    f.double.cards.lock().unwrap().live = None;
+    f.tick().await;
+    {
+        let mut cards = f.double.cards.lock().unwrap();
+        assert_eq!(cards.filed.len(), 2);
+        cards.answer("allow", Some("verified"), None);
+    }
+    f.tick().await;
+    assert_eq!(f.status("r").await, json!({"state":"approved"}));
+}
+
+#[tokio::test]
+async fn backup_join_can_be_cancelled_when_approvals_no_longer_knows_the_card() {
+    let f = Fixture::new();
+    f.file("r").await.unwrap();
+    f.double.cards.lock().unwrap().live = None;
+    assert_eq!(
+        f.send(REQUEST, json!({"request":"r", "withdraw":true}))
+            .await
+            .unwrap(),
+        json!({"state":"withdrawn"})
+    );
+}
+
 #[tokio::test]
 async fn backup_join_does_not_confirm_cancellation_until_the_card_is_withdrawn() {
     let f = Fixture::new();
