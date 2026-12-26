@@ -440,6 +440,17 @@ fn journal_phase(store_path: &std::path::Path) -> Option<String> {
         .ok()
 }
 
+async fn wait_for_journal_phase(store_path: &std::path::Path, phase: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while journal_phase(store_path).as_deref() != Some(phase) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the wipe never reached {phase}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// Land the enrolled device's genesis in the cloud, as the first backup would.
 /// Enabling backup is the human bootstrap, so this one request carries the
 /// account JWT; nothing the module does afterwards needs it.
@@ -515,6 +526,9 @@ fn wipe_outliving_its_token_finishes_on_resume_without_any_login() {
             call(&mut stream, route, "engram.backup_wipe", fresh, true).await
         });
         wait_for_cloud_wipe(&worker, account).await;
+        // The computer has to have noted that the cloud took the act in. Until
+        // then a later call asks again.
+        wait_for_journal_phase(&store_path, "joining").await;
         pending.abort();
         assert_eq!(
             support::prompt_events(&daemon.operator_events).len(),
@@ -523,7 +537,7 @@ fn wipe_outliving_its_token_finishes_on_resume_without_any_login() {
         );
         let (_module, mut stream, route) =
             support::crash_and_restart_engram_route(&daemon, module).await;
-        assert_eq!(journal_phase(&store_path).as_deref(), Some("prepared"));
+        assert_eq!(journal_phase(&store_path).as_deref(), Some("joining"));
         let lifecycle_posts = proxy
             .take_requests()
             .iter()
@@ -624,10 +638,11 @@ fn resume_keeps_local_state_when_this_device_already_published_to_the_wiped_acco
         fresh["fresh"] = json!(true);
         let pending = tokio::spawn(async move { call(&mut stream, route, "engram.backup_wipe", fresh, true).await });
         wait_for_cloud_wipe(&worker, account).await;
+        wait_for_journal_phase(&store_path, "joining").await;
         pending.abort();
         let (_module, mut stream, route) = support::crash_and_restart_engram_route(&daemon, module).await;
         finish_cloud_wipe(&worker, account);
-        assert_eq!(journal_phase(&store_path).as_deref(), Some("prepared"));
+        assert_eq!(journal_phase(&store_path).as_deref(), Some("joining"));
 
         // Stand in for a daemon that published while the journal was
         // unfinished: set the journal aside, publish, and put it back.
@@ -644,7 +659,7 @@ fn resume_keeps_local_state_when_this_device_already_published_to_the_wiped_acco
         let published = call(&mut stream, route, "backup.run", json!({"descriptorPath":descriptor,"sourceRoot":source,"workerUrl":proxy.url()}), true).await;
         assert_eq!(published["result"]["published"], true, "{published}");
         db.execute(
-            "INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase) VALUES(1,?1,?2,'prepared')",
+            "INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase) VALUES(1,?1,?2,'joining')",
             rusqlite::params![journal_account, record_wire],
         )
         .unwrap();
@@ -1192,6 +1207,7 @@ fn retention_change() -> engram_core::control::LifecycleAct {
 /// The wipe was recorded but never reached the cloud, and then the history of
 /// the account went on. The recorded act can't land any more, so a resume has to
 /// sign the wipe again, or no backup from this computer uploads ever again.
+/// Other computers may have backed up since, so the person is asked once more.
 #[test]
 fn an_unsent_wipe_is_signed_again_after_another_record_took_its_place() {
     if support::run_as_ckdev_test() {
@@ -1238,11 +1254,14 @@ fn an_unsent_wipe_is_signed_again_after_another_record_took_its_place() {
         assert_eq!(reply["result"]["complete"], true, "{reply}");
         assert_eq!(wipe_posts(&proxy), 1, "the wipe is sent once, at its new place");
         assert_eq!(cloud_generations(&worker, account), 0);
+        let asked = support::prompt_events(&daemon.operator_events);
         assert_eq!(
-            support::prompt_events(&daemon.operator_events).len(),
-            prompts,
-            "the person agreed to this wipe when it was recorded"
+            asked.len(),
+            prompts + 1,
+            "once before it is sent, and not again to finish it"
         );
+        let question = asked.last().unwrap().to_string();
+        assert!(question.contains("of all computers up to now"), "{question}");
         let next = call(&mut stream, route, "backup.run", backup, true).await;
         assert_eq!(next["result"]["published"], true, "{next}");
     });

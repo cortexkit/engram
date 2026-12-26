@@ -1282,6 +1282,39 @@ pub(crate) const GATED_METHOD_NAMES: [&str; 15] = [
     "session.park_repair",
 ];
 
+/// Connect the operator on this route, as the daemon does before it sends a
+/// request.
+pub(crate) fn bind_operator(state: &EngramState, channel: u16, epoch: u32) {
+    state.management_routes.lock().unwrap().insert(
+        channel,
+        session_offsets_watch::Binding {
+            epoch,
+            principal: Some(subc_protocol::Principal::Direct),
+            scoped: false,
+            operator_app: None,
+            paired_desktop: false,
+            paired_peer_name: None,
+            local_module: false,
+            join_computer: None,
+        },
+    );
+}
+
+/// The names of the management operations that the manifest declares.
+pub(crate) fn manifest_operations() -> std::collections::BTreeSet<String> {
+    manifest(DEFAULT_MODULE_ID)
+        .provides
+        .iter()
+        .find_map(|role| match role {
+            subc_protocol::manifest::ProviderRole::ManagementSurface { operations, .. } => {
+                let names = operations.iter().map(|operation| operation.name.clone());
+                Some(names.collect())
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
 /// Drive `handle_management_request` up to the presence gate, so the test
 /// sees exactly the decision the gate makes. An empty `subc_ops` is the
 /// daemon that does not advertise `operator.confirm`, the branch an older
@@ -1302,6 +1335,7 @@ pub(crate) async fn presence_refusal(
     )
     .unwrap();
     let (tx, mut rx) = mpsc::channel::<Frame>(1);
+    bind_operator(state, 3, 0);
     handle_management_request(request, &tx, state)
         .await
         .unwrap();
@@ -1705,6 +1739,7 @@ pub(crate) async fn backup_status_wire_reply(
     )
     .unwrap();
     let (tx, mut rx) = mpsc::channel::<Frame>(1);
+    bind_operator(state, 3, 0);
     handle_management_request(request, &tx, state)
         .await
         .unwrap();

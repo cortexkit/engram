@@ -713,29 +713,51 @@ pub(crate) fn restore_origin(
     }
 }
 
-/// Remember for each restored module whose backup its data comes from. Runs
-/// before the first file is in place: a module may open its data as soon as it
-/// is there, also if this process stops before the restore has finished. A note
-/// about a restore that then fails changes nothing, because the module asks
-/// only about conversations that it finds in its data.
-pub(crate) fn record_restored_author(
-    store: &engram_store::EngramStore,
-    origin: RestoreOrigin,
-    entries: &[engram_core::commit::Entry],
-) -> Result<(), (String, String)> {
-    // The signer of an unresolved origin isn't proven.
-    if origin.this_machine.is_none() {
-        return Ok(());
+/// Which modules' data a restore brings back, and whose backup it comes from.
+pub(crate) struct RestoredData {
+    author: [u8; 16],
+    modules: std::collections::BTreeSet<String>,
+}
+
+impl RestoredData {
+    pub(crate) fn of(origin: RestoreOrigin, entries: &[engram_core::commit::Entry]) -> Self {
+        let modules = entries
+            .iter()
+            // The signer of an unresolved origin isn't proven.
+            .filter(|_| origin.this_machine.is_some())
+            .filter_map(|entry| entry.entry_id.split_once('/'))
+            .map(|(module, _)| module)
+            .filter(|module| *module != "repo")
+            .map(str::to_owned)
+            .collect();
+        Self {
+            author: origin.author,
+            modules,
+        }
     }
-    let modules: std::collections::BTreeSet<_> = entries
-        .iter()
-        .filter_map(|entry| entry.entry_id.split_once('/'))
-        .map(|(module, _)| module)
-        .filter(|module| *module != "repo")
-        .collect();
-    store
-        .record_restored_author(modules, origin.author)
-        .map_err(|error| ("restore_journal_failed".into(), error.to_string()))
+
+    /// Remember it, so that the module may go on with the conversations of the
+    /// computer that made the backup. Only a restore that succeeded may do that: after
+    /// any other one the module has none of that computer's data.
+    ///
+    /// Where the data went doesn't matter. The data of a module is always
+    /// restored into a folder first and put in place later.
+    pub(crate) fn remember(
+        &self,
+        store: &engram_store::EngramStore,
+    ) -> Result<(), (String, String)> {
+        store
+            .record_restored_author(self.modules.iter().map(String::as_str), self.author)
+            .map_err(|error| {
+                (
+                    "restore_journal_failed".into(),
+                    format!(
+                        "the data was restored, but Engram couldn't save which computer's backup \
+                         it comes from: {error}"
+                    ),
+                )
+            })
+    }
 }
 
 pub(crate) fn restore_origin_warnings(origin: RestoreOrigin) -> Vec<serde_json::Value> {

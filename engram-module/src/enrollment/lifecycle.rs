@@ -128,8 +128,9 @@ enum AccountListing {
 /// token, which an account with an empty roster cannot mint, so a 404 there is
 /// unobservable by construction.
 ///
-/// Fails closed in both directions that matter: a transport failure returns
-/// Err rather than "absent", and a response with NO roster field returns Err
+/// Fails closed in every direction that matters: a transport failure returns
+/// Err rather than "absent", and so does a 404 that isn't the account's own
+/// answer, for example for a route that the cloud doesn't know. A response with NO roster field returns Err,
 /// rather than reading a missing field as an empty roster. The caller deletes
 /// the only copy of a device key on the strength of this answer.
 fn account_listing(
@@ -156,7 +157,7 @@ fn account_listing(
                 AccountListing::OnlyOthers
             })
         }
-        Err(cloud::CloudError::Rejected(404, _)) => Ok(AccountListing::Nobody),
+        Err(error) if error.is_account_gone_refusal() => Ok(AccountListing::Nobody),
         Err(error) => Err(error),
     }
 }
@@ -438,15 +439,6 @@ impl EngramState {
         loop {
             let result = match target.purge_execute(ks.account_id) {
                 Ok(result) => result,
-                Err(cloud::CloudError::Rejected(412, _)) => {
-                    return complete_local_purge(
-                        self,
-                        kf,
-                        store,
-                        ks.account_id,
-                        json!({"ok":"purged","reconciled":true,"evidence":"purge_fence"}),
-                    );
-                }
                 Err(error) => {
                     match account_listing(&target, ks.account_id, ks.device_pseudonym) {
                         Ok(AccountListing::Nobody | AccountListing::OnlyOthers) => {

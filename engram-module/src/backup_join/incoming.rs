@@ -1,5 +1,5 @@
 use super::{
-    ceremony::{check_request, is_permanent, ApprovalError, Ceremony},
+    ceremony::{check_request, is_permanent, requesting_key, ApprovalError, Ceremony},
     consent,
     ports::{refusal, unavailable, LiveModules, Modules, Refusal, RETRY_AFTER_MS},
     Computer, DAY_MS, REQUEST, RETENTION_MS, STATUS,
@@ -9,7 +9,8 @@ use crate::{
         now_ms,
         request_keys::{Answer, Refusal as CallRefusal},
     },
-    enrollment::key_refresh::requested_account,
+    enrollment::key_refresh::{requested_account, NOT_LISTED},
+    operator_confirm::{quoted_to_fit, width},
     store_error, EngramState,
 };
 use engram_store::{BackupJoinOffer as Offer, BackupJoinPhase as Phase, EngramStore};
@@ -29,7 +30,40 @@ const MINUTE_MS: u64 = 60 * 1_000;
 //   still have to come off the list.
 // It becomes `Approved` when the answer is handed out. From then on the other
 // computer may hold the keys, so only a person may remove it.
+//
+// An ended one becomes `Failed` and loses its challenge once the other computer is off
+// the list. If this computer gave up on that, it keeps the challenge until somebody
+// has removed the other one.
 const SEALED: &str = "sealed";
+
+/// Whether the join ended here without the answer, and the other computer may still be on
+/// the account's list because of it.
+fn called_off(offer: &Offer) -> bool {
+    offer.challenge_id.is_some() && (ended(offer) || offer.phase == Phase::Failed)
+}
+
+/// What a person has to do about computers that a join left on the account's list,
+/// after this computer tried in vain for a week to take them off.
+pub(crate) fn left_on_list(store: &EngramStore, listed: &[([u8; 32], [u8; 16])]) -> Option<String> {
+    let offers = store.unanswered_backup_join_offers().ok()?;
+    let mut left = offers
+        .iter()
+        .filter(|offer| offer.phase == Phase::Failed)
+        .filter_map(|offer| {
+            let key = requesting_key(&offer.request_blob).ok()?;
+            let (_, device) = listed.iter().find(|(listed, _)| *listed == key)?;
+            Some((offer, crate::hex16(device)[..8].to_owned()))
+        });
+    let (offer, id) = left.next()?;
+    let sentence = |name: &str| {
+        format!(
+            "Computer {name} ({id}) never finished joining your backup but is still on its list, \
+             so remove it there"
+        )
+    };
+    let [name] = quoted_to_fit(width(&sentence("")), [offer.requester_name.as_str()]);
+    Some(sentence(&name))
+}
 
 fn ended(offer: &Offer) -> bool {
     offer.phase == Phase::Approving && offer.code.as_deref().is_some_and(|code| code != SEALED)
@@ -262,7 +296,9 @@ impl Incoming<'_> {
 
     /// A computer that is in the backup already asks for keys that were made
     /// without it. It gets no card: a person let it in, and the account's list
-    /// says whether that still holds.
+    /// says whether that still holds. The list isn't enough if a join ended here before
+    /// the other computer got its answer, because that one stays on the list
+    /// until this computer has taken it off again.
     async fn hand_over_keys(&self, computer: &Computer, params: &Map<String, Value>) -> Answer {
         request_id(params)?;
         let blob = params
@@ -270,7 +306,7 @@ impl Incoming<'_> {
             .and_then(Value::as_str)
             .filter(|blob| params.len() == 2 && blob.len() <= 512)
             .ok_or_else(invalid_params)?;
-        let requested = requested_account(blob)?;
+        let (requested, key) = requested_account(blob)?;
         let account = self
             .ready_account()
             .await?
@@ -279,6 +315,19 @@ impl Incoming<'_> {
             return Err(refusal(
                 "account_mismatch",
                 "The request belongs to another backup account.",
+            )
+            .into());
+        }
+        let offers = self
+            .store
+            .unanswered_backup_join_offers()
+            .map_err(store_error)?;
+        if offers.iter().any(|offer| {
+            called_off(offer) && requesting_key(&offer.request_blob).is_ok_and(|asked| asked == key)
+        }) {
+            return Err(refusal(
+                NOT_LISTED,
+                "The asking computer never finished joining this backup.",
             )
             .into());
         }
@@ -388,7 +437,25 @@ impl Incoming<'_> {
         }
     }
 
+    /// Forget the joins that left a computer on the list once it is off.
+    async fn forget_removed(&self) -> Result<(), Refusal> {
+        let offers = self
+            .store
+            .unanswered_backup_join_offers()
+            .map_err(store_error)?;
+        for mut offer in offers {
+            if offer.phase == Phase::Failed
+                && self.ceremony.listed(&offer.request_blob).await == Ok(false)
+            {
+                offer.challenge_id = None;
+                save(self.store, &offer)?;
+            }
+        }
+        Ok(())
+    }
+
     async fn tick(&self) -> Result<(), Refusal> {
+        self.forget_removed().await?;
         self.prune()?;
         let offers = self
             .store
@@ -476,6 +543,7 @@ impl Incoming<'_> {
             let mut pause = self.undo_pause.lock().unwrap();
             if undone.is_ok() {
                 *pause = Pause::default();
+                offer.challenge_id = None;
             } else {
                 pause.extend((self.now)());
                 if !self.finished_for(offer, RETENTION_MS) {

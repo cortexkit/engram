@@ -4,6 +4,11 @@ All requests are `{ "method": string, "params": object }` on the module
 management route. Responses are `{ "result": object }`; a rejected request
 is a typed route error. Hex strings are lowercase and fixed-width.
 
+A request on a connection that the daemon hasn't bound refuses with
+`caller_forbidden`. If Engram can't tell whose connection it is, because of an earlier
+internal failure, every request refuses with `internal_error` until Engram is
+restarted.
+
 ## Common reply limit
 
 All management and `session-door` replies are capped at
@@ -72,9 +77,14 @@ join intent is removed instead.
 Calls without `fresh` resume
 that same act, including local clearing and control-chain synchronization;
 after completion they return its recorded result without another cloud wipe.
+As long as this computer doesn't know that the cloud has taken the act in, such
+a call asks the person again before it does anything, because the other computers
+may have backed up since. The question says that the wipe takes the backups and
+conversation copies of all computers up to now. After a no (`operator_declined`)
+nothing has changed: the wipe is still recorded, and this computer's uploads go on
+waiting for it. Once the cloud has taken the act in, later calls ask nothing.
 If another record took the act's place in the account's history before it
-landed, a resume signs the same wipe for the new end of the history, without
-asking again. If that history already has another wipe at or after this place,
+landed, a resume signs the same wipe for the new end of the history. If that history already has another wipe at or after this place,
 the resume joins it instead. A deletion for lack of credit since then counts as
 the recorded wipe, too: the resume sends no act, completes the record and keeps
 what was backed up after that deletion. Only `fresh:true` can wipe that. If a
@@ -133,16 +143,25 @@ the account lives, it keeps those.
 | `operator_presence_unavailable` | Presence could not be established, the connection/deadline failed, the reply was malformed, or the daemon returned an unknown code. |
 | `operator_confirm_failed` | The daemon lacks `operator.confirm`, rejected the summary, or does not permit this module/caller route to request confirmation. |
 
+A yes counts only for the account that the question was about. If this computer
+left that account or joined another one while the question was open, the
+operation refuses with `account_changed`, and nothing was done.
+
+An operation asks nothing only if it is on Engram's list of those that don't have
+to. One that has neither a question nor a place on that list refuses with
+`internal_error`. `archive.delete` is on the list: only the trusted desktop app may
+call it, and there the person has to press and hold the button.
+
 These errors include `detail.daemonCode` with the daemon's refusal code (or
 a local diagnostic such as `unsupported_control_frame` for an older daemon).
 If the daemon supplies a reason, it is reported separately as `detail.reason`.
 Every failure refuses the operation. Approval authorizes only that one
 in-flight operation: legacy recovery-code redisplays and idempotent sets ask again,
-and no approval is cached. One operation asks once: a call without `fresh`
-that resumes this device's recorded, unfinished `engram.backup_wipe`, and an
-`engram.purge` call that resumes this device's recorded purge, ask nothing,
-because the person already approved that exact recorded act and the resume
-sends no new one. A fresh operation asks again. A question holds at most
+and no approval is cached. A call without `fresh` that goes on with an
+`engram.backup_wipe` that the cloud has taken in, and an `engram.purge` call that
+resumes this device's recorded purge, ask nothing, because they send no
+new act. A wipe that may not have reached the cloud asks again, and so does a
+fresh operation. A question holds at most
 200 characters. A long folder path or name loses its middle, shown as `...`,
 and a long list of restored parts becomes a complete count. Anything else that
 is too long is refused with `invalid_request`, never cut off. Values from the
@@ -319,7 +338,8 @@ deleted. As long as one waits, `waitingBackups` says so beside `removed` and
 
 After lost keys the account still lists the old id beside the new one, so
 `backup.computers` shows this computer twice for a while. The old one goes by
-itself after seven days in which nobody backed up under it. If somebody does, it
+itself after this computer has looked on 30 days, by the cloud's clock, and found
+nobody who used it. If somebody backs up or opens a conversation under it, it
 belongs to another computer, for example the one whose disk was copied to set up
 this one, and stays. Until then its row has `replacedBy` on this computer.
 
@@ -394,10 +414,10 @@ records how Engram files such a card.
 | Operation | Reply (`result`) |
 | --- | --- |
 | `engram.join_request {request, requestBlob}` | Records one request and files or resumes its card. Returns `waiting_for_person` with `expiresAtMs`, `approved` without blobs, or the terminal state. A new request withdraws the computer's older open card. More than three new cards per hour that nobody allows returns `too_many_requests` with `detail.retryAfterMs`; a request that a person allowed doesn't count. |
-| `engram.join_request {request, refreshBlob}` | For a computer that is in the backup and lacks changed backup keys. Returns `{state: "keys", refreshBlob}` with every backup key sealed for that computer, without a card and without storing the request. Refusals: `not_in_backup` (the asking computer is not on the account's list, or is being removed), `history_mismatch` (the two know different account histories), `not_enrolled` (the asked computer isn't in the backup or lacks keys itself), `account_mismatch`, `too_many_requests` with `detail.retryAfterMs` (once a minute per computer) and `unavailable`, for example while the cloud or the vault can't be reached. An older Engram refuses it with `invalid_request`. |
+| `engram.join_request {request, refreshBlob}` | For a computer that is in the backup and lacks changed backup keys. Returns `{state: "keys", refreshBlob}` with every backup key sealed for that computer, without a card and without storing the request. Refusals: `not_in_backup` (the asking computer is not on the account's list, or is being removed, or its join ended on the asked computer before it got its answer), `history_mismatch` (the two know different account histories), `not_enrolled` (the asked computer isn't in the backup or lacks keys itself), `account_mismatch`, `too_many_requests` with `detail.retryAfterMs` (once a minute per computer) and `unavailable`, for example while the cloud or the vault can't be reached. An older Engram refuses it with `invalid_request`. |
 | `engram.join_request {request, withdraw:true}` | Returns the resulting state. `approved` means the requester already started collecting the sealed answer; `unavailable` means the withdrawal was not confirmed. |
 | `engram.join_status {}` | Returns `{inBackup: boolean}`. |
-| `engram.join_status {request}` | Returns the original computer's request state, after a look at the answers in Approvals. `waiting_for_person` includes `expiresAtMs`. The first `approved` read starts the ceremony; after it finishes, reads include `challengeBlob` and `approveBlob`. An approval no computer collects within a day becomes `timed_out`. Other states are `declined`, `withdrawn`, `not_found` and `failed` with `code`. A completed answer is retained for seven days. If the request ends before the answer was read, the approver takes the computer off the account list again without changing the keys. |
+| `engram.join_status {request}` | Returns the original computer's request state, after a look at the answers in Approvals. `waiting_for_person` includes `expiresAtMs`. The first `approved` read starts the ceremony; after it finishes, reads include `challengeBlob` and `approveBlob`. An approval no computer collects within a day becomes `timed_out`. Other states are `declined`, `withdrawn`, `not_found` and `failed` with `code`. A completed answer is retained for seven days. If the request ends before the answer was read, the approver takes the computer off the account list again without changing the keys. If that doesn't work for a week, the health of the approver names the computer and asks to remove it from the list by hand. |
 
 ## Join completion
 
@@ -424,6 +444,16 @@ the intent can be retired; follow the returned message.
 signature does not authorize a `RecoveryReset` on this route. Send the reset
 to `POST /a/:id/recovery` with the account JWT, then use `/roster` with the
 bootstrap device's worker token to append a `RosterRekey`.
+
+`GET /a/:id/roster` with the same token returns `{devices, head, generation}` and
+`names` if there are any. With `?contact=<device id>`, 32 lowercase hex characters, it
+also has `contact: {device, now_ms, renewed_at_ms}`: the same id, the cloud's
+clock, and when that computer last renewed its session lease or gave it back.
+`renewed_at_ms` is `null` if it has no lease, because it never opened a
+conversation or the backups were wiped since. An id that isn't on the list, is
+spelled otherwise or comes twice refuses with `400 invalid_roster_query`. An
+older Worker ignores the question and answers without `contact`, which says
+nothing about the computer.
 
 `RecoveryRenew` changes only the recovery authority and the current copy
 locator. Its active roster signer names a different locator, the current key

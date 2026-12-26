@@ -57,6 +57,7 @@ pub(super) async fn approve_action(
     corr: u64,
     params: Value,
 ) -> Value {
+    crate::test_support::bind_operator(state, 10, 2);
     let task = tokio::spawn({
         let (state, tx, frame) = (Arc::clone(state), tx.clone(), request(method, corr, params));
         async move { handle_frame(frame, &tx, &state).await.unwrap() }
@@ -87,6 +88,7 @@ async fn pause_and_resume_are_routine_and_replaying_pause_does_not_reapply_it() 
     let (path, mut state, account) = enrolled_local_state();
     state.operator = operator_confirm::Connection::new(&["operator.confirm".into()]);
     let state = Arc::new(state);
+    crate::test_support::bind_operator(&state, 10, 2);
     let (tx, mut rx) = mpsc::channel(10);
     for method in [pause::PAUSE, pause::RESUME] {
         assert!(approval::ROUTINE_CONFIRM_OPERATIONS.contains(&method));
@@ -313,6 +315,7 @@ fn paused_scheduler_and_overview_watch_follow_a_real_capture() {
     state.refresh_health_cache();
     proxy.take_requests();
     let state = Arc::new(state);
+    crate::test_support::bind_operator(&state, 10, 2);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

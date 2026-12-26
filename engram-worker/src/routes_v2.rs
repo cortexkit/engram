@@ -172,16 +172,6 @@ mod sync_routes;
 #[path = "wrapper_row_routes.rs"]
 mod wrapper_row_routes;
 
-async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
-    rows: &rows_sql::SqlRows<B>,
-    account_do: &EngramAccountDo,
-    effects: Vec<rows_sql::Effect>,
-) -> std::result::Result<(), rows_sql::RowsError> {
-    account_do
-        .in_ownership_transaction(rows, move |write_rows| write_rows.apply(&effects))
-        .await
-}
-
 /// Record the nonce a sealed sync consumed, admitted while a backup wipe runs.
 /// A device must be able to learn its head during a wipe that outlives its token.
 async fn record_nonce_during_wipe<B: rows_sql::SqlBackend + 'static>(

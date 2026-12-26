@@ -6372,6 +6372,20 @@ impl EngramStore {
         })
     }
 
+    /// The cloud has taken in the saved act, so nothing is left to send. The
+    /// journal then waits for the wipe like a computer that joined it, and the
+    /// act is bound again from the signed history when the wipe is finished.
+    pub fn await_accepted_backup_wipe(
+        &self,
+        journal: &BackupWipeJournal,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute("UPDATE backup_wipe_journal SET record_wire=x'',phase='joining',credit_noted_act=NULL WHERE id=1 AND account_id=?1 AND record_wire=?2 AND phase='prepared'", params![journal.account_id, journal.record_wire])?;
+            if changed != 1 { return Err(store_conflict("backup_wipe_journal_changed")); }
+            Ok(())
+        })
+    }
+
     /// Bind a join marker to the verified wipe on the now-readable chain.
     pub fn bind_joined_backup_wipe(
         &self,

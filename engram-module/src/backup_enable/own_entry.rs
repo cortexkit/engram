@@ -60,6 +60,8 @@ enum Admitted {
         token: CancellationToken,
         /// The backups that the question says will be deleted.
         waiting: Vec<[u8; 16]>,
+        /// The account that the question is about.
+        account: Option<[u8; 16]>,
     },
 }
 
@@ -108,9 +110,13 @@ where
         let (binding, key) = (Arc::clone(&binding), key.clone());
         jobs::blocking(state, move |state| admit(state, &binding, &key)).await??
     };
-    let (token, waiting) = match admitted {
+    let (token, waiting, account) = match admitted {
         Admitted::Known(answer) => return answer,
-        Admitted::Ask { token, waiting } => (token, waiting),
+        Admitted::Ask {
+            token,
+            waiting,
+            account,
+        } => (token, waiting, account),
     };
     let text = question(waiting.len());
     let mut question = Question {
@@ -136,6 +142,7 @@ where
                 key.clone(),
                 token,
                 waiting,
+                account,
             ))
             .await
             .unwrap_or_else(|_| {
@@ -156,6 +163,7 @@ async fn agreed(
     key: String,
     token: CancellationToken,
     asked_about: Vec<[u8; 16]>,
+    account: Option<[u8; 16]>,
 ) -> Answer {
     let mut question = Question {
         state: &state,
@@ -168,6 +176,9 @@ async fn agreed(
     } else {
         let key = key.clone();
         let recorded = jobs::blocking(&state, move |state| {
+            if calls::enrolled_account(state) != account {
+                return Err(crate::approval::account_changed().into());
+            }
             record(state, &binding, key, token, asked_about)
         });
         question.ended = (!recorded.await??).then_some(BACKUP_ADDED);
@@ -217,12 +228,17 @@ fn admit(state: &Arc<EngramState>, binding: &RequestKey, key: &str) -> Result<Ad
             current,
         ));
     }
-    join::require_nothing_pending(state, &scope, calls::enrolled_account(state))?;
+    let account = calls::enrolled_account(state);
+    join::require_nothing_pending(state, &scope, account)?;
     let waiting = waiting(&scope.store)?;
     state
         .backup_setup
         .begin_question(key)
-        .map(|token| Admitted::Ask { token, waiting })
+        .map(|token| Admitted::Ask {
+            token,
+            waiting,
+            account,
+        })
         .map_err(|setup| {
             calls::with_setup("already_running", "Backup setup is already running", setup)
         })

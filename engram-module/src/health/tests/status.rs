@@ -450,6 +450,7 @@ fn generation_closure_horizon_counting_down_contains_days() {
 async fn status_honest_and_mutates_refuse() {
     let _kdf_slot = crate::test_support::kdf();
     let state = Arc::new(EngramState::default());
+    crate::test_support::bind_operator(&state, 3, 0);
     let (tx, mut rx) = mpsc::channel::<Frame>(4);
 
     let req = |method: &str, corr: u64| {

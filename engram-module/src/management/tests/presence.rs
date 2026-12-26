@@ -16,6 +16,7 @@ async fn confirmation_exchange(
         serde_json::to_vec(&json!({"method": method, "params": params})).unwrap(),
     )
     .unwrap();
+    bind_operator(state, 3, 7);
     let (writer, mut outgoing) = mpsc::channel(2);
     let state = Arc::clone(state);
     let task = tokio::spawn(async move {

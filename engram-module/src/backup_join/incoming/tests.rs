@@ -82,6 +82,8 @@ struct Fake {
     /// The approvals that were asked to be undone.
     undone: Mutex<Vec<String>>,
     undo_fails: AtomicUsize,
+    /// How often this computer looked whether another one is off the list by now.
+    off_list: AtomicUsize,
     keys_given: AtomicUsize,
     keys_refused: Mutex<Option<Refusal>>,
 }
@@ -103,6 +105,7 @@ impl Fake {
             approval_retry: Default::default(),
             undone: Default::default(),
             undo_fails: Default::default(),
+            off_list: Default::default(),
             keys_given: Default::default(),
             keys_refused: Default::default(),
         }
@@ -301,12 +304,17 @@ impl Ceremony for Fake {
     }
 
     async fn undo(&self, blob: &str, id: &str) -> Result<(), Refusal> {
-        assert_eq!(blob, request(ACCOUNT));
+        check_request(blob, ACCOUNT).unwrap();
         self.undone.lock().unwrap().push(id.into());
         if self.undo_fails.load(SeqCst) != 0 {
             return Err(unavailable());
         }
         Ok(())
+    }
+
+    async fn listed(&self, blob: &str) -> Result<bool, Refusal> {
+        check_request(blob, ACCOUNT).unwrap();
+        Ok(self.off_list.load(SeqCst) == 0)
     }
 
     async fn hand_over_keys(&self, blob: &str) -> Result<Zeroizing<String>, Refusal> {
@@ -1391,6 +1399,92 @@ async fn backup_join_gives_up_on_an_entry_after_a_week_without_holding_up_other_
     f.tick().await;
     assert_eq!(f.undone(), tries);
     assert_eq!(f.status("stuck").await["state"], "failed");
+}
+
+/// The join of the computer that signs `key_request`, up to the sealed answer.
+async fn join_of_the_asking_computer(f: &Fixture) -> [u8; 32] {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[2; 32])
+        .verifying_key()
+        .to_bytes();
+    let blob = b64url_encode(&EnrollmentRequest::new(ACCOUNT, key, [3; 32]).encode());
+    f.send(REQUEST, json!({"request": "r", "requestBlob": blob}))
+        .await
+        .unwrap();
+    f.double
+        .cards
+        .lock()
+        .unwrap()
+        .answer("allow", Some("verified"), None);
+    f.tick().await;
+    f.status("r").await;
+    f.tick().await;
+    key
+}
+
+#[tokio::test]
+async fn a_computer_whose_join_was_called_off_gets_no_keys() {
+    let f = Fixture::new();
+    let ask = || {
+        f.send(
+            REQUEST,
+            json!({"request": "k", "refreshBlob": key_request(ACCOUNT)}),
+        )
+    };
+    f.double.approval_retry.store(1, SeqCst);
+    f.double.undo_fails.store(1, SeqCst);
+    let key = join_of_the_asking_computer(&f).await;
+    let offer = || f.store.backup_join_offer("r").unwrap();
+    assert!(offer().unwrap().challenge_id.is_some());
+    let list = [([7; 32], [7; 16]), (key, [0xab; 16])];
+
+    // It ends, and the other computer is still on the list for a week and more.
+    for at in [DAY_MS, 2 * DAY_MS, DAY_MS + RETENTION_MS, 9 * RETENTION_MS] {
+        CLOCK.set(NOW + at);
+        f.tick().await;
+        f.tick().await;
+        let refused = ask().await.unwrap_err();
+        assert_eq!(refused.code, "not_in_backup", "{at}");
+        let given_up = at >= DAY_MS + RETENTION_MS;
+        let told = left_on_list(&f.store, &list);
+        assert_eq!(told.is_some(), given_up, "{at}: {told:?}");
+        assert_eq!(left_on_list(&f.store, &list[..1]), None);
+    }
+    assert_eq!(f.double.keys_given.load(SeqCst), 0);
+    let name = offer().unwrap().requester_name;
+    assert_eq!(
+        left_on_list(&f.store, &list).unwrap(),
+        format!(
+            "Computer \"{name}\" (abababab) never finished joining your backup but is still on \
+             its list, so remove it there"
+        )
+    );
+
+    // Somebody removed it.
+    f.double.off_list.store(1, SeqCst);
+    f.tick().await;
+    assert!(offer().is_none());
+    assert_eq!(left_on_list(&f.store, &list), None);
+}
+
+#[tokio::test]
+async fn a_computer_that_finished_its_join_or_was_let_in_elsewhere_gets_the_keys() {
+    let ask = || json!({"request": "k", "refreshBlob": key_request(ACCOUNT)});
+    // It read its answer.
+    let f = Fixture::new();
+    join_of_the_asking_computer(&f).await;
+    assert_eq!(f.status("r").await["approveBlob"], "sealed");
+    f.send(REQUEST, ask()).await.unwrap();
+    // The join ended here, and nothing of it is left on the list. If the
+    // account lists the computer now, another one let it in.
+    let f = Fixture::new();
+    f.double.approval_retry.store(1, SeqCst);
+    join_of_the_asking_computer(&f).await;
+    CLOCK.set(NOW + DAY_MS);
+    f.tick().await;
+    f.send(REQUEST, ask()).await.unwrap_err();
+    f.tick().await;
+    assert_eq!(f.undone(), 1);
+    f.send(REQUEST, ask()).await.unwrap();
 }
 
 #[tokio::test]

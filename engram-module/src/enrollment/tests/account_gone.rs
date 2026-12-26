@@ -161,6 +161,29 @@ fn a_gone_account_is_asked_about_only_by_a_look() {
     assert_eq!(requests(&home).len(), asked.len() + 1);
 }
 
+/// "Your backups are deleted" needs the account's own word. Any other answer, like
+/// that of a server that doesn't know the route, leaves everything as it was.
+#[test]
+fn a_purge_reports_the_backups_as_deleted_only_on_the_clouds_explicit_word() {
+    let _slot = kdf();
+    let purge = json!({"confirmPhrase": "delete my cloud backups permanently"});
+    for answer in GONE {
+        let home = Household::new();
+        let b = &home.b;
+        for other in NO_EVIDENCE {
+            cloud_says(&home, Some(other));
+            let refused = b.state.purge(&purge).unwrap_err();
+            assert_ne!(refused.0, "local_cleanup_failed", "{other:?}: {refused:?}");
+            assert!(!b.load().cloud_purged, "{other:?}");
+            let store = b.state.store.as_ref().unwrap();
+            assert!(store.pending_purge().unwrap().is_none(), "{other:?}");
+        }
+        cloud_says(&home, Some(answer));
+        assert_eq!(b.state.purge(&purge).unwrap()["purged"], true, "{answer:?}");
+        assert!(b.load().cloud_purged, "{answer:?}");
+    }
+}
+
 #[test]
 fn a_locked_vault_or_a_silent_cloud_leaves_the_old_setup_where_it_is() {
     let _slot = kdf();

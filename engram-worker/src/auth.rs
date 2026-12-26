@@ -73,15 +73,16 @@ pub(crate) async fn verify_enable_only(
         }))
 }
 
-pub fn is_truthy(value: &str) -> bool {
-    let value = value.trim().to_ascii_lowercase();
-    value == "true" || value == "1" || value == "on" || value == "yes"
+/// Whether the first record and the first recovery copy of an account need the
+/// vault's attestation. Only the exact value `0`, which tests set, turns that
+/// off. A setting that is missing or misspelled after a release must not.
+pub fn attestation_enforced(env: &Env) -> bool {
+    let setting = env.var("ENGRAM_ENFORCE_ATTESTATION").ok();
+    enforced_by(setting.map(|value| value.to_string()).as_deref())
 }
 
-pub fn attestation_enforced(env: &Env) -> bool {
-    env.var("ENGRAM_ENFORCE_ATTESTATION")
-        .map(|v| is_truthy(&v.to_string()))
-        .unwrap_or(false)
+fn enforced_by(setting: Option<&str>) -> bool {
+    setting != Some("0")
 }
 
 pub async fn verify_request_attestation(
@@ -433,7 +434,7 @@ pub fn jwks_json(env: &Env) -> std::result::Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_truthy, rotation_retry, VerifyFailure};
+    use super::{enforced_by, rotation_retry, VerifyFailure};
     use engram_core::jwt::{JwksKey, JwtError};
     use std::cell::RefCell;
 
@@ -521,12 +522,18 @@ mod tests {
     }
 
     #[test]
-    fn enforcement_flag_accepts_every_conventional_spelling() {
-        for on in ["1", "true", "TRUE", "on", "Yes", " 1 "] {
-            assert!(is_truthy(on), "{on:?} must enable enforcement");
-        }
-        for off in ["0", "false", "off", "no", ""] {
-            assert!(!is_truthy(off), "{off:?} must not enable enforcement");
+    fn only_an_exact_zero_turns_the_attestation_off() {
+        assert!(!enforced_by(Some("0")));
+        for on in [
+            None,
+            Some("1"),
+            Some(""),
+            Some("false"),
+            Some("off"),
+            Some(" 0"),
+            Some("00"),
+        ] {
+            assert!(enforced_by(on), "{on:?}");
         }
     }
 }

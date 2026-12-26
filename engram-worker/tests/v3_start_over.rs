@@ -86,8 +86,30 @@ fn show(h: &WorkerHarness, id: [u8; 16]) -> Value {
     service(h, "cleanup-backup", body, 200)
 }
 
+/// Delete the backup as it is now, although its computers were here just now.
 fn start_over(h: &WorkerHarness, id: [u8; 16], genesis: &str) -> Value {
-    let body = json!({"account_id": ulid::encode(id), "expected_genesis": genesis});
+    let mut shown = show(h, id)["computers"].take();
+    if shown.is_null() {
+        shown = json!([]);
+    }
+    let named: Vec<_> = shown
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["device"].clone())
+        .collect();
+    ask_to_start_over(h, id, genesis, &shown, json!(named))
+}
+
+fn ask_to_start_over(
+    h: &WorkerHarness,
+    id: [u8; 16],
+    genesis: &str,
+    shown: &Value,
+    although_recent: Value,
+) -> Value {
+    let body = json!({"account_id": ulid::encode(id), "expected_genesis": genesis,
+        "shown": shown, "although_recent": although_recent});
     service(h, "cleanup-start_over", body, 200)
 }
 
@@ -678,14 +700,28 @@ fn a_backup_that_was_not_named_exactly_stays() {
         assert_eq!(start_over(&h, id, &genesis), refusal("genesis_changed"));
     }
     let account = ulid::encode(id);
-    for invalid in [
-        json!({"account_id":account}),
-        json!({"account_id":account,"expected_genesis":null}),
-        json!({"account_id":account,"expected_genesis":&old.genesis[..62]}),
-        json!({"account_id":account,"expected_genesis":old.genesis.to_uppercase()}),
-        json!({"account_id":account,"expected_genesis":old.genesis,"force":true}),
-        json!({"account_id":runtime::hex(&id),"expected_genesis":old.genesis}),
+    let valid = json!({"account_id":account,"expected_genesis":old.genesis,
+        "shown":[],"although_recent":[]});
+    let mut invalid = vec![];
+    for (member, value) in [
+        ("expected_genesis", json!(null)),
+        ("expected_genesis", json!(&old.genesis[..62])),
+        ("expected_genesis", json!(old.genesis.to_uppercase())),
+        ("force", json!(true)),
+        ("account_id", json!(runtime::hex(&id))),
+        ("although_recent", json!(true)),
+        ("shown", json!([{"device":runtime::hex(&old.device)}])),
     ] {
+        let mut request = valid.clone();
+        request[member] = value;
+        invalid.push(request);
+    }
+    for member in ["expected_genesis", "shown", "although_recent"] {
+        let mut request = valid.clone();
+        request.as_object_mut().unwrap().remove(member);
+        invalid.push(request);
+    }
+    for invalid in invalid {
         let refused = service(&h, "cleanup-start_over", invalid, 409);
         assert_eq!(refused["code"], "invalid_cleanup_control_request");
     }
@@ -706,6 +742,75 @@ fn a_backup_that_was_not_named_exactly_stays() {
     assert_eq!(show(&h, unknown), none);
     assert_eq!(start_over(&h, unknown, &old.genesis), none);
     assert_eq!(stored(&h, unknown).len(), 1);
+}
+
+/// The account itself looks once more when it deletes, whatever the maintainer
+/// saw before.
+#[test]
+fn a_backup_with_a_computer_that_may_still_be_used_stays() {
+    const DAY: i64 = 24 * 60 * 60 * 1_000;
+    let mut h = harness();
+    let id = new_account();
+    let old = Computer::enrolled(&h, id, 32);
+    old.pause_alarms();
+    let device = runtime::hex(&old.device);
+    let refused = |code: &str| json!({"ok":false,"code":code,"computers":[device]});
+    let quiet = show(&h, id)["computers"].clone();
+    assert_eq!(
+        quiet,
+        json!([{"device":device,"newest_backup_at_ms":null,"last_contact_at_ms":null}])
+    );
+    // It was here after the maintainer looked, and a moment ago.
+    old.back_up(20);
+    let rows = old.everything(&h);
+    let ask = |h: &WorkerHarness, shown: &Value, named: &[&str]| {
+        ask_to_start_over(h, id, &old.genesis, shown, json!(named))
+    };
+    for shown in [&json!([]), &quiet] {
+        assert_eq!(ask(&h, shown, &[]), refused("computers_changed"));
+    }
+    let shown = show(&h, id)["computers"].clone();
+    let other = runtime::hex(&[9; 16]);
+    assert_eq!(ask(&h, &shown, &[]), refused("computer_recent"));
+    assert_eq!(ask(&h, &shown, &[&other]), refused("computer_recent"));
+    old.open_a_conversation();
+    let with_contact = show(&h, id)["computers"].clone();
+    assert_eq!(ask(&h, &shown, &[]), refused("computers_changed"));
+    assert_eq!(ask(&h, &with_contact, &[]), refused("computer_recent"));
+    assert_eq!(old.everything(&h)[7], rows[7], "nothing was deleted");
+    assert_eq!(show(&h, id)["state"], "present");
+
+    // Both are longer ago now, to the millisecond, so that a time that isn't
+    // changed on purpose stays the same.
+    let today = now() as i64;
+    let age = |h: &mut WorkerHarness, backup_days: i64, contact_days: i64| {
+        h.with_worker_stopped(|dir| {
+            let (db, _) = runtime::open_account_do(dir, id)?;
+            for (sql, days) in [
+                ("UPDATE v3_generations SET published_at=?1", backup_days),
+                ("UPDATE v3_device_leases SET renewed_at=?1", contact_days),
+            ] {
+                let at = today - days * DAY;
+                db.execute(sql, [at]).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        show(h, id)["computers"].clone()
+    };
+    let shown = age(&mut h, 13, 13);
+    let old_client = Computer::new(&h, id, 32);
+    old_client.pause_alarms();
+    assert_eq!(ask(&h, &shown, &[]), refused("computer_recent"));
+    // One of the two is newer than shown, and the other one is newer still.
+    for (earlier, later) in [((15, 20), (15, 17)), ((20, 15), (17, 15))] {
+        let shown = age(&mut h, earlier.0, earlier.1);
+        age(&mut h, later.0, later.1);
+        old_client.pause_alarms();
+        assert_eq!(ask(&h, &shown, &[]), refused("computers_changed"));
+    }
+    let shown = age(&mut h, 15, 15);
+    assert_eq!(ask(&h, &shown, &[])["state"], "running");
 }
 
 #[test]

@@ -21,7 +21,7 @@ enrolled device; a GitHub login alone does not authorize destruction.
 
 An enrolled machine does not need a GitHub login for signed actions. Each
 destructive operation requires one approval (Touch ID on macOS), not another
-approval when retrying or resuming that same recorded operation.
+approval when resuming an operation that the cloud has already taken in.
 
 So `signed_act` is admitted under a device worker token as well as the account
 JWT. The device signature was always the authority; the JWT added nothing a
@@ -37,9 +37,11 @@ recovering after every device is lost are the human bootstrap.
 
 The threat this design closed is unchanged: an account JWT alone still cannot
 destroy anything. What changed is that an enrolled device no longer needs one.
-Presence (Touch ID) is asked once when an operation starts; resuming the
-operation's recorded act (a backup wipe journal, a purge intent) does not ask
-again, because the person approved that exact act.
+Presence (Touch ID) is asked when an operation starts. Resuming an act that the
+cloud has taken in (a backup wipe journal past `prepared`, a purge intent) does
+not ask again, because nothing more is sent. A backup wipe that may not have
+reached the cloud asks again: until it is sent, the other computers go on backing
+up, and the wipe would delete that, too.
 
 While a backup wipe runs, the account still serves token mint (`/auth`),
 sealed sync, `GET /chain` and `GET /roster`. They touch only rows the wipe
@@ -238,8 +240,8 @@ operator approval: the module holds those keys even when a local program is
 the caller. Destructive and secret-bearing management operations therefore
 also require a fresh daemon-mediated presence approval (Touch ID on macOS)
 when the operation starts. Every refusal fails closed, and a new operation
-asks again; resuming a recorded backup wipe or purge does not, because the
-person approved that exact recorded act. See
+asks again; resuming a backup wipe or purge that the cloud has taken in does
+not, because it sends nothing more. See
 `SCHEMAS.stage2.md`, "Operator approval", for the methods, named refusals and
 caller timeout. `ReseedOverride` tooling still requires the recovery code as
 well.

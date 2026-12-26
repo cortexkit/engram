@@ -52,6 +52,7 @@ async fn request(
         serde_json::to_vec(&json!({"method": method, "params": params})).unwrap(),
     )
     .unwrap();
+    crate::test_support::bind_operator(state, 10, 2);
     crate::handle_frame(frame, writer, state).await.unwrap();
 }
 

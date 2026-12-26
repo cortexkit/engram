@@ -20,13 +20,106 @@ pub(crate) const ROUTINE_CONFIRM_OPERATIONS: &[&str] = &[
     backup_app::pause::RESUME,
 ];
 
+/// Operations that run without a question to the person, by the reason. One that
+/// isn't here and has no question in `describe` is refused, so a new operation can't
+/// run without a question by oversight.
+const ASKS_NOTHING: &[&str] = &[
+    // These only read, or show what is there.
+    BACKUP_STATUS_OP,
+    BACKUP_USAGE_OP,
+    BACKUP_OVERVIEW_OP,
+    BACKUP_LIST_OP,
+    BACKUP_BROWSE_OP,
+    BACKUP_COMPUTERS_OP,
+    VERIFY_OP,
+    RETAINED_ENTRIES_OP,
+    ROOTS_OP,
+    SESSION_STATUS_OP,
+    backup_app::watch::WATCH,
+    backup_app::history::HISTORY,
+    backup_app::jobs::RESTORE_STATUS,
+    backup_app::jobs::EXPORT_STATUS,
+    backup_app::jobs::WATCH,
+    project_files::PREVIEW,
+    project_files::SOURCES,
+    project_files::WATCH,
+    session_door::OFFSETS_WATCH,
+    archive::ops::LIST_OP,
+    archive::ops::READ_OP,
+    archive::import::STATUS_OP,
+    // These add a backup or an archive and take nothing away.
+    BACKUP_RUN_OP,
+    BACKUP_PUBLISH_OP,
+    capture::project::OPERATION,
+    archive::import::BEGIN_OP,
+    archive::import::APPEND_OP,
+    archive::import::COMMIT_OP,
+    // The person enters the password of the archive in the app for it.
+    archive::tickets::TICKET_OP,
+    // Deletes an archived agent, maybe its only copy. Only the trusted desktop
+    // app gets this far, and there the person has to press and hold the button.
+    archive::ops::DELETE_OP,
+    // The person has just started what these stop.
+    backup_app::jobs::RESTORE_CANCEL,
+    backup_app::jobs::EXPORT_CANCEL,
+    crate::backup_enable::CANCEL,
+    // The vault asks the person before it hands over what a setup needs.
+    crate::backup_enable::ENABLE,
+    // The computer that is asked shows the question, or the one whose person
+    // approves in the next step, and no key is handed over before that.
+    backup_join::REQUEST,
+    backup_join::STATUS,
+    ENROLL_REQUEST_OP,
+    ENROLL_CHALLENGE_OP,
+    // Released programs refuse these.
+    SESSION_ADMIT_OP,
+    SESSION_READ_OP,
+    SESSION_STOP_EVAL_OP,
+    SESSION_SEED_FENCE_OP,
+    SESSION_REGISTER_OP,
+    SESSION_HANDOFF_OP,
+    SESSION_FORK_PUBLISH_OP,
+];
+
+#[derive(Default)]
 pub(crate) struct PreparedApproval {
     pub(crate) summary: Option<String>,
+    /// The account that the question was about, with `None` inside for a
+    /// computer without backup. `None` if nothing is asked.
+    account: Option<Option<[u8; 16]>>,
     pub(crate) quota_raise_only: bool,
     pub(crate) release: Option<entry_floors::ReleasePlan>,
     pub(crate) revoke: Option<RevokePlan>,
     pub(crate) unenroll: Option<enrollment::unenroll::UnenrollPlan>,
     pub(crate) recovery: Option<enrollment::RecoveryEffect>,
+}
+
+impl PreparedApproval {
+    /// Refuse if this computer has left the account that the person was asked
+    /// about, or joined another one. The question can be open for minutes.
+    pub(crate) fn require_same_account(&self, state: &EngramState) -> Result<(), Refusal> {
+        match self.account {
+            Some(asked) if asked != account_of(state) => Err(account_changed()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The backup account of this computer. It is read without the keys, because reading
+/// those can change the keystore. An account that can't be read counts as none,
+/// and then the comparison refuses.
+pub(crate) fn account_of(state: &EngramState) -> Option<[u8; 16]> {
+    let enrollment = state.reporting_enrollment(false).ok()??;
+    Some(enrollment.state.account_id)
+}
+
+pub(crate) fn account_changed() -> Refusal {
+    (
+        "account_changed".into(),
+        "The backup account of this computer changed while the question was open. Nothing was \
+         done. Try again."
+            .into(),
+    )
 }
 
 /// The computer's check for `engram.recovery_move`. Approving ends the old
@@ -433,6 +526,21 @@ pub(crate) fn prepare_call(
     method: &str,
     params: &Value,
 ) -> Result<PreparedApproval, Refusal> {
+    if ASKS_NOTHING.contains(&method) {
+        return Ok(PreparedApproval::default());
+    }
+    // Read before the question is written, so that a change in between counts.
+    let account = account_of(state);
+    let mut approval = prepare_question(state, method, params)?;
+    approval.account = approval.summary.is_some().then_some(account);
+    Ok(approval)
+}
+
+fn prepare_question(
+    state: &EngramState,
+    method: &str,
+    params: &Value,
+) -> Result<PreparedApproval, Refusal> {
     if method == RELEASE_ENTRY_FLOORS_OP {
         let plan = entry_floors::prepare_release(state, params)?;
         let summary = release_summary(
@@ -443,44 +551,32 @@ pub(crate) fn prepare_call(
         )?;
         return Ok(PreparedApproval {
             summary: Some(summary),
-            quota_raise_only: false,
             release: Some(plan),
-            revoke: None,
-            unenroll: None,
-            recovery: None,
+            ..Default::default()
         });
     }
     if method == REVOKE_OP {
         let (revoke, question) = prepare_revoke_prompt(state, params)?;
         return Ok(PreparedApproval {
             summary: Some(question),
-            quota_raise_only: false,
-            release: None,
             revoke: Some(revoke),
-            unenroll: None,
-            recovery: None,
+            ..Default::default()
         });
     }
     if method == UNENROLL_OP {
         let plan = prepare_unenroll(state, params)?;
         return Ok(PreparedApproval {
             summary: Some(summary(plan.description())?),
-            quota_raise_only: false,
-            release: None,
-            revoke: None,
             unenroll: Some(plan),
-            recovery: None,
+            ..Default::default()
         });
     }
     if method == RECOVER_OP {
         let (effect, question) = prepare_recovery(state, params)?;
         return Ok(PreparedApproval {
             summary: Some(question),
-            quota_raise_only: false,
-            release: None,
-            revoke: None,
-            unenroll: None,
             recovery: Some(effect),
+            ..Default::default()
         });
     }
     let summary = prepare(state, method, params)?;
@@ -489,10 +585,7 @@ pub(crate) fn prepare_call(
     Ok(PreparedApproval {
         summary,
         quota_raise_only,
-        release: None,
-        revoke: None,
-        unenroll: None,
-        recovery: None,
+        ..Default::default()
     })
 }
 
@@ -667,12 +760,13 @@ pub(crate) fn prepare(
 }
 
 /// Whether `method` with `params` only resumes an operation this device has
-/// already recorded for its current account: a backup wipe journal that is
-/// not complete (without `fresh`), or a purge intent awaiting its sweep. The
-/// person approved that act when the operation started, so it is not asked again.
-/// A resumed wipe is sent only if it can't have run and no other wipe has
-/// completed since, so it removes nothing that the person hasn't agreed to lose.
-/// A fresh operation is asked about.
+/// already recorded for its current account: a wipe that the cloud has taken in
+/// (without `fresh`), or a purge intent awaiting its sweep. What is left of these
+/// deletes nothing in the cloud that the person hasn't agreed to lose.
+///
+/// A wipe that is only `prepared` may never have reached the cloud. The other
+/// computers went on backing up meanwhile, maybe for weeks, and sending it now
+/// would delete that, too. So the person is asked again, as for a fresh operation.
 fn resumes_recorded_operation(
     state: &EngramState,
     method: &str,
@@ -694,7 +788,8 @@ fn resumes_recorded_operation(
                     .backup_wipe_journal()
                     .map_err(store_error)?
                     .is_some_and(|journal| {
-                        journal.account_id == current.account_id && journal.phase != "complete"
+                        journal.account_id == current.account_id
+                            && !matches!(journal.phase.as_str(), "prepared" | "complete")
                     })
         }
         PURGE_OP => store
@@ -771,14 +866,12 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
         }
         BACKUP_WIPE_OP => {
             let fresh = optional_bool(params, "fresh")?;
-            let action = if fresh {
-                "start a new wipe of"
-            } else {
-                "resume or start a wipe of"
-            };
-            // Uploads resume by themselves afterwards. The question has no room
-            // for that, because it has to name what is lost for good.
-            format!("{action} cloud backups and conversation copies; keep the account, enrolled devices, Fonso records and memory streams; long conversations can't be moved or archived afterwards")
+            let action = if fresh { "start a new wipe of" } else { "wipe" };
+            // An unfinished wipe can be weeks old when it is asked about again,
+            // so the question says up to when and whose backups it takes. Uploads
+            // resume by themselves afterwards. There is no room for that, because
+            // the question has to name what is lost for good.
+            format!("{action} all backups and conversation copies of all computers up to now; account, computers, Fonso records and memory streams stay; long conversations can't be moved or archived afterwards")
         }
         UNENROLL_OP => {
             phrase(params, "confirmPhrase", "delete my local engram enrollment")?;
@@ -963,7 +1056,13 @@ fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<
                 format!("abandon the parked writer of session {}", hex16(&session))
             }
         }
-        _ => return Ok(None),
+        method if ASKS_NOTHING.contains(&method) => return Ok(None),
+        _ => {
+            return Err((
+                "internal_error".into(),
+                "Engram doesn't know what to ask before this operation, so it didn't start.".into(),
+            ))
+        }
     };
     validate_cloud_arguments(params)?;
     let effect = summary(effect)?;
@@ -1142,6 +1241,20 @@ fn recovery_question(
 mod tests {
     use super::*;
     use crate::operator_confirm::quoted;
+
+    /// Operations whose own handler asks the person, if there is something to ask.
+    /// They never come to `prepare_call`.
+    const ASKS_ITSELF: &[&str] = &[
+        // Only on a computer that shares its entry in the backup with another one.
+        crate::backup_enable::JOIN,
+        backup_app::delete_restore_points::OPERATION,
+        backup_app::jobs::RESTORE_START,
+        backup_app::jobs::EXPORT_START,
+        backup_app::pause::PAUSE,
+        backup_app::pause::RESUME,
+        project_files::BRING,
+        RECOVERY_MOVE_OP,
+    ];
 
     #[test]
     fn release_summary_fits_the_prompt_for_many_entries() {
@@ -1571,19 +1684,89 @@ mod tests {
                 "recovery code values must never enter prompts"
             );
         }
-        for method in MANAGEMENT_OPS {
-            if !gated.contains(method) && *method != ENROLL_COMPLETE_OP {
-                assert_eq!(
-                    describe(&state, method, &json!({})).unwrap(),
-                    None,
-                    "{method}"
-                );
-            }
+        for method in ASKS_NOTHING {
+            let effect = describe(&state, method, &json!({})).unwrap();
+            assert_eq!(effect, None, "{method}");
         }
         assert_eq!(
             describe(&state, RESTORE_RUN_OP, &json!({"dryRun":true})).unwrap(),
             None
         );
+    }
+
+    /// An operation that is added to the manifest runs only once it is clear
+    /// where the person is asked, or why nobody asks.
+    #[test]
+    fn every_operation_of_the_manifest_asks_or_says_why_it_does_not() {
+        let state = EngramState::default();
+        let asked: Vec<_> = valid_requests()
+            .iter()
+            .map(|(method, _)| *method)
+            .chain([ENROLL_COMPLETE_OP, RELEASE_ENTRY_FLOORS_OP])
+            .collect();
+        let manifest = crate::test_support::manifest_operations();
+        for method in &manifest {
+            let method = method.as_str();
+            let lists = [&asked[..], ASKS_ITSELF, ASKS_NOTHING];
+            let named = lists.iter().filter(|list| list.contains(&method)).count();
+            assert_eq!(named, 1, "{method} has to be in exactly one list");
+            if !ASKS_NOTHING.contains(&method) {
+                let prepared = prepare_call(&state, method, &json!({})).map(|asked| asked.summary);
+                let runs_unasked = matches!(prepared, Ok(None)) && method != ENROLL_COMPLETE_OP;
+                assert!(!runs_unasked, "{method}");
+            }
+        }
+        for list in [ASKS_ITSELF, ASKS_NOTHING] {
+            assert!(list
+                .iter()
+                .all(|op| manifest.iter().any(|known| known == op)));
+        }
+        let new = prepare_call(&state, "backup.a_new_operation", &json!({}));
+        assert_eq!(new.err().unwrap().0, "internal_error");
+    }
+
+    #[test]
+    fn a_yes_about_one_account_does_nothing_in_another_one() {
+        use crate::test_support::{ceremony_test_state, enroll_local_only, kdf};
+        let _slot = kdf();
+        let (path, state) = ceremony_test_state();
+        let (other_path, other) = ceremony_test_state();
+        enroll_local_only(&other);
+        crate::test_support::mark_cloud_enrollment(&other);
+        let elsewhere = std::fs::read(other_path.join("keystore.json")).unwrap();
+        enroll_local_only(&state);
+        crate::test_support::mark_cloud_enrollment(&state);
+        let requests = [
+            (RETENTION_SET_OP, json!({"keepGenerations":3})),
+            (QUOTA_SET_OP, json!({"quotaBytes":4096})),
+            (
+                PURGE_OP,
+                json!({"confirmPhrase":"delete my cloud backups permanently"}),
+            ),
+            (BACKUP_WIPE_OP, json!({"fresh":true})),
+        ]
+        .map(|(method, mut params)| {
+            params["workerUrl"] = json!("http://127.0.0.1:9");
+            (method, prepare_call(&state, method, &params).unwrap())
+        });
+        for (method, approval) in &requests {
+            assert!(approval.summary.is_some(), "{method}");
+            approval.require_same_account(&state).unwrap();
+        }
+        let reads = prepare_call(&state, BACKUP_LIST_OP, &json!({})).unwrap();
+        std::fs::write(path.join("keystore.json"), elsewhere).unwrap();
+        for (method, approval) in &requests {
+            let refused = approval.require_same_account(&state).unwrap_err();
+            assert_eq!(refused.0, "account_changed", "{method}");
+        }
+        reads.require_same_account(&state).unwrap();
+        std::fs::remove_file(path.join("keystore.json")).unwrap();
+        for (_, approval) in &requests {
+            approval.require_same_account(&state).unwrap_err();
+        }
+        drop((state, other));
+        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(other_path).unwrap();
     }
 
     #[test]
@@ -1597,11 +1780,8 @@ mod tests {
             "operator summaries must fit the daemon's prompt: {effect}"
         );
         for named in [
-            "cloud backups and conversation copies",
-            "keep the account",
-            "enrolled devices",
-            "Fonso records",
-            "memory streams",
+            "all backups and conversation copies of all computers up to now",
+            "account, computers, Fonso records and memory streams stay",
             "long conversations can't be moved or archived afterwards",
         ] {
             assert!(effect.contains(named), "{named}: {effect}");
@@ -1616,6 +1796,39 @@ mod tests {
             .unwrap()
             .contains("start a new wipe"));
         assert!(describe(&state, BACKUP_WIPE_OP, &json!({"fresh":"true"})).is_err());
+    }
+
+    #[test]
+    fn a_wipe_that_may_not_have_reached_the_cloud_asks_again_before_it_is_sent() {
+        use crate::test_support::{ceremony_test_state, enroll_local_only, kdf};
+        let _slot = kdf();
+        let (path, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        crate::test_support::mark_cloud_enrollment(&state);
+        let account = state.enrollment().unwrap().account_id;
+        let store = state.store.as_ref().unwrap();
+        let params = json!({"workerUrl": "http://127.0.0.1:9"});
+        let question = || prepare(&state, BACKUP_WIPE_OP, &params).unwrap();
+        let journal = || store.backup_wipe_journal().unwrap().unwrap();
+
+        store.prepare_backup_wipe(account, b"act", false).unwrap();
+        let asked = question().expect("other computers may have backed up since");
+        assert!(asked.contains("of all computers up to now"), "{asked}");
+        // The cloud has taken it in, so going on deletes nothing more there.
+        store.await_accepted_backup_wipe(&journal()).unwrap();
+        assert_eq!(journal().phase, "joining");
+        assert_eq!(question(), None);
+        store.bind_joined_backup_wipe(account, b"act").unwrap();
+        for phase in ["cloud_complete", "local_cleared"] {
+            assert_eq!(journal().phase, phase);
+            assert_eq!(question(), None, "{phase}");
+            let done = (phase == "local_cleared").then_some("{}");
+            store.advance_backup_wipe(&journal(), done).unwrap();
+        }
+        assert_eq!(journal().phase, "complete");
+        assert!(question().is_some());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

@@ -249,6 +249,8 @@ pub(crate) struct HealthSnapshot {
     /// ready or declined.
     pub(crate) recovery_move_health: Option<String>,
     pub(crate) keys_out_of_date: bool,
+    /// A computer that never finished joining is still on the account's list.
+    pub(crate) unfinished_join: Option<String>,
     /// The backup account doesn't exist any more.
     pub(crate) account_gone: bool,
     /// A computer was removed, and the backup keys haven't changed since.
@@ -974,6 +976,9 @@ fn health_text_with_publish_reason(
             "Backup recovery is waiting for another computer to update.".into()
         };
         conditions.push(HealthReason::operator(line.clone(), summary));
+    }
+    if let Some(sentence) = &snap.unfinished_join {
+        conditions.push(HealthReason::plain(sentence));
     }
     let staleness = engram_core::scheduler::publish_staleness(
         snapshot.now_unix * 1000,
@@ -2676,6 +2681,13 @@ impl EngramState {
                 .as_ref()
                 .and_then(|enrollment| enrollment.keys.as_ref())
                 .is_some_and(|ks| !ks.cloud_purged && ks.require_current_bmks().is_err()),
+            unfinished_join: enrollment
+                .as_ref()
+                .filter(|enrolled| !enrolled.state.cloud_purged)
+                .and_then(|enrolled| {
+                    let listed = &enrolled.state.roster_devices;
+                    crate::backup_join::left_on_list(self.store.as_ref()?, listed)
+                }),
             account_gone: enrollment
                 .as_ref()
                 .is_some_and(|enrollment| enrollment.state.cloud_purged),

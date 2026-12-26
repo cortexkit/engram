@@ -28,6 +28,18 @@ pub fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Ok(registers) => registers.account_generation,
             Err(error) => return Some(row_error(error)),
         };
+        let contact = match asked_contact(req, &roster.devices) {
+            Ok(Some(device)) => match crate::v3::leases::renewed_at(rows, device) {
+                Ok(renewed_at) => Some(serde_json::json!({
+                    "device": hex(&device),
+                    "now_ms": rows.request_time(),
+                    "renewed_at_ms": renewed_at,
+                })),
+                Err(error) => return Some(row_error(error)),
+            },
+            Ok(None) => None,
+            Err(()) => return Some(crate::typed_error(400, "invalid_roster_query")),
+        };
         let mut reply = serde_json::json!({
             "devices": roster.devices.into_iter().map(|device| hex(&device)).collect::<Vec<_>>(),
             "head": hex(&head),
@@ -38,6 +50,9 @@ pub fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Ok(_) => {}
             Err(error) => return Some(row_error(error)),
         }
+        if let Some(contact) = contact {
+            reply["contact"] = contact;
+        }
         return Some(Response::from_json(&reply));
     }
     if !path.ends_with("/chain") && !path.ends_with("/generations") {
@@ -47,6 +62,22 @@ pub fn dispatch<B: rows_sql::SqlBackend + 'static>(
         return Some(response);
     }
     Some(serve(req, rows))
+}
+
+/// The computer whose last contact a read of the list asks for, with
+/// `?contact=<device id>`. It has to be on the list.
+fn asked_contact(req: &Request, listed: &[[u8; 16]]) -> std::result::Result<Option<[u8; 16]>, ()> {
+    let url = req.url().map_err(drop)?;
+    let mut asked = url.query_pairs().filter(|(key, _)| key == "contact");
+    let Some((_, id)) = asked.next() else {
+        return Ok(None);
+    };
+    if asked.next().is_some() {
+        return Err(());
+    }
+    // Compared as text, so that only the usual spelling of an id counts.
+    let device = listed.iter().find(|device| hex(*device) == *id);
+    device.map(|device| Some(*device)).ok_or(())
 }
 
 fn serve<B: rows_sql::SqlBackend + 'static>(

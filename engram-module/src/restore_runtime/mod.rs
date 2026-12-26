@@ -813,9 +813,8 @@ impl EngramState {
         };
         #[cfg(any(unix, windows))]
         if let Some(private_target) = private_target {
-            if !params["dryRun"].as_bool().unwrap_or(false) {
-                record_restored_author(store, origin, &entries)?;
-            }
+            let dry_run = params["dryRun"].as_bool().unwrap_or(false);
+            let restored_data = RestoredData::of(origin, &entries);
             let result = private_target.restore(private_target::Request {
                 restore_root: &kf.data_dir().join("restore"),
                 restore_id,
@@ -825,9 +824,12 @@ impl EngramState {
                 generation_label,
                 origin,
                 warnings: origin_warnings,
-                dry_run: params["dryRun"].as_bool().unwrap_or(false),
+                dry_run,
                 allow_damaged,
             })?;
+            if !dry_run {
+                restored_data.remember(store)?;
+            }
             return Ok(reply(result));
         }
         let mut targets = std::collections::BTreeMap::new();
@@ -1114,7 +1116,6 @@ impl EngramState {
             ));
         }
 
-        record_restored_author(store, origin, &entries)?;
         let mut installed = Vec::<String>::new();
         let mut cleanup_pending = Vec::new();
         let mut retained_unconsented_data = Vec::new();
@@ -1268,6 +1269,7 @@ impl EngramState {
                 None => labels.selector(&entry.entry_id).to_owned(),
             });
         }
+        RestoredData::of(origin, &entries).remember(store)?;
         // Keep the work directory available for boot recovery when undo is
         // still pending. The remover also preserves retained safety copies.
         if cleanup_pending.is_empty() {

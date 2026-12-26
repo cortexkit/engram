@@ -50,6 +50,12 @@ pub(crate) struct CloudState {
     pub answer_all: Option<(u16, &'static str)>,
     /// The rows of the list of backups. `None` refuses it.
     pub generations: Option<Vec<Value>>,
+    /// The cloud's clock, if it isn't the one of the test.
+    pub now_ms: Option<u64>,
+    /// When a computer last renewed its lease or gave it back.
+    pub contacts: BTreeMap<[u8; 16], u64>,
+    /// Changes what a read of the list says about the last contact.
+    pub contact_reply: Option<fn(&mut Value)>,
     device_names: BTreeMap<[u8; 16], DeviceNameRecord>,
 }
 
@@ -106,6 +112,9 @@ impl TestCloud {
             judge_by_key: false,
             answer_all: None,
             generations: Some(Vec::new()),
+            now_ms: None,
+            contacts: BTreeMap::new(),
+            contact_reply: None,
             device_names: BTreeMap::new(),
         }));
         Self::serve_device(state, joiner)
@@ -368,7 +377,7 @@ fn serve(
             state.answered("auth");
             json!({"token": format!("test.{claims}.test")})
         }
-        ("GET", "roster") => {
+        ("GET", path) if path == "roster" || path.starts_with("roster?") => {
             let mut reply = json!({
                 "head": crate::hex32(&roster.head),
                 "generation": 0,
@@ -376,6 +385,18 @@ fn serve(
             });
             if !state.device_names.is_empty() {
                 reply["names"] = json!(state.device_names.values().collect::<Vec<_>>());
+            }
+            if let Some(id) = path.strip_prefix("roster?contact=") {
+                let device = crate::hex_to_16(id).unwrap();
+                assert!(roster.devices.values().any(|listed| *listed == device));
+                reply["contact"] = json!({
+                    "device": id,
+                    "now_ms": state.now_ms.unwrap_or(now),
+                    "renewed_at_ms": state.contacts.get(&device),
+                });
+                if let Some(change) = state.contact_reply {
+                    change(&mut reply);
+                }
             }
             reply
         }

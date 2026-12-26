@@ -972,13 +972,22 @@ pub(crate) async fn handle_frame(
             // the runs themselves.
             let writer = writer.clone();
             let state = Arc::clone(state);
-            // If the session route table is poisoned, management still answers
-            // the request rather than dropping it.
-            let session_route = state
-                .session_routes
-                .lock()
-                .map(|routes| routes.contains_key(&frame.header.channel))
-                .unwrap_or(false);
+            // If a table of the connections is poisoned, nobody knows who
+            // sent the request. Then it is refused, because the connection of a module
+            // must not pass for that of the operator.
+            let channel = frame.header.channel;
+            let caller = match state.session_routes.lock() {
+                Ok(routes) if routes.contains_key(&channel) => Ok((true, None)),
+                Ok(_) => {
+                    let routes = state.management_routes.lock().map_err(drop);
+                    routes.map(|routes| (false, routes.get(&channel).cloned()))
+                }
+                Err(_) => Err(()),
+            };
+            let Ok((session_route, management_binding)) = caller else {
+                management::refuse_unknown_caller(&writer, &frame).await?;
+                return Ok(true);
+            };
             if session_route {
                 if let Some((code, reason)) = state.recovery_request_refusal() {
                     session_door::record_recovery_refusal(&state, &frame, &code);
@@ -996,22 +1005,18 @@ pub(crate) async fn handle_frame(
                 }
             }
             if !session_route && session_offsets_watch::is_request(&frame) {
-                handle_management_request(frame, &writer, &state).await?;
+                management::handle_management_request_from(
+                    frame,
+                    &writer,
+                    &state,
+                    management_binding,
+                )
+                .await?;
                 return Ok(true);
             }
-            // Classify module callers before spawning: a following route close
-            // removes the binding, but must not turn queued module work into
-            // an unbound operator request in the management handler.
-            let management_binding = if session_route {
-                None
-            } else {
-                state
-                    .management_routes
-                    .lock()
-                    .unwrap()
-                    .get(&frame.header.channel)
-                    .cloned()
-            };
+            // Classify module callers before spawning, and hand the binding on: a
+            // following route close removes it, and must not change what a queued
+            // request may do.
             let admitted_pair = management_binding.as_ref().is_some_and(|binding| {
                 management::paired_project_request(binding, &frame)
                     || management::paired_computer_request(binding, &frame)
@@ -1046,7 +1051,7 @@ pub(crate) async fn handle_frame(
                         frame,
                         &writer,
                         &state,
-                        management_binding.filter(|_| admitted_pair),
+                        management_binding,
                     )
                     .await
                 };

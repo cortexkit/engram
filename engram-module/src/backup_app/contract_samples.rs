@@ -1857,6 +1857,7 @@ struct Route {
 impl Route {
     fn new(mut state: EngramState) -> Self {
         state.operator = operator_confirm::Connection::new(&["operator.confirm".into()]);
+        crate::test_support::bind_operator(&state, 10, 2);
         let (tx, rx) = mpsc::channel(16);
         Self {
             state: Arc::new(state),

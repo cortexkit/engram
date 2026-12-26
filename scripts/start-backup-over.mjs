@@ -9,6 +9,10 @@
 //   node scripts/start-backup-over.mjs <account id>                            show the backup
 //   node scripts/start-backup-over.mjs <account id> <first record> --execute   delete it
 //
+// It isn't deleted while a computer was here in the last 14 days, because that
+// one can probably let the person in. If it can't, for example because it is broken,
+// add --although-recent <device id> for each such computer.
+//
 // <first record> is the hash that the first form prints. The account refuses if
 // it holds another backup by then. The connection is that of
 // scripts/cleanup-control.mjs.
@@ -16,14 +20,18 @@
 import { pathToFileURL } from "node:url";
 import { main } from "./cleanup-control.mjs";
 
-const USAGE = "usage: node scripts/start-backup-over.mjs <account id> [<first record> --execute]";
+const USAGE =
+  "usage: node scripts/start-backup-over.mjs <account id> [<first record> --execute [--although-recent <device id>]...]";
 const DAY = 24 * 60 * 60 * 1000;
 /** A computer that contacted the cloud this recently is probably still in use. */
 const RECENT_DAYS = 14;
 const LOOKS = 30;
 const PAUSE_MS = 2000;
 
-const at = (ms) => (ms === null ? "never" : new Date(ms).toISOString());
+const at = (ms) => new Date(ms).toISOString();
+/** The cloud keeps no older or other sign of a computer than these. */
+const seen = (ms) => (ms === null ? "unknown" : at(ms));
+const latest = (c) => Math.max(c.newest_backup_at_ms ?? 0, c.last_contact_at_ms ?? 0);
 const count = (n) => (n === null ? "unknown (older format)" : n);
 const STEPS = {
   objects: "deleting the stored objects",
@@ -32,7 +40,7 @@ const STEPS = {
   late_uploads: "waiting until no upload that was allowed before can arrive any more",
 };
 
-function print(found, out, now) {
+function print(found, recent, out) {
   out(`first record:   ${found.genesis}`);
   out(`began:          ${at(found.began_at_ms)} (by that computer's clock)`);
   out(`backups:        ${count(found.backups)}`);
@@ -41,12 +49,12 @@ function print(found, out, now) {
   out(`computers:      ${found.computers.length}`);
   for (const computer of found.computers) {
     out(`  ${computer.device}`);
-    out(`    newest backup:  ${at(computer.newest_backup_at_ms)}`);
-    out(`    last contact:   ${at(computer.last_contact_at_ms)}`);
+    out(`    newest backup:  ${seen(computer.newest_backup_at_ms)}`);
+    out(`    last contact:   ${seen(computer.last_contact_at_ms)}`);
+    if (latest(computer) === 0) {
+      out("    Nobody can tell from this whether it is still in use. Ask the person.");
+    }
   }
-  const recent = found.computers.filter(
-    (c) => Math.max(c.newest_backup_at_ms ?? 0, c.last_contact_at_ms ?? 0) > now - RECENT_DAYS * DAY,
-  );
   for (const { device } of recent) {
     out(`CAREFUL: ${device} was here in the last ${RECENT_DAYS} days. It can probably still let the person in.`);
   }
@@ -71,8 +79,16 @@ export async function run(
   { now = Date.now, pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {},
 ) {
   const execute = args.includes("--execute");
-  const [account, genesis, ...rest] = args.filter((arg) => arg !== "--execute");
+  const named = [];
+  const others = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === "--although-recent") named.push(args[(i += 1)] ?? "");
+    else if (args[i] !== "--execute") others.push(args[i]);
+  }
+  const [account, genesis, ...rest] = others;
   if (
+    named.some((device) => !/^[0-9a-f]{32}$/.test(device)) ||
+    (named.length && !execute) ||
     !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(account ?? "") ||
     rest.length ||
     (execute ? !/^[0-9a-f]{64}$/.test(genesis ?? "") : genesis !== undefined)
@@ -99,14 +115,32 @@ export async function run(
     printRunning(found, account, out);
     return 0;
   }
-  print(found, out, now());
+  const recent = found.computers.filter((c) => latest(c) > now() - RECENT_DAYS * DAY);
+  print(found, recent, out);
   if (!execute) {
     out(`Nothing changed. To delete all of this for good, run again with ${found.genesis} --execute.`);
     return 0;
   }
-  const started = await control.start_over({ account_id: account, expected_genesis: genesis });
+  const unnamed = recent.filter(({ device }) => !named.includes(device));
+  if (unnamed.length) {
+    out("Nothing was deleted. If a computer above can't let the person in any more, name it:");
+    out(`  ${unnamed.map(({ device }) => `--although-recent ${device}`).join(" ")}`);
+    return 1;
+  }
+  // The account compares the shown computers with those that it knows when it deletes.
+  const started = await control.start_over({
+    account_id: account,
+    expected_genesis: genesis,
+    shown: found.computers,
+    although_recent: named,
+  });
   if (!started.ok) {
     out(`refused: ${started.code}`);
+    if (started.code === "computers_changed") {
+      out(`Since this was printed, somebody used: ${started.computers.join(", ")}`);
+    } else if (started.code === "computer_recent") {
+      out(`Used in the last ${RECENT_DAYS} days: ${started.computers.join(", ")}`);
+    }
     out("Nothing was deleted.");
     return 1;
   }

@@ -437,7 +437,12 @@ where
         )));
     };
     let check_params = params.clone();
-    let key = match blocking(state, move |state| prepare(state, &check_params, get_key)).await? {
+    let prepared = blocking(state, move |state| {
+        let account = crate::approval::account_of(state);
+        prepare(state, &check_params, get_key).map(|prepared| (account, prepared))
+    });
+    let (account, prepared) = prepared.await?;
+    let key = match prepared {
         Prepared::Moved => return Ok(moved_reply()),
         Prepared::Confirm(key) => key,
     };
@@ -448,7 +453,12 @@ where
         }
         return Err(MoveRefusal::Confirmation(refusal));
     }
-    blocking(state, move |state| execute(state, &params, key))
-        .await
-        .map_err(Into::into)
+    let moved = blocking(state, move |state| {
+        // The question can be open for minutes, and this account's key is moved.
+        if crate::approval::account_of(state) != account {
+            return Err(crate::approval::account_changed());
+        }
+        execute(state, &params, key)
+    });
+    moved.await.map_err(Into::into)
 }

@@ -26,6 +26,7 @@ pub(crate) use device_auth::WorkerTokenCache;
 #[cfg(test)]
 pub(crate) use device_auth::TEST_CLOCK_OFFSET_MS;
 mod device_name;
+pub(crate) use device_name::LastContact;
 mod http;
 mod lifecycle;
 mod outage;
