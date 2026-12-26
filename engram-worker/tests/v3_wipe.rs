@@ -1033,6 +1033,10 @@ fn g1a_wipe_crashes_every_page_keeps_inventory_and_recounts_quota() {
         1005
     );
     a.start();
+    // The name of a removed computer goes with its last backup.
+    a.sql(
+        "UPDATE v3_device_names SET device=(SELECT device FROM v2_roster ORDER BY device LIMIT 1)",
+    );
     let kept_before = kept
         .iter()
         .map(|t| (t.clone(), a.snapshot(t)))
