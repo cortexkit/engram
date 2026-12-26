@@ -59,6 +59,10 @@ pub(crate) fn remember(
     if settled_wipe.is_some_and(|wipe| !note_wipe_in_database(store, wipe)) {
         return;
     }
+    let recorded = store
+        .generation_with_trigger(generation.device_seq)
+        .ok()
+        .flatten();
     let note = NewestBackup {
         account_id: ks.account_id,
         device_pseudonym: ks.device_pseudonym,
@@ -69,13 +73,13 @@ pub(crate) fn remember(
             published: true,
             uploaded_bytes: uploads.map(|(bytes, _)| bytes),
             uploaded_objects: uploads.map(|(_, objects)| objects),
+            // A run uploads the row that it has just made, which has no time yet.
+            created_at: recorded
+                .as_ref()
+                .map_or(generation.created_at, |(row, _)| row.created_at),
             ..generation.clone()
         },
-        trigger: store
-            .generation_with_trigger(generation.device_seq)
-            .ok()
-            .flatten()
-            .and_then(|(_, trigger)| trigger),
+        trigger: recorded.and_then(|(_, trigger)| trigger),
     };
     if let Err(error) = write(&kf.data_dir(), &note) {
         tracing::warn!(

@@ -235,6 +235,8 @@ fn a_backup_takes_over_from_an_uploaded_one_whose_folder_an_older_program_delete
     assert!(!folder.exists());
     std::fs::remove_dir_all(computer.data_dir().join(PAGE_MAP_CACHE_DIR)).unwrap();
     computer.start();
+    let catalog = computer.home.join("spending/engram-catalog.json");
+    let valid_catalog = std::fs::read(&catalog).unwrap();
     // From now on, only an earlier copy can stand for these modules.
     for module in ["notes", "spending"] {
         write_fleet_descriptor(&computer.home, module, "{");
@@ -270,6 +272,9 @@ fn a_backup_takes_over_from_an_uploaded_one_whose_folder_an_older_program_delete
         "small files lie in a pack"
     );
 
+    // The catalog says how the restored database is called.
+    drop(database);
+    std::fs::write(&catalog, valid_catalog).unwrap();
     let target = computer.home.join("restored");
     let restore = json!({
         "generation": next.device_seq,
