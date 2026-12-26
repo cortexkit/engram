@@ -177,6 +177,119 @@ fn a_video_that_does_not_fit_costs_nothing_else_its_backup() {
 }
 
 #[test]
+fn disk_room_is_spent_on_packs_and_then_the_smallest_large_files() {
+    let _kdf_slot = kdf();
+    let computer = Computer::new();
+    computer.write("note.md", b"a note");
+    computer.write("a-long.mov", &noise(1, 9 * MIB));
+    computer.write("z-short.mov", &noise(2, 2 * MIB));
+    let run = computer
+        .state
+        .backup_run_management(&json!({
+            "captureOnly": true, "testFreeDiskBytes": (1024 + 4) * MIB,
+        }))
+        .unwrap();
+    computer.assert_others(&run);
+    assert_eq!(computer.paths(&run), ["note.md", "z-short.mov"]);
+    let said = reason(&run, "files_over_disk_space");
+    assert!(
+        said.contains("this computer's disk has no room for them"),
+        "{said}"
+    );
+    assert!(said.contains("'a-long.mov'"), "{said}");
+    assert!(run["stagedBytes"].as_u64().unwrap() < (4 * MIB) as u64);
+    computer.state.refresh_health_cache();
+    let (health, detail, _) = computer.state.health_report();
+    assert_eq!(health, HealthStatus::Ok, "{detail}");
+    assert!(detail.contains(said), "{detail}");
+    drop(computer.state);
+    std::fs::remove_dir_all(computer.data_home).unwrap();
+}
+
+#[test]
+fn earlier_folder_bytes_do_not_use_disk_room_again() {
+    let _kdf_slot = kdf();
+    let computer = Computer::new();
+    computer.write("note.md", b"a note");
+    computer.write("movie.mov", &noise(1, 9 * MIB));
+    computer.back_up(None);
+    computer.write("movie.mov", &noise(2, 9 * MIB));
+    let second = computer.back_up(None);
+    assert!(second["stagedBytes"].as_u64().unwrap() > (9 * MIB) as u64);
+    // This smaller video needs fresh staging. The larger one is already in
+    // the backup and costs no disk room, even after the smaller one is refused.
+    computer.write("fresh.mov", &noise(3, 2 * MIB));
+    let third = computer
+        .state
+        .backup_run_management(&json!({
+            "captureOnly": true, "testFreeDiskBytes": 1024 * MIB + 256 * 1024,
+        }))
+        .unwrap();
+    computer.assert_others(&third);
+    assert_eq!(computer.paths(&third), ["movie.mov", "note.md"]);
+    assert!(reason(&third, "files_over_disk_space").contains("'fresh.mov'"));
+    drop(computer.state);
+    std::fs::remove_dir_all(computer.data_home).unwrap();
+}
+
+#[test]
+fn one_folder_can_report_both_disk_room_and_object_limit_omissions() {
+    let _kdf_slot = kdf();
+    let computer = Computer::new();
+    computer.write("note.md", b"a note");
+    computer.write("movie.mov", &noise(1, 9 * MIB));
+    let first = computer.back_up(None);
+    let (all, folder) = computer.objects(&first);
+    computer.write("picture.png", &noise(2, 512 * 1024));
+    let run = computer
+        .state
+        .backup_run_management(&json!({
+            "captureOnly": true, "testFreeDiskBytes": 1024 * MIB + 256 * 1024,
+            "testGenerationClosureLimit": all + RESERVE - (folder - 1),
+        }))
+        .unwrap();
+    computer.assert_others(&run);
+    assert_eq!(computer.paths(&run), ["note.md"]);
+    assert!(reason(&run, "files_over_disk_space").contains("'picture.png'"));
+    assert_eq!(
+        reason(&run, "files_over_backup_limit"),
+        "did not fit into the backup: 'movie.mov'",
+    );
+    drop(computer.state);
+    std::fs::remove_dir_all(computer.data_home).unwrap();
+}
+
+#[test]
+fn a_folder_without_disk_room_keeps_its_last_copy_and_degrades_health() {
+    let _kdf_slot = kdf();
+    let computer = Computer::new();
+    computer.write("note.md", b"a note");
+    computer.back_up(None);
+    std::fs::remove_file(computer.files.join("note.md")).unwrap();
+    computer.write("new.md", &noise(3, 512 * 1024));
+    let run = computer
+        .state
+        .backup_run_management(&json!({
+            "captureOnly": true, "testFreeDiskBytes": 1024 * MIB + 256 * 1024,
+        }))
+        .unwrap();
+    computer.state.refresh_health_cache();
+    computer.assert_others(&run);
+    assert_eq!(computer.paths(&run), ["note.md"]);
+    let said = reason(&run, "folder_over_disk_space");
+    assert!(
+        said.contains("this computer's disk has no room for it"),
+        "{said}"
+    );
+    assert!(said.ends_with("; its last copy is kept"), "{said}");
+    let (health, detail, _) = computer.state.health_report();
+    assert_eq!(health, HealthStatus::Degraded, "{detail}");
+    assert!(detail.contains("disk has no room"), "{detail}");
+    drop(computer.state);
+    std::fs::remove_dir_all(computer.data_home).unwrap();
+}
+
+#[test]
 fn a_folder_without_room_keeps_its_last_copy_and_degrades_health() {
     let _kdf_slot = kdf();
     let computer = Computer::new();

@@ -290,12 +290,13 @@ impl CaptureRoots<'_> {
             .fold(0, u64::saturating_add)
     }
 
-    /// The bytes of everything `plan` includes: at most what a first backup
-    /// writes to staging. A source that can't be sized counts as nothing,
-    /// because capture can't read it either.
+    /// The bytes of the sources that must fit before a first backup starts.
+    /// Folders that people fill take the disk space left after other entries.
+    /// A source that can't be sized counts as nothing.
     pub fn source_bytes(self, plan: &CapturePlan) -> u64 {
         plan.include
             .iter()
+            .filter(|entry| !entry.filled_by_people)
             .map(|entry| match entry.mechanism {
                 CaptureMechanism::Filetree => {
                     let mut bytes = 0u64;

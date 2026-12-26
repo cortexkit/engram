@@ -850,11 +850,24 @@ impl EngramState {
         // Before the published head is read, which can cost cloud requests: the
         // scheduler comes back every few minutes while the disk is full.
         if scope == GenerationScope::Full {
+            let filled = capture_set
+                .iter()
+                .flat_map(|(_, plan, _)| &plan.include)
+                .filter(|entry| entry.filled_by_people)
+                .map(|entry| entry.entry_id.as_str())
+                .chain(
+                    absent_sources
+                        .iter()
+                        .filter(|source| source.filled_by_people)
+                        .map(|source| source.entry_id.as_str()),
+                )
+                .collect();
             super::space::check(
                 store,
                 &capture_set,
                 config_home.as_deref(),
                 &repo_discovery.roots,
+                &filled,
                 &kf.data_dir(),
                 params,
             )?;
@@ -1300,6 +1313,7 @@ impl EngramState {
             .sum();
         let mut entries_done = 0;
         self.backup_activity.entries(entries_done, entries_total);
+        let filled_disk_room = || super::space::filled_room(&staging_dir, params);
         let mut capture_pass = |pass: engram_core::staging::CapturePass,
                                 head_maps: &mut dyn engram_core::staging::PageDbHeadMaps,
                                 journal: &mut engram_core::staging::Journal,
@@ -1317,7 +1331,7 @@ impl EngramState {
                     engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
                         .with_workspaces(&repo_discovery.roots);
                 let one = staging
-                    .capture_pass_with_faults(
+                    .capture_pass_with_faults_and_room(
                         plan,
                         roots,
                         &mut mint,
@@ -1329,6 +1343,7 @@ impl EngramState {
                         head_maps,
                         pass,
                         &mut set_aside,
+                        Some(&filled_disk_room),
                     )
                     .map_err(|e| match e {
                         _ if set_aside.failed() => set_aside.take_failure().expect("just checked"),
@@ -1629,6 +1644,12 @@ impl EngramState {
                     }
                     engram_core::staging::CaptureSkipCause::FolderOverBackupLimit => {
                         engram_store::GenerationCaptureSkipCause::FolderOverBackupLimit
+                    }
+                    engram_core::staging::CaptureSkipCause::FilesOverDiskSpace => {
+                        engram_store::GenerationCaptureSkipCause::FilesOverDiskSpace
+                    }
+                    engram_core::staging::CaptureSkipCause::FolderOverDiskSpace => {
+                        engram_store::GenerationCaptureSkipCause::FolderOverDiskSpace
                     }
                     engram_core::staging::CaptureSkipCause::PlainFileOverLimit => {
                         engram_store::GenerationCaptureSkipCause::PlainFileOverLimit

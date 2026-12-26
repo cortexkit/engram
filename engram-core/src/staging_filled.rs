@@ -61,6 +61,7 @@ pub(super) fn first_of_same_names(
 pub(super) struct ObjectRoom<'a> {
     limit: u64,
     taken: HashSet<[u8; 16]>,
+    order: Vec<[u8; 16]>,
     charged: Option<&'a HashSet<[u8; 16]>>,
 }
 
@@ -69,6 +70,7 @@ impl<'a> ObjectRoom<'a> {
         Self {
             limit,
             taken: HashSet::new(),
+            order: Vec::new(),
             charged,
         }
     }
@@ -91,7 +93,18 @@ impl<'a> ObjectRoom<'a> {
             });
         }
         self.taken.insert(object_id);
+        self.order.push(object_id);
         Ok(())
+    }
+
+    fn checkpoint(&self) -> usize {
+        self.order.len()
+    }
+
+    fn rollback(&mut self, checkpoint: usize) {
+        for id in self.order.drain(checkpoint..) {
+            self.taken.remove(&id);
+        }
     }
 }
 
@@ -118,6 +131,18 @@ pub enum LastCopy {
     DoesNotFit,
 }
 
+impl LastCopy {
+    fn sentence(self) -> &'static str {
+        match self {
+            Self::Kept => "its last copy is kept",
+            Self::Missing => "there is no earlier copy to keep",
+            Self::DoesNotFit => {
+                "a copy from earlier backups doesn't fit either and stays only there"
+            }
+        }
+    }
+}
+
 impl Journal {
     /// Report files of a folder that was backed up without them, because there
     /// was no room left. They join those reported before.
@@ -140,18 +165,46 @@ impl Journal {
     /// room left. What was noted about its files belongs to a capture that isn't
     /// used.
     pub fn leave_out_folder(&mut self, entry_id: &str, copy: LastCopy) {
+        // A late object-limit trim can remove what was left after the disk
+        // ran out of room. Keep the separately reported disk omissions.
+        let disk_skip = self.skip_reports.get(entry_id).and_then(|reports| {
+            reports
+                .iter()
+                .find(|(cause, _)| *cause == CaptureSkipCause::FilesOverDiskSpace)
+                .cloned()
+        });
         self.forget_walk(entry_id);
-        let copy = match copy {
-            LastCopy::Kept => "its last copy is kept",
-            LastCopy::Missing => "there is no earlier copy to keep",
-            LastCopy::DoesNotFit => {
-                "a copy from earlier backups doesn't fit either and stays only there"
-            }
-        };
+        if let Some((cause, reason)) = disk_skip {
+            self.replace_skip(entry_id, cause, reason);
+        }
+        let copy = copy.sentence();
         self.replace_skip(
             entry_id,
             CaptureSkipCause::FolderOverBackupLimit,
             format!("the backup has no room for it, so nothing new of it was backed up; {copy}"),
+        );
+    }
+
+    pub(super) fn leave_out_files_for_disk(&mut self, entry_id: &str, mut paths: Vec<String>) {
+        paths.sort_unstable();
+        paths.dedup();
+        let reason = filetree_walk::bounded_name_report(
+            "were left out because this computer's disk has no room for them: ",
+            paths.into_iter(),
+        );
+        self.replace_skip(entry_id, CaptureSkipCause::FilesOverDiskSpace, reason);
+    }
+
+    fn leave_out_folder_for_disk(&mut self, entry_id: &str, copy: LastCopy) {
+        let copy = if copy == LastCopy::DoesNotFit {
+            "the earlier copy doesn't fit under the backup's object limit and stays only in earlier backups"
+        } else {
+            copy.sentence()
+        };
+        self.replace_skip(
+            entry_id,
+            CaptureSkipCause::FolderOverDiskSpace,
+            format!("this computer's disk has no room for it, so nothing new of it was backed up; {copy}"),
         );
     }
 
@@ -170,9 +223,9 @@ impl Journal {
 
 impl Staging<'_> {
     /// Add the large files of a folder to its `items`, from the smallest to the
-    /// largest, as long as there is room beside the packs. The first one that
-    /// doesn't fit ends it: skipping it for a still larger one that happens to
-    /// have fewer pieces would make it unpredictable which files are backed up.
+    /// largest, as long as there is room beside the packs. After a disk refusal
+    /// no larger file may stage fresh chunks, but a file that can be reused
+    /// entirely still takes no disk space.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn capture_large_files_that_fit(
         &self,
@@ -197,6 +250,8 @@ impl Staging<'_> {
         large.sort_by(|a, b| (a.len, &a.item_path).cmp(&(b.len, &b.item_path)));
         let mut captured = 0;
         let mut large = large.into_iter();
+        let no_writes = || 0;
+        let mut disk_room = source.disk_room;
         for member in large.by_ref() {
             let read = source.read_for_sealing(&member.file, &member.item_path);
             let mut reader: Box<dyn Read> = match source.readable(&member.file, read)? {
@@ -211,6 +266,7 @@ impl Staging<'_> {
                     Box::new(std::io::Cursor::new(prefix).chain(file))
                 }
             };
+            let checkpoint = room.as_ref().map_or(0, ObjectRoom::checkpoint);
             let mut minted = Vec::new();
             let staged = self.stage_stream_with_local(
                 &mut *reader,
@@ -224,34 +280,63 @@ impl Staging<'_> {
                 local,
                 Some(&member.file),
                 room.as_mut(),
+                disk_room,
             );
-            if matches!(staged, Err(StageError::GenerationClosureOverCap(_))) {
-                self.discard_staged(&minted)?;
-                source.without_room.push(member.item_path);
-                break;
+            let stop = match staged {
+                Err(StageError::GenerationClosureOverCap(_)) => {
+                    source.without_room.push(member.item_path);
+                    true
+                }
+                Err(StageError::FilledDiskFull { .. }) => {
+                    source.without_disk_room.push(member.item_path);
+                    disk_room = Some(&no_writes);
+                    false
+                }
+                other => {
+                    if let Some(item) = source.readable(&member.file, other)? {
+                        items.push(StagedItem {
+                            path: member.item_path,
+                            ..item
+                        });
+                        captured += 1;
+                        continue;
+                    }
+                    false
+                }
+            };
+            self.discard_staged(&minted)?;
+            if !minted.is_empty() && !stop {
+                let minted: HashSet<_> = minted.into_iter().collect();
+                local.retain(|_, reference| !minted.contains(&reference.object_id));
             }
-            if let Some(item) = source.readable(&member.file, staged)? {
-                items.push(StagedItem {
-                    path: member.item_path,
-                    ..item
-                });
-                captured += 1;
+            if let Some(room) = &mut room {
+                room.rollback(checkpoint);
+            }
+            if stop {
+                break;
             }
         }
         source
             .without_room
             .extend(large.map(|member| member.item_path));
-        if !source.without_room.is_empty() && items.iter().all(|item| item.raw_len == 0) {
+        if items.iter().all(|item| item.raw_len == 0) {
             // An entry without any content must not replace the last copy.
-            let limit = cap.map_or(0, |cap| cap.limit);
-            return Err(StageError::GenerationClosureOverCap(
-                GenerationClosureOverCap {
-                    used: limit.saturating_add(1),
-                    limit,
-                    top_consumers: Vec::new(),
-                    detail: "none of a folder's files fits into the backup".into(),
-                },
-            ));
+            if !source.without_disk_room.is_empty() {
+                return Err(StageError::FilledDiskFull {
+                    also_over_object_limit: !source.without_room.is_empty(),
+                });
+            }
+            if !source.without_room.is_empty() {
+                let limit = cap.map_or(0, |cap| cap.limit);
+                return Err(StageError::GenerationClosureOverCap(
+                    GenerationClosureOverCap {
+                        used: limit.saturating_add(1),
+                        limit,
+                        top_consumers: Vec::new(),
+                        detail: "none of a folder's files fits into the backup".into(),
+                    },
+                ));
+            }
         }
         Ok(captured)
     }
@@ -283,7 +368,15 @@ impl Staging<'_> {
     ) -> Result<(), StageError> {
         let entry_id = entry.entry_id.as_str();
         journal.forget_walk(entry_id);
-        let for_want_of_room = matches!(error, StageError::GenerationClosureOverCap(_));
+        let disk = matches!(error, StageError::FilledDiskFull { .. });
+        let objects = matches!(
+            error,
+            StageError::GenerationClosureOverCap(_)
+                | StageError::FilledDiskFull {
+                    also_over_object_limit: true
+                }
+        );
+        let for_want_of_room = disk || objects;
         let copy = if for_want_of_room {
             faults.last_copy(entry_id)
         } else {
@@ -306,7 +399,12 @@ impl Staging<'_> {
                 (Some(_), true) => LastCopy::Kept,
                 (Some(_), false) => LastCopy::DoesNotFit,
             };
-            journal.leave_out_folder(entry_id, stands_in);
+            if objects {
+                journal.leave_out_folder(entry_id, stands_in);
+            }
+            if disk {
+                journal.leave_out_folder_for_disk(entry_id, stands_in);
+            }
         }
         let copy = copy.filter(|_| fits);
         head_maps.record_closure(entry_id, copy.as_deref().unwrap_or_default())?;

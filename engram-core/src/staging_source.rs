@@ -68,6 +68,8 @@ pub(in super::super) struct FiletreeSource<'a> {
     /// Item paths of files that were left out because the backup has no room for
     /// them.
     pub(in super::super) without_room: Vec<String>,
+    pub(in super::super) disk_room: Option<&'a dyn Fn() -> u64>,
+    pub(in super::super) without_disk_room: Vec<String>,
 }
 
 impl<'a> FiletreeSource<'a> {
@@ -84,6 +86,8 @@ impl<'a> FiletreeSource<'a> {
             unreadable: None,
             takes_what_fits: false,
             without_room: Vec::new(),
+            disk_room: None,
+            without_disk_room: Vec::new(),
         })
     }
 

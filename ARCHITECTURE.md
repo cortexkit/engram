@@ -344,10 +344,16 @@ lies. Nothing in it may cost another entry its backup (`staging_filled.rs`):
   then the large ones from the smallest to the largest. The first that doesn't
   fit ends it, and it and all larger ones are left out. Skip
   `files_over_backup_limit`; an older copy of such a file isn't carried.
+- The disk estimate doesn't count these folders. They can stage only what
+  still fits while keeping the same disk reserve as the rest of the backup.
+  Reused objects don't need that space. Files left out for this reason are
+  reported separately as `files_over_disk_space`.
 - If not even the packs fit, or none of the files that have any content, nothing
   new is taken and the last copy is carried if it fits. Skip
   `folder_over_backup_limit`. The copies of such a folder that is missing or
-  can't be read wait for the same room.
+  can't be read wait for the same room. A folder that can't stage anything new
+  because of disk space keeps its last copy by the same rule and reports
+  `folder_over_disk_space`.
 - If the packed index still needs more objects than the cap has, the largest
   files of the folder that was captured last go first
   (`repo_budget/filled.rs`), before any project folder is looked at.

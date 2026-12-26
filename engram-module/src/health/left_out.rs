@@ -24,6 +24,8 @@ pub(crate) struct LeftOut {
     /// (entry id, report) of folders of which nothing new fitted. Any one
     /// degrades health: its backup stands still.
     folders_without_room: Vec<(String, String)>,
+    files_without_disk_room: Vec<(String, String)>,
+    folders_without_disk_room: Vec<(String, String)>,
 }
 
 /// The name of a project's folder and the listed path in it, which is empty for
@@ -199,11 +201,15 @@ impl LeftOut {
             same_names: skips_with_cause(skips, Cause::NamePairLeftOut),
             files_without_room: skips_with_cause(skips, Cause::FilesOverBackupLimit),
             folders_without_room: skips_with_cause(skips, Cause::FolderOverBackupLimit),
+            files_without_disk_room: skips_with_cause(skips, Cause::FilesOverDiskSpace),
+            folders_without_disk_room: skips_with_cause(skips, Cause::FolderOverDiskSpace),
         }
     }
 
     pub(crate) fn degrades_health(&self) -> bool {
-        !self.sources.is_empty() || !self.folders_without_room.is_empty()
+        !self.sources.is_empty()
+            || !self.folders_without_room.is_empty()
+            || !self.folders_without_disk_room.is_empty()
     }
 
     pub(super) fn add_metrics(&self, metrics: &mut serde_json::Value) {
@@ -213,6 +219,8 @@ impl LeftOut {
             ("sameNameFiles", &self.same_names),
             ("filesOverBackupLimit", &self.files_without_room),
             ("foldersOverBackupLimit", &self.folders_without_room),
+            ("filesOverDiskSpace", &self.files_without_disk_room),
+            ("foldersOverDiskSpace", &self.folders_without_disk_room),
         ] {
             metrics[name] = skips
                 .iter()
@@ -233,6 +241,14 @@ impl LeftOut {
             },
             "A folder doesn't fit into the backup, so nothing new of it was backed up.",
         ));
+        reasons.extend(folders_reason(
+            &self.folders_without_disk_room,
+            |label, reason| {
+                let copy = reason.rsplit("; ").next().unwrap_or(reason);
+                format!("This computer's disk has no room for a folder in {label}; {copy}")
+            },
+            "This computer's disk has no room for a folder, so nothing new of it was backed up.",
+        ));
         let files = |label: &str, reason: &str| format!("Files in {label} {reason}");
         reasons.extend(folders_reason(
             &self.files,
@@ -243,6 +259,11 @@ impl LeftOut {
             &self.files_without_room,
             files,
             "Some files didn't fit into the backup; the rest of the backup is fine.",
+        ));
+        reasons.extend(folders_reason(
+            &self.files_without_disk_room,
+            files,
+            "This computer's disk has no room for some files; the rest of the backup is fine.",
         ));
         reasons.extend(folders_reason(
             &self.same_names,

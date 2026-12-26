@@ -66,6 +66,10 @@ pub enum GenerationCaptureSkipCause {
     /// Nothing new of a folder that people fill fitted under the object limit.
     /// The row says whether its last good copy was carried forward.
     FolderOverBackupLimit,
+    /// Files that didn't fit on this computer's disk while staging a backup.
+    FilesOverDiskSpace,
+    /// The disk didn't have room to stage anything new from the folder.
+    FolderOverDiskSpace,
     /// A cause written by a newer build. Skips are stored inside each
     /// generation row, so without this an older build (after a rollback)
     /// would fail to read the whole generation over one unknown word.
@@ -112,6 +116,8 @@ impl GenerationCaptureSkipCause {
             Self::NamePairLeftOut => "name_pair_left_out",
             Self::FilesOverBackupLimit => "files_over_backup_limit",
             Self::FolderOverBackupLimit => "folder_over_backup_limit",
+            Self::FilesOverDiskSpace => "files_over_disk_space",
+            Self::FolderOverDiskSpace => "folder_over_disk_space",
             Self::Unrecognized => "unrecognized",
         }
     }

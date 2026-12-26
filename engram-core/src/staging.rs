@@ -33,6 +33,8 @@ mod journal_codec;
 #[cfg(test)]
 #[path = "staging_journal_tests.rs"]
 mod journal_format_tests;
+#[path = "staging_payload.rs"]
+mod payload;
 pub use faults::{RefuseSourceFaults, SourceFault, SourceFaults};
 pub(crate) use filetree_walk::foreign_settings_paths;
 use filetree_walk::{
@@ -735,6 +737,8 @@ pub enum CaptureSkipCause {
     /// A folder that people fill, of which nothing new was captured, because not
     /// even its small files fit under the object limit.
     FolderOverBackupLimit,
+    FilesOverDiskSpace,
+    FolderOverDiskSpace,
 }
 
 /// How long capture waits for a writer to get out of the way — an owner
@@ -1117,6 +1121,10 @@ pub enum StageError {
     /// Journal missing or its `complete` flag unset — partial staging.
     Incomplete,
     GenerationClosureOverCap(GenerationClosureOverCap),
+    /// Writing more of a folder that people fill would spend the disk reserve.
+    FilledDiskFull {
+        also_over_object_limit: bool,
+    },
     PublicationClosureUnavailable(&'static str),
     #[cfg(feature = "capture-db")]
     PageMap(crate::capture_db::PageMapError),
@@ -1222,63 +1230,6 @@ impl Staging<'_> {
         }
     }
 
-    /// Seal payloads through one identity, ciphertext and local-write path.
-    /// Callers supply a digest they already computed, avoiding a second full
-    /// hash after the chunk dedup lookup.
-    fn seal_payload(
-        &self,
-        plaintext: &[u8],
-        digest: [u8; 32],
-        object_type: ObjectType,
-        encoding: Encoding,
-        mint_object_id: &mut dyn FnMut() -> [u8; 16],
-    ) -> Result<crate::commit::ObjRef, StageError> {
-        let object_id = mint_object_id();
-        let wire = seal(
-            self.bmk,
-            &ObjectContext {
-                encoding,
-                ..self.ctx(object_id, object_type)
-            },
-            &fresh_nonce(),
-            plaintext,
-        )?;
-        let wire_b3 = *blake3::hash(&wire).as_bytes();
-        let wire_len = wire.len() as u64;
-        let mut file = crate::private_fs::create_file(self.dir.join(hex(&object_id)))?;
-        file.write_all(&wire)?;
-        Ok(crate::commit::ObjRef {
-            object_id,
-            digest,
-            encoding_id: encoding as u8,
-            key_epoch: self.key_epoch,
-            raw_len: plaintext.len() as u64,
-            wire_len,
-            wire_b3,
-        })
-    }
-
-    /// Seal one slab: page-db pages or filetree pack members, concatenated.
-    /// Both kinds share the object type, key derivation and digest rule, so a
-    /// `DataRef::Slice` (which carries no object type) opens either.
-    pub(crate) fn seal_slab(
-        &self,
-        plaintext: &[u8],
-        mint_object_id: &mut dyn FnMut() -> [u8; 16],
-    ) -> Result<crate::commit::ObjRef, StageError> {
-        #[cfg(feature = "capture-db")]
-        let encoding = crate::capture_db::slab_encoding();
-        #[cfg(not(feature = "capture-db"))]
-        let encoding = Encoding::Zstd;
-        self.seal_payload(
-            plaintext,
-            *blake3::hash(plaintext).as_bytes(),
-            ObjectType::Slab,
-            encoding,
-            mint_object_id,
-        )
-    }
-
     #[cfg(feature = "capture-db")]
     pub(crate) fn seal_pagemap(
         &self,
@@ -1298,6 +1249,7 @@ impl Staging<'_> {
             ObjectType::PageMap,
             Encoding::Raw,
             mint_object_id,
+            None,
         )
     }
 
@@ -1390,6 +1342,35 @@ impl Staging<'_> {
         pass: CapturePass,
         faults: &mut dyn SourceFaults,
     ) -> Result<Journal, StageError> {
+        self.capture_pass_with_faults_and_room(
+            plan,
+            roots,
+            mint_object_id,
+            dedup,
+            holds,
+            head_maps,
+            pass,
+            faults,
+            None,
+        )
+    }
+
+    /// Like [`Self::capture_pass_with_faults`], measuring how much more may be
+    /// staged for optional folders. `disk_room` accounts for the bytes already
+    /// staged and is called only before writing a fresh object of such a folder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_pass_with_faults_and_room(
+        &self,
+        plan: &CapturePlan,
+        roots: CaptureRoots<'_>,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
+        holds: CaptureHoldContext<'_>,
+        head_maps: &mut dyn PageDbHeadMaps,
+        pass: CapturePass,
+        faults: &mut dyn SourceFaults,
+        disk_room: Option<&dyn Fn() -> u64>,
+    ) -> Result<Journal, StageError> {
         let CaptureHoldContext { hold, capture_id } = holds;
         crate::private_fs::create_dir_all(&self.dir)?;
         let gear = Gear::derive(self.chunker_bmk_epoch0);
@@ -1453,6 +1434,7 @@ impl Staging<'_> {
                     &mut journal,
                     head_maps,
                     plan,
+                    disk_room.filter(|_| entry.filled_by_people),
                 );
                 if let Some(hold_id) = held {
                     hold.release(&plan.module_id, &hold_id);
@@ -1489,7 +1471,11 @@ impl Staging<'_> {
                 Err(error)
                     if entry.filled_by_people
                         && (error.is_source_fault()
-                            || matches!(error, StageError::GenerationClosureOverCap(_))) =>
+                            || matches!(
+                                error,
+                                StageError::GenerationClosureOverCap(_)
+                                    | StageError::FilledDiskFull { .. }
+                            )) =>
                 {
                     self.discard_staged(&minted)?;
                     self.keep_last_copy(plan, entry, error, &mut journal, head_maps, faults)?;
@@ -1576,6 +1562,7 @@ impl Staging<'_> {
         journal: &mut Journal,
         head_maps: &mut dyn PageDbHeadMaps,
         plan: &CapturePlan,
+        disk_room: Option<&dyn Fn() -> u64>,
     ) -> Result<(), StageError> {
         {
             match entry.mechanism {
@@ -1593,6 +1580,7 @@ impl Staging<'_> {
                         .map_err(|error| StageError::Io(error).at_source(base))?
                         .skipping_unreadable(report_links)
                         .taking_what_fits(entry.filled_by_people);
+                    source.disk_room = disk_room;
                     let mut walked =
                         walk_files_pruning(&source, &root, report_links, &prunes, expected_file)
                             .map_err(|error| error.at_source(&root))?;
@@ -1697,6 +1685,12 @@ impl Staging<'_> {
                         journal.leave_out_files(
                             &entry.entry_id,
                             std::mem::take(&mut source.without_room),
+                        );
+                    }
+                    if !source.without_disk_room.is_empty() {
+                        journal.leave_out_files_for_disk(
+                            &entry.entry_id,
+                            std::mem::take(&mut source.without_disk_room),
                         );
                     }
                     if report_links {
@@ -2224,19 +2218,13 @@ impl Staging<'_> {
                     items.push(empty_item(member.item_path));
                     continue;
                 }
-                status.members_packed += 1;
-                if member.moved {
-                    status.members_moved += 1;
-                }
-                stream.push(member.item_path, &bytes);
+                stream.push(member.item_path, &bytes, member.moved);
                 if stream.buffer.len() as u64 >= PACK_TARGET {
-                    self.seal_pack(&mut stream, &mut items, mint_object_id)?;
-                    status.packs_written += 1;
+                    self.seal_pack(&mut stream, &mut items, mint_object_id, source, &mut status)?;
                 }
             }
             if !stream.buffer.is_empty() {
-                self.seal_pack(&mut stream, &mut items, mint_object_id)?;
-                status.packs_written += 1;
+                self.seal_pack(&mut stream, &mut items, mint_object_id, source, &mut status)?;
             }
         }
 
@@ -2318,47 +2306,10 @@ impl Staging<'_> {
             local,
             Some(source_path),
             None,
+            None,
         )?;
         item.path = item_path;
         Ok(item)
-    }
-
-    /// Seal the members collected in `stream` as one pack and emit an item
-    /// for each, naming its range of the pack.
-    fn seal_pack(
-        &self,
-        stream: &mut PackStream,
-        items: &mut Vec<StagedItem>,
-        mint_object_id: &mut dyn FnMut() -> [u8; 16],
-    ) -> Result<(), StageError> {
-        let pack = self.seal_slab(&stream.buffer, mint_object_id)?;
-        for member in stream.members.drain(..) {
-            items.push(StagedItem {
-                path: member.item_path,
-                mode: 0o644,
-                raw_len: member.len,
-                digest: member.digest,
-                is_db: false,
-                chunks: vec![ChunkRef {
-                    object_type: ObjectType::Slab,
-                    object_id: pack.object_id,
-                    digest: pack.digest,
-                    raw_len: pack.raw_len,
-                    encoding_id: pack.encoding_id,
-                    key_epoch: pack.key_epoch,
-                    slice: Some(StagedSlice {
-                        offset: member.offset,
-                        len: member.len,
-                    }),
-                    wire_len: Some(pack.wire_len),
-                    wire_b3: Some(pack.wire_b3),
-                    staged_locally: true,
-                }],
-                closure_only: Vec::new(),
-            });
-        }
-        stream.buffer.clear();
-        Ok(())
     }
 
     /// Capture one complete plan and commit its resumable staging journal.
@@ -2373,72 +2324,6 @@ impl Staging<'_> {
         journal.complete = true;
         self.write_journal(&journal, mint_object_id, &[])?;
         Ok(journal)
-    }
-
-    /// Seal one complete chunk into staging (write only). Durability is
-    /// NOT per-chunk: the ciphertext lands in the page cache here and is
-    /// synced by `write_journal` before the journal commit point. That still
-    /// opens and syncs each object serially; deferral separates sealing from
-    /// the durability barrier, rather than reducing the number of fsyncs.
-    ///
-    /// The dedup key is the plaintext digest, so it is computed FIRST. A
-    /// hit against `dedup` skips the compress/encrypt/write entirely and
-    /// records the remembered remote object id; the publication plan is
-    /// built from that same map, so it pins the same id and the skipped
-    /// chunk is never sealed for nothing. A miss (or no map) seals and
-    /// stages the chunk normally. The map is an optimization input only:
-    /// `None` or an absent digest degrades to seal-everything and can never
-    /// fail capture.
-    fn seal_chunk(
-        &self,
-        piece: &[u8],
-        mint_object_id: &mut dyn FnMut() -> [u8; 16],
-        dedup: Option<&DedupMap>,
-        local: &mut std::collections::HashMap<[u8; 32], ChunkRef>,
-    ) -> Result<ChunkRef, StageError> {
-        let digest = *blake3::hash(piece).as_bytes();
-        if let Some(reference) = local.get(&digest) {
-            return Ok(reference.clone());
-        }
-        if let Some(map) = dedup {
-            if let Some(row) = map.lookup(&digest) {
-                if row.slice.is_none() {
-                    return Ok(ChunkRef {
-                        object_type: ObjectType::Chunk,
-                        object_id: row.object_id,
-                        digest,
-                        raw_len: piece.len() as u64,
-                        encoding_id: row.encoding_id,
-                        key_epoch: row.key_epoch,
-                        slice: None,
-                        wire_len: row.wire_len,
-                        wire_b3: row.wire_b3,
-                        staged_locally: false,
-                    });
-                }
-            }
-        }
-        let object = self.seal_payload(
-            piece,
-            digest,
-            ObjectType::Chunk,
-            Encoding::Zstd,
-            mint_object_id,
-        )?;
-        let reference = ChunkRef {
-            object_type: ObjectType::Chunk,
-            object_id: object.object_id,
-            digest,
-            raw_len: piece.len() as u64,
-            encoding_id: Encoding::Zstd as u8,
-            key_epoch: self.key_epoch,
-            slice: None,
-            wire_len: Some(object.wire_len),
-            wire_b3: Some(object.wire_b3),
-            staged_locally: true,
-        };
-        local.insert(digest, reference.clone());
-        Ok(reference)
     }
 
     /// Additional ids let the generation owner add artifacts such as the
@@ -2481,6 +2366,7 @@ impl Staging<'_> {
             &mut Default::default(),
             None,
             None,
+            None,
         )
     }
 
@@ -2495,6 +2381,7 @@ impl Staging<'_> {
         local: &mut std::collections::HashMap<[u8; 32], ChunkRef>,
         source_path: Option<&Path>,
         mut room: Option<&mut filled::ObjectRoom<'_>>,
+        disk_room: Option<&dyn Fn() -> u64>,
     ) -> Result<StagedItem, StageError> {
         let mut take = |chunk: ChunkRef| -> Result<ChunkRef, StageError> {
             if let Some(room) = room.as_deref_mut() {
@@ -2526,6 +2413,7 @@ impl Staging<'_> {
                     mint_object_id,
                     dedup,
                     local,
+                    disk_room,
                 )?)?);
             }
         }
@@ -2535,6 +2423,7 @@ impl Staging<'_> {
                 mint_object_id,
                 dedup,
                 local,
+                disk_room,
             )?)?);
         }
         Ok(StagedItem {
@@ -3074,17 +2963,19 @@ struct StreamMember {
     offset: u64,
     len: u64,
     digest: [u8; 32],
+    moved: bool,
 }
 
 impl PackStream {
     /// Append one member, recording its range and the digest of exactly the
     /// bytes appended.
-    fn push(&mut self, item_path: String, bytes: &[u8]) {
+    fn push(&mut self, item_path: String, bytes: &[u8], moved: bool) {
         self.members.push(StreamMember {
             item_path,
             offset: self.buffer.len() as u64,
             len: bytes.len() as u64,
             digest: *blake3::hash(bytes).as_bytes(),
+            moved,
         });
         self.buffer.extend_from_slice(bytes);
     }

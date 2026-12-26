@@ -57,23 +57,39 @@ pub struct FullBackupSize {
 }
 
 impl EngramStore {
-    /// The newest full backups, latest first, published or not.
+    /// The newest full backups, latest first, published or not. If some entries
+    /// can wait for disk space, the estimate counts only the other entries.
     pub fn recent_full_backup_sizes(
         &self,
         limit: u32,
+        waiting_entries: &std::collections::BTreeSet<&str>,
     ) -> Result<Vec<FullBackupSize>, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
                 // Rows from before new bytes were counted only have the size
                 // of the whole staging directory, which is the same thing.
                 conn.prepare_cached(
-                    "SELECT created_at, COALESCE(new_bytes, staged_bytes) FROM generations
+                    "SELECT created_at, COALESCE(new_bytes, staged_bytes), generation_entry_new_json
+                     FROM generations
                      WHERE full_backup=1 ORDER BY device_seq DESC LIMIT ?1",
                 )?
                 .query_map([limit], |row| {
+                    let new_bytes = if waiting_entries.is_empty() {
+                        row.get::<_, i64>(1)?.max(0) as u64
+                    } else {
+                        // Old totals and shared index pieces cannot be split by
+                        // entry. The disk reserve still covers those estimates.
+                        row.get::<_, Option<Vec<u8>>>(2)?
+                            .and_then(|bytes| super::decode_generation_entry_new(bytes).ok())
+                            .into_iter()
+                            .flatten()
+                            .filter(|(id, _)| id != "(index pieces)" && !waiting_entries.contains(id.as_str()))
+                            .map(|(_, entry)| entry.new_bytes)
+                            .fold(0, u64::saturating_add)
+                    };
                     Ok(FullBackupSize {
                         captured_unix: row.get::<_, i64>(0)?.max(0) as u64,
-                        new_bytes: row.get::<_, i64>(1)?.max(0) as u64,
+                        new_bytes,
                     })
                 })?
                 .collect()

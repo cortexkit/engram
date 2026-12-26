@@ -62,6 +62,56 @@ struct Fixture {
 
 const FOLDER: &str = r#"{"entry_id":"m/files","class":"portable","mechanism":"filetree","path":"files","filled_by_people":true}"#;
 
+#[test]
+fn a_pack_too_large_for_the_disk_keeps_the_smallest_members_that_fit() {
+    let fixture = Fixture::new("pack-disk", FOLDER);
+    for (name, seed, kib) in [
+        ("a", 1, 200),
+        ("b", 2, 160),
+        ("c", 3, 150),
+        ("d", 4, 150),
+        ("e", 5, 150),
+    ] {
+        fixture.write(&format!("files/{name}"), &noise(seed, kib * 1024));
+    }
+    let mut id = 0u128;
+    let journal = fixture
+        .staging()
+        .capture_pass_with_faults_and_room(
+            &fixture.plan,
+            CaptureRoots::data(&fixture.root),
+            &mut || {
+                id += 1;
+                id.to_le_bytes()
+            },
+            None,
+            CaptureHoldContext {
+                hold: &mut NoCaptureHold,
+                capture_id: "",
+            },
+            &mut NoPublishedHead,
+            CapturePass::All,
+            &mut Earlier::default(),
+            Some(&|| 650 * 1024),
+        )
+        .unwrap();
+    let paths = journal.entries["m/files"]
+        .iter()
+        .map(|item| item.path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["b", "c", "d", "e"]);
+    assert_eq!(
+        fixture.objects_on_disk().len(),
+        1,
+        "trial packs are never written"
+    );
+    assert_eq!(
+        journal.skip_reports["m/files"][0].0,
+        CaptureSkipCause::FilesOverDiskSpace
+    );
+    assert!(journal.skip_reports["m/files"][0].1.ends_with("'a'"));
+}
+
 impl Fixture {
     fn new(label: &str, entries: &str) -> Self {
         let root =

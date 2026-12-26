@@ -1205,14 +1205,16 @@ action result.
   in the CortexKit settings folder, or in a folder that its module declares as
   filled by people, could not be read; the rest of the folder was
   backed up, together with the earlier copies of these files. Health names the
-  first ones without being degraded. Three causes only occur for a folder that
+  first ones without being degraded. These causes only occur for a folder that
   people fill: `files_over_backup_limit`: the largest
-  files didn't fit under the object limit; `name_pair_left_out`: files whose
+  files didn't fit under the object limit; `files_over_disk_space`: files that
+  didn't fit on this computer's disk; `name_pair_left_out`: files whose
   names a computer that ignores upper and lower case can't tell from those of
-  other files or folders there. For both, `reason` names the left-out files (up
+  other files or folders there. For these, `reason` names the left-out files (up
   to 16 KiB, then the number of the others), the rest of the folder was backed
   up, and health names the first ones without being degraded.
-  `folder_over_backup_limit`: there was no room for anything new of the folder.
+  `folder_over_backup_limit` and `folder_over_disk_space`: there was no room
+  for anything new of the folder under the object limit or on this computer's disk.
   `reason` ends with what became of the last copy, health is degraded, and the
   overview is `failing`. `non_portable_path_pruned`: a path wasn't read.
 Either a module's list keeps it out of backups, or it is the settings folder of a
