@@ -2198,8 +2198,10 @@ impl EngramState {
         store: &engram_store::EngramStore,
         ks: keystore::Keystore,
     ) -> bool {
-        let now = std::time::Instant::now();
-        if scheduler.wipe_recheck_at.is_some_and(|at| now < at) {
+        if scheduler
+            .wipe_recheck_at
+            .is_some_and(|at| std::time::Instant::now() < at)
+        {
             return false;
         }
         let adopted = ensure_worker_token_resyncing(target, &ks, self.keystore.as_ref())
@@ -2218,7 +2220,10 @@ impl EngramState {
                 Some(crate::backup_wipe::WIPE_RECHECK)
             }
         };
-        scheduler.wipe_recheck_at = wait.map(|wait| now + wait);
+        // The attempt asks the cloud about each conversation and can take longer
+        // than the pause, which would be over before it began if it counted from
+        // the start of the attempt.
+        scheduler.wipe_recheck_at = wait.map(|wait| std::time::Instant::now() + wait);
         wait.is_none()
     }
 
@@ -2386,5 +2391,33 @@ mod tests {
         }
         let wake = scheduler.next_retry_at().unwrap();
         assert!(wake <= tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_pause_after_a_failed_look_at_a_wipe_counts_from_the_end_of_the_look() {
+        let _kdf = crate::test_support::kdf();
+        let (path, state) = crate::test_support::ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        const SLOW: std::time::Duration = std::time::Duration::from_millis(1_500);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            crate::test_support::mock_read_request(&mut stream);
+            std::thread::sleep(SLOW);
+            // No token in it, so the look fails.
+            crate::test_support::mock_respond(&mut stream, "application/json", b"{}");
+        });
+        let target = cloud::CloudTarget::new(url, String::new(), None);
+        let store = state.store.as_ref().unwrap();
+        let ks = state.enrollment().unwrap();
+        let mut scheduler = SessionWriterScheduler::default();
+        let began = std::time::Instant::now();
+        assert!(!state.adopt_pending_wipe(&target, &mut scheduler, store, ks));
+        server.join().unwrap();
+        let again = scheduler.wipe_recheck_at.expect("the look failed");
+        assert!(again >= began + SLOW + crate::backup_wipe::WIPE_RECHECK);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }
