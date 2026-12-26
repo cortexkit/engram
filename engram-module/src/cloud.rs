@@ -1577,7 +1577,9 @@ impl CloudRestorePin {
             && match target.restore_pin_renew(self.account_id, self.pin_id, expires_at) {
                 Ok(()) => true,
                 // It ran out while the computer slept. The cloud sets it again
-                // only as long as it still has everything of this backup.
+                // unless the backup is gone. If only some entries of the backup
+                // are kept there, it holds just those, so another entry can
+                // turn out to be missing later, when its data is read.
                 Err(error) if restore_pin_ran_out(&error) => false,
                 Err(error) => return Err(error),
             };
