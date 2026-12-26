@@ -155,6 +155,153 @@ async fn pause_and_resume_are_routine_and_replaying_pause_does_not_reapply_it() 
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[tokio::test]
+async fn scheduler_keeps_a_timed_pause_with_a_future_start_and_clears_invalid_pauses() {
+    let _kdf = kdf();
+    let (path, state, source, descriptor) = backup_test_fixture();
+    let account = state.enrollment().unwrap().account_id;
+    let state = Arc::new(state);
+    let store = state.store.as_ref().unwrap();
+    // Capture admission runs on its own thread and reads the real clock, so
+    // seed relative to real now rather than the thread-local test clock.
+    let now = super::now_ms();
+    let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    db.execute_batch("PRAGMA ignore_check_constraints=ON")
+        .unwrap();
+    let stored_rows = || {
+        db.query_row(
+            "SELECT count(*) FROM backup_pause WHERE account_id=?1",
+            rusqlite::params![account],
+            |row| row.get::<_, i64>(0).map(|count| count as u64),
+        )
+        .unwrap()
+    };
+    let put = |started_at_ms: u64, until_at_ms: Option<u64>| {
+        if until_at_ms.is_some_and(|until| until <= started_at_ms) {
+            // Seed rows the table's CHECK constraint rejects directly.
+            db.execute(
+                "DELETE FROM backup_pause WHERE account_id=?1",
+                rusqlite::params![account],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO backup_pause(account_id, started_at_ms, until_at_ms) VALUES(?1, ?2, ?3)",
+                rusqlite::params![
+                    account,
+                    started_at_ms as i64,
+                    until_at_ms.map(|ms| ms as i64)
+                ],
+            )
+            .unwrap();
+        } else {
+            store
+                .with_backup_app_write(account, |write| {
+                    write.clear_pause()?;
+                    write.put_pause(BackupPause {
+                        started_at_ms,
+                        until_at_ms,
+                    })
+                })
+                .unwrap();
+        }
+    };
+
+    for (started_at_ms, until_at_ms) in [
+        (now + 10 * 60_000, now + 2 * HOURLY_MS),
+        (now + DAY, now + 30 * DAY),
+    ] {
+        put(started_at_ms, Some(until_at_ms));
+        assert!(pause::scheduled_is_paused(&state, store, account, now).unwrap());
+        assert_eq!(
+            pause::admit_scheduled(store, account, now).unwrap_err().0,
+            pause::PAUSED
+        );
+        assert_eq!(
+            store.backup_pause(account, now).unwrap(),
+            Some(BackupPause {
+                started_at_ms,
+                until_at_ms: Some(until_at_ms),
+            })
+        );
+        assert_eq!(stored_rows(), 1, "valid pause must survive the scheduler");
+    }
+
+    // A full due scheduler tick makes no capture and leaves the pause row alone.
+    put(now + 10 * 60_000, Some(now + 2 * HOURLY_MS));
+    capture_scheduler_tick(Arc::clone(&state), &due_capture_inputs(), {
+        let descriptor = descriptor.clone();
+        let source = source.clone();
+        move |_| {
+            json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            })
+        }
+    })
+    .await;
+    assert!(
+        store.generation_with_trigger(1).unwrap().is_none(),
+        "scheduler captured during a valid pause"
+    );
+    assert_eq!(stored_rows(), 1);
+
+    for (started_at_ms, until_at_ms) in [
+        (now + 2 * DAY, now + DAY),       // start after end
+        (now + DAY, now + DAY),           // zero length
+        (now + DAY, now + 30 * DAY + 1),  // end beyond 30 days of now
+        (now + 60 * DAY, now + 90 * DAY), // far-future start and end
+        (now - 2 * DAY, now + 29 * DAY),  // length over 30 days, end in window
+        (now - 2 * DAY, now - DAY),       // already ended
+    ] {
+        put(started_at_ms, Some(until_at_ms));
+        assert_eq!(stored_rows(), 1, "({started_at_ms}, {until_at_ms}) seeded");
+        assert!(
+            !pause::scheduled_is_paused(&state, store, account, now).unwrap(),
+            "invalid timed pause ({started_at_ms}, {until_at_ms}) held the scheduler"
+        );
+        assert_eq!(
+            stored_rows(),
+            0,
+            "scheduler left invalid timed pause ({started_at_ms}, {until_at_ms}) in the table"
+        );
+        assert!(pause::admit_scheduled(store, account, now).is_ok());
+    }
+
+    // With no valid pause left, the same scheduler tick captures again.
+    capture_scheduler_tick(Arc::clone(&state), &due_capture_inputs(), {
+        let descriptor = descriptor.clone();
+        let source = source.clone();
+        move |_| {
+            json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            })
+        }
+    })
+    .await;
+    assert!(store.generation_with_trigger(1).unwrap().is_some());
+
+    // Indefinite pauses are never cleared by the scheduler, and a future start
+    // is rebased to the first look as before.
+    put(now + 30 * DAY, None);
+    assert!(pause::scheduled_is_paused(&state, store, account, now).unwrap());
+    assert_eq!(
+        store.backup_pause(account, now).unwrap(),
+        Some(BackupPause {
+            started_at_ms: now,
+            until_at_ms: None,
+        })
+    );
+    assert!(pause::scheduled_is_paused(&state, store, account, now + 1).unwrap());
+    assert_eq!(stored_rows(), 1);
+
+    drop(db);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn pause_health_ages_and_expiration_restores_the_schedule() {
     let _kdf = kdf();
