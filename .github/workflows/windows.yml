@@ -104,7 +104,9 @@ jobs:
           if ($env:RUNNER_ARCH -ne 'X64' -or -not ((rustc -vV) -ccontains 'host: x86_64-pc-windows-msvc')) {
             throw 'Windows tests require a native x64 MSVC toolchain'
           }
-          $drive = [IO.Path]::GetPathRoot($env:RUNNER_TEMP)
+          # Test on the drive that holds user data. On the runner's work drive,
+          # denying deletion on a parent folder did not stop the test restore.
+          $drive = [IO.Path]::GetPathRoot($env:LOCALAPPDATA)
           $scratch = Join-Path $drive ('eg-' + [Guid]::NewGuid().ToString('N').Substring(0, 12))
           New-Item -ItemType Directory -Path $scratch | Out-Null
           "path=$scratch" >> $env:GITHUB_OUTPUT
