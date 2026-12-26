@@ -831,7 +831,9 @@ impl EngramState {
                 "the network is metered and metered transfers are not opted in".to_string(),
             );
         }
-        let guard = match RunGuard::acquire(self, RunKind::Verify) {
+        // Held until the damage is noted. A backup that started before that
+        // would build on the damaged data once more.
+        let _guard = match RunGuard::acquire(self, RunKind::Verify) {
             Ok(guard) => guard,
             Err((code, message)) => return skipped(format!("{code}: {message}")),
         };
@@ -849,7 +851,6 @@ impl EngramState {
             ObjectReadCaller::ScheduledVerify,
             Some(&mut damaged_pieces),
         );
-        drop(guard);
         let found_damage = match &result {
             Err((code, _)) => matches!(code.as_str(), "objects_unavailable" | "object_corrupt"),
             Ok(report) => report["failures"]
