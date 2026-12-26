@@ -983,6 +983,69 @@ fn a_wipe_recorded_after_a_deletion_for_lack_of_credit_is_still_sent_real_worker
     this.close();
 }
 
+/// An older version recorded the wipe and didn't note that deletion, so the
+/// person may have agreed after it. The backups must not be reported as deleted
+/// while they are all there, and they must not be deleted without a new answer.
+#[test]
+fn a_wipe_that_an_older_version_recorded_is_not_reported_as_done_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    for (marker, history_went_on) in [(0xc2, false), (0xc3, true)] {
+        let Some(mut this) = after_a_credit_deletion(marker) else {
+            return;
+        };
+        let account = this.state.enrollment().unwrap().account_id;
+        let store = this.other.store.as_ref().unwrap();
+        let key =
+            ed25519_dalek::SigningKey::from_bytes(&this.other.enrollment().unwrap().device_seed);
+        let unsent = this.target.prepare_backup_wipe(account, &key).unwrap();
+        store.prepare_backup_wipe(account, &unsent, false).unwrap();
+        rusqlite::Connection::open(this.other_home.join("store.db"))
+            .unwrap()
+            .execute("UPDATE backup_wipe_journal SET credit_noted_act=NULL", [])
+            .unwrap();
+        if history_went_on {
+            let mut params = this.params.clone();
+            params["keepGenerations"] = json!(5);
+            this.state.retention_set(&params).unwrap();
+        }
+        let backups = || {
+            let rows = this
+                .worker
+                .account_rows(account, "SELECT COUNT(*) FROM v3_generations")
+                .unwrap();
+            rows[0][0].clone()
+        };
+
+        let proxy = RecordingProxy::start(this.worker.base_url()).unwrap();
+        let recorded = store.backup_wipe_journal().unwrap();
+        let refused = ask_for_wipe(&this, &this.other, &proxy, false).unwrap_err();
+        assert_eq!(refused.0, "backup_wipe_fresh_required", "{refused:?}");
+        assert_eq!(acts_sent(&proxy), 0);
+        assert_eq!(store.backup_wipe_journal().unwrap(), recorded);
+        assert_eq!(backups().as_deref(), Some("1"));
+
+        // A new answer that doesn't reach the cloud leaves it just as open.
+        proxy.set_fault(Some(Box::new(|request| {
+            (request.method == "POST" && request.path.ends_with("/lifecycle"))
+                .then_some(ProxyFault::DropRequest)
+        })));
+        ask_for_wipe(&this, &this.other, &proxy, true).unwrap_err();
+        proxy.set_fault(None);
+        let refused = ask_for_wipe(&this, &this.other, &proxy, false).unwrap_err();
+        assert_eq!(refused.0, "backup_wipe_fresh_required", "{refused:?}");
+        assert_eq!(backups().as_deref(), Some("1"));
+        acts_sent(&proxy);
+
+        let started = ask_for_wipe(&this, &this.other, &proxy, true).unwrap();
+        assert_eq!(started["status"], "draining", "{started}");
+        assert_eq!(acts_sent(&proxy), 1);
+        let ready_at_ms = started["readyAtMs"].as_u64().unwrap();
+        finish_and_find_nothing_left(&mut this, false, &proxy, ready_at_ms);
+        this.close();
+    }
+}
+
 /// A call during such a deletion joins it, and there is no signed act that the
 /// record of that could be completed with.
 #[test]

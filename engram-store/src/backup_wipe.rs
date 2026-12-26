@@ -240,7 +240,8 @@ impl EngramStore {
     /// Replace the signed act of a wipe that can no longer land, because another
     /// record of the account's history has its place. `journal` is the wipe as it
     /// was read. Fails, changing nothing, if the saved one is no longer the same
-    /// or if the cloud's part of it is already over.
+    /// or if the cloud's part of it is already over. What is known about earlier
+    /// deletions for lack of credit goes on to the new act.
     pub fn replace_prepared_backup_wipe(
         &self,
         journal: &super::BackupWipeJournal,
@@ -253,7 +254,8 @@ impl EngramStore {
         }
         self.with_conn_fenced(|conn| {
             let changed = conn.execute(
-                "UPDATE backup_wipe_journal SET record_wire=?1
+                "UPDATE backup_wipe_journal SET record_wire=?1,
+                     credit_noted_act=CASE WHEN credit_noted_act=record_wire THEN ?1 END
                  WHERE id=1 AND account_id=?2 AND record_wire=?3 AND phase='prepared'",
                 params![record_wire, journal.account_id, journal.record_wire],
             )?;
@@ -437,6 +439,7 @@ mod tests {
         let second = store.backup_wipe_journal().unwrap().unwrap();
         assert_eq!(second.record_wire, b"second");
         assert_eq!(second.phase, "prepared");
+        assert!(first.credit_noted && second.credit_noted);
 
         assert!(store
             .replace_prepared_backup_wipe(&first, b"third")
@@ -452,6 +455,50 @@ mod tests {
             .is_err());
         assert!(store.replace_prepared_backup_wipe(&over, b"third").is_err());
         assert_eq!(store.backup_wipe_journal().unwrap().unwrap(), over);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The version before this one can replace a finished wipe, or sign an unsent
+    /// one again, without having noted the deletions for lack of credit.
+    #[test]
+    fn a_wipe_of_the_previous_version_does_not_count_as_recorded_after_deletions() {
+        let directory = crate::tests::store_dir();
+        let store = EngramStore::open(&crate::tests::descriptor_at(&directory)).unwrap();
+        let account = [9; 16];
+        let noted = || store.backup_wipe_journal().unwrap().unwrap().credit_noted;
+        let older = |sql: &str| {
+            store
+                .with_conn_fenced(|conn| conn.execute(sql, params![b"older"]))
+                .unwrap()
+        };
+        for phase in ["prepared", "complete"] {
+            store.prepare_backup_wipe(account, b"act", false).unwrap();
+            assert!(noted());
+            if phase == "complete" {
+                let recorded = store.backup_wipe_journal().unwrap().unwrap();
+                store
+                    .close_backup_wipe_after_credit_deletion(&recorded, "{}", 7_000, false)
+                    .unwrap();
+            }
+            assert_eq!(
+                older(
+                    "UPDATE backup_wipe_journal
+                     SET record_wire=?1,phase='prepared',result_json=NULL"
+                ),
+                1
+            );
+            assert!(!noted(), "{phase}");
+            let recorded = store.backup_wipe_journal().unwrap().unwrap();
+            store
+                .replace_prepared_backup_wipe(&recorded, b"signed again")
+                .unwrap();
+            assert!(!noted(), "signing it again tells nothing new");
+            older("DELETE FROM backup_wipe_journal WHERE ?1 IS NOT NULL");
+        }
+        // A call that joins a running wipe has noted nothing either.
+        store.prepare_backup_wipe(account, b"", false).unwrap();
+        assert!(!noted());
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
     }

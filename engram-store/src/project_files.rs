@@ -79,6 +79,12 @@ pub(super) const MACHINE_MIGRATION: Migration = Migration {
 /// `expiry_seen_at` is when a look first found that the originals kept by a
 /// restore had expired; see `EngramStore::set_restore_expiry_seen`.
 ///
+/// `credit_noted_act` is the act of a recorded backup wipe before which this
+/// computer had noted every deletion for lack of credit; see
+/// `EngramStore::prepare_backup_wipe`. The program before this column records a
+/// wipe without noting any and leaves an older value alone. So this holds the act
+/// itself, which then isn't the recorded one.
+///
 /// These are columns, not tables, because the program before them names the
 /// columns it writes, but refuses to delete the backups of a store that has a
 /// table it doesn't know.
@@ -87,6 +93,7 @@ pub(super) const KEPT_FILES_MIGRATION: Migration = Migration {
     statements: "
         ALTER TABLE project_file_baselines ADD COLUMN copy_sources TEXT;
         ALTER TABLE restore_journal ADD COLUMN expiry_seen_at INTEGER;
+        ALTER TABLE backup_wipe_journal ADD COLUMN credit_noted_act BLOB;
     ",
 };
 

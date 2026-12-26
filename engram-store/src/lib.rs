@@ -2169,6 +2169,9 @@ pub struct BackupWipeJournal {
     pub record_wire: Vec<u8>,
     pub phase: String,
     pub result_json: Option<String>,
+    /// Every deletion for lack of credit from before this wipe was recorded is
+    /// noted, so one that isn't is newer. False if an older version recorded it.
+    pub credit_noted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6293,18 +6296,21 @@ impl EngramStore {
 
     pub fn backup_wipe_journal(&self) -> Result<Option<BackupWipeJournal>, EngramStoreError> {
         let row = self.inner.with_conn(|conn| {
-            conn.query_row("SELECT account_id,record_wire,phase,result_json FROM backup_wipe_journal WHERE id=1", [], |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?))
+            conn.query_row("SELECT account_id,record_wire,phase,result_json,credit_noted_act IS record_wire FROM backup_wipe_journal WHERE id=1", [], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, bool>(4)?))
             }).optional()
         })?;
-        row.map(|(account_id, record_wire, phase, result_json)| {
-            Ok(BackupWipeJournal {
-                account_id: fixed_bytes(account_id, "backup wipe account")?,
-                record_wire,
-                phase,
-                result_json,
-            })
-        })
+        row.map(
+            |(account_id, record_wire, phase, result_json, credit_noted)| {
+                Ok(BackupWipeJournal {
+                    account_id: fixed_bytes(account_id, "backup wipe account")?,
+                    record_wire,
+                    phase,
+                    result_json,
+                    credit_noted,
+                })
+            },
+        )
         .transpose()
     }
 
@@ -6312,6 +6318,10 @@ impl EngramStore {
     /// Empty bytes record a join of an already-running wipe: its identity is
     /// bound after the cloud fence lifts, without sending another act.
     /// Only an explicit fresh request may replace a completed operation.
+    ///
+    /// The caller has noted every earlier deletion for lack of credit. That is
+    /// saved with a signed record, because such a deletion leaves no trace in the
+    /// signed history that would show which of the two came first.
     pub fn prepare_backup_wipe(
         &self,
         account_id: [u8; 16],
@@ -6320,7 +6330,8 @@ impl EngramStore {
     ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let phase = if record_wire.is_empty() { "joining" } else { "prepared" };
-            let changed = conn.execute("INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase) VALUES(1,?1,?2,?4) ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,record_wire=excluded.record_wire,phase=excluded.phase,result_json=NULL WHERE ?3 AND backup_wipe_journal.phase='complete' AND backup_wipe_journal.account_id=excluded.account_id", params![account_id, record_wire, fresh, phase])?;
+            let credit_noted_act = (!record_wire.is_empty()).then_some(record_wire);
+            let changed = conn.execute("INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase,credit_noted_act) VALUES(1,?1,?2,?4,?5) ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,record_wire=excluded.record_wire,phase=excluded.phase,result_json=NULL,credit_noted_act=excluded.credit_noted_act WHERE ?3 AND backup_wipe_journal.phase='complete' AND backup_wipe_journal.account_id=excluded.account_id", params![account_id, record_wire, fresh, phase, credit_noted_act])?;
             if changed != 1 { return Err(store_conflict("backup_wipe_already_recorded")); }
             Ok(())
         })

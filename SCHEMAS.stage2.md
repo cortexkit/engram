@@ -76,7 +76,9 @@ landed, a resume signs the same wipe for the new end of the history, without
 asking again. If that history already has another wipe at or after this place,
 the resume joins it instead. A deletion for lack of credit since then counts as
 the recorded wipe, too: the resume sends no act, completes the record and keeps
-what was backed up after that deletion. Only `fresh:true` can wipe that.
+what was backed up after that deletion. Only `fresh:true` can wipe that. If a
+version that couldn't tell the order recorded the wipe, the resume refuses with
+`backup_wipe_fresh_required` instead and deletes nothing.
 One call waits up to ten minutes for the cloud wipe; a longer wipe finishes on
 a later call. When the resume finds this device already has a publication
 head on the wiped account, it records the wipe complete without clearing local

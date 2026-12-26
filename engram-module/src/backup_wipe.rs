@@ -107,7 +107,9 @@ pub(crate) fn handle(
     // record has it, the act can never land, so nothing is left to resume, and
     // a new wipe that the person asked for may take its journal over. A wipe
     // that a deletion for lack of credit made unnecessary is closed first, and
-    // the new one is then recorded as after any finished wipe.
+    // the new one is then recorded as after any finished wipe. If nobody can tell
+    // whether it did, the new one takes the journal over as it is: a wipe that is
+    // closed counts as done, and the new one may not get as far as being recorded.
     let abandoned = match &saved {
         Some(saved) if fresh && saved.phase == "prepared" => {
             if !matches!(
@@ -121,10 +123,11 @@ pub(crate) fn handle(
                 return Err(incomplete());
             }
             match unnoted_credit_deletion(state, &target, store, &ks)? {
-                Some(deletion) => {
+                Some(deletion) if saved.credit_noted => {
                     close_after_credit_deletion(state, store, &ks, saved, &deletion)?;
                     None
                 }
+                Some(_) => Some(saved.clone()),
                 None if place == ActPlace::Taken => Some(saved.clone()),
                 None => return Err(incomplete()),
             }
@@ -143,9 +146,12 @@ pub(crate) fn handle(
             CloudWipe::Answering { .. } => {
                 // A deletion for lack of credit that isn't noted when this wipe
                 // is resumed counts as newer than the wipe, so an older one has
-                // to be noted before the wipe is recorded.
-                if let Some(deletion) = unnoted_credit_deletion(state, &target, store, &ks)? {
-                    note_credit_deletion(state, store, &ks, &deletion)?;
+                // to be noted before the wipe is recorded. None can be noted while
+                // an abandoned wipe is still in the journal.
+                if abandoned.is_none() {
+                    if let Some(deletion) = unnoted_credit_deletion(state, &target, store, &ks)? {
+                        note_credit_deletion(state, store, &ks, &deletion)?;
+                    }
                 }
                 let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
                 (target.prepare_backup_wipe(ks.account_id, &signer).map_err(cloud_route_error)?, "prepared", false)
@@ -162,6 +168,8 @@ pub(crate) fn handle(
                 record_wire: wire,
                 phase: phase.into(),
                 result_json: None,
+                credit_noted: phase == "prepared"
+                    && abandoned.as_ref().is_none_or(|saved| saved.credit_noted),
             },
             resumed,
         )
@@ -178,7 +186,8 @@ pub(crate) fn handle(
                 ActPlace::Taken => {}
                 ActPlace::Free => {
                     if resumed {
-                        if let Some(deletion) = unnoted_credit_deletion(state, &target, store, &ks)?
+                        if let Some(deletion) =
+                            deletion_since_recorded(state, &target, store, &ks, &journal)?
                         {
                             return close_after_credit_deletion(
                                 state, store, &ks, &journal, &deletion,
@@ -215,7 +224,8 @@ pub(crate) fn handle(
                     // Before the new act is saved: an older version sends a
                     // saved act without looking for such a deletion.
                     if resumed {
-                        if let Some(deletion) = unnoted_credit_deletion(state, &target, store, &ks)?
+                        if let Some(deletion) =
+                            deletion_since_recorded(state, &target, store, &ks, &journal)?
                         {
                             return close_after_credit_deletion(
                                 state, store, &ks, &journal, &deletion,
@@ -292,6 +302,8 @@ pub(crate) fn handle(
                 // deletion for lack of credit. Either did what the recorded one
                 // was meant to do.
                 let NextAct::Joined(wire) = next_act(&target, &ks, &journal)? else {
+                    // It ran while this one was already recorded, so it is the
+                    // newer of the two whoever recorded this one.
                     if let Some(deletion) = unnoted_credit_deletion(state, &target, store, &ks)? {
                         return close_after_credit_deletion(state, store, &ks, &journal, &deletion);
                     }
@@ -1010,10 +1022,36 @@ struct CreditDeletion {
     clears: bool,
 }
 
-/// The cloud's last deletion for lack of credit, if this computer hasn't noted
-/// it. Such a deletion leaves no record in the signed history. One that came
+/// A deletion for lack of credit that is newer than the recorded wipe `journal`,
+/// which was never sent. It did what the wipe was meant to do. One that came
 /// before a wipe is noted when the wipe is recorded, and none is noted while a
-/// wipe is unfinished, so the one found on a resume is newer than the wipe.
+/// wipe is unfinished, so one that isn't noted is newer.
+///
+/// Older versions didn't note any before they recorded a wipe. Then nobody can
+/// tell which came first, and this refuses. Closing the wipe could report backups
+/// as deleted that the person agreed to lose and that are all still there. Sending
+/// it could delete backups that were made after the person agreed.
+fn deletion_since_recorded(
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    journal: &engram_store::BackupWipeJournal,
+) -> Result<Option<CreditDeletion>, (String, String)> {
+    let deletion = unnoted_credit_deletion(state, target, store, ks)?;
+    if deletion.is_some() && !journal.credit_noted {
+        return Err((
+            "backup_wipe_fresh_required".into(),
+            "the cloud deleted the backups for lack of credit, before or after this wipe was \
+             recorded; use fresh=true to wipe what is backed up now"
+                .into(),
+        ));
+    }
+    Ok(deletion)
+}
+
+/// The cloud's last deletion for lack of credit, if this computer hasn't noted
+/// it. Such a deletion leaves no record in the signed history.
 ///
 /// A backup of this computer in the cloud doesn't rule that out: older versions
 /// also uploaded while a wipe was unfinished.

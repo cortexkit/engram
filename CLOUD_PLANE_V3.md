@@ -891,9 +891,12 @@ destructive. An act whose place in the history another record took can no longer
 land: a rerun replaces it with a wipe that is in the history at or after that
 place, or else with the same wipe signed for the current head. A deletion for
 lack of credit leaves no record in the history. The op notes one before it saves
-an act, so one that a rerun finds unnoted is newer than the saved act. It removed
-what the person agreed to lose, so the rerun sends no act, completes the journal
-and keeps the backups made since. A join marker is removed in that case. Only
+an act, and marks the act (migration 92), so one that a rerun finds unnoted is
+newer than the saved act. It removed what the person agreed to lose, so the rerun
+sends no act, completes the journal and keeps the backups made since. Without the
+mark, which an older version doesn't set, the order of the two is unknown: the
+rerun refuses with `backup_wipe_fresh_required` and changes nothing. A join marker
+is removed after a deletion for lack of credit. Only
 `fresh:true`, with operator confirmation, requests another wipe, and it refuses
 while the saved operation can still be resumed. Cloud readiness
 alone is not evidence of a new request. See
