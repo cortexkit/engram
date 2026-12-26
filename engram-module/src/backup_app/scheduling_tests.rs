@@ -156,7 +156,7 @@ async fn pause_and_resume_are_routine_and_replaying_pause_does_not_reapply_it() 
 }
 
 #[tokio::test]
-async fn scheduler_keeps_a_timed_pause_with_a_future_start_and_clears_invalid_pauses() {
+async fn scheduler_keeps_future_start_and_extended_pauses_until_their_end() {
     let _kdf = kdf();
     let (path, state, source, descriptor) = backup_test_fixture();
     let account = state.enrollment().unwrap().account_id;
@@ -166,8 +166,6 @@ async fn scheduler_keeps_a_timed_pause_with_a_future_start_and_clears_invalid_pa
     // seed relative to real now rather than the thread-local test clock.
     let now = super::now_ms();
     let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
-    db.execute_batch("PRAGMA ignore_check_constraints=ON")
-        .unwrap();
     let stored_rows = || {
         db.query_row(
             "SELECT count(*) FROM backup_pause WHERE account_id=?1",
@@ -176,58 +174,22 @@ async fn scheduler_keeps_a_timed_pause_with_a_future_start_and_clears_invalid_pa
         )
         .unwrap()
     };
+    // Writes go through put_pause without clearing beforehand, so extensions
+    // and conversions rely on put_pause keeping the earlier start.
     let put = |started_at_ms: u64, until_at_ms: Option<u64>| {
-        if until_at_ms.is_some_and(|until| until <= started_at_ms) {
-            // Seed rows the table's CHECK constraint rejects directly.
-            db.execute(
-                "DELETE FROM backup_pause WHERE account_id=?1",
-                rusqlite::params![account],
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO backup_pause(account_id, started_at_ms, until_at_ms) VALUES(?1, ?2, ?3)",
-                rusqlite::params![
-                    account,
-                    started_at_ms as i64,
-                    until_at_ms.map(|ms| ms as i64)
-                ],
-            )
-            .unwrap();
-        } else {
-            store
-                .with_backup_app_write(account, |write| {
-                    write.clear_pause()?;
-                    write.put_pause(BackupPause {
-                        started_at_ms,
-                        until_at_ms,
-                    })
+        store
+            .with_backup_app_write(account, |write| {
+                write.put_pause(BackupPause {
+                    started_at_ms,
+                    until_at_ms,
                 })
-                .unwrap();
-        }
+            })
+            .unwrap();
     };
 
-    for (started_at_ms, until_at_ms) in [
-        (now + 10 * 60_000, now + 2 * HOURLY_MS),
-        (now + DAY, now + 30 * DAY),
-    ] {
-        put(started_at_ms, Some(until_at_ms));
-        assert!(pause::scheduled_is_paused(&state, store, account, now).unwrap());
-        assert_eq!(
-            pause::admit_scheduled(store, account, now).unwrap_err().0,
-            pause::PAUSED
-        );
-        assert_eq!(
-            store.backup_pause(account, now).unwrap(),
-            Some(BackupPause {
-                started_at_ms,
-                until_at_ms: Some(until_at_ms),
-            })
-        );
-        assert_eq!(stored_rows(), 1, "valid pause must survive the scheduler");
-    }
-
-    // A full due scheduler tick makes no capture and leaves the pause row alone.
+    // A backwards clock step left this timed pause starting after now.
     put(now + 10 * 60_000, Some(now + 2 * HOURLY_MS));
+    assert!(pause::scheduled_is_paused(&state, store, account, now).unwrap());
     capture_scheduler_tick(Arc::clone(&state), &due_capture_inputs(), {
         let descriptor = descriptor.clone();
         let source = source.clone();
@@ -242,33 +204,51 @@ async fn scheduler_keeps_a_timed_pause_with_a_future_start_and_clears_invalid_pa
     .await;
     assert!(
         store.generation_with_trigger(1).unwrap().is_none(),
-        "scheduler captured during a valid pause"
+        "scheduler captured during a valid future-start pause"
     );
     assert_eq!(stored_rows(), 1);
+    assert!(!pause::scheduled_is_paused(&state, store, account, now + 2 * HOURLY_MS).unwrap());
+    assert_eq!(stored_rows(), 0, "scheduler removed the expired pause");
 
-    for (started_at_ms, until_at_ms) in [
-        (now + 2 * DAY, now + DAY),       // start after end
-        (now + DAY, now + DAY),           // zero length
-        (now + DAY, now + 30 * DAY + 1),  // end beyond 30 days of now
-        (now + 60 * DAY, now + 90 * DAY), // far-future start and end
-        (now - 2 * DAY, now + 29 * DAY),  // length over 30 days, end in window
-        (now - 2 * DAY, now - DAY),       // already ended
-    ] {
-        put(started_at_ms, Some(until_at_ms));
-        assert_eq!(stored_rows(), 1, "({started_at_ms}, {until_at_ms}) seeded");
-        assert!(
-            !pause::scheduled_is_paused(&state, store, account, now).unwrap(),
-            "invalid timed pause ({started_at_ms}, {until_at_ms}) held the scheduler"
-        );
-        assert_eq!(
-            stored_rows(),
-            0,
-            "scheduler left invalid timed pause ({started_at_ms}, {until_at_ms}) in the table"
-        );
-        assert!(pause::admit_scheduled(store, account, now).is_ok());
-    }
+    // Day-20 extension for 20 more days: 40-day total length, 20 days left.
+    let extended = BackupPause {
+        started_at_ms: now - 20 * DAY,
+        until_at_ms: Some(now + 20 * DAY),
+    };
+    put(now - 20 * DAY, Some(now + 5 * DAY));
+    put(now, Some(now + 20 * DAY));
+    assert_eq!(store.backup_pause(account, now).unwrap(), Some(extended));
+    assert!(pause::scheduled_is_paused(&state, store, account, now).unwrap());
+    assert_eq!(stored_rows(), 1, "extension must survive the scheduler");
+    assert!(!pause::scheduled_is_paused(&state, store, account, now + 20 * DAY).unwrap());
+    assert_eq!(stored_rows(), 0, "scheduler removed the ended extension");
 
-    // With no valid pause left, the same scheduler tick captures again.
+    // Indefinite-to-timed transition of a 40-day-old pause for 20 more days.
+    let converted = BackupPause {
+        started_at_ms: now - 40 * DAY,
+        until_at_ms: Some(now + 20 * DAY),
+    };
+    put(now - 40 * DAY, None);
+    put(now, Some(now + 20 * DAY));
+    assert_eq!(store.backup_pause(account, now).unwrap(), Some(converted));
+    assert!(pause::scheduled_is_paused(&state, store, account, now).unwrap());
+    assert_eq!(
+        stored_rows(),
+        1,
+        "converted pause must survive the scheduler"
+    );
+    assert!(!pause::scheduled_is_paused(&state, store, account, now + 20 * DAY).unwrap());
+    assert_eq!(
+        stored_rows(),
+        0,
+        "scheduler removed the ended converted pause"
+    );
+
+    // Negative control: an invalid pause does not hold the scheduler and is
+    // deleted, and the next due tick captures a generation.
+    put(now, Some(now + 30 * DAY + 1));
+    assert!(!pause::scheduled_is_paused(&state, store, account, now).unwrap());
+    assert_eq!(stored_rows(), 0, "scheduler removed the invalid pause");
     capture_scheduler_tick(Arc::clone(&state), &due_capture_inputs(), {
         let descriptor = descriptor.clone();
         let source = source.clone();
@@ -282,20 +262,6 @@ async fn scheduler_keeps_a_timed_pause_with_a_future_start_and_clears_invalid_pa
     })
     .await;
     assert!(store.generation_with_trigger(1).unwrap().is_some());
-
-    // Indefinite pauses are never cleared by the scheduler, and a future start
-    // is rebased to the first look as before.
-    put(now + 30 * DAY, None);
-    assert!(pause::scheduled_is_paused(&state, store, account, now).unwrap());
-    assert_eq!(
-        store.backup_pause(account, now).unwrap(),
-        Some(BackupPause {
-            started_at_ms: now,
-            until_at_ms: None,
-        })
-    );
-    assert!(pause::scheduled_is_paused(&state, store, account, now + 1).unwrap());
-    assert_eq!(stored_rows(), 1);
 
     drop(db);
     drop(state);

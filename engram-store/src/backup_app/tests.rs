@@ -660,14 +660,16 @@ fn pause_limits_are_checked_again_after_the_clock_moves_back() {
     };
 
     // A backwards clock step can leave a timed pause starting in the future.
-    // It still holds when its end is in the future within 30 days of now and
-    // its length is positive and at most 30 days.
+    // It still holds while its end is within 30 days of now and after its start;
+    // only the remaining time, never the total length, is capped at 30 days.
     for (started_at_ms, until_at_ms) in [
         (now + 1, now + 2),
         (now + 5 * DAY, now + 6 * DAY),
         (now + DAY, now + MONTH),
         (now, now + MONTH),
-        (now - DAY, now + 29 * DAY),
+        // Total lengths over 30 days remain valid when the time left fits.
+        (now - 2 * DAY, now + 29 * DAY),
+        (now - 40 * DAY, now + 20 * DAY),
     ] {
         seed(started_at_ms, Some(until_at_ms));
         let expected = Some(BackupPause {
@@ -696,10 +698,9 @@ fn pause_limits_are_checked_again_after_the_clock_moves_back() {
 
     for (started_at_ms, until_at_ms) in [
         (now + 2 * DAY, now + DAY),         // start after end
-        (now + DAY, now + DAY),             // zero length
-        (now + DAY, now + MONTH + 1),       // end beyond 30 days of now
+        (now + DAY, now + DAY),             // start equals end
+        (now + DAY, now + MONTH + 1),       // remaining time beyond 30 days
         (now + 2 * MONTH, now + 3 * MONTH), // far-future start and end
-        (now - 2 * DAY, now + 29 * DAY),    // length over 30 days, end in window
         (now - 2 * DAY, now - DAY),         // already ended
         (now - DAY, now),                   // ends now
     ] {
@@ -749,6 +750,76 @@ fn pause_limits_are_checked_again_after_the_clock_moves_back() {
         .with_backup_app_write(ACCOUNT, |tx| tx.clear_expired_pause(now + 1))
         .unwrap());
     assert_eq!(count(&store, "backup_pause", ACCOUNT), 1);
+}
+
+#[test]
+fn extended_and_converted_timed_pauses_keep_their_start_and_remaining_limits() {
+    let (_dir, store) = store();
+    const MONTH: u64 = MAX_BACKUP_PAUSE_MS;
+    let now = 2 * MONTH;
+
+    // Extending on day 20 for 20 more days through put_pause keeps the original
+    // start, so the total length is 40 days while 20 days remain.
+    let start = now - 20 * DAY;
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            tx.put_pause(BackupPause {
+                started_at_ms: start,
+                until_at_ms: Some(now + 5 * DAY),
+            })?;
+            tx.put_pause(BackupPause {
+                started_at_ms: now,
+                until_at_ms: Some(now + 20 * DAY),
+            })
+        })
+        .unwrap();
+    let extended = Some(BackupPause {
+        started_at_ms: start,
+        until_at_ms: Some(now + 20 * DAY),
+    });
+    assert_eq!(store.backup_pause(ACCOUNT, now).unwrap(), extended);
+    assert!(!store
+        .with_backup_app_write(ACCOUNT, |tx| tx.clear_expired_pause(now))
+        .unwrap());
+    assert_eq!(count(&store, "backup_pause", ACCOUNT), 1);
+    assert_eq!(
+        store.backup_pause(ACCOUNT, now + 20 * DAY - 1).unwrap(),
+        extended
+    );
+    assert_eq!(store.backup_pause(ACCOUNT, now + 20 * DAY).unwrap(), None);
+    assert!(store
+        .with_backup_app_write(ACCOUNT, |tx| tx.clear_expired_pause(now + 20 * DAY))
+        .unwrap());
+    assert_eq!(count(&store, "backup_pause", ACCOUNT), 0);
+
+    // Turning an open-ended pause that began 40 days ago into 20 more days
+    // through put_pause also keeps its start.
+    let open_start = now - 40 * DAY;
+    store
+        .with_backup_app_write(ACCOUNT, |tx| {
+            tx.put_pause(BackupPause {
+                started_at_ms: open_start,
+                until_at_ms: None,
+            })?;
+            tx.put_pause(BackupPause {
+                started_at_ms: now,
+                until_at_ms: Some(now + 20 * DAY),
+            })
+        })
+        .unwrap();
+    let converted = Some(BackupPause {
+        started_at_ms: open_start,
+        until_at_ms: Some(now + 20 * DAY),
+    });
+    assert_eq!(store.backup_pause(ACCOUNT, now).unwrap(), converted);
+    assert!(!store
+        .with_backup_app_write(ACCOUNT, |tx| tx.clear_expired_pause(now))
+        .unwrap());
+    assert_eq!(count(&store, "backup_pause", ACCOUNT), 1);
+    assert!(store
+        .with_backup_app_write(ACCOUNT, |tx| tx.clear_expired_pause(now + 20 * DAY))
+        .unwrap());
+    assert_eq!(count(&store, "backup_pause", ACCOUNT), 0);
 }
 
 #[test]
