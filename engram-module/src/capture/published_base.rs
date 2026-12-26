@@ -92,8 +92,15 @@ impl<'a> PublishedBase<'a> {
             Ok(root) => return Ok(root),
             Err(problem) => problem.reason,
         };
-        let Some(target) = self.row.and_then(|_| (self.cloud)()) else {
+        if self.row.is_none() {
             return Err(problem.into());
+        }
+        let Some(target) = (self.cloud)() else {
+            // As in `MapObjectReader::uploaded`: that says nothing about the backup.
+            return Err(Unreadable {
+                reason: format!("{problem}; the cloud can't be asked now"),
+                outage: true,
+            });
         };
         let wire = target
             .get_object(
