@@ -335,8 +335,11 @@ in `removed` with `interrupted` if another computer removed the shared entry.
 `backup_added` means that another backup was made here before the new entry was,
 either while the question was open or after the yes. The person hasn't agreed to
 lose that one, so nothing was deleted. The new entry may be in the account by
-then, and the next yes goes on with it. A page can say: "Another backup was made
-since you agreed. Nothing was deleted. Try again."
+then, and the next yes goes on with it for seven days after it was added. A later
+yes ends in `copied` with `internal`, and the one after that makes another entry.
+The first one stays in the list of computers then until a person removes it. Nothing
+is deleted by that. A page can say: "Another backup was made since you agreed.
+Nothing was deleted. Try again."
 
 The entry that both used stays as it is, with its key and its uploaded backups. The other
 computer goes on with it and never shows `copied` because of this: only a
