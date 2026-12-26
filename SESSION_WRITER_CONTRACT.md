@@ -1437,7 +1437,10 @@ If the records about the cloud's copy are cleared before that, for example by a
 backup wipe, the durable end goes back to what has arrived. `session.offsets`
 then reports that lower end with a `cloudOffset` of zero, and a new admission
 goes on there. The next takeover brings in the rest if the cloud has a copy
-again. A version without this rule left the higher end behind. A computer on
+again and nothing was written here meanwhile. A record that was written here takes
+the place of the first missing one. If another computer has uploaded that one again,
+the two histories differ, and the takeover here is refused. Both computers keep the
+records that they have. A version without this rule left the higher end behind. A computer on
 which that has already happened still refuses to take the session over.
 
 ## Compaction plans and publication fencing
