@@ -238,7 +238,7 @@ fn full(
     if version > EngramStore::binary_schema_head() {
         findings.push(report(
             "store.newer_than_program",
-            Severity::Error,
+            Severity::Warning,
             summaries::STORE_NEWER_THAN_PROGRAM,
             vec![evidence("schema_version", EvidenceValue::Count(version))?],
         )?);
