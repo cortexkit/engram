@@ -34,6 +34,18 @@ pub(crate) const MIGRATION: Migration = Migration {
     ",
 };
 
+pub(super) fn insert_restored_author(
+    conn: &rusqlite::Connection,
+    module_id: &str,
+    author: [u8; 16],
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "INSERT OR IGNORE INTO restored_module_authors(module_id,author) VALUES(?1,?2)",
+        params![module_id, author],
+    )?;
+    Ok(())
+}
+
 impl EngramStore {
     /// Remember that data of `modules` comes from a backup of `author`.
     pub fn record_restored_author<'a>(
@@ -43,10 +55,7 @@ impl EngramStore {
     ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             for module in modules {
-                conn.execute(
-                    "INSERT OR IGNORE INTO restored_module_authors(module_id,author) VALUES(?1,?2)",
-                    params![module, author],
-                )?;
+                insert_restored_author(conn, module, author)?;
             }
             Ok(())
         })

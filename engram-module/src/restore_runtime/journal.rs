@@ -45,6 +45,7 @@ impl RestoreJournalDetail {
 /// module store before the corresponding filesystem step.
 pub(crate) struct StoreJournal<'a> {
     pub(crate) job: Option<&'a crate::backup_app::jobs::Job>,
+    pub(crate) origin: Option<super::source::RestoreOrigin>,
     pub(crate) store: &'a engram_store::EngramStore,
     pub(crate) restore_id: [u8; 16],
     pub(crate) detail: RestoreJournalDetail,
@@ -386,18 +387,42 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
         // A journal write failure must surface loudly — the engine's
         // durability contract is what crash recovery stands on.
         let write = || {
-            self.store
-                .record_restore_progress(self.restore_id, entry_id, state_str, || {
-                    serde_json::to_vec(&self.detail)
-                })
-                .map_err(|error| {
-                    engram_core::restore::RestoreError::JournalWrite(std::io::Error::other(error))
-                })
+            let detail = || serde_json::to_vec(&self.detail);
+            let association = match (state, self.origin) {
+                (S::Committed, Some(origin)) => origin
+                    .restored_module(entry_id)
+                    .map(|module| (module, origin.author)),
+                _ => None,
+            };
+            let result = match association {
+                Some((module, author)) => self.store.record_committed_restore_entry(
+                    self.restore_id,
+                    entry_id,
+                    module,
+                    author,
+                    detail,
+                ),
+                None => {
+                    self.store
+                        .record_restore_progress(self.restore_id, entry_id, state_str, detail)
+                }
+            };
+            result.map_err(|error| {
+                engram_core::restore::RestoreError::JournalWrite(std::io::Error::other(error))
+            })
         };
         match self.job {
             Some(job) => job.journal_transition(state, write)?,
             None => write()?,
         };
+        #[cfg(test)]
+        if state == S::Committed {
+            super::RESTORE_AFTER_ENTRY_COMMIT.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+        }
         Ok(())
     }
 

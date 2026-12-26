@@ -949,6 +949,46 @@ fn only_a_restore_that_succeeded_says_whose_data_a_module_has() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[test]
+fn restored_authors_follow_only_the_committed_entries_in_a_partial_restore() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    write_fleet_module(&home, "mod-a", "mod-a/tree", 1);
+    write_fleet_module(&home, "mod-b", "mod-b/tree", 2);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let target = home.join("restored");
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|id, _| {
+            if id == "mod-b/tree" {
+                return Err("injected: the second replacement failed validation".into());
+            }
+            Ok(())
+        }));
+    });
+    let result = state.restore_run(&json!({
+        "generation": captured["generation"], "paths": ["mod-a/tree", "mod-b/tree"],
+        "targetRoot": target,
+    }));
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+
+    let (code, message) = result.unwrap_err();
+    assert_eq!(code, "restore_failed", "{message}");
+    assert!(message.contains("stay committed: mod-a/tree"), "{message}");
+    assert_eq!(
+        std::fs::read(target.join("mod-a_tree/data.bin")).unwrap(),
+        vec![1; 96_000]
+    );
+    assert!(!target.join("mod-b_tree").exists());
+    let store = state.store.as_ref().unwrap();
+    let own = state.enrollment().unwrap().device_pseudonym;
+    assert_eq!(store.restored_authors("mod-a").unwrap(), [own].into());
+    assert!(store.restored_authors("mod-b").unwrap().is_empty());
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// Replacing a large database takes a while. A log that is written or appears then
 /// must not end up beside the database of the backup.
 #[test]

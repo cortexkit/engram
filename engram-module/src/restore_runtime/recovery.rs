@@ -643,6 +643,7 @@ impl EngramState {
                     ),
                 };
                 let mut journal = StoreJournal {
+                    origin: None,
                     job: None,
                     store,
                     restore_id,

@@ -654,6 +654,13 @@ pub(crate) struct RestoreOrigin {
 }
 
 impl RestoreOrigin {
+    pub(super) fn restored_module(self, entry_id: &str) -> Option<&str> {
+        // The signer of an unresolved origin isn't proven.
+        self.this_machine?;
+        let (module, _) = entry_id.split_once('/')?;
+        (module != "repo").then_some(module)
+    }
+
     pub(crate) fn json(self) -> serde_json::Value {
         json!({
             "author": hex16(&self.author),
@@ -723,11 +730,7 @@ impl RestoredData {
     pub(crate) fn of(origin: RestoreOrigin, entries: &[engram_core::commit::Entry]) -> Self {
         let modules = entries
             .iter()
-            // The signer of an unresolved origin isn't proven.
-            .filter(|_| origin.this_machine.is_some())
-            .filter_map(|entry| entry.entry_id.split_once('/'))
-            .map(|(module, _)| module)
-            .filter(|module| *module != "repo")
+            .filter_map(|entry| origin.restored_module(&entry.entry_id))
             .map(str::to_owned)
             .collect();
         Self {
