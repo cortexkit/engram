@@ -463,7 +463,9 @@ themselves.
 A rotation is refused as `recovery_key_outdated` while this computer's vault
 holds a recovery key the account has moved on from: it differs from the key on
 the current recovery copy and this computer's key never matched that copy. The
-startup and daily check runs once more before the refusal. A computer whose key
+startup and daily check runs once more before the refusal. If this computer's
+own record of the copy already shows it, the refusal comes before the person is
+asked, because the question says that the recovery key still works. A computer whose key
 matched the copy and was replaced since holds the newer key, and is not refused.
 
 The vault's recovery key can also change while a revoke waits for its rotation.

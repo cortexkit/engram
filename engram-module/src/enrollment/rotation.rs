@@ -491,6 +491,42 @@ impl EngramState {
     /// Refuse a key change that would lock the recovery copy to a recovery key
     /// the account has moved on from. This computer's record of the copy can be
     /// behind, so the daily check runs once before that answer is final.
+    /// The same rule before the person is asked, so that nobody agrees to a
+    /// removal that is refused right afterwards. `noted` is this computer's
+    /// record. It is enough to go on, but it can be behind, for example after
+    /// the right key was imported. So the daily check, which asks nobody, runs
+    /// once before a refusal. Returns what locks the copy now.
+    pub(crate) fn vault_key_for_question(
+        &self,
+        params: &serde_json::Value,
+        noted: &keystore::PersistedState,
+        vault: [u8; 16],
+    ) -> Result<CopySeal, (String, String)> {
+        let outdated = |state: &keystore::PersistedState| {
+            super::recovery_seal::vault_key_is_outdated(
+                vault,
+                CopySeal::cached(state),
+                state.unknown.recovery_renewal().last_matched_id,
+            )
+        };
+        if !outdated(noted) {
+            return Ok(CopySeal::cached(noted));
+        }
+        let checked = super::recovery_renewal::check_enrollment_for(self, params);
+        let now = self
+            .keystore
+            .as_ref()
+            .map_or(Ok(None), |kf| kf.reporting_enrollment(false))
+            .map_err(crate::state::enrollment_load_failure)?
+            .ok_or_else(super::recovery_renewal::enrollment_changed)?;
+        if outdated(&now.state) {
+            return Err(checked
+                .err()
+                .unwrap_or_else(super::recovery_seal::outdated_key_refusal));
+        }
+        Ok(CopySeal::cached(&now.state))
+    }
+
     fn require_current_vault_key(
         &self,
         (target, kf, store): (

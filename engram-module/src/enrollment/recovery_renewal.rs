@@ -115,6 +115,15 @@ fn daily_timer() -> tokio::time::Interval {
 }
 
 pub(crate) fn check_enrollment(state: &EngramState) -> Result<Checked, Refusal> {
+    check_enrollment_for(state, &serde_json::Value::Null)
+}
+
+/// The same check for a request, which may name its own server in a development
+/// build.
+pub(super) fn check_enrollment_for(
+    state: &EngramState,
+    params: &serde_json::Value,
+) -> Result<Checked, Refusal> {
     let (Some(kf), Some(store), Some(ks)) = (
         state.keystore.as_ref(),
         state.store.as_ref(),
@@ -138,7 +147,7 @@ pub(crate) fn check_enrollment(state: &EngramState) -> Result<Checked, Refusal> 
     if ks.cloud_purged || !ks.is_cloud_enrollment() {
         return Ok(Checked::Done);
     }
-    let Some(target) = state.cloud_target_for_read(&serde_json::Value::Null)? else {
+    let Some(target) = state.cloud_target_for_read(params)? else {
         return Ok(Checked::Done);
     };
     ensure_worker_token_resyncing(&target, &ks, Some(kf)).map_err(cloud_route_error)?;

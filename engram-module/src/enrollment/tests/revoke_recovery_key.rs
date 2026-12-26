@@ -327,6 +327,54 @@ fn a_removal_is_refused_while_this_computer_has_an_outdated_recovery_key() {
     a.clear();
 }
 
+/// Every computer gets a recovery key of its own when it is set up, and only
+/// the first one's opens the backups. The question promises that the recovery
+/// key still works, so it must not come up where the removal would be refused.
+#[test]
+fn a_removal_is_not_asked_about_with_the_recovery_key_of_another_computer() {
+    let _kdf = kdf();
+    // This computer joined later, so its vault never had the copy's key.
+    let a = Account::with(|ks| ks.unknown = Default::default());
+    let ask = |vault: u8, params: &serde_json::Value| {
+        with_vault(vault, || prepare_call(&a.state, REVOKE_OP, params))
+            .map(|approval| approval.summary.unwrap())
+    };
+    let params = a.params(&a.victim);
+    let refusal = ask(2, &params).unwrap_err();
+    assert_eq!(refusal.0, "recovery_key_outdated", "{refusal:?}");
+    assert!(a.cloud.state.lock().unwrap().sent.is_empty());
+    assert!(a.journal().is_none());
+
+    // Without a key change the recovery copy stays as it is.
+    let mut keep_keys = params.clone();
+    keep_keys["declineRotation"] = json!(true);
+    let question = ask(2, &keep_keys).unwrap();
+    assert!(
+        question.contains("the backup keys will not change"),
+        "{question}"
+    );
+
+    // The right key was imported.
+    let question = ask(1, &params).unwrap();
+    assert!(
+        question.contains("your recovery key still works"),
+        "{question}"
+    );
+
+    // Another computer locked the copy to a new key, and that one was imported
+    // before this computer had seen the new copy.
+    a.peer_renews(3);
+    let question = ask(3, &params).unwrap();
+    assert!(
+        question.contains("your recovery key still works"),
+        "{question}"
+    );
+    let reply = with_vault(3, || a.remove(&params)).unwrap();
+    assert_eq!(reply["complete"], true);
+    assert_eq!(a.copy_key(), [3; 16]);
+    a.clear();
+}
+
 #[test]
 fn a_newer_recovery_key_on_this_computer_does_not_block_a_removal() {
     let _kdf = kdf();

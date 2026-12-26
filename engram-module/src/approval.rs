@@ -393,7 +393,8 @@ fn prepare_revoke_prompt(
     validate_cloud_arguments(params)?;
     // Loading keys can migrate the keystore, and syncing the roster signs
     // requests and writes state. Until approval, use only the cached copy and
-    // a local vault read. Execution checks the plan against the cloud again.
+    // a local vault read, unless they already say that the removal would be
+    // refused. Execution checks the plan against the cloud again.
     let enrollment = state
         .keystore
         .as_ref()
@@ -403,7 +404,12 @@ fn prepare_revoke_prompt(
     preflight(state, REVOKE_OP, params)?;
     let copy = CopySeal::cached(&enrollment.state);
     plan.note_key_change(state, copy);
-    drop(plan.resolve_seal(state, || Ok(copy))?);
+    if let Some(key) = plan.resolve_seal(state, || Ok(copy))? {
+        let current = state.vault_key_for_question(params, &enrollment.state, key.id)?;
+        if current != copy {
+            drop(plan.resolve_seal(state, || Ok(current))?);
+        }
+    }
     let question = summary(plan.question())?;
     Ok((plan, question))
 }
