@@ -2244,6 +2244,11 @@ pub const BACKUP_WIPE_DRAINING_PUBLISH_CODE: &str = "publish_backup_wipe_drainin
 /// the wipe completes; the attempt is not a capture failure.
 pub const BACKUP_WIPE_PENDING_PUBLISH_CODE: &str = "publish_backup_wipe_pending";
 
+/// Whether a backup with this outcome only waits for the end of a backup wipe.
+pub fn waits_for_a_wipe(code: &str) -> bool {
+    code == BACKUP_WIPE_DRAINING_PUBLISH_CODE || code == BACKUP_WIPE_PENDING_PUBLISH_CODE
+}
+
 /// The capture loop ran and found no module catalog or declared repository
 /// to capture. Nothing failed, so the latch records the attempt (its time is
 /// the proof that the loop is running) without counting a capture strike.
@@ -3441,7 +3446,9 @@ impl EngramStore {
     /// streak, and an idle tick between real failures does not hide them.
     ///
     /// An earlier outcome of [`COPIED_COMPUTER_CODE`] stays in the row, whatever
-    /// this one is; the time, the streak and the cost are the new ones.
+    /// this one is; the time, the streak and the cost are the new ones. Only a wipe
+    /// that isn't finished replaces it, because that leaves no backup behind which
+    /// another computer could have made.
     ///
     /// `caller` is recorded for every outcome, success included: it is metadata
     /// on the record, never a condition on making one. It comes from the entry
@@ -3458,6 +3465,9 @@ impl EngramStore {
         let now = unix_now().max(0);
         let as_sql = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
         self.with_conn_fenced(|conn| {
+            if outcome_code.is_some_and(waits_for_a_wipe) {
+                newest_backup::end_copied_state(conn)?;
+            }
             let previous = conn
                 .query_row(
                     "SELECT consecutive_failures, attempted_at, streak_started_at,
@@ -3490,10 +3500,7 @@ impl EngramStore {
             // These outcomes follow a successfully captured, durably staged
             // generation. A backup wipe delays publication but is not a failed
             // capture, so it must not close the capture failure gate.
-            let failed = outcome_code.is_some_and(|code| {
-                code != BACKUP_WIPE_DRAINING_PUBLISH_CODE
-                    && code != BACKUP_WIPE_PENDING_PUBLISH_CODE
-            });
+            let failed = outcome_code.is_some_and(|code| !waits_for_a_wipe(code));
             // An idle attempt found nothing to capture. It is not a failure, so
             // it adds no strike; it is not a success either, so it does not
             // clear the strikes real failures already earned. The streak and

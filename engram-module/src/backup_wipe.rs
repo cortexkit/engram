@@ -356,6 +356,7 @@ pub(crate) fn handle(
                 session::device_lease::forget_account(ks.account_id, ks.device_pseudonym);
                 Ok(())
             })?;
+            state.end_copied_state();
             // Only here: records that were kept still have to be checked.
             settle(kf, &journal);
         }
@@ -540,12 +541,14 @@ pub(crate) fn adopt_wipe_by_another_device(
         .get_state(&ks.account_id)
         .map_err(CloudFailure::route)?;
     if let Some(ready_at_ms) = cloud["backup_wipe_draining"]["ready_at_ms"].as_u64() {
+        state.end_copied_state();
         return Err(draining(ready_at_ms).into());
     }
     if !cloud["v3"].is_object() || !cloud["calling_device_head"].is_null() {
         return Ok(false);
     }
     if store.backup_wipe_unfinished().map_err(store_error)? {
+        state.end_copied_state();
         return Err((
             engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE.into(),
             crate::health::WIPE_PENDING_SENTENCE.into(),
@@ -680,6 +683,7 @@ fn adopt_signed_wipe(
     }
     SESSION_WRITER_WAKE.notify_one();
     if backups {
+        state.end_copied_state();
         let staging_removed = state.reclaim_unindexed_staging().len();
         tracing::info!(
             n_removed_folders = staging_removed,
@@ -764,6 +768,7 @@ fn clear_after_credit_deletion(
         Ok(adopted)
     })?;
     if adopted {
+        state.end_copied_state();
         SESSION_WRITER_WAKE.notify_one();
         let staging_removed = state.reclaim_unindexed_staging().len();
         tracing::info!(

@@ -64,7 +64,8 @@ pub(super) fn retire_generation(
 ///
 /// Later runs keep this outcome (`record_capture_attempt_with_cost`), because a
 /// backup that is only made here, or that can't reach the cloud, says nothing
-/// about it. `EngramStore::end_copied_state` ends it.
+/// about it. `EngramStore::end_copied_state` ends it, and so does a wipe that
+/// isn't finished.
 pub const COPIED_COMPUTER_CODE: &str = "cloud_equivocation_detected";
 
 /// Forget the refusals with `COPIED_COMPUTER_CODE`, of a capture and of an upload.
@@ -95,7 +96,7 @@ fn json<T: serde::Serialize>(value: &Option<T>) -> Result<Option<Vec<u8>>, Engra
 
 impl EngramStore {
     /// The newest uploaded backup under this computer's entry is one that this
-    /// database knows.
+    /// database knows, or a wipe has left none.
     pub fn end_copied_state(&self) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(end_copied_state)
     }
@@ -458,6 +459,25 @@ mod tests {
         store.wipe_backup_plane().unwrap();
         let wiped = store.capture_attempt().unwrap().unwrap();
         assert_eq!(wiped.outcome_code, None);
+        for wipe in [
+            crate::BACKUP_WIPE_DRAINING_PUBLISH_CODE,
+            crate::BACKUP_WIPE_PENDING_PUBLISH_CODE,
+        ] {
+            record(Some(COPIED_COMPUTER_CODE));
+            store
+                .put_last_publish_failure(&crate::LastPublishFailureRow {
+                    generation_seq: 1,
+                    code: format!("publish_{COPIED_COMPUTER_CODE}"),
+                    at: 1,
+                    used_bytes: None,
+                    quota_bytes: None,
+                })
+                .unwrap();
+            let waits = record(Some(wipe));
+            assert_eq!(waits.outcome_code.as_deref(), Some(wipe));
+            assert_eq!(waits.consecutive_failures, 0);
+            assert!(store.last_publish_failure().unwrap().is_none(), "{wipe}");
+        }
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

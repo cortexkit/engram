@@ -139,7 +139,7 @@ impl EngramState {
                 // As long as the database didn't know this backup, a run may have
                 // stopped at it as if another computer had made it. If there really
                 // is another computer, the next backup finds that out again.
-                self.newest_backup_is_known();
+                self.end_copied_state();
                 tracing::info!(
                     generation_ref = generation,
                     "the local database was older than this computer's newest uploaded backup; \

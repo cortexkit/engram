@@ -935,7 +935,7 @@ impl EngramState {
             .is_some_and(|row| observed == (Some(row.manifest_object_id), Some(row.commit_hash)))
             || (published.is_none() && observed == (None, None))
         {
-            self.newest_backup_is_known();
+            self.end_copied_state();
             return Ok(());
         }
         if let Some(row) = pending

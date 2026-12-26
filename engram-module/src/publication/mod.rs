@@ -950,7 +950,7 @@ impl EngramState {
                     "calling device head is not a known local publication".into(),
                 ));
             }
-            self.newest_backup_is_known();
+            self.end_copied_state();
             head_checked_before_attempt = !landed;
         }
 

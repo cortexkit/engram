@@ -202,7 +202,7 @@ pub(crate) struct PublishFailure {
 
 impl PublishFailure {
     /// Whether the upload found a backup that another computer made under this
-    /// one's entry. Only `newest_backup_is_known` ends that.
+    /// one's entry. Only `end_copied_state` ends that.
     fn is_of_a_copy(&self) -> bool {
         self.code == COPIED_UPLOAD_CODE
     }
@@ -2180,9 +2180,10 @@ impl EngramState {
     }
 
     /// The cloud names a newest backup under this computer's entry that this
-    /// computer knows, so no other one has stopped it. Nothing less than such an
-    /// answer may end the state of a copied computer.
-    pub(crate) fn newest_backup_is_known(&self) {
+    /// computer knows, or a wipe has left none there. So no other computer has
+    /// stopped this one. Nothing less than such an answer may end the state of a
+    /// copied computer.
+    pub(crate) fn end_copied_state(&self) {
         if let Some(Err(error)) = self.store.as_ref().map(|store| store.end_copied_state()) {
             tracing::warn!(
                 error = %error,
@@ -2192,6 +2193,10 @@ impl EngramState {
         if let Ok(mut snap) = self.health_cache.write() {
             snap.last_publish_failure
                 .take_if(|failure| failure.is_of_a_copy());
+            if snap.copied_computer() {
+                snap.capture_outcome_code = None;
+                snap.capture_failure_count = 0;
+            }
         }
     }
 
@@ -2218,6 +2223,11 @@ impl EngramState {
             }
             Err(error) => {
                 let (code, _) = crate::https::name_local_fault(publish_phase_error(error.clone()));
+                if engram_store::waits_for_a_wipe(&code) {
+                    // A wipe takes the other computer's backup along, and it has
+                    // to be finished before anything else can help.
+                    self.end_copied_state();
+                }
                 // An upload that broke off before it could compare the newest
                 // backup doesn't show that the other computer stopped.
                 if code != COPIED_UPLOAD_CODE
@@ -2242,7 +2252,7 @@ impl EngramState {
                 }));
             }
             Ok(Some(_)) => {
-                self.newest_backup_is_known();
+                self.end_copied_state();
                 self.update_last_publish_failure(None);
             }
             Ok(None) => {}

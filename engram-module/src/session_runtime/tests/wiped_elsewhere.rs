@@ -729,6 +729,75 @@ fn backups_wait_until_a_wipe_started_here_is_finished_real_worker() {
     this.close();
 }
 
+/// The wipe takes the other computer's backup along. An entry of its own, which the
+/// page offers a copied computer, would be the wrong way out then.
+#[test]
+fn a_wipe_ends_the_state_of_a_copied_computer_real_worker() {
+    use crate::enrollment::replace::FellOut;
+    let _kdf = kdf();
+    let _serial = serial();
+    for (marker, started_here) in [(0xc5, true), (0xc6, false)] {
+        let Some(this) = Computers::new(marker) else {
+            return;
+        };
+        this.back_up();
+        // A backup was refused, and so was an upload.
+        let refused = engram_store::COPIED_COMPUTER_CODE;
+        this.store()
+            .record_capture_attempt_with_cost(
+                Some(refused),
+                None,
+                None,
+                None,
+                engram_store::CaptureCaller::Scheduler,
+            )
+            .unwrap();
+        let upload = Err((refused.to_owned(), String::new()));
+        this.state.record_publish_outcome(1, &upload, None);
+        this.state.refresh_health_cache();
+        assert_eq!(this.state.fell_out(), Some(FellOut::Copied));
+
+        let wiping = if started_here {
+            &*this.state
+        } else {
+            &this.other
+        };
+        let deadline = this
+            .start_wipe_on(wiping)
+            .expect("the uploads just now keep the cloud closed");
+        this.reopen_cloud(deadline);
+        if started_here {
+            this.nights();
+            let shown = this.waits_for_the_wipe(engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE);
+            assert_eq!(
+                shown["sentence"],
+                "Cloud backup paused: a backup wipe didn't finish. Start the wipe again to \
+                 complete it"
+            );
+            assert_eq!(this.state.fell_out(), None);
+            this.complete_wipe_on(&this.state);
+        } else {
+            this.complete_wipe_on(&this.other);
+            let ks = this.state.enrollment().unwrap();
+            ensure_worker_token_resyncing(&this.target, &ks, this.state.keystore.as_ref()).unwrap();
+            let ks = this.state.enrollment().unwrap();
+            let adopted = backup_wipe::adopt_wipe_by_another_device(&this.state, &this.target, &ks);
+            assert!(adopted.is_ok_and(|adopted| adopted));
+            assert_eq!(this.state.fell_out(), None);
+            // An upload that fails for another reason is named again.
+            let upload = Err(("cloud_publish_terminal".to_owned(), String::new()));
+            this.state.record_publish_outcome(1, &upload, None);
+            let (_, _, metrics) = this.state.health_report();
+            assert_eq!(
+                metrics["lastPublishFailure"]["code"], "publish_cloud_publish_terminal",
+                "{metrics}"
+            );
+        }
+        this.back_up();
+        this.close();
+    }
+}
+
 /// Nobody should have to read the cloud's reply to learn why nothing works
 /// while the backups are being deleted.
 #[test]
