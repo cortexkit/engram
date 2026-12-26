@@ -124,6 +124,10 @@ jobs:
         run: |
           if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Incorrect checkout commit' }
           python scripts/ci-windows-worker.py restore $env:WORKER_ARTIFACT $env:ENGRAM_TEST_WORKER_BUILD_CACHE $env:GITHUB_SHA
+      - name: Check that the local Worker belongs to this test
+        if: matrix.suite == 'core'
+        shell: bash
+        run: cargo test --locked -p engram-worker-harness --lib processes::windows::tests
       - name: Run full native tests with pinned NATS and the real Worker
         shell: bash
         env:
