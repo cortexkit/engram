@@ -582,17 +582,24 @@ fn doctor_reports_broad_windows_permissions_without_a_fix() {
 #[test]
 fn sqlite_side_files_are_private_through_their_folder() {
     let env = Sandbox::new();
-    // A plain create inherits the folder's access list, as SQLite's does.
+    // Keep ownership fixed while testing inherited access. An elevated test
+    // process may otherwise create files owned by the Administrators group.
+    let inherited = |path: &std::path::Path| {
+        drop(engram_core::private_fs::create_file(path).unwrap());
+        engram_core::private_fs::verify_private(path).unwrap();
+        engram_core::private_fs::reset_to_inherited(path, false).unwrap();
+    };
     let side = env.homes.data.join("store.db-wal");
-    fs::write(&side, b"").unwrap();
-    assert!(matches!(
-        cortexkit_lease::verify_private(&side),
-        Err(cortexkit_lease::NotPrivate::Unprotected)
-    ));
+    inherited(&side);
+    let result = cortexkit_lease::verify_private(&side);
+    assert!(
+        matches!(result, Err(cortexkit_lease::NotPrivate::Unprotected)),
+        "expected inherited permissions: {result:?}"
+    );
     assert!(!has(&env.check(Mode::Quick), permissions::NOT_OWNER_ONLY));
 
     // The database itself must have its own list.
-    fs::write(env.db(), b"").unwrap();
+    inherited(&env.db());
     let named = |finding: &Finding| finding.evidence().len();
     assert_eq!(named(&env.finding(permissions::NOT_OWNER_ONLY)), 1);
 
