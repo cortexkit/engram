@@ -927,7 +927,10 @@ route and no implemented server reconstruction from R2 mirrors. See
   clears the ledger. So the file names the newest wipe and the newest deletion for
   lack of credit that the device had dealt with (`cloud_wipe.settled` in the state
   file, `adopted_credit_wipe_at_ms` in the store). If either is later at the start,
-  boot recovery deletes the file and doesn't use it.
+  boot recovery deletes the file and doesn't use it. One case isn't covered: the
+  backups were wiped between the earlier `store.db` and the newest generation.
+  Generation numbers start again at 1 after a wipe, so the old ledger counts as the
+  newer one. The next backup then stops as below, and the same way out helps.
 - **Two computers with one entry.** After a copied disk, or a data directory put
   back from a copy, two devices hold one device key, and publication stops the one
   whose head the other has passed (`cloud_equivocation_detected`). No other
