@@ -240,6 +240,28 @@ fn a_slow_cloud_does_not_hold_up_the_overview_and_its_answer_reaches_the_watches
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[test]
+fn a_new_usage_reading_counts_after_the_clock_was_put_back() {
+    let _kdf = kdf();
+    // The reading of this fixture was made at `NOW`.
+    let (path, state, account) = overview_fixture(None);
+    let observer = state.usage_observer().unwrap().scoped().unwrap();
+    let observe = |now, read_at_ms, used_bytes: u64| {
+        let state_reply = json!({"used_bytes": used_bytes, "quota_bytes": 1000});
+        let reading = UsageReading::from_state(&state_reply, read_at_ms).unwrap();
+        with_test_clock(now, || observer.observe(account, reading));
+        let cached = state.backup_usage_cache.latest(account).unwrap();
+        cached.used_bytes
+    };
+    // An answer that arrives late doesn't replace a newer one.
+    assert_eq!(observe(NOW + HOUR, NOW - HOUR, 200), 100);
+    // It is a day before `NOW` again, so the fixture's reading can't be newer.
+    assert_eq!(observe(NOW - DAY, NOW - DAY, 300), 300);
+    drop(observer);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 fn read_overview(state: &EngramState) -> Value {
     with_test_clock(NOW, || {
         dispatch_management_op(

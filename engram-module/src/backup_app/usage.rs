@@ -200,8 +200,12 @@ impl UsageObserver {
             return;
         }
         if let Ok(mut entry) = self.cache.state.lock() {
+            // A reading from the future was made before the clock was put back.
+            // Every new one would look older than it until that time comes.
             if entry.reading.is_none_or(|last| {
-                last.account != account || last.reading.read_at_ms <= reading.read_at_ms
+                last.account != account
+                    || last.reading.read_at_ms <= reading.read_at_ms
+                    || last.reading.read_at_ms > super::now_ms()
             }) {
                 entry.reading = Some(CachedReading { account, reading });
             }
