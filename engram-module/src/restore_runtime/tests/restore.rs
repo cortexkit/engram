@@ -956,7 +956,16 @@ fn a_database_is_put_back_if_its_log_changes_during_the_swap() {
     let _kdf_slot = kdf();
     let (home, state) = fleet_backup_test_fixture();
     let root = repos::tests::unlinked_dir(&home).join("checkout");
-    let files = ["a.txt", "data.db", "data.db-wal"];
+    std::fs::create_dir_all(&root).unwrap();
+    let probe = root.join("CaseProbe");
+    std::fs::write(&probe, b"case probe").unwrap();
+    let log_name = if root.join("caseprobe").try_exists().unwrap() {
+        "data.db-WAL"
+    } else {
+        "data.db-wal"
+    };
+    std::fs::remove_file(probe).unwrap();
+    let files = ["a.txt", "data.db", log_name];
     repos::tests::init_repo(&root, &files.join("\n"));
     let put_all = |bytes: &str| {
         for name in files {
@@ -982,11 +991,20 @@ fn a_database_is_put_back_if_its_log_changes_during_the_swap() {
     };
 
     let mut kept = 0;
-    for (late, code) in [
-        ("data.db-wal", "restore_plan_changed"),
-        ("data.db-journal", "restore_database_log_present"),
+    for (late, reported, code, initially_missing) in [
+        ("data.db-wal", log_name, "restore_plan_changed", false),
+        ("data.db-wal", log_name, "restore_plan_changed", true),
+        (
+            "data.db-journal",
+            "data.db-journal",
+            "restore_database_log_present",
+            true,
+        ),
     ] {
         put_all("changed");
+        if initially_missing && reported == log_name {
+            std::fs::remove_file(root.join(log_name)).unwrap();
+        }
         let (database, live, log) = (id("data.db"), root.join("data.db"), root.join(late));
         RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move |entry: &str, _: &Path| {
@@ -1002,7 +1020,7 @@ fn a_database_is_put_back_if_its_log_changes_during_the_swap() {
         let (found, message) = result.unwrap_err();
         assert_eq!(found, code, "{message}");
         for part in [
-            root.join(late).display().to_string(),
+            root.join(reported).display().to_string(),
             "data.db had just been replaced and is back as it was. Neither the database".into(),
             format!("stay committed: {}.", id("a.txt")),
         ] {
@@ -1036,6 +1054,51 @@ fn a_database_is_put_back_if_its_log_changes_during_the_swap() {
     boot_recovery(&state).unwrap();
     state.check_global_restore_recovery().unwrap();
     assert!(files.iter().all(|name| read(name) == "backed up"));
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_database_is_put_back_if_a_log_appears_outside_its_install_group() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    let (database, selected_log) = ("Ledger.db", "ledger.db-WAL");
+    repos::tests::init_repo(&root, &format!("{database}\n{selected_log}\n"));
+    let live = root.join(database);
+    let selected = root.join(selected_log);
+    let late = root.join("Ledger.db-wal");
+    for file in [&live, &selected] {
+        std::fs::write(file, b"backed up").unwrap();
+    }
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    std::fs::write(&live, b"original database").unwrap();
+    std::fs::remove_file(&selected).unwrap();
+
+    let database = repos::file_entry_id(&root, database);
+    let (during, swapped, log) = (database.clone(), live.clone(), late.clone());
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |entry: &str, _: &Path| {
+            if entry == during {
+                assert_eq!(std::fs::read(&swapped).unwrap(), b"backed up");
+                std::fs::write(&log, b"new log").unwrap();
+            }
+            Ok(())
+        }))
+    });
+    let result = state.restore_run(&json!({
+        "generation": captured["generation"],
+        "paths": [database, repos::file_entry_id(&root, selected_log)],
+        "overwrite": true,
+    }));
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+    let (code, message) = result.unwrap_err();
+    assert_eq!(code, "restore_database_log_present", "{message}");
+    assert_eq!(std::fs::read(&live).unwrap(), b"original database");
+    assert_eq!(std::fs::read(&late).unwrap(), b"new log");
     drop(state);
     std::fs::remove_dir_all(home).unwrap();
 }

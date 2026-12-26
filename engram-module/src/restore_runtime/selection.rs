@@ -1,8 +1,10 @@
 use super::{database_names::DatabaseRestoreNames, restore_plan_error};
-use crate::database_logs::{database_of, logs_of};
+use crate::database_logs::{database_and_log_suffix, logs_of};
 use engram_core::commit::{Entry, ItemKind};
+use engram_core::native_paths::is_link;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 type Refusal = (String, String);
@@ -38,6 +40,137 @@ enum Neighbour {
     Database(PathBuf),
 }
 
+#[derive(PartialEq, Eq)]
+enum EntryMatch {
+    Same,
+    Different,
+    Unknown,
+}
+
+fn entry_match(left: &Path, right: &Path) -> EntryMatch {
+    if left == right {
+        return EntryMatch::Same;
+    }
+    alternate_entry_match(left, right).unwrap_or(EntryMatch::Unknown)
+}
+
+fn alternate_entry_match(left: &Path, right: &Path) -> Option<EntryMatch> {
+    let identity = file_identity(left)?;
+    if identity != file_identity(right)? {
+        return Some(EntryMatch::Different);
+    }
+    fn parent(path: &Path) -> Option<&Path> {
+        let parent = path.parent()?;
+        Some(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })
+    }
+    let directory = parent(left)?;
+    let other_directory = parent(right)?;
+    if directory != other_directory
+        && directory_identity(directory)? != directory_identity(other_directory)?
+    {
+        return Some(EntryMatch::Different);
+    }
+
+    // Both lookups found the same file, but two names in the directory can be
+    // hard links. Only a unique name proves that the spellings replace one entry.
+    let names = [left.file_name()?, right.file_name()?];
+    let mut count = 0;
+    let mut both_literal = [false; 2];
+    visit_entry_names(directory, identity, |name| {
+        count += 1;
+        for (i, spelling) in names.iter().enumerate() {
+            both_literal[i] |= name == *spelling;
+        }
+    })?;
+    match (count, both_literal) {
+        (1, _) if file_identity(left)? == identity && file_identity(right)? == identity => {
+            Some(EntryMatch::Same)
+        }
+        (_, [true, true]) => Some(EntryMatch::Different),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(windows)]
+use engram_core::windows_file::FileIdentity;
+
+#[cfg(unix)]
+fn unix_identity(metadata: &fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    (metadata.is_file() && !is_link(&metadata)).then(|| unix_identity(&metadata))
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    use engram_core::windows_file::{handle_full_identity, open_file_no_follow};
+    let file = open_file_no_follow(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    (metadata.is_file() && !is_link(&metadata)).then_some(())?;
+    handle_full_identity(&file).ok()
+}
+
+fn directory_identity(path: &Path) -> Option<FileIdentity> {
+    let metadata = crate::repos::path_metadata(path).ok()??;
+    if !metadata.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    return Some(unix_identity(&metadata));
+    #[cfg(windows)]
+    {
+        use engram_core::windows_file::{handle_full_identity, open_directory_no_follow};
+        handle_full_identity(&open_directory_no_follow(path).ok()?).ok()
+    }
+}
+
+#[cfg(unix)]
+fn visit_entry_names(
+    directory: &Path,
+    identity: FileIdentity,
+    mut visit: impl FnMut(&OsStr),
+) -> Option<()> {
+    for entry in fs::read_dir(directory).ok()? {
+        let entry = entry.ok()?;
+        let metadata = entry.metadata().ok()?;
+        if metadata.is_file() && !is_link(&metadata) && unix_identity(&metadata) == identity {
+            visit(&entry.file_name());
+        }
+    }
+    Some(())
+}
+
+#[cfg(windows)]
+fn visit_entry_names(
+    directory: &Path,
+    identity: FileIdentity,
+    mut visit: impl FnMut(&OsStr),
+) -> Option<()> {
+    use engram_core::windows_file::{
+        handle_full_identity, open_directory_no_follow, visit_directory,
+    };
+    let directory = open_directory_no_follow(directory).ok()?;
+    let volume = handle_full_identity(&directory).ok()?.0;
+    visit_directory(&directory, |name, id| {
+        if (volume, id) == identity {
+            visit(name);
+        }
+        Ok(())
+    })
+    .ok()
+}
+
 /// Look for the logs of `file`, and for its database if `file` is a log. `replaced`
 /// says whether the restore replaces that path, too.
 fn neighbour_that_stays(
@@ -49,10 +182,16 @@ fn neighbour_that_stays(
         return Ok(None);
     };
     let logs = logs_of(name).map(|log| Neighbour::Log(file.with_file_name(log)));
-    let database = database_of(name).map(|name| Neighbour::Database(file.with_file_name(name)));
+    let database = database_and_log_suffix(name).and_then(|(name, suffix)| {
+        let lookup = file.with_file_name(format!("{name}{suffix}"));
+        // A missing log might resolve under the lowercase name after installation.
+        // Only a proven different entry lets us ignore an unselected database.
+        (entry_match(file, &lookup) != EntryMatch::Different)
+            .then(|| Neighbour::Database(file.with_file_name(name)))
+    });
     for neighbour in logs.into_iter().chain(database) {
         let (Neighbour::Log(path) | Neighbour::Database(path)) = &neighbour;
-        match std::fs::symlink_metadata(path) {
+        match fs::symlink_metadata(path) {
             Ok(_) if replaced(path) => {}
             // A folder is no database.
             Ok(metadata) if metadata.is_dir() => {}
@@ -89,13 +228,32 @@ pub(super) fn refuse_mixed_database(
     targets: &BTreeMap<String, PathBuf>,
     labels: &ScopedPaths,
 ) -> Result<(), Refusal> {
+    refuse_mixed_database_among(
+        entry,
+        targets,
+        targets.values().map(PathBuf::as_path),
+        labels,
+    )
+}
+
+pub(super) fn refuse_mixed_database_among<'a>(
+    entry: &str,
+    targets: &BTreeMap<String, PathBuf>,
+    replacements: impl Iterator<Item = &'a Path> + Clone,
+    labels: &ScopedPaths,
+) -> Result<(), Refusal> {
     let is_one_file = |id: &str| engram_core::repo_backup::file_basename(id).is_some();
     if !is_one_file(entry) {
         // A folder is swapped as a whole, and its old logs go with it.
         return Ok(());
     }
     let file = &targets[entry];
-    let replaced = |path: &Path| targets.values().any(|target| target == path);
+    let replaced = |path: &Path| {
+        replacements.clone().any(|target| target == path)
+            || replacements
+                .clone()
+                .any(|target| entry_match(target, path) == EntryMatch::Same)
+    };
     let Some(neighbour) = neighbour_that_stays(file, replaced)? else {
         return Ok(());
     };
@@ -156,13 +314,43 @@ pub(super) fn install_groups(
         .collect();
     let database_place = |place: usize| {
         let log = files[place]?;
-        let database = database_of(log.file_name()?.to_str()?)?;
-        places.get(log.with_file_name(database).as_path()).copied()
+        let (database, suffix) = database_and_log_suffix(log.file_name()?.to_str()?)?;
+        let lookup = log.with_file_name(format!("{database}{suffix}"));
+        let exact_database = places.get(log.with_file_name(database).as_path());
+        if let Some(&database) = exact_database {
+            // Before either spelling exists there is nothing to compare. Group
+            // the potential log so one that appears during the swap is rechecked.
+            let missing = |path: &Path| {
+                fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            };
+            if entry_match(&lookup, log) == EntryMatch::Same || (missing(&lookup) && missing(log)) {
+                return Some(database);
+            }
+        }
+        // The remaining candidates require proof that two existing lookups
+        // find the same log; don't probe them when the log doesn't exist.
+        file_identity(log)?;
+        files.iter().enumerate().find_map(|(other, file)| {
+            let database = (*file)?;
+            let name = database.file_name()?.to_str()?;
+            let lookup = database.with_file_name(format!("{name}{suffix}"));
+            (other != place && entry_match(&lookup, log) == EntryMatch::Same).then_some(other)
+        })
     };
+    let database_places: Vec<_> = (0..entries.len()).map(database_place).collect();
     let mut groups = BTreeMap::<usize, Vec<usize>>::new();
     for place in 0..entries.len() {
         let mut first = place;
-        while let Some(database) = database_place(first) {
+        let mut chain = Vec::new();
+        while let Some(database) = database_places[first] {
+            // Filesystem aliases need not be shorter than the names that refer
+            // to them. Use a single group even if a chain of aliases loops back.
+            if let Some(at) = chain.iter().position(|&previous| previous == first) {
+                first = *chain[at..].iter().min().expect("chain contains first");
+                break;
+            }
+            chain.push(first);
             first = database;
         }
         groups.entry(first).or_default().push(place);
@@ -422,6 +610,168 @@ impl ScopedPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file_targets(root: &Path, names: &[&str]) -> (Vec<Entry>, BTreeMap<String, PathBuf>) {
+        names
+            .iter()
+            .map(|&name| {
+                let entry_id = engram_core::repo_backup::selected_file_id("test", name);
+                (
+                    Entry {
+                        entry_id: entry_id.clone(),
+                        adapter_version: 0,
+                        class: 0,
+                        capture_stamp: 0,
+                        cursor_authority: 0,
+                        items: Vec::new(),
+                    },
+                    (entry_id, root.join(name)),
+                )
+            })
+            .unzip()
+    }
+
+    #[test]
+    fn restore_database_logs_follow_the_target_directory_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let lower = root.join("ledger.db-wal");
+        let upper = root.join("ledger.db-WAL");
+        std::fs::write(root.join("ledger.db"), b"database").unwrap();
+        std::fs::write(&lower, b"live log").unwrap();
+        let (entries, targets) = file_targets(root, &["ledger.db", "other", "ledger.db-WAL"]);
+        let database = &entries[0].entry_id;
+        let log = &entries[2].entry_id;
+        let labels = ScopedPaths::default();
+
+        if upper.try_exists().unwrap() {
+            // Both lookups find the one log, but only its uppercase spelling is selected.
+            refuse_mixed_database(database, &targets, &labels).unwrap();
+            refuse_mixed_database(log, &targets, &labels).unwrap();
+            assert_eq!(install_groups(&entries, &targets), [vec![0, 2], vec![1]]);
+            for entry in [database, log] {
+                let only = BTreeMap::from([(entry.clone(), targets[entry].clone())]);
+                assert_eq!(
+                    refuse_mixed_database(entry, &only, &labels).unwrap_err().0,
+                    "restore_database_log_present"
+                );
+            }
+        } else {
+            std::fs::write(&upper, b"not the log").unwrap();
+            let only_upper = BTreeMap::from([(log.clone(), upper)]);
+            refuse_mixed_database(log, &only_upper, &labels).unwrap();
+            assert_eq!(
+                install_groups(&entries, &targets),
+                [vec![0], vec![1], vec![2]]
+            );
+            assert_eq!(
+                refuse_mixed_database(database, &targets, &labels)
+                    .unwrap_err()
+                    .0,
+                "restore_database_log_present"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_database_logs_do_not_match_distinct_hard_links() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let lower = root.join("ledger.db-wal");
+        fs::write(&lower, b"live log").unwrap();
+        let name = if root.join("ledger.db-WAL").try_exists().unwrap() {
+            "spare.db-WAL"
+        } else {
+            "ledger.db-WAL"
+        };
+        let link = root.join(name);
+        fs::hard_link(&lower, &link).unwrap();
+        assert!(entry_match(&lower, &link) == EntryMatch::Different);
+
+        fs::write(root.join("ledger.db"), b"database").unwrap();
+        let (entries, targets) = file_targets(root, &["ledger.db", "other", name]);
+        assert_eq!(
+            install_groups(&entries, &targets),
+            [vec![0], vec![1], vec![2]]
+        );
+        assert_eq!(
+            refuse_mixed_database(&entries[0].entry_id, &targets, &ScopedPaths::default())
+                .unwrap_err()
+                .0,
+            "restore_database_log_present"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_database_logs_do_not_follow_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let lower = root.join("ledger.db-wal");
+        fs::write(&lower, b"live log").unwrap();
+        let name = if root.join("ledger.db-WAL").try_exists().unwrap() {
+            "spare.db-WAL"
+        } else {
+            "ledger.db-WAL"
+        };
+        let link = root.join(name);
+        std::os::unix::fs::symlink(&lower, &link).unwrap();
+        assert!(entry_match(&lower, &link) == EntryMatch::Unknown);
+
+        let (entries, targets) = file_targets(root, &["ledger.db", "other", name]);
+        assert_eq!(
+            refuse_mixed_database(&entries[0].entry_id, &targets, &ScopedPaths::default())
+                .unwrap_err()
+                .0,
+            "restore_database_log_present"
+        );
+    }
+
+    #[test]
+    fn restore_database_logs_with_missing_lookup_still_protect_the_live_database() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::write(root.join("ledger.db"), b"database").unwrap();
+        let (entries, targets) = file_targets(root, &["ledger.db-JOURNAL"]);
+        assert!(!root.join("ledger.db-journal").try_exists().unwrap());
+        assert_eq!(
+            refuse_mixed_database(&entries[0].entry_id, &targets, &ScopedPaths::default())
+                .unwrap_err()
+                .0,
+            "restore_database_log_present"
+        );
+
+        let (entries, targets) = file_targets(root, &["ledger.db", "other", "ledger.db-JOURNAL"]);
+        assert_eq!(install_groups(&entries, &targets), [vec![0, 2], vec![1]]);
+    }
+
+    #[test]
+    fn restore_database_logs_late_check_requires_a_replacement_in_the_group() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::write(root.join("ledger.db"), b"database").unwrap();
+        fs::write(root.join("ledger.db-wal"), b"new log").unwrap();
+        let log = if root.join("ledger.db-WAL").try_exists().unwrap() {
+            "ledger.db-WAL"
+        } else {
+            "ledger.db-wal"
+        };
+        let (entries, targets) = file_targets(root, &["ledger.db", log]);
+        let database = &entries[0].entry_id;
+        let labels = ScopedPaths::default();
+        refuse_mixed_database(database, &targets, &labels).unwrap();
+        assert_eq!(
+            refuse_mixed_database_among(
+                database,
+                &targets,
+                std::iter::once(targets[database].as_path()),
+                &labels,
+            )
+            .unwrap_err()
+            .0,
+            "restore_database_log_present"
+        );
+    }
 
     #[test]
     fn restore_child_selector_uses_the_longest_complete_entry_id() {

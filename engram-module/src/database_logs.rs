@@ -8,14 +8,19 @@ pub(crate) fn logs_of(file: &str) -> [String; 2] {
     SUFFIXES.map(|suffix| format!("{file}{suffix}"))
 }
 
-/// The database that `file` would be a log of. macOS and Windows find a log
-/// under any spelling of its suffix.
+/// A candidate database name, before checking how the target directory resolves
+/// the log name.
 pub(crate) fn database_of(file: &str) -> Option<&str> {
+    database_and_log_suffix(file).map(|(database, _)| database)
+}
+
+/// The candidate database and the exact suffix SQLite uses to look up its log.
+pub(crate) fn database_and_log_suffix(file: &str) -> Option<(&str, &'static str)> {
     SUFFIXES.iter().find_map(|suffix| {
         let (database, end) = file.split_at_checked(file.len().checked_sub(suffix.len())?)?;
         let is_log =
             end.eq_ignore_ascii_case(suffix) && !database.is_empty() && !database.ends_with('/');
-        is_log.then_some(database)
+        is_log.then_some((database, *suffix))
     })
 }
 

@@ -172,6 +172,7 @@ fn name_committed(mut message: String, committed: &[String]) -> String {
 fn refuse_late_log<'a>(
     run: &engram_core::restore::RestoreRun<'_>,
     entry: &str,
+    group_targets: impl Iterator<Item = &'a Path> + Clone,
     mut rest: impl Iterator<
         Item = (
             &'a engram_core::commit::Entry,
@@ -180,7 +181,9 @@ fn refuse_late_log<'a>(
     >,
     labels: &ScopedPaths,
 ) -> Result<(), (String, String)> {
-    refuse_mixed_database(entry, &run.targets, labels)?;
+    // A name can start resolving to a selected file during the swap. Only this
+    // group is checked together, so no other group's target can waive a refusal.
+    selection::refuse_mixed_database_among(entry, &run.targets, group_targets, labels)?;
     let Some((log, _)) = rest.find(|(other, plan)| !run.is_unchanged(&other.entry_id, plan)) else {
         return Ok(());
     };
@@ -1188,11 +1191,15 @@ impl EngramState {
                         })?;
                         // Replacing a large database takes long enough for a program
                         // to write to its log.
+                        let group_targets = group
+                            .iter()
+                            .map(|&place| run.targets[&entries[place].entry_id].as_path());
                         let rest = group[at + 1..].iter().map(|&place| planned(place));
-                        refuse_late_log(&run, &entry.entry_id, rest, &labels).map_err(|refusal| {
-                            *late_refusal.borrow_mut() = Some(refusal);
-                            "a log changed during the swap".to_owned()
-                        })
+                        refuse_late_log(&run, &entry.entry_id, group_targets, rest, &labels)
+                            .map_err(|refusal| {
+                                *late_refusal.borrow_mut() = Some(refusal);
+                                "a log changed during the swap".to_owned()
+                            })
                     },
                 )
                 .map_err(|error| {
