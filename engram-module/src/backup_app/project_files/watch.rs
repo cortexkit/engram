@@ -5,7 +5,7 @@ use super::super::{
 use crate::{session_offsets_watch::emit, EngramState, ModuleError};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use subc_protocol::{Frame, FrameType};
+use subc_protocol::{EnvelopeHeader, Frame, FrameType};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -17,10 +17,12 @@ pub(crate) async fn start(
     state: &Arc<EngramState>,
     params: Value,
 ) -> Result<(), ModuleError> {
-    if !frame.header.flags.is_subscription() {
+    let Frame { header, body } = frame;
+    drop(body);
+    if !header.flags.is_subscription() {
         return jobs::refuse(
             writer,
-            &frame,
+            &header,
             Refusal::new(
                 "invalid_request",
                 "project_files.watch requires a subscription frame",
@@ -35,7 +37,7 @@ pub(crate) async fn start(
             None => {
                 return jobs::refuse(
                     writer,
-                    &frame,
+                    &header,
                     Refusal::new(
                         "invalid_request",
                         "afterSeq must be a nonnegative sequence number",
@@ -45,7 +47,7 @@ pub(crate) async fn start(
             }
         },
     };
-    let key = (frame.header.channel, frame.header.epoch, frame.header.corr);
+    let key = (header.channel, header.epoch, header.corr);
     let cancel = Arc::new(CancellationToken::new());
     if !state
         .offsets_watches
@@ -53,7 +55,7 @@ pub(crate) async fn start(
     {
         return jobs::refuse(
             writer,
-            &frame,
+            &header,
             Refusal::new("invalid_request", "correlation already has a watch"),
         )
         .await;
@@ -65,11 +67,11 @@ pub(crate) async fn start(
             biased;
             _ = cancel.cancelled() => Ok(()),
             _ = writer.closed() => { state.offsets_watches.finish(key, &cancel); return; },
-            result = stream(&state, &writer, &frame, after) => result,
+            result = stream(&state, &writer, &header, after) => result,
         };
         let result = match result {
-            Ok(()) => emit(&writer, &frame, FrameType::StreamEnd, json!({})).await,
-            Err(error) => jobs::refuse(&writer, &frame, error).await,
+            Ok(()) => emit(&writer, &header, FrameType::StreamEnd, json!({})).await,
+            Err(error) => jobs::refuse(&writer, &header, error).await,
         };
         state.offsets_watches.finish(key, &cancel);
         if let Err(error) = result {
@@ -82,7 +84,7 @@ pub(crate) async fn start(
 async fn stream(
     state: &Arc<EngramState>,
     writer: &mpsc::Sender<Frame>,
-    frame: &Frame,
+    header: &EnvelopeHeader,
     mut cursor: Option<u64>,
 ) -> Result<(), Refusal> {
     // Subscribe before reading the durable head, so a commit cannot fall
@@ -105,7 +107,7 @@ async fn stream(
         if initial || events.gap {
             emit(
                 writer,
-                frame,
+                header,
                 FrameType::StreamData,
                 json!({"gap":events.gap}),
             )
@@ -114,7 +116,7 @@ async fn stream(
             initial = false;
         }
         for event in events.rows {
-            emit(writer, frame, FrameType::StreamData, event)
+            emit(writer, header, FrameType::StreamData, event)
                 .await
                 .map_err(|error| Refusal::new("internal_error", error.to_string()))?;
         }

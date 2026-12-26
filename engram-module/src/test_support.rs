@@ -2501,6 +2501,7 @@ pub(crate) fn ceremony_test_state_at(
             archive_tickets: Default::default(),
             session_routes: Default::default(),
             management_routes: Default::default(),
+            request_budget: Default::default(),
             offsets_watches: Default::default(),
             session_door_metrics: Default::default(),
             repo_listing_cache: Default::default(),

@@ -2,21 +2,20 @@ use super::{blocking, job_id, unknown_job, Refusal, Scope};
 use crate::{send_route_error_body, session_offsets_watch::emit, EngramState, ModuleError};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
-use subc_protocol::{ErrorBody, Frame, FrameType};
+use subc_protocol::{EnvelopeHeader, ErrorBody, Frame, FrameType};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) async fn refuse(
     writer: &mpsc::Sender<Frame>,
-    frame: &Frame,
+    header: &EnvelopeHeader,
     refusal: Refusal,
 ) -> Result<(), ModuleError> {
     let message = refusal.detail["message"].as_str().unwrap_or(&refusal.code);
     let mut error =
         serde_json::to_value(ErrorBody::new(&refusal.code, message)).map_err(ModuleError::Json)?;
     error["detail"] = refusal.detail;
-    let header = &frame.header;
     send_route_error_body(
         writer,
         header.ver,
@@ -34,19 +33,21 @@ pub(crate) async fn start(
     state: &Arc<EngramState>,
     params: Value,
 ) -> Result<(), ModuleError> {
-    if !frame.header.flags.is_subscription() {
+    let Frame { header, body } = frame;
+    drop(body);
+    if !header.flags.is_subscription() {
         return refuse(
             writer,
-            &frame,
+            &header,
             Refusal::new("invalid_request", "job.watch requires a subscription frame"),
         )
         .await;
     }
     let id = match job_id(&params) {
         Ok(id) => id,
-        Err(error) => return refuse(writer, &frame, error).await,
+        Err(error) => return refuse(writer, &header, error).await,
     };
-    let key = (frame.header.channel, frame.header.epoch, frame.header.corr);
+    let key = (header.channel, header.epoch, header.corr);
     let cancel = Arc::new(CancellationToken::new());
     // Register before the frame loop can receive a Cancel or close the route.
     if !state
@@ -56,7 +57,7 @@ pub(crate) async fn start(
     {
         return refuse(
             writer,
-            &frame,
+            &header,
             Refusal::new("invalid_request", "correlation already has a watch"),
         )
         .await;
@@ -68,11 +69,11 @@ pub(crate) async fn start(
             biased;
             _ = cancel.cancelled() => Ok(()),
             _ = writer.closed() => { state.backup_jobs.watches.finish(key, &cancel); return; },
-            result = stream(&state, &writer, &frame, id) => result,
+            result = stream(&state, &writer, &header, id) => result,
         };
         let result = match result {
-            Ok(()) => emit(&writer, &frame, FrameType::StreamEnd, json!({})).await,
-            Err(error) => refuse(&writer, &frame, error).await,
+            Ok(()) => emit(&writer, &header, FrameType::StreamEnd, json!({})).await,
+            Err(error) => refuse(&writer, &header, error).await,
         };
         state.backup_jobs.watches.finish(key, &cancel);
         if let Err(error) = result {
@@ -85,7 +86,7 @@ pub(crate) async fn start(
 async fn stream(
     state: &Arc<EngramState>,
     writer: &mpsc::Sender<Frame>,
-    frame: &Frame,
+    header: &EnvelopeHeader,
     id: [u8; 16],
 ) -> Result<(), Refusal> {
     let mut enrollment = state
@@ -112,7 +113,7 @@ async fn stream(
         if (status.phase.terminal() || Instant::now() >= next_progress)
             && previous.as_ref() != Some(&value)
         {
-            emit(writer, frame, FrameType::StreamData, value.clone())
+            emit(writer, header, FrameType::StreamData, value.clone())
                 .await
                 .map_err(|_| {
                     Refusal::new("internal_error", "The job status could not be delivered.")

@@ -594,6 +594,7 @@ pub(crate) struct EngramState {
         std::sync::Mutex<std::collections::HashMap<u16, session_door::Binding>>,
     pub(crate) management_routes:
         std::sync::Mutex<std::collections::HashMap<u16, session_offsets_watch::Binding>>,
+    pub(crate) request_budget: crate::request_budget::RequestBudget,
     pub(crate) offsets_watches: session_offsets_watch::Watches,
     pub(crate) session_door_metrics: session_door::metrics::Metrics,
     /// The last computed readable repo listing, keyed by newest generation
@@ -668,6 +669,7 @@ impl Default for EngramState {
             archive_tickets: Default::default(),
             session_routes: Default::default(),
             management_routes: Default::default(),
+            request_budget: Default::default(),
             offsets_watches: Default::default(),
             session_door_metrics: Default::default(),
             repo_listing_cache: Default::default(),

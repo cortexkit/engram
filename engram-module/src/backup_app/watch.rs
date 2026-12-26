@@ -2,7 +2,7 @@ use super::{jobs, progress::Transition, request_keys::Refusal, EngramState};
 use crate::{session_offsets_watch::emit, ModuleError};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
-use subc_protocol::{Frame, FrameType};
+use subc_protocol::{EnvelopeHeader, Frame, FrameType};
 use tokio::{sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -13,10 +13,12 @@ pub(crate) async fn start(
     writer: &mpsc::Sender<Frame>,
     state: &Arc<EngramState>,
 ) -> Result<(), ModuleError> {
-    if !frame.header.flags.is_subscription() {
+    let Frame { header, body } = frame;
+    drop(body);
+    if !header.flags.is_subscription() {
         return jobs::refuse(
             writer,
-            &frame,
+            &header,
             Refusal::new(
                 "invalid_request",
                 "backup.overview_watch requires a subscription frame",
@@ -24,7 +26,7 @@ pub(crate) async fn start(
         )
         .await;
     }
-    let key = (frame.header.channel, frame.header.epoch, frame.header.corr);
+    let key = (header.channel, header.epoch, header.corr);
     let cancel = Arc::new(CancellationToken::new());
     if !state
         .backup_jobs
@@ -33,7 +35,7 @@ pub(crate) async fn start(
     {
         return jobs::refuse(
             writer,
-            &frame,
+            &header,
             Refusal::new("invalid_request", "correlation already has a watch"),
         )
         .await;
@@ -45,11 +47,11 @@ pub(crate) async fn start(
             biased;
             _ = cancel.cancelled() => Ok(()),
             _ = writer.closed() => { state.backup_jobs.watches.finish(key, &cancel); return; },
-            result = stream(&state, &writer, &frame) => result,
+            result = stream(&state, &writer, &header) => result,
         };
         let result = match result {
-            Ok(()) => emit(&writer, &frame, FrameType::StreamEnd, json!({})).await,
-            Err(error) => jobs::refuse(&writer, &frame, error).await,
+            Ok(()) => emit(&writer, &header, FrameType::StreamEnd, json!({})).await,
+            Err(error) => jobs::refuse(&writer, &header, error).await,
         };
         state.backup_jobs.watches.finish(key, &cancel);
         if let Err(error) = result {
@@ -62,7 +64,7 @@ pub(crate) async fn start(
 async fn stream(
     state: &Arc<EngramState>,
     writer: &mpsc::Sender<Frame>,
-    frame: &Frame,
+    header: &EnvelopeHeader,
 ) -> Result<(), Refusal> {
     let mut changes = state.backup_activity.subscribe();
     let mut transitions = state.backup_activity.transitions();
@@ -88,7 +90,7 @@ async fn stream(
     let mut setup_reads = tokio::time::interval(Duration::from_secs(1));
     setup_reads.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let first = snapshot(state, None, None).await?;
-    deliver(writer, frame, &first.1).await?;
+    deliver(writer, header, &first.1).await?;
     let mut previous = Some(first);
     let mut next_progress = Instant::now() + Duration::from_secs(1);
     loop {
@@ -144,7 +146,7 @@ async fn stream(
                 state.backup_activity.notify();
                 continue;
             }
-            deliver(writer, frame, &value.1).await?;
+            deliver(writer, header, &value.1).await?;
             previous = Some(value);
             next_progress = Instant::now() + Duration::from_secs(1);
         }
@@ -175,10 +177,10 @@ async fn snapshot(
 
 async fn deliver(
     writer: &mpsc::Sender<Frame>,
-    frame: &Frame,
+    header: &EnvelopeHeader,
     value: &Value,
 ) -> Result<(), Refusal> {
-    emit(writer, frame, FrameType::StreamData, value.clone())
+    emit(writer, header, FrameType::StreamData, value.clone())
         .await
         .map_err(|_| {
             Refusal::new(

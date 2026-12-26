@@ -62,6 +62,7 @@ mod private_data;
 mod reply;
 mod repo_budget;
 mod repos;
+mod request_budget;
 #[cfg(test)]
 mod secret_scan;
 mod session;
@@ -513,6 +514,7 @@ where
         archive_tickets: Default::default(),
         session_routes: Default::default(),
         management_routes: Default::default(),
+        request_budget: Default::default(),
         offsets_watches: Default::default(),
         session_door_metrics: Default::default(),
         repo_listing_cache: Default::default(),
@@ -970,29 +972,72 @@ pub(crate) async fn handle_frame(
             // Responses carry corr ids through the shared writer, so
             // concurrent completion is wire-safe; RunGuard still serializes
             // the runs themselves.
-            let writer = writer.clone();
-            let state = Arc::clone(state);
             // If a table of the connections is poisoned, nobody knows who
             // sent the request. Then it is refused, because the connection of a module
             // must not pass for that of the operator.
             let channel = frame.header.channel;
             let caller = match state.session_routes.lock() {
-                Ok(routes) if routes.contains_key(&channel) => Ok((true, None)),
-                Ok(_) => {
-                    let routes = state.management_routes.lock().map_err(drop);
-                    routes.map(|routes| (false, routes.get(&channel).cloned()))
-                }
+                Ok(routes) => match routes.get(&channel) {
+                    Some(binding) => Ok((Some(binding.clone()), None)),
+                    None => state
+                        .management_routes
+                        .lock()
+                        .map(|routes| (None, routes.get(&channel).cloned()))
+                        .map_err(drop),
+                },
                 Err(_) => Err(()),
             };
-            let Ok((session_route, management_binding)) = caller else {
-                management::refuse_unknown_caller(&writer, &frame).await?;
+            let Ok((session_binding, management_binding)) = caller else {
+                let Frame { header, body } = frame;
+                drop(body);
+                management::refuse_unknown_caller(writer, &header).await?;
                 return Ok(true);
             };
+            let Some(permit) = state.request_budget.try_admit(frame.body.len()) else {
+                let Frame { header, body } = frame;
+                drop(body);
+                // Refuse stale or unknown callers without decoding the method.
+                // Method-specific caller checks still run for admitted requests.
+                let error = if let Some(binding) = session_binding {
+                    let caller = if binding.epoch == header.epoch {
+                        session_door::stream(binding.principal.as_ref(), binding.scoped)
+                    } else {
+                        Err(json!({"error": "caller_forbidden"}))
+                    };
+                    caller.err().map(session_door::error_body)
+                } else if management_binding.is_none_or(|binding| binding.epoch != header.epoch) {
+                    Some(json!({
+                        "code": "caller_forbidden",
+                        "message": "management operation requires an operator connection",
+                    }))
+                } else {
+                    None
+                };
+                // Admission never waits for bytes to become available. Like any
+                // other reply, the refusal can still wait for bounded egress.
+                send_route_error_body(
+                    writer,
+                    header.ver,
+                    header.channel,
+                    header.epoch,
+                    header.corr,
+                    error.unwrap_or_else(|| {
+                        json!({
+                            "code": "unavailable",
+                            "message": "Engram is processing too many request bytes; try again.",
+                            "detail": {"retryable": true},
+                        })
+                    }),
+                )
+                .await?;
+                return Ok(true);
+            };
+            let session_route = session_binding.is_some();
             if session_route {
                 if let Some((code, reason)) = state.recovery_request_refusal() {
-                    session_door::record_recovery_refusal(&state, &frame, &code);
+                    session_door::record_recovery_refusal(state, &frame, &code);
                     send_route_error(
-                        &writer,
+                        writer,
                         frame.header.ver,
                         frame.header.channel,
                         frame.header.epoch,
@@ -1007,8 +1052,8 @@ pub(crate) async fn handle_frame(
             if !session_route && session_offsets_watch::is_request(&frame) {
                 management::handle_management_request_from(
                     frame,
-                    &writer,
-                    &state,
+                    writer,
+                    state,
                     management_binding,
                 )
                 .await?;
@@ -1032,7 +1077,7 @@ pub(crate) async fn handle_frame(
             });
             if module_management {
                 send_route_error(
-                    &writer,
+                    writer,
                     frame.header.ver,
                     frame.header.channel,
                     frame.header.epoch,
@@ -1043,7 +1088,10 @@ pub(crate) async fn handle_frame(
                 .await?;
                 return Ok(true);
             }
+            let writer = writer.clone();
+            let state = Arc::clone(state);
             tokio::spawn(async move {
+                let _input_permit = permit;
                 let result = if session_route {
                     session_door::serve(frame, &writer, &state).await
                 } else {
