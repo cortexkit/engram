@@ -886,8 +886,25 @@ route and no implemented server reconstruction from R2 mirrors. See
   in that record says that the backup keys stay as they are, so no other
   computer rotates them. The new state file remembers the old entry until it is
   off the roster.
-- **Two computers with one entry.** After a copied disk, or a store put back
-  from a copy, two devices hold one device key, and publication stops the one
+- **A database that was replaced.** An undone update puts an earlier `store.db`
+  back, and a damaged one is replaced by an empty one. Then the ledger doesn't
+  know the generations published since. A signature can't show that they are this
+  device's own, because the copy of a disk holds the same key. So
+  `newest-backup.json` in the data directory (`publication/newest_backup.rs`)
+  holds the account, the device and the whole ledger row of the newest published
+  generation, and no secrets. It is written when the cloud confirmed the
+  publication, before the ledger says so. Boot recovery reads it before it
+  reclaims unindexed staging, because the journal of that generation is needed to
+  carry entries forward. If account and device are the enrolled ones and the
+  ledger's newest published number is lower, one transaction retires the waiting
+  generations up to that number and inserts the row as published. If this very
+  generation waits, it stays, and the next publication finds it in the cloud. No
+  comparison with the cloud changes. Everything that clears the ledger on purpose
+  deletes the file first: a backup wipe from any device, a deletion for lack of
+  credit, unenroll, a replaced enrollment and one that is set aside. A purge
+  keeps the ledger and the file. An older program ignores the file.
+- **Two computers with one entry.** After a copied disk, or a data directory put
+  back from a copy, two devices hold one device key, and publication stops the one
   whose head the other has passed (`cloud_equivocation_detected`). No other
   device can tell the two apart, so the stopped one adds itself: the daemon asks
   the person at that computer first (`backup_enable/own_entry.rs`) and says how

@@ -534,6 +534,7 @@ impl EngramState {
         let plan = self.unenroll_candidate(kf, params)?;
         plan.recheck(approved)?;
         let marker = plan.marker();
+        crate::publication::newest_backup::forget(kf)?;
         self.with_session_clear(store, || store.clear_for_unenroll())?;
         // Deleted after the store transaction commits: a crash in between
         // leaves at most orphaned ciphertext that no row refers to, never a

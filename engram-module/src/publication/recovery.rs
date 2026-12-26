@@ -151,6 +151,7 @@ impl EngramState {
             .filter(|_| !receipts.is_empty())
             .map(|reservation| (reservation.bytes, receipts.len() as u64));
         let cursor = store.journal_cursor().map_err(store_error)?;
+        super::newest_backup::remember(store, kf, ks, generation, uploads);
         if let Some(((bytes, objects), journal)) = uploads.zip(journal) {
             store
                 .complete_publication_with_page_db_deaths(

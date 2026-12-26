@@ -84,6 +84,13 @@ fn b_lost_its_keys() -> Household {
 fn remember_something(home: &Home) {
     let store = home.state.store.as_ref().unwrap();
     store.save_backup_join_consent_cursor(3).unwrap();
+    std::fs::write(newest_backup_note(home), b"{}").unwrap();
+}
+
+fn newest_backup_note(home: &Home) -> PathBuf {
+    home.directory
+        .path()
+        .join(crate::publication::newest_backup::FILE)
 }
 
 fn remembers(home: &Home) -> bool {
@@ -144,6 +151,7 @@ fn assert_new_place(home: &Household, old: &keystore::Keystore, before: &Before,
     assert_eq!(now.bmks, home.a.load().bmks, "{what}");
     assert!(!b.file().replacement_pending().unwrap(), "{what}");
     assert!(!remembers(b), "the old identity's records are gone: {what}");
+    assert!(!newest_backup_note(b).exists(), "{what}");
     let aside = b.directory.path().join("keystore.replaced.json");
     before.assert_same_state(&std::fs::read(aside).unwrap(), what);
     assert_eq!(b.state.fell_out(), None, "{what}");

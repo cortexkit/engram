@@ -1,3 +1,4 @@
+pub(crate) mod newest_backup;
 pub(crate) mod outage;
 pub(crate) mod recovery;
 pub(crate) mod retention;
@@ -1273,6 +1274,13 @@ impl EngramState {
                 "cloud_publish_failed".into(),
                 "v3 publish reply omitted uploadedObjects".into(),
             ))?;
+        newest_backup::remember(
+            store,
+            kf,
+            &ks,
+            generation,
+            Some((uploaded_bytes, uploaded_objects)),
+        );
         store
             .complete_publication_with_page_db_deaths(
                 generation.device_seq,

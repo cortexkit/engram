@@ -299,6 +299,7 @@ pub(crate) fn handle(
                 .keep_local_after_backup_wipe(&journal)
                 .map_err(store_error)?;
         } else {
+            crate::publication::newest_backup::forget(kf)?;
             state.with_session_clear(store, || {
                 store.advance_backup_wipe(&journal, None)?;
                 session::device_lease::forget_account(ks.account_id, ks.device_pseudonym);
@@ -608,6 +609,9 @@ fn adopt_signed_wipe(
         "adopted": true,
         "detail": "another device of this account wiped the cloud backup plane; this device cleared its local backup state and will upload locally held sessions again",
     });
+    if let Some(kf) = state.keystore.as_ref().filter(|_| backups) {
+        crate::publication::newest_backup::forget(kf)?;
+    }
     let adopted = state.with_session_clear(store, || {
         let adopted =
             store.adopt_backup_wipe(ks.account_id, &wire, &result.to_string(), backups, &wiped)?;
@@ -684,6 +688,9 @@ fn adopt_credit_wipe(
         .is_some_and(|prior| prior >= at)
     {
         return Ok(false);
+    }
+    if let Some(kf) = state.keystore.as_ref() {
+        crate::publication::newest_backup::forget(kf)?;
     }
     let adopted = state.with_session_clear(store, || {
         let adopted = store.adopt_credit_wipe(ks.account_id, at)?;
@@ -1047,8 +1054,11 @@ mod tests {
         let ks = state.enrollment().unwrap();
         let store = state.store.as_ref().unwrap();
         assert!(store.newest_published_generation().unwrap().is_some());
+        let note = path.join(crate::publication::newest_backup::FILE);
+        std::fs::write(&note, b"{}").unwrap();
         assert!(super::adopt_credit_wipe(&state, store, &ks, 5000).unwrap());
         assert!(store.newest_published_generation().unwrap().is_none());
+        assert!(!note.exists());
         assert!(store.backup_wipe_journal().unwrap().is_none());
         assert_eq!(state.enrollment().unwrap().control_head, ks.control_head);
         assert!(!super::adopt_credit_wipe(&state, store, &ks, 5000).unwrap());

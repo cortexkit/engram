@@ -118,6 +118,7 @@ impl EngramState {
         let _run = RunGuard::acquire_over_upload(self, RunKind::Backup)?;
         guard.keep_earlier_keys(kf).map_err(ceremony_failure)?;
         let setup_scope = crate::backup_enable::setup_scope(kf);
+        crate::publication::newest_backup::forget(kf)?;
         self.with_session_clear(store, || store.clear_for_new_setup(setup_scope))?;
         super::replace::remove_local_copies(kf)?;
         guard

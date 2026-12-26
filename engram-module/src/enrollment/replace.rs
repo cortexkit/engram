@@ -272,6 +272,8 @@ impl EngramState {
                 );
             }
             begun = guard.begin_replacement(kf, ks, || {
+                crate::publication::newest_backup::forget(kf)
+                    .map_err(|(_, detail)| std::io::Error::other(detail))?;
                 store
                     .clear_for_replacement(setup_scope, kf.replaces_shared_identity()?)
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -402,6 +404,7 @@ impl EngramState {
         }
         let setup_scope = crate::backup_enable::setup_scope(kf);
         let shared = kf.replaces_shared_identity().map_err(ceremony_failure)?;
+        crate::publication::newest_backup::forget(kf)?;
         self.with_session_clear(store, || store.clear_for_replacement(setup_scope, shared))?;
         self.replacement
             .records_cleared

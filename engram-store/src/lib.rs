@@ -40,6 +40,7 @@ mod generation_capture;
 pub use generation_capture::{FullBackupSize, GenerationScope, GenerationTrigger};
 mod log_limit;
 pub use log_limit::LogLimit;
+mod newest_backup;
 mod retention;
 mod revoke_journal;
 pub use retention::*;
@@ -1895,10 +1896,12 @@ pub struct SessionRootRow {
 }
 
 /// The mechanism-level chunking policy recorded for a generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ChunkPolicy {
     #[default]
+    #[serde(rename = "cdc")]
     ContentDefined,
+    #[serde(rename = "fixed-256k")]
     Fixed256K,
 }
 
@@ -1973,8 +1976,9 @@ pub struct GenerationClosureAccounting {
     pub new_bytes: Option<u64>,
 }
 
-/// One generation-ledger row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One generation-ledger row. The daemon also keeps the newest uploaded one in a
+/// file beside the database, so a new field needs a default for older files.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GenerationRow {
     pub device_seq: u64,
     pub pub_id: [u8; 16],
@@ -4031,57 +4035,7 @@ impl EngramStore {
                 "retirement cause must not be empty".into(),
             ));
         }
-        self.with_conn_fenced(|conn| {
-            let generation = conn
-                .query_row(
-                    "SELECT pub_id, commit_hash, published FROM generations WHERE device_seq = ?1",
-                    params![sql_u64(device_seq)?],
-                    |row| {
-                        Ok((
-                            fixed_bytes::<16>(
-                                row.get::<_, Vec<u8>>(0)?,
-                                "generation pub_id must be 16 bytes",
-                            )?,
-                            fixed_bytes::<32>(
-                                row.get::<_, Vec<u8>>(1)?,
-                                "generation commit_hash must be 32 bytes",
-                            )?,
-                            row.get::<_, bool>(2)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let Some((pub_id, commit_hash, published)) = generation else {
-                return Ok(());
-            };
-            if published {
-                return Err(store_conflict("published generation cannot be retired"));
-            }
-            clear_publication_rows(conn, device_seq)?;
-            // The tombstone and DELETE share this fenced transaction. Any error
-            // after the insert rolls both back rather than leaving an identity
-            // gap that a cloud readback could misclassify as foreign.
-            conn.execute(
-                "INSERT INTO generation_retirement_tombstones
-                 (device_seq, pub_id, commit_hash, retired_at, cause)
-                 VALUES (?1, ?2, ?3, unixepoch(), ?4)",
-                params![sql_u64(device_seq)?, pub_id, commit_hash, cause],
-            )?;
-
-            conn.execute(
-                "DELETE FROM restore_unit_runs WHERE generation = ?1 AND state = 'completed'",
-                params![sql_u64(device_seq)?],
-            )?;
-            let changed = conn.execute(
-                "DELETE FROM generations WHERE device_seq = ?1",
-                params![sql_u64(device_seq)?],
-            )?;
-            if changed != 1 {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
-            }
-            Ok(())
-        })?;
-        Ok(())
+        self.with_conn_fenced(|conn| newest_backup::retire_generation(conn, device_seq, cause))
     }
 
     // ---- dedup map ----------------------------------------------------

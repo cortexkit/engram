@@ -212,7 +212,7 @@ Backup and Restore keeps its data in one folder by default:
 - macOS and Linux: `~/.local/share/cortexkit/engram`, or `$XDG_DATA_HOME/cortexkit/engram` if you set it
 - Windows: `%LOCALAPPDATA%\cortexkit\engram`
 
-The folder holds the local database (`store.db`), the setup file (`keystore.json`), the `archives` folder for Fonso archive files and the `logs` folder. The setup file must stay readable only by you. If it isn't, Backup and Restore refuses to load it.
+The folder holds the local database (`store.db`), the setup file (`keystore.json`), a note about the newest uploaded backup (`newest-backup.json`), the `archives` folder for Fonso archive files and the `logs` folder. The setup file must stay readable only by you. If it isn't, Backup and Restore refuses to load it.
 
 ### The log
 

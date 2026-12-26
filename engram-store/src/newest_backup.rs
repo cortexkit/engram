@@ -1,0 +1,357 @@
+//! Going on from an uploaded backup that this database doesn't know, because an
+//! earlier copy of the database was put back or an empty one took its place.
+
+use super::{
+    clear_publication_rows, fixed_bytes, get_unsigned, sql_u64, store_conflict, EngramStore,
+    EngramStoreError, GenerationRow, GenerationTrigger, GENERATION_COLUMNS,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+
+/// Remove a waiting backup with everything that depends on it, and keep its
+/// identity as a tombstone. Does nothing if there is no such backup, and
+/// refuses one that was uploaded.
+pub(super) fn retire_generation(
+    conn: &Connection,
+    device_seq: u64,
+    cause: &str,
+) -> rusqlite::Result<()> {
+    let generation = conn
+        .query_row(
+            "SELECT pub_id, commit_hash, published FROM generations WHERE device_seq = ?1",
+            params![sql_u64(device_seq)?],
+            |row| {
+                Ok((
+                    fixed_bytes::<16>(row.get(0)?, "generation pub_id must be 16 bytes")?,
+                    fixed_bytes::<32>(row.get(1)?, "generation commit_hash must be 32 bytes")?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((pub_id, commit_hash, published)) = generation else {
+        return Ok(());
+    };
+    if published {
+        return Err(store_conflict("published generation cannot be retired"));
+    }
+    clear_publication_rows(conn, device_seq)?;
+    // The tombstone and DELETE share the caller's transaction. Any error
+    // after the insert rolls both back rather than leaving an identity
+    // gap that a cloud readback could misclassify as foreign.
+    conn.execute(
+        "INSERT INTO generation_retirement_tombstones
+         (device_seq, pub_id, commit_hash, retired_at, cause)
+         VALUES (?1, ?2, ?3, unixepoch(), ?4)",
+        params![sql_u64(device_seq)?, pub_id, commit_hash, cause],
+    )?;
+    conn.execute(
+        "DELETE FROM restore_unit_runs WHERE generation = ?1 AND state = 'completed'",
+        params![sql_u64(device_seq)?],
+    )?;
+    let changed = conn.execute(
+        "DELETE FROM generations WHERE device_seq = ?1",
+        params![sql_u64(device_seq)?],
+    )?;
+    if changed != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
+fn json<T: serde::Serialize>(value: &Option<T>) -> Result<Option<Vec<u8>>, EngramStoreError> {
+    value
+        .as_ref()
+        .map(serde_json::to_vec)
+        .transpose()
+        .map_err(|error| EngramStoreError::InvalidData(format!("serializing a backup: {error}")))
+}
+
+impl EngramStore {
+    /// Add an uploaded backup that this database doesn't know, so that the next
+    /// one builds on it and gets a number above it. `published_at` is in Unix
+    /// seconds. The caller vouches that the cloud confirmed `row`.
+    ///
+    /// Returns false, changing nothing, if the database knows this backup or a
+    /// newer uploaded one. It also does if this very backup waits here: then only
+    /// the note of its upload is missing, and the next upload asks the cloud and
+    /// writes it. Any other waiting backup up to this number is older than what
+    /// the cloud has, so it can never be uploaded, and it goes.
+    pub fn adopt_published_generation(
+        &self,
+        row: &GenerationRow,
+        trigger: Option<GenerationTrigger>,
+        published_at: u64,
+    ) -> Result<bool, EngramStoreError> {
+        let capture_skips = json(&row.capture_skips)?;
+        let closure_entries = json(&row.generation_closure_entries)?;
+        let entry_new = json(&row.entry_new)?;
+        self.with_conn_fenced(|conn| {
+            let seq = sql_u64(row.device_seq)?;
+            let known: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM generations WHERE (published=1 AND device_seq>=?1)
+                     OR (device_seq=?1 AND pub_id=?2 AND commit_hash=?3))",
+                params![seq, row.pub_id, row.commit_hash],
+                |found| found.get(0),
+            )?;
+            if known {
+                return Ok(false);
+            }
+            let waiting = conn
+                .prepare("SELECT device_seq FROM generations WHERE published=0 AND device_seq<=?1")?
+                .query_map([seq], |found| get_unsigned(found, 0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for device_seq in waiting {
+                retire_generation(conn, device_seq, "older_than_the_uploaded_backup")?;
+            }
+            // The triggers on this table keep the counts for status and history.
+            conn.execute(
+                &format!(
+                    "INSERT INTO generations ({GENERATION_COLUMNS}, published_at, trigger)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,1,?13,?14,?15,?16,?17,?18,?19,?20,?21)"
+                ),
+                params![
+                    seq,
+                    row.pub_id,
+                    row.commit_hash,
+                    row.manifest_object_id,
+                    row.key_epoch,
+                    row.chunk_policy.as_str(),
+                    sql_u64(row.entry_count)?,
+                    sql_u64(row.staged_bytes)?,
+                    row.uploaded_bytes.map(sql_u64).transpose()?,
+                    row.uploaded_objects.map(sql_u64).transpose()?,
+                    capture_skips,
+                    sql_u64(row.created_at)?,
+                    row.generation_closure_objects.map(sql_u64).transpose()?,
+                    closure_entries,
+                    row.reused_objects.map(sql_u64).transpose()?,
+                    row.new_objects.map(sql_u64).transpose()?,
+                    row.new_bytes.map(sql_u64).transpose()?,
+                    entry_new,
+                    row.full_backup,
+                    sql_u64(published_at)?,
+                    trigger.map(GenerationTrigger::as_str),
+                ],
+            )?;
+            // A module whose catalog was rejected counts as repaired once a newer
+            // full backup exists. Nothing here says whether this one was made with
+            // the catalog in order, so an open rejection moves along with it and
+            // the next full backup decides.
+            conn.execute(
+                "UPDATE descriptor_rejection_latch SET rejected_generation=?1
+                  WHERE id=1 AND COALESCE(rejected_generation,0) >=
+                      (SELECT captured_through FROM generation_seq_watermark WHERE id=1)",
+                [seq],
+            )?;
+            conn.execute(
+                "UPDATE generation_seq_watermark
+                    SET reserved_through=MAX(reserved_through,?1),
+                        captured_through=MAX(captured_through,?1)
+                  WHERE id=1",
+                [seq],
+            )?;
+            Ok(true)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        tests::store, ChunkPolicy, GenerationCaptureSkip, GenerationCaptureSkipCause,
+        GenerationClosureAccounting, GenerationEntryNew,
+    };
+    use std::collections::BTreeMap;
+
+    /// Record a backup that waits. All its identities are made of `byte`.
+    fn waiting(store: &EngramStore, byte: u8) -> u64 {
+        let accounting = GenerationClosureAccounting {
+            objects: 7,
+            entry_objects: BTreeMap::from([("mod/tree".into(), 7)]),
+            reused_objects: 3,
+            entry_new: Some(BTreeMap::from([(
+                "mod/tree".into(),
+                GenerationEntryNew {
+                    new_objects: 4,
+                    new_bytes: 400,
+                },
+            )])),
+            new_objects: None,
+            new_bytes: None,
+        };
+        let skip = GenerationCaptureSkip {
+            entry_id: "mod/other".into(),
+            cause: GenerationCaptureSkipCause::FileUnreadable,
+            reason: "locked".into(),
+            repo_limit: None,
+        };
+        store
+            .record_generation_full(
+                store.reserve_generation().unwrap(),
+                [byte; 16],
+                [byte; 32],
+                [byte.wrapping_add(100); 16],
+                2,
+                ChunkPolicy::ContentDefined,
+                5,
+                900,
+                &[skip],
+                Some(&accounting),
+            )
+            .unwrap()
+    }
+
+    /// An uploaded backup with every field filled in, as the computer that made
+    /// it recorded it.
+    fn uploaded(byte: u8, seq: u64) -> GenerationRow {
+        let (dir, other) = store();
+        for earlier in 1..seq {
+            waiting(&other, 200 + earlier as u8);
+        }
+        assert_eq!(waiting(&other, byte), seq);
+        other.complete_publication(seq, 55, 6, 0, [0; 16]).unwrap();
+        let mut row = other.generation(Some(seq)).unwrap().unwrap();
+        row.created_at = 50;
+        drop(other);
+        std::fs::remove_dir_all(dir).unwrap();
+        row
+    }
+
+    /// What the triggers maintain has to equal a count over the table itself.
+    fn counts_are_right(store: &EngramStore) {
+        let (staged, waiting, published): (u64, u64, usize) = store
+            .inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(published=0),0), COALESCE(SUM(published=1),0)
+                     FROM generations",
+                    [],
+                    |row| {
+                        Ok((
+                            get_unsigned(row, 0)?,
+                            get_unsigned(row, 1)?,
+                            get_unsigned(row, 2)?,
+                        ))
+                    },
+                )
+            })
+            .unwrap();
+        let stats = store.generation_stats().unwrap();
+        assert_eq!((stats.staged, stats.staged_unpublished), (staged, waiting));
+        assert_eq!(store.published_history(0).unwrap().sample_count, published);
+    }
+
+    #[test]
+    fn an_uploaded_backup_is_added_and_the_older_waiting_ones_go() {
+        let (dir, store) = store();
+        waiting(&store, 1);
+        store.complete_publication(1, 0, 0, 0, [0; 16]).unwrap();
+        for byte in 2..=4 {
+            waiting(&store, byte);
+        }
+        let row = uploaded(9, 3);
+
+        assert!(store
+            .adopt_published_generation(&row, Some(GenerationTrigger::Manual), 60)
+            .unwrap());
+
+        assert_eq!(
+            store.generation_with_trigger(3).unwrap(),
+            Some((row.clone(), Some(GenerationTrigger::Manual)))
+        );
+        assert_eq!(store.newest_published_generation().unwrap(), Some(row));
+        assert_eq!(
+            store.generation(Some(2)).unwrap(),
+            None,
+            "older than the uploaded one"
+        );
+        assert!(
+            store
+                .generation_retirement_tombstone([3; 32])
+                .unwrap()
+                .is_some(),
+            "the waiting backup that had the same number"
+        );
+        assert!(store.generation(Some(4)).unwrap().is_some(), "newer");
+        counts_are_right(&store);
+        let next = store.reserve_generation().unwrap();
+        assert_eq!(next.device_seq(), 5, "number 4 is taken");
+        assert_eq!(next.parent_commit_hash(), Some([9; 32]));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_database_goes_on_above_the_uploaded_backup() {
+        let (dir, store) = store();
+        let row = uploaded(9, 3);
+        assert!(store
+            .adopt_published_generation(&row, Some(GenerationTrigger::Manual), 60)
+            .unwrap());
+        counts_are_right(&store);
+        let stats = store.generation_stats().unwrap();
+        assert_eq!(stats.last_published, Some(3));
+        assert_eq!(stats.last_publish_unix, Some(60));
+        assert_eq!(store.latest_full_capture_unix().unwrap(), 50);
+        let next = store.reserve_generation().unwrap();
+        assert_eq!(next.device_seq(), 4);
+        assert_eq!(next.parent_commit_hash(), Some([9; 32]));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_backup_that_the_database_knows_changes_nothing() {
+        let (dir, store) = store();
+        for byte in 1..=3 {
+            waiting(&store, byte);
+        }
+        let rows = || {
+            (1..=4)
+                .map(|seq| store.generation(Some(seq)).unwrap())
+                .collect::<Vec<_>>()
+        };
+        // Only the note that this one was uploaded is missing.
+        let before = rows();
+        let own = before[2].clone().unwrap();
+        assert!(!store.adopt_published_generation(&own, None, 60).unwrap());
+        assert_eq!(rows(), before);
+
+        store.complete_publication(3, 1, 1, 0, [0; 16]).unwrap();
+        let before = rows();
+        for row in [uploaded(9, 2), uploaded(9, 3)] {
+            assert!(!store.adopt_published_generation(&row, None, 60).unwrap());
+            assert_eq!(rows(), before);
+        }
+        counts_are_right(&store);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_added_backup_is_no_proof_that_a_rejected_catalog_was_repaired() {
+        let (dir, store) = store();
+        waiting(&store, 1);
+        store.complete_publication(1, 0, 0, 0, [0; 16]).unwrap();
+        store
+            .record_descriptor_rejection(&[("broken".into(), "bad json".into())])
+            .unwrap();
+        let active = || {
+            store
+                .descriptor_rejection_status()
+                .unwrap()
+                .unwrap()
+                .active()
+        };
+        assert!(active());
+        assert!(store
+            .adopt_published_generation(&uploaded(9, 3), None, 60)
+            .unwrap());
+        assert!(active());
+        waiting(&store, 4);
+        assert!(!active(), "the next full backup read the catalog");
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

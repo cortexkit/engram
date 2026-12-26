@@ -110,7 +110,14 @@ fn a_purge_by_this_computer_is_evidence_without_asking() {
     home.b.file().mark_cloud_purged().unwrap();
     assert_page_of_a_gone_account(&home.b, "purged here");
     let asked = requests(&home);
+    let note = home
+        .b
+        .directory
+        .path()
+        .join(crate::publication::newest_backup::FILE);
+    std::fs::write(&note, b"{}").unwrap();
     home.b.state.set_old_setup_aside().unwrap();
+    assert!(!note.exists(), "it named a backup of the old account");
     assert_eq!(requests(&home), asked);
     assert!(home.b.file().load().unwrap().is_none());
 }

@@ -40,6 +40,7 @@ fn inventory(data: &Path) -> Result<Vec<(PathBuf, bool)>, CheckError> {
                         name,
                         KEYSTORE
                             | "device-name.json"
+                            | crate::publication::newest_backup::FILE
                             | engram_core::catalog_placement::DESCRIPTOR_FILENAME
                     )
             })

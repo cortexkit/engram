@@ -115,6 +115,11 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     }
     state.sweep_restore_retention(unix_now_secs()).log();
 
+    // Before the reclaim below, which deletes the staging folder of every backup
+    // that the database doesn't know. The one of the newest uploaded backup holds
+    // the copies that stand in for data that can't be read.
+    state.adopt_newest_backup();
+
     // Every capture holds the run guard this recovery holds, so a
     // generation-shaped directory without a ledger row cannot be an
     // in-flight capture.

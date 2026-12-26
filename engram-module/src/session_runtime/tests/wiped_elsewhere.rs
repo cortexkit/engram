@@ -276,6 +276,13 @@ impl Computers {
     fn back_up(&self) {
         let done = self.state.backup_run_management(&self.params).unwrap();
         assert_eq!(done["published"], true, "{done}");
+        assert!(self.newest_backup_note().exists());
+    }
+
+    /// The note from which the next start would bring a wiped backup back.
+    fn newest_backup_note(&self) -> PathBuf {
+        let data_dir = self.state.keystore.as_ref().unwrap().data_dir();
+        data_dir.join(crate::publication::newest_backup::FILE)
     }
 
     fn close(self) {
@@ -484,6 +491,7 @@ fn a_computer_with_paused_backups_uploads_its_conversations_again_after_a_wipe_r
         .newest_published_generation()
         .unwrap()
         .is_none());
+    assert!(!this.newest_backup_note().exists());
     assert!(this.store().backup_pause(account, 2).unwrap().is_some());
     this.close();
 }
@@ -585,6 +593,7 @@ fn a_wipe_run_here_that_kept_its_records_is_checked_once_real_worker() {
         .newest_published_generation()
         .unwrap()
         .is_some());
+    assert!(this.newest_backup_note().exists(), "it was uploaded later");
     assert_eq!(this.in_cloud(OLD), None);
     assert_eq!(
         this.offsets(OLD),
@@ -616,6 +625,7 @@ fn a_wipe_run_here_that_cleared_its_records_is_not_checked_real_worker() {
         .start_wipe_on(&this.state)
         .expect("this computer just uploaded");
     this.finish_wipe_on(&this.state, deadline);
+    assert!(!this.newest_backup_note().exists());
     assert!(!this.wipe_waiting());
     assert_eq!(this.offsets(OLD), (7, 0), "not uploaded again yet");
     this.tick_until(OLD, 2);
