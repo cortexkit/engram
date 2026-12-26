@@ -125,11 +125,12 @@ pub(crate) struct SessionWriterScheduler {
     /// that time.
     foreign_binds: std::collections::HashMap<[u8; 16], (u64, u64)>,
     binding_repair_after: Option<[u8; 16]>,
-    binding_repair_rescan_at: Option<std::time::Instant>,
+    /// By `session_wait_now_ms`.
+    binding_repair_rescan_at: Option<u64>,
     binding_repair_settled: std::collections::HashSet<([u8; 16], [u8; 16])>,
     /// When to look again at another computer's wipe that couldn't be dealt
-    /// with yet.
-    wipe_recheck_at: Option<std::time::Instant>,
+    /// with yet, by `session_wait_now_ms`.
+    wipe_recheck_at: Option<u64>,
     released_containers: super::container_removal::ReleasedContainers,
     #[cfg(test)]
     pub(crate) before_verification: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -140,7 +141,7 @@ pub(crate) struct SessionWriterScheduler {
 struct BindingRepairBatch {
     pending: Vec<engram_store::hub_cuts::HandedOffBindingCandidate>,
     after: Option<[u8; 16]>,
-    rescan_at: Option<std::time::Instant>,
+    rescan_at: Option<u64>,
 }
 
 impl BindingRepairBatch {
@@ -271,7 +272,7 @@ impl SessionWriterScheduler {
     pub(crate) fn age_binding_repair_rescan(&mut self, elapsed: std::time::Duration) {
         self.binding_repair_rescan_at = self
             .binding_repair_rescan_at
-            .and_then(|due| due.checked_sub(elapsed));
+            .map(|due| due.saturating_sub(elapsed.as_millis() as u64));
     }
 
     #[cfg(test)]
@@ -286,8 +287,8 @@ impl SessionWriterScheduler {
         // A handoff latch can outlive its cloud binding. Scan a bounded batch
         // and advance past settled latches without obtaining a Worker token.
         const BATCH: u32 = 4;
-        const RESCAN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-        let now = std::time::Instant::now();
+        const RESCAN_MS: u64 = 5 * 60 * 1_000;
+        let now = session_wait_now_ms();
         if self.binding_repair_rescan_at.is_some_and(|due| now < due) {
             return None;
         }
@@ -295,7 +296,7 @@ impl SessionWriterScheduler {
             .handed_off_binding_candidates(self.binding_repair_after, BATCH)
             .ok()?;
         let (after, rescan_at) = if pending.len() < BATCH as usize {
-            (None, Some(now + RESCAN))
+            (None, Some(now.saturating_add(RESCAN_MS)))
         } else {
             (pending.last().map(|candidate| candidate.session_ref), None)
         };
@@ -2222,7 +2223,7 @@ impl EngramState {
             if self
                 .backup_usage_cache
                 .credit
-                .waiting(ks.account_id, std::time::Instant::now())
+                .waiting(ks.account_id, session_wait_now_ms())
             {
                 continue;
             }
@@ -2256,7 +2257,7 @@ impl EngramState {
     ) -> bool {
         if scheduler
             .wipe_recheck_at
-            .is_some_and(|at| std::time::Instant::now() < at)
+            .is_some_and(|at| session_wait_now_ms() < at)
         {
             return false;
         }
@@ -2279,7 +2280,8 @@ impl EngramState {
         // The attempt asks the cloud about each conversation and can take longer
         // than the pause, which would be over before it began if it counted from
         // the start of the attempt.
-        scheduler.wipe_recheck_at = wait.map(|wait| std::time::Instant::now() + wait);
+        scheduler.wipe_recheck_at =
+            wait.map(|wait| session_wait_now_ms().saturating_add(wait.as_millis() as u64));
         wait.is_none()
     }
 
@@ -2506,11 +2508,45 @@ mod tests {
         let store = state.store.as_ref().unwrap();
         let ks = state.enrollment().unwrap();
         let mut scheduler = SessionWriterScheduler::default();
-        let began = std::time::Instant::now();
+        let began = session_wait_now_ms();
         assert!(!state.adopt_pending_wipe(&target, &mut scheduler, store, ks));
         server.join().unwrap();
         let again = scheduler.wipe_recheck_at.expect("the look failed");
-        assert!(again >= began + SLOW + crate::backup_wipe::WIPE_RECHECK);
+        let pause = SLOW + crate::backup_wipe::WIPE_RECHECK;
+        assert!(again >= began + pause.as_millis() as u64);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// The first one holds back every conversation for up to an hour. The other one
+    /// holds back the cleanup after a move.
+    #[test]
+    fn the_waits_for_a_wipe_and_for_moved_conversations_also_end_during_sleep() {
+        let _kdf = crate::test_support::kdf();
+        let (path, state) = crate::test_support::ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        // No token in any of the answers, so every look fails.
+        let (url, requests) = crate::test_support::health_double(vec![(200, "{}".into()); 8]);
+        let target = cloud::CloudTarget::new(url, String::new(), None);
+        let store = state.store.as_ref().unwrap();
+        let mut scheduler = SessionWriterScheduler::default();
+        let mut look = || {
+            let ks = state.enrollment().unwrap();
+            assert!(!state.adopt_pending_wipe(&target, &mut scheduler, store, ks));
+            assert!(scheduler.pending_binding_repairs(store).is_none());
+            (
+                requests.load(std::sync::atomic::Ordering::SeqCst),
+                scheduler.binding_repair_rescan_at.expect("nothing moved"),
+            )
+        };
+        let (asked, rescan_at) = look();
+        assert!(asked > 0);
+        assert_eq!(look(), (asked, rescan_at), "both waits have begun");
+        WALL_CLOCK_AHEAD_MS.set(60 * 60 * 1_000);
+        let after_waking = look();
+        WALL_CLOCK_AHEAD_MS.set(0);
+        assert!(after_waking.0 > asked);
+        assert!(after_waking.1 > rescan_at);
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }

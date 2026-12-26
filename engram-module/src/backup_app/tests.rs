@@ -291,7 +291,6 @@ fn credit_date() -> u64 {
 
 #[test]
 fn credit_pause_health_stays_ok_and_one_retry_serves_both_upload_lanes() {
-    use std::time::{Duration, Instant};
     let _kdf = kdf();
     let (path, state, account) = overview_fixture(Some(NOW - 60 * DAY));
     state.settings.test_cloud_url("http://unused");
@@ -301,7 +300,7 @@ fn credit_pause_health_stays_ok_and_one_retry_serves_both_upload_lanes() {
         .to_string();
     let detail = credit::Exhausted::parse(402, &wire).unwrap();
     let retry = &state.backup_usage_cache.credit;
-    let start = Instant::now();
+    let start = crate::session_wait_now_ms();
     retry.refused(account, start, detail);
     state.health_cache.write().unwrap().capture_halted = true;
 
@@ -316,28 +315,16 @@ fn credit_pause_health_stays_ok_and_one_retry_serves_both_upload_lanes() {
     assert_eq!(overview["credit"]["deleteAfterMs"], at);
     assert!(overview.get("nextBackupAt").is_none());
 
-    assert!(retry.waiting(account, start + Duration::from_secs(299)));
-    assert_eq!(
-        retry.admit(account, start + Duration::from_secs(299)),
-        Err(detail)
-    );
-    assert_eq!(
-        retry.admit(account, start + Duration::from_secs(300)),
-        Ok(())
-    );
-    assert_eq!(
-        retry.admit(account, start + Duration::from_secs(300)),
-        Err(detail)
-    );
-    assert_eq!(
-        retry.admit([0xff; 16], start + Duration::from_secs(300)),
-        Ok(())
-    );
+    assert!(retry.waiting(account, start + 299_000));
+    assert_eq!(retry.admit(account, start + 299_000), Err(detail));
+    assert_eq!(retry.admit(account, start + 300_000), Ok(()));
+    assert_eq!(retry.admit(account, start + 300_000), Err(detail));
+    assert_eq!(retry.admit([0xff; 16], start + 300_000), Ok(()));
     retry.observe(
         account,
         &json!({"credit":{"mode":"prepaid","state":"ok","sinceMs":null,"deleteAfterMs":null}}),
     );
-    assert!(!retry.waiting(account, start + Duration::from_secs(301)));
+    assert!(!retry.waiting(account, start + 301_000));
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -396,7 +383,7 @@ fn credit_never_funded_is_not_described_as_running_out() {
     state
         .backup_usage_cache
         .credit
-        .refused(account, std::time::Instant::now(), detail);
+        .refused(account, crate::session_wait_now_ms(), detail);
     assert_eq!(state.health_report().1, sentence);
     assert_eq!(read_overview(&state)["sentence"], sentence);
 
