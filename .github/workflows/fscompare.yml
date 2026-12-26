@@ -23,13 +23,18 @@ jobs:
           cargo test --locked -p engram-core --features test-support --lib --no-run
           if ($LASTEXITCODE) { exit 1 }
           $failed = 0
-          foreach ($parent in @('C:\','D:\',"$env:LOCALAPPDATA\Temp",$env:RUNNER_TEMP)) {
+          foreach ($parent in @('C:\',"$env:LOCALAPPDATA\Temp")) {
             $scratch = Join-Path $parent ('eg-' + [guid]::NewGuid().ToString('N').Substring(0,12))
             New-Item -ItemType Directory -Path $scratch | Out-Null
             $env:TEMP = $env:TMP = $scratch
             Write-Host "Testing $scratch"
-            foreach ($threads in @(1,4)) {
-              cargo test --locked -p engram-core --features test-support --lib -- deny_parent_inherited_delete --nocapture --test-threads=$threads
+            foreach ($shell in @('native','bash','native')) {
+              Write-Host "Shell: $shell"
+              if ($shell -eq 'native') {
+                cargo test --locked -p engram-core --features test-support --lib -- permission_failure --nocapture
+              } else {
+                & 'C:\Program Files\Git\bin\bash.exe' -e -c 'export TMPDIR="$(cygpath -u "$TEMP")"; cargo test --locked -p engram-core --features test-support --lib -- permission_failure --nocapture'
+              }
               if ($LASTEXITCODE) { $failed++ }
             }
           }

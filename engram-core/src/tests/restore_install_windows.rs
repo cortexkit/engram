@@ -622,6 +622,7 @@ fn deny_delete_is_permission_failure_not_target_in_use() {
     assert!(user.status.success());
     let user = String::from_utf8(user.stdout).unwrap();
     deny_delete(&denied, false);
+    println!("Explicit denial at {}", denied.display());
     assert_eq!(fs::read(&denied).unwrap(), b"original");
     let (denied_path, denied_error) = crate::restore_windows::probe(&live, false).unwrap_err();
     assert_eq!(denied_path, denied);
