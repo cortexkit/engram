@@ -136,7 +136,8 @@ impl UsageCache {
 
     pub(super) fn begin_watch_refresh(&self, account: [u8; 16], now: u64) -> bool {
         let mut state = self.state.lock().unwrap();
-        let recent = |at: u64| now.saturating_sub(at) < STATE_FRESH_MS;
+        // A time from the future is from before the clock was put back.
+        let recent = |at: u64| now.checked_sub(at).is_some_and(|age| age < STATE_FRESH_MS);
         if state
             .reading
             .is_some_and(|cached| cached.account == account && recent(cached.reading.read_at_ms))

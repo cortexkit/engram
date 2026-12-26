@@ -256,7 +256,15 @@ fn a_new_usage_reading_counts_after_the_clock_was_put_back() {
     // An answer that arrives late doesn't replace a newer one.
     assert_eq!(observe(NOW + HOUR, NOW - HOUR, 200), 100);
     // It is a day before `NOW` again, so the fixture's reading can't be newer.
+    // The watch of an open page asks for a new one, and only once.
+    let asks = |now| state.backup_usage_cache.begin_watch_refresh(account, now);
+    assert!(!asks(NOW));
+    assert!(asks(NOW - DAY));
+    assert!(!asks(NOW - DAY));
     assert_eq!(observe(NOW - DAY, NOW - DAY, 300), 300);
+    // The clock is put back again: now the watch's last question is from the
+    // future, too.
+    assert!(asks(NOW - 2 * DAY));
     drop(observer);
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
