@@ -360,13 +360,15 @@ fn a_backup_from_a_copy_of_this_disk_still_stops_this_computer() {
     computer.stop();
     let other_home = ceremony_test_dir();
     let other_data = other_home.join("engram");
-    std::fs::create_dir_all(&other_data).unwrap();
+    engram_core::private_fs::create_dir(&other_data).unwrap();
+    let original_data = computer.data_dir();
     for name in ["keystore.json", FILE] {
-        std::fs::copy(computer.data_dir().join(name), other_data.join(name)).unwrap();
+        copy_private_fixture_file(&original_data.join(name), &other_data.join(name));
     }
-    for (name, bytes) in computer.database() {
-        std::fs::write(other_data.join(name), bytes).unwrap();
-    }
+    snapshot_sqlite_db(
+        &original_data.join("store.db"),
+        &other_data.join("store.db"),
+    );
     let (_, mut other) = ceremony_test_state_at(other_data.clone());
     other.keystore = Some(keystore::KeystoreFile::with_vault(
         &other_data,
@@ -392,8 +394,7 @@ fn a_backup_from_a_copy_of_this_disk_still_stops_this_computer() {
         computer.store().newest_published_generation().unwrap(),
         Some(own)
     );
-    drop(other);
-    std::fs::remove_dir_all(other_home).unwrap();
+    close_state_and_remove_dir(other, &other_home);
 }
 
 /// The note is written before the database says the same. After a crash in

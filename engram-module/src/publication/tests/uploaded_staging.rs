@@ -131,13 +131,12 @@ impl Fixture {
     /// same entry in the account and the same next backup number.
     fn copied_computer(&self) -> EngramState {
         let home = self.path.join("copied-computer");
-        std::fs::create_dir_all(&home).unwrap();
-        for file in ["keystore.json", "store.db", "store.db-wal"] {
-            let from = self.path.join(file);
-            if from.exists() {
-                std::fs::copy(from, home.join(file)).unwrap();
-            }
-        }
+        engram_core::private_fs::create_dir(&home).unwrap();
+        copy_private_fixture_file(
+            &self.path.join("keystore.json"),
+            &home.join("keystore.json"),
+        );
+        snapshot_sqlite_db(&self.path.join("store.db"), &home.join("store.db"));
         for dir in std::fs::read_dir(self.path.join("staging")).unwrap() {
             let dir = dir.unwrap();
             if dir.file_type().unwrap().is_dir() {

@@ -868,6 +868,8 @@ async fn a_computer_that_waits_makes_no_request_and_notices_the_end() {
         }
         assert_eq!(requests.load(Ordering::SeqCst), 0);
         drop(state);
+        // A timed-out look can leave a blocking task holding the store.
+        wait_for_store_closed(&path);
         std::fs::remove_dir_all(path).unwrap();
     }
 }

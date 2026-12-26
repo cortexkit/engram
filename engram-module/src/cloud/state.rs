@@ -203,7 +203,7 @@ mod tests {
         SESSION_TEST_NOW_MS.set(None);
         assert!(waiting.is_err());
         assert!(after_waking.is_ok(), "{after_waking:?}");
-        drop(state);
-        std::fs::remove_dir_all(path).unwrap();
+        drop(target);
+        crate::test_support::close_state_and_remove_dir(state, &path);
     }
 }

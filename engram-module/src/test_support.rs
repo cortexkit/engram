@@ -2578,6 +2578,43 @@ pub(crate) fn close_state_and_remove_dir(
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// Copy fixture data into a new owner-only file rather than inheriting permissions.
+pub(crate) fn copy_private_fixture_file(source: &std::path::Path, dest: &std::path::Path) {
+    let mut source = std::fs::File::open(source).unwrap();
+    let mut dest = engram_core::private_fs::open_options()
+        .create_new(true)
+        .open(dest)
+        .unwrap();
+    std::io::copy(&mut source, &mut dest).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn fixture_file_copy_creates_a_private_destination() {
+    let root = cortexkit_test_support::ScratchDir::new("engram-private-fixture-copy");
+    let source = root.path().join("source");
+    let dest = root.path().join("copy");
+    std::fs::write(&source, b"fixture data").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(windows)]
+    cortexkit_lease::test_support::grant_everyone(root.path());
+
+    copy_private_fixture_file(&source, &dest);
+
+    assert_eq!(std::fs::read(&dest).unwrap(), b"fixture data");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(dest.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+    #[cfg(windows)]
+    engram_core::private_fs::verify_private(&dest).unwrap();
+}
+
 /// Writes a consistent SQLite snapshot of `source` into a new file at `dest`,
 /// replacing any previous file there, and closes it before returning.
 ///
