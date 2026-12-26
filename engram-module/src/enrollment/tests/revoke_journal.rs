@@ -41,6 +41,34 @@ fn unrelated(chain: &[ControlRecord], signer: &SigningKey) -> ControlRecord {
     )
 }
 
+/// Taking the store's writer lease proves every SQLite connection to `store.db`
+/// is closed, because `SqliteStore` releases that lease after its connections.
+/// Windows refuses to delete a database that is still open; fail loudly instead
+/// of retrying deletion if a handle is actually leaked.
+fn wait_for_store_closed(store_dir: &std::path::Path) {
+    let descriptor = crate::test_support::ceremony_test_storage_descriptor(store_dir);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        match cortexkit_store::acquire_store_lease(&descriptor) {
+            Ok(lease) => {
+                drop(lease);
+                return;
+            }
+            Err(cortexkit_store::StoreError::Lease(cortexkit_store::LeaseError::Held {
+                ..
+            })) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "store lease at {} is still held after dropping state",
+                    store_dir.display()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => panic!("store lease at {} failed: {error:?}", store_dir.display()),
+        }
+    }
+}
+
 impl Fixture {
     fn new(length: usize) -> Self {
         let (path, state) = ceremony_test_state();
@@ -110,6 +138,7 @@ impl Fixture {
         // Reopen the same store and vault without retaining the first
         // daemon instance's operation state.
         drop(self.state.store.take());
+        wait_for_store_closed(&self.path);
         let (_, next) = ceremony_test_state_at(self.path.clone());
         self.state = next;
         self.state.reconcile_ceremony_vault().unwrap();
@@ -117,6 +146,7 @@ impl Fixture {
 
     fn finish(self) {
         drop(self.state);
+        wait_for_store_closed(&self.path);
         std::fs::remove_dir_all(self.path).unwrap();
     }
 
@@ -267,6 +297,8 @@ fn legacy_state_moved_account_can_publish_name_with_a_stale_flag() {
             .map(String::as_str),
         Some("Moved computer")
     );
+    // `target` carries store handles for sync cleanup and usage reports.
+    drop(target);
     f.finish();
 }
 
@@ -880,6 +912,7 @@ fn competing_device_rotation_supersedes_the_losers_journal() {
     let roster = control::verify_chain(&cloud.chain).unwrap();
     assert!(!roster.devices.contains_key(&winner_pubkey));
     drop(cloud);
+    drop(target);
     drop(winner);
     std::fs::remove_dir_all(winner_path).unwrap();
     f.finish();
