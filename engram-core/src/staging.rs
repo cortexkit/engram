@@ -1819,10 +1819,10 @@ impl Staging<'_> {
     }
 
     /// Validate every derived item path before opening any source file, then stage
-    /// only that validated set. If one item path collides with another, fail the
-    /// entire capture instead of skipping the entry: portable captures must contain
-    /// only data that can be restored, and publishing a partial generation would
-    /// conceal the error.
+    /// only that validated set. If one item path collides with another, the whole
+    /// entry is refused, because a computer that ignores case couldn't restore both.
+    /// That is a fault of the source: a backup of everything sets the entry aside
+    /// and keeps its last copy (`staging_faults.rs`).
     ///
     /// Files of 1 byte to `PACK_MEMBER_MAX` are packed (`FILETREE_PACKING.md`);
     /// larger files keep content-defined chunking and empty files have no data
