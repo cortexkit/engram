@@ -138,6 +138,11 @@ fn expiry_is_confirmed(
     first_seen.is_some_and(|seen| now_unix.saturating_sub(seen) >= EXPIRED_COPY_SECOND_LOOK_SECS)
 }
 
+fn folder_observed_missing(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        && path.parent().is_some_and(|parent| parent.is_dir())
+}
+
 impl EngramState {
     /// Remove restore scratch trees that cannot contain parked live data.
     /// Rows whose only state is Prepared mean installation never began. A missing journal is
@@ -898,13 +903,18 @@ impl EngramState {
                     }
                 }
             }
-            let nothing_on_disk = [&restore_root, &backup_root].into_iter().all(|root| {
-                matches!(
-                    std::fs::symlink_metadata(root.join(&name)),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                )
+            // The local roots are optional. If the data directory is present,
+            // a missing root also proves that its per-run folder is gone.
+            let local_gone = [&restore_root, &backup_root].into_iter().all(|root| {
+                folder_observed_missing(&root.join(&name)) || folder_observed_missing(root)
             });
-            let nothing_on_disk = nothing_on_disk && work_dirs.iter().all(|work| matches!(std::fs::symlink_metadata(work), Err(error) if error.kind() == std::io::ErrorKind::NotFound));
+            // A missing target parent may be on an unplugged drive. Keep the
+            // journal so it still points to the originals when the drive returns.
+            let nothing_on_disk = local_gone
+                && work_dirs
+                    .iter()
+                    .filter(|work| *work != &legacy)
+                    .all(|work| folder_observed_missing(work));
             if nothing_on_disk && store.delete_restore_run(summary.restore_id).is_ok() {
                 sweep.pruned_runs.push(summary.restore_id);
             }

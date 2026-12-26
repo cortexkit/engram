@@ -52,7 +52,7 @@ mod ceremony_scrub;
 mod shared_connection;
 use shared_connection::SharedConnection;
 mod compaction;
-mod container_removal;
+pub mod container_removal;
 mod restored_authors;
 pub use compaction::{Compaction, PageUsage};
 pub use container_removal::PendingContainerRemoval;
