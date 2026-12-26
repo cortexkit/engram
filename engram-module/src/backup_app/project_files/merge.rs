@@ -582,7 +582,8 @@ fn after_rename() -> Result<(), Error> {
 /// A copied computer shares its machine id with the original. Two listed
 /// computers are never one, so a listed id is never an earlier one. If another
 /// listed computer has this machine id, too, nothing tells which of the two had
-/// the old id, and neither of them is taken for it.
+/// the old id, and neither of them is taken for it. That stays so when one of the
+/// two leaves the list; see [`shared_machines`].
 fn earlier_ids(
     record: &ProjectFileSource,
     listed: &Listed,
@@ -603,6 +604,17 @@ fn earlier_ids(
             **id != record.computer && *other == machine && !listed.contains_key(*id)
         })
         .map(|(id, _)| *id)
+        .collect()
+}
+
+/// The machine ids that two listed computers have.
+fn shared_machines(listed: &Listed) -> BTreeSet<&str> {
+    let mut seen = BTreeSet::new();
+    listed
+        .values()
+        .flatten()
+        .map(String::as_str)
+        .filter(|machine| !seen.insert(*machine))
         .collect()
 }
 
@@ -655,10 +667,26 @@ pub(super) fn run(
     let mut baselines = store
         .project_file_baselines(&record.target_root)
         .map_err(crate::store_error)?;
+    let shared = shared_machines(listed);
+    if bring && !shared.is_empty() {
+        store
+            .note_shared_project_machines(record, &shared)
+            .map_err(crate::store_error)?;
+    }
     let machines = store
         .project_file_machines(&record.target_root)
         .map_err(crate::store_error)?;
-    let earlier_ids = earlier_ids(record, listed, &machines);
+    let was_shared = match &record.machine {
+        Some(machine) => store
+            .project_machine_was_shared(machine)
+            .map_err(crate::store_error)?,
+        None => false,
+    };
+    let earlier_ids = if was_shared {
+        BTreeSet::new()
+    } else {
+        earlier_ids(record, listed, &machines)
+    };
     // The store still has these files under an earlier id. The conflict copies
     // move, too: the computer may go on replacing the ones it left itself, also
     // beside a file that another computer brought.
@@ -1033,7 +1061,11 @@ mod tests {
             let listed = self.listed.borrow();
             let listed: Listed = listed
                 .iter()
-                .map(|id| (*id, others.get(id).copied().map(String::from)))
+                .map(|id| {
+                    let own = self.machine.get().filter(|_| *id == record.computer);
+                    let machine = others.get(id).copied().or(own);
+                    (*id, machine.map(String::from))
+                })
                 .collect();
             run(
                 &root,
@@ -1555,6 +1587,43 @@ mod tests {
         assert_eq!(report["updatedCount"], 0, "{report}");
         assert_eq!(f.get("plan"), "v1");
         assert_eq!(f.get("plan.from-Copy"), "older");
+    }
+
+    /// The original leaves the account. Its files here can be newer than those of its
+    /// copy, which now is the only listed computer with this machine id.
+    #[test]
+    fn project_files_of_a_copied_computer_stay_apart_after_the_other_one_left() {
+        let with_the_original = |f: &Fixture| {
+            f.bring(&[("plan", "v1")]);
+        };
+        // The disk is copied after that bring, and then a third computer brings files.
+        let with_a_third_computer = |f: &Fixture| {
+            f.listed.borrow_mut().remove(&[5; 16]);
+            f.bring(&[("plan", "v1")]);
+            f.listed.borrow_mut().insert([5; 16]);
+            f.from.set((4, "Desktop"));
+            f.machine.set(Some("two"));
+            f.bring(&[("other", "x")]);
+        };
+        let ways: [&dyn Fn(&Fixture); 2] = [&with_the_original, &with_a_third_computer];
+        for bring_while_both_are_listed in ways {
+            let f = Fixture::new();
+            f.machine.set(Some("one"));
+            *f.listed.borrow_mut() = [[3; 16], [4; 16], [5; 16]].into();
+            *f.others.borrow_mut() = [([3; 16], "one"), ([5; 16], "one")].into();
+            bring_while_both_are_listed(&f);
+
+            f.from.set((5, "Copy"));
+            f.machine.set(Some("one"));
+            f.listed.borrow_mut().remove(&[3; 16]);
+            let files = [("plan", "older")];
+            let preview = f.merge(&files, false, None, json!({})).unwrap();
+            for report in [preview, f.bring(&files)] {
+                assert_eq!(report["updatedCount"], 0, "{report}");
+                assert_eq!(report["conflicts"][0]["copy"], "plan.from-Copy");
+            }
+            assert_eq!(f.get("plan"), "v1");
+        }
     }
 
     /// The program that recorded this copy didn't note its computer.

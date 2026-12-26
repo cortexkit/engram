@@ -7,7 +7,7 @@ use rusqlite::{
     Connection,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// These rows describe files in the local folders, which neither unenroll nor
 /// a backup wipe removes. Dropping the baseline would reinterpret a local
@@ -85,6 +85,11 @@ pub(super) const MACHINE_MIGRATION: Migration = Migration {
 /// wipe without noting any and leaves an older value alone. So this holds the act
 /// itself, which then isn't the recorded one.
 ///
+/// `shared_machine` is a machine id that two computers on the account had at the
+/// same time, as after copying a disk; see
+/// `EngramStore::note_shared_project_machines`. The program before this column can
+/// give a row another machine id. So this holds the id itself, too.
+///
 /// These are columns, not tables, because the program before them names the
 /// columns it writes, but refuses to delete the backups of a store that has a
 /// table it doesn't know.
@@ -94,6 +99,7 @@ pub(super) const KEPT_FILES_MIGRATION: Migration = Migration {
         ALTER TABLE project_file_baselines ADD COLUMN copy_sources TEXT;
         ALTER TABLE restore_journal ADD COLUMN expiry_seen_at INTEGER;
         ALTER TABLE backup_wipe_journal ADD COLUMN credit_noted_act BLOB;
+        ALTER TABLE project_file_machines ADD COLUMN shared_machine TEXT;
     ",
 };
 
@@ -173,6 +179,41 @@ impl EngramStore {
         })
     }
 
+    /// Remember that each of these machine ids belongs to two computers now. Only
+    /// those that brought files into a folder here matter: nobody can say later
+    /// which of the two had an id that is off the account's list by then. `source`
+    /// is about to bring files, so it counts already.
+    pub fn note_shared_project_machines(
+        &self,
+        source: &ProjectFileSource,
+        machines: &BTreeSet<&str>,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if let Some(machine) = &source.machine {
+                note_machine(conn, source, machine)?;
+            }
+            for machine in machines {
+                conn.execute(
+                    "UPDATE project_file_machines SET shared_machine=machine
+                     WHERE machine=?1 AND shared_machine IS NOT ?1",
+                    [machine],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether two computers had this machine id during a bring, into any folder.
+    pub fn project_machine_was_shared(&self, machine: &str) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_file_machines WHERE shared_machine=?)",
+                [machine],
+                |row| row.get(0),
+            )
+        })
+    }
+
     /// Record a file after a bring from `source`. If its baseline came from
     /// another computer, this bring only added a conflict copy, and the
     /// baseline keeps naming that computer. Otherwise the next bring from
@@ -200,12 +241,7 @@ impl EngramStore {
             // Also for a computer that only leaves a copy, so that it can find
             // the copy again under a new id.
             if let Some(machine) = &source.machine {
-                conn.execute(
-                    "INSERT INTO project_file_machines(target_root,computer,machine)
-                     VALUES(?1,?2,?3)
-                     ON CONFLICT(target_root,computer) DO UPDATE SET machine=excluded.machine",
-                    params![source.target_root, source.computer, machine],
-                )?;
+                note_machine(conn, source, machine)?;
             }
             if file
                 .computer
@@ -301,6 +337,19 @@ impl EngramStore {
             Ok(ProjectFileEvents { head, gap: is_ahead || after.saturating_add(1) < oldest, rows })
         })
     }
+}
+
+fn note_machine(
+    conn: &Connection,
+    source: &ProjectFileSource,
+    machine: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO project_file_machines(target_root,computer,machine)
+         VALUES(?1,?2,?3)
+         ON CONFLICT(target_root,computer) DO UPDATE SET machine=excluded.machine",
+        params![source.target_root, source.computer, machine],
+    )
 }
 
 /// The computer a conflict copy came from, and the copy's digest.
@@ -453,6 +502,50 @@ mod tests {
                 .rows[0]["seq"],
             1002
         );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// One of two computers with the same machine id can leave the account or get
+    /// another machine id. What was seen before stays true.
+    #[test]
+    fn a_machine_id_of_two_computers_is_remembered() {
+        let dir = crate::tests::store_dir();
+        let store = EngramStore::open(&crate::tests::descriptor_at(&dir)).unwrap();
+        let mut source = ProjectFileSource {
+            target_root: "/project".into(),
+            project_id: "project".into(),
+            computer: [3; 16],
+            machine: Some("one".into()),
+            name: None,
+            path: "/other".into(),
+            generation: 1,
+            brought_at_ms: 1,
+            outcome: json!({}),
+        };
+        let file = FileBaseline {
+            digest: Some([9; 32]),
+            computer: Some(source.computer),
+            ..FileBaseline::default()
+        };
+        let was_shared = |machine| store.project_machine_was_shared(machine).unwrap();
+        store.record_project_file(&source, "x", &file).unwrap();
+        assert!(!was_shared("one"));
+
+        // Another computer brings files, into another folder. Its own machine id
+        // belongs to nobody else, and nothing is known about "three" here.
+        source.target_root = "/elsewhere".into();
+        source.computer = [4; 16];
+        source.machine = Some("two".into());
+        store
+            .note_shared_project_machines(&source, &["one", "three"].into())
+            .unwrap();
+        assert!(was_shared("one") && !was_shared("two") && !was_shared("three"));
+
+        source.target_root = "/project".into();
+        source.computer = [3; 16];
+        store.record_project_file(&source, "x", &file).unwrap();
+        assert!(was_shared("one") && !was_shared("two"));
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

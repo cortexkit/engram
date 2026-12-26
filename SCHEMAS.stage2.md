@@ -1394,7 +1394,9 @@ with the same name, or from one that wasn't recorded, stays, and the new one
 gets the next free name. A computer that got back into the backup with a new id
 counts as the same one, by its machine id. It doesn't if another computer on the
 account has that machine id, too, as after copying a disk: then either of them
-can have had the old id. If a crash completed a copy's rename but not its
+can have had the old id. This computer remembers that for the time after one of the
+two left the account, but it only notices it if files are brought here, from any
+computer, while both are on the account. If a crash completed a copy's rename but not its
 record, the next bring leaves that copy alone and may add another at the next
 suffix. Source removals never delete local files. If a preview or a bring stops
 at a file, the message starts with that file's relative path. Files before it
