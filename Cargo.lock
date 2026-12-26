@@ -984,7 +984,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "engram-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "base64",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "engram-module"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -1072,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "engram-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cortexkit-store",
  "cortexkit-store-types",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "engram-worker"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "engram-worker-harness"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "ed25519-dalek",
