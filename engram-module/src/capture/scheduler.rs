@@ -1,3 +1,4 @@
+use super::run::RunContext;
 use crate::*;
 
 /// The last capture-failure gate verdict computed by the scheduler.
@@ -660,13 +661,14 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     let (upload, sign_in_outage) = minted;
     if !upload {
         params["stageOnly"] = json!(true);
-        params[crate::publication::outage::SIGN_IN_OUTAGE] = json!(sign_in_outage);
     }
-    let run_state = Arc::clone(&state);
     // The scheduler decided this on its own cadence with nobody asking,
     // and it is the only caller the capture ceiling governs.
+    let mut run = RunContext::new(engram_store::CaptureCaller::Scheduler);
+    run.sign_in_unanswered = sign_in_outage;
+    let run_state = Arc::clone(&state);
     let outcome = backup_thread::spawn(move || {
-        run_state.backup_run(&params, engram_store::CaptureCaller::Scheduler, environment)
+        run_state.backup_run_selected(&params, run, environment, None)
     })
     .await;
     match outcome {

@@ -1,12 +1,9 @@
 //! Telling an upload that failed only because the cloud gave no verdict from one
 //! that somebody has to deal with, for the count of failed backups.
 
+use crate::capture::run::RunContext;
 use crate::*;
 use std::sync::atomic::Ordering::Relaxed;
-
-/// A scheduled backup that stays on this computer because the sign-in for its
-/// upload got no verdict. The scheduler sets it in the parameters of the run.
-pub(crate) const SIGN_IN_OUTAGE: &str = "signInOutage";
 
 impl EngramState {
     /// The reason of a failed step of an upload. Remembers whether it was an outage.
@@ -41,7 +38,7 @@ impl EngramState {
     /// every five minutes.
     pub(crate) fn outcome_for_the_count(
         &self,
-        params: &serde_json::Value,
+        run: &RunContext,
         result: &Result<serde_json::Value, (String, String)>,
     ) -> Option<(String, String)> {
         const INTERRUPTED: &str = engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE;
@@ -50,7 +47,7 @@ impl EngramState {
                 Some((INTERRUPTED.into(), format!("[{code}] {detail}")))
             }
             Err(failure) => Some(failure.clone()),
-            Ok(_) if params[SIGN_IN_OUTAGE] == true => Some((
+            Ok(_) if run.sign_in_unanswered => Some((
                 INTERRUPTED.into(),
                 "the cloud gave no answer to the sign-in; the backup waits here for its upload"
                     .into(),

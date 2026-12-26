@@ -169,6 +169,36 @@ fn after_offline_runs_the_next_backup_comes_at_its_usual_time() {
     );
 }
 
+/// Only the scheduler knows that a sign-in got no answer. A request that says so
+/// is a backup like any other, and its success clears the count of failures.
+#[test]
+fn a_request_cannot_pass_its_backup_off_as_one_that_waits_for_a_sign_in() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    write_fleet_module(&home, "mod-a", "mod-a/tree", 1);
+    register_test_roots(&state, vec![]);
+    let store = state.store.as_ref().unwrap();
+    for _ in 0..2 {
+        store
+            .record_capture_attempt_with_cost(
+                Some("capture_failed"),
+                None,
+                None,
+                None,
+                engram_store::CaptureCaller::Scheduler,
+            )
+            .unwrap();
+    }
+    state
+        .backup_run_management(&json!({"captureOnly": true, "signInOutage": true}))
+        .unwrap();
+    let attempt = store.capture_attempt().unwrap().unwrap();
+    assert_eq!(attempt.outcome_code, None);
+    assert_eq!(attempt.consecutive_failures, 0);
+    drop(state);
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// What is staged counts as made, so later looks only upload it.
 #[test]
 fn a_backup_made_offline_is_uploaded_later_and_not_made_again() {

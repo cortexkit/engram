@@ -459,10 +459,6 @@ pub(crate) enum PublishRecoveryAction {
     },
 }
 
-pub(crate) fn stale_dedup_retry_available(params: &serde_json::Value) -> bool {
-    params["staleDedupRetry"].as_bool() != Some(true)
-}
-
 pub(crate) fn next_stale_dedup_self_heal(
     counter: &std::sync::atomic::AtomicU32,
 ) -> Result<u32, u32> {

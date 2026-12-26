@@ -233,6 +233,62 @@ fn malformed_descriptor_in_two_module_fleet_captures_the_valid_module() {
     let _ = std::fs::remove_dir_all(data_home);
 }
 
+/// A module's list breaks while a backup runs, and the cloud then refuses that
+/// backup. The run captures again and meets the rejected list only there, so
+/// that attempt has to put it on record.
+#[test]
+fn a_descriptor_that_breaks_before_the_recapture_is_recorded_once() {
+    let _kdf_slot = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_worker, home, state, mut params)) = fleet_worker_fixture([0xb6; 16]) else {
+        return;
+    };
+    register_test_roots(&state, vec![]);
+    write_fleet_module(&home, "alpha", "alpha/state", 0x11);
+    write_fleet_module(&home, "beta", "beta/state", 0x22);
+    let first = state.backup_run_management(&params).unwrap();
+    assert_eq!(first["published"], true, "{first}");
+    let store = state.store.as_ref().unwrap();
+    assert!(store.descriptor_rejection_status().unwrap().is_none());
+
+    // Beta stays the same, so the backup reuses its uploaded data. The cloud
+    // refuses that once, because the upload doesn't name where it comes from.
+    write_fleet_module(&home, "alpha", "alpha/state", 0x33);
+    params["testPublishWithoutSources"] = json!(true);
+    let broken_home = home.clone();
+    let mut broken = false;
+    capture::run::capture_pass_test_hook::set(move |_, _, _| {
+        if !std::mem::replace(&mut broken, true) {
+            write_fleet_descriptor(&broken_home, "beta", "{");
+        }
+    });
+    let result = state.backup_run_management(&params);
+    capture::run::capture_pass_test_hook::clear();
+    let result = result.expect("the valid module is still backed up");
+
+    assert_eq!(result["published"], true, "{result}");
+    assert_eq!(
+        result["generation"].as_u64(),
+        first["generation"].as_u64().map(|seq| seq + 2),
+        "the run captured twice: {result}"
+    );
+    let rejection = store.descriptor_rejection_status().unwrap().unwrap();
+    assert_eq!(rejection.count, 1);
+    assert!(rejection.active());
+    assert_eq!(rejection.rejected_generation, result["generation"].as_u64());
+    let modules: Vec<_> = rejection
+        .modules
+        .iter()
+        .map(|module| module.module_id.as_str())
+        .collect();
+    assert_eq!(modules, ["beta"]);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(home);
+}
+
 #[cfg(unix)]
 #[test]
 fn unreadable_descriptor_metadata_is_invalid_and_not_captured() {

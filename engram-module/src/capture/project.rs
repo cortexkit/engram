@@ -1,3 +1,4 @@
+use super::run::RunContext;
 use crate::backup_app::{
     jobs,
     request_keys::{Answer, Refusal, RequestKey, Scope},
@@ -79,7 +80,7 @@ fn run(state: &EngramState, params: &Value, account: [u8; 16]) -> Answer {
     state
         .backup_run_selected(
             &capture_params,
-            CaptureCaller::Management,
+            RunContext::new(CaptureCaller::Management),
             environment,
             Some(ProjectCapture { id, account }),
         )

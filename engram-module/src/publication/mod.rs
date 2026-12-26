@@ -442,9 +442,7 @@ impl EngramState {
                     backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())?;
                 }
             }
-            let mut retry = params.clone();
-            retry["stalePublicationBaseRetry"] = json!(true);
-            let environment = capture_environment(self, &retry);
+            let environment = capture_environment(self, params);
             // A full backup overtaken by a partial one stays staged until the
             // recapture is published, so the scheduler comes back here on every
             // sample. Repeated failures must stop that as they stop its own
@@ -457,20 +455,22 @@ impl EngramState {
             }
             let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
             let mut cost = None;
-            result = self.backup_run_inner(&retry, &mut cost, caller);
+            let mut run = capture::run::RunContext::new(caller);
+            run.recaptured_for_new_base = true;
+            result = self.backup_run_in_context(params, &mut cost, &mut run);
             if let (Some((store, account)), Some(activity)) = (scope, &activity) {
                 backup_app::history::completed(
                     activity,
                     store,
                     account,
                     BackupRunTrigger::Capture(capture::run::generation_trigger(caller)),
-                    &retry,
+                    params,
                     &result,
                     false,
                 );
             }
             if let Some(store) = &self.store {
-                let outcome = self.outcome_for_the_count(&retry, &result);
+                let outcome = self.outcome_for_the_count(&run, &result);
                 store
                     .record_capture_attempt_with_cost(
                         outcome.as_ref().map(|(code, _)| code.as_str()),
@@ -1030,10 +1030,14 @@ impl EngramState {
                     .map_err(store_error)?
                     .is_some();
             // Test reuse without a reserved source through the real Worker,
-            // without corrupting its generation sets or encrypted manifest.
+            // without corrupting its generation sets or encrypted manifest. A
+            // backup that was made again after such a refusal uploads normally.
             if cfg!(debug_assertions)
                 && params["testPublishWithoutSources"].as_bool() == Some(true)
-                && (stale_dedup_retry_available(params)
+                && (self
+                    .consecutive_stale_dedup_self_heals
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == 0
                     || params["testRepeatPublishWithoutSources"].as_bool() == Some(true))
             {
                 store

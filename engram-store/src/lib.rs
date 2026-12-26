@@ -2073,7 +2073,7 @@ pub struct DescriptorRejectionModule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescriptorRejectionStatus {
     /// `backup.run` calls that met at least one rejected descriptor (a
-    /// stale-dedup recapture inside one call is not counted again).
+    /// recapture inside one call is not counted again).
     pub count: u64,
     pub last_rejected_at: i64,
     /// Where the latest rejection sits: the newest generation that existed

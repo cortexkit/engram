@@ -46,6 +46,39 @@ fn log_backup_result(
     }
 }
 
+/// What this program knows about one backup run. `params` hold what the caller
+/// asked for and can come from outside, so nothing here is read from them: a
+/// field that only looks like ours must not change what counts as a failure.
+/// The same context goes through every attempt of the run.
+#[derive(Debug)]
+pub(crate) struct RunContext {
+    pub(crate) caller: CaptureCaller,
+    /// The scheduler keeps this backup on this computer, because the sign-in
+    /// for its upload got no verdict.
+    pub(crate) sign_in_unanswered: bool,
+    /// Already captured again because a newer upload had replaced the backup
+    /// that this one builds on. Once per run.
+    pub(crate) recaptured_for_new_base: bool,
+    /// Already captured again because the cloud no longer had, or no longer
+    /// held for this upload, what the staged backup relied on. Once per run.
+    recaptured_for_lost_objects: bool,
+    /// The rejected module lists of this run are on record, so a later attempt
+    /// must not count them again.
+    rejection_recorded: bool,
+}
+
+impl RunContext {
+    pub(crate) fn new(caller: CaptureCaller) -> Self {
+        Self {
+            caller,
+            sign_in_unanswered: false,
+            recaptured_for_new_base: false,
+            recaptured_for_lost_objects: false,
+            rejection_recorded: false,
+        }
+    }
+}
+
 /// The typed refusal for a manifest that cannot be sealed: one past the
 /// edge upload limit is named with its size, anything else is a capture failure.
 pub(crate) fn manifest_seal_refusal(
@@ -94,16 +127,17 @@ impl EngramState {
         caller: CaptureCaller,
         environment: [u8; 32],
     ) -> Result<serde_json::Value, (String, String)> {
-        self.backup_run_selected(params, caller, environment, None)
+        self.backup_run_selected(params, RunContext::new(caller), environment, None)
     }
 
     pub(super) fn backup_run_selected(
         &self,
         params: &serde_json::Value,
-        caller: CaptureCaller,
+        mut run: RunContext,
         environment: [u8; 32],
         project: Option<ProjectCapture<'_>>,
     ) -> Result<serde_json::Value, (String, String)> {
+        let caller = run.caller;
         // Keep acquisition and execution converged on the terminal funnel below.
         // Only the guard holder has a capture outcome to report: a `busy` caller
         // did no pipeline work, so recording its refusal would overwrite the live
@@ -164,7 +198,7 @@ impl EngramState {
             params,
             &mut capture_cost,
             capture_manifest::UPLOAD_LIMIT,
-            caller,
+            &mut run,
             project,
         );
         log_backup_result(kind, started.elapsed(), &result);
@@ -202,7 +236,7 @@ impl EngramState {
                 tracing::warn!(error = %error, "could not clear the phase of a finished backup");
             }
         } else if let Some(store) = self.store.as_ref() {
-            let outcome = self.outcome_for_the_count(params, &result);
+            let outcome = self.outcome_for_the_count(&run, &result);
             let cost = capture_cost.map(|cost: engram_core::staging::CaptureCost| {
                 engram_store::CaptureAttemptCost {
                     bytes_read: cost.source_bytes_read,
@@ -289,11 +323,22 @@ impl EngramState {
         capture_cost: &mut Option<engram_core::staging::CaptureCost>,
         caller: CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_run_in_context(params, capture_cost, &mut RunContext::new(caller))
+    }
+
+    /// A run whose caller already keeps other backups and restores from starting
+    /// (`RunGuard`), and records the outcome itself.
+    pub(crate) fn backup_run_in_context(
+        &self,
+        params: &serde_json::Value,
+        capture_cost: &mut Option<engram_core::staging::CaptureCost>,
+        run: &mut RunContext,
+    ) -> Result<serde_json::Value, (String, String)> {
         self.backup_run_selected_inner(
             params,
             capture_cost,
             capture_manifest::UPLOAD_LIMIT,
-            caller,
+            run,
             None,
         )
     }
@@ -306,7 +351,13 @@ impl EngramState {
         manifest_upload_limit: u64,
         caller: CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.backup_run_selected_inner(params, capture_cost, manifest_upload_limit, caller, None)
+        self.backup_run_selected_inner(
+            params,
+            capture_cost,
+            manifest_upload_limit,
+            &mut RunContext::new(caller),
+            None,
+        )
     }
 
     fn backup_run_selected_inner(
@@ -314,7 +365,7 @@ impl EngramState {
         params: &serde_json::Value,
         capture_cost: &mut Option<engram_core::staging::CaptureCost>,
         manifest_upload_limit: u64,
-        caller: CaptureCaller,
+        run: &mut RunContext,
         project: Option<ProjectCapture<'_>>,
     ) -> Result<serde_json::Value, (String, String)> {
         self.backup_activity.reading();
@@ -325,7 +376,7 @@ impl EngramState {
                 capture_cost,
                 manifest_upload_limit,
                 repo_budget,
-                caller,
+                run,
                 project,
             )
         })
@@ -345,7 +396,7 @@ impl EngramState {
             capture_cost,
             manifest_upload_limit,
             repo_budget,
-            caller,
+            &mut RunContext::new(caller),
             None,
         )
     }
@@ -356,7 +407,7 @@ impl EngramState {
         capture_cost: &mut Option<engram_core::staging::CaptureCost>,
         manifest_upload_limit: u64,
         repo_budget: &mut repo_budget::RepoBudget,
-        caller: CaptureCaller,
+        run: &mut RunContext,
         project: Option<ProjectCapture<'_>>,
     ) -> Result<serde_json::Value, (String, String)> {
         self.check_global_restore_recovery()?;
@@ -521,16 +572,15 @@ impl EngramState {
                         }
                     }
                 }
-                if !invalid_descriptors.is_empty()
-                    && params["staleDedupRetry"].as_bool() != Some(true)
-                {
+                if !invalid_descriptors.is_empty() && !run.rejection_recorded {
                     // Recorded before anything else can fail, so a capture that
                     // later stops for another reason still leaves the rejection
                     // on record. A generation produced below moves the record's
                     // position to itself; only a later capture with every
-                    // descriptor valid resolves it. A stale-dedup recapture is
-                    // the same backup.run again, which recorded already, so
-                    // `count` stays one per backup.run.
+                    // descriptor valid resolves it. A run can capture more than
+                    // once, and a module's list can break between two attempts:
+                    // the first attempt that meets a rejection records it, and
+                    // `count` stays one per run.
                     store
                         .record_descriptor_rejection(&invalid_descriptors)
                         .map_err(|error| {
@@ -547,6 +597,7 @@ impl EngramState {
                                 ),
                             )
                         })?;
+                    run.rejection_recorded = true;
                 }
             }
             _ => {
@@ -2103,7 +2154,7 @@ impl EngramState {
                     staged_bytes,
                     &capture_skips,
                     Some(&closure_accounting),
-                    match caller {
+                    match run.caller {
                         CaptureCaller::Scheduler => Some(GenerationTrigger::Scheduled),
                         CaptureCaller::Management => Some(GenerationTrigger::Manual),
                         CaptureCaller::Unknown => None,
@@ -2230,44 +2281,39 @@ impl EngramState {
                 stepped_aside = Some(sentence);
                 None
             }
-            Err((code, _))
-                if code == "stale_publication_base"
-                    && params["stalePublicationBaseRetry"].as_bool() != Some(true) =>
-            {
-                let mut retry = params.clone();
-                retry["stalePublicationBaseRetry"] = json!(true);
+            Err((code, _)) if code == "stale_publication_base" && !run.recaptured_for_new_base => {
+                run.recaptured_for_new_base = true;
                 return self.backup_run_selected_inner(
-                    &retry,
+                    params,
                     capture_cost,
                     manifest_upload_limit,
-                    caller,
+                    run,
                     project,
                 );
             }
             Err((code, _))
                 if code == engram_store::RESERVATION_ENDED_CODE
-                    && stale_dedup_retry_available(params) =>
+                    && !run.recaptured_for_lost_objects =>
             {
                 // The staged generation is gone, so capture again. The dedup map
                 // isn't stale, so this doesn't count as a repair of it below.
-                let mut retry = params.clone();
-                retry["staleDedupRetry"] = json!(true);
+                run.recaptured_for_lost_objects = true;
                 return self.backup_run_selected_inner(
-                    &retry,
+                    params,
                     capture_cost,
                     manifest_upload_limit,
-                    caller,
+                    run,
                     project,
                 );
             }
             Err((code, message))
-                if code == "stale_dedup_plan" && stale_dedup_retry_available(params) =>
+                if code == "stale_dedup_plan" && !run.recaptured_for_lost_objects =>
             {
                 // A typed delete-pending/pin refusal invalidates the staged
                 // plan. publish_generation has already removed that row and
                 // its staging files; recapture so backup.run repairs the
                 // cache in the same management request instead of requiring a
-                // second operator invocation. The staleDedupRetry flag bounds
+                // second operator invocation. The run's context bounds
                 // recursion within a single request to one recapture.
                 //
                 // Bound the CONSECUTIVE self-heals across attempts too: a map
@@ -2302,8 +2348,7 @@ impl EngramState {
                             ));
                         }
                     };
-                let mut retry_params = params.clone();
-                retry_params["staleDedupRetry"] = json!(true);
+                run.recaptured_for_lost_objects = true;
                 tracing::warn!(
                     n_attempt = attempt,
                     n_attempt_limit = MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS,
@@ -2312,10 +2357,10 @@ impl EngramState {
                     again"
                 );
                 return self.backup_run_selected_inner(
-                    &retry_params,
+                    params,
                     capture_cost,
                     manifest_upload_limit,
-                    caller,
+                    run,
                     project,
                 );
             }
