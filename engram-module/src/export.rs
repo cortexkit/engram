@@ -1554,7 +1554,11 @@ mod transport_tests {
     }
 
     impl MissingPayloadCloud {
-        fn start(object_id: [u8; 16], generation: &GenerationRow, ks: &keystore::Keystore) -> Self {
+        fn start(
+            object_id: [u8; 16],
+            generation: &engram_store::GenerationRow,
+            ks: &keystore::Keystore,
+        ) -> Self {
             use std::io::{BufRead, Read};
             use std::sync::atomic::Ordering;
             let generations = serde_json::json!({"rows": [{
