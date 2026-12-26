@@ -125,6 +125,47 @@ impl Samples {
     }
 }
 
+/// The page can say from when the backup is that getting back in replaces.
+#[tokio::test]
+async fn backup_join_says_whether_a_backup_waits_here_beside_the_way_back() {
+    for fall_out in [
+        (|state| cloud_says(state, true)) as fn(&EngramState),
+        |state| state.keystore.as_ref().unwrap().lose_keys_for_test(),
+        stop_as_a_copy,
+    ] {
+        let (_directory, mut app) = enrolled().await;
+        let before = crate::backup_app::now_ms();
+        stage_a_backup(&app.state, 1);
+        // Nothing is replaced as long as this computer is in the backup.
+        let overview = app.send(OVERVIEW, json!({})).await;
+        assert_eq!(setup_of(&overview), &json!({"state":"on"}));
+
+        fall_out(&app.state);
+        let overview = app.send(OVERVIEW, json!({})).await;
+        let waiting = setup_of(&overview)["waitingBackups"].clone();
+        assert_eq!(waiting["count"], 1, "{overview}");
+        let newest = waiting["newestAtMs"].as_u64().unwrap();
+        assert!((before - 1_000..=crate::backup_app::now_ms()).contains(&newest));
+        assert_eq!(waiting.as_object().unwrap().len(), 2, "{waiting}");
+
+        // It stays right without another change of the state.
+        stage_a_backup(&app.state, 2);
+        let overview = app.send(OVERVIEW, json!({})).await;
+        assert_eq!(setup_of(&overview)["waitingBackups"]["count"], 2);
+        let store = app.state.store.as_ref().unwrap();
+        for backup in store.list_unpublished_generations().unwrap() {
+            store
+                .delete_generation(backup.device_seq, "uploaded elsewhere")
+                .unwrap();
+        }
+        let overview = app.send(OVERVIEW, json!({})).await;
+        assert!(
+            setup_of(&overview).get("waitingBackups").is_none(),
+            "{overview}"
+        );
+    }
+}
+
 /// Every state that the setup page draws for the way back.
 #[tokio::test]
 async fn backup_join_way_back_samples_match_management_frames() {
@@ -235,6 +276,24 @@ async fn backup_join_way_back_samples_match_management_frames() {
         app.state.backup_setup.finished(ended);
         samples.add(name, when, app.send(OVERVIEW, json!({})).await);
     }
+
+    let ended = attempt.setup(attempt.ended(needs_approval("declined"), &app.state));
+    stage_a_backup(&app.state, 1);
+    app.state.backup_setup.finished(Setup {
+        reason: None,
+        request_key: None,
+        ..ended
+    });
+    other_computers_answer(&app.state);
+    let mut waiting = app.send(OVERVIEW, json!({})).await;
+    let at = &mut waiting["reply"]["result"]["setup"]["waitingBackups"]["newestAtMs"];
+    assert!(at.is_u64(), "{at}");
+    *at = json!(1_790_000_000_000_u64);
+    samples.add(
+        "overview_removed_backup_waits",
+        "Removed, and a backup still waits here for its upload. Getting back in replaces it with a new one.",
+        waiting,
+    );
 
     let (_directory, mut app) = enrolled().await;
     app.state.keystore.as_ref().unwrap().lose_keys_for_test();
@@ -676,7 +735,10 @@ async fn backup_join_says_which_waiting_backups_an_entry_of_its_own_deletes() {
     })
     .await
     .unwrap();
-    assert_eq!(answer["setup"], copied("backup_added", "request"));
+    let mut setup = answer["setup"].clone();
+    let waiting = setup.as_object_mut().unwrap().remove("waitingBackups");
+    assert_eq!(waiting.unwrap()["count"], 2);
+    assert_eq!(setup, copied("backup_added", "request"));
     assert!(journal(&app.state).unwrap().is_none());
 
     let answer = own_entry::start(&app.state, json!({"requestKey":"request"}), |question| {

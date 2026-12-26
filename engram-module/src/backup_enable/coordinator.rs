@@ -52,6 +52,16 @@ impl State {
     }
 }
 
+/// Backups that still wait on this computer for their upload. Getting back into
+/// the backup replaces them with a new one.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WaitingBackups {
+    pub(super) count: usize,
+    /// When the newest of them was made.
+    pub(super) newest_at_ms: u64,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Setup {
@@ -72,7 +82,7 @@ pub(crate) struct Setup {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) request_key: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) quota_bytes: Option<u64>,
+    pub(super) quota_bytes: Option<NonZeroU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) confirm_by_ms: Option<NonZeroU64>,
     /// When this computer goes on by itself, because the other one doesn't take
@@ -89,6 +99,9 @@ pub(crate) struct Setup {
     pub(super) computers: Option<Box<[super::join::Computer]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) waiting_for: Option<Box<super::join::WaitingFor>>,
+    /// Only beside a way back into the backup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) waiting_backups: Option<Box<WaitingBackups>>,
 }
 
 impl Setup {
@@ -108,6 +121,7 @@ impl Setup {
             offer: None,
             computers: None,
             waiting_for: None,
+            waiting_backups: None,
         }
     }
 
@@ -142,7 +156,7 @@ impl Setup {
     pub(super) fn request(mut self, key: &str, quota: u64) -> Self {
         if self.state != State::On {
             self.request_key = Some(key.into());
-            self.quota_bytes = Some(quota);
+            self.quota_bytes = NonZeroU64::new(quota);
         }
         self
     }
@@ -349,8 +363,9 @@ impl SetupCoordinator {
         }
     }
 
-    /// Show whether an enrolled computer needs a way back into the backup. The
-    /// computers that can help and the end of the last attempt stay.
+    /// Show whether an enrolled computer needs a way back into the backup, and
+    /// which backups wait here. The computers that can help and the end of the last
+    /// attempt stay.
     pub(super) fn show_way_back(&self, way_back: Option<Setup>) {
         let mut current = self.current.lock().unwrap();
         if current.active.is_some() || current.recovering || current.blocked {
@@ -360,6 +375,15 @@ impl SetupCoordinator {
             Some(setup)
                 if setup.state != current.setup.state || setup.alone != current.setup.alone =>
             {
+                self.broadcast(&mut current, setup);
+            }
+            Some(Setup {
+                waiting_backups, ..
+            }) => {
+                let setup = Setup {
+                    waiting_backups,
+                    ..current.setup.clone()
+                };
                 self.broadcast(&mut current, setup);
             }
             None if current.setup.state.is_way_back() => {
@@ -412,7 +436,7 @@ impl SetupCoordinator {
             return;
         }
         if let (Some(key), Some(quota)) = (&current.setup.request_key, current.setup.quota_bytes) {
-            setup = setup.request(key, quota);
+            setup = setup.request(key, quota.get());
         } else if current.joining && setup.state != State::On {
             setup.request_key.clone_from(&current.setup.request_key);
             setup

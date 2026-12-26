@@ -170,7 +170,8 @@ impl Attempt {
             // computer removed this one.
             let now = calls::way_back(state);
             setup.state = now.as_ref().map_or(home, |now| now.state);
-            setup.alone = now.is_some_and(|now| now.alone);
+            setup.alone = now.as_ref().is_some_and(|now| now.alone);
+            setup.waiting_backups = now.and_then(|now| now.waiting_backups);
         }
         setup
     }

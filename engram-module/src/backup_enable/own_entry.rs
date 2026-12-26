@@ -78,6 +78,7 @@ impl Drop for Question<'_> {
             self.state.backup_setup.finished(Setup {
                 reason: Some(reason),
                 request_key: Some(self.key.into()),
+                waiting_backups: calls::waiting_backups(self.state),
                 ..Setup::new(State::Copied)
             });
         }
