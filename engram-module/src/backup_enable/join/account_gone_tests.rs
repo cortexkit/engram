@@ -78,6 +78,15 @@ fn started_elsewhere() -> Setup {
     }
 }
 
+/// The vault passes on what the account service answers.
+fn still_signed_in_with_the_deleted_account() -> Setup {
+    flow::vault_failure(vault::Error::Refused {
+        code: "account_deleted".into(),
+        reason: None,
+        retry_after_ms: None,
+    })
+}
+
 /// The page keeps saying what happened above every state of the setup.
 #[tokio::test]
 async fn backup_enable_account_gone_samples_match_management_frames() {
@@ -96,8 +105,8 @@ async fn backup_enable_account_gone_samples_match_management_frames() {
         ),
         (
             "overview_needs_account",
-            "Nobody is signed in on this computer.",
-            Setup::new(State::NeedsAccount),
+            "Nobody is signed in on this computer, or it is still signed in with the deleted account.",
+            still_signed_in_with_the_deleted_account(),
         ),
         (
             "overview_needs_credit",

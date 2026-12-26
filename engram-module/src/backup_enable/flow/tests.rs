@@ -329,6 +329,32 @@ async fn a_proxys_fault_ends_the_upload_as_no_answer_does_but_names_itself() {
     );
 }
 
+/// A suspended account may come back, but a deleted one never does, and trying
+/// again doesn't help. The person has to sign in to another account.
+#[test]
+fn a_deleted_account_asks_for_another_sign_in_and_a_suspended_one_does_not() {
+    let answers = |code: &str| {
+        let service = account_failure(account::Error::Refused {
+            status: 403,
+            code: code.into(),
+            retry_after_s: None,
+        });
+        let vault = vault_failure(vault::Error::Refused {
+            code: code.into(),
+            reason: None,
+            retry_after_ms: None,
+        });
+        [service, vault].map(|setup| serde_json::to_value(setup).unwrap())
+    };
+    for setup in answers("account_deleted") {
+        assert_eq!(setup, serde_json::json!({"state": "needs_account"}));
+    }
+    for setup in answers("account_not_active") {
+        let failed = serde_json::json!({"state": "failed", "reason": "account_not_active"});
+        assert_eq!(setup, failed);
+    }
+}
+
 #[test]
 fn turning_on_tries_again_after_a_proxys_fault_as_after_an_unreachable_cloud() {
     let retried = |error| retryable(&account_failure(error));

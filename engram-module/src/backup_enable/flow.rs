@@ -909,8 +909,9 @@ pub(super) fn account_failure(error: account::Error) -> Setup {
         account::Error::Refused { code, .. } => match code.as_str() {
             "out_of_credit" => Setup::new(State::NeedsCredit),
             "backup_exists" => Setup::new(State::NeedsApproval),
-            "machine_revoked" => Setup::new(State::NeedsAccount),
-            "account_deleted" | "account_not_active" => Setup::failure("account_not_active"),
+            // A deleted account never comes back. Only another sign-in helps.
+            "machine_revoked" | "account_deleted" => Setup::new(State::NeedsAccount),
+            "account_not_active" => Setup::failure("account_not_active"),
             "auth_failed" => Setup::failure("update_required"),
             "invalid_request" | "token_bound" => Setup::failure("internal"),
             _ => Setup::failure("cloud_unavailable"),
@@ -946,10 +947,12 @@ pub(super) fn vault_failure(error: vault::Error) -> Setup {
             ("approval_unavailable", Some("no_presence" | "unsupported_platform")) => {
                 Setup::stopped("nobody_can_confirm")
             }
-            ("account_login_required" | "machine_revoked", _) => Setup::new(State::NeedsAccount),
+            ("account_login_required" | "machine_revoked" | "account_deleted", _) => {
+                Setup::new(State::NeedsAccount)
+            }
             ("out_of_credit", _) => Setup::new(State::NeedsCredit),
             ("backup_exists", _) => Setup::new(State::NeedsApproval),
-            ("account_deleted" | "account_not_active", _) => Setup::failure("account_not_active"),
+            ("account_not_active", _) => Setup::failure("account_not_active"),
             ("exchange_disabled" | "rate_limited", _) => Setup::failure("cloud_unavailable"),
             _ => Setup::failure("vault_unavailable"),
         },
