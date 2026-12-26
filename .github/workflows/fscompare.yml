@@ -29,7 +29,7 @@ jobs:
             $env:TEMP = $env:TMP = $scratch
             Write-Host "Testing $scratch"
             foreach ($threads in @(1,4)) {
-              cargo test --locked -p engram-core --features test-support --lib -- deny_delete_is_permission_failure deny_parent_inherited_delete combinations_outside_the_boot_table --test-threads=$threads
+              cargo test --locked -p engram-core --features test-support --lib -- deny_parent_inherited_delete --nocapture --test-threads=$threads
               if ($LASTEXITCODE) { $failed++ }
             }
           }

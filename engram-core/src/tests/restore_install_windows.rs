@@ -692,6 +692,22 @@ fn deny_parent_inherited_delete_is_permission_failure_before_installing() {
     assert!(user.status.success());
     let user = String::from_utf8(user.stdout).unwrap();
     deny_delete(&parent, true);
+    // Check whether Windows denies delete access before restore starts.
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_BACKUP_SEMANTICS};
+        for path in [&parent, &live, &live.join("a/b/original")] {
+            let result = fs::OpenOptions::new()
+                .access_mode(DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path);
+            println!(
+                "Fixture delete access {}: {:?}",
+                path.display(),
+                result.map(drop)
+            );
+        }
+    }
     assert_eq!(fs::read(live.join("a/b/original")).unwrap(), b"original");
     let error = run
         .install_entry("m", &plan, &mut journal, &|_| Ok(()))
