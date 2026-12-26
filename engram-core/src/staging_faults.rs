@@ -120,6 +120,36 @@ impl crate::capture_db::DbCaptureError {
 }
 
 impl Journal {
+    /// Report the paths of a folder that weren't walked. For those in `unread` the
+    /// earlier copy stands in: their module's list was rejected, so nobody knows
+    /// what it keeps on this computer.
+    pub(super) fn record_pruned(
+        &mut self,
+        entry_id: &str,
+        root: &std::path::Path,
+        basename: Option<&str>,
+        pruned: &[std::path::PathBuf],
+        unread: &super::filetree_walk::PrunedPaths,
+    ) {
+        for path in pruned {
+            let reason = if super::filetree_walk::is_pruned(path, unread) {
+                self.unreadable_items
+                    .entry(entry_id.to_owned())
+                    .or_default()
+                    .extend(super::filetree_item_path(root, path, basename));
+                "not read, because the list of its module was rejected and may keep parts of it on \
+                 this computer; if an earlier backup has a copy, that one is kept"
+            } else {
+                "declared non-portable and not walked"
+            };
+            self.record_skip(
+                entry_id.to_owned(),
+                super::CaptureSkipCause::NonPortablePathPruned,
+                format!("path '{}' {reason}", path.display()),
+            );
+        }
+    }
+
     /// Report the files of a folder that couldn't be read. If nothing in it
     /// could be read, the folder itself is at fault, and an empty entry must
     /// not replace its earlier copy.
@@ -145,18 +175,19 @@ impl Journal {
             super::CaptureSkipCause::FileUnreadable,
             super::bounded_path_report("could not be read: ", root, basename, &unreadable),
         );
-        self.unreadable_items.insert(
-            entry_id.to_owned(),
-            unreadable
-                .iter()
-                .filter_map(|path| super::filetree_item_path(root, path, basename))
-                .collect(),
-        );
+        self.unreadable_items
+            .entry(entry_id.to_owned())
+            .or_default()
+            .extend(
+                unreadable
+                    .iter()
+                    .filter_map(|path| super::filetree_item_path(root, path, basename)),
+            );
         Ok(())
     }
 
-    /// Add the earlier copies of the files that this capture couldn't read,
-    /// and return how many there are. Without them the new copy of the folder
+    /// Add the earlier copies of the files that this capture couldn't or must not
+    /// read, and return how many there are. Without them the new copy of the folder
     /// would replace the only one that still holds these files.
     pub fn keep_unreadable_items(&mut self, entry_id: &str, earlier: Vec<StagedItem>) -> usize {
         let (Some(paths), Some(items)) = (

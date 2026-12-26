@@ -13,7 +13,7 @@ mod source;
 use source::{exceeds_plain_file_limit, in_use, refused_open, Kind};
 pub(super) use source::{read_open_file, FiletreeSource, SealRead};
 
-type PrunedPaths = BTreeSet<Vec<OsString>>;
+pub(super) type PrunedPaths = BTreeSet<Vec<OsString>>;
 
 fn folded_components(path: &Path) -> Vec<OsString> {
     path.components()
@@ -35,7 +35,13 @@ const SETTINGS_FOLDER: &str = "cortexkit";
 /// that folder for all modules, so a module's own list isn't at hand there. The
 /// paths are relative to the configuration folder.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SettingsExclusions(Vec<PathBuf>);
+pub struct SettingsExclusions {
+    paths: Vec<PathBuf>,
+    /// The folders of modules whose list was rejected. Nobody knows then what in
+    /// them has to stay on this computer, so they aren't read. What an earlier
+    /// backup holds of them may stay.
+    unread: Vec<PathBuf>,
+}
 
 impl SettingsExclusions {
     /// What the list of one module keeps out. That can only be in its own folder,
@@ -44,25 +50,35 @@ impl SettingsExclusions {
     /// counts only if it names that folder.
     pub fn declared_by(plan: &CapturePlan) -> Self {
         let own = folded_components(&Path::new(SETTINGS_FOLDER).join(&plan.module_id));
-        Self(
-            settings_paths(plan)
+        Self {
+            paths: settings_paths(plan)
                 .filter(|(_, path)| folded_components(path).starts_with(&own))
                 .map(|(_, path)| path.to_path_buf())
                 .collect(),
-        )
+            unread: Vec::new(),
+        }
     }
 
     pub fn paths(&self) -> &[PathBuf] {
-        &self.0
+        &self.paths
+    }
+
+    /// The folders of modules whose list was rejected.
+    pub fn unread(&self) -> &[PathBuf] {
+        &self.unread
     }
 
     /// Take them out of an earlier copy of the entry `entry_id`, which can be older
     /// than the module's wish.
     pub fn remove_from(&self, entry_id: &str, items: &mut Vec<super::StagedItem>) {
-        if entry_id != SETTINGS_ENTRY || self.0.is_empty() {
+        if entry_id != SETTINGS_ENTRY || self.paths.is_empty() {
             return;
         }
-        let excluded: Vec<_> = self.0.iter().map(|path| folded_components(path)).collect();
+        let excluded: Vec<_> = self
+            .paths
+            .iter()
+            .map(|path| folded_components(path))
+            .collect();
         items.retain(|item| {
             let path = folded_components(&Path::new(SETTINGS_FOLDER).join(&item.path));
             !excluded.iter().any(|excluded| path.starts_with(excluded))
@@ -88,22 +104,30 @@ fn settings_paths(plan: &CapturePlan) -> impl Iterator<Item = (&str, &Path)> {
 pub(crate) fn foreign_settings_paths(plan: &CapturePlan) -> Vec<(&str, &Path)> {
     let own = SettingsExclusions::declared_by(plan);
     settings_paths(plan)
-        .filter(|(_, path)| !own.0.iter().any(|own| own == path))
+        .filter(|(_, path)| !own.paths.iter().any(|own| own == path))
         .collect()
 }
 
 /// Let the plan that backs up the settings folder leave out what the lists of all
-/// `plans` keep out of it. Returns that, for the earlier copies of the entry.
-pub fn share_settings_exclusions<'a>(
+/// `plans` keep out of it, and the folders of the modules in `rejected`, whose lists
+/// can't be used. A file such as `cortexkit/<module id>.jsonc` is read as always,
+/// because no list can keep it out. Returns all of that, for the earlier copies of
+/// the entry.
+pub fn share_settings_exclusions<'a, 'b>(
     plans: impl IntoIterator<Item = &'a mut CapturePlan>,
+    rejected: impl IntoIterator<Item = &'b str>,
 ) -> SettingsExclusions {
     let plans: Vec<_> = plans.into_iter().collect();
-    let all = SettingsExclusions(
-        plans
+    let all = SettingsExclusions {
+        paths: plans
             .iter()
-            .flat_map(|plan| SettingsExclusions::declared_by(plan).0)
+            .flat_map(|plan| SettingsExclusions::declared_by(plan).paths)
             .collect(),
-    );
+        unread: rejected
+            .into_iter()
+            .map(|module_id| Path::new(SETTINGS_FOLDER).join(module_id))
+            .collect(),
+    };
     for plan in plans {
         if plan
             .include
@@ -116,7 +140,7 @@ pub fn share_settings_exclusions<'a>(
     all
 }
 
-fn is_pruned(path: &Path, prunes: &PrunedPaths) -> bool {
+pub(super) fn is_pruned(path: &Path, prunes: &PrunedPaths) -> bool {
     !prunes.is_empty() && prunes.contains(&folded_components(path))
 }
 
@@ -147,14 +171,28 @@ impl CaptureRoots<'_> {
             .map(|entry| (entry.root, entry.rel_path.as_path()))
             .chain(
                 plan.settings_exclusions
-                    .paths()
+                    .paths
                     .iter()
+                    .chain(&plan.settings_exclusions.unread)
                     .map(|path| (EntryRoot::ConfigHome, path.as_path())),
             )
             .filter_map(|(base, path)| {
                 let path = folded_components(&self.resolve(base).ok()?.join(path));
                 path.starts_with(&root).then_some(path)
             })
+            .collect()
+    }
+
+    /// The part of [`filetree_prunes`](Self::filetree_prunes) that is left out only
+    /// because the list of its module was rejected.
+    pub(super) fn unread_settings(self, plan: &CapturePlan) -> PrunedPaths {
+        let Ok(base) = self.resolve(EntryRoot::ConfigHome) else {
+            return PrunedPaths::new();
+        };
+        plan.settings_exclusions
+            .unread
+            .iter()
+            .map(|path| folded_components(&base.join(path)))
             .collect()
     }
 

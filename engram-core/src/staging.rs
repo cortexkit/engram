@@ -587,7 +587,8 @@ pub struct Journal {
     /// before filetree packing.
     #[serde(default)]
     pub filetree: BTreeMap<String, FiletreeStatus>,
-    /// Item paths, per entry, that couldn't be read by this capture.
+    /// Item paths, per entry, that this capture couldn't or must not read. An
+    /// earlier copy stands in for them.
     #[serde(skip)]
     pub unreadable_items: BTreeMap<String, Vec<String>>,
     /// When the data of each entry taken over from an earlier backup was read,
@@ -1453,6 +1454,7 @@ impl Staging<'_> {
                     let copy = faults.set_aside(fault).map_err(StageError::without_path)?;
                     // What the walk noted belongs to a capture that isn't used.
                     journal.skip_reports.remove(&entry.entry_id);
+                    journal.unreadable_items.remove(&entry.entry_id);
                     head_maps
                         .record_closure(&entry.entry_id, copy.as_deref().unwrap_or_default())
                         .map_err(StageError::GenerationClosureOverCap)?;
@@ -1542,16 +1544,13 @@ impl Staging<'_> {
                     let mut walked =
                         walk_files_pruning(&source, &root, report_links, &prunes, expected_file)
                             .map_err(|error| error.at_source(&root))?;
-                    for path in &walked.pruned {
-                        journal.record_skip(
-                            entry.entry_id.clone(),
-                            CaptureSkipCause::NonPortablePathPruned,
-                            format!(
-                                "path '{}' declared non-portable and not walked",
-                                path.display()
-                            ),
-                        );
-                    }
+                    journal.record_pruned(
+                        &entry.entry_id,
+                        &root,
+                        declared_basename.as_deref(),
+                        &walked.pruned,
+                        &roots.unread_settings(plan),
+                    );
                     if !walked.non_regular.is_empty() {
                         journal.record_skip(
                             entry.entry_id.clone(),

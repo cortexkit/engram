@@ -85,7 +85,7 @@ fn each_module_keeps_its_own_part_of_the_settings_out_of_the_backup() {
     let data = root.join("data");
     let size = |plan: &CapturePlan| CaptureRoots::new(&data, Some(&config)).source_bytes(plan);
     assert_eq!(size(&engram), 543_210, "without the other list");
-    let all = share_settings_exclusions([&mut engram, &mut example]);
+    let all = share_settings_exclusions([&mut engram, &mut example], []);
     assert_eq!(
         all.paths(),
         [
@@ -102,5 +102,34 @@ fn each_module_keeps_its_own_part_of_the_settings_out_of_the_backup() {
             .collect::<Vec<_>>(),
         ["example/not-ours", "example/all"]
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Which files the module keeps on this computer isn't known then. No list can keep
+/// out the file beside its folder.
+#[test]
+fn the_settings_folder_of_a_module_with_a_rejected_list_is_not_read() {
+    let root = std::env::temp_dir().join(format!("engram-settings-unread-{}", std::process::id()));
+    let config = root.join("config");
+    for (file, bytes) in [
+        ("example.jsonc", 10),
+        ("Example/window.json", 200),
+        ("example-two/window.json", 3_000),
+    ] {
+        let path = config.join("cortexkit").join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, vec![7; bytes]).unwrap();
+    }
+    let mut engram = crate::catalog::plan(
+        r#"{"schema_version":1,"module_id":"engram","entries":[
+            {"entry_id":"engram/settings","class":"portable","mechanism":"filetree","root":"config-home","path":"cortexkit"}
+        ]}"#,
+    )
+    .unwrap();
+    let all = share_settings_exclusions([&mut engram], ["example"]);
+    assert_eq!(all.unread(), [Path::new("cortexkit/example")]);
+    let data = root.join("data");
+    let size = CaptureRoots::new(&data, Some(&config)).source_bytes(&engram);
+    assert_eq!(size, 3_010);
     fs::remove_dir_all(root).unwrap();
 }

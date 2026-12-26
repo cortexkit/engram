@@ -282,3 +282,77 @@ fn an_earlier_copy_of_the_settings_does_not_bring_back_what_a_module_keeps_here(
         fs::remove_dir_all(data_home).unwrap();
     }
 }
+
+/// While the list is rejected, nobody knows that the token has to stay here. The
+/// module's folder is therefore left alone, and its copy from the last backup stays.
+#[test]
+fn a_rejected_list_does_not_bring_local_settings_into_the_backup() {
+    let _kdf_slot = kdf();
+    for has_earlier_copy in [true, false] {
+        let (data_home, state) = fleet_backup_test_fixture();
+        startup::catalog::write_catalog(&data_home.join("engram")).unwrap();
+        let live = settings_with_a_local_part();
+        declare_local_settings(&data_home);
+        let params = json!({"captureOnly": true});
+        let mut expected = vec![("example.jsonc".to_owned(), b"new".to_vec())];
+        if has_earlier_copy {
+            state.backup_run_management(&params).unwrap();
+            expected.push((
+                "example/window.json".to_owned(),
+                b"{\"width\":3}\n".to_vec(),
+            ));
+        }
+
+        fs::write(data_home.join("example/engram-catalog.json"), b"{").unwrap();
+        fs::write(live.join("example.jsonc"), b"new").unwrap();
+        fs::write(live.join("example/window.json"), b"new").unwrap();
+        let capture = state.backup_run_management(&params).unwrap();
+        let backed_up: Vec<_> = run_journal(&state, &capture).entries["engram/settings"]
+            .iter()
+            .map(|item| (item.path.clone(), item.digest))
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(path, bytes)| (path, *blake3::hash(&bytes).as_bytes()))
+            .collect();
+        assert_eq!(backed_up, expected, "earlier copy: {has_earlier_copy}");
+        let omission = capture["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|skip| skip["entry"] == "engram/settings")
+            .expect("the omission is reported");
+        assert_eq!(omission["cause"], "non_portable_path_pruned");
+        let reason = omission["reason"].as_str().unwrap();
+        assert!(reason.contains("its module was rejected"), "{reason}");
+
+        fs::remove_dir_all(live).unwrap();
+        drop(state);
+        fs::remove_dir_all(data_home).unwrap();
+    }
+}
+
+/// Engram's own list is the one that names the settings. Without it the earlier copy
+/// is carried, which is from before the module kept the file to this computer.
+#[test]
+fn carried_settings_leave_out_what_a_module_keeps_here() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    startup::catalog::write_catalog(&data_home.join("engram")).unwrap();
+    let live = settings_with_a_local_part();
+    let params = json!({"captureOnly": true});
+    let before = state.backup_run_management(&params).unwrap();
+    assert!(backed_up_settings(&state, &before).contains(&"example/local/token".to_owned()));
+
+    declare_local_settings(&data_home);
+    fs::write(data_home.join("engram/engram-catalog.json"), b"{").unwrap();
+    let after = state.backup_run_management(&params).unwrap();
+    assert_eq!(
+        backed_up_settings(&state, &after),
+        ["example.jsonc", "example/window.json"]
+    );
+
+    fs::remove_dir_all(live).unwrap();
+    drop(state);
+    fs::remove_dir_all(data_home).unwrap();
+}

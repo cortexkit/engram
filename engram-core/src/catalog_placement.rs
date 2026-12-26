@@ -444,12 +444,20 @@ pub fn preflight_with_config_home(
 
     // As capture does it, so that the report shows what the settings backup really
     // leaves out.
+    let rejected: Vec<String> = read
+        .iter()
+        .filter_map(|(directory, _, outcome, _)| match outcome {
+            Read::Settled(Finding::Rejected(_) | Finding::Unreadable(_)) => Some(directory.clone()),
+            _ => None,
+        })
+        .collect();
     share_settings_exclusions(
         read.iter_mut()
             .filter_map(|(_, _, outcome, _)| match outcome {
                 Read::Settled(Finding::Enrolled(plan)) => Some(plan),
                 _ => None,
             }),
+        rejected.iter().map(String::as_str),
     );
 
     // Second pass: the shared rule, once the walk can answer "is the named
@@ -769,6 +777,15 @@ impl Preflight {
                         let _ = writeln!(
                             out,
                             "  {:<34} {:<12} left out of the settings backup, as its module asks",
+                            path.display(),
+                            "-",
+                        );
+                    }
+                    for path in plan.settings_exclusions.unread() {
+                        let _ = writeln!(
+                            out,
+                            "  {:<34} {:<12} not read for the settings backup, because the list \
+                             of its module can't be used",
                             path.display(),
                             "-",
                         );

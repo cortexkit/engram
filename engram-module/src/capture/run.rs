@@ -632,6 +632,9 @@ impl EngramState {
         // have to be together before anything measures or reads it.
         let settings_exclusions = engram_core::staging::share_settings_exclusions(
             capture_set.iter_mut().map(|(_, plan, _)| plan),
+            invalid_descriptors
+                .iter()
+                .map(|(module_id, _)| module_id.as_str()),
         );
         // A portable entry whose source is absent is checked here, before any
         // staging exists, with one stat per entry. In fleet mode it no longer
@@ -717,6 +720,10 @@ impl EngramState {
                 &absent_sources,
             )?
         };
+        // The settings are carried if Engram's own list was rejected.
+        for (entry_id, (_, items)) in &mut carried.entries {
+            settings_exclusions.remove_from(entry_id, items);
+        }
         // Use the same last-good journal and carried-item representation as
         // descriptor rejection. Only repo entries can be removed by this plan.
         if !repo_budget.skipped.is_empty() {
