@@ -325,11 +325,12 @@ fn path_options(
     selector: &str,
     original: Option<&str>,
 ) -> Vec<Value> {
-    // `entry` keeps a file apart from another entry whose ID is the same text
-    // as this selector.
+    // `manifestId` refuses the restore if the number means another backup by
+    // then. `entry` keeps a file apart from another entry whose ID is the same
+    // text as this selector.
     let params = json!({
-        "device": crate::hex16(&key.computer), "generation": key.rank, "entry": entry,
-        "paths": [selector],
+        "device": crate::hex16(&key.computer), "generation": key.rank,
+        "manifestId": crate::hex16(&key.object_id), "entry": entry, "paths": [selector],
     });
     let mut to_folder = params.clone();
     to_folder["targetRoot"] = json!("<chosen>");

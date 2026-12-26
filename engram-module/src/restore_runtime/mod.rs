@@ -1,5 +1,6 @@
 pub(crate) mod damaged;
 pub(crate) mod database_names;
+pub(crate) mod identity;
 pub(crate) mod job_plan;
 pub(crate) mod journal;
 #[cfg(any(unix, windows))]
@@ -316,6 +317,8 @@ impl EngramState {
     /// Params: { "generation": u64 (optional, default latest),
     /// "device": "<32 hex>" (optional; the device whose generation
     /// `generation` numbers — omitted means THIS device),
+    /// "manifestId": "<32 hex>" (optional, with "generation": refuse if that
+    /// number means another backup now),
     /// "targetRoot": "..." (optional for repo-only selections, whose
     /// exact checkout paths must still be bound roots in Agents and Projects),
     /// "privateTarget": bool (optional; requires an existing empty, private targetRoot),
@@ -361,13 +364,30 @@ impl EngramState {
             Ok(generation_allows_offline(store, local.as_ref())?
                 || (own && rank.is_none() && local.is_none()))
         };
-        if let (Some(chain), Some(rank)) = (
-            self.generation_read_chain(ks, Some(&cloud), allow_offline)?,
-            local.as_ref().map(|row| row.device_seq).or(rank),
-        ) {
+        let manifest = identity::requested_manifest(params)?;
+        // Without the cloud's answer, only the backups here can be checked.
+        let chain = self.generation_read_chain(ks, Some(&cloud), allow_offline)?;
+        let Some(rank) = local.as_ref().map(|row| row.device_seq).or(rank) else {
+            return Ok(());
+        };
+        if let Some(chain) = &chain {
             chain.check_requested(Some(&cloud), ks, device, rank, local.as_ref())?;
+            identity::check_waiting_number(&cloud, ks, local.as_ref(), false)?;
         }
-        Ok(())
+        let found = match &local {
+            Some(row) => Some(row.manifest_object_id),
+            None if manifest.is_some() && chain.is_some() => {
+                cloud_generation_row(&cloud, ks, device, rank, false)?
+                    .as_ref()
+                    .map(generation_manifest_id)
+                    .transpose()?
+            }
+            None => None,
+        };
+        // A backup that isn't there is refused when the restore looks for it.
+        found.map_or(Ok(()), |found| {
+            identity::check_requested_manifest(manifest, found, rank)
+        })
     }
 
     pub(crate) fn restore_run_inner(
@@ -416,6 +436,7 @@ impl EngramState {
         };
         let requested_paths = parse_restore_paths(params)?;
         let requested_entry = requested_entry(params)?;
+        let requested_manifest = identity::requested_manifest(params)?;
         let seq = params["generation"].as_u64();
         let requested_device = requested_generation_device(params)?;
         // The local ledger holds only this device's generations (it has no
@@ -483,6 +504,9 @@ impl EngramState {
         }
         if let (Some(chain), Some(row)) = (&read_chain, &local) {
             chain.check(device, row.device_seq, Some(row.manifest_object_id))?;
+        }
+        if let Some(target) = &cloud {
+            identity::check_waiting_number(target, &ks, local.as_ref(), job.is_none())?;
         }
         let (
             manifest_object_id,
@@ -589,6 +613,11 @@ impl EngramState {
                 }
             }
         };
+        identity::check_requested_manifest(
+            requested_manifest,
+            manifest_object_id,
+            generation_label,
+        )?;
         let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
         if !staging_dir.exists() && cloud.is_none() {
             return Err((

@@ -1173,8 +1173,8 @@ action result.
   Browsing uses the published index, not staging or file content.
 - **`restoreOptions`** refer to the entry or child in the row.
   Each is `{kind, title, overwrites, operation, params}`. The `to_folder`
-  recipe calls `restore.start` with `{device: computer, generation, entry,
-  paths:[entry], targetRoot:"<chosen>"}`. `to_original` omits `targetRoot` and
+  recipe calls `restore.start` with `{device: computer, generation, manifestId,
+  entry, paths:[entry], targetRoot:"<chosen>"}`. `to_original` omits `targetRoot` and
   is offered for a repo in a bound checkout on this computer. Substitute the
   chosen destination, and add a fresh `requestKey` when calling
   `restore.start`. Child rows use the selector
@@ -1190,6 +1190,13 @@ action result.
   files added within it since capture, subject to overwrite consent. Siblings
   outside the selected path are untouched. A link inside a restore point is
   restored with its folder, not on its own; its `restoreOptions` is empty.
+- **`manifestId`** is optional in the parameters of `restore.start` and
+  `restore.run`: 32 hex characters that name one backup for good, together with
+  `generation`. A number can go to another backup, because numbers start over
+  after a backup wipe, and two computers can share one entry after a disk was
+  copied. If the number means another backup now, the call is refused with
+  `restore_point_changed`. Read the list again then. Without `manifestId` the
+  number alone decides.
 - **`backup.computers {}`** returns `{items}` from the locally verified roster
   on the ordinary local operator route or to a desktop app using a paired
   connection from another computer.
@@ -1515,6 +1522,8 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `busy`, `restore_recovery_pending` | Start could not take the run slot or cannot run until restore recovery is resolved. `detail.jobId` is present when a job for this account holds the slot. |
 | `operator_declined`, `operator_presence_unavailable`, `operator_confirm_failed` | Confirmation was declined, presence could not be obtained, or confirmation failed. Pause/resume also report `detail.daemonCode` when confirmation refuses. |
 | `unknown_job` | Unknown, expired, wrong-account, or wrong-kind job id. |
+| `restore_point_changed` | The `manifestId` of a restore isn't the backup that has this number now. Nothing was written. Read the list again. |
+| `restore_point_conflict` | Restore of a backup by its number: one waits here for its upload, and the cloud has a different backup with that number, from another computer that uses the same entry. Nothing was written. |
 | `restore_whole_entry_required` | Restore of a single file with an old database log beside it at the target. Nothing was written. Restore the whole entry instead, which also replaces or deletes the other files in its folder. |
 | `restored_database_damaged` | `restore.run` with `privateTarget` and without `allowDamaged`: a database was already damaged when it was backed up, or couldn't be checked. `detail.damaged` names it. Nothing was written. |
 | `restore_installing` | Restore cancellation is too late to interrupt installation. |

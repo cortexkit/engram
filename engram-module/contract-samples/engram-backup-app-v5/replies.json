@@ -19,6 +19,7 @@
                     "device": "00000000000000000000000000000001",
                     "entry": "configs/tree",
                     "generation": 1,
+                    "manifestId": "11111111111111111111111111111111",
                     "paths": [
                       "configs/tree/data.bin"
                     ],
@@ -52,6 +53,7 @@
                     "device": "00000000000000000000000000000001",
                     "entry": "configs/tree",
                     "generation": 1,
+                    "manifestId": "11111111111111111111111111111111",
                     "paths": [
                       "configs/tree/notes"
                     ],
@@ -84,6 +86,7 @@
                     "device": "00000000000000000000000000000001",
                     "entry": "configs/tree",
                     "generation": 1,
+                    "manifestId": "11111111111111111111111111111111",
                     "paths": [
                       "configs/tree"
                     ],

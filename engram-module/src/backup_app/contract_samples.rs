@@ -178,6 +178,17 @@ impl Samples<'_> {
                 }
             }
         }
+        if (method, ty) == ("backup.browse", FrameType::Response) {
+            for item in reply["result"]["items"].as_array_mut().unwrap() {
+                for option in item["restoreOptions"].as_array_mut().unwrap() {
+                    // This ID is random. It isn't added to `ids`, because the
+                    // fixture ID of each later job counts those.
+                    let id = &mut option["params"]["manifestId"];
+                    assert!(id.as_str().and_then(crate::hex_to_16).is_some());
+                    *id = json!("11".repeat(16));
+                }
+            }
+        }
         self.normalize(&mut reply, "");
         if method == "backup.computers" {
             reply["result"]["items"]
