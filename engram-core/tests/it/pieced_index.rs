@@ -1403,6 +1403,52 @@ fn loader_subset_fetches_only_named_pieces() {
     assert!(!called);
 }
 
+/// The newest time of an entry is the backup's. All entries of a backup made by
+/// an older program have the same one, so none of them reads as older.
+#[test]
+fn both_root_formats_name_the_entries_that_are_older_than_the_backup() {
+    let mut entries = vec![
+        entry("a/one", vec![file_item("x", "one", 1)]),
+        entry("b/two", vec![file_item("x", "two", 1)]),
+        entry("c/three", vec![file_item("x", "three", 1)]),
+    ];
+    let made = entries[0].capture_stamp;
+    for (older, expected) in [
+        (vec![], BTreeMap::new()),
+        (
+            vec![(1, 5_000_000), (2, 1_999)],
+            BTreeMap::from([
+                ("b/two".to_string(), (made - 5_000_000) / 1_000),
+                ("c/three".to_string(), (made - 1_999) / 1_000),
+            ]),
+        ),
+    ] {
+        for (index, by) in older {
+            entries[index].capture_stamp -= by;
+        }
+        let verify = |commit: &SignedCommit, plaintext: &[u8]| {
+            verify_manifest_root_plaintext(
+                plaintext,
+                &expected_ref(commit),
+                None,
+                &[key().verifying_key()],
+            )
+            .unwrap()
+            .entries_read_earlier()
+        };
+        let unpieced = SignedCommit::build(header(), &entries, &key()).unwrap();
+        let plaintext = unpieced.to_manifest_plaintext(&entries).unwrap();
+        assert_eq!(verify(&unpieced, &plaintext), expected);
+
+        let packed = pack_index(&entries).unwrap();
+        let rows = fixed_rows(&packed.pieces);
+        let root = packed.into_root(rows).unwrap();
+        let pieced = SignedCommit::build_pieced(header(), &entries, &root, &key()).unwrap();
+        let plaintext = pieced.to_pieced_root_plaintext(&root).unwrap();
+        assert_eq!(verify(&pieced, &plaintext), expected);
+    }
+}
+
 #[test]
 fn loader_unpieced_roots_verify_and_load_with_no_fetches() {
     let unpieced_entries = golden_entries();

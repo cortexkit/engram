@@ -2253,6 +2253,10 @@ fn repo_over_backup_limit_at_the_final_gate_omits_in_place_without_a_restart() {
         last_good,
         "the last good copy is carried in place of the omitted capture"
     );
+    assert_eq!(
+        read_times(&state, run["generation"].as_u64())[&id],
+        read_times(&state, first["generation"].as_u64())[&id]
+    );
     repo_skip(limit, true, grown);
 
     // One object less: the last good copy no longer fits either, so the

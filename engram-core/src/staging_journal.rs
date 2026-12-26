@@ -438,6 +438,7 @@ pub(super) fn decode(body: &[u8]) -> std::io::Result<Journal> {
         page_db_exclusions: layout.page_db_exclusions,
         page_db_deaths: layout.page_db_deaths,
         unreadable_items: BTreeMap::new(),
+        carried_read_at: BTreeMap::new(),
         filetree: layout.filetree,
         capture_cost: layout.capture_cost,
         complete: layout.complete,
@@ -716,6 +717,26 @@ mod tests {
             decode(&encode(&journal).unwrap()).unwrap(),
             journal,
             "pack record fields must survive normalization"
+        );
+    }
+
+    /// An older program that is put back refuses a journal with a field it
+    /// doesn't know, and could then take nothing over from the newest backup.
+    #[test]
+    fn times_of_entries_taken_over_stay_out_of_the_file() {
+        let journal = Journal {
+            entries: BTreeMap::from([("m/tree".into(), Vec::new())]),
+            complete: true,
+            ..Default::default()
+        };
+        let with_times = Journal {
+            carried_read_at: BTreeMap::from([("m/tree".into(), 50)]),
+            ..journal.clone()
+        };
+        assert_eq!(encode(&with_times).unwrap(), encode(&journal).unwrap());
+        assert_eq!(
+            serde_json::to_vec(&with_times).unwrap(),
+            serde_json::to_vec(&journal).unwrap()
         );
     }
 

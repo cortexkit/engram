@@ -694,6 +694,19 @@ impl EngramState {
             .map_or(engram_core::commit::Selection::All, |requested| {
                 engram_core::commit::Selection::Subset(requested.entry_ids())
             });
+        // Against the whole table: the entries of this restore alone don't show
+        // when the backup was made.
+        let mut read_earlier = authenticated.entries_read_earlier();
+        if let Some(requested) = &requested {
+            let selected = requested.entry_ids();
+            read_earlier.retain(|entry_id, _| selected.contains(entry_id));
+        }
+        let reply = |mut result: serde_json::Value| {
+            if !read_earlier.is_empty() {
+                result["readAtMs"] = json!(read_earlier);
+            }
+            echo_restore_paths(result, requested_paths.as_deref())
+        };
         let piece_keys = pieced_keys_from_keystore(&ks);
         let loaded = engram_core::commit::load_entries_batched(
             authenticated,
@@ -753,7 +766,7 @@ impl EngramState {
                 dry_run: params["dryRun"].as_bool().unwrap_or(false),
                 allow_damaged,
             })?;
-            return Ok(echo_restore_paths(result, requested_paths.as_deref()));
+            return Ok(reply(result));
         }
         let mut targets = std::collections::BTreeMap::new();
         let bound_roots = if target_root.is_none() {
@@ -822,18 +835,15 @@ impl EngramState {
                     "path": path,
                 }));
             }
-            return Ok(echo_restore_paths(
-                json!({
-                    "generation": generation_label,
-                    "dryRun": true,
-                    "origin": origin.json(),
-                    "warnings": warnings,
-                    "plan": restore_plan_json(&preview.plan, &labels),
-                    "report": labels.report(preview.report),
-                    "detail": "dry run: no payload fetched or files written",
-                }),
-                requested_paths.as_deref(),
-            ));
+            return Ok(reply(json!({
+                "generation": generation_label,
+                "dryRun": true,
+                "origin": origin.json(),
+                "warnings": warnings,
+                "plan": restore_plan_json(&preview.plan, &labels),
+                "report": labels.report(preview.report),
+                "detail": "dry run: no payload fetched or files written",
+            })));
         }
         // SAFETY GUARDS (all default-on):
         // - overwrite: false → any Replace or Delete in the plan refuses
@@ -1183,7 +1193,7 @@ impl EngramState {
         }
         let damaged: Vec<_> = journal.detail.damaged.into_values().flatten().collect();
         damaged::add_to(&mut result, &damaged);
-        Ok(echo_restore_paths(result, requested_paths.as_deref()))
+        Ok(reply(result))
     }
 }
 

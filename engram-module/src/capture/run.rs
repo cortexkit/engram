@@ -65,6 +65,9 @@ pub(crate) struct RunContext {
     /// This run is on record as one with rejected module lists, so a later
     /// attempt must not count it again.
     rejection_recorded: bool,
+    /// The log already says that this run only knows roughly how old the entries
+    /// are that it takes over. Once per run.
+    carried_times_estimated: std::cell::Cell<bool>,
 }
 
 impl RunContext {
@@ -75,6 +78,7 @@ impl RunContext {
             recaptured_for_new_base: false,
             recaptured_for_lost_objects: false,
             rejection_recorded: false,
+            carried_times_estimated: Default::default(),
         }
     }
 }
@@ -1188,8 +1192,16 @@ impl EngramState {
         // A rejected module's last good entries join the journal before any
         // capture pass, so the closure budget and the closure gate below count
         // their objects exactly as publication will declare them.
+        let carried_times = CarriedTimes::new(
+            self,
+            store,
+            &ks,
+            published_head.as_ref(),
+            &run.carried_times_estimated,
+        )?;
         for (entry_id, (_, items)) in &carried.entries {
             journal.entries.insert(entry_id.clone(), items.clone());
+            carried_times.note(&mut journal, entry_id);
         }
         // The rebuild preamble is behind us; what follows is the capture walk.
         note_capture_phase(store, "capturing");
@@ -1402,6 +1414,9 @@ impl EngramState {
         let fragmentation_slack = budgeted.fragmentation_slack();
         drop(budgeted);
         drop(published_head_maps);
+        for entry_id in set_aside.copied() {
+            carried_times.note(&mut journal, entry_id);
+        }
         // A PageDb entry whose exclude_tables could not be emptied in this
         // snapshot was skipped by capture, alone: the rest of the fleet is
         // captured. Its last good copy is carried forward exactly as an absent
@@ -1442,6 +1457,7 @@ impl EngramState {
                             journal
                                 .entries
                                 .insert(entry_id.clone(), carried_items(items, *key_epoch));
+                            carried_times.note(&mut journal, entry_id);
                             format!("last good copy carried unchanged from generation {generation}")
                         }
                         None => format!(
@@ -1624,6 +1640,7 @@ impl EngramState {
                                     entry_id.to_string(),
                                     carried_items(items, base.key_epoch),
                                 );
+                                carried_times.note(&mut journal, entry_id);
                             }
                         }
                     }
@@ -1790,7 +1807,10 @@ impl EngramState {
                     .entries
                     .iter()
                     .filter(|(id, _)| ids.contains(&id.as_str()))
-                    .map(|(id, items)| (id.clone(), carried_items(items, base.key_epoch)))
+                    .map(|(id, items)| {
+                        let copy = carried_items(items, base.key_epoch);
+                        (id.clone(), (copy, carried_times.of(id)))
+                    })
                     .collect(),
                 Ok(None) => Default::default(),
                 Err((_, reason)) => {

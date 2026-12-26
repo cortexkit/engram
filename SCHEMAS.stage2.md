@@ -551,8 +551,8 @@ retired. No operator confirmation or account JWT is needed.
 The response is `{entries, sizeNote}`. Each entry has `entryId`, `device`
 (capturing device pseudonym), `deviceStatus` (`thisDevice`, `enrolledDevice`,
 or `removedDevice`), `rank`, `manifestId` (32 hex characters that name that
-backup for good), `capturedAtMs` (Unix milliseconds), `objectCount`,
-and `logicalBytes`. The daemon authenticates the generation's encrypted
+backup for good), `capturedAtMs` (when the entry's data was read, in Unix
+milliseconds), `objectCount`, and `logicalBytes`. The daemon authenticates the generation's encrypted
 manifest and reads the selected entry: `objectCount` counts distinct objects
 directly referenced by its items (not indirect support), and `logicalBytes`
 is the sum of item lengths before compression. Neither measures stored bytes;
@@ -650,6 +650,28 @@ If undo retirement fails after a commit, the entry is still in `restored` and
 also appears in `cleanupPending` (an array of entry IDs). This field is absent
 when every entry's retirement succeeded. Startup recovery retries the cleanup;
 the restored entry does not need to be installed again.
+
+### `readAtMs`: an entry that is older than its backup
+
+If a module's list or data can't be read, a backup takes that entry over from the
+backup before it. The entry keeps the time at which its data was read, also when
+it is taken over several times.
+
+`readAtMs: {"<entry ID>": <Unix milliseconds>}`
+
+`restore.run` names each entry it touches whose data was read earlier than the
+backup, in a dry run as well as in a real one. The `result` of a finished
+`restore.start` job has the same member. In `backup.browse` the time is a number
+on the entry's row. `readAtMs` is absent when there is nothing to name.
+
+- A missing time means that the entry was read with this backup, or that the
+  backup was made by a program that didn't note it.
+- The signed table has a time for each entry and none for the backup, so the
+  newest time in the whole table counts as the backup's. A backup that read no
+  entry at all therefore names none.
+- An entry that was read counts as read even if all its bytes were already backed
+  up, and even if single files in it couldn't be read. The skip report names
+  those files.
 
 ### `damaged`: a database that was damaged when it was backed up
 
@@ -1177,7 +1199,8 @@ action result.
 - **`backup.browse {generation, computer?, entry?, path?, cursor?, limit?}`**
   defaults to this computer. Without `entry`, rows have `entry`, `kind`
   (`module_database`, `folder`, `repo`, or `settings`), `size`, `items` (count),
-  and `restoreOptions`. With `entry`, the rows describe immediate children of
+  `restoreOptions`, and `readAtMs` if the entry is older than the backup (see
+  [`readAtMs`](#readatms-an-entry-that-is-older-than-its-backup)). With `entry`, the rows describe immediate children of
   the entry root or of a relative `/`-separated `path`, in name byte order:
   `name`, `kind` (`file`, `folder`, or `symlink`), `restoreOptions`, and `size`
   for files. `modifiedAt` is omitted because the signed index does not carry

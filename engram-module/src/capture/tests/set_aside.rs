@@ -44,7 +44,7 @@ fn attempt(state: &EngramState) -> (Option<String>, u64) {
 }
 
 /// A database copied with SQLite's backup API, with two pages overwritten.
-fn damage(database: &Path) {
+pub(super) fn damage(database: &Path) {
     use std::io::{Seek, SeekFrom, Write};
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -54,7 +54,7 @@ fn damage(database: &Path) {
     file.write_all(&[0xff; 4096 * 2]).unwrap();
 }
 
-fn write_whole_db_module(data_home: &Path, module: &str) {
+pub(super) fn write_whole_db_module(data_home: &Path, module: &str) {
     let dir = data_home.join(module);
     std::fs::create_dir_all(&dir).unwrap();
     let db = rusqlite::Connection::open(dir.join("store.db")).unwrap();
@@ -161,7 +161,7 @@ fn the_others_are_still_backed_up(
 
 /// A database whose log is gone although it wasn't closed: SQLite removes both
 /// files or none.
-fn lose_the_log(database: &Path) {
+pub(super) fn lose_the_log(database: &Path) {
     assert!(
         !database.with_file_name("store.db-wal").exists(),
         "SQLite removes the log when the module closes its database"

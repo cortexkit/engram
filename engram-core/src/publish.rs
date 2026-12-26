@@ -109,6 +109,8 @@ pub struct DedupSplit {
 
 /// Convert staged items into manifest entries and retain typed indirect support
 /// beside them. Upload and pin inventories cover the full generation closure.
+/// `capture_stamp` is the time of this capture. An entry taken over from an
+/// earlier backup keeps the time at which its data was read.
 pub fn journal_to_entries(
     journal: &Journal,
     dedup: &DedupMap,
@@ -127,7 +129,11 @@ pub fn journal_to_entries(
                 // Class 2 identifies filetree/database entries. Log and store
                 // mechanisms will use their own classes when implemented.
                 class: 2,
-                capture_stamp,
+                capture_stamp: journal
+                    .carried_read_at
+                    .get(entry_id)
+                    .copied()
+                    .unwrap_or(capture_stamp),
                 cursor_authority: 0,
                 items: items.iter().try_fold(
                     Vec::with_capacity(items.len()),
@@ -957,6 +963,21 @@ mod tests {
         let a = mk(&[([1; 16], 1), ([2; 16], 2)]);
         let b = mk(&[([2; 16], 2), ([1; 16], 1)]);
         assert_eq!(a.digest(), b.digest(), "scheduling order must NOT bind");
+    }
+
+    #[test]
+    fn an_entry_taken_over_keeps_its_time_and_a_captured_one_gets_the_new_one() {
+        let mut j = journal();
+        let items = j.entries["configs/tree"].clone();
+        j.entries.insert("notes/tree".into(), items);
+        j.carried_read_at = [("notes/tree".to_string(), 50)].into();
+        let split = journal_to_entries(&j, &DedupMap::default(), 0, 123).unwrap();
+        let stamps: Vec<_> = split
+            .entries
+            .iter()
+            .map(|entry| (entry.entry_id.as_str(), entry.capture_stamp))
+            .collect();
+        assert_eq!(stamps, [("configs/tree", 123), ("notes/tree", 50)]);
     }
 
     #[test]

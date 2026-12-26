@@ -158,6 +158,10 @@ fn a_project_run_uploads_the_waiting_full_backup_first() {
         None
     })));
 
+    // Read now: the waiting backup's files are deleted once the project's backup
+    // is uploaded.
+    let full = read_times(&f.state, Some(2));
+
     let reply = f.project_run("first").unwrap();
 
     assert_eq!(reply["generation"], 3);
@@ -166,6 +170,12 @@ fn a_project_run_uploads_the_waiting_full_backup_first() {
         f.module_bytes(3),
         Some(200_000),
         "the project backup must carry the module data the waiting backup held"
+    );
+    let partial = read_times(&f.state, Some(3));
+    assert_eq!(partial["mod-a/tree"], full["mod-a/tree"]);
+    assert!(
+        partial.values().max() > full.values().max(),
+        "the project itself was read"
     );
     let seen = seen.lock().unwrap();
     assert_eq!(seen.first().unwrap()["phase"], "uploading");

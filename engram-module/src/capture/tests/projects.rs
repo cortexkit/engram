@@ -112,6 +112,8 @@ fn one_unreadable_file_costs_a_project_nothing_but_its_newest_version() {
                 ("note".to_string(), digest(b"second")),
             ]
         );
+        let times = read_times(&f.state, None);
+        assert_eq!(times[&id], times["alpha/tree"], "the folder was read");
     }
     let (_, detail) = f.health();
     assert!(
@@ -132,6 +134,7 @@ fn projects_stay_in_the_backup_while_nobody_can_list_them() {
     let id = repos::entry_id(&root, "docs");
     register_test_roots(&f.state, vec![root]);
     let good = f.back_up();
+    let read = read_times(&f.state, None);
     *f.state.repo_roots_override.lock().unwrap() = Some(Err((
         Cause::EntorhinalUnavailable,
         "enumerate timed out".into(),
@@ -139,6 +142,9 @@ fn projects_stay_in_the_backup_while_nobody_can_list_them() {
     // The second one carries what the first one carried.
     for _ in 0..2 {
         assert_eq!(contents(&f.back_up(), &id), contents(&good, &id));
+        let times = read_times(&f.state, None);
+        assert_eq!(times[&id], read[&id]);
+        assert!(times["alpha/tree"] > read["alpha/tree"]);
     }
     let (health, detail) = f.health();
     assert_eq!(health, HealthStatus::Degraded);

@@ -186,7 +186,12 @@ previous generation's copies forward, health degrades with a
 whose data is there but can't be read is isolated the same way
 (`staging_faults.rs`, `capture/set_aside.rs`): only faults of the source are set
 aside, while a fault of staging, the store or the object cap still fails the
-generation. A declared
+generation. An entry carried forward keeps the time at which its data was read
+(`capture_stamp` in the signed root). `CarriedTimes` in `capture/manifest.rs`
+takes it from the signed root of the backup the entry comes from, or that
+backup's capture time in the ledger if the root can't be read. The staging journal doesn't
+store these times, because a program put back by an undone update refuses a
+journal with a field it doesn't know. A declared
 portable source that has never been captured and is still absent shows only in
 metrics (`absentPortableSources[].everCaptured: false`).
 

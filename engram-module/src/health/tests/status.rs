@@ -1435,6 +1435,10 @@ fn a_refused_table_exclusion_skips_only_its_entry_and_carries_its_last_good_copy
         object_ids(&base.entries["alpha/state"]),
         "alpha's new bytes were captured"
     );
+    let times = |run: &serde_json::Value| read_times(&state, run["generation"].as_u64());
+    let (before, after) = (times(&first), times(&second));
+    assert_eq!(after["beta/store"], before["beta/store"]);
+    assert!(after["alpha/state"] > before["alpha/state"]);
     let skips = state.status(&json!({}))["lastGeneration"]["skips"].clone();
     let skips = skips.as_array().unwrap();
     assert_eq!(skips.len(), 1, "{skips:?}");

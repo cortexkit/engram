@@ -58,6 +58,20 @@ pub(crate) fn decode_generation_manifest_with_chain(
     fetch_piece: &mut dyn FnMut([u8; 16]) -> Result<Option<Vec<u8>>, String>,
     selection: engram_core::commit::Selection,
 ) -> Result<Vec<engram_core::commit::Entry>, String> {
+    let authenticated = authenticate_generation_manifest(row, ks, wire, chain_wires)?;
+    let piece_keys = pieced_keys_from_keystore(ks);
+    engram_core::commit::load_entries(authenticated, &piece_keys, fetch_piece, selection)
+        .map(|loaded| loaded.entries)
+        .map_err(|error| format!("loading entries: {error}"))
+}
+
+/// The part of `decode_generation_manifest_with_chain` that needs no pieces.
+fn authenticate_generation_manifest(
+    row: &engram_store::GenerationRow,
+    ks: &keystore::Keystore,
+    wire: &[u8],
+    chain_wires: &dyn Fn() -> Result<Option<Vec<Vec<u8>>>, String>,
+) -> Result<engram_core::commit::AuthenticatedManifest, String> {
     let bmk = ks
         .bmk_for_epoch(row.key_epoch)
         .ok_or_else(|| format!("generation {} key epoch is unavailable", row.device_seq))?;
@@ -86,10 +100,7 @@ pub(crate) fn decode_generation_manifest_with_chain(
         ks,
     )
     .map_err(|(code, detail)| format!("verifying manifest [{code}]: {detail}"))?;
-    let piece_keys = pieced_keys_from_keystore(ks);
-    engram_core::commit::load_entries(authenticated, &piece_keys, fetch_piece, selection)
-        .map(|loaded| loaded.entries)
-        .map_err(|error| format!("loading entries: {error}"))
+    Ok(authenticated)
 }
 
 pub(crate) fn local_generation_manifest_entries(
@@ -249,6 +260,103 @@ pub(crate) struct CarryBase {
     pub(crate) generation: u64,
     pub(crate) key_epoch: u32,
     pub(crate) journal: engram_core::staging::Journal,
+}
+
+/// When the data of the entries that a capture takes over from an earlier backup
+/// was read. The new backup would otherwise claim to have read it itself, and on
+/// another computer nobody could see that such an entry is older than the rest.
+pub(crate) struct CarriedTimes<'a> {
+    kf: Option<&'a keystore::KeystoreFile>,
+    ks: &'a keystore::Keystore,
+    /// The backup that every such entry of this capture comes from.
+    base: Option<engram_store::GenerationRow>,
+    /// The times in that backup's signed root, read when the first is needed.
+    read: std::cell::OnceCell<std::collections::BTreeMap<String, u64>>,
+    /// Whether the log already says that they couldn't be read.
+    logged: &'a std::cell::Cell<bool>,
+}
+
+impl<'a> CarriedTimes<'a> {
+    pub(crate) fn new(
+        state: &'a EngramState,
+        store: &engram_store::EngramStore,
+        ks: &'a keystore::Keystore,
+        published: Option<&engram_store::GenerationRow>,
+        logged: &'a std::cell::Cell<bool>,
+    ) -> Result<Self, (String, String)> {
+        Ok(Self {
+            kf: state.keystore.as_ref(),
+            ks,
+            base: carry_base_row(store, ks, published)?,
+            read: Default::default(),
+            logged,
+        })
+    }
+
+    /// In Unix microseconds. An entry that was itself taken over keeps its time.
+    /// Without a readable root, this is when the earlier backup was captured,
+    /// which is at least never as late as the new one. `None` without an earlier
+    /// backup.
+    pub(crate) fn of(&self, entry_id: &str) -> Option<u64> {
+        let base = self.base.as_ref()?;
+        let times = self.read.get_or_init(|| {
+            self.kf
+                .ok_or_else(|| "keystore is unavailable".to_string())
+                .and_then(|kf| staged_read_times(base, kf, self.ks))
+                .unwrap_or_else(|error| {
+                    if !self.logged.replace(true) {
+                        tracing::warn!(
+                            generation_ref = base.device_seq,
+                            error = %error,
+                            "the age of data taken over from the previous backup is only \
+                            estimated, because that backup's contents list could not be read"
+                        );
+                    }
+                    Default::default()
+                })
+        });
+        let captured = base.created_at.saturating_mul(1_000_000);
+        Some(times.get(entry_id).copied().unwrap_or(captured))
+    }
+
+    pub(crate) fn note(&self, journal: &mut engram_core::staging::Journal, entry_id: &str) {
+        if let Some(read_at) = self.of(entry_id) {
+            journal.carried_read_at.insert(entry_id.to_owned(), read_at);
+        }
+    }
+}
+
+/// When the data of each entry of a backup was read, from the signed root in its
+/// staging folder.
+fn staged_read_times(
+    row: &engram_store::GenerationRow,
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+) -> Result<std::collections::BTreeMap<String, u64>, String> {
+    let path = kf.data_dir().join("staging").join(hex16(&row.pub_id));
+    let wire = std::fs::read(path.join(hex16(&row.manifest_object_id)))
+        .map_err(|error| format!("reading the local manifest: {error}"))?;
+    Ok(authenticate_generation_manifest(row, ks, &wire, &|| Ok(None))?.read_times())
+}
+
+/// The backup that a capture takes entries over from (see `carry_base_journal`).
+fn carry_base_row(
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    published: Option<&engram_store::GenerationRow>,
+) -> Result<Option<engram_store::GenerationRow>, (String, String)> {
+    match published {
+        Some(row) => Ok(Some(row.clone())),
+        None if ks.builds_on_staging() => store.generation(None).map_err(|error| {
+            (
+                "store_unreadable".to_string(),
+                format!(
+                    "cannot read the newest local generation to carry entries forward: {error:?}"
+                ),
+            )
+        }),
+        None => Ok(None),
+    }
 }
 
 /// A portable entry of a valid module whose declared source does not exist
@@ -722,20 +830,7 @@ impl EngramState {
         published: Option<&engram_store::GenerationRow>,
         not_captured: &[&str],
     ) -> Result<Option<CarryBase>, (String, String)> {
-        let unreadable = |what: &str, error: String| {
-            (
-                "store_unreadable".to_string(),
-                format!("cannot read {what} to carry entries forward: {error}"),
-            )
-        };
-        let base = match published {
-            Some(row) => Some(row.clone()),
-            None if ks.builds_on_staging() => store
-                .generation(None)
-                .map_err(|error| unreadable("the newest local generation", format!("{error:?}")))?,
-            None => None,
-        };
-        let Some(base) = base else {
+        let Some(base) = carry_base_row(store, ks, published)? else {
             return Ok(None);
         };
         let (mut journal, _) = self.resume_generation_journal(&base, ks).map_err(|error| {

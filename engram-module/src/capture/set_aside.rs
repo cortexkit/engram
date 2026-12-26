@@ -159,6 +159,14 @@ impl<'a> SetAside<'a> {
         self.failure.take()
     }
 
+    /// The entries for which an earlier copy stands in.
+    pub(crate) fn copied(&self) -> impl Iterator<Item = &str> {
+        self.sources
+            .iter()
+            .filter(|source| source.copy_from.is_some())
+            .map(|source| source.entry_id.as_str())
+    }
+
     /// One generation skip row per entry left out: whose data it is, what is
     /// wrong with it, and whether its last good copy stands in.
     pub(crate) fn skips(&self) -> Vec<engram_store::GenerationCaptureSkip> {

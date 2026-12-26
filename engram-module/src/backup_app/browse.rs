@@ -185,9 +185,16 @@ impl EngramState {
         let selected = ids[start..end].iter().map(|id| (*id).into()).collect();
         let entries = source::read_entries(&target, &ks, &root, Selection::Subset(selected))?;
         let options = RestoreOptions::new(self, key, ks.device_pseudonym, &entries);
+        let read_earlier = root.entries_read_earlier();
         let items = entries
             .iter()
-            .map(|entry| options.node(key, entry))
+            .map(|entry| {
+                let mut row = options.node(key, entry)?;
+                if let Some(read_at) = read_earlier.get(&entry.entry_id) {
+                    row["readAtMs"] = json!(read_at);
+                }
+                Ok::<_, Refusal>(row)
+            })
             .collect::<Result<_, _>>()?;
         Ok(browse.reply(key, items, (end < ids.len()).then(|| ids[end - 1])))
     }

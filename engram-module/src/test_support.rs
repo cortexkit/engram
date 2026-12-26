@@ -1509,6 +1509,21 @@ pub(crate) fn pieced_root_rows(
     }
 }
 
+/// When the data of each entry was read, as the signed root of a backup says.
+/// The newest backup if no number is given.
+pub(crate) fn read_times(
+    state: &EngramState,
+    generation: Option<u64>,
+) -> std::collections::BTreeMap<String, u64> {
+    let store = state.store.as_ref().unwrap();
+    let row = store.generation(generation).unwrap().unwrap();
+    pieced_root_for_row(state, &row)
+        .entries
+        .into_iter()
+        .map(|entry| (entry.entry_id, entry.capture_stamp))
+        .collect()
+}
+
 pub(crate) fn pieced_root_for_row(
     state: &EngramState,
     row: &engram_store::GenerationRow,

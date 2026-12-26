@@ -923,6 +923,38 @@ impl AuthenticatedManifest {
                 .collect(),
         }
     }
+
+    /// When the data of each entry was read, in Unix microseconds. A backup made
+    /// before carried entries kept their time names its own for all of them.
+    pub fn read_times(&self) -> std::collections::BTreeMap<String, u64> {
+        match self {
+            Self::Unpieced(verified) => verified
+                .entries
+                .iter()
+                .map(|e| (e.entry_id.clone(), e.capture_stamp))
+                .collect(),
+            Self::Pieced(authenticated) => authenticated
+                .root
+                .entries
+                .iter()
+                .map(|e| (e.entry_id.clone(), e.capture_stamp))
+                .collect(),
+        }
+    }
+
+    /// The entries whose data is older than the backup, each with the time at
+    /// which it was read, in Unix milliseconds. The root has no time of its own,
+    /// so the backup's is the newest one of an entry: if the backup read no entry
+    /// at all, none of them stands out here.
+    pub fn entries_read_earlier(&self) -> std::collections::BTreeMap<String, u64> {
+        let mut times = self.read_times();
+        let made = times.values().max().copied().unwrap_or(0);
+        times.retain(|_, read_at| *read_at < made);
+        for read_at in times.values_mut() {
+            *read_at /= 1_000;
+        }
+        times
+    }
 }
 
 /// Authenticate either body format and return its authenticated root. The

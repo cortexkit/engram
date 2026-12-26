@@ -590,6 +590,12 @@ pub struct Journal {
     /// Item paths, per entry, that couldn't be read by this capture.
     #[serde(skip)]
     pub unreadable_items: BTreeMap<String, Vec<String>>,
+    /// When the data of each entry taken over from an earlier backup was read,
+    /// in Unix microseconds. An entry that isn't named here was read by this
+    /// capture. Never written to the journal file, whose older readers refuse a
+    /// field they don't know: the signed root of the backup has the same times.
+    #[serde(skip)]
+    pub carried_read_at: BTreeMap<String, u64>,
     /// Capture I/O derived without additional reads. Legacy journals predate the
     /// gauge and default to zero, but only a live capture copies this value into
     /// the attempt latch, so an old journal is never presented as a measurement.
@@ -659,6 +665,7 @@ impl From<JournalRead> for Journal {
             page_db_exclusions: read.page_db_exclusions,
             filetree: read.filetree,
             unreadable_items: BTreeMap::new(),
+            carried_read_at: BTreeMap::new(),
             capture_cost: read.capture_cost,
             complete: read.complete,
         }
