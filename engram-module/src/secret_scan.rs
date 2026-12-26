@@ -7,9 +7,10 @@
 //! pretty), as lowercase and uppercase hex, and as standard and URL-safe
 //! base64 at each of the three byte alignments a key can have inside a longer
 //! base64 text. The daemon unit tests and the integration tests share this
-//! file, so it depends on nothing in either crate.
+//! file.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -89,9 +90,13 @@ fn hex(bytes: &[u8], digits: &[u8; 16]) -> Vec<u8> {
 }
 
 /// Every named key found in the file at `path`, in any encoding.
-pub(crate) fn scan_file(path: &Path, secrets: &[(String, Vec<u8>)]) -> Vec<Finding> {
+pub(crate) fn scan_file(path: &Path, secrets: &[(String, impl AsRef<[u8]>)]) -> Vec<Finding> {
     let body =
         std::fs::read(path).unwrap_or_else(|error| panic!("scan {}: {error}", path.display()));
+    scan_contents(path, &body, secrets)
+}
+
+fn scan_contents(path: &Path, body: &[u8], secrets: &[(String, impl AsRef<[u8]>)]) -> Vec<Finding> {
     let stripped = body
         .iter()
         .copied()
@@ -101,7 +106,7 @@ pub(crate) fn scan_file(path: &Path, secrets: &[(String, Vec<u8>)]) -> Vec<Findi
         .iter()
         .enumerate()
         .flat_map(|(secret, (_, bytes))| {
-            encodings(bytes)
+            encodings(bytes.as_ref())
                 .into_iter()
                 .map(move |(encoding, bytes, in_stripped)| Pattern {
                     secret,
@@ -112,7 +117,7 @@ pub(crate) fn scan_file(path: &Path, secrets: &[(String, Vec<u8>)]) -> Vec<Findi
         })
         .collect::<Vec<_>>();
     let mut found = Vec::new();
-    for (text, stripped_text) in [(&body, false), (&stripped, true)] {
+    for (text, stripped_text) in [(body, false), (&stripped, true)] {
         let mut by_prefix: HashMap<&[u8], Vec<&Pattern>> = HashMap::new();
         for pattern in patterns.iter().filter(|p| p.in_stripped == stripped_text) {
             assert!(
@@ -146,7 +151,34 @@ pub(crate) fn scan_file(path: &Path, secrets: &[(String, Vec<u8>)]) -> Vec<Findi
 
 /// Every named key found in any regular file under `root`. Symbolic links
 /// are not followed, so the scan stays inside `root`.
-pub(crate) fn scan_tree(root: &Path, secrets: &[(String, Vec<u8>)]) -> Vec<Finding> {
+pub(crate) fn scan_tree(root: &Path, secrets: &[(String, impl AsRef<[u8]>)]) -> Vec<Finding> {
+    scan_tree_with(root, secrets, None, |path| std::fs::read(path))
+}
+
+/// A live scan may defer only the known store lease, and only when Windows
+/// refuses a read because it is locked. The fixture must scan again after
+/// releasing the lease.
+pub(crate) fn scan_live_tree(
+    root: &Path,
+    secrets: &[(String, impl AsRef<[u8]>)],
+    store_lease: &Path,
+) -> Vec<Finding> {
+    assert_store_lease_present(store_lease);
+    scan_tree_with(
+        root,
+        secrets,
+        cfg!(windows).then_some(store_lease),
+        |path| std::fs::read(path),
+    )
+}
+
+pub(crate) fn scan_tree_with(
+    root: &Path,
+    secrets: &[(String, impl AsRef<[u8]>)],
+    deferred_store_lease: Option<&Path>,
+    read: impl Fn(&Path) -> io::Result<Vec<u8>>,
+) -> Vec<Finding> {
+    const ERROR_LOCK_VIOLATION: i32 = 33;
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -154,11 +186,18 @@ pub(crate) fn scan_tree(root: &Path, secrets: &[(String, Vec<u8>)]) -> Vec<Findi
             .unwrap_or_else(|error| panic!("scan {}: {error}", dir.display()));
         for entry in entries {
             let entry = entry.unwrap();
+            let path = entry.path();
             let kind = entry.file_type().unwrap();
             if kind.is_dir() {
-                pending.push(entry.path());
-            } else if kind.is_file() && !is_held_lease(&entry.path()) {
-                found.extend(scan_file(&entry.path(), secrets));
+                pending.push(path);
+            } else if kind.is_file() {
+                match read(&path) {
+                    Ok(body) => found.extend(scan_contents(&path, &body, secrets)),
+                    Err(error)
+                        if deferred_store_lease == Some(path.as_path())
+                            && error.raw_os_error() == Some(ERROR_LOCK_VIOLATION) => {}
+                    Err(error) => panic!("scan {}: {error}", path.display()),
+                }
             }
         }
     }
@@ -166,20 +205,33 @@ pub(crate) fn scan_tree(root: &Path, secrets: &[(String, Vec<u8>)]) -> Vec<Findi
     found
 }
 
-/// Whether a running module holds this lease file. Windows lets nobody else read
-/// one meanwhile. The lease library writes it and never sees a key.
-pub(crate) fn is_held_lease(path: &Path) -> bool {
-    const ERROR_LOCK_VIOLATION: i32 = 33;
-    cfg!(windows)
-        && path
-            .extension()
-            .is_some_and(|extension| extension == "lease")
-        && std::fs::read(path)
-            .is_err_and(|error| error.raw_os_error() == Some(ERROR_LOCK_VIOLATION))
+/// Derive the exact lease filename using the library in an empty directory,
+/// without guessing from the files that the fixture later needs to scan.
+pub(crate) fn sqlite_store_lease(dir: &Path, module: &str, namespace: &str) -> PathBuf {
+    use cortexkit_lease::{FileLeaseStore, LeaseKey, LeaseStore};
+
+    let example = tempfile::tempdir().unwrap();
+    let lease = FileLeaseStore::new(example.path())
+        .acquire(&LeaseKey::new(module, "sqlite", namespace))
+        .unwrap();
+    let mut files = std::fs::read_dir(example.path()).unwrap();
+    let name = files.next().unwrap().unwrap().file_name();
+    assert!(files.next().is_none());
+    drop(lease);
+    dir.join(name)
 }
 
-/// How many files `scan_tree` reads under `root`, so a test can show its scan
-/// covered the files it meant to.
+/// Unlocking leaves the lease file behind. Assert the complete scan can see
+/// it rather than silently accepting a missing or substituted file.
+pub(crate) fn assert_store_lease_present(path: &Path) {
+    assert!(
+        std::fs::symlink_metadata(path).is_ok_and(|entry| entry.file_type().is_file()),
+        "expected store lease at {}",
+        path.display()
+    );
+}
+
+/// How many regular files a complete scan reads under `root`.
 pub(crate) fn file_count(root: &Path) -> usize {
     let mut count = 0;
     let mut pending = vec![root.to_path_buf()];

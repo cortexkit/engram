@@ -5,7 +5,10 @@
 
 use super::transport_tests::fixture_with;
 use super::*;
-use crate::secret_scan::{file_count, scan_file, scan_tree};
+use crate::secret_scan::{
+    assert_store_lease_present, file_count, scan_file, scan_live_tree, scan_tree, scan_tree_with,
+    sqlite_store_lease,
+};
 use base64::Engine as _;
 use engram_core::control::{ControlRecord, RecordBody};
 
@@ -615,8 +618,14 @@ fn no_file_engram_writes_after_migration_holds_a_key() {
     }
     assert!(file_count(&path.join("staging")) > 0);
     assert!(file_count(&output) > 4);
-    // Windows prevents reads of the store lease while the state holds it.
+    let lease = sqlite_store_lease(&path, "engram-export-test", "engram");
+    let live = scan_live_tree(&path, &secrets, &lease);
+    assert!(
+        live.is_empty(),
+        "keys in files before store close: {live:?}"
+    );
     drop(state);
+    assert_store_lease_present(&lease);
     let after = scan_tree(&path, &secrets);
     assert!(after.is_empty(), "keys in files engram wrote: {after:?}");
 
@@ -711,4 +720,41 @@ fn the_secret_scan_finds_every_encoding_of_a_key() {
     std::fs::write(dir.join("clean"), b"nothing secret here, just text").unwrap();
     assert!(scan_file(&dir.join("clean"), &secrets).is_empty());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_live_secret_scan_defers_only_the_locked_store_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let lease = dir.path().join("store.lease");
+    let other = dir.path().join("other.lease");
+    let key = [0xA5; 32];
+    let secrets = [("key".to_owned(), key)];
+    fs::write(&lease, key).unwrap();
+    fs::write(&other, b"other file").unwrap();
+    assert_eq!(file_count(dir.path()), 2);
+
+    // Simulate Windows read errors so this policy is tested on every platform.
+    let scan = |unreadable: &Path, error_code| {
+        scan_tree_with(dir.path(), &secrets, Some(&lease), |path| {
+            if path == unreadable {
+                Err(std::io::Error::from_raw_os_error(error_code))
+            } else {
+                fs::read(path)
+            }
+        })
+    };
+    assert!(scan(&lease, 33).is_empty());
+    for (unreadable, error_code) in [(&other, 33), (&lease, 5)] {
+        let failed = std::panic::catch_unwind(|| scan(unreadable, error_code));
+        assert!(
+            failed.is_err(),
+            "read error for {} was hidden",
+            unreadable.display()
+        );
+    }
+
+    let live = scan_live_tree(dir.path(), &secrets, &lease);
+    assert!(live.iter().any(|finding| finding.path == lease));
+    let complete = scan_tree(dir.path(), &secrets);
+    assert!(complete.iter().any(|finding| finding.path == lease));
 }

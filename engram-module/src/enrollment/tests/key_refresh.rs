@@ -58,9 +58,8 @@ fn a_computer_that_stayed_gets_the_keys_and_keeps_everything_else() {
         "no card, and nothing stored about the request"
     );
     for home in [&home.a, &home.b] {
-        for secret in [&after.bmks[1].1, &*request.one_time] {
-            assert!(!home.holds(secret), "a key is in a file");
-        }
+        home.assert_key_not_in_files(&after.bmks[1].1, "refreshed backup key");
+        home.assert_key_not_in_files(&request.one_time, "one-time key");
     }
     // The same answer again is no news.
     home.b.state.add_answered_keys(&request, &answer).unwrap();
@@ -325,7 +324,8 @@ fn the_recovery_key_adds_the_missing_keys_and_changes_nothing_else() {
     );
     let store = home.b.state.store.as_ref().unwrap();
     assert!(store.pending_recovery_confirm().unwrap().is_none());
-    assert!(!home.b.holds(&after.bmks[1].1), "a key is in a file");
+    home.b
+        .assert_key_not_in_files(&after.bmks[1].1, "recovered backup key");
     assert!(!reply.to_string().contains(&hex32(&after.bmks[1].1)));
     assert!(!home.b.state.lacks_backup_keys());
 

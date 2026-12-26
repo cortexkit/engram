@@ -245,9 +245,8 @@ fn setting_an_old_setup_aside_survives_a_crash_after_any_step() {
         assert_eq!(earlier.len(), 1, "{what}");
         assert_eq!(earlier[0].account_id, ACCOUNT, "{what}");
         assert_eq!(earlier[0].bmk(0), Some(&old.bmks[0].1), "{what}");
-        for secret in [&old.device_seed, &old.bmks[0].1] {
-            assert!(!b.holds(secret), "a key is in a file: {what}");
-        }
+        b.assert_key_not_in_files(&old.device_seed, &format!("{what}: old device seed"));
+        b.assert_key_not_in_files(&old.bmks[0].1, &format!("{what}: old backup key"));
         let (_, seed) = vault.item("earlier-keys").unwrap();
         let seed = String::from_utf8(seed).unwrap();
         assert!(!seed.contains(&hex32(&old.device_seed)), "{what}");

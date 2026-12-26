@@ -570,7 +570,7 @@ async fn no_file_engram_writes_holds_a_key_after_migration() {
             "the legacy keystore's {name} is flagged: {before:?}"
         );
     }
-    let (_module, mut consumer, route) = crash_and_restart_engram_route(&daemon, module).await;
+    let (module, mut consumer, route) = crash_and_restart_engram_route(&daemon, module).await;
     assert_eq!(
         backup_status(&mut consumer, route, 10).await["keystoreError"],
         Value::Null
@@ -622,6 +622,19 @@ async fn no_file_engram_writes_holds_a_key_after_migration() {
             .any(|line| line.contains("a backup is done")),
         "the log that is scanned below covers the backup"
     );
+    assert!(support::secret_scan::file_count(&data) > 2);
+    let keystore = keystore_path(&daemon);
+    let lease =
+        support::secret_scan::sqlite_store_lease(keystore.parent().unwrap(), MODULE_ID, "default");
+    let mut live = support::secret_scan::scan_live_tree(&data, &secrets, &lease);
+    live.extend(support::secret_scan::scan_tree(&logs, &secrets));
+    assert!(
+        live.is_empty(),
+        "keys in files before module stop: {live:?}"
+    );
+
+    module.stop().await;
+    support::secret_scan::assert_store_lease_present(&lease);
     assert!(support::secret_scan::file_count(&data) > 2);
     let mut after = support::secret_scan::scan_tree(&data, &secrets);
     after.extend(support::secret_scan::scan_tree(&logs, &secrets));

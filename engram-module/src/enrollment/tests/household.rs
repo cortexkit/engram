@@ -3,18 +3,50 @@
 
 use super::test_cloud::TestCloud;
 use crate::enrollment::recovery_seal::{vault_genesis, with_test_reply, RecoverySealKey};
-use crate::test_support::ceremony_test_state_at;
+use crate::secret_scan::{
+    assert_store_lease_present, scan_live_tree, scan_tree, sqlite_store_lease,
+};
+use crate::test_support::{ceremony_test_state_at, ceremony_test_storage_descriptor};
 use crate::*;
 use ed25519_dalek::SigningKey;
 use engram_core::control::{self, ControlRecord, RecordBody};
-use std::path::Path;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use zeroize::Zeroizing;
 
 pub(super) const ACCOUNT: [u8; 16] = [0x96; 16];
 
 pub(super) struct Home {
-    pub directory: tempfile::TempDir,
+    // Drop the store before the final scan, but keep the fixture's files until
+    // the scan finishes. Struct fields are dropped in declaration order.
     pub state: EngramState,
+    scan_after_close: ScanAfterClose,
+    pub directory: tempfile::TempDir,
+}
+
+#[derive(Default)]
+struct ScanAfterClose {
+    lease: OnceLock<PathBuf>,
+    keys: Mutex<Vec<(String, Zeroizing<Vec<u8>>)>>,
+}
+
+impl Drop for ScanAfterClose {
+    fn drop(&mut self) {
+        // A failed live assertion is already a test failure.
+        if std::thread::panicking() {
+            return;
+        }
+        let keys = self.keys.get_mut().unwrap();
+        if !keys.is_empty() {
+            let lease = self.lease.get().unwrap();
+            assert_store_lease_present(lease);
+            let found = scan_tree(lease.parent().unwrap(), keys);
+            assert!(
+                found.is_empty(),
+                "keys in files after store close: {found:?}"
+            );
+        }
+    }
 }
 
 impl Home {
@@ -24,7 +56,11 @@ impl Home {
         if let Some(cloud) = cloud {
             state.settings.test_cloud_url(&cloud.url);
         }
-        Self { directory, state }
+        Self {
+            state,
+            scan_after_close: ScanAfterClose::default(),
+            directory,
+        }
     }
 
     /// Start again, as Engram does: records without an enrollment go first.
@@ -52,29 +88,17 @@ impl Home {
         std::fs::read(self.directory.path().join("keystore.json")).unwrap()
     }
 
-    /// Whether any file here holds these bytes, as they are or in a text form.
-    pub fn holds(&self, secret: &[u8; 32]) -> bool {
-        let forms = [
-            secret.to_vec(),
-            hex32(secret).into_bytes(),
-            engram_core::jwt::b64url_encode(secret).into_bytes(),
-        ];
-        fn walk(path: &Path, forms: &[Vec<u8>]) -> bool {
-            std::fs::read_dir(path).unwrap().any(|entry| {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    return walk(&path, forms);
-                }
-                if crate::secret_scan::is_held_lease(&path) {
-                    return false;
-                }
-                let bytes = std::fs::read(&path).unwrap();
-                forms
-                    .iter()
-                    .any(|form| bytes.windows(form.len()).any(|window| window == form))
-            })
-        }
-        walk(self.directory.path(), &forms)
+    /// Check the running fixture now and scan all its files again after close.
+    pub fn assert_key_not_in_files(&self, secret: &[u8; 32], what: &str) {
+        let root = self.directory.path();
+        let lease = self.scan_after_close.lease.get_or_init(|| {
+            let descriptor = ceremony_test_storage_descriptor(root);
+            sqlite_store_lease(root, &descriptor.module_id, &descriptor.storage_namespace)
+        });
+        let key = [(what.to_owned(), Zeroizing::new(secret.to_vec()))];
+        let found = scan_live_tree(root, &key, lease);
+        assert!(found.is_empty(), "a key is in a file: {found:?}");
+        self.scan_after_close.keys.lock().unwrap().extend(key);
     }
 }
 

@@ -472,7 +472,6 @@ pub(crate) struct ModuleProcess {
 }
 
 impl ModuleProcess {
-    #[cfg(unix)]
     pub(crate) async fn stop(&self) {
         let ModuleChild::Supervised(module) = &self.child else {
             panic!("orderly shutdown needs a supervised module");
@@ -503,27 +502,25 @@ impl ModuleChild {
                 Ok(())
             };
         };
+        // Check the supervisor's recorded start time just before stopping the
+        // module, not its descendants. Linux uses a process file descriptor
+        // when available; Windows retains a limited-access process handle.
+        let start = status
+            .process_start_time
+            .ok_or_else(|| Error::other("supervised process has no recorded creation time"))?;
+        let process = subc_os::Process::open(pid)?
+            .ok_or_else(|| Error::other("supervised process is no longer present"))?;
+        if process.observe().map(|observation| observation.start_time) != Some(start) {
+            return Err(Error::other(
+                "supervised process creation time did not match",
+            ));
+        }
         #[cfg(unix)]
-        rustix::process::kill_process(
-            rustix::process::Pid::from_raw(pid as i32)
-                .ok_or_else(|| Error::other("invalid supervised process ID"))?,
-            rustix::process::Signal::KILL,
-        )?;
+        if !process.signal(subc_os::Signal::Kill)? {
+            return Err(Error::other("supervised process exited before termination"));
+        }
         #[cfg(windows)]
         {
-            // The protected process grants only limited query, wait and terminate
-            // access. Check the supervisor's creation time on that same handle
-            // before stopping the module, not its descendants.
-            let start = status
-                .process_start_time
-                .ok_or_else(|| Error::other("supervised process has no recorded creation time"))?;
-            let process = subc_os::Process::open(pid)?
-                .ok_or_else(|| Error::other("supervised process is no longer present"))?;
-            if process.observe().map(|observation| observation.start_time) != Some(start) {
-                return Err(Error::other(
-                    "supervised process creation time did not match",
-                ));
-            }
             if !process.terminate_with_exit_code(1)? {
                 return Err(Error::other("supervised process exited before termination"));
             }

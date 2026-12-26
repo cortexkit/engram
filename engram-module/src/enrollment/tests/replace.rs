@@ -152,8 +152,12 @@ fn assert_new_place(home: &Household, old: &keystore::Keystore, before: &Before,
         b.file().test_vault().item("engram.ceremony").is_none(),
         "{what}"
     );
-    for secret in [&now.device_seed, &old.device_seed, &now.bmks[0].1] {
-        assert!(!b.holds(secret), "a key is in a file: {what}");
+    for (name, secret) in [
+        ("new device seed", &now.device_seed),
+        ("old device seed", &old.device_seed),
+        ("backup key", &now.bmks[0].1),
+    ] {
+        b.assert_key_not_in_files(secret, &format!("{what}: {name}"));
     }
     let roster = control::verify_chain(&home.chain()).unwrap();
     assert_eq!(
@@ -749,7 +753,7 @@ fn the_recovery_key_replaces_lost_keys_and_survives_a_crash_after_any_step() {
         assert!(now.old_entry().is_some(), "{what}");
         old_entry_goes_after_a_week(&home.b);
         assert!(!remembers(&home.b), "{what}");
-        assert!(!home.b.holds(&now.device_seed), "{what}");
+        home.b.assert_key_not_in_files(&now.device_seed, &what);
         let roster = control::verify_chain(&home.chain()).unwrap();
         assert!(
             !roster
@@ -1091,7 +1095,9 @@ async fn an_interrupted_replacement_goes_on_without_a_restart() {
     })
     .unwrap();
     let (_cloud, _a, blobs) = cloud;
-    let Home { directory, state } = b;
+    let Home {
+        directory, state, ..
+    } = b;
     let state = std::sync::Arc::new(state);
     let resume = tokio::spawn(replace::resume(std::sync::Arc::clone(&state)));
     let interrupted = std::sync::Arc::clone(&state);
