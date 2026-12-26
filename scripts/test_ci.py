@@ -102,7 +102,9 @@ class CiTests(unittest.TestCase):
         self.assertIn("ci-windows-worker.py stage", prepare["run"])
         self.assertEqual(upload["with"]["path"], "${{ runner.temp }}/engram-worker-upload/")
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
-        download, restore, run = jobs["tests"]["steps"][-3:]
+        download, restore, ownership, run = jobs["tests"]["steps"][-4:]
+        self.assertEqual(ownership["if"], "matrix.suite == 'core'")
+        self.assertIn("engram-worker-harness --lib processes::windows::tests", ownership["run"])
         self.assertEqual(download["uses"], "actions/download-artifact@v4")
         self.assertEqual(download["with"]["name"], "${{ needs.worker.outputs.artifact }}")
         self.assertNotIn("run-id", download["with"])
