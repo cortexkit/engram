@@ -35,7 +35,9 @@ fn names_another_container(
 ) -> Result<Option<bool>, VerifyError> {
     let record = store.session_cloud_record(session).map_err(store_error)?;
     let Some((known, known_seq)) = record.confirmed else {
-        return Ok(Some(false));
+        // The program can have stopped while it brought in the conversation for
+        // the first time. The signed state is stored by then, but no head.
+        return Ok(None);
     };
     if known == blob.object_id {
         return Ok(Some(false));
