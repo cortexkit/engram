@@ -310,6 +310,35 @@ fn restore_verify_and_export_of_a_published_backup_read_its_data_from_the_cloud(
     assert!(detail.contains("could not be read"), "{detail}");
 }
 
+/// Between the two equal files lies another one, so the reader has let go of their
+/// chunks by the time it needs them again.
+#[test]
+fn a_restore_downloads_a_chunk_that_two_files_share_only_once() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xee) else { return };
+    let large = std::fs::read(f.source.join("tree/large.bin")).unwrap();
+    let other: Vec<u8> = large.iter().rev().copied().collect();
+    std::fs::write(f.source.join("tree/middle.bin"), other).unwrap();
+    std::fs::write(f.source.join("tree/same.bin"), large).unwrap();
+    let (_, staged) = f.stage();
+    let is_chunk = |bytes: &[u8]| {
+        parse_header(bytes).is_ok_and(|header| header.object_type == ObjectType::Chunk)
+    };
+    let chunks: Vec<String> = staged
+        .iter()
+        .filter(|(_, bytes)| is_chunk(bytes))
+        .map(|(name, _)| format!("/o/{}", name.to_str().unwrap()))
+        .collect();
+    let row = f.publish();
+
+    f.proxy.take_requests();
+    f.restore(&row, "restored").unwrap();
+    let mut read = object_reads(f.proxy.take_requests());
+    read.retain(|path| chunks.contains(path));
+    read.sort();
+    assert_eq!(read, chunks);
+}
+
 /// The cloud can't hold a backup that it doesn't know. What this computer has of
 /// it is enough together with the uploaded backup that the rest is reused from,
 /// which has to be held instead.

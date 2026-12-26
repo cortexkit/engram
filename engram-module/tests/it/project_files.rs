@@ -208,6 +208,14 @@ fn project_files_bring_reads_an_offline_computer_and_refuses_a_lost_pin() {
         let source = a.home.join("a");
         fs::create_dir_all(source.join("docs")).unwrap();
         fs::write(source.join("docs/note.txt"), b"from the offline computer").unwrap();
+        // Files that rest are packed apart from files that just changed, so in the
+        // order of their names these alternate between two packs.
+        for (name, days) in [("a", 3), ("b", 0), ("c", 3)] {
+            let path = source.join("docs").join(name);
+            fs::write(&path, name).unwrap();
+            let changed = std::time::SystemTime::now() - Duration::from_secs(days * 86_400);
+            fs::File::options().write(true).open(path).unwrap().set_modified(changed).unwrap();
+        }
         fs::write(source.join("one.txt"), b"single included file").unwrap();
         fs::write(source.join(".engram"), "docs\none.txt\n").unwrap();
         git(&source, &["init", "--quiet"]);
@@ -257,7 +265,7 @@ fn project_files_bring_reads_an_offline_computer_and_refuses_a_lost_pin() {
         proxy.take_requests();
         let preview = rpc(&mut sb, rb, 8, "project_files.preview", query.clone()).await;
         assert_eq!(preview["result"]["generation"], generation);
-        assert_eq!(preview["result"]["newFiles"], json!(["docs/note.txt","one.txt"]));
+        assert_eq!(preview["result"]["newFiles"], json!(["docs/a","docs/b","docs/c","docs/note.txt","one.txt"]));
         assert!(fs::read_dir(&target).unwrap().next().is_none());
         assert!(!proxy.take_requests().iter().any(|request| request.path.ends_with("/restore")));
 
@@ -275,9 +283,21 @@ fn project_files_bring_reads_an_offline_computer_and_refuses_a_lost_pin() {
 
         let prompts = || support::prompt_events(&b.home.join("operator.events")).len();
         let before = prompts();
+        proxy.take_requests();
         let out = rpc(&mut sb, rb, 10, "project_files.bring", bring.clone()).await;
         assert_eq!(prompts(), before + 1);
-        assert_eq!(out["result"]["newFilesCount"], 2);
+        assert_eq!(out["result"]["newFilesCount"], 5);
+        let mut objects: Vec<_> = proxy.take_requests().into_iter()
+            .filter(|request| request.method == "GET" && request.path.starts_with("/o/"))
+            .map(|request| request.path)
+            .collect();
+        objects.sort();
+        let all = objects.clone();
+        objects.dedup();
+        assert_eq!(all, objects, "an object was downloaded twice");
+        // The two packs of the folder and the one of the single file.
+        assert!(objects.len() >= 3, "{objects:?}");
+        assert_eq!(fs::read(target.join("docs/c")).unwrap(), b"c");
         assert_eq!(fs::read(target.join("docs/note.txt")).unwrap(), b"from the offline computer");
         assert_eq!(fs::read(target.join("one.txt")).unwrap(), b"single included file");
         fs::remove_file(target.join("one.txt")).unwrap();
@@ -291,7 +311,7 @@ fn project_files_bring_reads_an_offline_computer_and_refuses_a_lost_pin() {
         let last = &sources["result"][0];
         assert_eq!(last["from"]["computer"], computer["computer"]);
         assert_eq!(last["from"]["machine"], machine);
-        assert_eq!(last["lastBring"]["newFiles"], 2);
+        assert_eq!(last["lastBring"]["newFiles"], 5);
         b.stop().await;
     });
 }
