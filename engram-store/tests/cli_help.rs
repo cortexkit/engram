@@ -55,6 +55,12 @@ fn store_examples_print_help_and_refuse_unknown() {
     assert!(!stdout.is_empty(), "rehearse_open --help prints usage");
     let (code, _, _) = run(&bin, &["-h"]);
     assert_eq!(code, 0, "rehearse_open -h exits 0");
+    let (code, stdout, _) = run(&bin, &["--bogus", "-h"]);
+    assert_eq!(
+        code, 0,
+        "rehearse_open help takes precedence over unknown options"
+    );
+    assert!(!stdout.is_empty(), "rehearse_open help prints usage");
     let (code, _, stderr) = run(&bin, &["--bogus"]);
     assert_eq!(code, 2, "rehearse_open unknown option exits 2");
     assert!(

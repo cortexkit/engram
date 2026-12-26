@@ -7,16 +7,17 @@
 
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 
-#[path = "support/cli.rs"]
-mod cli;
-
 fn main() {
     const USAGE: &str = "usage: rehearse_open [--help] <dir holding store.db>\nOpen a copy of an engram store with this build's migrations. Never point it at the live store.";
     let args: Vec<String> = std::env::args().skip(1).collect();
-    cli::check_help(&args, USAGE);
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{USAGE}");
+        std::process::exit(0);
+    }
     for arg in &args {
         if arg.starts_with('-') {
-            cli::refuse_unknown(arg);
+            eprintln!("unknown option `{arg}`");
+            std::process::exit(2);
         }
     }
     let dir = match args.first() {
