@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::Instant;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) const CANCELLED: &str = "job_cancelled";
 
@@ -13,6 +14,9 @@ pub(crate) struct Job {
     id: [u8; 16],
     scope: Scope,
     progress: Mutex<Progress>,
+    /// Cancelled together with `Progress::cancel_requested`, for the reads that run
+    /// in the background.
+    stop: CancellationToken,
     terminal: watch::Sender<bool>,
 }
 
@@ -40,6 +44,7 @@ impl Job {
                 satisfied: HashSet::new(),
                 downloading_since: None,
             }),
+            stop: CancellationToken::new(),
             terminal: watch::channel(false).0,
         }
     }
@@ -77,8 +82,13 @@ impl Job {
         let answer = request.commit(&self.scope, |_, _| Ok(Ok(progress.status.json())))?;
         if !progress.status.phase.terminal() && !progress.export_sealed {
             progress.cancel_requested = true;
+            self.stop.cancel();
         }
         Ok(answer)
+    }
+
+    pub(crate) fn stop(&self) -> CancellationToken {
+        self.stop.clone()
     }
 
     pub(crate) fn cancelled(&self) -> bool {

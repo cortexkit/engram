@@ -9,8 +9,10 @@ impl CloudError {
     /// The schedule stops making backups after three failures that somebody has to
     /// deal with. An outage passes without that, so it isn't one of them.
     pub(crate) fn is_outage(&self) -> bool {
-        matches!(self, Self::Unanswered(_) | Self::UploadTransport { .. })
-            || matches!(self.http_status(), Some(401 | 408 | 429 | 500..=599))
+        matches!(
+            self,
+            Self::Unanswered(_) | Self::NotAsked | Self::UploadTransport { .. }
+        ) || matches!(self.http_status(), Some(401 | 408 | 429 | 500..=599))
             || self.is_stale_head_mint_refusal()
             || matches!(self, Self::Rejected(_, detail)
                 if LocalFault::marked_in(detail) == Some(LocalFault::Clock))
@@ -42,6 +44,7 @@ mod tests {
         };
         for error in [
             CloudError::Unanswered("reset".into()),
+            CloudError::NotAsked,
             CloudError::UploadTransport {
                 attempts: 8,
                 detail: "reset".into(),

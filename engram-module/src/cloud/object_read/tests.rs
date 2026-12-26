@@ -91,3 +91,95 @@ fn a_read_answered_by_a_gateway_error_is_asked_again() {
     ));
     assert_eq!(server.join().unwrap().len(), 1);
 }
+
+/// A run over thousands of objects would otherwise spend the full retry time of one
+/// read on each of them.
+#[test]
+fn a_run_stops_asking_a_cloud_that_does_not_answer() {
+    let limit = std::time::Duration::from_millis(10);
+    let gateway_error = || Step::Reply(502, b"<html>bad gateway</html>".to_vec());
+    let (mut target, server) =
+        scripted_server((0..TRANSPORT_ATTEMPTS).map(|_| gateway_error()).collect());
+    target.isolate_object_read_metrics();
+    let target = target.with_read_run(ReadRun::bounded_by(limit));
+    with_cached_worker_token(&target);
+    let read = |object| target.get_object(&[object; 16], ObjectReadCaller::Export);
+    // The answer to the last attempt stays the reason.
+    assert!(matches!(read(1), Err(CloudError::Rejected(502, _))));
+    let asked = target.object_read_metrics().json()["export"]["getAttempts"].clone();
+    assert!(asked.as_u64().unwrap() < u64::from(TRANSPORT_ATTEMPTS));
+    for object in 2..100 {
+        assert!(matches!(read(object), Err(CloudError::NotAsked)));
+    }
+    // Neither does a clone of the target, which another thread would use.
+    let other = target.clone();
+    assert!(matches!(
+        other.get_object(&[100; 16], ObjectReadCaller::Export),
+        Err(CloudError::NotAsked)
+    ));
+    assert_eq!(
+        target.object_read_metrics().json()["export"]["getAttempts"],
+        asked
+    );
+    assert_eq!(
+        Some(server.join().unwrap().len() as u64),
+        asked.as_u64(),
+        "every attempt reached the cloud"
+    );
+}
+
+/// One object with a bad connection has all its attempts, and the answers to the
+/// others keep the run going.
+#[test]
+fn answers_in_between_keep_a_run_going() {
+    let mut script = vec![Step::Reply(200, b"first".to_vec())];
+    script.extend((1..TRANSPORT_ATTEMPTS).map(|_| Step::Drop));
+    script.push(Step::Reply(200, b"second".to_vec()));
+    script.push(json_step(404, serde_json::json!({"code": "not_found"})));
+    let (target, server) = scripted_server(script);
+    let target = target.with_read_run(ReadRun::bounded());
+    with_cached_worker_token(&target);
+    let read = |object| target.get_object(&[object; 16], ObjectReadCaller::Export);
+    assert_eq!(read(1).unwrap().as_deref(), Some(&b"first"[..]));
+    assert_eq!(read(2).unwrap().as_deref(), Some(&b"second"[..]));
+    assert!(read(3).unwrap().is_none());
+    assert_eq!(
+        server.join().unwrap().len(),
+        TRANSPORT_ATTEMPTS as usize + 2
+    );
+}
+
+#[test]
+fn a_cancelled_run_does_not_try_again() {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let stop = tokio_util::sync::CancellationToken::new();
+    let cancel = stop.clone();
+    // The person cancels while the first read waits for its answer.
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        crate::test_support::mock_read_request(&mut stream);
+        cancel.cancel();
+        stream
+            .write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        drop(stream);
+        listener
+    });
+    let target =
+        CloudTarget::new(url, String::new(), None).with_read_run(ReadRun::default().until(stop));
+    with_cached_worker_token(&target);
+    let read = |object| target.get_object(&[object; 16], ObjectReadCaller::Restore);
+    assert!(matches!(read(1), Err(CloudError::Rejected(502, _))));
+    assert!(matches!(read(2), Err(CloudError::NotAsked)));
+    let listener = server.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "a cancelled run sent another request"
+    );
+}

@@ -653,7 +653,12 @@ impl EngramState {
         let mut source = StagingSource {
             staging_dir,
             staging_root: kf.data_dir().join("staging").into(),
-            cloud: cloud.clone(),
+            cloud: cloud.clone().map(|target| match job {
+                // Without a limit, because a restore ends with the first object
+                // that can't be read.
+                Some(job) => target.with_read_run(cloud::ReadRun::default().until(job.stop())),
+                None => target,
+            }),
             cloud_holds_objects: ks.is_cloud_enrollment()
                 || local.as_ref().is_none_or(|generation| generation.published),
             restore_pin,

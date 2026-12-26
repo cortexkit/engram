@@ -687,6 +687,9 @@ impl EngramState {
             }
         };
         let reader = target.clone().map(|target| {
+            // The check goes on after an object that can't be read, so an outage must
+            // not cost the full retry time for each of them.
+            let target = target.with_read_run(cloud::ReadRun::bounded());
             Arc::new(VerifyCloudTarget(target, caller)) as Arc<dyn CloudObjectReader>
         });
         Ok((target, reader))

@@ -333,6 +333,11 @@ impl EngramState {
             "export_cloud_not_configured".into(),
             "this computer is not set up for cloud backup".into(),
         ))?;
+        let reads = cloud::ReadRun::bounded();
+        let target = target.with_read_run(match job {
+            Some(job) => reads.until(job.stop()),
+            None => reads,
+        });
         // No cloud-plane version preflight here: export only READS objects, and
         // the cutover runbook exports against the old Worker before deploying
         // the new one. The preflight guards mutating calls.
@@ -374,20 +379,30 @@ impl EngramState {
             ),
         }
         .map_err(|error| ("export_failed".into(), error.to_string()))?;
-        if !result.missing.is_empty() {
-            let mut detail = format!(
-                "export retained at {dir} for inspection, but {} objects are missing or invalid: {}",
-                result.missing.len(),
-                result.missing.join(", ")
-            );
+        if !result.missing.is_empty() || result.not_asked > 0 {
+            let mut detail = format!("export retained at {dir} for inspection, but ");
+            if !result.missing.is_empty() {
+                detail.push_str(&format!(
+                    "{} objects are missing or invalid: {}. ",
+                    result.missing.len(),
+                    result.missing.join(", ")
+                ));
+            }
             if result.unreadable > 0 {
                 detail.push_str(&format!(
-                    ". The cloud could not be read for {} of them, which doesn't mean the backup \
-                     is damaged; export again once it can be reached",
+                    "The cloud could not be read for {} of them, which doesn't mean the backup \
+                     is damaged; export again once it can be reached. ",
                     result.unreadable
                 ));
             }
-            return Err(("export_incomplete".into(), detail));
+            if result.not_asked > 0 {
+                detail.push_str(&format!(
+                    "{} objects were left out without asking for them, because the cloud had \
+                     stopped answering; export again once it can be reached. ",
+                    result.not_asked
+                ));
+            }
+            return Err(("export_incomplete".into(), detail.trim_end().into()));
         }
         serde_json::to_value(result).map_err(|error| ("export_failed".into(), error.to_string()))
     }

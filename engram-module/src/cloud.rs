@@ -228,6 +228,8 @@ pub struct CloudTarget {
     sync_cleanup: Option<crate::generation_deletions::SyncCleanup>,
     membership: crate::enrollment::membership::Membership,
     account_gone: bool,
+    /// What the object reads of one run share.
+    read_run: Option<std::sync::Arc<ReadRun>>,
     #[cfg(test)]
     object_read_metrics: Option<std::sync::Arc<object_read_metrics::ObjectReadMetrics>>,
 }
@@ -248,6 +250,7 @@ impl CloudTarget {
             sync_cleanup: None,
             membership: Default::default(),
             account_gone: false,
+            read_run: None,
             #[cfg(test)]
             object_read_metrics: None,
         }
@@ -789,6 +792,8 @@ pub enum PublishProgress {
 mod publish;
 pub(crate) use publish::{publish_blocking, PublishArgs};
 mod quota;
+mod read_run;
+pub(crate) use read_run::ReadRun;
 mod reservation_extension;
 pub(crate) use reservation_extension::waiting_reservations_to_extend;
 #[cfg(test)]
@@ -1637,6 +1642,10 @@ pub enum CloudError {
     /// No reply arrived: no network, a proxy that let nothing through, or a
     /// connection that broke off.
     Unanswered(#[allow(dead_code)] String),
+    /// The object was not asked for, because the run had been cancelled or its
+    /// earlier reads had gone without an answer for too long. That says nothing
+    /// about the object.
+    NotAsked,
     /// A reply that can't be used, or something on this computer that kept the
     /// request from being made or its result from being saved.
     // Payloads surface through Debug formatting in the module's typed errors.

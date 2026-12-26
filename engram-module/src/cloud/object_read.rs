@@ -177,6 +177,12 @@ impl CloudTarget {
         Ok(status)
     }
 
+    /// Read objects as part of `run` from now on, also through clones of this target.
+    pub(crate) fn with_read_run(mut self, run: ReadRun) -> Self {
+        self.read_run = Some(std::sync::Arc::new(run));
+        self
+    }
+
     pub(crate) fn object_read_metrics(&self) -> &ObjectReadMetrics {
         #[cfg(test)]
         if let Some(metrics) = &self.object_read_metrics {
@@ -209,32 +215,66 @@ impl CloudTarget {
         caller: ObjectReadCaller,
     ) -> Result<Option<Vec<u8>>, CloudError> {
         let url = format!("{}/o/{}", self.base_url, hex(object_id));
+        let read = || -> Result<Option<Vec<u8>>, AttemptError> {
+            let bearer = self.bearer()?;
+            let mut request = self.client().get(&url).bearer_auth(&bearer);
+            if let Some(pin) = pin {
+                pin.ensure_valid()?;
+                request = request.header("x-engram-restore-pin", hex(&pin.pin_id));
+            }
+            let metrics = self.object_read_metrics();
+            metrics.get_attempt(caller);
+            let reply = exchange(request)?;
+            self.worker_tokens
+                .discard_if_unauthorized(reply.status, &bearer);
+            match reply.status {
+                200 => {
+                    metrics.downloaded(caller, reply.body.len());
+                    Ok(Some(reply.body))
+                }
+                404 => Ok(None),
+                status => Err(CloudError::Rejected(status, reply.error_text()).into()),
+            }
+        };
         // Immutable reads can safely resend server failures, but a typed 503
         // remains an unavailable verdict rather than a lost reply.
+        let is_lost =
+            |error: &CloudError| error.http_status() != Some(503) && retryable_upload_error(error);
+        let Some(run) = self.read_run.as_deref() else {
+            return retrying_with_policy("object read", read, is_lost);
+        };
+        let mut waiting_since = std::time::Instant::now();
         retrying_with_policy(
             "object read",
             || {
-                let bearer = self.bearer()?;
-                let mut request = self.client().get(&url).bearer_auth(&bearer);
-                if let Some(pin) = pin {
-                    pin.ensure_valid()?;
-                    request = request.header("x-engram-restore-pin", hex(&pin.pin_id));
+                if run.is_over() {
+                    return Err(CloudError::NotAsked.into());
                 }
-                let metrics = self.object_read_metrics();
-                metrics.get_attempt(caller);
-                let reply = exchange(request)?;
-                self.worker_tokens
-                    .discard_if_unauthorized(reply.status, &bearer);
-                match reply.status {
-                    200 => {
-                        metrics.downloaded(caller, reply.body.len());
-                        Ok(Some(reply.body))
+                let result = read();
+                let now = std::time::Instant::now();
+                match result {
+                    Err(AttemptError::Transport(detail)) => {
+                        run.unanswered(waiting_since, now);
+                        waiting_since = now;
+                        // An answered error is what ends the retries.
+                        Err(if run.is_over() {
+                            CloudError::Unanswered(detail).into()
+                        } else {
+                            AttemptError::Transport(detail)
+                        })
                     }
-                    404 => Ok(None),
-                    status => Err(CloudError::Rejected(status, reply.error_text()).into()),
+                    Err(AttemptError::Answered(error)) if is_lost(&error) => {
+                        run.unanswered(waiting_since, now);
+                        waiting_since = now;
+                        Err(error.into())
+                    }
+                    answered => {
+                        run.answered(now);
+                        answered
+                    }
                 }
             },
-            |error| error.http_status() != Some(503) && retryable_upload_error(error),
+            |error| is_lost(error) && !run.is_over(),
         )
     }
 }

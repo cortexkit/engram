@@ -967,7 +967,10 @@ copy named by the verified current account history, or `localFallback` when
 cloud access is unavailable and a local copy covers the selected generation.
 `wrapperEpoch` identifies that copy, not the generation's epoch. A credential
 refusal is not a reason to fall back. `export_incomplete` means the output
-directory was retained for inspection but is not a complete export.
+directory was retained for inspection but is not a complete export. Its message
+names the objects that are missing or invalid. If the cloud doesn't answer at all
+for about a minute, the export stops asking it, copies what is on this computer,
+and gives only the number of the objects it left out for that.
 
 ## Backup app (`engram-backup-app-v5`)
 
@@ -1444,7 +1447,8 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   final status, including the refusal code if recovery fails.
 - **`restore.cancel {jobId, requestKey}`** and **`export.cancel {jobId,
   requestKey}`** return the current status. Cancellation is cooperative at
-  object boundaries; an accepted response may still show the active phase.
+  object boundaries, and a failed read of an object isn't tried again after it;
+  an accepted response may still show the active phase.
   Restore cancellation cannot interrupt install; once the installing journal
   step is recorded, it refuses `restore_installing`. Export cancellation
   removes the unfinished output directory when cleanup succeeds. Its
