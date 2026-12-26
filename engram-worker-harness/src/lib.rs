@@ -236,6 +236,7 @@ const PORT_COLLISION_RETRIES: usize = 3;
 /// died without running `Drop` (a killed session, a timed-out worker). Wrangler
 /// and workerd survive their parent on macOS, so without this record a cut
 /// test run leaves a runtime at full CPU until someone notices.
+#[cfg(not(windows))]
 const OWNER_RECORD: &str = "owner.json";
 #[cfg(unix)]
 const HARNESS_DIR_PREFIX: &str = "engram-real-worker-e2e-";
@@ -275,6 +276,7 @@ struct WorkerBuild {
     dir: PathBuf,
 }
 
+#[cfg(not(windows))]
 struct OwnerRecord {
     owner_pid: u32,
     worker_pgid: i32,
@@ -1726,44 +1728,43 @@ impl WorkerHarness {
         if let Some(wrapper) = &self.workerd_wrapper {
             command.env("MINIFLARE_WORKERD_PATH", wrapper);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let child = command
-            .spawn()
+        let worker = WorkerProcess::spawn(&mut command)
             .map_err(|error| format!("start Wrangler: {error}"))?;
-        // Install Drop before recording metadata, so even a filesystem error
-        // after spawn tears down the process group.
-        let pgid = child.id() as i32;
-        self.worker = Some(WorkerProcess {
-            child: Arc::new(Mutex::new(child)),
-        });
-        // The record must exist before we wait on readiness: a test process
-        // killed during startup is exactly the case the reaper is for.
-        let record = OwnerRecord {
-            owner_pid: std::process::id(),
-            worker_pgid: pgid,
-            identity: processes::identity(pgid).unwrap_or_default(),
-        };
-        fs::write(
-            self.root.join(OWNER_RECORD),
-            serde_json::json!({
-                "owner_pid": record.owner_pid,
-                "worker_pgid": record.worker_pgid,
-                "identity": record.identity,
-            })
-            .to_string(),
-        )
-        .map_err(|error| format!("write harness owner record: {error}"))?;
+        #[cfg(not(windows))]
+        let pgid = worker.child.lock().unwrap_or_else(|p| p.into_inner()).id() as i32;
+        self.worker = Some(worker);
+        #[cfg(not(windows))]
+        {
+            // Write the record before waiting on readiness so the reaper can
+            // find the group if the test process is killed during startup.
+            let record = OwnerRecord {
+                owner_pid: std::process::id(),
+                worker_pgid: pgid,
+                identity: processes::identity(pgid).unwrap_or_default(),
+            };
+            fs::write(
+                self.root.join(OWNER_RECORD),
+                serde_json::json!({
+                    "owner_pid": record.owner_pid,
+                    "worker_pgid": record.worker_pgid,
+                    "identity": record.identity,
+                })
+                .to_string(),
+            )
+            .map_err(|error| format!("write harness owner record: {error}"))?;
+        }
         self.wait_until_ready()
     }
 
     fn wait_until_ready(&mut self) -> Result<(), String> {
         let client = local_http_client()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(1))
+            .timeout(Duration::from_secs(1));
+        // Check the currently listening process, not a connection pooled on a
+        // previous readiness poll.
+        #[cfg(windows)]
+        let client = client.pool_max_idle_per_host(0);
+        let client = client
             .build()
             .map_err(|error| format!("build startup HTTP client: {error}"))?;
         let started = Instant::now();
@@ -1784,24 +1785,45 @@ impl WorkerHarness {
                 let reason = format!("Wrangler exited during startup with {status}");
                 return Err(self.failure_report(&reason));
             }
-            if let Ok(response) = client.get(format!("{}/health", self.base_url())).send() {
+            let probe = || {
+                client
+                    .get(format!("{}/health", self.base_url()))
+                    .send()
+                    .ok()
+            };
+            // Keep the Windows listener process handle across the HTTP probe;
+            // don't accept a response if ownership disappears during it.
+            #[cfg(windows)]
+            let listener = self.worker.as_ref().unwrap().job.listener(self.port);
+            #[cfg(windows)]
+            let response = listener.as_ref().and_then(|_| probe());
+            #[cfg(not(windows))]
+            let response = probe();
+            if let Some(response) = response {
                 let status = response.status().as_u16();
                 let body = response.text().unwrap_or_default();
-                let pgid = self
-                    .worker
-                    .as_ref()
-                    .unwrap()
-                    .child
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .id() as i32;
-                if health_is_ready(
-                    status,
-                    &body,
-                    self.bindings.cloud_plane_version,
-                    pgid,
-                    self.port,
-                ) {
+                #[cfg(windows)]
+                let ready = health_matches(status, &body, self.bindings.cloud_plane_version)
+                    && listener.is_some_and(|listener| listener.still_listening());
+                #[cfg(not(windows))]
+                let ready = {
+                    let pgid = self
+                        .worker
+                        .as_ref()
+                        .unwrap()
+                        .child
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .id() as i32;
+                    health_is_ready(
+                        status,
+                        &body,
+                        self.bindings.cloud_plane_version,
+                        pgid,
+                        self.port,
+                    )
+                };
+                if ready {
                     // The /health body and the time to healthy are printed so a
                     // run shows which Worker build answered and how long each
                     // runtime start took.
@@ -1979,6 +2001,27 @@ impl Drop for WorkerHarness {
 
 struct WorkerProcess {
     child: Arc<Mutex<Child>>,
+    #[cfg(windows)]
+    job: processes::Job,
+}
+
+impl WorkerProcess {
+    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
+        let (job, child) = processes::Job::spawn(command)?;
+        #[cfg(not(windows))]
+        let child = command.spawn()?;
+        Ok(Self {
+            child: Arc::new(Mutex::new(child)),
+            #[cfg(windows)]
+            job,
+        })
+    }
 }
 
 impl Drop for WorkerProcess {
@@ -1988,16 +2031,21 @@ impl Drop for WorkerProcess {
         {
             processes::signal_group(child.id() as i32, libc::SIGTERM);
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        self.job.shutdown();
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = child.kill();
         }
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => thread::sleep(Duration::from_millis(50)),
-                Err(_) => break,
+        #[cfg(not(windows))]
+        {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => thread::sleep(Duration::from_millis(50)),
+                    Err(_) => break,
+                }
             }
         }
         #[cfg(unix)]
@@ -2993,11 +3041,15 @@ fn spawn_has_collision(path: &Path, start: u64) -> bool {
     log.read_to_string(&mut output).is_ok() && output.contains("Address already in use")
 }
 
-fn health_is_ready(status: u16, body: &str, plane: u64, pgid: i32, port: u16) -> bool {
+fn health_matches(status: u16, body: &str, plane: u64) -> bool {
     status == 200
         && serde_json::from_str::<Value>(body).ok()
             == Some(serde_json::json!({"status": "ok", "version": plane}))
-        && processes::owns_listener(pgid, port)
+}
+
+#[cfg(not(windows))]
+fn health_is_ready(status: u16, body: &str, plane: u64, pgid: i32, port: u16) -> bool {
+    health_matches(status, body, plane) && processes::owns_listener(pgid, port)
 }
 
 #[cfg(test)]
@@ -3292,10 +3344,16 @@ mod cascade_tests {
         let root = unique_temp_dir().unwrap();
         let log_path = root.join("wrangler.log");
         fs::write(&log_path, "runtime crashed\n").unwrap();
-        let child = Command::new("sleep").arg("30").spawn().unwrap();
-        let worker = WorkerProcess {
-            child: Arc::new(Mutex::new(child)),
-        };
+        #[cfg(not(windows))]
+        let worker = WorkerProcess::spawn(Command::new("sleep").arg("30")).unwrap();
+        #[cfg(windows)]
+        let worker = WorkerProcess::spawn(Command::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]))
+        .unwrap();
         let client = WorkerClient::new(
             "http://127.0.0.1:1".into(),
             "token".into(),
