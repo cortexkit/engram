@@ -234,7 +234,8 @@ capture-hold call, `capture_hold.rs`).
   predecessor maps and moves pages only if that is not enough, or stays a
   `Patch` and moves pages, whichever uploads less.
   The published map of each database is cached, assembled, in
-  `page-map-cache/`, so the next capture needs no map objects. After a publish
+  `page-map-cache/`, so the next capture needs no map objects. The file is
+  rewritten only when the published map changed. After a publish
   and at startup, a cached map is deleted when neither the last two full
   published backups nor any current catalog names its entry. One unreadable
   catalog stops that cleanup. A lost cache file only costs a rebuild.

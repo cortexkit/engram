@@ -169,17 +169,17 @@ pub(crate) fn head_page_map_tips(entries: &[engram_core::commit::Entry]) -> Head
 
 /// Materialise the map `key` names from map objects and cache it.
 ///
-/// Whatever the cache already holds for the entry is offered as a known
-/// ancestor, so a head one Patch past the cached one costs one map object. The
-/// cache is written only with the map of a PUBLISHED tip read from published
-/// map objects; a failed cache write is reported and costs a rebuild later.
+/// `known` is what the cache holds for the entry, offered as a known ancestor,
+/// so a head one Patch past the cached one costs one map object. The cache is
+/// written only with the map of a PUBLISHED tip read from published map
+/// objects; a failed cache write is reported and costs a rebuild later.
 pub(crate) fn materialize_and_cache_head_map(
     cache: &engram_core::capture_db::PageMapCache<'_>,
     reader: &MapObjectReader<'_>,
     key: &engram_core::capture_db::PageMapCacheKey,
     tip: &engram_core::commit::ObjRef,
+    known: Option<engram_core::capture_db::MaterializedPageMap>,
 ) -> Result<engram_core::capture_db::MaterializedPageMap, engram_core::capture_db::PageMapError> {
-    let known = cache.load_any(&key.entry_id).map(|(_, map)| map);
     let map = engram_core::capture_db::materialize_page_map_onto(
         tip,
         &|object| reader.fetch_map(object),
@@ -282,16 +282,24 @@ impl engram_core::staging::PageDbHeadMaps for PublishedHeadMaps<'_> {
             // The head has no map for this entry (a new entry): a Base is right.
             return Ok(None);
         };
+        // A backup of an unchanged database names the map tip of the backup
+        // before it. The tip pins every row, so a map cached under an earlier
+        // head is this head's map too, and needs no new file.
+        let known = match self.cache.load_any(entry_id) {
+            Some((_, map))
+                if map.tip_ref.object_id == tip.object_id && map.tip_ref.digest == tip.digest =>
+            {
+                return Ok(Some((map, engram_core::staging::HeadMapSource::Cache)));
+            }
+            known => known.map(|(_, map)| map),
+        };
         let key = engram_core::capture_db::PageMapCacheKey {
             entry_id: entry_id.to_string(),
             head_manifest_id: self.head_manifest_id,
             tip_digest: tip.digest,
         };
-        if let Some(map) = self.cache.load(&key) {
-            return Ok(Some((map, engram_core::staging::HeadMapSource::Cache)));
-        }
         self.reader.used_cloud.set(false);
-        let map = materialize_and_cache_head_map(&self.cache, &self.reader, &key, tip)?;
+        let map = materialize_and_cache_head_map(&self.cache, &self.reader, &key, tip, known)?;
         let source = if self.reader.used_cloud.get() {
             engram_core::staging::HeadMapSource::Cloud
         } else {
@@ -341,10 +349,17 @@ pub(crate) fn refresh_page_map_cache_after_landing(
             head_manifest_id: generation.manifest_object_id,
             tip_digest: tip.digest,
         };
-        if cache.peek_key(&key.entry_id).as_ref() == Some(&key) {
+        // An unchanged database keeps its tip, and with it the cached file,
+        // whichever head that was written for. The capture checks the tip
+        // again inside the sealed body before it uses the map.
+        if cache
+            .peek_key(&key.entry_id)
+            .is_some_and(|cached| cached.tip_digest == key.tip_digest)
+        {
             continue;
         }
-        if let Err(error) = materialize_and_cache_head_map(&cache, &reader, &key, &tip) {
+        let known = cache.load_any(&key.entry_id).map(|(_, map)| map);
+        if let Err(error) = materialize_and_cache_head_map(&cache, &reader, &key, &tip, known) {
             tracing::warn!(
                 entry_id = %key.entry_id,
                 generation_ref = generation.device_seq,

@@ -2724,12 +2724,13 @@ pub fn audit_map_closure(
 
 /// Identity of one cached head page map.
 ///
-/// A cached map is valid for a capture only when all three parts match the
-/// head the capture is about to patch: the entry, the published manifest that
-/// is the device's head, and the content digest of the map tip that manifest
+/// The parts are the entry, the published manifest that was the device's head
+/// when the map was cached, and the content digest of the map tip that manifest
 /// names for the entry. The digest matters because the manifest id alone does
 /// not pin the map's content (two attempts from one head share a `seq`, and a
-/// cache file can outlive the head it was written for).
+/// cache file can outlive the head it was written for). A later head that names
+/// the same tip has the same map: the daemon compares the tip and keeps the
+/// file, so the manifest here can be an older one.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PageMapCacheKey {
     pub entry_id: String,

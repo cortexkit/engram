@@ -582,6 +582,72 @@ fn a_pagedb_capture_patches_the_published_head_and_caches_only_its_map() {
     let _ = std::fs::remove_dir_all(data_home);
 }
 
+/// A backup of an unchanged database names the same map under a new manifest.
+/// The cached file of a large database has about 90 MB, so it has to stay as it
+/// is, and the next capture has to accept it.
+#[test]
+fn an_unchanged_database_keeps_its_cached_map_under_a_new_head() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    let (connection, params) = page_db_fixture(&data_home);
+    let (_, first_head) = capture_and_mark_published(&state, &params);
+    let tip = staged_page_map_tip(&state, &first_head, "page-test/db");
+    // This capture caches the first head's map, and nothing changed since.
+    let (_, second_head) = capture_and_mark_published(&state, &params);
+    let kept = staged_page_map_tip(&state, &second_head, "page-test/db");
+    assert_eq!(kept.object_id, tip.object_id);
+    assert_ne!(
+        second_head.manifest_object_id,
+        first_head.manifest_object_id
+    );
+    let kf = state.keystore.as_ref().unwrap();
+    let [cache_file, _] = cache_files("page-test/db");
+    let cache_file = kf.data_dir().join(PAGE_MAP_CACHE_DIR).join(cache_file);
+    let cached = std::fs::read(&cache_file).expect("the second capture caches the map");
+
+    let ks = state.enrollment().unwrap();
+    let tip = engram_core::commit::ObjRef {
+        object_id: tip.object_id,
+        digest: tip.digest,
+        raw_len: tip.raw_len,
+        encoding_id: tip.encoding_id,
+        key_epoch: tip.key_epoch,
+        wire_len: tip.wire_len.unwrap(),
+        wire_b3: tip.wire_b3.unwrap(),
+    };
+    refresh_page_map_cache_after_landing(
+        kf,
+        &ks,
+        &second_head,
+        &cloud::CloudTarget::new("http://unused".into(), "unused".into(), None),
+        HeadMapTips::from([("page-test/db".to_string(), tip)]),
+    );
+    assert!(
+        std::fs::read(&cache_file).unwrap() == cached,
+        "an upload without a change must not write the cache again"
+    );
+
+    touch_a_few_pages(&connection, 0xA7);
+    let mut capture_cost = None;
+    let third = state
+        .backup_run_inner(
+            &params,
+            &mut capture_cost,
+            engram_store::CaptureCaller::Management,
+        )
+        .unwrap();
+    assert_eq!(third["pageDb"][0]["capture"], json!("patch"), "{third}");
+    assert_eq!(third["pageDb"][0]["headMapSource"], json!("cache"));
+    assert!(
+        std::fs::read(&cache_file).unwrap() == cached,
+        "a capture that uses the cached map must not write it again"
+    );
+
+    drop(connection);
+    drop(state);
+    let _ = std::fs::remove_dir_all(data_home);
+}
+
 #[test]
 fn pagedb_age_repack_expires_dead_versions_and_restores_exactly() {
     use engram_core::envelope::ObjectType;
