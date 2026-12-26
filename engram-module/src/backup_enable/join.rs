@@ -185,6 +185,17 @@ impl Attempt {
         now_ms() >= self.ends_at_ms()
     }
 
+    fn reply_wait_expired(&self) -> bool {
+        // A yes can be collected for a day past the confirmation deadline;
+        // a finished answer then remains on the other computer for a week.
+        let retention = if self.request.is_some() {
+            crate::backup_join::RETENTION_MS
+        } else {
+            0
+        };
+        now_ms() >= self.ends_at_ms().saturating_add(retention)
+    }
+
     /// How long the other computer still takes no request. That is an hour at
     /// most, so after a clock that was put back it counts as over.
     fn pause(&self) -> Option<Duration> {
@@ -949,6 +960,15 @@ async fn step(
             advance(scope, pending, attempt)?;
             return Ok(keep_waiting(state, attempt, Some(ASKED_TOO_OFTEN)));
         }
+        Err(error) if attempt.request.is_some() => {
+            // A transport or routing refusal doesn't tell us what happened to
+            // the request. The answer may already be waiting on the computer.
+            return Ok(keep_waiting(
+                state,
+                attempt,
+                (error.code == "fed_peer_away").then_some(COMPUTER_AWAY),
+            ));
+        }
         Err(error) => {
             return Ok(match error.code.as_str() {
                 "not_paired" | "caller_forbidden" => Some(needs_approval("not_paired")),
@@ -1014,7 +1034,7 @@ fn keep_waiting(
     attempt: &Attempt,
     waiting_on: Option<&'static str>,
 ) -> Option<Setup> {
-    if attempt.expired() {
+    if attempt.reply_wait_expired() {
         return Some(needs_approval("timed_out"));
     }
     state.backup_setup.transition(attempt.progress(waiting_on));
