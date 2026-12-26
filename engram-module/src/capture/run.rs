@@ -489,8 +489,8 @@ impl EngramState {
         // rejection is recorded durably so status and health stay loud.
         let mut invalid_descriptors: Vec<(String, String)> = Vec::new();
         // Modules that a rejected descriptor names, although it lies in the
-        // directory of another one.
-        let mut claimed_modules: Vec<String> = Vec::new();
+        // directory of another one, by that directory.
+        let mut claimed_modules = std::collections::BTreeMap::<String, String>::new();
         match (
             project,
             params["descriptorPath"].as_str(),
@@ -565,8 +565,10 @@ impl EngramState {
                             fleet_status.push(json!({
                                 "module": module_id, "status": "invalid", "error": error,
                             }));
+                            claimed_modules.extend(
+                                claimed_module_id.map(|claimed| (module_id.clone(), claimed)),
+                            );
                             invalid_descriptors.push((module_id, error));
-                            claimed_modules.extend(claimed_module_id);
                         }
                         fleet::ModuleCatalog::SkippedCopy {
                             directory,
@@ -651,7 +653,7 @@ impl EngramState {
             invalid_descriptors
                 .iter()
                 .map(|(module_id, _)| module_id.as_str())
-                .chain(claimed_modules.iter().map(String::as_str)),
+                .chain(claimed_modules.values().map(String::as_str)),
         );
         // A portable entry whose source is absent is checked here, before any
         // staging exists, with one stat per entry. In fleet mode it no longer
@@ -734,6 +736,7 @@ impl EngramState {
                 &ks,
                 &published_base,
                 &invalid_descriptors,
+                &claimed_modules,
                 &absent_sources,
             )?
         };

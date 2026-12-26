@@ -369,6 +369,64 @@ fn the_report_of_an_unreadable_file_counts_no_copies_of_a_rejected_modules_folde
     fs::remove_dir_all(data_home).unwrap();
 }
 
+/// The earlier backup has the data under the name in the list, which isn't the name of
+/// the folder any more. A second copy of the list changes nothing.
+#[test]
+fn a_backup_keeps_the_data_of_a_module_whose_folder_was_renamed() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+    declare_local_settings(&data_home);
+    let params = json!({"captureOnly": true});
+    let before = state.backup_run_management(&params).unwrap();
+    let data = |capture: &serde_json::Value| {
+        run_journal(&state, capture)
+            .entries
+            .get("example/tree")
+            .map(|items| {
+                let item =
+                    |item: &engram_core::staging::StagedItem| (item.path.clone(), item.digest);
+                items.iter().map(item).collect::<Vec<_>>()
+            })
+    };
+    let expected = data(&before);
+    assert!(expected.is_some(), "{before}");
+
+    let renamed = data_home.join("example-old");
+    fs::rename(data_home.join("example"), &renamed).unwrap();
+    fs::create_dir(data_home.join("example-older")).unwrap();
+    fs::copy(
+        renamed.join("engram-catalog.json"),
+        data_home.join("example-older/engram-catalog.json"),
+    )
+    .unwrap();
+    // The second backup takes the data over from the first of these two.
+    for _ in 0..2 {
+        let after = state.backup_run_management(&params).unwrap();
+        assert_eq!(data(&after), expected, "{after}");
+        for folder in ["example-old", "example-older"] {
+            let row = after["fleet"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["module"] == folder)
+                .unwrap();
+            assert_eq!(row["status"], "invalid");
+            assert_eq!(row["carriedEntries"], json!(["example/tree"]), "{row}");
+        }
+    }
+
+    // Once the module is back in its own folder, the others are only copies.
+    declare_local_settings(&data_home);
+    fs::write(data_home.join("example/tree/data"), b"newer data").unwrap();
+    let back = state.backup_run_management(&params).unwrap();
+    let newer = *blake3::hash(b"newer data").as_bytes();
+    assert_eq!(data(&back), Some(vec![("data".to_owned(), newer)]));
+
+    drop(state);
+    fs::remove_dir_all(data_home).unwrap();
+}
+
 /// The list is fine, but it lies in the folder of another module, so it can't be
 /// used. The settings folder belongs to the module that the list names.
 #[test]

@@ -177,13 +177,18 @@ pub(crate) struct CarriedModules {
     /// Entry id -> (module id, the entry's staged items, unchanged).
     pub(crate) entries:
         std::collections::BTreeMap<String, (String, Vec<engram_core::staging::StagedItem>)>,
+    /// Folder with a rejected list -> the other module that this list names. The
+    /// folder can be that module's own one under a new name.
+    pub(crate) claimed: std::collections::BTreeMap<String, String>,
 }
 
 impl CarriedModules {
+    /// With the entries of the module that the list in this folder names.
     pub(crate) fn entry_ids_of(&self, module_id: &str) -> Vec<&str> {
+        let claimed = self.claimed.get(module_id);
         self.entries
             .iter()
-            .filter(|(_, (owner, _))| owner == module_id)
+            .filter(|(_, (owner, _))| owner == module_id || Some(owner) == claimed)
             .map(|(entry_id, _)| entry_id.as_str())
             .collect()
     }
@@ -205,10 +210,18 @@ impl CarriedModules {
                         entry_ids.len(),
                         entry_ids.join(", ")
                     ),
-                    (Some(generation), true) => format!(
-                        "generation {generation} holds no entries named '{module_id}/...', so \
-                         this generation has none for the module"
-                    ),
+                    (Some(generation), true) => {
+                        let claimed = self
+                            .claimed
+                            .get(module_id)
+                            .map(|claimed| format!(" or '{claimed}/...'"))
+                            .unwrap_or_default();
+                        format!(
+                            "generation {generation} holds no entries named \
+                             '{module_id}/...'{claimed}, so this generation has none for the \
+                             module"
+                        )
+                    }
                     (None, _) => "no earlier generation to carry entries from, so this \
                                   generation has none for the module"
                         .to_string(),
@@ -713,7 +726,10 @@ impl EngramState {
 
     /// Collect the last good entries of every rejected module, and the last
     /// good copy of every portable entry whose source is absent, from the
-    /// generation this capture builds on.
+    /// generation this capture builds on. `claimed` holds the modules that
+    /// rejected lists in other folders name, by folder. Their entries are
+    /// carried as well: after a rename of its folder, a module's entries still
+    /// have the old name.
     ///
     /// That generation is the one whose objects the new generation may
     /// reference: on a cloud device the newest PUBLISHED generation (its
@@ -734,11 +750,17 @@ impl EngramState {
         ks: &keystore::Keystore,
         published: &PublishedBase<'_>,
         rejected: &[(String, String)],
+        claimed: &std::collections::BTreeMap<String, String>,
         absent: &[AbsentPortableSource],
     ) -> Result<CarriedModules, (String, String)> {
-        let not_captured = rejected
-            .iter()
-            .map(|(module_id, _)| module_id.as_str())
+        let modules = || {
+            rejected
+                .iter()
+                .map(|(module_id, _)| module_id)
+                .chain(claimed.values())
+        };
+        let not_captured = modules()
+            .map(String::as_str)
             .chain(absent.iter().map(|source| source.entry_id.as_str()))
             .collect::<Vec<_>>();
         let Some(CarryBase {
@@ -751,9 +773,10 @@ impl EngramState {
         };
         let mut carried = CarriedModules {
             from_generation: Some(device_seq),
+            claimed: claimed.clone(),
             ..Default::default()
         };
-        for (module_id, _) in rejected {
+        for module_id in modules() {
             for (entry_id, items) in carried_module_entries(&journal, key_epoch, module_id) {
                 carried.entries.insert(entry_id, (module_id.clone(), items));
             }
@@ -807,6 +830,7 @@ impl EngramState {
         Ok(CarriedModules {
             from_generation: Some(base.generation),
             entries,
+            ..Default::default()
         })
     }
 

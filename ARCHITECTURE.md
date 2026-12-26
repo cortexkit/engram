@@ -182,7 +182,10 @@ Entry ids are `<module_id>/<name>` with a non-empty name, and `repo/` is
 reserved for engram's own repo entries. A malformed descriptor, or one naming
 an absent source, is isolated to its module: that module's entries carry their
 previous generation's copies forward, health degrades with a
-`descriptorRejection`, and every other module is captured as usual. An entry
+`descriptorRejection`, and every other module is captured as usual. If the list
+lies in the folder of another module, the copies of the module it names are
+carried, too, unless that one is captured from its own folder: the folder can have
+been renamed, and the earlier copies still have the old name. An entry
 whose data is there but can't be read is isolated the same way
 (`staging_faults.rs`, `capture/set_aside.rs`): only faults of the source are set
 aside, while a fault of staging, the store or the object cap still fails the
