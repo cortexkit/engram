@@ -125,6 +125,8 @@ class CiTests(unittest.TestCase):
             root = Path(tmp)
             (root / "scripts").mkdir()
             shutil.copy(ROOT / "scripts/ci-tests.sh", root / "scripts")
+            (root / "scripts/release").mkdir()
+            shutil.copy(ROOT / "scripts/release/crate-version.sh", root / "scripts/release")
             tools = root / "tools"
             tools.mkdir()
             cargo = tools / "cargo"
@@ -132,7 +134,8 @@ class CiTests(unittest.TestCase):
 import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["CALLS"], "a") as stream: stream.write(json.dumps(args) + "\\n")
-if "run" in args: print("ck-engram 0.1.0")
+if "metadata" in args: print(json.dumps(dict(packages=[dict(name="engram-module", version="1.2.3")])))
+if "run" in args: print("ck-engram 1.2.3 (0123456789ab)")
 if "--exact" in args:
     name = args[args.index("--exact") + 1]
     print("test " + name + " ... ok")

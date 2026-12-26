@@ -11,7 +11,8 @@ cat > "$tmp/cargo" <<'EOF'
 set -euo pipefail
 case "$1" in
   build) exit 0 ;;
-  run) echo 'ck-engram 0.1.0'; exit 0 ;;
+  metadata) echo '{"packages":[{"name":"engram-module","version":"1.2.3"}]}'; exit 0 ;;
+  run) echo "ck-engram ${PROBE_VERSION:-1.2.3}"; exit 0 ;;
   test) shift ;;
   *) exit 99 ;;
 esac
@@ -127,6 +128,10 @@ check_parts() {
 }
 
 check_parts module-unit fast 5
+if PROBE_VERSION=1.2.2 bash "$script_dir/ci-tests.sh" module-unit fast >"$tmp/wrong" 2>&1; then
+  echo 'accepted a stale binary' >&2; exit 1
+fi
+grep -q 'version probe contract violated' "$tmp/wrong"
 check_parts module-unit full 6
 WINDIR='C:\\Windows' check_parts module-unit fast 4
 check_parts module-it fast 11
