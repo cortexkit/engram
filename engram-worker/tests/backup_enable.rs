@@ -5,6 +5,8 @@ use engram_worker_harness::{hex, RuntimeAvailability, V2Credential, WorkerHarnes
 use reqwest::blocking::{RequestBuilder, Response};
 use serde_json::{json, Value};
 
+#[path = "backup_enable/quota.rs"]
+mod quota;
 #[path = "backup_enable/report.rs"]
 mod report;
 #[path = "backup_enable/wrappers.rs"]
@@ -469,4 +471,42 @@ fn a_permission_that_ends_after_the_edge_check_stores_nothing() {
     check(sent(copy, &permission), 200, Some("stored"));
     let genesis = other.post(&worker, 1_000_000_000);
     check(sent(genesis, &permission), 200, None);
+}
+
+/// Without the vault's yes, a sign-in alone begins no backup, also if a release
+/// lost the setting that asks for it.
+#[test]
+fn a_missing_setting_leaves_the_attestation_on() {
+    let Some(mut worker) = runtime() else { return };
+    std::fs::write(worker.persist_dir().join("attestation-setting-missing"), []).unwrap();
+    worker.restart().unwrap();
+    let setup = Setup::new([0xb7; 16], 0x4c);
+    let jwt = worker
+        .client_for_account(setup.account)
+        .unwrap()
+        .account_jwt()
+        .to_owned();
+    let copy = setup.put(&worker).body(setup.wrapper.clone());
+    let refused = copy.bearer_auth(&jwt).send().unwrap();
+    assert!(!refused.status().is_success(), "{}", refused.status());
+    check(
+        setup
+            .post(&worker, MIN_QUOTA)
+            .bearer_auth(&jwt)
+            .send()
+            .unwrap(),
+        403,
+        Some("engram_enable_attestation_required"),
+    );
+    let att = setup.permission(now_secs(), "with-attestation");
+    check(
+        sent(setup.put(&worker).body(setup.wrapper.clone()), &att),
+        200,
+        None,
+    );
+    check(
+        sent(setup.post(&worker, MIN_QUOTA), &att),
+        200,
+        Some(r#"{"applied":true}"#),
+    );
 }
