@@ -137,36 +137,8 @@ impl Fixture {
         // connection and the store state before removing the fixture folder.
         drop(self.database);
         drop(self.state);
-        wait_for_store_closed(&self.path);
+        crate::test_support::wait_for_store_closed(&self.path);
         std::fs::remove_dir_all(&self.path).unwrap();
-    }
-}
-
-/// Restore pins release on a detached thread that still holds a store-bearing
-/// `CloudTarget` after `restore_run` returns. The store's writer lease is
-/// released only after its SQLite connections close, so taking and dropping
-/// that lease once proves `store.db` is closed. Panics if a handle leaks.
-fn wait_for_store_closed(store_dir: &std::path::Path) {
-    let descriptor = crate::test_support::ceremony_test_storage_descriptor(store_dir);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
-    loop {
-        match cortexkit_store::acquire_store_lease(&descriptor) {
-            Ok(lease) => {
-                drop(lease);
-                return;
-            }
-            Err(cortexkit_store::StoreError::Lease(cortexkit_store::LeaseError::Held {
-                ..
-            })) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "store lease at {} is still held after dropping state",
-                    store_dir.display()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(error) => panic!("store lease at {} failed: {error:?}", store_dir.display()),
-        }
     }
 }
 
@@ -405,9 +377,7 @@ fn a_computer_without_a_cloud_copy_keeps_every_object() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state) = ceremony_test_state();
     enroll_local_only(&state);
-    // Close the source database connection up front so cleanup below removes
-    // a closed file on Windows.
-    let (_, params) = page_db_fixture(&path);
+    let (database, params) = page_db_fixture(&path);
     let run = state.backup_run_management(&params).unwrap();
     let store = state.store.as_ref().unwrap();
     let seq = run["generation"].as_u64().unwrap();
@@ -435,6 +405,7 @@ fn a_computer_without_a_cloud_copy_keeps_every_object() {
     state.delete_uploaded_staging();
     state.delete_uploaded_batch(&dir, &data).unwrap();
     assert_eq!(files(&dir), complete);
+    drop(database);
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }

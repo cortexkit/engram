@@ -4,35 +4,6 @@ use crate::*;
 #[path = "finalization_reference.rs"]
 mod finalization_reference;
 
-/// A restore's pin release runs on a detached thread that still holds a
-/// `CloudTarget` clone, which keeps the store open. The store's writer lease
-/// is released only after its SQLite connections close, so taking and dropping
-/// that lease once proves `store.db` is closed; Windows refuses to delete an
-/// open database. Panics rather than hiding a handle that never closes.
-fn wait_for_store_closed(store_dir: &std::path::Path) {
-    let descriptor = ceremony_test_storage_descriptor(store_dir);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
-    loop {
-        match cortexkit_store::acquire_store_lease(&descriptor) {
-            Ok(lease) => {
-                drop(lease);
-                return;
-            }
-            Err(cortexkit_store::StoreError::Lease(cortexkit_store::LeaseError::Held {
-                ..
-            })) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "store lease at {} is still held after dropping state",
-                    store_dir.display()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(error) => panic!("store lease at {} failed: {error:?}", store_dir.display()),
-        }
-    }
-}
-
 fn assert_finalization_bytes_match_legacy(
     state: &EngramState,
     row: &engram_store::GenerationRow,
@@ -934,7 +905,7 @@ fn pieced_two_generation_reuse_restores_from_cloud_alone() {
         );
     }
     drop(state);
-    wait_for_store_closed(&path);
+    crate::test_support::wait_for_store_closed(&path);
     std::fs::remove_dir_all(path).unwrap();
     drop(worker);
 }
@@ -1047,7 +1018,7 @@ fn pieced_retention_piece_survives_while_reused_and_unreferenced_after_last_ref(
     // `target` carries store handles for sync cleanup and usage reports.
     drop(target);
     drop(state);
-    wait_for_store_closed(&path);
+    crate::test_support::wait_for_store_closed(&path);
     std::fs::remove_dir_all(path).unwrap();
     drop(worker);
 }
@@ -1543,7 +1514,7 @@ fn entorhinal_down_skips_repos_but_module_data_still_publishes() {
         vec![0x42; 96_000]
     );
     drop(state);
-    wait_for_store_closed(&path);
+    crate::test_support::wait_for_store_closed(&path);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -1763,7 +1734,7 @@ fn repo_over_backup_limit_carries_published_copy_and_restores_it() {
     assert_eq!(status["repoBackup"]["skips"][0]["carried"], false);
     drop(state);
     // This fixture keeps its store in `engram/` under the data home.
-    wait_for_store_closed(&path.join("engram"));
+    crate::test_support::wait_for_store_closed(&path.join("engram"));
     std::fs::remove_dir_all(path).unwrap();
     drop(worker);
 }
