@@ -227,6 +227,70 @@ mod tests {
         std::fs::remove_dir(path).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn keystore_replace_retries_while_a_reader_holds_the_destination() {
+        use std::{sync::mpsc, thread, time::Duration};
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+
+        let root =
+            std::env::temp_dir().join(format!("engram-keystore-replace-{}", std::process::id()));
+        crate::private_fs::create_dir(&root).unwrap();
+        let destination = root.join("keystore.json");
+        let temporary = destination.with_extension("tmp-test");
+        let mut state = serde_json::json!({
+            "account_id": vec![1; 16],
+            "keyset_id": vec![2; 16],
+            "device_pseudonym": vec![3; 16],
+            "wrapper_locator": vec![4; 32],
+            "control_head": vec![5; 32],
+            "control_seq": 7,
+        });
+        let old = serde_json::to_vec_pretty(&state).unwrap();
+        state["control_head"] = serde_json::json!(vec![6; 32]);
+        state["control_seq"] = serde_json::json!(8);
+        let new = serde_json::to_vec_pretty(&state).unwrap();
+        crate::private_fs::write(&destination, &old).unwrap();
+
+        // Use the same default sharing flags as the keystore reader.
+        let reader = File::open(&destination).unwrap();
+        let error = replace(&temporary, &destination, |file| file.write_all(&new))
+            .expect_err("replacement unexpectedly succeeded with the reader still open");
+        assert!(
+            matches!(
+                error.raw_os_error().map(|code| code as u32),
+                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+            ),
+            "expected a Windows sharing or access error, got {error:?}"
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), old);
+        assert!(!temporary.try_exists().unwrap());
+
+        let (flushed, wait_for_flush) = mpsc::channel();
+        let result = thread::scope(|scope| {
+            scope.spawn(move || {
+                if wait_for_flush.recv().is_ok() {
+                    // Briefly overlap publication, not just temporary-file creation.
+                    thread::sleep(Duration::from_millis(250));
+                }
+                drop(reader);
+            });
+            let contents = &new;
+            replace(&temporary, &destination, move |file| {
+                file.write_all(contents)?;
+                flush_writer(file)?;
+                flushed.send(()).unwrap();
+                Ok(())
+            })
+        });
+        let published = std::fs::read(&destination).unwrap();
+        let temporary_exists = temporary.try_exists().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        result.expect("replacement must succeed once the reader closes");
+        assert_eq!(published, new);
+        assert!(!temporary_exists);
+    }
+
     #[test]
     fn publication_faults_preserve_state_and_commit_order() {
         for failed_step in [
