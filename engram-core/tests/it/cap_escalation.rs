@@ -295,6 +295,7 @@ fn fleet(label: &str, rounds: u64) -> Fleet {
         excluded: Default::default(),
         excluded_filetrees: Vec::new(),
         settings_exclusions: Default::default(),
+        approved_file_digests: Default::default(),
     };
     Fleet {
         source,

@@ -290,18 +290,25 @@ ones are refused; triggers that maintain excluded tables produce warnings in
 `enumerate {}` as `reserved:engram` (`repos.rs`). Only projects' currently
 `bound` root records qualify, never workspace roots or worker worktrees, and no
 cached list is used. An unavailable, refusing or malformed reply skips repo
-backup with a named reason; module backup still proceeds. Each checkout opts in
-with a git-tracked root `.engram` file, a UTF-8 include list documented in
+backup with a named reason; module backup still proceeds. Each bound folder opts
+in to nightly capture with a root `.engram` file (Git must track it in a
+checkout), a UTF-8 include list documented in
 `engram-core/src/repo_backup.rs`: one relative file or recursive directory per
 line, optional trailing `/`, `#` comments and blank lines. Globs (`*`, `?`,
 `[`), negation (`!`), absolute paths, `..` segments, `.git` components and
-`.engram` itself are refused by name. Invalid lines or linked roots or path
-components reject only that repo; links inside trees are skipped and reported.
+an explicit declaration of the root `.engram` are refused by name. Invalid
+lines, links at the root and links in listed paths reject only that repo;
+links inside trees are skipped and reported.
 A missing listed path is a per-line note; a missing checkout is a skip, never a
 deletion of earlier backups. Repo entry ids encode the absolute checkout path
-and the included relative path. Restoring to the original path requires that
-checkout to be a bound root in a fresh enumeration; otherwise the caller gives
-`targetRoot`, as mixed module and repo selections must.
+and the included relative path. In a plain folder the validated `.engram` is
+also captured as a file entry, even for an empty list. The in-memory plan binds
+it to the digest of the bytes used to select paths; a mismatched capture is
+skipped without substituting a previous list. Restoring to the original path
+requires a bound root in a fresh enumeration. If that root is now in Git,
+Engram refuses to put a plain folder's list back there. The caller can give
+`targetRoot` to restore to a separate destination, as mixed module and repo
+selections must.
 
 **Order and cadence.** A fleet capture runs `FLEET_CAPTURE_PASSES`: whole-db
 entries, ordinary filetrees (project folders among them), page-db entries,

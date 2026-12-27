@@ -642,6 +642,17 @@ impl EngramState {
             .map_err(|error| ("config_invalid".into(), error))?;
         let mut repo_discovery =
             project_discovery.unwrap_or_else(|| repos::discover(self.repo_roots()));
+        repo_budget.implicit_lists = repo_discovery
+            .plan
+            .approved_file_digests
+            .keys()
+            .cloned()
+            .collect();
+        for id in &repo_budget.implicit_lists {
+            if let Some((_, carry)) = repo_budget.skipped.get_mut(id) {
+                *carry = false;
+            }
+        }
         if !repo_discovery.plan.include.is_empty() {
             capture_set.push((
                 "engram".into(),

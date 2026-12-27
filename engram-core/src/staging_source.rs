@@ -65,6 +65,7 @@ pub(in super::super) struct FiletreeSource<'a> {
     /// a file a fault of the whole entry.
     unreadable: Option<Vec<PathBuf>>,
     takes_what_fits: bool,
+    pub(in super::super) approved_digest: Option<[u8; 32]>,
     /// Item paths of files that were left out because the backup has no room for
     /// them.
     pub(in super::super) without_room: Vec<String>,
@@ -85,6 +86,7 @@ impl<'a> FiletreeSource<'a> {
             oversized: Vec::new(),
             unreadable: None,
             takes_what_fits: false,
+            approved_digest: None,
             without_room: Vec::new(),
             disk_room: None,
             without_disk_room: Vec::new(),
@@ -109,6 +111,27 @@ impl<'a> FiletreeSource<'a> {
 
     pub(in super::super) fn takes_what_fits(&self) -> bool {
         self.takes_what_fits
+    }
+
+    pub(in super::super) fn check_digest(
+        &self,
+        path: &Path,
+        digest: &[u8; 32],
+    ) -> Result<(), StageError> {
+        if self
+            .approved_digest
+            .as_ref()
+            .is_some_and(|approved| approved != digest)
+        {
+            return Err(StageError::FiletreeSourceIo {
+                path: path.into(),
+                error: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the list changed after it was read to select files",
+                ),
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn skips_unreadable(&self) -> bool {

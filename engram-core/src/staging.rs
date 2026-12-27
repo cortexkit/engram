@@ -1180,26 +1180,6 @@ impl StageError {
             other => other,
         }
     }
-
-    fn workspace_skip(&self) -> Option<(CaptureSkipCause, String)> {
-        let cause = match self {
-            Self::FiletreeSourceIo { error, .. }
-                if error.kind() == std::io::ErrorKind::NotFound =>
-            {
-                CaptureSkipCause::WorkspaceUnavailable
-            }
-            Self::FiletreeSourceIo { .. } if self.is_source_fault() => {
-                CaptureSkipCause::WorkspaceUnreadable
-            }
-            Self::SymlinkRoot(_) => CaptureSkipCause::WorkspaceSymlink,
-            Self::WorkspaceRootKindChanged { .. } => CaptureSkipCause::WorkspaceRootKindChanged,
-            Self::InvalidItemPath(_) | Self::ItemPathCollision { .. } => {
-                CaptureSkipCause::WorkspaceInvalidName
-            }
-            _ => return None,
-        };
-        Some((cause, format!("workspace source skipped: {self:?}")))
-    }
 }
 
 impl From<std::io::Error> for StageError {
@@ -1423,9 +1403,10 @@ impl Staging<'_> {
                     Ok(None)
                 };
             let mut minted = Vec::new();
+            let approved_file = plan.approved_file_digests.contains_key(&entry.entry_id);
             let mut mint = || {
                 let id = mint_object_id();
-                if entry.filled_by_people {
+                if entry.filled_by_people || approved_file {
                     minted.push(id);
                 }
                 id
@@ -1466,6 +1447,9 @@ impl Staging<'_> {
             match walked {
                 Err(error) if matches!(entry.root, EntryRoot::Workspace(_)) => {
                     if let Some((cause, reason)) = error.workspace_skip() {
+                        if approved_file {
+                            self.discard_staged(&minted)?;
+                        }
                         journal.record_skip(entry.entry_id.clone(), cause, reason);
                         head_maps
                             .record_closure(&entry.entry_id, &[])
@@ -1586,6 +1570,8 @@ impl Staging<'_> {
                         .map_err(|error| StageError::Io(error).at_source(base))?
                         .skipping_unreadable(report_links)
                         .taking_what_fits(entry.filled_by_people);
+                    source.approved_digest =
+                        plan.approved_file_digests.get(&entry.entry_id).copied();
                     source.disk_room = disk_room;
                     let mut walked =
                         walk_files_pruning(&source, &root, report_links, &prunes, expected_file)
@@ -1719,10 +1705,14 @@ impl Staging<'_> {
                             }
                         }
                     }
+                    let omit_empty = source.approved_digest.is_some() && items.is_empty();
                     source.report_oversized_files(journal, &entry.entry_id);
                     head_maps
                         .record_closure(&entry.entry_id, &items)
                         .map_err(StageError::GenerationClosureOverCap)?;
+                    if omit_empty {
+                        return Ok(());
+                    }
                     journal
                         .capture_cost
                         .merge(CaptureCost::from_staged_items(&items, 0));
@@ -2006,6 +1996,7 @@ impl Staging<'_> {
             };
             member.len = bytes.len() as u64;
             let digest = *blake3::hash(&bytes).as_bytes();
+            source.check_digest(&member.file, &digest)?;
             // Only this entry's member rows are consulted. A whole row is never
             // used for a small file, so a tree captured before packing existed
             // is packed in full by its first capture.
@@ -2055,6 +2046,7 @@ impl Staging<'_> {
                         &mut local_chunks,
                     );
                     if let Some(item) = source.readable(&member.file, staged)? {
+                        source.check_digest(&member.file, &item.digest)?;
                         items.push(item);
                         status.large_files += 1;
                     }
@@ -2249,6 +2241,7 @@ impl Staging<'_> {
         }
 
         for item in &mut items {
+            source.check_digest(declared_rel_path, &item.digest)?;
             item.mode = modes[&item.path];
         }
         items.sort_by(|a, b| a.path.cmp(&b.path));
@@ -3888,6 +3881,7 @@ mod sweep_tests {
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
             settings_exclusions: Default::default(),
+            approved_file_digests: Default::default(),
         };
         let bmk = [0x42u8; 32];
         let stage_dir = tempdir("invalid-file-stage");
@@ -4917,6 +4911,7 @@ mod capture_hold_tests {
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
             settings_exclusions: Default::default(),
+            approved_file_digests: Default::default(),
         }
     }
 

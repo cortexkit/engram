@@ -8,8 +8,8 @@
 //! would hit every other entry as well and has to be seen.
 
 use super::{
-    is_engram_settings, CapturePlan, CaptureRoots, EntryRoot, Journal, PageDbClosureNeed,
-    StageError, StagedItem,
+    is_engram_settings, CapturePlan, CaptureRoots, CaptureSkipCause, EntryRoot, Journal,
+    PageDbClosureNeed, StageError, StagedItem,
 };
 #[cfg(feature = "capture-db")]
 use super::{page_db_closure_need, CaptureMechanism, PageDbStatus};
@@ -73,6 +73,26 @@ fn out_of_resources(error: &std::io::Error) -> bool {
 }
 
 impl StageError {
+    pub(super) fn workspace_skip(&self) -> Option<(CaptureSkipCause, String)> {
+        let cause = match self {
+            Self::FiletreeSourceIo { error, .. }
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                CaptureSkipCause::WorkspaceUnavailable
+            }
+            Self::FiletreeSourceIo { .. } if self.is_source_fault() => {
+                CaptureSkipCause::WorkspaceUnreadable
+            }
+            Self::SymlinkRoot(_) => CaptureSkipCause::WorkspaceSymlink,
+            Self::WorkspaceRootKindChanged { .. } => CaptureSkipCause::WorkspaceRootKindChanged,
+            Self::InvalidItemPath(_) | Self::ItemPathCollision { .. } => {
+                CaptureSkipCause::WorkspaceInvalidName
+            }
+            _ => return None,
+        };
+        Some((cause, format!("workspace source skipped: {self:?}")))
+    }
+
     /// Whether the entry's own data is at fault. Everything else fails the
     /// whole capture.
     pub fn is_source_fault(&self) -> bool {

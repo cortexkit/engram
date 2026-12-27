@@ -16,7 +16,7 @@ Every backup includes your CortexKit settings folder. By default that is `~/.con
 
 ### Project folders you opt in
 
-A project's files are backed up only when its folder has a `.engram` file at the root. In a git checkout, git must track that file. A folder without one is never in the nightly backup. Only projects that Fonsos and Projects currently lists are included.
+Nightly backups include only bound project folders with a `.engram` file at the root. In a Git checkout, Git must track that file. An on-request project backup also backs up a bound plain folder without a list, in which case it takes the whole folder.
 
 The `.engram` file is a UTF-8 list of what to include:
 
@@ -25,7 +25,7 @@ The `.engram` file is a UTF-8 list of what to include:
 - Folders are included with everything inside them.
 - `#` starts a comment. Blank lines and spaces around a path are ignored.
 
-These are refused: wildcards (`*`, `?`, `[`), lines starting with `!`, absolute paths, `..`, anything inside `.git`, and `.engram` itself. One bad line rejects the whole list for that project, so a typo can't quietly back up less than you meant. Linked folders in a listed path also reject that project. Links inside an included folder are skipped and reported.
+These are refused: wildcards (`*`, `?`, `[`), lines starting with `!`, absolute paths, `..`, anything inside `.git`, and a line naming the root `.engram` file itself. One bad line rejects the whole list for that project, so a typo can't quietly back up less than you meant. Linked folders in a listed path also reject that project. Links inside an included folder are skipped and reported.
 
 For example:
 
@@ -38,7 +38,7 @@ TODO.md
 
 A listed path that doesn't exist is noted at backup time. A missing checkout is skipped, and its earlier backups are kept.
 
-The `.engram` file itself isn't part of the backup. In a git checkout it comes back with the checkout. In a folder without git, write it again after you restore the project, for example on a new computer. Until you do, that folder isn't backed up any more, and nothing tells you so.
+In a plain folder outside Git, Engram backs up the valid root `.engram` alongside the paths it selects, even if the list selects nothing. If the list changes between selecting the paths and capturing the file, the backup reports that the list was skipped. In a Git checkout the list comes back with the checkout, not from Engram.
 
 ### Restoring beside your live data
 
@@ -54,11 +54,13 @@ ck module start thalamus-harness
 
 The Credential Vault has a command of its own, `ck auth recover --from-backup`, but it can't finish yet. So its data can't be put back with one command in this version. See the [Credential Vault's page](https://docs.cortexkit.io/claustrum/).
 
-Project files can go back to their original checkout, if Fonsos and Projects still lists it, or to a folder you choose.
+Project files can go back to their original folder, if it is still bound in Fonsos and Projects, or to a folder you choose. A plain folder's `.engram` cannot be restored in place if that folder is now in a Git checkout. An in-place restore does not replace an existing file without your approval.
 
 ### Bringing project files from another computer
 
 You can copy a project's backed-up files from another of your computers into its folder on this computer. Files you changed or deleted here are kept as they are. If the other computer has a different version, it is saved next to yours, with the other computer's name in the file name. The same happens to a file that a third computer brought here last, even if you didn't change it, because the version arriving now may be older.
+
+A plain folder's backed-up `.engram` follows the same conflict and confirmation rules as other files. Preview and bring report that the list is skipped if the destination is inside a Git checkout.
 
 The other version is also saved next to yours if the file is a database that is open here, or was open when its program ended. A file with the same name plus `-wal` or `-journal` then lies beside it and can hold your latest changes. If you want the other computer's version, close the program, move your database and that file to another folder, and rename the copy. If there is also a copy of a file that ends in `-wal` or `-journal`, rename both before you open the database, or its latest changes are missing: `x.db.from-Laptop` becomes `x.db`, and `x.db-wal.from-Laptop` becomes `x.db-wal`.
 
