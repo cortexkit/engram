@@ -88,9 +88,14 @@ def stage(artifact, scratch, target, revision):
     if (provenance["build_git_sha"] != revision or
             release_manifest["binaries"][assets.BINARY]["reports"] != assets.reported_commit(revision)):
         raise ValueError(f"{package.name} does not report source commit {revision}")
-    schema = release_manifest["stores"][assets.STORE]
-    if type(schema) is not int or schema <= 0 or provenance["store_schema_version"] != str(schema):
-        raise ValueError(f"{package.name} does not report the release's store schema")
+    # The installer uses the oldest compatible reader. A fresh store must
+    # instead reach the last migration of this exact binary.
+    floor = release_manifest["stores"][assets.STORE]
+    if type(floor) is not int or floor != 91 or provenance["release_store_format"] != str(floor):
+        raise ValueError(f"{package.name} does not report the expected reader floor")
+    schema = 92
+    if provenance["store_schema_version"] != str(schema):
+        raise ValueError(f"{package.name} does not report the expected migration head")
     return program, digest, schema
 
 
