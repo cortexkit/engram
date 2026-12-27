@@ -124,7 +124,12 @@ fn after_test_module(lines: &[&str], index: usize) -> Option<usize> {
         return None;
     }
     let next = lines.get(index + 1)?;
-    if !next.trim().starts_with("mod ") || !next.trim().ends_with('{') {
+    let declaration = next.trim();
+    // Other test modules can use the helpers of a `pub(crate)` one.
+    let module = declaration
+        .strip_prefix("pub(crate) ")
+        .unwrap_or(declaration);
+    if !module.starts_with("mod ") || !module.ends_with('{') {
         return None;
     }
     let indent = &next[..next.len() - next.trim_start().len()];
@@ -245,6 +250,20 @@ fn shipped_child_processes_start_with_a_cleared_environment() {
         findings.is_empty(),
         "a child process inherits registration and nonce variables unless its Command \
          calls env_clear() in the same statement:\n{}",
+        findings.join("\n")
+    );
+}
+
+/// Clearing a child's environment is worth nothing if the whole environment is
+/// put back in the same call. A child that needs a variable gets it by name.
+#[test]
+fn shipped_source_never_reads_the_whole_environment() {
+    let findings = scan_for(&workspace_root(), &SHIPPED_SRC_TREES, |line| {
+        line.contains("env::vars")
+    });
+    assert!(
+        findings.is_empty(),
+        "pass a child process only the variables it needs, each by its name:\n{}",
         findings.join("\n")
     );
 }

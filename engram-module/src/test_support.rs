@@ -1142,6 +1142,14 @@ pub(crate) fn add_startup_restore_row(
         .unwrap();
 }
 
+/// Sweep at `now` and again a day later, because expired originals are removed
+/// only when a second look agrees. Returns what the second look did.
+pub(crate) fn sweep_expired_copies(state: &EngramState, now: i64) -> RestoreRetentionSweep {
+    let first = state.sweep_restore_retention(now);
+    assert!(first.removed_pre_restore_copies.is_empty());
+    state.sweep_restore_retention(now + EXPIRED_COPY_SECOND_LOOK_SECS)
+}
+
 pub(crate) fn assert_legacy_safety_copy_never_expires(unreadable: bool) {
     let restore_id = [if unreadable { 0xC2 } else { 0xC3 }; 16];
     let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
@@ -1160,17 +1168,21 @@ pub(crate) fn assert_legacy_safety_copy_never_expires(unreadable: bool) {
     let backup = path.join("restore-backups").join(hex16(&restore_id));
     std::fs::create_dir_all(&backup).unwrap();
     std::fs::write(backup.join("private"), b"irreplaceable").unwrap();
-    assert!(state
-        .sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1)
-        .removed_pre_restore_copies
-        .is_empty());
+    assert!(sweep_expired_copies(
+        &state,
+        unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1
+    )
+    .removed_pre_restore_copies
+    .is_empty());
     assert_eq!(
         std::fs::read(backup.join("private")).unwrap(),
         b"irreplaceable"
     );
-    assert!(state.pre_restore_copies_status()[0]["expiresUnix"].is_null());
+    assert!(
+        state.pre_restore_copies_status(&state.restore_run_statuses())[0]["expiresUnix"].is_null()
+    );
     assert_eq!(
-        state.pre_restore_copies_status()[0]["runState"],
+        state.pre_restore_copies_status(&state.restore_run_statuses())[0]["runState"],
         "committed"
     );
 }
@@ -1270,6 +1282,39 @@ pub(crate) const GATED_METHOD_NAMES: [&str; 15] = [
     "session.park_repair",
 ];
 
+/// Connect the operator on this route, as the daemon does before it sends a
+/// request.
+pub(crate) fn bind_operator(state: &EngramState, channel: u16, epoch: u32) {
+    state.management_routes.lock().unwrap().insert(
+        channel,
+        session_offsets_watch::Binding {
+            epoch,
+            principal: Some(subc_protocol::Principal::Direct),
+            scoped: false,
+            operator_app: None,
+            paired_desktop: false,
+            paired_peer_name: None,
+            local_module: false,
+            join_computer: None,
+        },
+    );
+}
+
+/// The names of the management operations that the manifest declares.
+pub(crate) fn manifest_operations() -> std::collections::BTreeSet<String> {
+    manifest(DEFAULT_MODULE_ID)
+        .provides
+        .iter()
+        .find_map(|role| match role {
+            subc_protocol::manifest::ProviderRole::ManagementSurface { operations, .. } => {
+                let names = operations.iter().map(|operation| operation.name.clone());
+                Some(names.collect())
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
 /// Drive `handle_management_request` up to the presence gate, so the test
 /// sees exactly the decision the gate makes. An empty `subc_ops` is the
 /// daemon that does not advertise `operator.confirm`, the branch an older
@@ -1290,6 +1335,7 @@ pub(crate) async fn presence_refusal(
     )
     .unwrap();
     let (tx, mut rx) = mpsc::channel::<Frame>(1);
+    bind_operator(state, 3, 0);
     handle_management_request(request, &tx, state)
         .await
         .unwrap();
@@ -1345,7 +1391,7 @@ pub(crate) fn gated_method_cases() -> Vec<(&'static str, serde_json::Value, bool
         ),
         (
             "engram.revoke",
-            json!({"confirm": true, "devicePseudonym": "22".repeat(16)}),
+            json!({"devicePseudonym": "22".repeat(16)}),
             false,
         ),
         (
@@ -1495,6 +1541,21 @@ pub(crate) fn pieced_root_rows(
             panic!("capture must write the pieced format")
         }
     }
+}
+
+/// When the data of each entry was read, as the signed root of a backup says.
+/// The newest backup if no number is given.
+pub(crate) fn read_times(
+    state: &EngramState,
+    generation: Option<u64>,
+) -> std::collections::BTreeMap<String, u64> {
+    let store = state.store.as_ref().unwrap();
+    let row = store.generation(generation).unwrap().unwrap();
+    pieced_root_for_row(state, &row)
+        .entries
+        .into_iter()
+        .map(|entry| (entry.entry_id, entry.capture_stamp))
+        .collect()
 }
 
 pub(crate) fn pieced_root_for_row(
@@ -1678,6 +1739,7 @@ pub(crate) async fn backup_status_wire_reply(
     )
     .unwrap();
     let (tx, mut rx) = mpsc::channel::<Frame>(1);
+    bind_operator(state, 3, 0);
     handle_management_request(request, &tx, state)
         .await
         .unwrap();
@@ -2413,14 +2475,28 @@ pub(crate) fn ceremony_test_state_at(
     path: std::path::PathBuf,
 ) -> (std::path::PathBuf, EngramState) {
     std::fs::create_dir_all(&path).unwrap();
-    let store = engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap();
+    let descriptor = ceremony_test_storage_descriptor(&path);
+    // A program that another test starts at this moment holds a copy of the lease's
+    // file until it runs, also after the computer of this test has stopped.
+    let mut tries = 0;
+    let store = loop {
+        match engram_store::EngramStore::open(&descriptor) {
+            Err(engram_store::EngramStoreError::Store(cortexkit_store::StoreError::Lease(
+                cortexkit_lease::LeaseError::Held { .. },
+            ))) if tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            opened => break opened.unwrap(),
+        }
+    };
     let keystore = keystore::KeystoreFile::new(&path);
     let connection_file_path = path.join("subc-conn.json");
     (
         path,
         EngramState {
             operator: Default::default(),
-            settings: settings::Current::for_test(config::EngramConfig::default()),
+            settings: Arc::new(settings::Current::for_test(config::EngramConfig::default())),
             signals: Default::default(),
             store: Some(store),
             keystore: Some(keystore),
@@ -2459,6 +2535,7 @@ pub(crate) fn ceremony_test_state_at(
             archive_tickets: Default::default(),
             session_routes: Default::default(),
             management_routes: Default::default(),
+            request_budget: Default::default(),
             offsets_watches: Default::default(),
             session_door_metrics: Default::default(),
             repo_listing_cache: Default::default(),
@@ -2499,6 +2576,43 @@ pub(crate) fn close_state_and_remove_dir(
     release_store_device_leases(state.borrow());
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Copy fixture data into a new owner-only file rather than inheriting permissions.
+pub(crate) fn copy_private_fixture_file(source: &std::path::Path, dest: &std::path::Path) {
+    let mut source = std::fs::File::open(source).unwrap();
+    let mut dest = engram_core::private_fs::open_options()
+        .create_new(true)
+        .open(dest)
+        .unwrap();
+    std::io::copy(&mut source, &mut dest).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn fixture_file_copy_creates_a_private_destination() {
+    let root = cortexkit_test_support::ScratchDir::new("engram-private-fixture-copy");
+    let source = root.path().join("source");
+    let dest = root.path().join("copy");
+    std::fs::write(&source, b"fixture data").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(windows)]
+    cortexkit_lease::test_support::grant_everyone(root.path());
+
+    copy_private_fixture_file(&source, &dest);
+
+    assert_eq!(std::fs::read(&dest).unwrap(), b"fixture data");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(dest.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+    #[cfg(windows)]
+    engram_core::private_fs::verify_private(&dest).unwrap();
 }
 
 /// Writes a consistent SQLite snapshot of `source` into a new file at `dest`,
@@ -3009,6 +3123,52 @@ pub(crate) fn upload_retry_fixture(marker: [u8; 16]) -> Option<UploadRetryFixtur
     params["descriptorPath"] = json!(descriptor);
     params["sourceRoot"] = json!(source);
     Some((worker, path, state, params))
+}
+
+/// Joins another computer, called `name`, to the account of `first` and backs it
+/// up once. Returns its folder and its ID.
+pub(crate) fn join_with_a_backup(
+    first: &EngramState,
+    worker: &engram_worker_harness::WorkerHarness,
+    source: &serde_json::Value,
+    name: &'static str,
+) -> (std::path::PathBuf, String) {
+    use enrollment::device_name::TEST_NAME;
+    struct Reset(Option<&'static str>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NAME.set(self.0);
+        }
+    }
+    let (path, joining) = ceremony_test_state();
+    let account = first.enrollment().unwrap().account_id;
+    let url = worker.base_url();
+    let request = joining
+        .enroll_request(&json!({"accountId": hex16(&account)}))
+        .unwrap();
+    let challenge = first
+        .enroll_challenge(&json!({"requestBlob": request["requestBlob"]}))
+        .unwrap();
+    let approval = first
+        .enroll_approve(&json!({
+            "confirm": true, "challengeId": challenge["challengeId"], "workerUrl": url,
+        }))
+        .unwrap();
+    let _reset = Reset(TEST_NAME.replace(Some(name)));
+    let complete = joining
+        .enroll_complete(&json!({
+            "challengeBlob": challenge["challengeBlob"],
+            "approveBlob": approval["approveBlob"], "workerUrl": url,
+        }))
+        .unwrap();
+    let mut capture = source.clone();
+    capture.as_object_mut().unwrap().remove("accountJwt");
+    assert_eq!(
+        joining.backup_run_management(&capture).unwrap()["published"],
+        true
+    );
+    let id = complete["devicePseudonym"].as_str().unwrap().to_owned();
+    (path, id)
 }
 
 pub(crate) fn v3_verification_after_expiry(foreign_holder: bool) {

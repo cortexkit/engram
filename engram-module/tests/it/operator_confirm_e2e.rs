@@ -395,7 +395,7 @@ async fn decline_preserves_state(method: &str, kind: Setup) {
     }
     match method {
         "restore.run" => {
-            assert!(text.contains("magic-context/store"));
+            assert!(text.contains("Context and Memory Manager"), "{text}");
             let target = &params["targetRoot"];
             assert!(
                 shows_path(text, target),
@@ -533,18 +533,24 @@ fn decline_revoke_preserves_store_and_disk() {
                 assert!(text.ends_with("(requested by a local program)"), "{text}");
                 // This computer's name was never read, so the question shows the
                 // start of its ID.
-                assert!(
-                    text.contains("remove computer 22222222 from your backups"),
-                    "{text}"
-                );
+                let removal = "remove computer 22222222";
                 if let Some(code) = enrolled["recoveryCode"].as_str() {
+                    assert!(
+                        text.contains(&format!("{removal} from your backups")),
+                        "{text}"
+                    );
                     assert!(text.contains("show a new recovery code"), "{text}");
                     assert!(
                         !text.contains(code),
                         "recovery codes must not enter presence prompts"
                     );
                 } else {
+                    assert!(
+                        text.contains(&format!("{removal} and change the backup keys")),
+                        "{text}"
+                    );
                     assert!(text.contains("your recovery key still works"), "{text}");
+                    assert!(text.contains("Move its Fonsos first"), "{text}");
                 }
             }
         });
@@ -689,7 +695,23 @@ async fn malformed_requests_do_not_consume_any_presence_prompt() {
     if support::run_as_ckdev_test() {
         return;
     }
-    let (daemon, _module, mut stream, route) = fixture("decline\n", None).await;
+    let root = tempfile::Builder::new()
+        .prefix("op")
+        .tempdir_in(support::temp_root())
+        .unwrap();
+    // Simulate an earlier test process leaving a prompt behind and the OS
+    // reusing its PID. Each process started its fixture counter at zero.
+    let old_dir = root
+        .path()
+        .join(format!("engram-e2e-daemon-{}-0", std::process::id()));
+    cortexkit_lease::create_private_dir(&old_dir).unwrap();
+    let stale_events = old_dir.join("operator.events");
+    let stale_prompt = "{\"event\":\"prompt_shown\",\"text\":\"previous ckdev prompt\"}\n";
+    std::fs::write(&stale_events, stale_prompt).unwrap();
+
+    let daemon = support::start_daemon_with_operator_script_in(root.path(), "decline\n").await;
+    assert!(daemon.temp_dir.starts_with(root.path()));
+    let (daemon, _module, mut stream, route) = support::open_route_on(daemon).await;
     let before = snapshot(&daemon);
     for (method, params) in [
         ("engram.enroll", json!({"localOnly":"true"})),
@@ -766,4 +788,5 @@ async fn malformed_requests_do_not_consume_any_presence_prompt() {
         "the unconsumed scripted answer must still be reachable"
     );
     assert_eq!(snapshot(&daemon), before);
+    assert_eq!(std::fs::read_to_string(stale_events).unwrap(), stale_prompt);
 }

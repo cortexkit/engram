@@ -3,6 +3,7 @@
 
 use super::test_cloud::TestCloud;
 use crate::enrollment::recovery_seal::{vault_genesis, with_test_reply, RecoverySealKey};
+use crate::enrollment::Joining;
 use crate::secret_scan::{
     assert_store_lease_present, scan_live_tree, scan_tree, sqlite_store_lease,
 };
@@ -16,7 +17,7 @@ use zeroize::Zeroizing;
 
 pub(super) const ACCOUNT: [u8; 16] = [0x96; 16];
 
-pub(super) struct Home {
+pub(crate) struct Home {
     // Drop the store before the final scan, but keep the fixture's files until
     // the scan finishes. Struct fields are dropped in declaration order.
     pub state: EngramState,
@@ -84,6 +85,18 @@ impl Home {
         SigningKey::from_bytes(&self.load().device_seed)
     }
 
+    /// Get an entry beside the shared one into the account's history, and stop
+    /// before this computer has taken it.
+    pub fn add_own_entry_and_stop(&self) {
+        let own = Joining::Own;
+        let account = json!({"accountId": hex16(&ACCOUNT)});
+        let request = self.state.enroll_request_for(&account, own).unwrap();
+        let blob = json!({"requestBlob": request["requestBlob"]});
+        let challenge = self.state.enroll_challenge_for(&blob, own).unwrap();
+        let approval = json!({"challengeId": challenge["challengeId"], "confirm": true});
+        self.state.enroll_approve_for(&approval, own).unwrap();
+    }
+
     pub fn state_file(&self) -> Vec<u8> {
         std::fs::read(self.directory.path().join("keystore.json")).unwrap()
     }
@@ -102,7 +115,7 @@ impl Home {
     }
 }
 
-pub(super) struct Household {
+pub(crate) struct Household {
     pub cloud: TestCloud,
     pub a: Home,
     pub b: Home,
@@ -233,7 +246,7 @@ impl Household {
     /// The person removes a computer on A, which changes the backup keys.
     pub fn a_removes(&self, key: &SigningKey) {
         let params = json!({"confirm": true, "devicePseudonym": hex16(&pseudonym(key))});
-        let reply = with_recovery_key(|| self.a.state.revoke_prepared(&params, None)).unwrap();
+        let reply = with_recovery_key(|| self.a.state.revoke(&params)).unwrap();
         assert_eq!(reply["revoked"], true, "{reply}");
         self.a.state.check_membership();
     }

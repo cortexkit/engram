@@ -1540,11 +1540,7 @@ impl CloudTokenCasPublisher<'_> {
                 indexes.get(id).cloned()
             })
             .map_err(|e| UploadError::Rejected(e.to_string()))?;
-        let closure_digest =
-            engram_core::cloud::v3::closure::closure_digest(self.session_ref, &set, object, |id| {
-                indexes.get(id).cloned()
-            })
-            .map_err(|e| UploadError::Rejected(e.to_string()))?;
+        let closure_digest = idset::content_digest(&closure);
         let receipts = closure
             .iter()
             .filter_map(|id| held.get(id).cloned())
@@ -1876,6 +1872,7 @@ pub(crate) fn upload_cloud_error(error: crate::cloud::CloudError) -> UploadError
         crate::cloud::CloudError::Rejected(status, body) => {
             UploadError::from_status_body(*status, body)
         }
+        crate::cloud::CloudError::SteppedAside => UploadError::SteppedAside,
         _ => UploadError::Rejected(format!("{error:?}")),
     }
 }

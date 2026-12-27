@@ -20,6 +20,10 @@ pub(in super::super) struct Directory {
 }
 
 impl Root {
+    pub(in super::super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(in super::super) fn open(path: &Path) -> io::Result<Self> {
         let file = open_locked_directory_no_follow(path)?;
         Ok(Self {
@@ -86,6 +90,22 @@ impl Directory {
         match open_file_no_follow(&path) {
             Ok(file) => fingerprint(file),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Local::Missing),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A name that is too long can't exist.
+    pub(super) fn exists(&self, name: &str) -> io::Result<bool> {
+        match fs::symlink_metadata(self.path.join(name)) {
+            Ok(_) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename
+                ) =>
+            {
+                Ok(false)
+            }
             Err(error) => Err(error),
         }
     }

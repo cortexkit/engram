@@ -2,7 +2,9 @@ use crate::cloud::object_read_metrics::ObjectReadCaller;
 use crate::restore_runtime::source::{ordered_cloud_reads, ObjectRead, CLOUD_OBJECT_READS};
 use crate::*;
 use engram_core::{
-    commit::{ManifestResolveError, ObjRef, PieceLoadOptions, PieceReadResult},
+    commit::{
+        AuthenticatedManifest, ManifestResolveError, ObjRef, PieceLoadOptions, PieceReadResult,
+    },
     envelope::ObjectType,
     restore::{ChunkSource, ObjectReadError, ObjectReadSource, RestoreError, VerifyFailure},
 };
@@ -297,6 +299,9 @@ impl EngramState {
     /// cloud and never from local staging; the default `"local"` reads staging
     /// first, as restore does. The result reports the source and how many
     /// objects each place served.
+    ///
+    /// `manifestId` names the backup for good, together with `generation`. The
+    /// cloud can have another backup with the number of one that waits here.
     pub(crate) fn backup_verify(
         &self,
         params: &serde_json::Value,
@@ -305,14 +310,17 @@ impl EngramState {
         // generation sweep delete, so it holds the run guard like they do: a
         // directory removed mid-read reports objects as failed that are not.
         let _guard = RunGuard::acquire(self, RunKind::Verify)?;
-        self.explain_read(self.verify_generation(params, ObjectReadCaller::ManualVerify))
+        self.explain_read(self.verify_generation(params, ObjectReadCaller::ManualVerify, None))
     }
 
-    /// The body of `backup.verify`; the caller holds the run guard.
+    /// The body of `backup.verify`; the caller holds the run guard. If the index
+    /// of the generation is damaged, the check fails as a whole, and then
+    /// `damaged_pieces` receives every index piece that is missing or damaged.
     pub(crate) fn verify_generation(
         &self,
         params: &serde_json::Value,
         caller: ObjectReadCaller,
+        damaged_pieces: Option<&mut Vec<[u8; 16]>>,
     ) -> Result<serde_json::Value, (String, String)> {
         let Some(ks) = self.enrollment_checked()? else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
@@ -334,6 +342,7 @@ impl EngramState {
         };
         let read_source = VerifyReadSource::parse(params)?;
         refuse_other_device_generation(params, &ks.device_pseudonym, VERIFY_OP, seq)?;
+        let choice = crate::restore_runtime::identity::Choice::of_check(params)?;
 
         let local = store.generation(seq).map_err(store_error)?;
         let staging_root = kf.data_dir().join("staging");
@@ -370,8 +379,12 @@ impl EngramState {
                 rank,
                 local.as_ref(),
             )?;
+            if let Some(cloud) = &cloud {
+                choice.number_is_taken(cloud, &ks, local.as_ref(), true)?;
+            }
         }
         let generation = local.ok_or_else(not_found)?;
+        choice.check_manifest(generation.manifest_object_id, generation.device_seq)?;
         self.note_generation_read(ks.account_id, ks.device_pseudonym, generation.device_seq);
         let control_chain = chain
             .as_ref()
@@ -451,6 +464,10 @@ impl EngramState {
             &ks,
         )?;
         let piece_keys = pieced_keys_from_keystore(&ks);
+        let piece_rows = match (&authenticated, &damaged_pieces) {
+            (AuthenticatedManifest::Pieced(root), Some(_)) => root.root.pieces.clone(),
+            _ => Vec::new(),
+        };
         let entries = engram_core::commit::load_entries_batched(
             authenticated,
             &piece_keys,
@@ -463,6 +480,21 @@ impl EngramState {
         )
         .map(|loaded| loaded.entries)
         .map_err(|error| {
+            if let (Some(damaged), Some(first)) = (damaged_pieces, error.damaged_piece()) {
+                damaged.push(first);
+                // The pieces before it are intact. The ones after it have not
+                // been checked yet.
+                let after = piece_rows
+                    .iter()
+                    .position(|row| row.object_id == first)
+                    .map_or(piece_rows.len(), |index| index + 1);
+                damaged.extend(engram_core::commit::damaged_pieces(
+                    &piece_rows[after..],
+                    &piece_keys,
+                    |ids| source.read_manifest_pieces(ids),
+                    source.read_ahead_width(),
+                ));
+            }
             let problem = format!("manifest entries: {error}");
             (
                 match error {
@@ -663,6 +695,9 @@ impl EngramState {
             }
         };
         let reader = target.clone().map(|target| {
+            // The check goes on after an object that can't be read, so an outage must
+            // not cost the full retry time for each of them.
+            let target = target.with_read_run(cloud::ReadRun::bounded());
             Arc::new(VerifyCloudTarget(target, caller)) as Arc<dyn CloudObjectReader>
         });
         Ok((target, reader))
@@ -709,17 +744,22 @@ impl EngramState {
                 return None;
             }
         };
-        let age =
-            |row: &engram_store::ScheduledVerifyRow| now_unix.saturating_sub(row.attempted_at);
+        // A time in the future means that the clock was wrong then, not that the
+        // check is new. Counting it as new would stop the checks until that date.
+        let younger_than = |row: &engram_store::ScheduledVerifyRow, limit: u64| {
+            now_unix
+                .checked_sub(row.attempted_at)
+                .is_some_and(|age| age < limit)
+        };
         if last_run
             .as_ref()
-            .is_some_and(|row| age(row) < SCHEDULED_VERIFY_INTERVAL_SECS)
+            .is_some_and(|row| younger_than(row, SCHEDULED_VERIFY_INTERVAL_SECS))
         {
             return None;
         }
         if last_attempt.as_ref().is_some_and(|row| {
             row.outcome == engram_store::ScheduledVerifyOutcome::Skipped
-                && age(row) < SCHEDULED_VERIFY_RETRY_SECS
+                && younger_than(row, SCHEDULED_VERIFY_RETRY_SECS)
         }) {
             return None;
         }
@@ -754,10 +794,14 @@ impl EngramState {
             .filter_map(|failure| failure["object"].as_str())
             .filter_map(engram_core::wire_hex::decode)
             .collect();
+        self.exclude_from_reuse(&damaged);
+    }
+
+    fn exclude_from_reuse(&self, damaged: &[[u8; 16]]) {
         let Some(store) = self.store.as_ref().filter(|_| !damaged.is_empty()) else {
             return;
         };
-        if let Err(error) = store.put_publication_replan_exclusions(&damaged) {
+        if let Err(error) = store.put_publication_replan_exclusions(damaged) {
             tracing::warn!(
                 error = %error,
                 "could not note which data in the cloud is damaged; the next backup may use it \
@@ -798,7 +842,9 @@ impl EngramState {
                 "the network is metered and metered transfers are not opted in".to_string(),
             );
         }
-        let guard = match RunGuard::acquire(self, RunKind::Verify) {
+        // Held until the damage is noted. A backup that started before that
+        // would build on the damaged data once more.
+        let _guard = match RunGuard::acquire(self, RunKind::Verify) {
             Ok(guard) => guard,
             Err((code, message)) => return skipped(format!("{code}: {message}")),
         };
@@ -810,8 +856,12 @@ impl EngramState {
         params["generation"] = json!(generation);
         params["sample"] = json!(SCHEDULED_VERIFY_SAMPLE_PER_ENTRY);
         params["source"] = json!(VerifyReadSource::Cloud.as_str());
-        let result = self.verify_generation(&params, ObjectReadCaller::ScheduledVerify);
-        drop(guard);
+        let mut damaged_pieces = Vec::new();
+        let result = self.verify_generation(
+            &params,
+            ObjectReadCaller::ScheduledVerify,
+            Some(&mut damaged_pieces),
+        );
         let found_damage = match &result {
             Err((code, _)) => matches!(code.as_str(), "objects_unavailable" | "object_corrupt"),
             Ok(report) => report["failures"]
@@ -839,6 +889,7 @@ impl EngramState {
             Err((code, message))
                 if matches!(code.as_str(), "objects_unavailable" | "object_corrupt") =>
             {
+                self.exclude_from_reuse(&damaged_pieces);
                 engram_store::ScheduledVerifyRow {
                     scope: Some(format!("ERROR: {code}: {message}")),
                     ..row(engram_store::ScheduledVerifyOutcome::Failed)

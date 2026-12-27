@@ -341,6 +341,21 @@ fn a_cut_can_still_be_sealed_after_the_container_was_given_up() {
 }
 
 #[test]
+fn a_container_removal_wait_from_a_clock_that_was_ahead_is_due() {
+    let (_dir, s) = store();
+    discarded(&s);
+    assert!(s
+        .begin_container_removal(SESSION, LeaseState::Active, TERM)
+        .unwrap());
+    let six_hours = 6 * 60 * 60 * 1000;
+    s.retry_container_removal(SESSION, 10 + six_hours).unwrap();
+    assert!(s.due_container_removals(10, 9).unwrap().is_empty());
+    let due = s.due_container_removals(9, 9).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].session, SESSION);
+}
+
+#[test]
 fn a_new_lease_calls_an_unfinished_removal_off() {
     let (_dir, s) = store();
     discarded(&s);

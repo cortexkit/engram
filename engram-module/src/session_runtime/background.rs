@@ -23,8 +23,8 @@ const JOB_WIDTH: usize = 4;
 /// The outcome of one session's recovery attempt, as the scheduler records it.
 pub(crate) enum RecoveryAttempt {
     Ready,
-    /// Try again later; `Some` is the earliest time, in session clock
-    /// milliseconds, at which to retry.
+    /// Try again later; `Some` is the earliest time to retry, by
+    /// `session_wait_now_ms`.
     Deferred(Option<u64>),
     /// The lease is bound to this process and its history must be verified
     /// before admission opens. The scheduler starts a verification job.
@@ -36,6 +36,10 @@ pub(crate) struct SessionBackground {
     pub(crate) uploads: Arc<SessionJobs>,
     pub(crate) first_copy_room: super::container_replacement::room::FirstCopyRoom,
     worker_tokens: Mutex<Option<(String, Arc<cloud::WorkerTokenCache>)>>,
+    /// Idle conversations whose lease can only be given back after one more
+    /// upload, which waits. Known here so that they aren't looked up in the
+    /// cloud again and again meanwhile.
+    release_needs_upload: Mutex<HashSet<[u8; 16]>>,
 }
 
 impl Default for SessionBackground {
@@ -45,11 +49,18 @@ impl Default for SessionBackground {
             uploads: Arc::new(SessionJobs::new(JobKind::Upload)),
             first_copy_room: Default::default(),
             worker_tokens: Mutex::new(None),
+            release_needs_upload: Mutex::default(),
         }
     }
 }
 
 impl SessionBackground {
+    pub(super) fn release_needs_upload(&self) -> std::sync::MutexGuard<'_, HashSet<[u8; 16]>> {
+        self.release_needs_upload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Renewals and participant doors build targets with different request
     /// policies. Share their worker token for the same endpoint; the token
     /// cache also checks the device, control head and generation on lookup.
@@ -304,7 +315,7 @@ impl Drop for Reservation {
 
 fn retry_failed_job() -> RecoveryAttempt {
     RecoveryAttempt::Deferred(Some(
-        super::scheduler::session_wall_now_ms().saturating_add(30_000),
+        super::scheduler::session_wait_now_ms().saturating_add(30_000),
     ))
 }
 

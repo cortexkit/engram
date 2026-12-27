@@ -203,8 +203,9 @@ waits through two days of quarantine and respects live pins and heads.
 An eligible retired generation enters Removing only after its floors no longer
 hold it and no pin/head blocks it. This pass never touches a head, also not that
 of a device that left the roster. Only a signed `DeleteGenerations` act can
-delete the head of a removed device: it releases the floors of the named
-generations and clears the stored head in the same transaction
+delete the head of a removed device: it clears the stored head in the same
+transaction, and releases the floors if it names all generations that the device
+has left
 ([the act and its checks](DESTRUCTIVE_AUTH.md#deletegenerations-act-and-refusals)).
 A device without a stored head reads as one that never published. See `retention` in
 [`v3/retention.rs`](engram-worker/src/v3/retention.rs#L524-L684).
@@ -476,7 +477,9 @@ conversations and the recovery copy. Nobody can bring it back.
    person says. The cloud can't read the names of the computers. Their ids are
    what `devicePseudonym` in `engram.status` shows on a computer.
 3. No computer of the list has made a backup or been in contact in the last
-   days. Otherwise that computer is the way in: it can approve the new one.
+   days. Otherwise that computer is the way in: it can approve the new one. If
+   the cloud knows no contact of a computer, that isn't a long time without one: ask
+   the person about it.
 4. The person has looked for the recovery key. With it, `engram.recover` opens
    the backup and nothing has to be deleted.
 
@@ -484,7 +487,10 @@ conversations and the recovery copy. Nobody can bring it back.
 `node scripts/start-backup-over.mjs <account id>` shows the backup and changes
 nothing. `node scripts/start-backup-over.mjs <account id> <first record>
 --execute` deletes it, where `<first record>` is the hash that the first call
-printed. The script waits up to a minute and then says how to look again.
+printed. While a computer was here in the last 14 days, nothing is deleted. A
+computer that can't let the person in any more has to be named with
+`--although-recent <device id>`. The script waits up to a minute and then says
+how to look again.
 
 Two methods of `CleanupControl` do this:
 
@@ -495,9 +501,16 @@ Two methods of `CleanupControl` do this:
   its newest backup, and the time of its last session lease. That lease is the
   only contact stored per computer; one that never opened a conversation has
   none.
-- `start_over({account_id, expected_genesis})` deletes that backup and no other.
-  It answers `genesis_changed` if the account has another first record, so a
-  repeated call can't delete the backup that the person has started since.
+- `start_over({account_id, expected_genesis, shown, although_recent})` deletes that
+  backup and no other. It answers `genesis_changed` if the account has another
+  first record, so a repeated call can't delete the backup that the person has
+  started since. `shown` is the `computers` list from the answer of `backup`, and
+  `although_recent` has the ids of the computers that shall not stop the deletion.
+  The transaction that starts the deletion reads the computers once more. For
+  each one that isn't in `although_recent`, it refuses with `computers_changed`
+  if it wasn't shown or has a newer backup or contact than was shown, and with
+  `computer_recent` if one of them is less than 14 days old. Both name the ids in
+  `computers`, and nothing is deleted.
 
 `start_over` commits what a signed purge commits: the `purging` flag and the time
 until which an upload that was allowed before can still arrive. The account's
@@ -655,7 +668,7 @@ the daemon is not itself a network request. See
 these expedited paths:
 
 - `session.cover` directly drives one bounded writer pass under the session
-  lane before returning; an idle-released container can return local offsets
+  lane before returning, unless uploads wait (`upload_gate.rs`); an idle-released container can return local offsets
   without reacquiring. It is not an unbounded drain promise. See
   [`session_door.rs`](engram-module/src/session_door.rs#L877-L898).
 - `session.handoff` drives final fold/coverage before releasing an active
@@ -870,7 +883,7 @@ in [`engram-store/src/lib.rs`](engram-store/src/lib.rs#L205-L260),
 [`wipe_backup_plane_rows`](engram-store/src/lib.rs#L2807-L2948).
 
 Migration 88 adds `restored_module_authors` (whose backup each module's data was
-restored from, written before the first restored file is in place) and
+restored from, written once the restore has succeeded) and
 `lost_computers` (which other computers the account listed when this one
 recovered it). A backup wipe and a new place in the account keep both; unenroll
 and purge clear them.
@@ -885,10 +898,24 @@ wipe from readiness. Its durable phases record cloud completion, local SQL
 clearing (atomically with that clearing), and the final result after staging
 cleanup and control-chain synchronization. While the op runs, its shared run
 guard excludes concurrent capture, publish and restore work on this device.
+Once the cloud has taken the act in, the journal moves from `prepared` to
+`joining`, the state of a computer that waits for a wipe it didn't send. A rerun
+in `prepared` asks the person again, because it may still send the act and delete
+what other computers have backed up since. Later phases ask nothing.
 Reruns without `fresh` resume the saved act, even after cloud
 completion; a fully completed rerun returns the saved result and does nothing
-destructive. Only `fresh:true`, with operator confirmation, requests another
-wipe, and it refuses while the saved operation is incomplete. Cloud readiness
+destructive. An act whose place in the history another record took can no longer
+land: a rerun replaces it with a wipe that is in the history at or after that
+place, or else with the same wipe signed for the current head. A deletion for
+lack of credit leaves no record in the history. The op notes one before it saves
+an act, and marks the act (migration 92), so one that a rerun finds unnoted is
+newer than the saved act. It removed what the person agreed to lose, so the rerun
+sends no act, completes the journal and keeps the backups made since. Without the
+mark, which an older version doesn't set, the order of the two is unknown: the
+rerun refuses with `backup_wipe_fresh_required` and changes nothing. A join marker
+is removed after a deletion for lack of credit. Only
+`fresh:true`, with operator confirmation, requests another wipe, and it refuses
+while the saved operation can still be resumed. Cloud readiness
 alone is not evidence of a new request. See
 [`backup_wipe.rs`](engram-module/src/backup_wipe.rs#L45-L133). The next backup
 uses the normal no-source publication path and uploads its whole closure.

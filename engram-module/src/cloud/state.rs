@@ -5,7 +5,6 @@ use crate::backup_app::credit::{self, Exhausted};
 use crate::backup_app::{now_ms, UsageObserver, UsageReading};
 use crate::keystore::Keystore;
 use serde_json::Value;
-use std::time::Instant;
 
 impl CloudTarget {
     pub(super) fn mint_credentials(keystore: &Keystore) -> MintCreds {
@@ -24,11 +23,27 @@ impl CloudTarget {
         self
     }
 
+    /// The uploads of this target end as soon as `stop` says so.
+    pub(crate) fn with_upload_stop(
+        mut self,
+        stop: std::sync::Arc<crate::upload_gate::UploadStop>,
+    ) -> Self {
+        self.upload_stop = Some(stop);
+        self
+    }
+
+    pub(super) fn refuse_stopped_upload(&self) -> Result<(), CloudError> {
+        match self.upload_stop.as_ref().and_then(|stop| stop.since()) {
+            Some(_) => Err(CloudError::SteppedAside),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn admit_credit_upload(&self, account: [u8; 16]) -> Result<(), CloudError> {
         if let Some(observer) = &self.usage_observer {
             observer
                 .credit()
-                .admit(account, Instant::now())
+                .admit(account, crate::session_wait_now_ms())
                 .map_err(|refusal| CloudError::Rejected(402, refusal.body()))?;
         }
         Ok(())
@@ -52,7 +67,9 @@ impl CloudTarget {
             }
             Err(error) => {
                 if let Some(detail) = credit_refusal(error) {
-                    observer.credit().refused(account, Instant::now(), detail);
+                    observer
+                        .credit()
+                        .refused(account, crate::session_wait_now_ms(), detail);
                     if detail.grace_expired(now_ms()) {
                         let _ = self.get_state(&account);
                     }
@@ -154,5 +171,39 @@ pub(crate) fn credit_refusal(error: &CloudError) -> Option<credit::Exhausted> {
         CloudError::Rejected(status, body) => Exhausted::parse(*status, body),
         CloudError::PublishRefusal(refusal) => Exhausted::parse(refusal.status, &refusal.detail),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::SESSION_TEST_NOW_MS;
+
+    #[test]
+    fn the_pause_after_a_refusal_for_lack_of_credit_also_ends_during_sleep() {
+        let _kdf = crate::test_support::kdf();
+        let (path, state) = crate::test_support::ceremony_test_state();
+        let target = CloudTarget::new("http://unused".into(), String::new(), None)
+            .with_usage_observer(state.usage_observer());
+        let account = [0x3d; 16];
+        let refusal = serde_json::json!({
+            "code":credit::REFUSAL,"detail":{"sinceMs":null,"deleteAfterMs":null},
+        });
+        // The time of the computer goes on while it sleeps.
+        let refused_at = crate::session_wait_now_ms();
+        SESSION_TEST_NOW_MS.set(Some(refused_at));
+        target.observe_credit_upload(
+            account,
+            &Err::<(), _>(CloudError::Rejected(402, refusal.to_string())),
+        );
+        SESSION_TEST_NOW_MS.set(Some(refused_at + 59 * 1_000));
+        let waiting = target.admit_credit_upload(account);
+        SESSION_TEST_NOW_MS.set(Some(refused_at + 60 * 60 * 1_000));
+        let after_waking = target.admit_credit_upload(account);
+        SESSION_TEST_NOW_MS.set(None);
+        assert!(waiting.is_err());
+        assert!(after_waking.is_ok(), "{after_waking:?}");
+        drop(target);
+        crate::test_support::close_state_and_remove_dir(state, &path);
     }
 }

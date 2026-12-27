@@ -23,19 +23,31 @@ mod config_home_tests;
 mod faults;
 #[path = "staging_walk.rs"]
 mod filetree_walk;
+#[path = "staging_filled.rs"]
+mod filled;
+#[cfg(all(test, feature = "capture-db"))]
+#[path = "staging_filled_tests.rs"]
+mod filled_tests;
 #[path = "staging_journal.rs"]
 mod journal_codec;
 #[cfg(test)]
 #[path = "staging_journal_tests.rs"]
 mod journal_format_tests;
+#[path = "staging_payload.rs"]
+mod payload;
 pub use faults::{RefuseSourceFaults, SourceFault, SourceFaults};
+pub(crate) use filetree_walk::foreign_settings_paths;
 use filetree_walk::{
     bounded_path_report, check_workspace_root_kind, declared_filetree_basename, filetree_item_path,
     filetree_source_root, is_engram_settings, non_regular_skip_reason, read_open_file,
     walk_files_pruning, FiletreeSource, SealRead,
 };
+pub use filetree_walk::{
+    settings_without_a_copy, share_settings_exclusions, SettingsExclusions, SettingsMissing,
+};
 #[cfg(test)]
 use filetree_walk::{walk_files, walk_files_with_handoff};
+pub use filled::{last_copy_fits, LastCopy};
 
 /// A filetree member's range inside a pack, or a legacy database slab range.
 /// Current PageDb rows live in page maps and do not use this direct slice.
@@ -477,7 +489,9 @@ pub use budget::BudgetedHeadMaps;
 ///
 /// A fleet capture uses [`FLEET_CAPTURE_PASSES`]: unbudgeted entries first,
 /// ordinary filetrees next, PageDb entries after those, then filetrees marked
-/// `after_databases`. The named sequence documents the late filetree guarantee.
+/// `after_databases`, and at the very end the folders that people fill, which
+/// only get the room that all others leave. The named sequence documents these
+/// guarantees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapturePass {
     All,
@@ -485,6 +499,7 @@ pub enum CapturePass {
     FiletreeOnly,
     PageDbOnly,
     AfterDatabasesFiletreeOnly,
+    FilledByPeopleOnly,
 }
 
 /// The fleet's capture-pass order. Promise: an after_databases filetree
@@ -492,19 +507,23 @@ pub enum CapturePass {
 /// generation has finished reading its source.
 /// Within each pass, a module's entries are captured serially in its catalog's
 /// `entries` array order, never reordered by entry id: one entry's source walk
-/// finishes before the next starts. The current directory-name order across
+/// finishes before the next starts. Only the folders that people fill are in
+/// order of their entry ids. The current directory-name order across
 /// modules is not part of this promise.
-pub const FLEET_CAPTURE_PASSES: [CapturePass; 4] = [
+pub const FLEET_CAPTURE_PASSES: [CapturePass; 5] = [
     CapturePass::Unbudgeted,
     CapturePass::FiletreeOnly,
     CapturePass::PageDbOnly,
     CapturePass::AfterDatabasesFiletreeOnly,
+    CapturePass::FilledByPeopleOnly,
 ];
 
 impl CapturePass {
     fn walks(self, entry: &crate::catalog::PlannedEntry) -> bool {
         match self {
             CapturePass::All => true,
+            CapturePass::FilledByPeopleOnly => entry.filled_by_people,
+            _ if entry.filled_by_people => false,
             CapturePass::Unbudgeted => !matches!(
                 entry.mechanism,
                 CaptureMechanism::Filetree | CaptureMechanism::PageDb
@@ -585,9 +604,20 @@ pub struct Journal {
     /// before filetree packing.
     #[serde(default)]
     pub filetree: BTreeMap<String, FiletreeStatus>,
-    /// Item paths, per entry, that couldn't be read by this capture.
+    /// Item paths, per entry, that this capture couldn't or must not read. An
+    /// earlier copy stands in for them.
     #[serde(skip)]
     pub unreadable_items: BTreeMap<String, Vec<String>>,
+    /// Item paths, per entry, that were left out because the backup has no room
+    /// for them. The skip report shows only as many as fit into it.
+    #[serde(skip)]
+    pub files_without_room: BTreeMap<String, Vec<String>>,
+    /// When the data of each entry taken over from an earlier backup was read,
+    /// in Unix microseconds. An entry that isn't named here was read by this
+    /// capture. Never written to the journal file, whose older readers refuse a
+    /// field they don't know: the signed root of the backup has the same times.
+    #[serde(skip)]
+    pub carried_read_at: BTreeMap<String, u64>,
     /// Capture I/O derived without additional reads. Legacy journals predate the
     /// gauge and default to zero, but only a live capture copies this value into
     /// the attempt latch, so an old journal is never presented as a measurement.
@@ -657,6 +687,8 @@ impl From<JournalRead> for Journal {
             page_db_exclusions: read.page_db_exclusions,
             filetree: read.filetree,
             unreadable_items: BTreeMap::new(),
+            files_without_room: BTreeMap::new(),
+            carried_read_at: BTreeMap::new(),
             capture_cost: read.capture_cost,
             complete: read.complete,
         }
@@ -698,6 +730,21 @@ pub enum CaptureSkipCause {
     /// Files in a folder a person fills that this account can't read. The rest
     /// of the folder was captured.
     FileUnreadable,
+    /// Files in a folder that people fill whose names a computer that ignores
+    /// case can't tell from those of other files there. The rest was captured.
+    NamePairLeftOut,
+    /// Files in a folder that people fill that were too much for the object
+    /// limit. The rest of the folder was captured.
+    FilesOverBackupLimit,
+    /// A folder that people fill, of which nothing new was captured, because not
+    /// even its small files fit under the object limit.
+    FolderOverBackupLimit,
+    /// Files in a folder that people fill for which this computer's disk had no
+    /// room. The rest of the folder was captured.
+    FilesOverDiskSpace,
+    /// A folder that people fill, of which nothing new was captured, because
+    /// this computer's disk had no room for it.
+    FolderOverDiskSpace,
 }
 
 /// How long capture waits for a writer to get out of the way — an owner
@@ -1080,6 +1127,10 @@ pub enum StageError {
     /// Journal missing or its `complete` flag unset — partial staging.
     Incomplete,
     GenerationClosureOverCap(GenerationClosureOverCap),
+    /// Writing more of a folder that people fill would spend the disk reserve.
+    FilledDiskFull {
+        also_over_object_limit: bool,
+    },
     PublicationClosureUnavailable(&'static str),
     #[cfg(feature = "capture-db")]
     PageMap(crate::capture_db::PageMapError),
@@ -1129,26 +1180,6 @@ impl StageError {
             other => other,
         }
     }
-
-    fn workspace_skip(&self) -> Option<(CaptureSkipCause, String)> {
-        let cause = match self {
-            Self::FiletreeSourceIo { error, .. }
-                if error.kind() == std::io::ErrorKind::NotFound =>
-            {
-                CaptureSkipCause::WorkspaceUnavailable
-            }
-            Self::FiletreeSourceIo { .. } if self.is_source_fault() => {
-                CaptureSkipCause::WorkspaceUnreadable
-            }
-            Self::SymlinkRoot(_) => CaptureSkipCause::WorkspaceSymlink,
-            Self::WorkspaceRootKindChanged { .. } => CaptureSkipCause::WorkspaceRootKindChanged,
-            Self::InvalidItemPath(_) | Self::ItemPathCollision { .. } => {
-                CaptureSkipCause::WorkspaceInvalidName
-            }
-            _ => return None,
-        };
-        Some((cause, format!("workspace source skipped: {self:?}")))
-    }
 }
 
 impl From<std::io::Error> for StageError {
@@ -1185,63 +1216,6 @@ impl Staging<'_> {
         }
     }
 
-    /// Seal payloads through one identity, ciphertext and local-write path.
-    /// Callers supply a digest they already computed, avoiding a second full
-    /// hash after the chunk dedup lookup.
-    fn seal_payload(
-        &self,
-        plaintext: &[u8],
-        digest: [u8; 32],
-        object_type: ObjectType,
-        encoding: Encoding,
-        mint_object_id: &mut dyn FnMut() -> [u8; 16],
-    ) -> Result<crate::commit::ObjRef, StageError> {
-        let object_id = mint_object_id();
-        let wire = seal(
-            self.bmk,
-            &ObjectContext {
-                encoding,
-                ..self.ctx(object_id, object_type)
-            },
-            &fresh_nonce(),
-            plaintext,
-        )?;
-        let wire_b3 = *blake3::hash(&wire).as_bytes();
-        let wire_len = wire.len() as u64;
-        let mut file = crate::private_fs::create_file(self.dir.join(hex(&object_id)))?;
-        file.write_all(&wire)?;
-        Ok(crate::commit::ObjRef {
-            object_id,
-            digest,
-            encoding_id: encoding as u8,
-            key_epoch: self.key_epoch,
-            raw_len: plaintext.len() as u64,
-            wire_len,
-            wire_b3,
-        })
-    }
-
-    /// Seal one slab: page-db pages or filetree pack members, concatenated.
-    /// Both kinds share the object type, key derivation and digest rule, so a
-    /// `DataRef::Slice` (which carries no object type) opens either.
-    pub(crate) fn seal_slab(
-        &self,
-        plaintext: &[u8],
-        mint_object_id: &mut dyn FnMut() -> [u8; 16],
-    ) -> Result<crate::commit::ObjRef, StageError> {
-        #[cfg(feature = "capture-db")]
-        let encoding = crate::capture_db::slab_encoding();
-        #[cfg(not(feature = "capture-db"))]
-        let encoding = Encoding::Zstd;
-        self.seal_payload(
-            plaintext,
-            *blake3::hash(plaintext).as_bytes(),
-            ObjectType::Slab,
-            encoding,
-            mint_object_id,
-        )
-    }
-
     #[cfg(feature = "capture-db")]
     pub(crate) fn seal_pagemap(
         &self,
@@ -1261,6 +1235,7 @@ impl Staging<'_> {
             ObjectType::PageMap,
             Encoding::Raw,
             mint_object_id,
+            None,
         )
     }
 
@@ -1353,6 +1328,35 @@ impl Staging<'_> {
         pass: CapturePass,
         faults: &mut dyn SourceFaults,
     ) -> Result<Journal, StageError> {
+        self.capture_pass_with_faults_and_room(
+            plan,
+            roots,
+            mint_object_id,
+            dedup,
+            holds,
+            head_maps,
+            pass,
+            faults,
+            None,
+        )
+    }
+
+    /// Like [`Self::capture_pass_with_faults`], measuring how much more may be
+    /// staged for optional folders. `disk_room` accounts for the bytes already
+    /// staged and is called only before writing a fresh object of such a folder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_pass_with_faults_and_room(
+        &self,
+        plan: &CapturePlan,
+        roots: CaptureRoots<'_>,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
+        holds: CaptureHoldContext<'_>,
+        head_maps: &mut dyn PageDbHeadMaps,
+        pass: CapturePass,
+        faults: &mut dyn SourceFaults,
+        disk_room: Option<&dyn Fn() -> u64>,
+    ) -> Result<Journal, StageError> {
         let CaptureHoldContext { hold, capture_id } = holds;
         crate::private_fs::create_dir_all(&self.dir)?;
         let gear = Gear::derive(self.chunker_bmk_epoch0);
@@ -1366,7 +1370,13 @@ impl Staging<'_> {
 
         // Filtering preserves catalog declaration order. Keep each source walk
         // synchronous so it finishes before the next entry in this pass starts.
-        for entry in plan.include.iter().filter(|entry| pass.walks(entry)) {
+        let mut entries: Vec<_> = plan
+            .include
+            .iter()
+            .filter(|entry| pass.walks(entry))
+            .collect();
+        entries.sort_by(|a, b| filled::capture_rank(a).cmp(&filled::capture_rank(b)));
+        for entry in entries {
             let is_settings = is_engram_settings(plan, entry);
             // A quiesce-required entry is read only inside an owner-granted
             // hold: taken here, immediately before the walk, and released after
@@ -1392,16 +1402,26 @@ impl Staging<'_> {
                 } else {
                     Ok(None)
                 };
+            let mut minted = Vec::new();
+            let approved_file = plan.approved_file_digests.contains_key(&entry.entry_id);
+            let mut mint = || {
+                let id = mint_object_id();
+                if entry.filled_by_people || approved_file {
+                    minted.push(id);
+                }
+                id
+            };
             let walked = held.and_then(|held| {
                 let walked = self.capture_one_entry(
                     entry,
                     roots,
-                    mint_object_id,
+                    &mut mint,
                     dedup,
                     &gear,
                     &mut journal,
                     head_maps,
                     plan,
+                    disk_room.filter(|_| entry.filled_by_people),
                 );
                 if let Some(hold_id) = held {
                     hold.release(&plan.module_id, &hold_id);
@@ -1427,6 +1447,9 @@ impl Staging<'_> {
             match walked {
                 Err(error) if matches!(entry.root, EntryRoot::Workspace(_)) => {
                     if let Some((cause, reason)) = error.workspace_skip() {
+                        if approved_file {
+                            self.discard_staged(&minted)?;
+                        }
                         journal.record_skip(entry.entry_id.clone(), cause, reason);
                         head_maps
                             .record_closure(&entry.entry_id, &[])
@@ -1434,6 +1457,18 @@ impl Staging<'_> {
                     } else {
                         return Err(error);
                     }
+                }
+                Err(error)
+                    if entry.filled_by_people
+                        && (error.is_source_fault()
+                            || matches!(
+                                error,
+                                StageError::GenerationClosureOverCap(_)
+                                    | StageError::FilledDiskFull { .. }
+                            )) =>
+                {
+                    self.discard_staged(&minted)?;
+                    self.keep_last_copy(plan, entry, error, &mut journal, head_maps, faults)?;
                 }
                 Err(error) if error.is_source_fault() => {
                     let fault = SourceFault {
@@ -1444,6 +1479,7 @@ impl Staging<'_> {
                     let copy = faults.set_aside(fault).map_err(StageError::without_path)?;
                     // What the walk noted belongs to a capture that isn't used.
                     journal.skip_reports.remove(&entry.entry_id);
+                    journal.unreadable_items.remove(&entry.entry_id);
                     head_maps
                         .record_closure(&entry.entry_id, copy.as_deref().unwrap_or_default())
                         .map_err(StageError::GenerationClosureOverCap)?;
@@ -1516,6 +1552,7 @@ impl Staging<'_> {
         journal: &mut Journal,
         head_maps: &mut dyn PageDbHeadMaps,
         plan: &CapturePlan,
+        disk_room: Option<&dyn Fn() -> u64>,
     ) -> Result<(), StageError> {
         {
             match entry.mechanism {
@@ -1525,24 +1562,27 @@ impl Staging<'_> {
                     let root = filetree_source_root(base, &entry.rel_path)?;
                     let is_settings = is_engram_settings(plan, entry);
                     let prunes = roots.filetree_prunes(plan, &root);
-                    let report_links = is_settings || matches!(entry.root, EntryRoot::Workspace(_));
+                    let report_links = is_settings
+                        || entry.filled_by_people
+                        || matches!(entry.root, EntryRoot::Workspace(_));
                     let expected_file = crate::repo_backup::root_is_file(&entry.entry_id);
                     let mut source = FiletreeSource::open(base)
                         .map_err(|error| StageError::Io(error).at_source(base))?
-                        .skipping_unreadable(report_links);
+                        .skipping_unreadable(report_links)
+                        .taking_what_fits(entry.filled_by_people);
+                    source.approved_digest =
+                        plan.approved_file_digests.get(&entry.entry_id).copied();
+                    source.disk_room = disk_room;
                     let mut walked =
                         walk_files_pruning(&source, &root, report_links, &prunes, expected_file)
                             .map_err(|error| error.at_source(&root))?;
-                    for path in &walked.pruned {
-                        journal.record_skip(
-                            entry.entry_id.clone(),
-                            CaptureSkipCause::NonPortablePathPruned,
-                            format!(
-                                "path '{}' declared non-portable and not walked",
-                                path.display()
-                            ),
-                        );
-                    }
+                    journal.record_pruned(
+                        &entry.entry_id,
+                        &root,
+                        declared_basename.as_deref(),
+                        &walked.pruned,
+                        &roots.unread_settings(plan),
+                    );
                     if !walked.non_regular.is_empty() {
                         journal.record_skip(
                             entry.entry_id.clone(),
@@ -1581,7 +1621,26 @@ impl Staging<'_> {
                             format!("files with names not representable by portable restore paths were skipped:{evidence} {omitted} additional paths omitted"));
                     }
                     // A nonempty tree may need a piece; an empty tree uses no payload either.
-                    let cap = head_maps.nonempty_entry_cap(&entry.entry_id);
+                    let mut cap = head_maps.nonempty_entry_cap(&entry.entry_id);
+                    if entry.filled_by_people {
+                        cap = cap.map(filled::without_reserve);
+                        let (kept, same_names) =
+                            filled::first_of_same_names(&entry.entry_id, candidates);
+                        candidates = kept;
+                        if !same_names.is_empty() {
+                            journal.record_skip(
+                                entry.entry_id.clone(),
+                                CaptureSkipCause::NamePairLeftOut,
+                                bounded_path_report(
+                                    "were left out, because a computer that ignores upper and \
+                                     lower case can't tell their names from others in the folder: ",
+                                    &root,
+                                    declared_basename.as_deref(),
+                                    &same_names,
+                                ),
+                            );
+                        }
+                    }
                     let (items, status) = self.capture_filetree_candidates(
                         &entry.entry_id,
                         &entry.rel_path,
@@ -1614,7 +1673,19 @@ impl Staging<'_> {
                         walked.unreadable,
                         items.is_empty(),
                     )?;
-                    if is_settings || matches!(entry.root, EntryRoot::Workspace(_)) {
+                    if !source.without_room.is_empty() {
+                        journal.leave_out_files(
+                            &entry.entry_id,
+                            std::mem::take(&mut source.without_room),
+                        );
+                    }
+                    if !source.without_disk_room.is_empty() {
+                        journal.leave_out_files_for_disk(
+                            &entry.entry_id,
+                            std::mem::take(&mut source.without_disk_room),
+                        );
+                    }
+                    if report_links {
                         // A vanished root must not become an empty restorable
                         // entry, even when the walker tolerates disappearing files.
                         refuse_symlink_root(base, &entry.rel_path)
@@ -1634,10 +1705,14 @@ impl Staging<'_> {
                             }
                         }
                     }
+                    let omit_empty = source.approved_digest.is_some() && items.is_empty();
                     source.report_oversized_files(journal, &entry.entry_id);
                     head_maps
                         .record_closure(&entry.entry_id, &items)
                         .map_err(StageError::GenerationClosureOverCap)?;
+                    if omit_empty {
+                        return Ok(());
+                    }
                     journal
                         .capture_cost
                         .merge(CaptureCost::from_staged_items(&items, 0));
@@ -1811,10 +1886,10 @@ impl Staging<'_> {
     }
 
     /// Validate every derived item path before opening any source file, then stage
-    /// only that validated set. If one item path collides with another, fail the
-    /// entire capture instead of skipping the entry: portable captures must contain
-    /// only data that can be restored, and publishing a partial generation would
-    /// conceal the error.
+    /// only that validated set. If one item path collides with another, the whole
+    /// entry is refused, because a computer that ignores case couldn't restore both.
+    /// That is a fault of the source: a backup of everything sets the entry aside
+    /// and keeps its last copy (`staging_faults.rs`).
     ///
     /// Files of 1 byte to `PACK_MEMBER_MAX` are packed (`FILETREE_PACKING.md`);
     /// larger files keep content-defined chunking and empty files have no data
@@ -1834,6 +1909,8 @@ impl Staging<'_> {
     ///
     /// With a `cap`, the whole entry must fit it: the large-file chunks are
     /// sealed first and counted exactly, and the packs get what they leave.
+    /// A source that takes what fits goes the other way round: the packs first,
+    /// then the large files that still have room (`staging_filled.rs`).
     #[allow(clippy::too_many_arguments)]
     fn capture_filetree_candidates(
         &self,
@@ -1882,6 +1959,9 @@ impl Staging<'_> {
         let mut to_pack: Vec<PackMember> = Vec::new();
         // Empty or large at the stat: settled by the sealing read below.
         let mut unsettled: Vec<PackMember> = Vec::new();
+        // Large files of a folder that only takes what fits: they come last.
+        let packs_first = source.takes_what_fits();
+        let mut large: Vec<PackMember> = Vec::new();
         for (file, item_path) in candidates {
             let opened = source.open_regular(&file, &item_path);
             let Some(Some((handle, metadata))) = source.readable(&file, opened)? else {
@@ -1897,6 +1977,10 @@ impl Staging<'_> {
                 prefetched: None,
                 moved: false,
             };
+            if packs_first && member.len > crate::filetree_pack::PACK_MEMBER_MAX {
+                large.push(member);
+                continue;
+            }
             if member.len == 0 || member.len > crate::filetree_pack::PACK_MEMBER_MAX {
                 unsettled.push(member);
                 continue;
@@ -1912,6 +1996,7 @@ impl Staging<'_> {
             };
             member.len = bytes.len() as u64;
             let digest = *blake3::hash(&bytes).as_bytes();
+            source.check_digest(&member.file, &digest)?;
             // Only this entry's member rows are consulted. A whole row is never
             // used for a small file, so a tree captured before packing existed
             // is packed in full by its first capture.
@@ -1945,6 +2030,10 @@ impl Staging<'_> {
                     member.prefetched = Some(bytes);
                     to_pack.push(member);
                 }
+                Some(SealRead::Large(prefix, file)) if packs_first => {
+                    member.len = prefix.len() as u64 + file.limit();
+                    large.push(member);
+                }
                 Some(SealRead::Large(prefix, file)) => {
                     let staged = self.stage_large_file(
                         prefix,
@@ -1957,6 +2046,7 @@ impl Staging<'_> {
                         &mut local_chunks,
                     );
                     if let Some(item) = source.readable(&member.file, staged)? {
+                        source.check_digest(&member.file, &item.digest)?;
                         items.push(item);
                         status.large_files += 1;
                     }
@@ -2096,6 +2186,14 @@ impl Staging<'_> {
                 let bytes = match source.readable(&member.file, read)? {
                     None | Some(SealRead::Skipped) => continue,
                     Some(SealRead::Small(bytes)) => bytes,
+                    Some(SealRead::Large(prefix, file)) if packs_first => {
+                        large.push(PackMember {
+                            len: prefix.len() as u64 + file.limit(),
+                            prefetched: None,
+                            ..member
+                        });
+                        continue;
+                    }
                     Some(SealRead::Large(prefix, file)) => {
                         let staged = self.stage_large_file(
                             prefix,
@@ -2118,23 +2216,32 @@ impl Staging<'_> {
                     items.push(empty_item(member.item_path));
                     continue;
                 }
-                status.members_packed += 1;
-                if member.moved {
-                    status.members_moved += 1;
-                }
-                stream.push(member.item_path, &bytes);
+                stream.push(member.item_path, &bytes, member.moved);
                 if stream.buffer.len() as u64 >= PACK_TARGET {
-                    self.seal_pack(&mut stream, &mut items, mint_object_id)?;
-                    status.packs_written += 1;
+                    self.seal_pack(&mut stream, &mut items, mint_object_id, source, &mut status)?;
                 }
             }
             if !stream.buffer.is_empty() {
-                self.seal_pack(&mut stream, &mut items, mint_object_id)?;
-                status.packs_written += 1;
+                self.seal_pack(&mut stream, &mut items, mint_object_id, source, &mut status)?;
             }
         }
 
+        if packs_first {
+            status.large_files += self.capture_large_files_that_fit(
+                large,
+                source,
+                &mut items,
+                mint_object_id,
+                gear,
+                dedup,
+                &mut local_chunks,
+                cap,
+                charged,
+            )?;
+        }
+
         for item in &mut items {
+            source.check_digest(declared_rel_path, &item.digest)?;
             item.mode = modes[&item.path];
         }
         items.sort_by(|a, b| a.path.cmp(&b.path));
@@ -2197,47 +2304,11 @@ impl Staging<'_> {
             dedup,
             local,
             Some(source_path),
+            None,
+            None,
         )?;
         item.path = item_path;
         Ok(item)
-    }
-
-    /// Seal the members collected in `stream` as one pack and emit an item
-    /// for each, naming its range of the pack.
-    fn seal_pack(
-        &self,
-        stream: &mut PackStream,
-        items: &mut Vec<StagedItem>,
-        mint_object_id: &mut dyn FnMut() -> [u8; 16],
-    ) -> Result<(), StageError> {
-        let pack = self.seal_slab(&stream.buffer, mint_object_id)?;
-        for member in stream.members.drain(..) {
-            items.push(StagedItem {
-                path: member.item_path,
-                mode: 0o644,
-                raw_len: member.len,
-                digest: member.digest,
-                is_db: false,
-                chunks: vec![ChunkRef {
-                    object_type: ObjectType::Slab,
-                    object_id: pack.object_id,
-                    digest: pack.digest,
-                    raw_len: pack.raw_len,
-                    encoding_id: pack.encoding_id,
-                    key_epoch: pack.key_epoch,
-                    slice: Some(StagedSlice {
-                        offset: member.offset,
-                        len: member.len,
-                    }),
-                    wire_len: Some(pack.wire_len),
-                    wire_b3: Some(pack.wire_b3),
-                    staged_locally: true,
-                }],
-                closure_only: Vec::new(),
-            });
-        }
-        stream.buffer.clear();
-        Ok(())
     }
 
     /// Capture one complete plan and commit its resumable staging journal.
@@ -2252,72 +2323,6 @@ impl Staging<'_> {
         journal.complete = true;
         self.write_journal(&journal, mint_object_id, &[])?;
         Ok(journal)
-    }
-
-    /// Seal one complete chunk into staging (write only). Durability is
-    /// NOT per-chunk: the ciphertext lands in the page cache here and is
-    /// synced by `write_journal` before the journal commit point. That still
-    /// opens and syncs each object serially; deferral separates sealing from
-    /// the durability barrier, rather than reducing the number of fsyncs.
-    ///
-    /// The dedup key is the plaintext digest, so it is computed FIRST. A
-    /// hit against `dedup` skips the compress/encrypt/write entirely and
-    /// records the remembered remote object id; the publication plan is
-    /// built from that same map, so it pins the same id and the skipped
-    /// chunk is never sealed for nothing. A miss (or no map) seals and
-    /// stages the chunk normally. The map is an optimization input only:
-    /// `None` or an absent digest degrades to seal-everything and can never
-    /// fail capture.
-    fn seal_chunk(
-        &self,
-        piece: &[u8],
-        mint_object_id: &mut dyn FnMut() -> [u8; 16],
-        dedup: Option<&DedupMap>,
-        local: &mut std::collections::HashMap<[u8; 32], ChunkRef>,
-    ) -> Result<ChunkRef, StageError> {
-        let digest = *blake3::hash(piece).as_bytes();
-        if let Some(reference) = local.get(&digest) {
-            return Ok(reference.clone());
-        }
-        if let Some(map) = dedup {
-            if let Some(row) = map.lookup(&digest) {
-                if row.slice.is_none() {
-                    return Ok(ChunkRef {
-                        object_type: ObjectType::Chunk,
-                        object_id: row.object_id,
-                        digest,
-                        raw_len: piece.len() as u64,
-                        encoding_id: row.encoding_id,
-                        key_epoch: row.key_epoch,
-                        slice: None,
-                        wire_len: row.wire_len,
-                        wire_b3: row.wire_b3,
-                        staged_locally: false,
-                    });
-                }
-            }
-        }
-        let object = self.seal_payload(
-            piece,
-            digest,
-            ObjectType::Chunk,
-            Encoding::Zstd,
-            mint_object_id,
-        )?;
-        let reference = ChunkRef {
-            object_type: ObjectType::Chunk,
-            object_id: object.object_id,
-            digest,
-            raw_len: piece.len() as u64,
-            encoding_id: Encoding::Zstd as u8,
-            key_epoch: self.key_epoch,
-            slice: None,
-            wire_len: Some(object.wire_len),
-            wire_b3: Some(object.wire_b3),
-            staged_locally: true,
-        };
-        local.insert(digest, reference.clone());
-        Ok(reference)
     }
 
     /// Additional ids let the generation owner add artifacts such as the
@@ -2359,9 +2364,13 @@ impl Staging<'_> {
             dedup,
             &mut Default::default(),
             None,
+            None,
+            None,
         )
     }
 
+    /// With a `room`, every object has to fit into it, also one that is reused.
+    #[allow(clippy::too_many_arguments)]
     fn stage_stream_with_local(
         &self,
         reader: &mut dyn std::io::Read,
@@ -2370,7 +2379,15 @@ impl Staging<'_> {
         dedup: Option<&DedupMap>,
         local: &mut std::collections::HashMap<[u8; 32], ChunkRef>,
         source_path: Option<&Path>,
+        mut room: Option<&mut filled::ObjectRoom<'_>>,
+        disk_room: Option<&dyn Fn() -> u64>,
     ) -> Result<StagedItem, StageError> {
+        let mut take = |chunk: ChunkRef| -> Result<ChunkRef, StageError> {
+            if let Some(room) = room.as_deref_mut() {
+                room.take(chunk.object_id)?;
+            }
+            Ok(chunk)
+        };
         let mut stream = gear.stream();
         let mut hasher = blake3::Hasher::new();
         let mut chunks = Vec::new();
@@ -2390,11 +2407,23 @@ impl Staging<'_> {
             raw_len += n as u64;
             hasher.update(&buf[..n]);
             for piece in stream.feed(&buf[..n]) {
-                chunks.push(self.seal_chunk(&piece, mint_object_id, dedup, local)?);
+                chunks.push(take(self.seal_chunk(
+                    &piece,
+                    mint_object_id,
+                    dedup,
+                    local,
+                    disk_room,
+                )?)?);
             }
         }
         for piece in stream.finish() {
-            chunks.push(self.seal_chunk(&piece, mint_object_id, dedup, local)?);
+            chunks.push(take(self.seal_chunk(
+                &piece,
+                mint_object_id,
+                dedup,
+                local,
+                disk_room,
+            )?)?);
         }
         Ok(StagedItem {
             path: String::new(),
@@ -2884,330 +2913,8 @@ mod between_filetree_passes {
 }
 
 #[cfg(test)]
-mod two_pass_tests {
-    use super::*;
-
-    fn tempdir(label: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("engram-two-pass-{label}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// Capture a tree of `files` with `between` run on the tree directory
-    /// after the hash pass and before the sealing pass.
-    pub(super) fn capture(
-        label: &str,
-        files: &[(&str, Vec<u8>)],
-        mut between: impl FnMut(&Path) + 'static,
-    ) -> (Journal, Staging<'static>, PathBuf) {
-        static BMK: [u8; 32] = [0x31; 32];
-        let root = tempdir(label);
-        let tree = root.join("tree");
-        fs::create_dir_all(&tree).unwrap();
-        for (name, content) in files {
-            fs::write(tree.join(name), content).unwrap();
-        }
-        let staging = Staging {
-            bmk: &BMK,
-            chunker_bmk_epoch0: &BMK,
-            account_id: [1; 16],
-            keyset_id: [2; 16],
-            key_epoch: 0,
-            dir: root.join("stage"),
-        };
-        let plan = crate::catalog::plan(
-            r#"{"schema_version":1,"module_id":"m","entries":[
-                {"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"tree"}
-            ]}"#,
-        )
-        .unwrap();
-        let mut n = 0u128;
-        let mut ids = || {
-            n += 1;
-            n.to_le_bytes()
-        };
-        let hook_tree = tree.clone();
-        between_filetree_passes::set(move || between(&hook_tree));
-        let journal =
-            staging.capture_filetrees_uncommitted(&plan, CaptureRoots::data(&root), &mut ids, None);
-        between_filetree_passes::clear();
-        (journal.unwrap(), staging, tree)
-    }
-
-    fn item<'j>(journal: &'j Journal, path: &str) -> Option<&'j StagedItem> {
-        journal.entries["m/tree"]
-            .iter()
-            .find(|item| item.path == path)
-    }
-
-    #[test]
-    fn workspace_folder_removed_during_capture_skips_only_that_entry() {
-        let root = tempdir("vanished-workspace");
-        fs::create_dir_all(root.join("docs")).unwrap();
-        fs::create_dir_all(root.join("module-tree")).unwrap();
-        fs::write(root.join("docs/note"), b"optional document").unwrap();
-        fs::write(root.join("module-tree/state"), b"critical module bytes").unwrap();
-        let mut plan = crate::catalog::plan(r#"{"schema_version":1,"module_id":"engram","entries":[
-            {"entry_id":"engram/workspace/Projects/repo/internal-docs","class":"portable","mechanism":"filetree","path":"docs"},
-            {"entry_id":"engram/module/state","class":"portable","mechanism":"filetree","path":"module-tree"}
-        ]}"#).unwrap();
-        plan.include[0].root = EntryRoot::Workspace(0);
-        let workspaces = [root.clone()];
-        let roots = CaptureRoots::data(&root).with_workspaces(&workspaces);
-        assert!(roots.absent_portable_sources(&plan).unwrap().is_empty());
-        let needs = roots.filetree_pack_reserves(&plan).unwrap();
-        let mut head = NoPublishedHead;
-        let mut budgeted = BudgetedHeadMaps::new(
-            &mut head,
-            PageDbClosureBudget::new(8, &BTreeMap::new(), needs).unwrap(),
-        );
-        let staging = Staging {
-            bmk: &[7; 32],
-            chunker_bmk_epoch0: &[7; 32],
-            account_id: [1; 16],
-            keyset_id: [2; 16],
-            key_epoch: 0,
-            dir: root.join("stage"),
-        };
-        let removed = root.join("docs");
-        let mut once = false;
-        between_filetree_passes::set(move || {
-            if !once {
-                fs::remove_dir_all(&removed).unwrap();
-                once = true;
-            }
-        });
-        let mut n = 0u128;
-        let result = staging.capture_pass_uncommitted(
-            &plan,
-            roots,
-            &mut || {
-                n += 1;
-                n.to_le_bytes()
-            },
-            None,
-            CaptureHoldContext {
-                hold: &mut NoCaptureHold,
-                capture_id: "workspace-race",
-            },
-            &mut budgeted,
-            CapturePass::All,
-        );
-        between_filetree_passes::clear();
-        let journal = result.expect("vanished workspace folders must not refuse module capture");
-        assert_eq!(
-            journal
-                .entries
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["engram/module/state"]
-        );
-        assert_eq!(
-            staging
-                .read_item(&journal.entries["engram/module/state"][0])
-                .unwrap(),
-            b"critical module bytes"
-        );
-        assert_eq!(
-            journal.skip_reports["engram/workspace/Projects/repo/internal-docs"][0].0,
-            CaptureSkipCause::WorkspaceUnavailable
-        );
-        assert!(roots.absent_portable_sources(&plan).unwrap().is_empty());
-        assert_eq!(
-            roots.filetree_pack_reserves(&plan).unwrap()
-                ["engram/workspace/Projects/repo/internal-docs"]
-                .estimate,
-            0
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn workspace_capture_does_not_hide_staging_output_errors() {
-        let root = tempdir("workspace-output-error");
-        fs::create_dir_all(root.join("docs")).unwrap();
-        fs::write(root.join("docs/note"), b"optional document").unwrap();
-        let mut plan = crate::catalog::plan(r#"{"schema_version":1,"module_id":"engram","entries":[
-            {"entry_id":"engram/workspace/Projects/repo/internal-docs","class":"portable","mechanism":"filetree","path":"docs"}
-        ]}"#).unwrap();
-        plan.include[0].root = EntryRoot::Workspace(0);
-        let workspaces = [root.clone()];
-        let staging = Staging {
-            bmk: &[7; 32],
-            chunker_bmk_epoch0: &[7; 32],
-            account_id: [1; 16],
-            keyset_id: [2; 16],
-            key_epoch: 0,
-            dir: root.join("stage"),
-        };
-        fs::create_dir_all(staging.dir.join(hex(&[1; 16]))).unwrap();
-        let error = staging
-            .capture_filetrees_uncommitted(
-                &plan,
-                CaptureRoots::data(&root).with_workspaces(&workspaces),
-                &mut || [1; 16],
-                None,
-            )
-            .expect_err("staging-output errors must remain fatal");
-        assert!(matches!(error, StageError::Io(_)), "{error:?}");
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_file_appended_between_the_passes_is_captured_with_its_sealing_read() {
-        let (journal, staging, tree) = capture(
-            "appended",
-            &[("log", vec![b'a'; 10_000]), ("other", vec![b'o'; 3_000])],
-            |tree| {
-                let mut file = fs::OpenOptions::new()
-                    .append(true)
-                    .open(tree.join("log"))
-                    .unwrap();
-                file.write_all(&[b'b'; 5_000]).unwrap();
-            },
-        );
-        let log = item(&journal, "log").unwrap();
-        let expected = fs::read(tree.join("log")).unwrap();
-        assert_eq!(expected.len(), 15_000);
-        assert_eq!(
-            log.raw_len, 15_000,
-            "the length comes from the sealing read"
-        );
-        assert_eq!(log.digest, *blake3::hash(&expected).as_bytes());
-        assert!(log.chunks[0].slice.is_some(), "still a pack member");
-        assert_eq!(
-            staging.read_item(log).unwrap(),
-            expected,
-            "restores byte-exact"
-        );
-    }
-
-    #[test]
-    fn a_file_grown_past_the_member_limit_between_the_passes_is_chunked() {
-        let (journal, staging, tree) = capture(
-            "grown",
-            &[("grows", vec![b'g'; 4_000]), ("other", vec![b'o'; 3_000])],
-            |tree| {
-                let grown: Vec<u8> = (0..2 * crate::filetree_pack::PACK_MEMBER_MAX)
-                    .map(|index| (index % 251) as u8)
-                    .collect();
-                fs::write(tree.join("grows"), grown).unwrap();
-            },
-        );
-        let grows = item(&journal, "grows").unwrap();
-        assert!(
-            grows
-                .chunks
-                .iter()
-                .all(|reference| reference.slice.is_none()
-                    && reference.object_type == ObjectType::Chunk),
-            "a file past PACK_MEMBER_MAX is never packed"
-        );
-        assert_eq!(journal.filetree["m/tree"].large_files, 1);
-        assert_eq!(
-            staging.read_item(grows).unwrap(),
-            fs::read(tree.join("grows")).unwrap()
-        );
-        // The pack holds only the file that stayed small.
-        let other = item(&journal, "other").unwrap();
-        assert_eq!(other.chunks[0].raw_len, 3_000);
-    }
-
-    #[test]
-    fn a_file_deleted_between_the_passes_is_left_out_without_failing() {
-        let (journal, staging, _tree) = capture(
-            "deleted",
-            &[("gone", vec![b'x'; 4_000]), ("kept", vec![b'k'; 3_000])],
-            |tree| fs::remove_file(tree.join("gone")).unwrap(),
-        );
-        assert!(item(&journal, "gone").is_none());
-        let kept = item(&journal, "kept").unwrap();
-        assert_eq!(staging.read_item(kept).unwrap(), vec![b'k'; 3_000]);
-        assert_eq!(journal.entries["m/tree"].len(), 1);
-    }
-
-    /// An entry's closure share is checked against a projection made from the
-    /// hash pass. A file that grows past the pack member limit before the
-    /// sealing pass adds chunks that projection did not count, so the count
-    /// taken after sealing must refuse the entry rather than let one over its
-    /// share reach the generation.
-    #[test]
-    fn a_sealed_filetree_over_its_share_is_refused_after_sealing() {
-        static BMK: [u8; 32] = [0x32; 32];
-        let root = tempdir("over-share");
-        let tree = root.join("tree");
-        fs::create_dir_all(&tree).unwrap();
-        for name in ["a", "b", "c"] {
-            fs::write(tree.join(name), vec![name.as_bytes()[0]; 2_000]).unwrap();
-        }
-        let plan = crate::catalog::plan(
-            r#"{"schema_version":1,"module_id":"m","entries":[
-                {"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"tree"}
-            ]}"#,
-        )
-        .unwrap();
-        let roots = CaptureRoots::data(&root);
-        let reserves = roots.filetree_pack_reserves(&plan).unwrap();
-        assert_eq!(reserves["m/tree"].estimate, 1);
-        let mut no_head = NoPublishedHead;
-        let mut budgeted = BudgetedHeadMaps::new(
-            &mut no_head,
-            PageDbClosureBudget::new(1, &BTreeMap::new(), reserves).unwrap(),
-        );
-        let staging = Staging {
-            bmk: &BMK,
-            chunker_bmk_epoch0: &BMK,
-            account_id: [1; 16],
-            keyset_id: [2; 16],
-            key_epoch: 0,
-            dir: root.join("stage"),
-        };
-        let hook_tree = tree.clone();
-        between_filetree_passes::set(move || {
-            let grown: Vec<u8> = (0..3 * crate::filetree_pack::PACK_MEMBER_MAX)
-                .map(|index| (index % 253) as u8)
-                .collect();
-            fs::write(hook_tree.join("b"), grown).unwrap();
-        });
-        let mut n = 0u128;
-        let result = staging.capture_pass_uncommitted(
-            &plan,
-            roots,
-            &mut || {
-                n += 1;
-                n.to_le_bytes()
-            },
-            None,
-            CaptureHoldContext {
-                hold: &mut NoCaptureHold,
-                capture_id: "",
-            },
-            &mut budgeted,
-            CapturePass::FiletreeOnly,
-        );
-        between_filetree_passes::clear();
-        let Err(StageError::GenerationClosureOverCap(refusal)) = result else {
-            panic!("an entry sealed over its share must be refused: {result:?}");
-        };
-        assert_eq!(refusal.limit, 1);
-        assert!(refusal.used > 1, "{refusal}");
-        assert!(refusal.detail.contains("sealed"), "{refusal}");
-    }
-
-    #[test]
-    fn a_file_emptied_between_the_passes_is_an_empty_item() {
-        let (journal, _staging, _tree) =
-            capture("emptied", &[("emptied", vec![b'e'; 4_000])], |tree| {
-                fs::write(tree.join("emptied"), b"").unwrap()
-            });
-        let emptied = item(&journal, "emptied").unwrap();
-        assert_eq!(emptied.raw_len, 0);
-        assert!(emptied.chunks.is_empty());
-    }
-}
+#[path = "staging_two_pass_tests.rs"]
+mod two_pass_tests;
 
 /// A small file bound for a new pack.
 struct PackMember {
@@ -3255,17 +2962,19 @@ struct StreamMember {
     offset: u64,
     len: u64,
     digest: [u8; 32],
+    moved: bool,
 }
 
 impl PackStream {
     /// Append one member, recording its range and the digest of exactly the
     /// bytes appended.
-    fn push(&mut self, item_path: String, bytes: &[u8]) {
+    fn push(&mut self, item_path: String, bytes: &[u8], moved: bool) {
         self.members.push(StreamMember {
             item_path,
             offset: self.buffer.len() as u64,
             len: bytes.len() as u64,
             digest: *blake3::hash(bytes).as_bytes(),
+            moved,
         });
         self.buffer.extend_from_slice(bytes);
     }
@@ -4167,9 +3876,12 @@ mod sweep_tests {
                 validate_hook: None,
                 exclude_tables: Vec::new(),
                 capture: None,
+                filled_by_people: false,
             }],
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
+            settings_exclusions: Default::default(),
+            approved_file_digests: Default::default(),
         };
         let bmk = [0x42u8; 32];
         let stage_dir = tempdir("invalid-file-stage");
@@ -5194,9 +4906,12 @@ mod capture_hold_tests {
                 validate_hook: None,
                 exclude_tables: Vec::new(),
                 capture: None,
+                filled_by_people: false,
             }],
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
+            settings_exclusions: Default::default(),
+            approved_file_digests: Default::default(),
         }
     }
 

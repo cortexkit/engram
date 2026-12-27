@@ -39,6 +39,11 @@ pub struct ExportResult {
     /// not evidence that the backup lacks them.
     #[serde(skip)]
     pub unreadable: u64,
+    /// Objects that the export left out without asking the cloud for them, because
+    /// it had stopped answering. Nothing is known about them, so they aren't in
+    /// `missing`.
+    #[serde(skip)]
+    pub not_asked: u64,
     #[serde(rename = "wrapperEpoch")]
     pub wrapper_epoch: u32,
     #[serde(rename = "wrapperSource")]
@@ -395,6 +400,11 @@ pub(crate) fn export_generation_inner(
         target,
         job,
         unreadable: Default::default(),
+        not_asked: Default::default(),
+        maps: ExportedMaps {
+            dir: Some(dir),
+            written: Default::default(),
+        },
     };
     for entry in entries {
         for item in entry.items {
@@ -493,6 +503,7 @@ pub(crate) fn export_generation_inner(
 
     unfinished.dir = None;
     let unreadable = source.unreadable().len() as u64;
+    let not_asked = source.not_asked().len() as u64;
     Ok(ExportResult {
         objects: copied.objects + piece_objects + 1,
         bytes: copied
@@ -501,6 +512,7 @@ pub(crate) fn export_generation_inner(
             .saturating_add(manifest_wire.len() as u64),
         missing: copied.missing,
         unreadable,
+        not_asked,
         wrapper_epoch: wrapper.epoch,
         wrapper_source: wrapper.source,
     })
@@ -664,6 +676,43 @@ struct ExportSource<'a, T> {
     job: Option<&'a Job>,
     /// Objects the cloud failed to serve, as opposed to ones it doesn't have.
     unreadable: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>,
+    /// Objects that the cloud wasn't asked for any more.
+    not_asked: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>,
+    maps: ExportedMaps<'a>,
+}
+
+/// Page maps have to be read before the objects they name are known, and they
+/// belong to the export themselves. Each goes into the export directory with
+/// that first read, so that copying the payloads doesn't download it again.
+#[derive(Default)]
+struct ExportedMaps<'a> {
+    /// `None` for a source that only reads.
+    dir: Option<&'a Path>,
+    written: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>,
+}
+
+impl ExportedMaps<'_> {
+    fn written(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<[u8; 16]>> {
+        self.written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write(&self, id: [u8; 16], wire: &[u8]) {
+        let Some(dir) = self.dir else { return };
+        let mut written = self.written();
+        if written.contains(&id) {
+            return;
+        }
+        let path = dir.join(hex16(&id));
+        if write_new_file(&path, wire).is_ok() {
+            written.insert(id);
+        } else {
+            // The copy of the payloads writes it again, and reports the error
+            // if it is still there.
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 struct VerifiedObject {
@@ -674,6 +723,12 @@ struct VerifiedObject {
 impl<T: CloudObjectReader> ExportSource<'_, T> {
     fn unreadable(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<[u8; 16]>> {
         self.unreadable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn not_asked(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<[u8; 16]>> {
+        self.not_asked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -725,7 +780,12 @@ impl<T: CloudObjectReader> ExportSource<'_, T> {
                 tracing::error!(object_id = %name, "backup data in the cloud is damaged");
             }
             Ok(None) => {}
+            Err(cloud::CloudError::NotAsked) => {
+                export_boundary(self.job).map_err(std::io::Error::other)?;
+                self.not_asked().insert(object.object_id);
+            }
             Err(error) => {
+                export_boundary(self.job).map_err(std::io::Error::other)?;
                 tracing::warn!(
                     object_id = %name,
                     error = ?error,
@@ -746,18 +806,23 @@ impl<T: CloudObjectReader> engram_core::restore::ChunkSource for ExportSource<'_
     ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
         use engram_core::restore::{ObjectReadError, ObjectReadSource, RestoreError};
         if let Some(verified) = self.verified_object(object, object_type)? {
+            if object_type == ObjectType::PageMap {
+                self.maps.write(object.object_id, &verified.wire);
+            }
             return Ok(verified.plaintext);
         }
         let object_id = object.object_id;
-        Err(if self.unreadable().contains(&object_id) {
-            RestoreError::ObjectReadUnavailable(ObjectReadError {
-                from: ObjectReadSource::Cloud,
-                object_id,
-                detail: "cloud read failed".into(),
-            })
-        } else {
-            RestoreError::ObjectCorrupt(object_id)
-        })
+        Err(
+            if self.unreadable().contains(&object_id) || self.not_asked().contains(&object_id) {
+                RestoreError::ObjectReadUnavailable(ObjectReadError {
+                    from: ObjectReadSource::Cloud,
+                    object_id,
+                    detail: "cloud read failed".into(),
+                })
+            } else {
+                RestoreError::ObjectCorrupt(object_id)
+            },
+        )
     }
 }
 
@@ -1020,7 +1085,8 @@ struct CopiedPayloads {
 
 /// Copy verified payloads into `dir`, falling back to the cloud when staging
 /// is absent or corrupt. An object neither source can verify is recorded in
-/// `missing`; a local read or write failure stops the export.
+/// `missing`, unless the cloud wasn't asked for it; a local read or write
+/// failure stops the export.
 fn copy_payloads(
     payloads: &[(ObjRef, ObjectType)],
     source: &ExportSource<'_, impl CloudObjectReader>,
@@ -1038,19 +1104,16 @@ fn copy_payloads(
             return;
         };
         let name = hex16(&object.object_id);
-        let wire = match source.verified_object(object, *object_type) {
-            Ok(object) => object.map(|verified| verified.wire),
-            Err(error) => {
-                failure
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get_or_insert(io(source.dir.join(&name), error));
-                return;
+        let outcome = if source.maps.written().contains(&object.object_id) {
+            Ok(Some(object.wire_len))
+        } else {
+            match source.verified_object(object, *object_type) {
+                Ok(Some(verified)) => {
+                    write_new_file(&dir.join(&name), &verified.wire).map(|()| Some(object.wire_len))
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(io(source.dir.join(&name), error)),
             }
-        };
-        let outcome = match wire {
-            Some(wire) => write_new_file(&dir.join(&name), &wire).map(|()| Some(wire.len())),
-            None => Ok(None),
         };
         let mut copied = copied
             .lock()
@@ -1058,8 +1121,9 @@ fn copy_payloads(
         match outcome {
             Ok(Some(len)) => {
                 copied.objects += 1;
-                copied.bytes = copied.bytes.saturating_add(len as u64);
+                copied.bytes = copied.bytes.saturating_add(len);
             }
+            Ok(None) if source.not_asked().contains(&object.object_id) => {}
             Ok(None) => copied.missing.push(name),
             Err(error) => {
                 failure
@@ -1352,7 +1416,9 @@ mod transport_tests {
         .unwrap();
         let state = crate::EngramState {
             operator: Default::default(),
-            settings: crate::settings::Current::for_test(crate::config::EngramConfig::default()),
+            settings: std::sync::Arc::new(crate::settings::Current::for_test(
+                crate::config::EngramConfig::default(),
+            )),
             signals: Default::default(),
             store: Some(store),
             keystore: Some(keystore::KeystoreFile::new(&path)),
@@ -1393,6 +1459,7 @@ mod transport_tests {
             archive_tickets: Default::default(),
             session_routes: Default::default(),
             management_routes: Default::default(),
+            request_budget: Default::default(),
             offsets_watches: Default::default(),
             session_door_metrics: Default::default(),
             repo_listing_cache: Default::default(),
@@ -1471,6 +1538,8 @@ mod transport_tests {
             keystore: &ks,
             target: &Offline,
             unreadable: Default::default(),
+            not_asked: Default::default(),
+            maps: Default::default(),
         };
         engram_core::restore::fetch_page_map(&source, tip)
             .unwrap()
@@ -1488,9 +1557,20 @@ mod transport_tests {
     }
 
     impl MissingPayloadCloud {
-        fn start(object_id: [u8; 16], ks: &keystore::Keystore) -> Self {
+        fn start(
+            object_id: [u8; 16],
+            generation: &engram_store::GenerationRow,
+            ks: &keystore::Keystore,
+        ) -> Self {
             use std::io::{BufRead, Read};
             use std::sync::atomic::Ordering;
+            let generations = serde_json::json!({"rows": [{
+                "device": hex16(&ks.device_pseudonym),
+                "rank": generation.device_seq,
+                "manifest_id": hex16(&generation.manifest_object_id),
+            }], "next": null})
+            .to_string()
+            .into_bytes();
             let mut chain = (ks.genesis_wire.len() as u32).to_le_bytes().to_vec();
             chain.extend_from_slice(&ks.genesis_wire);
             let wrapper = ks.wrapper_wire.clone();
@@ -1542,6 +1622,8 @@ mod transport_tests {
                         ("200 OK", &chain)
                     } else if request.contains(&wrapper_path) {
                         ("200 OK", &wrapper)
+                    } else if request.contains("/generations?after=") {
+                        ("200 OK", &generations)
                     } else {
                         assert!(request.starts_with("GET "), "{request}");
                         assert!(request.contains(&hex16(&object_id)), "{request}");
@@ -1567,7 +1649,11 @@ mod transport_tests {
     impl Drop for MissingPayloadCloud {
         fn drop(&mut self) {
             self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            self.thread.take().unwrap().join().unwrap();
+            let answered = self.thread.take().unwrap().join();
+            // A second panic would end the whole test program.
+            if !std::thread::panicking() {
+                answered.unwrap();
+            }
         }
     }
 
@@ -1628,7 +1714,8 @@ mod transport_tests {
         } else {
             fs::remove_file(staging.join(&name)).unwrap();
         }
-        let cloud = MissingPayloadCloud::start(slab.object_id, &state.enrollment().unwrap());
+        let cloud =
+            MissingPayloadCloud::start(slab.object_id, &generation, &state.enrollment().unwrap());
         let output = path.join("export");
         let error = crate::dispatch_management_op(
             &state,
@@ -1674,6 +1761,8 @@ mod transport_tests {
             keystore: &ks,
             target: &Absent,
             unreadable: Default::default(),
+            not_asked: Default::default(),
+            maps: Default::default(),
         };
         for kind in [ObjectType::Chunk, ObjectType::Slab, ObjectType::PageMap] {
             let object = seal_fixture_object(
@@ -1832,6 +1921,8 @@ mod transport_tests {
             keystore: &ks,
             target: &Offline,
             unreadable: Default::default(),
+            not_asked: Default::default(),
+            maps: Default::default(),
         };
         let mut base = PageMap::decode(&source.fetch(tip, ObjectType::PageMap).unwrap()).unwrap();
         let mut next = 0xAB00_u128;
@@ -1943,21 +2034,27 @@ mod transport_tests {
             .unwrap();
         let generation = store.generation(Some(seq)).unwrap().unwrap();
 
-        struct CloudObjects(std::collections::BTreeMap<String, Vec<u8>>);
+        struct CloudObjects {
+            objects: std::collections::BTreeMap<String, Vec<u8>>,
+            reads: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
+        }
         impl CloudObjectReader for CloudObjects {
             fn get_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
-                Ok(self.0.get(&hex16(id)).cloned())
+                let name = hex16(id);
+                *self.reads.lock().unwrap().entry(name.clone()).or_default() += 1;
+                Ok(self.objects.get(&name).cloned())
             }
         }
-        let cloud = CloudObjects(
-            exported_objects(&staging)
+        let cloud = CloudObjects {
+            objects: exported_objects(&staging)
                 .into_keys()
                 .map(|name| {
                     let bytes = fs::read(staging.join(&name)).unwrap();
                     (name, bytes)
                 })
                 .collect(),
-        );
+            reads: Default::default(),
+        };
         drop(db);
         fs::remove_dir_all(path.join("staging")).unwrap();
         fs::remove_dir_all(path.join("source")).unwrap();
@@ -1972,6 +2069,18 @@ mod transport_tests {
         )
         .unwrap();
         assert!(result.missing.is_empty(), "{result:?}");
+        let exported = exported_objects(&output);
+        assert_eq!(result.objects, exported.len() as u64);
+        assert_eq!(result.bytes, exported.values().sum::<u64>());
+        // The page maps are read to learn the slabs they name, and copied.
+        // One download has to serve both.
+        assert_eq!(
+            *cloud.reads.lock().unwrap(),
+            exported
+                .keys()
+                .map(|name| (name.clone(), 1))
+                .collect::<std::collections::BTreeMap<_, usize>>()
+        );
         drop(cloud);
 
         // The export directory and the recovery code are all restore reads.
@@ -2198,6 +2307,8 @@ mod transport_tests {
                     keystore: &ks,
                     target: &Offline,
                     unreadable: Default::default(),
+                    not_asked: Default::default(),
+                    maps: Default::default(),
                 };
                 let map = engram_core::restore::fetch_page_map(&source, tip).unwrap();
                 map.rows
@@ -2236,6 +2347,46 @@ mod transport_tests {
             drop(state);
             fs::remove_dir_all(path).unwrap();
         }
+    }
+
+    /// An export that has given up on the cloud still copies what is on this computer,
+    /// and says nothing about the rest that it doesn't know.
+    #[test]
+    fn an_object_that_was_not_asked_for_is_not_missing() {
+        struct GaveUp;
+        impl CloudObjectReader for GaveUp {
+            fn get_object(&self, _: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
+                Err(cloud::CloudError::NotAsked)
+            }
+        }
+        let (path, state, generation) = fixture();
+        let staging = path.join("staging").join(hex16(&generation.pub_id));
+        let export = |cloud: &dyn CloudObjectReader, name: &str| {
+            export_generation(
+                state.store.as_ref().unwrap(),
+                state.keystore.as_ref().unwrap(),
+                &state.enrollment().unwrap(),
+                &DynReader(cloud),
+                generation.device_seq,
+                &path.join(name),
+            )
+            .unwrap()
+        };
+        let complete = export(&Offline, "complete");
+        assert_eq!((complete.unreadable, complete.not_asked), (0, 0));
+        let slab = hex16(&page_slab(&state, &generation, &staging).object_id);
+        fs::remove_file(staging.join(&slab)).unwrap();
+
+        let given_up = export(&GaveUp, "given-up");
+        assert!(given_up.missing.is_empty(), "{given_up:?}");
+        assert_eq!((given_up.unreadable, given_up.not_asked), (0, 1));
+        assert_eq!(given_up.objects, complete.objects - 1);
+
+        let failed = export(&Offline, "failed");
+        assert_eq!(failed.missing, [slab]);
+        assert_eq!((failed.unreadable, failed.not_asked), (1, 0));
+        drop(state);
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

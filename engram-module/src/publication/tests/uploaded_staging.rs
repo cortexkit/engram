@@ -120,6 +120,41 @@ impl Fixture {
         Ok(())
     }
 
+    /// The same computer without its own list of backups, as after a recovery.
+    fn without_records(&self) -> EngramState {
+        let (_, mut state) = ceremony_test_state_at(self.path.join("no-records"));
+        state.keystore.clone_from(&self.state.keystore);
+        state
+    }
+
+    /// Another computer that starts from a copy of this one's disk, with the
+    /// same entry in the account and the same next backup number.
+    fn copied_computer(&self) -> EngramState {
+        let home = self.path.join("copied-computer");
+        engram_core::private_fs::create_dir(&home).unwrap();
+        copy_private_fixture_file(
+            &self.path.join("keystore.json"),
+            &home.join("keystore.json"),
+        );
+        snapshot_sqlite_db(&self.path.join("store.db"), &home.join("store.db"));
+        for dir in std::fs::read_dir(self.path.join("staging")).unwrap() {
+            let dir = dir.unwrap();
+            if dir.file_type().unwrap().is_dir() {
+                let to = home.join("staging").join(dir.file_name());
+                std::fs::create_dir_all(&to).unwrap();
+                write_files(&to, &files(&dir.path()));
+            }
+        }
+        let vault = self.state.keystore.as_ref().unwrap().test_vault();
+        let (home, mut state) = ceremony_test_state_at(home);
+        state.keystore = Some(keystore::KeystoreFile::with_vault(&home, Arc::new(vault)));
+        state
+    }
+
+    fn write_data(&self, bytes: &[u8]) {
+        std::fs::write(self.source.join("tree/data.bin"), bytes).unwrap();
+    }
+
     /// Every request the daemon makes fails, as it does without internet.
     fn go_offline(&self) {
         self.proxy
@@ -277,6 +312,367 @@ fn restore_verify_and_export_of_a_published_backup_read_its_data_from_the_cloud(
     assert_eq!(code, "export_incomplete", "{detail}");
     assert!(detail.contains("could not be read"), "{detail}");
     f.close();
+}
+
+/// Between the two equal files lies another one, so the reader has let go of their
+/// chunks by the time it needs them again.
+#[test]
+fn a_restore_downloads_a_chunk_that_two_files_share_only_once() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xee) else { return };
+    let large = std::fs::read(f.source.join("tree/large.bin")).unwrap();
+    let other: Vec<u8> = large.iter().rev().copied().collect();
+    std::fs::write(f.source.join("tree/middle.bin"), other).unwrap();
+    std::fs::write(f.source.join("tree/same.bin"), large).unwrap();
+    let (_, staged) = f.stage();
+    let is_chunk = |bytes: &[u8]| {
+        parse_header(bytes).is_ok_and(|header| header.object_type == ObjectType::Chunk)
+    };
+    let chunks: Vec<String> = staged
+        .iter()
+        .filter(|(_, bytes)| is_chunk(bytes))
+        .map(|(name, _)| format!("/o/{}", name.to_str().unwrap()))
+        .collect();
+    let row = f.publish();
+
+    f.proxy.take_requests();
+    f.restore(&row, "restored").unwrap();
+    let mut read = object_reads(f.proxy.take_requests());
+    read.retain(|path| chunks.contains(path));
+    read.sort();
+    assert_eq!(read, chunks);
+}
+
+/// The cloud can't hold a backup that it doesn't know. What this computer has of
+/// it is enough together with the uploaded backup that the rest is reused from,
+/// which has to be held instead.
+#[test]
+fn a_waiting_backup_can_be_restored_while_the_cloud_answers() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xe9) else { return };
+    let (first, _) = f.stage();
+    f.restore(&first, "before-any-upload").unwrap();
+    f.publish();
+
+    touch_a_few_pages(&f.database, 2);
+    let (waiting, _) = f.stage();
+    assert!(!waiting.published);
+    f.proxy.take_requests();
+    f.restore(&waiting, "waiting").unwrap();
+    let requests = f.proxy.take_requests();
+    let asked_to_hold: Vec<_> = requests
+        .iter()
+        .filter_map(|request| request.json_body.as_ref())
+        .filter(|body| body["operation"] == "pin_set")
+        .map(|body| body["rank"].as_u64().unwrap())
+        .collect();
+    assert_eq!(asked_to_hold, [waiting.device_seq, first.device_seq]);
+    assert!(
+        !object_reads(requests).is_empty(),
+        "the unchanged file comes from the uploaded backup"
+    );
+}
+
+/// The cloud's list holds the backups of all computers, so finding one backup
+/// must not read all of it.
+#[test]
+fn a_restore_looks_up_only_the_backup_it_needs() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xea) else { return };
+    f.stage();
+    let row = f.publish();
+    let state = f.without_records();
+    f.proxy.take_requests();
+    let target = f.path.join("restored");
+    state
+        .restore_run(&f.with(json!({"generation": row.device_seq, "targetRoot": target})))
+        .unwrap();
+    assert!(target.exists());
+    let lists: Vec<_> = f
+        .proxy
+        .take_requests()
+        .into_iter()
+        .map(|request| request.path)
+        .filter(|path| path.contains("/generations"))
+        .collect();
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    assert!(lists[0].contains("?after="), "{lists:?}");
+}
+
+/// Two computers with one entry in the account can give the same number to
+/// different backups. The one that waits here must never come back as the one
+/// that the cloud has under that number.
+#[test]
+fn a_waiting_backup_is_not_restored_as_another_one_with_its_number() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xeb) else { return };
+    f.stage();
+    let first = f.publish();
+    let copy = f.copied_computer();
+    f.write_data(b"from the copied computer");
+    let run = copy
+        .backup_run_management(&f.with(json!({"stageOnly": true})))
+        .unwrap();
+    f.write_data(b"from the original computer");
+    f.stage();
+    let published = f.publish();
+    assert_eq!(run["generation"], json!(published.device_seq));
+
+    let target = f.path.join("restored");
+    let request = |extra: Value| {
+        let mut params = f.with(json!({"generation": published.device_seq, "targetRoot": target}));
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        params
+    };
+    let ks = copy.enrollment().unwrap();
+    for params in [
+        request(json!({})),
+        request(json!({"manifestId": hex16(&published.manifest_object_id)})),
+    ] {
+        let (code, detail) = copy.restore_run(&params).unwrap_err();
+        assert_eq!(code, "restore_point_conflict", "{detail}");
+        assert!(detail.contains("is deleted then"), "{detail}");
+        let (code, detail) = copy.preflight_restore_job(&params, &ks).unwrap_err();
+        assert_eq!(code, "restore_point_conflict", "{detail}");
+    }
+    assert!(!target.exists());
+
+    // The manifest names the waiting backup for good, and that can be the only
+    // copy of its files. The cloud holds the backup that it reuses data from,
+    // not the one that has its number there.
+    let manifest = manifest_of(&copy, published.device_seq);
+    let waiting = request(json!({"manifestId": manifest, "targetRoot": f.path.join("waiting")}));
+    copy.preflight_restore_job(&waiting, &ks).unwrap();
+    f.proxy.take_requests();
+    copy.restore_run(&waiting).unwrap();
+    assert_eq!(held_numbers(&f), [first.device_seq]);
+    let mut restored = BTreeSet::new();
+    contents(&f.path.join("waiting"), &mut restored);
+    assert!(restored.contains(b"from the copied computer".as_slice()));
+
+    // The other computer is not concerned.
+    f.restore(&published, "original").unwrap();
+    // Without the cloud there is only one backup of that number to choose from.
+    f.go_offline();
+    copy.restore_run(&request(json!({"dryRun": true}))).unwrap();
+}
+
+/// The ID that names the backup with this number on `computer`.
+fn manifest_of(computer: &EngramState, rank: u64) -> String {
+    let store = computer.store.as_ref().unwrap();
+    hex16(
+        &store
+            .generation(Some(rank))
+            .unwrap()
+            .unwrap()
+            .manifest_object_id,
+    )
+}
+
+/// The numbers of the backups that the cloud was asked to keep for a restore.
+fn held_numbers(f: &Fixture) -> Vec<u64> {
+    f.proxy
+        .take_requests()
+        .iter()
+        .filter_map(|request| request.json_body.as_ref())
+        .filter(|body| body["operation"] == "pin_set")
+        .map(|body| body["rank"].as_u64().unwrap())
+        .collect()
+}
+
+/// The list shows the cloud's backup, so an export by its number must not write
+/// the one that waits here with the same number and report success.
+#[test]
+fn a_waiting_backup_is_not_exported_as_another_one_with_its_number() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xee) else { return };
+    f.stage();
+    f.publish();
+    let copy = f.copied_computer();
+    f.write_data(b"from the copied computer");
+    copy.backup_run_management(&f.with(json!({"stageOnly": true})))
+        .unwrap();
+    f.write_data(b"from the original computer");
+    f.stage();
+    let published = f.publish();
+
+    let ks = copy.enrollment().unwrap();
+    let dir = f.path.join("exported");
+    let request = |manifest: Option<String>| {
+        let mut params = f.with(json!({"generationSeq": published.device_seq, "dir": dir}));
+        if let Some(manifest) = manifest {
+            params["manifestId"] = json!(manifest);
+        }
+        params
+    };
+    let chosen = hex16(&published.manifest_object_id);
+    for params in [request(None), request(Some(chosen.clone()))] {
+        let (code, detail) = copy.export_generation(&params).unwrap_err();
+        assert_eq!(code, "restore_point_conflict", "{detail}");
+        assert!(detail.contains("nothing was exported"), "{detail}");
+        let (code, detail) = copy.preflight_export_job(&params, &ks).unwrap_err();
+        assert_eq!(code, "restore_point_conflict", "{detail}");
+    }
+    // The original computer doesn't have the waiting one under that number.
+    let waiting = manifest_of(&copy, published.device_seq);
+    let other = request(Some(waiting.clone()));
+    let (code, detail) = f.state.export_generation(&other).unwrap_err();
+    assert_eq!(code, "restore_point_changed", "{detail}");
+    let (code, detail) = f.state.preflight_export_job(&other, &ks).unwrap_err();
+    assert_eq!(code, "restore_point_changed", "{detail}");
+    assert!(!dir.exists());
+
+    let asked =
+        crate::approval::prepare(&f.state, EXPORT_GENERATION_OP, &request(Some("ab".into())));
+    assert_eq!(asked.unwrap_err().0, "invalid_request");
+
+    copy.preflight_export_job(&request(Some(waiting.clone())), &ks)
+        .unwrap();
+    copy.export_generation(&request(Some(waiting.clone())))
+        .unwrap();
+    assert!(dir.join(&waiting).is_file(), "the waiting one was exported");
+    std::fs::remove_dir_all(&dir).unwrap();
+    f.state
+        .export_generation(&request(Some(chosen.clone())))
+        .unwrap();
+    assert!(dir.join(&chosen).is_file());
+}
+
+/// A check by number must not report the backup that waits here as intact when
+/// the list shows a different one from the cloud under that number.
+#[test]
+fn a_waiting_backup_is_not_checked_as_another_one_with_its_number() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xed) else { return };
+    f.stage();
+    f.publish();
+    let copy = f.copied_computer();
+    f.write_data(b"from the copied computer");
+    copy.backup_run_management(&f.with(json!({"stageOnly": true})))
+        .unwrap();
+    f.write_data(b"from the original computer");
+    f.stage();
+    let published = f.publish();
+
+    let request = |manifest: Option<&str>| {
+        let mut params = f.with(json!({"generation": published.device_seq}));
+        if let Some(manifest) = manifest {
+            params["manifestId"] = json!(manifest);
+        }
+        params
+    };
+    let chosen = hex16(&published.manifest_object_id);
+    let waiting = manifest_of(&copy, published.device_seq);
+    for params in [request(None), request(Some(&chosen))] {
+        let (code, detail) = copy.backup_verify(&params).unwrap_err();
+        assert_eq!(code, "restore_point_conflict", "{detail}");
+        assert!(detail.contains("nothing was checked"), "{detail}");
+    }
+    // The original computer doesn't have the waiting one under that number.
+    let (code, detail) = f.state.backup_verify(&request(Some(&waiting))).unwrap_err();
+    assert_eq!(code, "restore_point_changed", "{detail}");
+    let (code, _) = copy
+        .backup_verify(&f.with(json!({"manifestId": waiting})))
+        .unwrap_err();
+    assert_eq!(code, "invalid_request", "a manifest needs its number");
+
+    for report in [
+        copy.backup_verify(&request(Some(&waiting))).unwrap(),
+        f.state.backup_verify(&request(Some(&chosen))).unwrap(),
+        f.state.backup_verify(&request(None)).unwrap(),
+    ] {
+        assert_eq!(report["failures"], json!([]), "{report}");
+    }
+    // Without the cloud there is only one backup of that number to choose from,
+    // whether or not everything in it can be read then.
+    f.go_offline();
+    let offline = copy.backup_verify(&request(None));
+    assert!(
+        !matches!(&offline, Err((code, _)) if code == "restore_point_conflict"),
+        "{offline:?}"
+    );
+}
+
+/// A call without a number means the newest backup of this computer, so it isn't
+/// ambiguous, whatever the cloud has under that backup's number.
+#[test]
+fn the_newest_backup_here_is_restored_although_the_cloud_has_another_with_its_number() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xed) else { return };
+    std::fs::create_dir_all(f.path.join("staging")).unwrap();
+    let copy = f.copied_computer();
+    f.write_data(b"from the copied computer");
+    let run = copy
+        .backup_run_management(&f.with(json!({"stageOnly": true})))
+        .unwrap();
+    f.write_data(b"from the original computer");
+    f.stage();
+    let published = f.publish();
+    assert_eq!(run["generation"], json!(published.device_seq));
+
+    let target = f.path.join("newest");
+    let newest = f.with(json!({"targetRoot": target}));
+    copy.preflight_restore_job(&newest, &copy.enrollment().unwrap())
+        .unwrap();
+    f.proxy.take_requests();
+    copy.restore_run(&newest).unwrap();
+    assert_eq!(held_numbers(&f), Vec::<u64>::new());
+    let mut restored = BTreeSet::new();
+    contents(&target, &mut restored);
+    assert!(restored.contains(b"from the copied computer".as_slice()));
+}
+
+/// A number can go to another backup after a list was shown, for example when
+/// numbers start over after a backup wipe.
+#[test]
+fn a_restore_refuses_a_number_that_means_another_backup_now() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xec) else { return };
+    f.stage();
+    let row = f.publish();
+    let ks = f.state.enrollment().unwrap();
+    // The number is looked up in the records of this computer, or in the cloud
+    // if there are none.
+    let without_records = f.without_records();
+    for (name, state) in [("records", &*f.state), ("cloud", &without_records)] {
+        let target = f.path.join(name);
+        let request = |manifest: Value| {
+            f.with(json!({
+                "generation": row.device_seq, "targetRoot": target, "manifestId": manifest,
+            }))
+        };
+        let other = request(json!("ab".repeat(16)));
+        let (code, detail) = state.restore_run(&other).unwrap_err();
+        assert_eq!(code, "restore_point_changed", "{name}: {detail}");
+        let (code, detail) = state.preflight_restore_job(&other, &ks).unwrap_err();
+        assert_eq!(code, "restore_point_changed", "{name}: {detail}");
+        assert!(!target.exists(), "{name}");
+
+        let same = request(json!(hex16(&row.manifest_object_id)));
+        state.preflight_restore_job(&same, &ks).unwrap();
+        state.restore_run(&same).unwrap();
+        assert!(target.exists(), "{name}");
+    }
+
+    let numberless = json!({
+        "targetRoot": f.path.join("numberless"), "manifestId": hex16(&row.manifest_object_id),
+    });
+    for params in [
+        f.with(numberless),
+        f.with(json!({
+            "generation": row.device_seq, "targetRoot": f.path.join("bad"), "manifestId": "ab",
+        })),
+    ] {
+        assert_eq!(
+            f.state.restore_run(&params).unwrap_err().0,
+            "invalid_request"
+        );
+        let asked = crate::approval::prepare(&f.state, RESTORE_RUN_OP, &params);
+        assert_eq!(asked.unwrap_err().0, "invalid_request");
+    }
 }
 
 #[test]

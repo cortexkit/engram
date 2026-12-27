@@ -36,6 +36,7 @@ mod cloud_address;
 use cloud::object_read_metrics::ObjectReadCaller;
 mod config;
 mod cut_ops;
+mod database_logs;
 mod doctor;
 mod entry_floors;
 mod export;
@@ -61,6 +62,7 @@ mod private_data;
 mod reply;
 mod repo_budget;
 mod repos;
+mod request_budget;
 #[cfg(test)]
 mod secret_scan;
 mod session;
@@ -69,6 +71,8 @@ mod session_offsets_watch;
 mod settings;
 mod signals;
 mod thread_protection;
+mod upload_gate;
+use upload_gate::UploadHold;
 
 use std::{
     error::Error,
@@ -164,10 +168,8 @@ pub(crate) fn main() -> std::process::ExitCode {
     // `ck-engram --manifest` prints the registration manifest as one JSON
     // line and exits 0 before thread protection, the TLS provider and any
     // store work, so `ck daemon lint` can read it offline with stdin closed.
-    // The value uses the same `manifest()` constructor and compact
-    // serialization the HELLO registration path sends.
     if cli::wants_manifest(&args) {
-        match serde_json::to_string(&manifest(DEFAULT_MODULE_ID)) {
+        match printed_manifest().map(|manifest| manifest.to_string()) {
             Ok(json) => {
                 println!("{json}");
                 std::process::exit(0);
@@ -326,6 +328,61 @@ pub(crate) async fn finish_egress(
     }
 }
 
+const BACKGROUND_RESTART_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn background_task<T, F>(
+    name: &'static str,
+    input: T,
+    run: impl Fn(T) -> F + Send + Sync + 'static,
+) -> tokio::task::JoinHandle<()>
+where
+    T: Clone + Send + Sync + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    use futures_util::FutureExt;
+    // Keep the worker inside the supervisor's future so aborting it on
+    // shutdown also drops the worker and its store reference.
+    tokio::spawn(async move {
+        loop {
+            let result = std::panic::AssertUnwindSafe(async { run(input.clone()).await })
+                .catch_unwind()
+                .await;
+            tracing::error!(
+                task = name,
+                panicked = result.is_err(),
+                "a background task stopped unexpectedly; restarting it"
+            );
+            tokio::time::sleep(BACKGROUND_RESTART_PAUSE).await;
+        }
+    })
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn background_task_restarts_after_a_panic_and_an_early_return() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let task = background_task("test", (tx, count), |(tx, count)| async move {
+        let run = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tx.send((run, tokio::time::Instant::now())).await.unwrap();
+        assert_ne!(run, 0, "first run panics");
+    });
+    let mut previous = tokio::time::Instant::now();
+    for expected in 0..3 {
+        let (run, started) = tokio::time::timeout(BACKGROUND_RESTART_PAUSE * 2, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run, expected);
+        if run > 0 {
+            assert!(started.duration_since(previous) >= BACKGROUND_RESTART_PAUSE);
+        }
+        previous = started;
+    }
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
 async fn supervisor_stop() {
     // The supervisor sends SIGTERM for a plain module stop, rather than a
     // control-channel goodbye. Use the same cleanup for both on Unix.
@@ -457,6 +514,7 @@ where
         archive_tickets: Default::default(),
         session_routes: Default::default(),
         management_routes: Default::default(),
+        request_budget: Default::default(),
         offsets_watches: Default::default(),
         session_door_metrics: Default::default(),
         repo_listing_cache: Default::default(),
@@ -527,10 +585,22 @@ where
         backup_enable::start_recovery(&state),
         tokio::spawn(Arc::clone(&state).retry_vault()),
         tokio::spawn(enrollment::replace::resume(Arc::clone(&state))),
-        tokio::spawn(hub_cut_jobs::run(Arc::clone(&state), data_dir)),
-        tokio::spawn(archive::import::expiry_loop(Arc::clone(&state))),
-        tokio::spawn(cloud::object_read_metrics::log_hourly()),
+        background_task(
+            "archive import cleanup",
+            Arc::clone(&state),
+            archive::import::expiry_loop,
+        ),
+        background_task("object read metrics", (), |()| {
+            cloud::object_read_metrics::log_hourly()
+        }),
     ];
+    if state.store.is_some() {
+        background_tasks.push(background_task(
+            "hub jobs",
+            (Arc::clone(&state), data_dir),
+            |(state, dir)| hub_cut_jobs::run(state, dir),
+        ));
+    }
     background_tasks.extend(settings_task);
     let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {
         let result = joined
@@ -558,12 +628,14 @@ where
                         // as the module loop (aborted on exit) and shares the
                         // run guard with manual runs. See ARCHITECTURE.md Capture.
                         if allow_work {
-                            background_tasks.push(tokio::spawn(scheduler_loop(Arc::clone(&state))));
+                            background_tasks.push(background_task("backup schedule", Arc::clone(&state), scheduler_loop));
                             background_tasks.push(tokio::spawn(publication::uploaded_staging::free_disk_at_startup(Arc::clone(&state))));
-                            background_tasks.push(tokio::spawn(session_scheduler_loop(Arc::clone(&state))));
-                            background_tasks.push(tokio::spawn(enrollment::recovery_renewal::run(Arc::clone(&state))));
-                            background_tasks.push(tokio::spawn(backup_join::run(Arc::clone(&state))));
-                            background_tasks.push(tokio::spawn(backup_enable::refresh_keys(Arc::clone(&state))));
+                            background_tasks.push(background_task("conversation writer", Arc::clone(&state), session_scheduler_loop));
+                            background_tasks.push(background_task("recovery key check", Arc::clone(&state), enrollment::recovery_renewal::run));
+                            if state.store.is_some() {
+                                background_tasks.push(background_task("backup join", Arc::clone(&state), backup_join::run));
+                            }
+                            background_tasks.push(background_task("backup key refresh", Arc::clone(&state), backup_enable::refresh_keys));
                         }
                     }
                     frame = &mut read => break frame,
@@ -900,20 +972,72 @@ pub(crate) async fn handle_frame(
             // Responses carry corr ids through the shared writer, so
             // concurrent completion is wire-safe; RunGuard still serializes
             // the runs themselves.
-            let writer = writer.clone();
-            let state = Arc::clone(state);
-            // If the session route table is poisoned, management still answers
-            // the request rather than dropping it.
-            let session_route = state
-                .session_routes
-                .lock()
-                .map(|routes| routes.contains_key(&frame.header.channel))
-                .unwrap_or(false);
+            // If a table of the connections is poisoned, nobody knows who
+            // sent the request. Then it is refused, because the connection of a module
+            // must not pass for that of the operator.
+            let channel = frame.header.channel;
+            let caller = match state.session_routes.lock() {
+                Ok(routes) => match routes.get(&channel) {
+                    Some(binding) => Ok((Some(binding.clone()), None)),
+                    None => state
+                        .management_routes
+                        .lock()
+                        .map(|routes| (None, routes.get(&channel).cloned()))
+                        .map_err(drop),
+                },
+                Err(_) => Err(()),
+            };
+            let Ok((session_binding, management_binding)) = caller else {
+                let Frame { header, body } = frame;
+                drop(body);
+                management::refuse_unknown_caller(writer, &header).await?;
+                return Ok(true);
+            };
+            let Some(permit) = state.request_budget.try_admit(frame.body.len()) else {
+                let Frame { header, body } = frame;
+                drop(body);
+                // Refuse stale or unknown callers without decoding the method.
+                // Method-specific caller checks still run for admitted requests.
+                let error = if let Some(binding) = session_binding {
+                    let caller = if binding.epoch == header.epoch {
+                        session_door::stream(binding.principal.as_ref(), binding.scoped)
+                    } else {
+                        Err(json!({"error": "caller_forbidden"}))
+                    };
+                    caller.err().map(session_door::error_body)
+                } else if management_binding.is_none_or(|binding| binding.epoch != header.epoch) {
+                    Some(json!({
+                        "code": "caller_forbidden",
+                        "message": "management operation requires an operator connection",
+                    }))
+                } else {
+                    None
+                };
+                // Admission never waits for bytes to become available. Like any
+                // other reply, the refusal can still wait for bounded egress.
+                send_route_error_body(
+                    writer,
+                    header.ver,
+                    header.channel,
+                    header.epoch,
+                    header.corr,
+                    error.unwrap_or_else(|| {
+                        json!({
+                            "code": "unavailable",
+                            "message": "Engram is processing too many request bytes; try again.",
+                            "detail": {"retryable": true},
+                        })
+                    }),
+                )
+                .await?;
+                return Ok(true);
+            };
+            let session_route = session_binding.is_some();
             if session_route {
                 if let Some((code, reason)) = state.recovery_request_refusal() {
-                    session_door::record_recovery_refusal(&state, &frame, &code);
+                    session_door::record_recovery_refusal(state, &frame, &code);
                     send_route_error(
-                        &writer,
+                        writer,
                         frame.header.ver,
                         frame.header.channel,
                         frame.header.epoch,
@@ -926,22 +1050,18 @@ pub(crate) async fn handle_frame(
                 }
             }
             if !session_route && session_offsets_watch::is_request(&frame) {
-                handle_management_request(frame, &writer, &state).await?;
+                management::handle_management_request_from(
+                    frame,
+                    writer,
+                    state,
+                    management_binding,
+                )
+                .await?;
                 return Ok(true);
             }
-            // Classify module callers before spawning: a following route close
-            // removes the binding, but must not turn queued module work into
-            // an unbound operator request in the management handler.
-            let management_binding = if session_route {
-                None
-            } else {
-                state
-                    .management_routes
-                    .lock()
-                    .unwrap()
-                    .get(&frame.header.channel)
-                    .cloned()
-            };
+            // Classify module callers before spawning, and hand the binding on: a
+            // following route close removes it, and must not change what a queued
+            // request may do.
             let admitted_pair = management_binding.as_ref().is_some_and(|binding| {
                 management::paired_project_request(binding, &frame)
                     || management::paired_computer_request(binding, &frame)
@@ -957,7 +1077,7 @@ pub(crate) async fn handle_frame(
             });
             if module_management {
                 send_route_error(
-                    &writer,
+                    writer,
                     frame.header.ver,
                     frame.header.channel,
                     frame.header.epoch,
@@ -968,7 +1088,10 @@ pub(crate) async fn handle_frame(
                 .await?;
                 return Ok(true);
             }
+            let writer = writer.clone();
+            let state = Arc::clone(state);
             tokio::spawn(async move {
+                let _input_permit = permit;
                 let result = if session_route {
                     session_door::serve(frame, &writer, &state).await
                 } else {
@@ -976,7 +1099,7 @@ pub(crate) async fn handle_frame(
                         frame,
                         &writer,
                         &state,
-                        management_binding.filter(|_| admitted_pair),
+                        management_binding,
                     )
                     .await
                 };
@@ -1133,12 +1256,12 @@ pub(crate) async fn send_route_error(
     send_route_error_body(writer, ver, channel, epoch, corr, error).await
 }
 
-/// Every refusal leaves through here, so this is where a proxy's fault gets its code
-/// and words. Inside the module it keeps the code of an unreachable cloud, which the
-/// retries and offline readings go by.
-fn name_proxy_fault_in(error: &mut serde_json::Value) {
+/// Every refusal leaves through here, so this is where a fault of this computer's
+/// proxy or clock gets its code and words. Inside the module it keeps the code of an
+/// unreachable cloud, which the retries and offline readings go by.
+fn name_local_fault_in(error: &mut serde_json::Value) {
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
-    let fault = https::proxy_fault_behind(&text(&error["code"]), &text(&error["message"]));
+    let fault = https::local_fault_behind(&text(&error["code"]), &text(&error["message"]));
     if let Some(fault) = fault {
         error["code"] = json!(fault.code());
         error["message"] = json!(fault.message());
@@ -1157,7 +1280,7 @@ async fn send_route_error_body(
     corr: u64,
     mut error: serde_json::Value,
 ) -> Result<(), ModuleError> {
-    name_proxy_fault_in(&mut error);
+    name_local_fault_in(&mut error);
     let (ty, body) = reply::body(FrameType::Error, &error)?;
     let frame = Frame::build_with_version(
         ver,
@@ -1705,6 +1828,17 @@ fn manifest_provenance() -> ManifestProvenance {
             build_provenance_from_source(BuildGitShaSource::NeverDerived, None, Some(&schema))
         })
         .expect("provenance with no SHA and no lock digest has nothing to reject")
+}
+
+/// The registration manifest as `--manifest` prints it: with one more fact, for
+/// the release script (`scripts/release/assets.py`), which declares this number to
+/// the installer. The registration can't carry it, because the shared manifest type
+/// has no field for it. Readers of that type ignore it.
+fn printed_manifest() -> Result<serde_json::Value, serde_json::Error> {
+    let mut printed = serde_json::to_value(manifest(DEFAULT_MODULE_ID))?;
+    printed["provenance"]["release_store_format"] =
+        engram_store::RELEASE_STORE_FORMAT.to_string().into();
+    Ok(printed)
 }
 
 /// Map build.rs's stamps to a provenance source. No commit means the build had

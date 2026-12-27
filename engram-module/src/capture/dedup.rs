@@ -260,7 +260,8 @@ pub(crate) fn persist_dedup_map(
 impl EngramState {
     /// Resolve reusable rows and PageDb tips from the same authenticated head.
     /// `persist` stores the rebuilt map and keeps its verified pieces in the
-    /// head's staging. Capture itself seals its own map later.
+    /// head's staging. Capture itself seals its own map later. A map to store
+    /// comes without the small files inside packs, because they are never stored.
     pub(crate) fn rebuild_dedup_map_from_published(
         &self,
         store: &engram_store::EngramStore,
@@ -521,17 +522,21 @@ impl EngramState {
         // unless that exact object is named by this manifest.
         let mut dedup = engram_core::dedup::DedupMap::default();
         dedup.warm_from_entries(&entries);
-        // Filetree pack members, vouched against this same head manifest.
-        // They are never persisted (the save below skips them), so they exist
-        // only for the capture this rebuild feeds.
-        let members = dedup.warm_filetree_members(&entries);
-        if members != engram_core::dedup::MemberWarm::default() {
-            tracing::debug!(
-                generation_ref = generation.device_seq,
-                n_files = members.inserted,
-                detail = ?members,
-                "small files of an earlier backup can be reused"
-            );
+        // Filetree pack members, vouched against this same head manifest. They
+        // exist only for the capture this rebuild feeds: the save below skips
+        // them, and the next capture derives them again from its own head. For a
+        // backup of many small files they take tens of megabytes, so a rebuild
+        // for the save leaves them out.
+        if !persist {
+            let members = dedup.warm_filetree_members(&entries);
+            if members != engram_core::dedup::MemberWarm::default() {
+                tracing::debug!(
+                    generation_ref = generation.device_seq,
+                    n_files = members.inserted,
+                    detail = ?members,
+                    "small files of an earlier backup can be reused"
+                );
+            }
         }
 
         let tips = head_page_map_tips(&entries);

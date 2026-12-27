@@ -4107,6 +4107,51 @@ fn idle_release_backoff_doubles_to_five_minutes_and_a_newer_lease_clears_it() {
     close_state_and_remove_dir(state, &path);
 }
 
+/// A retry time that was saved while the clock ran ahead can lie days in the
+/// future once the clock is right again. New records must not wait for it.
+#[test]
+fn a_clock_that_was_put_back_does_not_stop_uploads_until_the_old_time() {
+    use crate::session_runtime::scheduler::writer_ready;
+    const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+    let (path, state) = ceremony_test_state();
+    let store = state.store.as_ref().unwrap();
+    let id = [0x5c; 16];
+    let now = 1_900_000_000_000;
+    let save = |journal: FoldRecoveryJournal| write_fold_journal(store, id, &journal).unwrap();
+    let ready = || writer_ready(store, id, now).is_some();
+
+    let longest = WriterRetry {
+        consecutive_failures: 6,
+        ..WriterRetry::after_failure(None, false, now)
+    };
+    let longest = WriterRetry::after_failure(Some(longest), false, now);
+    save(FoldRecoveryJournal {
+        writer_retry: Some(longest),
+        ..Default::default()
+    });
+    assert!(!ready(), "the longest real wait is kept");
+    save(FoldRecoveryJournal {
+        writer_retry: Some(WriterRetry {
+            not_before_unix_ms: now + DAY_MS,
+            ..longest
+        }),
+        ..Default::default()
+    });
+    assert!(ready());
+
+    // The same for the time that the cloud asked for.
+    save(FoldRecoveryJournal {
+        replan_pending: true,
+        ..Default::default()
+    });
+    store.put_writer_schedule(id, now + 300_000, 250).unwrap();
+    assert!(!ready());
+    store.put_writer_schedule(id, now + DAY_MS, 250).unwrap();
+    assert!(ready());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 /// A session in TakeoverVerify after a completed acquisition, with no door
 /// verification queued (the state restart recovery leaves once it rebinds a
 /// lease), whose verification job then failed, must wait out the 30 s retry
@@ -4247,7 +4292,7 @@ fn an_offline_tick_does_not_wake_every_second_for_a_due_hub_retry_real_worker() 
     scheduler.set_hub_retry_delay(waiting, 1_000);
     scheduler
         .retry_after
-        .insert(waiting, session_wall_now_ms().saturating_sub(1));
+        .insert(waiting, session_wait_now_ms().saturating_sub(1));
     // Nothing listens on the discard port, so minting a token fails.
     let offline = cloud::CloudTarget::new("http://127.0.0.1:9".into(), target.jwt.clone(), None);
     state.session_writer_scheduler_tick(&offline, &mut scheduler);

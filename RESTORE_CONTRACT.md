@@ -21,7 +21,16 @@ Once a generation is published, this computer keeps its index but not its data
 objects, so restoring one needs the cloud. A `dryRun` of the newest generation
 can still run without it. Without `generation`, a restore takes this computer's
 newest published generation, or its newest one if none is published yet: one
-that still waits to upload shares data with published ones.
+that still waits to upload shares data with published ones. If such a
+waiting generation is restored by number, the cloud can't pin it, so the pin
+holds the published generation before it, whose data it reuses. If the cloud
+answers that this number belongs to a different backup, because another computer
+uses the same entry, a call that has only the number is refused with
+`restore_point_conflict`. A call without a number, or with the `manifestId` of
+the waiting generation, can only mean that one and restores it. A caller
+that shows a list can send the `manifestId` of the chosen backup, so that a
+number that has gone to another backup since is refused with
+`restore_point_changed`.
 
 If Engram cannot read an object it needs from staging or the cloud, the call
 fails with `cloud_read_error` or `local_read_error`, with `detail.object` and
@@ -38,6 +47,26 @@ named there or salvage what it can read from it. `checked: false` means that
 SQLite couldn't check the database here; the owner, which has the extensions and
 collations it uses, checks it itself. A restore with `privateTarget` refuses
 with `restored_database_damaged` unless the call says `allowDamaged: true`.
+
+**Look at `readAtMs` if the age of the data matters.** If a backup doesn't read an
+entry, it takes the entry over from the backup before it. The reason can be a
+fault, such as data that can't be read or a rejected list. It is also normal: a
+backup of a single project takes over everything outside that project. Such an
+entry can be older than the others of the same generation. `restore.run`, its dry run and
+`backup.browse` name it with the time at which it was read, in
+[`readAtMs`](SCHEMAS.stage2.md#readatms-an-entry-that-is-older-than-its-backup).
+Engram restores it as usual and refuses nothing because of its age. The owner
+decides.
+
+An entry without a time was read with this backup, or the backup was made by a
+program that didn't note it. A backup that read no entry at all names none
+either, because the newest time in its signed table counts as the backup's own.
+A missing time proves nothing in a backup made by an earlier version.
+
+An entry that was read can still hold older parts from an earlier backup: single
+files that couldn't be read, or in `engram/settings` the whole folder of a module
+whose list was rejected. It has no `readAtMs`. Only `lastGeneration.skips` on the
+computer that made the backup names these parts.
 
 ## Origin diagnostics
 
@@ -178,6 +207,38 @@ reports `entry-id/current-name` in `restored` for a renamed database. The
 database snapshot does not contain `-wal` or `-shm` companions. A database
 entry swap parks the old directory, including any live companions, together.
 
+A backup doesn't always record whether a file is a database. SQLite would replay
+an old log over a restored one. So a file that is restored on its own is refused
+if a `-wal` or `-journal` file lies beside it at the target. A log is refused as well
+if the database it would lie beside stays as it is, because it isn't the log of that
+one. A database and its log that the same request restores are fine, and so is a log
+without a database at the target.
+
+- For a file out of a folder, the refusal is `restore_whole_entry_required`. A
+  restore of the whole entry moves the log away. It also replaces or deletes the
+  other files in that folder.
+- For a file that a project lists by itself, it is
+  `restore_database_log_present`, also if the whole entry is named. That entry
+  is only the file, so its restore can't move the log away. The person closes the
+  program, moves the log to another folder if it is still there, and restores
+  again.
+
+If the file is the log, the codes are the same, and the message asks to restore the
+database together with it.
+
+A database and its log that are restored as single files are installed one right after
+the other, and only if neither has changed at the target since the restore was planned.
+The log is looked at again once the database is in place. If it has changed, or another
+log has appeared there, the database is put back, and the refusal says so. A single file
+is put back in the same way if a log appears beside it. The log stays. If a program made
+it for the restored database in that moment, it doesn't fit the one that is back, so close
+the program and move such a log away before the database is opened again. Each file is still committed on
+its own, so a short moment remains between the commit of the database and the swap of
+the log. With `keepBackup: false`, it is longer, because the original database is then
+read again before it is deleted. If the program writes to the log then, or this computer stops, the restored database lies
+beside the old log. A refusal names the database among the entries that are already
+committed. Run the restore again before a program opens the database.
+
 When supplied to `restore.run`, `targetRoot` must be an
 absolute path; a relative root is `invalid_request` and names `targetRoot`.
 Windows planning treats name-surrogate reparse points (such as symlinks and
@@ -186,8 +247,10 @@ refuse the plan with `target_unsupported_reparse_point` and the path; the
 planner does not read through them.
 
 On Unix, a restored directory inherits the mode of its counterpart in the
-parked original if there was one, otherwise it uses `0755` masked by the
-startup umask. Files keep their manifest modes. Windows keeps inherited
+parked original if there was one. A new directory of a module's entry is private
+(`0700`), because modules keep secrets and chats there. One of a project
+(`repo/...`) uses `0755` masked by the startup umask. Files keep their manifest
+modes. Windows keeps inherited
 permissions. Because install keeps an existing directory's mode, a plan and a
 `dryRun` preview report a live directory where the backup has one as
 `unchanged`; a file or link in its place is `replace`, and live-only children
@@ -238,3 +301,6 @@ absent rather than creating an empty directory. Remove the undo, temp and discar
 copies once their contents are safe. Restart Engram. If it can verify the original at
 live, it records `RolledBack` and allows the owner to start. If health still
 reports the entry as ambiguous, leave the owner stopped. Do not edit the journal.
+The journal describes files on this computer, not the backup account. It stays
+when the computer leaves the backup or gets a new entry in it, and so does this
+protection.

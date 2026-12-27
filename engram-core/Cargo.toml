@@ -74,9 +74,6 @@ name = "slab_target_sim"
 required-features = ["test-support"]
 
 [dev-dependencies]
-# The account service fixtures use the production lifetimes. The contract test
-# mints its own token to cover rejection one second over the ceiling.
-ed25519-dalek = { workspace = true }
 libc = "0.2"
 proptest = "1"
 

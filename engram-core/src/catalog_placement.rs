@@ -57,10 +57,13 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::catalog::{self, CapturePlan, CatalogError};
-use crate::staging::CaptureRoots;
+use crate::staging::{foreign_settings_paths, share_settings_exclusions, CaptureRoots};
 
 /// The filename every enrolled module places at its data-dir root.
 pub const DESCRIPTOR_FILENAME: &str = "engram-catalog.json";
+
+#[path = "catalog_coverage.rs"]
+mod coverage;
 
 /// How much of the fleet one walk saw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +109,13 @@ pub struct MisplacedDescriptor {
     pub directory: String,
     /// The module the descriptor declared.
     pub claimed_module_id: String,
+}
+
+/// The module that a misplaced descriptor names, if there can be one with this id.
+/// An id is also the name of the module's folders, so one like `""` or `".."` names
+/// no module. As a path it would mean the folder of all modules.
+pub fn claimed_module(id: &str) -> Option<&str> {
+    crate::native_paths::windows_component_ok(id).then_some(id)
 }
 
 /// The verdict over a walk that covered the whole fleet: what capture does.
@@ -269,6 +279,7 @@ pub struct DirectoryFinding {
     /// ignores them; the report warns, since a misspelled key (for example
     /// `excludeTables` for `exclude_tables`) silently does nothing.
     pub unknown_entry_keys: Vec<(String, String)>,
+    coverage_warnings: coverage::Warnings,
 }
 
 /// What the pre-flight found for one page-db entry's `exclude_tables`.
@@ -403,6 +414,7 @@ pub fn preflight_with_config_home(
                 "reading symlink target: {error}"
             ))),
             Vec::new(),
+            coverage::Warnings::default(),
         ));
     }
     for dir in dirs {
@@ -420,6 +432,7 @@ pub fn preflight_with_config_home(
                     descriptor_path,
                     Read::Settled(Finding::Unreadable(error.to_string())),
                     Vec::new(),
+                    coverage::Warnings::default(),
                 ));
                 continue;
             }
@@ -431,23 +444,60 @@ pub fn preflight_with_config_home(
         };
         // A descriptor that does not parse has no entries to look at.
         let unknown_entry_keys = catalog::unknown_entry_keys(&raw).unwrap_or_default();
-        read.push((directory, descriptor_path, outcome, unknown_entry_keys));
+        let coverage_warnings = match &outcome {
+            Read::Settled(Finding::Enrolled(plan)) => coverage::Warnings::check(&dir, plan, &raw),
+            _ => coverage::Warnings::default(),
+        };
+        read.push((
+            directory,
+            descriptor_path,
+            outcome,
+            unknown_entry_keys,
+            coverage_warnings,
+        ));
     }
 
     let enrolled: EnrolledModules = read
         .iter()
-        .filter_map(|(directory, _, outcome, _)| match outcome {
+        .filter_map(|(directory, _, outcome, ..)| match outcome {
             Read::Settled(Finding::Enrolled(_)) => Some(directory.clone()),
             _ => None,
         })
         .collect();
+
+    // As capture does it, so that the report shows what the settings backup really
+    // leaves out.
+    let rejected: Vec<String> = read
+        .iter()
+        .flat_map(|(directory, _, outcome, ..)| match outcome {
+            Read::Settled(Finding::Rejected(_) | Finding::Unreadable(_)) => {
+                vec![directory.clone()]
+            }
+            // Neither module has a usable list, unless the named one has its own.
+            Read::Misplaced(claimed) if !enrolled.contains(claimed) => {
+                std::iter::once(directory.as_str())
+                    .chain(claimed_module(claimed))
+                    .map(str::to_owned)
+                    .collect()
+            }
+            _ => Vec::new(),
+        })
+        .collect();
+    share_settings_exclusions(
+        read.iter_mut()
+            .filter_map(|(_, _, outcome, ..)| match outcome {
+                Read::Settled(Finding::Enrolled(plan)) => Some(plan),
+                _ => None,
+            }),
+        rejected.iter().map(String::as_str),
+    );
 
     // Second pass: the shared rule, once the walk can answer "is the named
     // module enrolled elsewhere?".
     let directories = read
         .into_iter()
         .map(
-            |(directory, descriptor_path, outcome, unknown_entry_keys)| {
+            |(directory, descriptor_path, outcome, unknown_entry_keys, coverage_warnings)| {
                 let finding = match outcome {
                     Read::Settled(finding) => finding,
                     Read::Misplaced(claimed_module_id) => {
@@ -500,6 +550,7 @@ pub fn preflight_with_config_home(
                     missing_portable_sources,
                     table_exclusions,
                     unknown_entry_keys,
+                    coverage_warnings,
                 })
             },
         )
@@ -738,9 +789,14 @@ impl Preflight {
                             }
                             None => "",
                         };
+                        let filled = if entry.filled_by_people {
+                            " filled_by_people"
+                        } else {
+                            ""
+                        };
                         let _ = writeln!(
                             out,
-                            "  {:<34} {:<12} {:<22} {}{}",
+                            "  {:<34} {:<12} {:<22} {}{}{filled}",
                             entry.entry_id,
                             format!("{:?}", entry.mechanism),
                             format!("{:?}", entry.writer_interaction),
@@ -755,6 +811,32 @@ impl Preflight {
                             write_table_exclusion(&mut out, check);
                         }
                     }
+                    for path in plan.settings_exclusions.paths() {
+                        let _ = writeln!(
+                            out,
+                            "  {:<34} {:<12} left out of the settings backup, as its module asks",
+                            path.display(),
+                            "-",
+                        );
+                    }
+                    for path in plan.settings_exclusions.unread() {
+                        let _ = writeln!(
+                            out,
+                            "  {:<34} {:<12} not read for the settings backup, because the list \
+                             of its module can't be used",
+                            path.display(),
+                            "-",
+                        );
+                    }
+                    for (entry_id, path) in foreign_settings_paths(plan) {
+                        let _ = writeln!(
+                            out,
+                            "  WARNING {entry_id}: {} is backed up with the settings; a module can \
+                             only leave out what is in cortexkit/{}",
+                            path.display(),
+                            plan.module_id
+                        );
+                    }
                     for (entry_id, key) in &directory.unknown_entry_keys {
                         let _ = writeln!(
                             out,
@@ -762,6 +844,9 @@ impl Preflight {
                              check its spelling"
                         );
                     }
+                    directory
+                        .coverage_warnings
+                        .write(&mut out, &directory.directory);
                     for (entry_id, exclusion) in &plan.excluded {
                         let reason = exclusion
                             .reason
@@ -1059,6 +1144,219 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn preflight_warns_only_about_unnamed_top_level_data() {
+        let root = tempdir();
+        let owner = root.join("owner");
+        for folder in [
+            "agents/nested",
+            "docs",
+            "logs",
+            "local",
+            "discarded",
+            "staging",
+        ] {
+            std::fs::create_dir_all(owner.join(folder)).unwrap();
+        }
+        for file in [
+            "agents/nested/also-unnamed",
+            "docs/named-by-parent",
+            "store.db",
+            "store.db-wal",
+            "store.db-shm",
+            "store.db-journal",
+            "other.db-wal",
+            "notes.txt",
+            "engram-catalog.json.bak.123",
+            "store.lease",
+            ".DS_Store",
+        ] {
+            std::fs::write(owner.join(file), b"").unwrap();
+        }
+        std::fs::write(
+            owner.join(DESCRIPTOR_FILENAME),
+            r#"{"schema_version":1,"module_id":"owner","entries":[
+                {"entry_id":"owner/tree","class":"portable","mechanism":"filetree","path":"docs"},
+                {"entry_id":"owner/store","class":"rebuild","mechanism":"whole-db","path":"store.db"},
+                {"entry_id":"owner/local","class":"device-local","path":"local"},
+                {"entry_id":"owner/skip","class":"excluded","path":"discarded","reason":"kept on this computer"},
+                {"entry_id":"owner/config","class":"excluded","root":"config-home","path":"notes.txt","reason":"kept on this computer"}
+            ]}"#,
+        )
+        .unwrap();
+        let preflight = preflight_with_config_home(&root, ScanCoverage::WholeFleet, None).unwrap();
+        let report = preflight.report();
+        assert_eq!(preflight.exit_code(), 0, "{report}");
+        assert_eq!(
+            report
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("WARNING owner:"))
+                .collect::<Vec<_>>(),
+            [
+                "WARNING owner: 'agents' isn't named by any entry, so nobody backs it up",
+                "WARNING owner: 'notes.txt' isn't named by any entry, so nobody backs it up",
+                "WARNING owner: 'other.db-wal' isn't named by any entry, so nobody backs it up",
+                "WARNING owner: 'staging' isn't named by any entry, so nobody backs it up",
+            ],
+            "{report}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preflight_warns_with_a_count_when_there_are_many_unnamed_files() {
+        let root = tempdir();
+        write_descriptor(&root, "owner", "owner");
+        for index in 0..25 {
+            std::fs::write(
+                root.join("owner").join(format!("config.json.{index:04x}")),
+                b"",
+            )
+            .unwrap();
+        }
+        let preflight = preflight(&root, ScanCoverage::WholeFleet).unwrap();
+        let report = preflight.report();
+        assert_eq!(preflight.exit_code(), 0, "{report}");
+        assert_eq!(
+            report.matches("isn't named by any entry").count(),
+            20,
+            "{report}"
+        );
+        assert!(report.contains("5 other names"), "{report}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preflight_warns_about_the_rest_of_a_partly_named_folder() {
+        let root = tempdir();
+        let owner = root.join("owner");
+        for folder in ["agents/nested", "named/nested"] {
+            std::fs::create_dir_all(owner.join(folder)).unwrap();
+        }
+        for path in [
+            "agents/nested/settings",
+            "agents/nested/other",
+            "named/nested/all",
+        ] {
+            std::fs::write(owner.join(path), b"").unwrap();
+        }
+        let descriptor = owner.join(DESCRIPTOR_FILENAME);
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"owner","entries":[
+                {"entry_id":"owner/settings","class":"device-local","path":"agents/nested/settings"},
+                {"entry_id":"owner/all","class":"rebuild","path":"named/nested/all"}
+            ]}"#,
+        )
+        .unwrap();
+        let preflight_report = || {
+            let checked = preflight(&root, ScanCoverage::WholeFleet).unwrap();
+            assert_eq!(checked.exit_code(), 0);
+            checked.report()
+        };
+        let report = preflight_report();
+        assert!(report.contains(
+            "WARNING owner: only parts of 'agents' are named by an entry; the rest isn't backed up"
+        ), "{report}");
+        assert!(!report.contains("'named'"), "{report}");
+
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"owner","entries":[
+                {"entry_id":"owner/local","class":"device-local","path":"."}
+            ]}"#,
+        )
+        .unwrap();
+        let report = preflight_report();
+        assert!(!report.contains("WARNING owner:"), "{report}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preflight_says_what_modules_leave_out_of_the_settings_backup() {
+        let root = tempdir();
+        for (module, entries) in [
+            // Before the module in the order of the walk.
+            (
+                "engram",
+                r#"{"entry_id":"engram/settings","class":"portable","mechanism":"filetree","root":"config-home","path":"cortexkit"}"#,
+            ),
+            (
+                "example",
+                r#"{"entry_id":"example/local","class":"excluded","root":"config-home","path":"cortexkit/example/local","reason":"belongs to this computer"},
+                   {"entry_id":"example/other","class":"excluded","root":"config-home","path":"cortexkit/notes","reason":"of another module"}"#,
+            ),
+        ] {
+            let dir = root.join(module);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(DESCRIPTOR_FILENAME),
+                format!(r#"{{"schema_version":1,"module_id":"{module}","entries":[{entries}]}}"#),
+            )
+            .unwrap();
+        }
+        let config = root.join("config");
+        let preflight =
+            preflight_with_config_home(&root, ScanCoverage::WholeFleet, Some(&config)).unwrap();
+        let report = preflight.report();
+        let line = |text: &str| report.lines().find(|line| line.contains(text));
+        let left_out = line("left out of the settings backup").expect("the omission is named");
+        let own = Path::new("cortexkit/example/local").display().to_string();
+        assert!(left_out.contains(&own), "{report}");
+        assert!(
+            line("WARNING example/other").is_some_and(|line| line.contains("cortexkit/example")),
+            "{report}"
+        );
+        assert_eq!(report.matches("settings backup, as").count(), 1, "{report}");
+        assert_eq!(preflight.exit_code(), 0, "a warning is no failure");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_claimed_module_has_the_name_of_one_folder() {
+        for id in ["", ".", "..", "a/b", "/", "a\\b", "C:"] {
+            assert_eq!(claimed_module(id), None, "{id:?}");
+        }
+        assert_eq!(claimed_module("example-2.old"), Some("example-2.old"));
+    }
+
+    /// Capture doesn't read the settings folder of such a module, so the report has
+    /// to say so.
+    #[test]
+    fn preflight_names_the_settings_of_a_module_whose_list_is_in_a_renamed_folder() {
+        let root = tempdir();
+        write_descriptor(&root, "example-old", "example");
+        write_descriptor(&root, "notes", "notes");
+        write_descriptor(&root, "notes-copy", "notes");
+        std::fs::create_dir_all(root.join("engram")).unwrap();
+        std::fs::write(
+            root.join("engram").join(DESCRIPTOR_FILENAME),
+            r#"{"schema_version":1,"module_id":"engram","entries":[
+                {"entry_id":"engram/settings","class":"portable","mechanism":"filetree","root":"config-home","path":"cortexkit"}
+            ]}"#,
+        )
+        .unwrap();
+        let config = root.join("config");
+        let preflight =
+            preflight_with_config_home(&root, ScanCoverage::WholeFleet, Some(&config)).unwrap();
+        let unread = preflight
+            .directories
+            .iter()
+            .find_map(|found| match &found.finding {
+                Finding::Enrolled(plan) if plan.module_id == "engram" => {
+                    Some(plan.settings_exclusions.unread().to_vec())
+                }
+                _ => None,
+            });
+        assert_eq!(
+            unread.unwrap(),
+            ["example-old", "example"].map(|module| Path::new("cortexkit").join(module)),
+            "the copy of an enrolled module changes nothing"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn preflight_follows_module_directory_symlinks_skips_dangling_and_names_unreadable_links() {
@@ -1146,6 +1444,39 @@ mod tests {
         assert!(report.contains("missing portable entries  : 1"), "{report}");
         assert!(report.contains("ENTRY NOT CAPTURED"), "{report}");
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preflight_knows_folders_that_people_fill() {
+        let root = tempdir();
+        let module_dir = root.join("owner");
+        std::fs::create_dir_all(module_dir.join("files")).unwrap();
+        let report = |mechanism: &str, path: &str| {
+            std::fs::write(
+                module_dir.join(DESCRIPTOR_FILENAME),
+                format!(
+                    r#"{{"schema_version":1,"module_id":"owner","entries":[
+                        {{"entry_id":"owner/files","class":"portable","mechanism":"{mechanism}","path":"{path}","filled_by_people":true}}
+                    ]}}"#
+                ),
+            )
+            .unwrap();
+            let preflight = preflight(&root, ScanCoverage::WholeFleet).unwrap();
+            (preflight.exit_code(), preflight.report())
+        };
+        let (code, text) = report("filetree", "files");
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("capturable filled_by_people"), "{text}");
+        assert!(!text.contains("WARNING"), "{text}");
+        std::fs::write(module_dir.join("a.db"), b"").unwrap();
+        let (code, text) = report("whole-db", "a.db");
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("REJECTED owner: InvalidFilledByPeople")
+                && text.contains("only valid on portable filetree entries"),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

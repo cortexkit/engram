@@ -151,6 +151,7 @@ impl EngramState {
             .filter(|_| !receipts.is_empty())
             .map(|reservation| (reservation.bytes, receipts.len() as u64));
         let cursor = store.journal_cursor().map_err(store_error)?;
+        super::newest_backup::remember(store, kf, ks, generation, uploads);
         if let Some(((bytes, objects), journal)) = uploads.zip(journal) {
             store
                 .complete_publication_with_page_db_deaths(
@@ -457,10 +458,6 @@ pub(crate) enum PublishRecoveryAction {
         code: String,
         detail: String,
     },
-}
-
-pub(crate) fn stale_dedup_retry_available(params: &serde_json::Value) -> bool {
-    params["staleDedupRetry"].as_bool() != Some(true)
 }
 
 pub(crate) fn next_stale_dedup_self_heal(

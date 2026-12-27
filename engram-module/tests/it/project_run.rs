@@ -147,6 +147,7 @@ fn project_run_publishes_one_complete_generation_and_replays_its_key() {
         }
         assert!(std::process::Command::new("git").env_clear().args(["init", "--quiet"]).arg(&unlisted).status().unwrap().success());
         fs::write(one.join(".engram"), "note\nobsolete\n").unwrap();
+        fs::write(one.join("private"), "never opted in").unwrap();
         fs::write(other.join(".engram"), "note\n").unwrap();
         fs::write(one.join("obsolete"), "remove from listing after first backup").unwrap();
         let projects = json!({"projects": [
@@ -191,9 +192,9 @@ fn project_run_publishes_one_complete_generation_and_replays_its_key() {
             "workerUrl": worker.base_url(), "accountJwt": client.account_jwt(),
         })).await;
         assert_eq!(prior["published"], true, "{prior}");
-        // one's two listed files, other's listed note and the module entry. The
-        // nightly backup leaves out `two`, a plain folder without a list.
-        assert_eq!(prior["entries"], 4, "{prior}");
+        // Both plain folders that opt in include their list. The nightly
+        // backup still leaves out `two`, a plain folder without a list.
+        assert_eq!(prior["entries"], 6, "{prior}");
 
         fs::write(one.join(".engram"), "note\n").unwrap();
         fs::write(one.join("note"), b"changed first").unwrap();
@@ -207,7 +208,7 @@ fn project_run_publishes_one_complete_generation_and_replays_its_key() {
         let reply = project_test_rpc(&mut stream, route, 12, "backup.project_run", params.clone()).await;
         assert_eq!(operator_events(), before, "project capture must not prompt for confirmation");
         assert_eq!(reply["generation"], prior["generation"].as_u64().unwrap() + 1);
-        assert_eq!(reply["folders"][0], json!({"path": one, "files": 1, "bytes": 13, "skipped": []}));
+        assert_eq!(reply["folders"][0], json!({"path": one, "files": 2, "bytes": 18, "skipped": []}));
         assert_eq!(reply["folders"].as_array().unwrap().len(), 2);
         assert_eq!(reply["folders"][1]["files"], 1);
         assert_eq!(reply["folders"][1]["bytes"], 14);
@@ -228,6 +229,26 @@ fn project_run_publishes_one_complete_generation_and_replays_its_key() {
         assert_eq!(fs::read(unrelated).unwrap(), b"initial");
         assert_eq!(fs::read(restore_dir("example/tree").join("note")).unwrap(), b"initial module");
         assert!(!restore_dir(&format!("repo/{}/file/6f62736f6c657465", path_hex(&one))).exists());
+        assert!(!restore_dir(&format!("repo/{}/file/70726976617465", path_hex(&one))).exists());
+        let list_id = format!("repo/{}/file/2e656e6772616d", path_hex(&one));
+        assert_eq!(fs::read(restore_dir(&list_id)).unwrap(), b"note\n");
+        let original = json!({"generation": reply["generation"], "entry": list_id});
+        fs::write(one.join(".engram"), "# local list\n").unwrap();
+        let refused = route_request(&mut stream, route, 20, json!({"method": "restore.run", "params": original})).await;
+        assert_eq!(refused.header.ty, FrameType::Error);
+        let error: Value = serde_json::from_slice(&refused.body).unwrap();
+        assert_eq!(error["code"], "would_overwrite", "{error}");
+        assert_eq!(fs::read(one.join(".engram")).unwrap(), b"# local list\n");
+        fs::remove_file(one.join(".engram")).unwrap();
+        project_test_rpc(&mut stream, route, 21, "restore.run", original.clone()).await;
+        assert_eq!(fs::read(one.join(".engram")).unwrap(), b"note\n");
+        fs::remove_file(one.join(".engram")).unwrap();
+        fs::create_dir(one.join(".git")).unwrap();
+        let refused = route_request(&mut stream, route, 22, json!({"method": "restore.run", "params": original})).await;
+        assert_eq!(refused.header.ty, FrameType::Error);
+        let error: Value = serde_json::from_slice(&refused.body).unwrap();
+        assert_eq!(error["code"], "repo_target_refused", "{error}");
+        assert!(!one.join(".engram").exists());
 
         let enumerations = entorhinal.calls().len();
         let replay = project_test_rpc(&mut stream, route, 15, "backup.project_run", params).await;

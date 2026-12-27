@@ -369,7 +369,7 @@ fn same_id_rejects_different_file_and_repairs_identical_file_without_resetting_s
 }
 
 #[test]
-fn expiry_only_removes_open_parts_idle_for_a_day() {
+fn expiry_only_removes_open_parts_after_two_idle_looks_a_day_apart() {
     let (dir, state) = fixture();
     let store = state.store.as_ref().unwrap();
     let finished = archive_bytes(ARCHIVE, 54);
@@ -398,6 +398,13 @@ fn expiry_only_removes_open_parts_idle_for_a_day() {
     expire_at(&state, store, &dir.0, IDLE_SECONDS - 1).unwrap();
     assert!(part(&dir.0, id(&idle)).exists());
     expire_at(&state, store, &dir.0, IDLE_SECONDS).unwrap();
+    assert!(
+        part(&dir.0, id(&idle)).exists(),
+        "the first look cannot delete it"
+    );
+    expire_at(&state, store, &dir.0, 2 * IDLE_SECONDS - 1).unwrap();
+    assert!(part(&dir.0, id(&idle)).exists());
+    expire_at(&state, store, &dir.0, 2 * IDLE_SECONDS).unwrap();
     assert!(!part(&dir.0, id(&idle)).exists());
     assert_eq!(
         status(&state, &status_params(&idle)).unwrap_err().0,

@@ -3,7 +3,7 @@ use std::time::Duration;
 use reqwest::blocking::{Client, ClientBuilder};
 
 use super::{AttemptError, CloudError, CloudTarget, CLOUD_REQUEST_TIMEOUT_MS};
-use crate::https::ProxyFault;
+use crate::https::LocalFault;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -17,8 +17,9 @@ pub(super) fn client_builder() -> ClientBuilder {
 /// attempt. A connection loss is different: the server may have received
 /// the request, so let the caller use its retry or readback policy.
 ///
-/// A fault of this computer's proxy is a connection loss too, although the server
-/// can't have received anything: the network may be another one soon.
+/// A fault of this computer's proxy or clock is a connection loss too, although the
+/// server can't have received anything: the network may be another one soon, and
+/// somebody may set the clock.
 pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
     let mut chain = error.to_string();
     let mut source = std::error::Error::source(&error);
@@ -28,7 +29,7 @@ pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
         source = cause.source();
     }
     // First, because the certificate of an `https://` proxy isn't the server's.
-    if let Some(fault) = ProxyFault::of(&error) {
+    if let Some(fault) = LocalFault::of(&error) {
         fault.log(error.url());
         AttemptError::Transport(fault.mark(&chain))
     } else if chain.contains("invalid peer certificate")

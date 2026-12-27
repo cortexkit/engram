@@ -86,6 +86,9 @@ pub(crate) struct StagingSource {
     pub(crate) keystore: Arc<keystore::Keystore>,
     pub(crate) missing_cloud_objects: Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>>,
     pub(crate) job_reads: Option<Arc<super::job_plan::JobReads>>,
+    /// Set once the run knows which files it reads, if it needs some objects
+    /// more than once.
+    pub(crate) repeated: Option<Arc<super::repeated_reads::RepeatedReads>>,
 }
 
 /// The staging root and, listed once on first use, the generation
@@ -324,7 +327,7 @@ impl StagingSource {
         }
     }
 
-    fn find_staged(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, ObjectReadError> {
+    fn ensure_pinned(&self, object_id: &[u8; 16]) -> Result<(), ObjectReadError> {
         if let Some(pin) = &self.restore_pin {
             // The pin is held cloud-side, so a failed renewal is a cloud read
             // failure even when the object itself is staged locally.
@@ -334,6 +337,11 @@ impl StagingSource {
                 detail: format!("restore pin renewal failed: {error:?}"),
             })?;
         }
+        Ok(())
+    }
+
+    fn find_staged(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, ObjectReadError> {
+        self.ensure_pinned(object_id)?;
         self.staging_root
             .read_optional(Some(&self.staging_dir), &hex16(object_id))
             .map_err(|detail| ObjectReadError {
@@ -448,6 +456,19 @@ pub(crate) fn parse_restore_paths(
         .map(Some)
 }
 
+/// The entry that a restore is limited to.
+pub(crate) fn requested_entry(
+    params: &serde_json::Value,
+) -> Result<Option<&str>, (String, String)> {
+    match params.get("entry") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(entry) => entry.as_str().map(Some).ok_or((
+            "invalid_request".to_string(),
+            "entry must be a string".to_string(),
+        )),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn select_restore_entries(
     entries: Vec<engram_core::commit::Entry>,
@@ -478,11 +499,22 @@ pub(crate) fn echo_restore_paths(
 
 impl engram_core::restore::ChunkSource for StagingSource {
     fn fetch(&self, object: &ObjRef, object_type: ObjectType) -> Result<Vec<u8>, RestoreError> {
-        if let Some(reads) = &self.job_reads {
-            return reads.fetch(self, object, object_type);
-        }
-        let wire = self.find(&object.object_id);
-        self.open_fetched(object, object_type, wire)
+        let read = || {
+            if let Some(reads) = &self.job_reads {
+                return reads.fetch(self, object, object_type);
+            }
+            let wire = self.find(&object.object_id);
+            self.open_fetched(object, object_type, wire)
+        };
+        let Some(repeated) = &self.repeated else {
+            return read();
+        };
+        let may_reuse = || {
+            self.job_boundary(&object.object_id)
+                .and_then(|()| self.ensure_pinned(&object.object_id))
+                .map_err(RestoreError::ObjectReadUnavailable)
+        };
+        repeated.fetch(object, object_type, may_reuse, read)
     }
 
     fn read_ahead_width(&self) -> usize {
@@ -622,6 +654,13 @@ pub(crate) struct RestoreOrigin {
 }
 
 impl RestoreOrigin {
+    pub(super) fn restored_module(self, entry_id: &str) -> Option<&str> {
+        // The signer of an unresolved origin isn't proven.
+        self.this_machine?;
+        let (module, _) = entry_id.split_once('/')?;
+        (module != "repo").then_some(module)
+    }
+
     pub(crate) fn json(self) -> serde_json::Value {
         json!({
             "author": hex16(&self.author),
@@ -681,29 +720,47 @@ pub(crate) fn restore_origin(
     }
 }
 
-/// Remember for each restored module whose backup its data comes from. Runs
-/// before the first file is in place: a module may open its data as soon as it
-/// is there, also if this process stops before the restore has finished. A note
-/// about a restore that then fails changes nothing, because the module asks
-/// only about conversations that it finds in its data.
-pub(crate) fn record_restored_author(
-    store: &engram_store::EngramStore,
-    origin: RestoreOrigin,
-    entries: &[engram_core::commit::Entry],
-) -> Result<(), (String, String)> {
-    // The signer of an unresolved origin isn't proven.
-    if origin.this_machine.is_none() {
-        return Ok(());
+/// Which modules' data a restore brings back, and whose backup it comes from.
+pub(crate) struct RestoredData {
+    author: [u8; 16],
+    modules: std::collections::BTreeSet<String>,
+}
+
+impl RestoredData {
+    pub(crate) fn of(origin: RestoreOrigin, entries: &[engram_core::commit::Entry]) -> Self {
+        let modules = entries
+            .iter()
+            .filter_map(|entry| origin.restored_module(&entry.entry_id))
+            .map(str::to_owned)
+            .collect();
+        Self {
+            author: origin.author,
+            modules,
+        }
     }
-    let modules: std::collections::BTreeSet<_> = entries
-        .iter()
-        .filter_map(|entry| entry.entry_id.split_once('/'))
-        .map(|(module, _)| module)
-        .filter(|module| *module != "repo")
-        .collect();
-    store
-        .record_restored_author(modules, origin.author)
-        .map_err(|error| ("restore_journal_failed".into(), error.to_string()))
+
+    /// Remember it, so that the module may go on with the conversations of the
+    /// computer that made the backup. Only a restore that succeeded may do that: after
+    /// any other one the module has none of that computer's data.
+    ///
+    /// Where the data went doesn't matter. The data of a module is always
+    /// restored into a folder first and put in place later.
+    pub(crate) fn remember(
+        &self,
+        store: &engram_store::EngramStore,
+    ) -> Result<(), (String, String)> {
+        store
+            .record_restored_author(self.modules.iter().map(String::as_str), self.author)
+            .map_err(|error| {
+                (
+                    "restore_journal_failed".into(),
+                    format!(
+                        "the data was restored, but Engram couldn't save which computer's backup \
+                         it comes from: {error}"
+                    ),
+                )
+            })
+    }
 }
 
 pub(crate) fn restore_origin_warnings(origin: RestoreOrigin) -> Vec<serde_json::Value> {

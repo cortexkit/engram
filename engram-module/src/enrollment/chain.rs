@@ -255,6 +255,29 @@ pub(crate) fn sync_chain_settling_with_cause(
     ks: &keystore::Keystore,
     kf: &keystore::KeystoreFile,
 ) -> Result<[u8; 32], CloudFailure> {
+    sync_chain_from(target, ks, kf, &[])
+}
+
+/// Whether `head` is the hash of a record in `chain`.
+pub(crate) fn names_head(chain: &[engram_core::control::ControlRecord], head: &[u8; 32]) -> bool {
+    chain
+        .iter()
+        .any(|record| engram_core::control::record_hash(record) == *head)
+}
+
+/// The head, the history and the list of computers come from separate requests,
+/// and another computer can change the account between them. The answers then
+/// disagree although the cloud told the truth, so the first disagreement starts
+/// the reading again. So does the refusal of a sign-in, which the cloud accepts
+/// only at its newest record. `seen` holds the heads that the first reading
+/// named, and is empty during that reading. The history that is read then has to
+/// contain them: one that only grew does, and a different one doesn't.
+fn sync_chain_from(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    kf: &keystore::KeystoreFile,
+    seen: &[[u8; 32]],
+) -> Result<[u8; 32], CloudFailure> {
     let synced = target
         .sync_state(ks)
         .map_err(|error| CloudFailure::sync("cloud_sync_failed", error))?;
@@ -276,9 +299,12 @@ pub(crate) fn sync_chain_settling_with_cause(
     // here, before the chain read that also yields its sequence number, would
     // leave a keystore whose head and sequence disagree whenever a later step
     // fails, and that is what the rollback check below reads as a rollback.
-    target
-        .mint_with_synced_head(ks, synced.current_head, synced_generation)
-        .map_err(|error| CloudFailure::sync("cloud_credential_failed", error))?;
+    if let Err(error) = target.mint_with_synced_head(ks, synced.current_head, synced_generation) {
+        if seen.is_empty() && error.is_stale_head_mint_refusal() {
+            return sync_chain_from(target, ks, kf, &[synced.current_head]);
+        }
+        return Err(CloudFailure::sync("cloud_credential_failed", error));
+    }
 
     let wires = target
         .get_chain(&ks.account_id, 0)
@@ -299,7 +325,17 @@ pub(crate) fn sync_chain_settling_with_cause(
         ))?;
     let roster = engram_core::control::verify_chain(&chain)
         .map_err(|error| ("chain_invalid".to_string(), format!("{error:?}")))?;
+    if !seen.iter().all(|head| names_head(&chain, head)) {
+        return Err((
+            "chain_equivocation_detected".into(),
+            "the control chain lost a head that the cloud named shortly before".into(),
+        )
+            .into());
+    }
     if roster.head != synced.current_head {
+        if seen.is_empty() && names_head(&chain, &synced.current_head) {
+            return sync_chain_from(target, ks, kf, &[synced.current_head, roster.head]);
+        }
         return Err((
             "chain_equivocation_detected".into(),
             "paged chain head disagrees with the sealed sync response".into(),
@@ -330,6 +366,9 @@ pub(crate) fn sync_chain_settling_with_cause(
             "roster_invalid".into(),
             "v2 /roster omitted or malformed its generation".into(),
         ))?;
+    if roster_head != synced.current_head && seen.is_empty() {
+        return sync_chain_from(target, ks, kf, &[synced.current_head, roster_head]);
+    }
     if roster_head != synced.current_head || roster_generation != synced.account_generation {
         return Err((
             "roster_equivocation_detected".into(),

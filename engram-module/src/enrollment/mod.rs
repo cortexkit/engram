@@ -8,6 +8,7 @@ pub(crate) mod key_change;
 pub(crate) mod key_refresh;
 pub(crate) mod lifecycle;
 pub(crate) mod membership;
+mod old_entry;
 pub(crate) mod recovery_move;
 pub(crate) mod recovery_renewal;
 pub(crate) mod recovery_seal;
@@ -536,6 +537,19 @@ impl EngramState {
                 "an enrollment request is already active for another account".into(),
             ));
         }
+        if joining != Joining::Own {
+            // Before anybody is asked to let this computer in: at the end its new
+            // keys need the place of those that the vault still holds. An entry
+            // beside a shared one has the same backup keys. For a computer that
+            // fell out, only the answer says whether they are the same.
+            let fell_out = kf.reporting_enrollment(false).map_err(ceremony_failure)?;
+            let checked = if fell_out.is_some() {
+                kf.check_keys_are_readable()
+            } else {
+                kf.check_can_keep_keys()
+            };
+            checked.map_err(ceremony_failure)?;
+        }
         let mut device_seed = zeroize::Zeroizing::new([0u8; 32]);
         let mut ephemeral_secret = zeroize::Zeroizing::new([0u8; 32]);
         getrandom::getrandom(&mut *device_seed)
@@ -1001,20 +1015,22 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.enroll_complete_for(params, Joining::Operator)
+        self.enroll_complete_for(params, Joining::Operator, None)
     }
 
     pub(crate) fn enroll_join_complete(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.enroll_complete_for(params, Joining::App)
+        self.enroll_complete_for(params, Joining::App, None)
     }
 
+    /// `run` is the guard that keeps other runs out, if the caller holds it.
     fn enroll_complete_for(
         &self,
         params: &serde_json::Value,
         joining: Joining,
+        run: Option<RunGuard>,
     ) -> Result<serde_json::Value, (String, String)> {
         let guard = ceremony_lock();
         let already_enrolled = || {
@@ -1163,7 +1179,7 @@ impl EngramState {
                 "the transferred control chain does not contain this device".into(),
             ))?;
         if let Some(old) = &replaced {
-            old.check_answer(&transferred_chain, &transferred_roster)?;
+            old.check_answer(kf, &transferred_chain, &transferred_roster)?;
         }
         engram_core::roots::RootSet::decode(&transfer.last_data_root).map_err(|e| {
             (
@@ -1239,48 +1255,72 @@ impl EngramState {
             "cloud_required".into(),
             "enrollment completion requires the cloud control plane".into(),
         ))?;
-        let synced = target.sync_state(&ks).map_err(cloud_route_error)?;
-        if synced.chain_tail.last().map(Vec::as_slice) != Some(synced.current_head.as_slice()) {
-            return Err((
-                "chain_invalid".into(),
-                "sealed sync reply did not end at its declared control head".into(),
-            ));
-        }
-        let synced_generation = u32::try_from(synced.account_generation).map_err(|_| {
-            (
-                "cloud_sync_failed".into(),
-                "sealed sync account generation exceeds the client range".into(),
-            )
-        })?;
-        target
-            .mint_with_synced_head(&ks, synced.current_head, synced_generation)
-            .map_err(cloud_route_error)?;
-        let cloud_wires = target
-            .get_chain(&pending.account_id, 0)
-            .map_err(cloud_route_error)?;
-        let cloud_chain = decode_verified_chain(&cloud_wires)?;
-        if cloud_chain.len() < transferred_chain.len()
-            || transferred_chain
-                .iter()
-                .zip(cloud_chain.iter())
-                .any(|(left, right)| {
-                    engram_core::control::record_to_bytes(left)
-                        != engram_core::control::record_to_bytes(right)
-                })
-        {
-            return Err((
-                "chain_fork".into(),
-                "approval chain is not a prefix of the cloud-served control chain".into(),
-            ));
-        }
-        let cloud_roster = engram_core::control::verify_chain(&cloud_chain)
-            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
-        if cloud_roster.head != synced.current_head {
-            return Err((
-                "chain_equivocation_detected".into(),
-                "paged chain head disagrees with the sealed sync response".into(),
-            ));
-        }
+        let mut seen: Option<[u8; 32]> = None;
+        let (synced_generation, cloud_chain, cloud_roster) = loop {
+            let synced = target.sync_state(&ks).map_err(cloud_route_error)?;
+            if synced.chain_tail.last().map(Vec::as_slice) != Some(synced.current_head.as_slice()) {
+                return Err((
+                    "chain_invalid".into(),
+                    "sealed sync reply did not end at its declared control head".into(),
+                ));
+            }
+            let synced_generation = u32::try_from(synced.account_generation).map_err(|_| {
+                (
+                    "cloud_sync_failed".into(),
+                    "sealed sync account generation exceeds the client range".into(),
+                )
+            })?;
+            if let Err(error) =
+                target.mint_with_synced_head(&ks, synced.current_head, synced_generation)
+            {
+                // The cloud accepts a sign-in only at its newest record, so
+                // another computer may have added one since the reading above.
+                if seen.is_none() && error.is_stale_head_mint_refusal() {
+                    seen = Some(synced.current_head);
+                    continue;
+                }
+                return Err(cloud_route_error(error));
+            }
+            let cloud_wires = target
+                .get_chain(&pending.account_id, 0)
+                .map_err(cloud_route_error)?;
+            let cloud_chain = decode_verified_chain(&cloud_wires)?;
+            if cloud_chain.len() < transferred_chain.len()
+                || transferred_chain
+                    .iter()
+                    .zip(cloud_chain.iter())
+                    .any(|(left, right)| {
+                        engram_core::control::record_to_bytes(left)
+                            != engram_core::control::record_to_bytes(right)
+                    })
+            {
+                return Err((
+                    "chain_fork".into(),
+                    "approval chain is not a prefix of the cloud-served control chain".into(),
+                ));
+            }
+            let cloud_roster = engram_core::control::verify_chain(&cloud_chain)
+                .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+            if seen.is_some_and(|head| !names_head(&cloud_chain, &head)) {
+                return Err((
+                    "chain_equivocation_detected".into(),
+                    "the control chain lost a head that the cloud named shortly before".into(),
+                ));
+            }
+            if cloud_roster.head != synced.current_head {
+                // Another computer can change the account between the two reads.
+                // Its history then only grew, and a second reading agrees.
+                if seen.is_none() && names_head(&cloud_chain, &synced.current_head) {
+                    seen = Some(cloud_roster.head);
+                    continue;
+                }
+                return Err((
+                    "chain_equivocation_detected".into(),
+                    "paged chain head disagrees with the sealed sync response".into(),
+                ));
+            }
+            break (synced_generation, cloud_chain, cloud_roster);
+        };
         if cloud_roster.account_id != pending.account_id
             || cloud_roster.keyset_id != transfer.keyset_id
         {
@@ -1321,14 +1361,14 @@ impl EngramState {
         lifecycle::retire_superseded_recovery_for_join(store, &cloud_chain, &cloud_roster)?;
         if let Some(old) = &replaced {
             // The cloud's history may have grown since the answer was sealed.
-            old.check_answer(&cloud_chain, &cloud_roster)?;
+            old.check_answer(kf, &cloud_chain, &cloud_roster)?;
             if let Some(key) = old.leftover(&cloud_roster) {
                 ks.note_old_entry(key);
             }
             if old.is_shared() {
                 ks.note_shared_identity();
             }
-            self.replace_enrollment(&guard, &mut ceremonies, &ks)?;
+            self.replace_enrollment(&guard, &mut ceremonies, &ks, run)?;
             // Not among the steps that survive a crash: like after a recovery,
             // the set fills again by itself.
             store

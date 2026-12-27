@@ -73,6 +73,70 @@ fn device_names_survive_roster_updates_and_are_removed_by_revocation_and_purge()
     assert!(rows.device_names().unwrap().is_empty());
 }
 
+/// A person can still restore or delete the backups of a removed computer, so
+/// its name has to stay as long as one is there, and no longer.
+#[test]
+fn the_name_of_a_removed_computer_stays_until_its_last_backup_is_gone() {
+    use engram_core::device_name::DeviceNameRecord;
+
+    let mut rows = SqlRows::new(CountingSql::new(
+        Arc::new(super::sqlite::Sqlite::new()),
+        RequestCounters::new(Arc::new(InstanceGauge::new("removed-name".into()))),
+    ));
+    rows.prepare_publish_schema().unwrap();
+    let run = |rows: &SqlRows<super::sqlite::Sqlite>, sql: &str| {
+        rows.counting().exec_direct(sql, &[]).unwrap();
+    };
+    run(
+        &rows,
+        "CREATE TABLE v3_generations(device BLOB NOT NULL, rank INTEGER NOT NULL, PRIMARY KEY(device,rank)) WITHOUT ROWID",
+    );
+    let roster = |devices| Effect::UpdateRoster(RosterState { devices });
+    let named = |rows: &SqlRows<super::sqlite::Sqlite>| {
+        let names = rows.device_names().unwrap();
+        names.iter().map(|name| name.device[0]).collect::<Vec<_>>()
+    };
+    let [here, laptop, empty, other] = [1, 2, 3, 4].map(|id| [id; 16]);
+    rows.apply(&[roster(vec![here, laptop, empty, other])])
+        .unwrap();
+    // None of these steps may need the table that the first name creates.
+    rows.forget_device_name(laptop).unwrap();
+    rows.remove_unused_device_names().unwrap();
+    for device in [here, laptop, empty, other] {
+        let sealed = vec![device[0]; 64];
+        let record = DeviceNameRecord {
+            device,
+            epoch: 0,
+            sealed,
+        };
+        rows.put_device_name(&record, 123).unwrap();
+    }
+    run(
+        &rows,
+        "INSERT INTO v3_generations VALUES(zeroblob(16),1),(x'02020202020202020202020202020202',7),(x'02020202020202020202020202020202',8),(x'04040404040404040404040404040404',1)",
+    );
+
+    rows.apply(&[roster(vec![here])]).unwrap();
+    assert_eq!(named(&rows), [1, 2, 4], "only one had no backup");
+    let kept = rows.device_names().unwrap().remove(1);
+    assert_eq!((kept.epoch, kept.sealed), (0, vec![2; 64]));
+
+    run(&rows, "DELETE FROM v3_generations WHERE rank=7");
+    for device in [here, laptop] {
+        rows.forget_device_name(device).unwrap();
+    }
+    assert_eq!(named(&rows), [1, 2, 4], "one backup is left");
+    run(&rows, "DELETE FROM v3_generations WHERE rank=8");
+    for device in [here, laptop] {
+        rows.forget_device_name(device).unwrap();
+    }
+    assert_eq!(named(&rows), [1, 4], "a listed computer keeps its name");
+
+    run(&rows, "DELETE FROM v3_generations");
+    rows.remove_unused_device_names().unwrap();
+    assert_eq!(named(&rows), [1]);
+}
+
 fn mock_with_rows(rows: Vec<Vec<u8>>) -> MockSqlBackend {
     MockSqlBackend {
         rows: std::sync::Mutex::new(rows),

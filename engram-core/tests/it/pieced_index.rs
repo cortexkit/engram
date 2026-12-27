@@ -1403,6 +1403,52 @@ fn loader_subset_fetches_only_named_pieces() {
     assert!(!called);
 }
 
+/// The newest time of an entry is the backup's. All entries of a backup made by
+/// an older program have the same one, so none of them reads as older.
+#[test]
+fn both_root_formats_name_the_entries_that_are_older_than_the_backup() {
+    let mut entries = vec![
+        entry("a/one", vec![file_item("x", "one", 1)]),
+        entry("b/two", vec![file_item("x", "two", 1)]),
+        entry("c/three", vec![file_item("x", "three", 1)]),
+    ];
+    let made = entries[0].capture_stamp;
+    for (older, expected) in [
+        (vec![], BTreeMap::new()),
+        (
+            vec![(1, 5_000_000), (2, 1_999)],
+            BTreeMap::from([
+                ("b/two".to_string(), (made - 5_000_000) / 1_000),
+                ("c/three".to_string(), (made - 1_999) / 1_000),
+            ]),
+        ),
+    ] {
+        for (index, by) in older {
+            entries[index].capture_stamp -= by;
+        }
+        let verify = |commit: &SignedCommit, plaintext: &[u8]| {
+            verify_manifest_root_plaintext(
+                plaintext,
+                &expected_ref(commit),
+                None,
+                &[key().verifying_key()],
+            )
+            .unwrap()
+            .entries_read_earlier()
+        };
+        let unpieced = SignedCommit::build(header(), &entries, &key()).unwrap();
+        let plaintext = unpieced.to_manifest_plaintext(&entries).unwrap();
+        assert_eq!(verify(&unpieced, &plaintext), expected);
+
+        let packed = pack_index(&entries).unwrap();
+        let rows = fixed_rows(&packed.pieces);
+        let root = packed.into_root(rows).unwrap();
+        let pieced = SignedCommit::build_pieced(header(), &entries, &root, &key()).unwrap();
+        let plaintext = pieced.to_pieced_root_plaintext(&root).unwrap();
+        assert_eq!(verify(&pieced, &plaintext), expected);
+    }
+}
+
 #[test]
 fn loader_unpieced_roots_verify_and_load_with_no_fetches() {
     let unpieced_entries = golden_entries();
@@ -1543,7 +1589,7 @@ fn loader_surfaces_fetch_presence_and_wire_binding_in_order() {
     // Absence is missing.
     assert_eq!(
         load_entries(&authenticated, &keys, |_id| Ok(None), Selection::All,),
-        Err(ManifestResolveError::PieceMissing)
+        Err(ManifestResolveError::PieceMissing(first_piece))
     );
     // One-byte ciphertext change with the row unchanged is a wire mismatch.
     let mut tampered_wires = wires.clone();
@@ -1557,7 +1603,7 @@ fn loader_surfaces_fetch_presence_and_wire_binding_in_order() {
             |id| Ok(tampered_wires.get(&id).cloned()),
             Selection::All,
         ),
-        Err(ManifestResolveError::PieceWireMismatch)
+        Err(ManifestResolveError::PieceWireMismatch(first_piece))
     );
     // A different valid sealing of the same plaintext with the row unchanged
     // is also a wire mismatch, not an open failure.
@@ -1587,10 +1633,47 @@ fn loader_surfaces_fetch_presence_and_wire_binding_in_order() {
             |id| Ok(resealed_wires.get(&id).cloned()),
             Selection::All,
         ),
-        Err(ManifestResolveError::PieceWireMismatch)
+        Err(ManifestResolveError::PieceWireMismatch(first_piece))
     );
     let _ = pieced;
 }
+
+/// The loader names one damaged piece and stops. A check that wants the others
+/// too must not take an unreadable piece for a damaged one.
+#[test]
+fn every_damaged_piece_is_named_and_an_unreadable_one_is_not() {
+    let (_, authenticated, mut wires) = loader_fixture();
+    let AuthenticatedManifest::Pieced(pieced) = &authenticated else {
+        unreachable!();
+    };
+    let rows = &pieced.root.pieces;
+    assert!(rows.len() >= 4);
+    let (missing, changed, unreadable) = (rows[0].object_id, rows[2].object_id, rows[3].object_id);
+    wires.remove(&missing);
+    wires.get_mut(&changed).unwrap()[0] ^= 1;
+    for width in [1, 8] {
+        let mut read = Vec::new();
+        let damaged = damaged_pieces(
+            rows,
+            &loader_keys(),
+            |ids| {
+                read.extend_from_slice(ids);
+                ids.iter()
+                    .map(|id| {
+                        if *id == unreadable {
+                            return Err(ManifestResolveError::PieceFetchFailed("reset".into()));
+                        }
+                        Ok(wires.get(id).cloned())
+                    })
+                    .collect()
+            },
+            width,
+        );
+        assert_eq!(damaged, [missing, changed]);
+        assert_eq!(read.len(), rows.len(), "each piece is read once");
+    }
+}
+
 #[test]
 fn loader_surfaces_digest_and_layout_through_authenticated_path() {
     let (entries, authenticated, wires) = loader_fixture();
@@ -1652,7 +1735,9 @@ fn loader_surfaces_digest_and_layout_through_authenticated_path() {
             |id| Ok(wires.get(&id).cloned()),
             Selection::All,
         ),
-        Err(ManifestResolveError::PieceDigestMismatch)
+        Err(ManifestResolveError::PieceDigestMismatch(
+            pieced.root.pieces[0].object_id
+        ))
     );
 
     // A piece whose segments do not match the spans that name it is a layout

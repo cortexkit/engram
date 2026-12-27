@@ -314,12 +314,52 @@ async fn backup_computers_keeps_paired_restrictions_after_route_close() {
     );
 }
 
+/// The answer to a status request on channel 9, epoch 3.
+async fn ask_for_status(state: &Arc<EngramState>) -> Frame {
+    let (tx, mut rx) = mpsc::channel::<Frame>(1);
+    let body = serde_json::to_vec(&json!({"method": BACKUP_STATUS_OP, "params": {}})).unwrap();
+    let request = Frame::build(FrameType::Request, control_flags(), 9, 3, 43, body).unwrap();
+    handle_frame(request, &tx, state).await.unwrap();
+    rx.recv().await.unwrap()
+}
+
+#[tokio::test]
+async fn a_request_without_a_known_caller_is_refused() {
+    let refusal = |frame: &Frame| {
+        assert_eq!(frame.header.ty, FrameType::Error);
+        serde_json::from_slice::<ErrorBody>(&frame.body)
+            .unwrap()
+            .code
+    };
+    let state = Arc::new(EngramState::default());
+    assert_eq!(refusal(&ask_for_status(&state).await), "caller_forbidden");
+    crate::test_support::bind_operator(&state, 9, 3);
+    let answered = ask_for_status(&state).await;
+    assert_eq!(answered.header.ty, FrameType::Response);
+
+    // Channel 9 could belong to a module by now. Nobody can tell.
+    for poison_sessions in [true, false] {
+        let state = Arc::new(EngramState::default());
+        crate::test_support::bind_operator(&state, 9, 3);
+        let broken = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let _sessions = poison_sessions.then(|| broken.session_routes.lock().unwrap());
+            let _others = (!poison_sessions).then(|| broken.management_routes.lock().unwrap());
+            panic!("injected: a failure while the table is locked");
+        })
+        .join()
+        .unwrap_err();
+        assert_eq!(refusal(&ask_for_status(&state).await), "internal_error");
+    }
+}
+
 #[tokio::test]
 async fn a_panicking_management_op_still_answers_its_caller() {
     let _kdf_slot = crate::test_support::kdf();
     let (path, state, generation, _) = backup_verification_fixture();
     *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(PanickingCloud));
     let state = Arc::new(state);
+    crate::test_support::bind_operator(&state, 9, 3);
     let (tx, mut rx) = mpsc::channel::<Frame>(4);
     let request = Frame::build_with_version(
         PROTOCOL_VERSION,
@@ -388,19 +428,7 @@ fn manifest_lists_only_routine_confirmation_operations() {
 #[test]
 fn every_served_management_op_is_declared_in_the_manifest() {
     let _kdf_slot = crate::test_support::kdf();
-    let declared: std::collections::BTreeSet<String> = manifest(DEFAULT_MODULE_ID)
-        .provides
-        .iter()
-        .find_map(|role| match role {
-            ProviderRole::ManagementSurface { operations, .. } => Some(
-                operations
-                    .iter()
-                    .map(|operation| operation.name.clone())
-                    .collect(),
-            ),
-            _ => None,
-        })
-        .unwrap();
+    let declared = crate::test_support::manifest_operations();
     let served: std::collections::BTreeSet<String> =
         MANAGEMENT_OPS.iter().map(|op| op.to_string()).collect();
     assert_eq!(declared, served);

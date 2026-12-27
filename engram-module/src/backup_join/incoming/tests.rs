@@ -82,6 +82,8 @@ struct Fake {
     /// The approvals that were asked to be undone.
     undone: Mutex<Vec<String>>,
     undo_fails: AtomicUsize,
+    /// How often this computer looked whether another one is off the list by now.
+    off_list: AtomicUsize,
     keys_given: AtomicUsize,
     keys_refused: Mutex<Option<Refusal>>,
 }
@@ -103,6 +105,7 @@ impl Fake {
             approval_retry: Default::default(),
             undone: Default::default(),
             undo_fails: Default::default(),
+            off_list: Default::default(),
             keys_given: Default::default(),
             keys_refused: Default::default(),
         }
@@ -215,9 +218,8 @@ impl Modules for Fake {
             }
             "consent.answers" => {
                 let since = params["since"].as_u64().unwrap() as usize;
-                Ok(
-                    json!({"cursor": cards.settled.len(), "records": cards.settled[since.max(cards.acked)..]}),
-                )
+                let records = cards.settled.get(since.max(cards.acked)..);
+                Ok(json!({"cursor": cards.settled.len(), "records": records.unwrap_or_default()}))
             }
             "consent.ack" => {
                 cards.acked = params["cursor"].as_u64().unwrap() as usize;
@@ -302,12 +304,17 @@ impl Ceremony for Fake {
     }
 
     async fn undo(&self, blob: &str, id: &str) -> Result<(), Refusal> {
-        assert_eq!(blob, request(ACCOUNT));
+        check_request(blob, ACCOUNT).unwrap();
         self.undone.lock().unwrap().push(id.into());
         if self.undo_fails.load(SeqCst) != 0 {
             return Err(unavailable());
         }
         Ok(())
+    }
+
+    async fn listed(&self, blob: &str) -> Result<bool, Refusal> {
+        check_request(blob, ACCOUNT).unwrap();
+        Ok(self.off_list.load(SeqCst) == 0)
     }
 
     async fn hand_over_keys(&self, blob: &str) -> Result<Zeroizing<String>, Refusal> {
@@ -429,7 +436,7 @@ async fn sample(method: &str, answer: Answer) -> Value {
                 Vec::new(),
             )
             .unwrap();
-            crate::backup_app::jobs::refuse(&writer, &frame, error)
+            crate::backup_app::jobs::refuse(&writer, &frame.header, error)
                 .await
                 .unwrap();
         }
@@ -848,15 +855,36 @@ async fn backup_join_requests_that_a_person_allowed_do_not_count_for_the_limit()
     ] {
         two.phase = phase;
         save(&f.store, &two).unwrap();
-        let limit = f.store.backup_join_rate_start(PEER, NOW - HOUR_MS).unwrap();
+        let limit = f
+            .store
+            .backup_join_rate_start(PEER, NOW - HOUR_MS, NOW)
+            .unwrap();
         assert_eq!(limit, None);
     }
     for phase in [Phase::Pending, Phase::TimedOut, Phase::Withdrawn] {
         two.phase = phase;
         save(&f.store, &two).unwrap();
-        let limit = f.store.backup_join_rate_start(PEER, NOW - HOUR_MS).unwrap();
+        let limit = f
+            .store
+            .backup_join_rate_start(PEER, NOW - HOUR_MS, NOW)
+            .unwrap();
         assert_eq!(limit, Some(NOW));
     }
+}
+
+#[tokio::test]
+async fn backup_join_requests_from_a_clock_that_was_ahead_do_not_count() {
+    let f = Fixture::new();
+    f.seal("allowed").await;
+    CLOCK.set(NOW + 1000);
+    for id in ["one", "two", "three"] {
+        assert_eq!(f.file(id).await.unwrap()["state"], "waiting_for_person");
+        f.double.cards.lock().unwrap().answer("deny", None, None);
+        f.tick().await;
+        assert_eq!(f.status(id).await["state"], "declined");
+    }
+    CLOCK.set(NOW);
+    assert_eq!(f.file("four").await.unwrap()["state"], "waiting_for_person");
 }
 
 #[tokio::test]
@@ -906,6 +934,71 @@ async fn backup_join_recovers_lost_filing_replies_without_replacing_the_first_de
             }
         }
     }
+}
+
+/// A restore can put back an older state of Approvals. Its answers then have
+/// lower numbers than the last one that was read here.
+#[tokio::test]
+async fn backup_join_goes_on_after_approvals_was_restored() {
+    let f = Fixture::new();
+    f.seal("earlier").await;
+    // The other computer collects its keys, which ends that join.
+    f.status("earlier").await;
+    f.store.save_backup_join_consent_cursor(9).unwrap();
+    {
+        let mut cards = f.double.cards.lock().unwrap();
+        assert_eq!(cards.settled.len(), 1);
+        // What Approvals knew about confirmed answers is gone, too.
+        cards.acked = 0;
+    }
+
+    assert_eq!(f.file("r").await.unwrap()["state"], "waiting_for_person");
+    assert_eq!(f.double.cards.lock().unwrap().filed.len(), 2, "a new card");
+    assert_eq!(f.store.backup_join_consent_cursor().unwrap(), 1);
+    // The answer that was read a second time changed nothing.
+    let earlier = f.store.backup_join_offer("earlier").unwrap().unwrap();
+    assert!(earlier.phase == Phase::Approved);
+
+    f.double
+        .cards
+        .lock()
+        .unwrap()
+        .answer("allow", Some("verified"), None);
+    f.tick().await;
+    assert_eq!(f.status("r").await, json!({"state":"approved"}));
+    assert_eq!(f.store.backup_join_consent_cursor().unwrap(), 2);
+}
+
+/// An older state of Approvals that was put back doesn't know the open card.
+#[tokio::test]
+async fn backup_join_asks_again_when_approvals_no_longer_knows_the_card() {
+    let f = Fixture::new();
+    f.file("r").await.unwrap();
+    f.tick().await;
+    assert_eq!(f.double.cards.lock().unwrap().filed.len(), 1);
+
+    f.double.cards.lock().unwrap().live = None;
+    f.tick().await;
+    {
+        let mut cards = f.double.cards.lock().unwrap();
+        assert_eq!(cards.filed.len(), 2);
+        cards.answer("allow", Some("verified"), None);
+    }
+    f.tick().await;
+    assert_eq!(f.status("r").await, json!({"state":"approved"}));
+}
+
+#[tokio::test]
+async fn backup_join_can_be_cancelled_when_approvals_no_longer_knows_the_card() {
+    let f = Fixture::new();
+    f.file("r").await.unwrap();
+    f.double.cards.lock().unwrap().live = None;
+    assert_eq!(
+        f.send(REQUEST, json!({"request":"r", "withdraw":true}))
+            .await
+            .unwrap(),
+        json!({"state":"withdrawn"})
+    );
 }
 
 #[tokio::test]
@@ -1306,6 +1399,92 @@ async fn backup_join_gives_up_on_an_entry_after_a_week_without_holding_up_other_
     f.tick().await;
     assert_eq!(f.undone(), tries);
     assert_eq!(f.status("stuck").await["state"], "failed");
+}
+
+/// The join of the computer that signs `key_request`, up to the sealed answer.
+async fn join_of_the_asking_computer(f: &Fixture) -> [u8; 32] {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[2; 32])
+        .verifying_key()
+        .to_bytes();
+    let blob = b64url_encode(&EnrollmentRequest::new(ACCOUNT, key, [3; 32]).encode());
+    f.send(REQUEST, json!({"request": "r", "requestBlob": blob}))
+        .await
+        .unwrap();
+    f.double
+        .cards
+        .lock()
+        .unwrap()
+        .answer("allow", Some("verified"), None);
+    f.tick().await;
+    f.status("r").await;
+    f.tick().await;
+    key
+}
+
+#[tokio::test]
+async fn a_computer_whose_join_was_called_off_gets_no_keys() {
+    let f = Fixture::new();
+    let ask = || {
+        f.send(
+            REQUEST,
+            json!({"request": "k", "refreshBlob": key_request(ACCOUNT)}),
+        )
+    };
+    f.double.approval_retry.store(1, SeqCst);
+    f.double.undo_fails.store(1, SeqCst);
+    let key = join_of_the_asking_computer(&f).await;
+    let offer = || f.store.backup_join_offer("r").unwrap();
+    assert!(offer().unwrap().challenge_id.is_some());
+    let list = [([7; 32], [7; 16]), (key, [0xab; 16])];
+
+    // It ends, and the other computer is still on the list for a week and more.
+    for at in [DAY_MS, 2 * DAY_MS, DAY_MS + RETENTION_MS, 9 * RETENTION_MS] {
+        CLOCK.set(NOW + at);
+        f.tick().await;
+        f.tick().await;
+        let refused = ask().await.unwrap_err();
+        assert_eq!(refused.code, "not_in_backup", "{at}");
+        let given_up = at >= DAY_MS + RETENTION_MS;
+        let told = left_on_list(&f.store, &list);
+        assert_eq!(told.is_some(), given_up, "{at}: {told:?}");
+        assert_eq!(left_on_list(&f.store, &list[..1]), None);
+    }
+    assert_eq!(f.double.keys_given.load(SeqCst), 0);
+    let name = offer().unwrap().requester_name;
+    assert_eq!(
+        left_on_list(&f.store, &list).unwrap(),
+        format!(
+            "Computer \"{name}\" (abababab) never finished joining your backup but is still on \
+             its list, so remove it there"
+        )
+    );
+
+    // Somebody removed it.
+    f.double.off_list.store(1, SeqCst);
+    f.tick().await;
+    assert!(offer().is_none());
+    assert_eq!(left_on_list(&f.store, &list), None);
+}
+
+#[tokio::test]
+async fn a_computer_that_finished_its_join_or_was_let_in_elsewhere_gets_the_keys() {
+    let ask = || json!({"request": "k", "refreshBlob": key_request(ACCOUNT)});
+    // It read its answer.
+    let f = Fixture::new();
+    join_of_the_asking_computer(&f).await;
+    assert_eq!(f.status("r").await["approveBlob"], "sealed");
+    f.send(REQUEST, ask()).await.unwrap();
+    // The join ended here, and nothing of it is left on the list. If the
+    // account lists the computer now, another one let it in.
+    let f = Fixture::new();
+    f.double.approval_retry.store(1, SeqCst);
+    join_of_the_asking_computer(&f).await;
+    CLOCK.set(NOW + DAY_MS);
+    f.tick().await;
+    f.send(REQUEST, ask()).await.unwrap_err();
+    f.tick().await;
+    assert_eq!(f.undone(), 1);
+    f.send(REQUEST, ask()).await.unwrap();
 }
 
 #[tokio::test]

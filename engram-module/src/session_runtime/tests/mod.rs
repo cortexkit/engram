@@ -2,6 +2,7 @@ mod container_removal;
 mod door;
 pub(crate) mod fold;
 mod format;
+mod held_uploads;
 mod key_failures;
 mod later_enrollment;
 mod lifecycle_clear;

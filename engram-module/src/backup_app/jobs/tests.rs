@@ -52,6 +52,7 @@ async fn request(
         serde_json::to_vec(&json!({"method": method, "params": params})).unwrap(),
     )
     .unwrap();
+    crate::test_support::bind_operator(state, 10, 2);
     crate::handle_frame(frame, writer, state).await.unwrap();
 }
 
@@ -415,6 +416,46 @@ async fn boot_reconciles_job_states_and_replays_an_unanswered_start() {
                 .len(),
             1
         );
+    }
+}
+
+#[test]
+fn boot_recovers_restore_and_export_jobs_even_after_more_than_a_week() {
+    let (_directory, state, _) = enrolled_local_state();
+    let scope = Scope::read(&state).unwrap();
+    let then = now_ms() - 8 * 24 * 60 * 60 * 1000;
+    for (job_id, kind) in [
+        ([91; 16], BackupJobKind::Restore),
+        ([92; 16], BackupJobKind::Export),
+    ] {
+        scope
+            .store
+            .with_backup_app_write(scope.account, |tx| {
+                tx.insert_job(
+                    &BackupJob {
+                        job_id,
+                        kind,
+                        started_at_ms: then,
+                        status: Status::planning(then).encode(),
+                    },
+                    then,
+                )
+            })
+            .unwrap();
+    }
+    recover_jobs(&state).unwrap();
+    for job_id in [[91; 16], [92; 16]] {
+        let row = scope
+            .store
+            .backup_job(scope.account, job_id, now_ms())
+            .unwrap()
+            .unwrap();
+        let status = serde_json::from_slice::<Status>(&row.status)
+            .unwrap()
+            .json();
+        assert_eq!(status["startedAt"], then);
+        assert_eq!(status["phase"], "failed");
+        assert_eq!(status["refusal"]["code"], "interrupted_by_restart");
     }
 }
 

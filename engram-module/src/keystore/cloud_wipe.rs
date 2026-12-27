@@ -57,6 +57,13 @@ fn newest_wipe(chain: &[ControlRecord], device: [u8; 16]) -> Option<u64> {
     None
 }
 
+impl super::PersistedState {
+    /// The newest wipe that this computer's upload records take into account.
+    pub(crate) fn settled_cloud_wipe(&self) -> Option<u64> {
+        CloudWipeState::read(self.unknown.fields()).settled
+    }
+}
+
 impl KeystoreFile {
     /// Note a wipe that `chain`, the account's verified history, records and
     /// this computer hasn't dealt with. Returns whether one is waiting.
@@ -111,6 +118,27 @@ impl KeystoreFile {
             let next = CloudWipeState {
                 pending: before.pending.filter(|pending| *pending > wipe),
                 settled: before.settled.max(Some(wipe)),
+            };
+            if next != before {
+                next.record(&mut state.unknown);
+            }
+            Ok(next != before)
+        })
+    }
+
+    /// Let the newest settled wipe wait again, because the upload records were replaced
+    /// by ones from before it.
+    pub(crate) fn reopen_cloud_wipe(&self, account_id: [u8; 16]) -> Result<(), KeystoreError> {
+        self.update_state(|state| {
+            if state.account_id != account_id {
+                return Err(KeystoreError::Conflict(
+                    "the keystore is enrolled in another account",
+                ));
+            }
+            let before = CloudWipeState::read(state.unknown.fields());
+            let next = CloudWipeState {
+                pending: before.pending.max(before.settled),
+                ..before
             };
             if next != before {
                 next.record(&mut state.unknown);

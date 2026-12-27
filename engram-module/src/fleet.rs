@@ -65,7 +65,14 @@ pub enum ModuleCatalog {
     /// Descriptor present or expected but unreadable/rejected. The module is
     /// not captured; fleet capture carries its last good entries forward from
     /// the generation it builds on and records the rejection loudly.
-    Invalid { module_id: String, error: String },
+    Invalid {
+        module_id: String,
+        /// The module that the descriptor names, if that is another one than its
+        /// directory and there can be one with this id. Nothing says then what that
+        /// module keeps on this computer.
+        claimed_module_id: Option<String>,
+        error: String,
+    },
     /// A descriptor naming a module that is enrolled from its OWN directory:
     /// a copy of that module's directory, not a module. Capture passes over it.
     ///
@@ -147,6 +154,7 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
     let mut walked = Vec::new();
     for (link, error) in unreadable_links {
         walked.push(Walked::Classified(ModuleCatalog::Invalid {
+            claimed_module_id: None,
             module_id: link
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -176,6 +184,7 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
             Err(error) => {
                 walked.push(Walked::Classified(ModuleCatalog::Invalid {
                     module_id,
+                    claimed_module_id: None,
                     error: format!(
                         "reading descriptor metadata {}: {error}",
                         descriptor_path.display()
@@ -187,11 +196,13 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
         let outcome = match std::fs::read_to_string(&descriptor_path) {
             Err(e) => Walked::Classified(ModuleCatalog::Invalid {
                 module_id,
+                claimed_module_id: None,
                 error: format!("unreadable descriptor: {e}"),
             }),
             Ok(json) => match engram_core::catalog::plan(&json) {
                 Err(e) => Walked::Classified(ModuleCatalog::Invalid {
                     module_id,
+                    claimed_module_id: None,
                     error: format!("descriptor rejected: {e:?}"),
                 }),
                 Ok(plan) => {
@@ -284,6 +295,10 @@ fn settle_module_id_mismatches(walked: Vec<Walked>) -> Vec<ModuleCatalog> {
                     engram_core::catalog_placement::FleetPlacement::Fatal { reason } => {
                         ModuleCatalog::Invalid {
                             error: reason,
+                            claimed_module_id: engram_core::catalog_placement::claimed_module(
+                                &misplaced.claimed_module_id,
+                            )
+                            .map(str::to_owned),
                             module_id: misplaced.directory,
                         }
                     }
@@ -486,7 +501,7 @@ mod tests {
             matches!(&found[1], ModuleCatalog::Invalid { module_id, .. } if module_id == "broken")
         );
         assert!(
-            matches!(&found[2], ModuleCatalog::Invalid { module_id, error } if module_id == "evilmod" && error.contains("does not match")),
+            matches!(&found[2], ModuleCatalog::Invalid { module_id, error, .. } if module_id == "evilmod" && error.contains("does not match")),
             "mismatch must fail loud: {:?}",
             found[2]
         );
@@ -582,7 +597,7 @@ mod tests {
         let found = discovery.modules;
         assert_eq!(found.len(), 1);
         assert!(
-            matches!(&found[0], ModuleCatalog::Invalid { module_id, error }
+            matches!(&found[0], ModuleCatalog::Invalid { module_id, error, .. }
                 if module_id == "claustrum-premigration-20260919-185240"
                     && error.contains("does not match directory")
                     && error.contains("renamed module")),
@@ -590,6 +605,38 @@ mod tests {
             found[0]
         );
 
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The settings folder and the earlier backups are searched by the claimed id. An
+    /// empty one would match those of every module.
+    #[test]
+    fn only_an_id_that_can_be_a_folder_name_claims_a_module() {
+        let home = tempdir();
+        for (directory, claimed) in [("a", ""), ("b", "."), ("c", "x/y"), ("d", "example")] {
+            write_descriptor(&home, directory, claimed);
+        }
+        let claims: Vec<_> = discover(&home)
+            .modules
+            .into_iter()
+            .map(|module| match module {
+                ModuleCatalog::Invalid {
+                    module_id,
+                    claimed_module_id,
+                    ..
+                } => (module_id, claimed_module_id),
+                other => panic!("all of them are rejected: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            claims,
+            [
+                ("a".to_owned(), None),
+                ("b".to_owned(), None),
+                ("c".to_owned(), None),
+                ("d".to_owned(), Some("example".to_owned())),
+            ]
+        );
         let _ = std::fs::remove_dir_all(home);
     }
 
@@ -659,7 +706,7 @@ mod tests {
         assert!(
             discovery.modules.iter().any(|module| matches!(
                 module,
-                ModuleCatalog::Invalid { module_id, error }
+                ModuleCatalog::Invalid { module_id, error, .. }
                     if module_id == "claustrum-premigration-20260919-185240"
                         && error.contains("descriptor rejected")
             )),
@@ -731,7 +778,7 @@ mod tests {
                 ),
                 ScanPlacement::Fatal { reason } => assert!(
                     daemon.modules.iter().any(|module| matches!(module,
-                        ModuleCatalog::Invalid { module_id, error }
+                        ModuleCatalog::Invalid { module_id, error, .. }
                             if module_id == directory && error == reason)),
                     "the tool calls {directory} fleet-fatal; the daemon must too, \
                      word for word: {:?}",

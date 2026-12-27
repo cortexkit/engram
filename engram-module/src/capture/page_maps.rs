@@ -68,15 +68,23 @@ pub(crate) struct MapObjectReader<'a> {
     pub(crate) cloud_factory: &'a dyn Fn() -> Option<cloud::CloudTarget>,
     pub(crate) cloud: std::cell::OnceCell<Option<cloud::CloudTarget>>,
     pub(crate) used_cloud: std::cell::Cell<bool>,
+    /// Whether a read failed only because the cloud gave no verdict or couldn't be
+    /// asked.
+    pub(crate) outage: std::cell::Cell<bool>,
 }
 
 impl MapObjectReader<'_> {
-    pub(crate) fn wire(&self, object_id: &[u8; 16], what: &str) -> Result<Vec<u8>, String> {
+    pub(crate) fn staged(&self, object_id: &[u8; 16]) -> Option<Vec<u8>> {
+        self.staging_root
+            .read(self.preferred_dir.as_deref(), &hex16(object_id))
+    }
+
+    pub(crate) fn uploaded(&self, object_id: &[u8; 16], what: &str) -> Result<Vec<u8>, String> {
         let name = hex16(object_id);
-        if let Some(wire) = self.staging_root.read(self.preferred_dir.as_deref(), &name) {
-            return Ok(wire);
-        }
         let Some(cloud) = self.cloud.get_or_init(|| (self.cloud_factory)()) else {
+            // That says nothing about the object. A computer that uses the cloud can
+            // be without a target for a while.
+            self.outage.set(true);
             return Err(format!(
                 "{what} {name} is not in local staging and no cloud target is configured"
             ));
@@ -92,7 +100,12 @@ impl MapObjectReader<'_> {
             Ok(None) => Err(format!(
                 "{what} {name} is in neither local staging nor the cloud"
             )),
-            Err(error) => Err(format!("{what} {name}: cloud read failed: {error:?}")),
+            Err(error) => {
+                if error.is_outage() {
+                    self.outage.set(true);
+                }
+                Err(format!("{what} {name}: cloud read failed: {error:?}"))
+            }
         }
     }
 
@@ -127,24 +140,36 @@ impl MapObjectReader<'_> {
         &self,
         object: &engram_core::commit::ObjRef,
     ) -> Result<Vec<u8>, engram_core::capture_db::PageMapError> {
-        let broken = engram_core::capture_db::PageMapError::ChainBroken;
-        let wire = self.wire(&object.object_id, "map object").map_err(broken)?;
-        let plaintext = self
-            .open(
+        let open = |wire: &[u8]| {
+            let plaintext = self.open(
                 object.object_id,
                 engram_core::envelope::ObjectType::PageMap,
                 object.key_epoch,
                 object.encoding_id,
-                &wire,
-            )
-            .map_err(broken)?;
-        if *blake3::hash(&plaintext).as_bytes() != object.digest {
-            return Err(broken(format!(
-                "map object {} does not match the digest its reference names",
-                hex16(&object.object_id)
-            )));
-        }
-        Ok(plaintext)
+                wire,
+            )?;
+            if *blake3::hash(&plaintext).as_bytes() != object.digest {
+                return Err(format!(
+                    "map object {} does not match the digest its reference names",
+                    hex16(&object.object_id)
+                ));
+            }
+            Ok(plaintext)
+        };
+        // A damaged copy here says nothing about the one in the cloud.
+        let damaged = match self.staged(&object.object_id).map(|wire| open(&wire)) {
+            Some(Ok(plaintext)) => return Ok(plaintext),
+            Some(Err(problem)) => Some(problem),
+            None => None,
+        };
+        self.uploaded(&object.object_id, "map object")
+            .and_then(|wire| open(&wire))
+            .map_err(|problem| {
+                engram_core::capture_db::PageMapError::ChainBroken(match damaged {
+                    Some(staged) => format!("{staged}; {problem}"),
+                    None => problem,
+                })
+            })
     }
 }
 
@@ -169,17 +194,17 @@ pub(crate) fn head_page_map_tips(entries: &[engram_core::commit::Entry]) -> Head
 
 /// Materialise the map `key` names from map objects and cache it.
 ///
-/// Whatever the cache already holds for the entry is offered as a known
-/// ancestor, so a head one Patch past the cached one costs one map object. The
-/// cache is written only with the map of a PUBLISHED tip read from published
-/// map objects; a failed cache write is reported and costs a rebuild later.
+/// `known` is what the cache holds for the entry, offered as a known ancestor,
+/// so a head one Patch past the cached one costs one map object. The cache is
+/// written only with the map of a PUBLISHED tip read from published map
+/// objects; a failed cache write is reported and costs a rebuild later.
 pub(crate) fn materialize_and_cache_head_map(
     cache: &engram_core::capture_db::PageMapCache<'_>,
     reader: &MapObjectReader<'_>,
     key: &engram_core::capture_db::PageMapCacheKey,
     tip: &engram_core::commit::ObjRef,
+    known: Option<engram_core::capture_db::MaterializedPageMap>,
 ) -> Result<engram_core::capture_db::MaterializedPageMap, engram_core::capture_db::PageMapError> {
-    let known = cache.load_any(&key.entry_id).map(|(_, map)| map);
     let map = engram_core::capture_db::materialize_page_map_onto(
         tip,
         &|object| reader.fetch_map(object),
@@ -282,16 +307,24 @@ impl engram_core::staging::PageDbHeadMaps for PublishedHeadMaps<'_> {
             // The head has no map for this entry (a new entry): a Base is right.
             return Ok(None);
         };
+        // A backup of an unchanged database names the map tip of the backup
+        // before it. The tip pins every row, so a map cached under an earlier
+        // head is this head's map too, and needs no new file.
+        let known = match self.cache.load_any(entry_id) {
+            Some((_, map))
+                if map.tip_ref.object_id == tip.object_id && map.tip_ref.digest == tip.digest =>
+            {
+                return Ok(Some((map, engram_core::staging::HeadMapSource::Cache)));
+            }
+            known => known.map(|(_, map)| map),
+        };
         let key = engram_core::capture_db::PageMapCacheKey {
             entry_id: entry_id.to_string(),
             head_manifest_id: self.head_manifest_id,
             tip_digest: tip.digest,
         };
-        if let Some(map) = self.cache.load(&key) {
-            return Ok(Some((map, engram_core::staging::HeadMapSource::Cache)));
-        }
         self.reader.used_cloud.set(false);
-        let map = materialize_and_cache_head_map(&self.cache, &self.reader, &key, tip)?;
+        let map = materialize_and_cache_head_map(&self.cache, &self.reader, &key, tip, known)?;
         let source = if self.reader.used_cloud.get() {
             engram_core::staging::HeadMapSource::Cloud
         } else {
@@ -334,6 +367,7 @@ pub(crate) fn refresh_page_map_cache_after_landing(
         cloud_factory: &cloud_factory,
         cloud: std::cell::OnceCell::new(),
         used_cloud: std::cell::Cell::new(false),
+        outage: std::cell::Cell::new(false),
     };
     for (entry_id, tip) in tips {
         let key = engram_core::capture_db::PageMapCacheKey {
@@ -341,10 +375,17 @@ pub(crate) fn refresh_page_map_cache_after_landing(
             head_manifest_id: generation.manifest_object_id,
             tip_digest: tip.digest,
         };
-        if cache.peek_key(&key.entry_id).as_ref() == Some(&key) {
+        // An unchanged database keeps its tip, and with it the cached file,
+        // whichever head that was written for. The capture checks the tip
+        // again inside the sealed body before it uses the map.
+        if cache
+            .peek_key(&key.entry_id)
+            .is_some_and(|cached| cached.tip_digest == key.tip_digest)
+        {
             continue;
         }
-        if let Err(error) = materialize_and_cache_head_map(&cache, &reader, &key, &tip) {
+        let known = cache.load_any(&key.entry_id).map(|(_, map)| map);
+        if let Err(error) = materialize_and_cache_head_map(&cache, &reader, &key, &tip, known) {
             tracing::warn!(
                 entry_id = %key.entry_id,
                 generation_ref = generation.device_seq,
@@ -413,7 +454,9 @@ impl EngramState {
                 fleet::ModuleCatalog::Enrolled { plan, .. } => {
                     used.extend(plan.include.into_iter().map(|entry| entry.entry_id));
                 }
-                fleet::ModuleCatalog::Invalid { module_id, error } => {
+                fleet::ModuleCatalog::Invalid {
+                    module_id, error, ..
+                } => {
                     tracing::warn!(
                         reason = "backup_list_unreadable",
                         module_id = %module_id,

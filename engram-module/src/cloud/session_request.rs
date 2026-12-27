@@ -28,6 +28,7 @@ impl CloudTarget {
         }
         let claims = body["operation"] == "v3.session_claim_batch";
         if claims {
+            self.refuse_stopped_upload()?;
             self.admit_credit_upload(account)?;
         }
         let result = retrying("v3 session request", || self.session_once(account, body));

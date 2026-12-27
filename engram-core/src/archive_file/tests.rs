@@ -479,6 +479,36 @@ fn archive_rejects_bad_object_bounds_before_stream_frames() {
     );
 }
 
+#[test]
+fn archive_lengths_show_an_incomplete_copy_without_a_key() {
+    let streams: &[&[u8]] = &[b"abc", b""];
+    let wire = write(
+        &manifest(ID, streams),
+        SealProtection::AccountKeys(account()),
+        streams,
+    );
+    let check = |wire: &[u8]| {
+        ArchiveReader::read_header(Cursor::new(wire), Some(ID))
+            .unwrap()
+            .check_lengths()
+    };
+    assert_eq!(check(&wire), Ok(()));
+    let mut header = Cursor::new(&wire);
+    ArchiveReader::read_header(&mut header, Some(ID)).unwrap();
+    let first = header.position() as usize;
+    let mut too_long = wire.clone();
+    too_long[first..first + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    for damaged in [
+        &wire[..first],
+        &wire[..first + 4],
+        &wire[..wire.len() - 1],
+        &[&wire[..], &[0]].concat(),
+        &too_long,
+    ] {
+        assert_eq!(check(damaged), Err(OpenError::Damaged));
+    }
+}
+
 struct AuditReader<'a> {
     wire: Cursor<&'a [u8]>,
     length_offsets: &'a [StreamObject],

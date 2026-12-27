@@ -3,7 +3,10 @@
 
 use crate::test_support::*;
 use crate::*;
-use engram_worker_harness::{proxy::RecordingProxy, V2Credential, WorkerHarness};
+use engram_worker_harness::{
+    proxy::{ProxyFault, RecordingProxy},
+    V2Credential, WorkerHarness,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -276,6 +279,13 @@ impl Computers {
     fn back_up(&self) {
         let done = self.state.backup_run_management(&self.params).unwrap();
         assert_eq!(done["published"], true, "{done}");
+        assert!(self.newest_backup_note().exists());
+    }
+
+    /// The note from which the next start would bring a wiped backup back.
+    fn newest_backup_note(&self) -> PathBuf {
+        let data_dir = self.state.keystore.as_ref().unwrap().data_dir();
+        data_dir.join(crate::publication::newest_backup::FILE)
     }
 
     fn close(self) {
@@ -459,8 +469,10 @@ fn a_wipe_clears_no_backup_and_no_conversation_uploaded_after_it_real_worker() {
     this.close();
 }
 
+/// The wipe is noticed during a pause, too. What it deleted uploads again when
+/// the pause is over, like everything else that waits.
 #[test]
-fn a_computer_with_paused_backups_uploads_its_conversations_again_after_a_wipe_real_worker() {
+fn a_computer_with_paused_backups_uploads_its_conversations_again_after_the_pause_real_worker() {
     let _kdf = kdf();
     let _serial = serial();
     let Some(this) = Computers::new(0xb3) else {
@@ -479,14 +491,25 @@ fn a_computer_with_paused_backups_uploads_its_conversations_again_after_a_wipe_r
     this.wipe();
     this.daily_check();
     assert_eq!(this.offsets(OLD), (7, 0));
-    this.tick_until(OLD, 2);
-    assert_eq!(this.offsets(OLD), (7, 7));
+    for _ in 0..5 {
+        this.tick();
+    }
+    assert!(!this.wipe_waiting(), "a pause doesn't hold up the cleanup");
+    assert_eq!(this.offsets(OLD), (7, 0));
+    assert_eq!(this.in_cloud(OLD), None);
     assert!(this
         .store()
         .newest_published_generation()
         .unwrap()
         .is_none());
+    assert!(!this.newest_backup_note().exists());
     assert!(this.store().backup_pause(account, 2).unwrap().is_some());
+
+    this.store()
+        .with_backup_app_write(account, |write| write.clear_pause())
+        .unwrap();
+    this.tick_until(OLD, 2);
+    assert_eq!(this.offsets(OLD), (7, 7));
     this.close();
 }
 
@@ -587,6 +610,7 @@ fn a_wipe_run_here_that_kept_its_records_is_checked_once_real_worker() {
         .newest_published_generation()
         .unwrap()
         .is_some());
+    assert!(this.newest_backup_note().exists(), "it was uploaded later");
     assert_eq!(this.in_cloud(OLD), None);
     assert_eq!(
         this.offsets(OLD),
@@ -618,6 +642,7 @@ fn a_wipe_run_here_that_cleared_its_records_is_not_checked_real_worker() {
         .start_wipe_on(&this.state)
         .expect("this computer just uploaded");
     this.finish_wipe_on(&this.state, deadline);
+    assert!(!this.newest_backup_note().exists());
     assert!(!this.wipe_waiting());
     assert_eq!(this.offsets(OLD), (7, 0), "not uploaded again yet");
     this.tick_until(OLD, 2);
@@ -718,6 +743,75 @@ fn backups_wait_until_a_wipe_started_here_is_finished_real_worker() {
     this.close();
 }
 
+/// The wipe takes the other computer's backup along. An entry of its own, which the
+/// page offers a copied computer, would be the wrong way out then.
+#[test]
+fn a_wipe_ends_the_state_of_a_copied_computer_real_worker() {
+    use crate::enrollment::replace::FellOut;
+    let _kdf = kdf();
+    let _serial = serial();
+    for (marker, started_here) in [(0xc5, true), (0xc6, false)] {
+        let Some(this) = Computers::new(marker) else {
+            return;
+        };
+        this.back_up();
+        // A backup was refused, and so was an upload.
+        let refused = engram_store::COPIED_COMPUTER_CODE;
+        this.store()
+            .record_capture_attempt_with_cost(
+                Some(refused),
+                None,
+                None,
+                None,
+                engram_store::CaptureCaller::Scheduler,
+            )
+            .unwrap();
+        let upload = Err((refused.to_owned(), String::new()));
+        this.state.record_publish_outcome(1, &upload, None);
+        this.state.refresh_health_cache();
+        assert_eq!(this.state.fell_out(), Some(FellOut::Copied));
+
+        let wiping = if started_here {
+            &*this.state
+        } else {
+            &this.other
+        };
+        let deadline = this
+            .start_wipe_on(wiping)
+            .expect("the uploads just now keep the cloud closed");
+        this.reopen_cloud(deadline);
+        if started_here {
+            this.nights();
+            let shown = this.waits_for_the_wipe(engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE);
+            assert_eq!(
+                shown["sentence"],
+                "Cloud backup paused: a backup wipe didn't finish. Start the wipe again to \
+                 complete it"
+            );
+            assert_eq!(this.state.fell_out(), None);
+            this.complete_wipe_on(&this.state);
+        } else {
+            this.complete_wipe_on(&this.other);
+            let ks = this.state.enrollment().unwrap();
+            ensure_worker_token_resyncing(&this.target, &ks, this.state.keystore.as_ref()).unwrap();
+            let ks = this.state.enrollment().unwrap();
+            let adopted = backup_wipe::adopt_wipe_by_another_device(&this.state, &this.target, &ks);
+            assert!(adopted.is_ok_and(|adopted| adopted));
+            assert_eq!(this.state.fell_out(), None);
+            // An upload that fails for another reason is named again.
+            let upload = Err(("cloud_publish_terminal".to_owned(), String::new()));
+            this.state.record_publish_outcome(1, &upload, None);
+            let (_, _, metrics) = this.state.health_report();
+            assert_eq!(
+                metrics["lastPublishFailure"]["code"], "publish_cloud_publish_terminal",
+                "{metrics}"
+            );
+        }
+        this.back_up();
+        this.close();
+    }
+}
+
 /// Nobody should have to read the cloud's reply to learn why nothing works
 /// while the backups are being deleted.
 #[test]
@@ -767,6 +861,80 @@ fn what_a_person_asks_for_during_a_wipe_is_refused_in_plain_words_real_worker() 
     this.close();
 }
 
+/// The first backup compares no head, so it can be uploaded before this computer
+/// has dealt with the wipe. The next start must not take it for a wiped one.
+#[test]
+fn a_first_backup_right_after_a_wipe_stays_noted_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xc7) else {
+        return;
+    };
+    this.wipe();
+    this.back_up();
+    this.daily_check();
+    assert!(this.wipe_waiting(), "nobody has looked at the wipe yet");
+    let ks = this.state.enrollment().unwrap();
+    this.target.ensure_worker_token(&ks).unwrap();
+    let waits =
+        backup_wipe::adopt_pending_wipe(&this.state, &this.target, this.store(), &ks).unwrap();
+    assert_eq!(waits, None);
+    assert!(!this.wipe_waiting());
+
+    this.state.adopt_newest_backup();
+    assert!(this.newest_backup_note().exists());
+    let newest = this.store().newest_published_generation().unwrap();
+    assert_eq!(newest.unwrap().device_seq, 1);
+    this.close();
+}
+
+/// The first backup is published after this computer asked the cloud for its
+/// newest one, and before it read which wipe there was. The backup is newer than
+/// the wipe, so its records have to stay.
+#[test]
+fn a_first_backup_that_finishes_during_the_look_at_a_wipe_keeps_its_records_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = Computers::new(0xc9) else {
+        return;
+    };
+    this.wipe();
+    this.daily_check();
+    assert!(this.wipe_waiting());
+    let ks = this.state.enrollment().unwrap();
+    this.target.ensure_worker_token(&ks).unwrap();
+    let proxy = RecordingProxy::start(this.worker.base_url()).unwrap();
+    let looks = cloud::CloudTarget::new(proxy.url(), String::new(), None);
+    looks.ensure_worker_token(&ks).unwrap();
+    let (state, params) = (Arc::clone(&this.state), this.params.clone());
+    let mut first_backup = Some(move || state.backup_run_management(&params).unwrap());
+    let (done, published) = std::sync::mpsc::channel();
+    proxy.set_fault(Some(Box::new(move |request| {
+        if request.path.contains("/chain") {
+            if let Some(back_up) = first_backup.take() {
+                done.send(back_up()).unwrap();
+            }
+        }
+        None
+    })));
+
+    let adopt = || backup_wipe::adopt_pending_wipe(&this.state, &looks, this.store(), &ks).unwrap();
+    assert_eq!(adopt(), Some(backup_wipe::WIPE_RECHECK));
+    assert_eq!(published.try_recv().unwrap()["published"], true);
+    let kept = || {
+        assert!(this.newest_backup_note().exists());
+        let newest = this.store().newest_published_generation().unwrap();
+        assert_eq!(newest.unwrap().device_seq, 1);
+    };
+    kept();
+    // The next look finds the backup in the cloud.
+    assert_eq!(adopt(), None);
+    assert!(!this.wipe_waiting());
+    this.state.adopt_newest_backup();
+    kept();
+    this.close();
+}
+
 /// A computer without a backup in the cloud finds out only at the upload.
 #[test]
 fn a_first_backup_during_a_wipe_is_refused_in_plain_words_real_worker() {
@@ -789,5 +957,345 @@ fn a_first_backup_during_a_wipe_is_refused_in_plain_words_real_worker() {
             )),
         "{sentence}"
     );
+    this.close();
+}
+
+/// This computer has a backup that is newer than a deletion for lack of credit
+/// at the time 2000, which no computer of the account has noted.
+fn after_a_credit_deletion(marker: u8) -> Option<Computers> {
+    let bindings = engram_worker_harness::HarnessBindings {
+        credit: true,
+        ..Default::default()
+    };
+    let mut this = fleet_worker_fixture_with_bindings([marker; 16], bindings).map(Computers::on)?;
+    let account = this.state.enrollment().unwrap().account_id;
+    // As the cloud notes a finished deletion, after credit was added again.
+    this.worker
+        .with_worker_stopped(|persist| {
+            let (db, _) = engram_worker_harness::open_account_do(persist, account)?;
+            db.execute_batch(
+                r#"CREATE TABLE IF NOT EXISTS v3_credit (id INTEGER PRIMARY KEY CHECK(id=1),
+                    body TEXT NOT NULL, last_read_ms INTEGER, deleted_since_ms INTEGER,
+                    deleted_at_ms INTEGER);
+                INSERT OR REPLACE INTO v3_credit VALUES(1,
+                    '{"mode":"prepaid","state":"ok","since_ms":null,"delete_after_ms":null,"version":9}',
+                    NULL, 1000, 2000);"#,
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    this.back_up();
+    Some(this)
+}
+
+/// Ask `computer` for a wipe over `proxy`.
+fn ask_for_wipe(
+    this: &Computers,
+    computer: &EngramState,
+    proxy: &RecordingProxy,
+    fresh: bool,
+) -> Result<Value, (String, String)> {
+    let mut params = this.params.clone();
+    params["workerUrl"] = json!(proxy.url());
+    params["fresh"] = json!(fresh);
+    dispatch_management_op(computer, BACKUP_WIPE_OP, &params)
+}
+
+/// How many signed acts went through `proxy` since the last look.
+fn acts_sent(proxy: &RecordingProxy) -> usize {
+    proxy
+        .take_requests()
+        .iter()
+        .filter(|request| request.method == "POST" && request.path.ends_with("/lifecycle"))
+        .count()
+}
+
+/// Finish a wipe that was just accepted, and check that it left no backup.
+fn finish_and_find_nothing_left(
+    this: &mut Computers,
+    asking_here: bool,
+    proxy: &RecordingProxy,
+    ready_at_ms: u64,
+) {
+    this.reopen_cloud(ready_at_ms);
+    let asking = if asking_here {
+        &*this.state
+    } else {
+        &this.other
+    };
+    let finished = ask_for_wipe(this, asking, proxy, false).unwrap();
+    assert_eq!(finished["complete"], true, "{finished}");
+    assert_eq!(acts_sent(proxy), 0);
+    let account = this.state.enrollment().unwrap().account_id;
+    let left = this
+        .worker
+        .account_rows(account, "SELECT COUNT(*) FROM v3_generations")
+        .unwrap();
+    assert_eq!(left[0][0].as_deref(), Some("0"));
+}
+
+/// A deletion for lack of credit leaves no record in the signed history, so an
+/// act that was signed before it still has its place there. It removed what the
+/// person agreed to lose. What the cloud has by now is newer than the person's
+/// answer and has to stay, and this computer has to be able to back up again.
+#[test]
+fn an_unsent_wipe_ends_unsent_after_a_deletion_for_lack_of_credit_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    for (marker, waits_on_the_uploading_computer, history_went_on, fresh_at_once) in [
+        (0xbc, false, false, false),
+        // Older versions also uploaded while a wipe was unfinished, so the
+        // computer with the unsent wipe can itself have a newer backup.
+        (0xbd, true, false, false),
+        (0xbe, false, true, false),
+        (0xbf, false, false, true),
+    ] {
+        let Some(mut this) = after_a_credit_deletion(marker) else {
+            return;
+        };
+        let account = this.state.enrollment().unwrap().account_id;
+        let waiting = if waits_on_the_uploading_computer {
+            &*this.state
+        } else {
+            &this.other
+        };
+        let store = waiting.store.as_ref().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&waiting.enrollment().unwrap().device_seed);
+        let unsent = this.target.prepare_backup_wipe(account, &key).unwrap();
+        store.prepare_backup_wipe(account, &unsent, false).unwrap();
+        if history_went_on {
+            let mut params = this.params.clone();
+            params["keepGenerations"] = json!(5);
+            this.state.retention_set(&params).unwrap();
+        }
+
+        let proxy = RecordingProxy::start(this.worker.base_url()).unwrap();
+        if !fresh_at_once {
+            let closed = ask_for_wipe(&this, waiting, &proxy, false).unwrap();
+            assert_eq!(closed["complete"], true, "{closed}");
+            assert_eq!(acts_sent(&proxy), 0, "nothing may be deleted for this");
+            let saved = store.backup_wipe_journal().unwrap().unwrap();
+            assert_eq!(
+                (saved.phase.as_str(), saved.record_wire),
+                ("complete", unsent),
+                "no new act was signed"
+            );
+            assert_eq!(store.adopted_credit_wipe_at(account).unwrap(), Some(2000));
+            let ks = this.state.enrollment().unwrap();
+            this.target.ensure_worker_token(&ks).unwrap();
+            let backup = this.store().newest_published_generation().unwrap().unwrap();
+            assert_eq!(
+                this.target
+                    .read_publish_head(&account, &ks.device_pseudonym)
+                    .unwrap(),
+                (Some(backup.manifest_object_id), Some(backup.commit_hash))
+            );
+            let again = ask_for_wipe(&this, waiting, &proxy, false).unwrap();
+            assert_eq!(again, closed);
+            // Without the unsent wipe this computer uploads again.
+            if waits_on_the_uploading_computer {
+                this.back_up();
+            }
+        }
+
+        // A new answer covers what was backed up since.
+        let started = ask_for_wipe(&this, waiting, &proxy, true).unwrap();
+        assert_eq!(started["status"], "draining", "{started}");
+        assert_eq!(acts_sent(&proxy), 1);
+        finish_and_find_nothing_left(
+            &mut this,
+            waits_on_the_uploading_computer,
+            &proxy,
+            started["readyAtMs"].as_u64().unwrap(),
+        );
+        this.close();
+    }
+}
+
+/// The person agreed after that deletion, so this wipe has to delete what was
+/// backed up in between, also if the first attempt to send it was lost.
+#[test]
+fn a_wipe_recorded_after_a_deletion_for_lack_of_credit_is_still_sent_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(mut this) = after_a_credit_deletion(0xc0) else {
+        return;
+    };
+    let proxy = RecordingProxy::start(this.worker.base_url()).unwrap();
+    proxy.set_fault(Some(Box::new(|request| {
+        (request.method == "POST" && request.path.ends_with("/lifecycle"))
+            .then_some(ProxyFault::DropRequest)
+    })));
+    ask_for_wipe(&this, &this.other, &proxy, true).unwrap_err();
+    let store = this.other.store.as_ref().unwrap();
+    assert!(store.backup_wipe_unfinished().unwrap());
+    proxy.set_fault(None);
+    acts_sent(&proxy);
+
+    let started = ask_for_wipe(&this, &this.other, &proxy, false).unwrap();
+    assert_eq!(started["status"], "draining", "{started}");
+    assert_eq!(acts_sent(&proxy), 1);
+    let ready_at_ms = started["readyAtMs"].as_u64().unwrap();
+    finish_and_find_nothing_left(&mut this, false, &proxy, ready_at_ms);
+    this.close();
+}
+
+/// An older version recorded the wipe and didn't note that deletion, so the
+/// person may have agreed after it. The backups must not be reported as deleted
+/// while they are all there, and they must not be deleted without a new answer.
+#[test]
+fn a_wipe_that_an_older_version_recorded_is_not_reported_as_done_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    for (marker, history_went_on) in [(0xc2, false), (0xc3, true)] {
+        let Some(mut this) = after_a_credit_deletion(marker) else {
+            return;
+        };
+        let account = this.state.enrollment().unwrap().account_id;
+        let store = this.other.store.as_ref().unwrap();
+        let key =
+            ed25519_dalek::SigningKey::from_bytes(&this.other.enrollment().unwrap().device_seed);
+        let unsent = this.target.prepare_backup_wipe(account, &key).unwrap();
+        store.prepare_backup_wipe(account, &unsent, false).unwrap();
+        rusqlite::Connection::open(this.other_home.join("store.db"))
+            .unwrap()
+            .execute("UPDATE backup_wipe_journal SET credit_noted_act=NULL", [])
+            .unwrap();
+        if history_went_on {
+            let mut params = this.params.clone();
+            params["keepGenerations"] = json!(5);
+            this.state.retention_set(&params).unwrap();
+        }
+        let backups = |worker: &mut WorkerHarness| {
+            let rows = worker
+                .account_rows(account, "SELECT COUNT(*) FROM v3_generations")
+                .unwrap();
+            rows[0][0].clone()
+        };
+
+        let proxy = RecordingProxy::start(this.worker.base_url()).unwrap();
+        let recorded = store.backup_wipe_journal().unwrap();
+        let refused = ask_for_wipe(&this, &this.other, &proxy, false).unwrap_err();
+        assert_eq!(refused.0, "backup_wipe_fresh_required", "{refused:?}");
+        assert_eq!(acts_sent(&proxy), 0);
+        assert_eq!(store.backup_wipe_journal().unwrap(), recorded);
+        assert_eq!(backups(&mut this.worker).as_deref(), Some("1"));
+
+        // A new answer that doesn't reach the cloud leaves it just as open.
+        proxy.set_fault(Some(Box::new(|request| {
+            (request.method == "POST" && request.path.ends_with("/lifecycle"))
+                .then_some(ProxyFault::DropRequest)
+        })));
+        ask_for_wipe(&this, &this.other, &proxy, true).unwrap_err();
+        proxy.set_fault(None);
+        let refused = ask_for_wipe(&this, &this.other, &proxy, false).unwrap_err();
+        assert_eq!(refused.0, "backup_wipe_fresh_required", "{refused:?}");
+        assert_eq!(backups(&mut this.worker).as_deref(), Some("1"));
+        acts_sent(&proxy);
+
+        let started = ask_for_wipe(&this, &this.other, &proxy, true).unwrap();
+        assert_eq!(started["status"], "draining", "{started}");
+        assert_eq!(acts_sent(&proxy), 1);
+        let ready_at_ms = started["readyAtMs"].as_u64().unwrap();
+        finish_and_find_nothing_left(&mut this, false, &proxy, ready_at_ms);
+        let store = this.other.store.as_ref().unwrap();
+        assert_eq!(
+            store.adopted_credit_wipe_at(account).unwrap(),
+            Some(2000),
+            "it must not clear anything after the wipe"
+        );
+        this.close();
+    }
+}
+
+/// That deletion was before the other computer's wipe. If it were taken for a new one
+/// later, it would clear what this computer makes from now on.
+#[test]
+fn a_wipe_by_another_computer_settles_an_older_deletion_for_lack_of_credit_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = after_a_credit_deletion(0xc8) else {
+        return;
+    };
+    let account = this.state.enrollment().unwrap().account_id;
+    this.wipe();
+    this.daily_check();
+    assert_eq!(this.store().adopted_credit_wipe_at(account).unwrap(), None);
+    let ks = this.state.enrollment().unwrap();
+    this.target.ensure_worker_token(&ks).unwrap();
+    let waits =
+        backup_wipe::adopt_pending_wipe(&this.state, &this.target, this.store(), &ks).unwrap();
+    assert_eq!(waits, None);
+    assert_eq!(
+        this.store().adopted_credit_wipe_at(account).unwrap(),
+        Some(2000)
+    );
+    this.back_up();
+    this.close();
+}
+
+/// A call during such a deletion joins it, and there is no signed act that the
+/// record of that could be completed with.
+#[test]
+fn a_wipe_that_joined_a_deletion_for_lack_of_credit_ends_with_it_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = after_a_credit_deletion(0xc1) else {
+        return;
+    };
+    let account = this.state.enrollment().unwrap().account_id;
+    let store = this.other.store.as_ref().unwrap();
+    store.prepare_backup_wipe(account, b"", false).unwrap();
+    let proxy = RecordingProxy::start(this.worker.base_url()).unwrap();
+    let ended = ask_for_wipe(&this, &this.other, &proxy, false).unwrap();
+    assert_eq!(ended["complete"], true, "{ended}");
+    assert_eq!(acts_sent(&proxy), 0);
+    assert!(!store.backup_wipe_unfinished().unwrap());
+    this.close();
+}
+
+/// The deletion for lack of credit was long before the wipe that the call
+/// joined. Everything was wiped, so the reply must not say that later backups
+/// stay.
+#[test]
+fn a_call_that_joined_a_signed_wipe_does_not_name_an_older_deletion_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let Some(this) = after_a_credit_deletion(0xc4) else {
+        return;
+    };
+    let account = this.state.enrollment().unwrap().account_id;
+    // This computer asks while the other one's wipe is running.
+    let deadline = this.start_wipe().expect("this computer just uploaded");
+    let waiting = dispatch_management_op(&this.state, BACKUP_WIPE_OP, &this.params).unwrap();
+    assert_eq!(waiting["status"], "draining", "{waiting}");
+    let journal = || this.store().backup_wipe_journal().unwrap().unwrap();
+    assert_eq!(journal().phase, "joining");
+    this.finish_wipe(deadline);
+    assert_eq!(this.store().adopted_credit_wipe_at(account).unwrap(), None);
+    let ks = this.state.enrollment().unwrap();
+    ensure_worker_token_resyncing(&this.target, &ks, this.state.keystore.as_ref()).unwrap();
+    let cloud = this.target.get_state(&account).unwrap();
+    assert_eq!(cloud["credit"]["deletedForCreditAtMs"], 2000, "{cloud}");
+
+    let ended = dispatch_management_op(&this.state, BACKUP_WIPE_OP, &this.params).unwrap();
+    assert_eq!(ended["complete"], true, "{ended}");
+    let detail = ended["detail"].as_str().unwrap();
+    assert!(!detail.contains("lack of credit"), "{detail}");
+    let theirs = this.other.store.as_ref().unwrap().backup_wipe_journal();
+    let theirs = theirs.unwrap().unwrap();
+    assert_eq!(journal().record_wire, theirs.record_wire);
+    assert_eq!(journal().phase, "complete");
+    assert!(!this.wipe_waiting(), "the signed wipe is dealt with");
+    assert_eq!(
+        this.store().adopted_credit_wipe_at(account).unwrap(),
+        Some(2000),
+        "it must not clear anything after the wipe"
+    );
+    assert!(this
+        .store()
+        .newest_published_generation()
+        .unwrap()
+        .is_none());
     this.close();
 }

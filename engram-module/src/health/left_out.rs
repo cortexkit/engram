@@ -6,6 +6,7 @@ use super::{
 };
 use crate::capture::set_aside::{PROJECTS_KEPT, PROJECTS_LOST};
 use crate::*;
+use engram_core::staging::{settings_without_a_copy, SettingsMissing};
 use engram_store::{GenerationCaptureSkip, GenerationCaptureSkipCause as Cause, GenerationRow};
 
 /// Omissions whose data was there to back up but could not be used.
@@ -17,6 +18,18 @@ pub(crate) struct LeftOut {
     /// (entry id, report) of folders that were backed up without some files.
     /// Health names them but stays as it is, as for files over the size limit.
     pub(crate) files: Vec<(String, String)>,
+    /// The same for files that had to give way to another file's name.
+    same_names: Vec<(String, String)>,
+    /// The same for files that didn't fit under the object limit.
+    files_without_room: Vec<(String, String)>,
+    /// (entry id, report) of folders of which nothing new fitted. Any one
+    /// degrades health: its backup stands still.
+    folders_without_room: Vec<(String, String)>,
+    files_without_disk_room: Vec<(String, String)>,
+    folders_without_disk_room: Vec<(String, String)>,
+    /// Modules whose settings folder isn't in any backup. Health names them and
+    /// stays as it is: nothing is broken, but after a lost disk it is missing.
+    settings_without_a_copy: Vec<(String, SettingsMissing)>,
 }
 
 /// The name of a project's folder and the listed path in it, which is empty for
@@ -189,27 +202,119 @@ impl LeftOut {
         Self {
             sources: unreadable_sources(skips),
             files: skips_with_cause(skips, Cause::FileUnreadable),
+            same_names: skips_with_cause(skips, Cause::NamePairLeftOut),
+            files_without_room: skips_with_cause(skips, Cause::FilesOverBackupLimit),
+            folders_without_room: skips_with_cause(skips, Cause::FolderOverBackupLimit),
+            files_without_disk_room: skips_with_cause(skips, Cause::FilesOverDiskSpace),
+            folders_without_disk_room: skips_with_cause(skips, Cause::FolderOverDiskSpace),
+            settings_without_a_copy: skips_with_cause(skips, Cause::NonPortablePathPruned)
+                .iter()
+                .filter_map(|(entry_id, report)| settings_without_a_copy(entry_id, report))
+                .map(|(module, why)| (module.to_owned(), why))
+                .collect(),
         }
     }
 
     pub(crate) fn degrades_health(&self) -> bool {
         !self.sources.is_empty()
+            || !self.folders_without_room.is_empty()
+            || !self.folders_without_disk_room.is_empty()
     }
 
     pub(super) fn add_metrics(&self, metrics: &mut serde_json::Value) {
         metrics["unreadablePortableSources"] = sources_json(&self.sources);
-        metrics["unreadableFiles"] = self
-            .files
-            .iter()
-            .map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason}))
-            .collect();
+        for (name, skips) in [
+            ("unreadableFiles", &self.files),
+            ("sameNameFiles", &self.same_names),
+            ("filesOverBackupLimit", &self.files_without_room),
+            ("foldersOverBackupLimit", &self.folders_without_room),
+            ("filesOverDiskSpace", &self.files_without_disk_room),
+            ("foldersOverDiskSpace", &self.folders_without_disk_room),
+        ] {
+            metrics[name] = skips
+                .iter()
+                .map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason}))
+                .collect();
+        }
     }
 
     pub(super) fn reasons(&self) -> Vec<HealthReason> {
         let mut reasons = Vec::new();
         reasons.extend(self.sources_reason());
-        reasons.extend(self.files_reason());
+        reasons.extend(folders_reason(
+            &self.folders_without_room,
+            |label, reason| {
+                // The report's last part says what became of the last copy.
+                let copy = reason.rsplit("; ").next().unwrap_or(reason);
+                format!("The backup has no room for a folder in {label}; {copy}")
+            },
+            "A folder doesn't fit into the backup, so nothing new of it was backed up.",
+        ));
+        reasons.extend(folders_reason(
+            &self.folders_without_disk_room,
+            |label, reason| {
+                let copy = reason.rsplit("; ").next().unwrap_or(reason);
+                format!("This computer's disk has no room for a folder in {label}; {copy}")
+            },
+            "This computer's disk has no room for a folder, so nothing new of it was backed up.",
+        ));
+        let files = |label: &str, reason: &str| format!("Files in {label} {reason}");
+        reasons.extend(folders_reason(
+            &self.files,
+            files,
+            "Some files couldn't be read and weren't backed up; the rest of the backup is fine.",
+        ));
+        reasons.extend(folders_reason(
+            &self.files_without_room,
+            files,
+            "Some files didn't fit into the backup; the rest of the backup is fine.",
+        ));
+        reasons.extend(folders_reason(
+            &self.files_without_disk_room,
+            files,
+            "This computer's disk has no room for some files; the rest of the backup is fine.",
+        ));
+        reasons.extend(folders_reason(
+            &self.same_names,
+            files,
+            "Some files weren't backed up because of their names; the rest of the backup is fine.",
+        ));
+        reasons.extend(self.settings_reason());
         reasons
+    }
+
+    fn settings_reason(&self) -> Option<HealthReason> {
+        let ((first, why), more) = self.settings_without_a_copy.split_first()?;
+        let first = module_name(first);
+        let detail = match more {
+            [] => {
+                let why = match why {
+                    SettingsMissing::ListRejected => "the module's backup list was rejected",
+                    SettingsMissing::KeptHere => "the module keeps it on this computer",
+                };
+                format!("The settings folder of {first} isn't in any backup: {why}")
+            }
+            [(second, _)] => format!(
+                "The settings folders of {first} and {} aren't in any backup",
+                module_name(second)
+            ),
+            more => format!(
+                "The settings folders of {first} and {} more modules aren't in any backup",
+                more.len()
+            ),
+        };
+        Some(HealthReason::operator(
+            detail,
+            "The settings folder of a module isn't in any backup.",
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn details(&self) -> Vec<String> {
+        self.reasons()
+            .into_iter()
+            .map(|reason| reason.detail)
+            .collect()
     }
 
     fn sources_reason(&self) -> Option<HealthReason> {
@@ -249,24 +354,74 @@ impl LeftOut {
         };
         Some(HealthReason::operator(detail, summary))
     }
+}
 
-    fn files_reason(&self) -> Option<HealthReason> {
-        let (entry, reason) = self.files.first()?;
-        let more = match self.files.len() - 1 {
-            0 => String::new(),
-            1 => ", and 1 more folder".into(),
-            count => format!(", and {count} more folders"),
-        };
-        Some(HealthReason::operator(
-            format!("Files in {} {reason}{more}", entry_label(entry)),
-            "Some files couldn't be read and weren't backed up; the rest of the backup is fine.",
-        ))
-    }
+/// One sentence about the first folder, with the number of the others.
+fn folders_reason(
+    skips: &[(String, String)],
+    sentence: impl Fn(&str, &str) -> String,
+    summary: &'static str,
+) -> Option<HealthReason> {
+    let (entry, reason) = skips.first()?;
+    let more = match skips.len() - 1 {
+        0 => String::new(),
+        1 => ", and 1 more folder".into(),
+        count => format!(", and {count} more folders"),
+    };
+    Some(HealthReason::operator(
+        format!("{}{more}", sentence(&entry_label(entry), reason)),
+        summary,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_folders_without_a_copy_share_one_sentence() {
+        let skip = |path: &str, rest: &str| GenerationCaptureSkip {
+            entry_id: "engram/settings".into(),
+            cause: Cause::NonPortablePathPruned,
+            reason: format!("path '{path}' {rest}"),
+            repo_limit: None,
+        };
+        let kept = "declared non-portable and not walked; no backup has a copy of it";
+        let vault = skip("/home/ada/.config/cortexkit/claustrum", kept);
+        let notes = skip("/home/ada/.config/cortexkit/notes", kept);
+        // Only a part of the folder, one with a copy, and somebody else's folder.
+        let quiet = [
+            skip("/home/ada/.config/cortexkit/aft/local", kept),
+            skip(
+                "/home/ada/.config/cortexkit/basal",
+                "declared non-portable and not walked",
+            ),
+            GenerationCaptureSkip {
+                entry_id: "notes/tree".into(),
+                ..notes.clone()
+            },
+        ];
+        assert_eq!(LeftOut::of(&quiet).details(), Vec::<String>::new());
+        for (skips, sentence) in [
+            (
+                vec![vault.clone()],
+                "The settings folder of Credential Vault isn't in any backup: the module keeps it \
+                 on this computer",
+            ),
+            (
+                vec![vault.clone(), notes.clone()],
+                "The settings folders of Credential Vault and notes aren't in any backup",
+            ),
+            (
+                vec![vault, notes.clone(), notes],
+                "The settings folders of Credential Vault and 2 more modules aren't in any backup",
+            ),
+        ] {
+            let left_out = LeftOut::of(&skips);
+            assert!(!left_out.degrades_health());
+            assert_eq!(left_out.details(), [sentence]);
+        }
+    }
 
     #[test]
     fn each_reason_reads_as_a_sentence_about_the_project() {

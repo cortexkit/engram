@@ -40,6 +40,8 @@ mod generation_capture;
 pub use generation_capture::{FullBackupSize, GenerationScope, GenerationTrigger};
 mod log_limit;
 pub use log_limit::LogLimit;
+mod newest_backup;
+pub use newest_backup::{EarlierWipes, COPIED_COMPUTER_CODE};
 mod retention;
 mod revoke_journal;
 pub use retention::*;
@@ -50,7 +52,8 @@ mod ceremony_scrub;
 mod shared_connection;
 use shared_connection::SharedConnection;
 mod compaction;
-mod container_removal;
+pub mod container_removal;
+mod restore_progress;
 mod restored_authors;
 pub use compaction::{Compaction, PageUsage};
 pub use container_removal::PendingContainerRemoval;
@@ -1404,7 +1407,28 @@ const MIGRATIONS: &[Migration] = &[
     restored_authors::MIGRATION,
     retention::MODULE_TRIMS_MIGRATION,
     hub_cuts::IMPORT_START_MIGRATION,
+    project_files::KEPT_FILES_MIGRATION,
 ];
+
+/// The store format that a release declares in `release-manifest.json`. This is
+/// the oldest format whose program can still use this database, not the newest
+/// migration.
+///
+/// `ck upgrade` copies `store.db` before an update, and `ck upgrade --undo` puts
+/// that copy back, only if this number differs from the installed release's. An old
+/// copy does harm: everything saved since is gone, and after an upload the old
+/// program finds a backup in the cloud that it doesn't know, and stops.
+///
+/// So leave the number alone when you append a migration, as long as the previous
+/// released program can read and write the database as this one leaves it. As soon as
+/// it can't, set this to that migration's version.
+/// `migrations_after_the_declared_format_suit_the_previous_release` checks every
+/// migration after this number.
+pub const RELEASE_STORE_FORMAT: u32 = 91;
+
+#[cfg(test)]
+#[path = "release_format_tests.rs"]
+mod release_format_tests;
 
 mod backup_wipe;
 use backup_wipe::KEPT_TABLES as BACKUP_WIPE_KEPT_TABLES;
@@ -1894,10 +1918,12 @@ pub struct SessionRootRow {
 }
 
 /// The mechanism-level chunking policy recorded for a generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ChunkPolicy {
     #[default]
+    #[serde(rename = "cdc")]
     ContentDefined,
+    #[serde(rename = "fixed-256k")]
     Fixed256K,
 }
 
@@ -1972,8 +1998,9 @@ pub struct GenerationClosureAccounting {
     pub new_bytes: Option<u64>,
 }
 
-/// One generation-ledger row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One generation-ledger row. The daemon also keeps the newest uploaded one in a
+/// file beside the database, so a new field needs a default for older files.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GenerationRow {
     pub device_seq: u64,
     pub pub_id: [u8; 16],
@@ -2073,7 +2100,7 @@ pub struct DescriptorRejectionModule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescriptorRejectionStatus {
     /// `backup.run` calls that met at least one rejected descriptor (a
-    /// stale-dedup recapture inside one call is not counted again).
+    /// recapture inside one call is not counted again).
     pub count: u64,
     pub last_rejected_at: i64,
     /// Where the latest rejection sits: the newest generation that existed
@@ -2117,6 +2144,8 @@ pub struct RestoreRunSummary {
     pub restore_id: [u8; 16],
     pub states: std::collections::BTreeSet<String>,
     pub last_updated_at: i64,
+    /// See [`EngramStore::set_restore_expiry_seen`].
+    pub expiry_seen_at: Option<i64>,
 }
 
 /// Durable cross-module restore run. The command id and resolved participant
@@ -2162,6 +2191,9 @@ pub struct BackupWipeJournal {
     pub record_wire: Vec<u8>,
     pub phase: String,
     pub result_json: Option<String>,
+    /// Every deletion for lack of credit from before this wipe was recorded is
+    /// noted, so one that isn't is newer. False if an older version recorded it.
+    pub credit_noted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2232,6 +2264,11 @@ pub const BACKUP_WIPE_DRAINING_PUBLISH_CODE: &str = "publish_backup_wipe_drainin
 /// `backup_wipe_in_progress`. Captures keep staging locally and publish once
 /// the wipe completes; the attempt is not a capture failure.
 pub const BACKUP_WIPE_PENDING_PUBLISH_CODE: &str = "publish_backup_wipe_pending";
+
+/// Whether a backup with this outcome only waits for the end of a backup wipe.
+pub fn waits_for_a_wipe(code: &str) -> bool {
+    code == BACKUP_WIPE_DRAINING_PUBLISH_CODE || code == BACKUP_WIPE_PENDING_PUBLISH_CODE
+}
 
 /// The capture loop ran and found no module catalog or declared repository
 /// to capture. Nothing failed, so the latch records the attempt (its time is
@@ -2798,7 +2835,8 @@ fn restart_generation_numbers(conn: &rusqlite::Connection) -> Result<(), rusqlit
         [],
     )?;
     conn.execute("DELETE FROM sqlite_sequence WHERE name='generations'", [])?;
-    Ok(())
+    // No backup of any computer is left under this one's entry.
+    newest_backup::end_copied_state(conn)
 }
 
 impl EngramStore {
@@ -3428,6 +3466,11 @@ impl EngramStore {
     /// as they were. A machine with no module catalog therefore never builds a
     /// streak, and an idle tick between real failures does not hide them.
     ///
+    /// An earlier outcome of [`COPIED_COMPUTER_CODE`] stays in the row, whatever
+    /// this one is; the time, the streak and the cost are the new ones. Only a wipe
+    /// that isn't finished replaces it, because that leaves no backup behind which
+    /// another computer could have made.
+    ///
     /// `caller` is recorded for every outcome, success included: it is metadata
     /// on the record, never a condition on making one. It comes from the entry
     /// point that began the attempt, so this function neither infers it nor
@@ -3443,6 +3486,9 @@ impl EngramStore {
         let now = unix_now().max(0);
         let as_sql = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
         self.with_conn_fenced(|conn| {
+            if outcome_code.is_some_and(waits_for_a_wipe) {
+                newest_backup::end_copied_state(conn)?;
+            }
             let previous = conn
                 .query_row(
                     "SELECT consecutive_failures, attempted_at, streak_started_at,
@@ -3475,10 +3521,7 @@ impl EngramStore {
             // These outcomes follow a successfully captured, durably staged
             // generation. A backup wipe delays publication but is not a failed
             // capture, so it must not close the capture failure gate.
-            let failed = outcome_code.is_some_and(|code| {
-                code != BACKUP_WIPE_DRAINING_PUBLISH_CODE
-                    && code != BACKUP_WIPE_PENDING_PUBLISH_CODE
-            });
+            let failed = outcome_code.is_some_and(|code| !waits_for_a_wipe(code));
             // An idle attempt found nothing to capture. It is not a failure, so
             // it adds no strike; it is not a success either, so it does not
             // clear the strikes real failures already earned. The streak and
@@ -3564,8 +3607,10 @@ impl EngramStore {
                  VALUES (1, ?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, ?10,
                          ?11, ?12, NULL, NULL, ?13)
                  ON CONFLICT(id) DO UPDATE SET
-                     outcome_code = excluded.outcome_code,
-                     detail = excluded.detail,
+                     outcome_code = CASE WHEN outcome_code = ?14 THEN ?14
+                         ELSE excluded.outcome_code END,
+                     detail = CASE WHEN outcome_code = ?14 AND excluded.outcome_code IS NOT ?14
+                         THEN detail ELSE excluded.detail END,
                      attempted_at = excluded.attempted_at,
                      consecutive_failures = excluded.consecutive_failures,
                      phase = NULL,
@@ -3595,6 +3640,7 @@ impl EngramStore {
                     environment,
                     failure_phase,
                     caller.as_str(),
+                    COPIED_COMPUTER_CODE,
                 ],
             )?;
             Ok(())
@@ -3803,6 +3849,24 @@ impl EngramStore {
         &self,
         modules: &[(String, String)],
     ) -> Result<(), EngramStoreError> {
+        self.write_descriptor_rejection(modules, 1)
+    }
+
+    /// The same for a further attempt of a capture that is counted already. The
+    /// lists can have changed since, and the generation that comes out is about
+    /// the modules of the newest attempt.
+    pub fn update_descriptor_rejection(
+        &self,
+        modules: &[(String, String)],
+    ) -> Result<(), EngramStoreError> {
+        self.write_descriptor_rejection(modules, 0)
+    }
+
+    fn write_descriptor_rejection(
+        &self,
+        modules: &[(String, String)],
+        counted: i64,
+    ) -> Result<(), EngramStoreError> {
         if modules.is_empty() {
             return Err(EngramStoreError::InvalidData(
                 "descriptor rejection must name at least one module".into(),
@@ -3819,10 +3883,10 @@ impl EngramStore {
                      (id, rejection_count, last_rejected_at, rejected_generation)
                  VALUES (1, 1, unixepoch(), ?1)
                  ON CONFLICT(id) DO UPDATE SET
-                     rejection_count = descriptor_rejection_latch.rejection_count + 1,
+                     rejection_count = descriptor_rejection_latch.rejection_count + ?2,
                      last_rejected_at = excluded.last_rejected_at,
                      rejected_generation = excluded.rejected_generation",
-                params![rejected_generation],
+                params![rejected_generation, counted],
             )?;
             conn.execute("DELETE FROM descriptor_rejection_modules", [])?;
             let mut insert = conn.prepare(
@@ -4010,57 +4074,7 @@ impl EngramStore {
                 "retirement cause must not be empty".into(),
             ));
         }
-        self.with_conn_fenced(|conn| {
-            let generation = conn
-                .query_row(
-                    "SELECT pub_id, commit_hash, published FROM generations WHERE device_seq = ?1",
-                    params![sql_u64(device_seq)?],
-                    |row| {
-                        Ok((
-                            fixed_bytes::<16>(
-                                row.get::<_, Vec<u8>>(0)?,
-                                "generation pub_id must be 16 bytes",
-                            )?,
-                            fixed_bytes::<32>(
-                                row.get::<_, Vec<u8>>(1)?,
-                                "generation commit_hash must be 32 bytes",
-                            )?,
-                            row.get::<_, bool>(2)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let Some((pub_id, commit_hash, published)) = generation else {
-                return Ok(());
-            };
-            if published {
-                return Err(store_conflict("published generation cannot be retired"));
-            }
-            clear_publication_rows(conn, device_seq)?;
-            // The tombstone and DELETE share this fenced transaction. Any error
-            // after the insert rolls both back rather than leaving an identity
-            // gap that a cloud readback could misclassify as foreign.
-            conn.execute(
-                "INSERT INTO generation_retirement_tombstones
-                 (device_seq, pub_id, commit_hash, retired_at, cause)
-                 VALUES (?1, ?2, ?3, unixepoch(), ?4)",
-                params![sql_u64(device_seq)?, pub_id, commit_hash, cause],
-            )?;
-
-            conn.execute(
-                "DELETE FROM restore_unit_runs WHERE generation = ?1 AND state = 'completed'",
-                params![sql_u64(device_seq)?],
-            )?;
-            let changed = conn.execute(
-                "DELETE FROM generations WHERE device_seq = ?1",
-                params![sql_u64(device_seq)?],
-            )?;
-            if changed != 1 {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
-            }
-            Ok(())
-        })?;
-        Ok(())
+        self.with_conn_fenced(|conn| newest_backup::retire_generation(conn, device_seq, cause))
     }
 
     // ---- dedup map ----------------------------------------------------
@@ -4169,95 +4183,6 @@ impl EngramStore {
 
     // ---- restore journal ----------------------------------------------
 
-    /// Record small progress rows, creating shared recovery metadata in the
-    /// same transaction as the first state. Old runs retain their per-row
-    /// format so recovery never mixes two sources of recovery authority.
-    /// The encoder runs only when metadata actually needs to be written.
-    pub fn record_restore_progress(
-        &self,
-        restore_id: [u8; 16],
-        entry_id: &str,
-        state: &str,
-        encode_detail: impl FnOnce() -> Result<Vec<u8>, serde_json::Error>,
-    ) -> Result<(), EngramStoreError> {
-        self.record_restore_progress_detail(restore_id, entry_id, state, None, encode_detail)
-    }
-
-    /// Persist newly verified preparation evidence with the state it certifies.
-    /// Shared recovery metadata stays write-once. Per-entry evidence lives in
-    /// the progress row so preparing many entries does not rewrite a growing run.
-    pub fn record_restore_preparation(
-        &self,
-        restore_id: [u8; 16],
-        entry_id: &str,
-        state: &str,
-        preparation: &[u8],
-        encode_detail: impl FnOnce() -> Result<Vec<u8>, serde_json::Error>,
-    ) -> Result<(), EngramStoreError> {
-        self.record_restore_progress_detail(
-            restore_id,
-            entry_id,
-            state,
-            Some(preparation),
-            encode_detail,
-        )
-    }
-
-    fn record_restore_progress_detail(
-        &self,
-        restore_id: [u8; 16],
-        entry_id: &str,
-        state: &str,
-        preparation: Option<&[u8]>,
-        encode_detail: impl FnOnce() -> Result<Vec<u8>, serde_json::Error>,
-    ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            let shared: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM restore_run_details WHERE restore_id=?1)",
-                params![restore_id],
-                |row| row.get(0),
-            )?;
-            let mut legacy_detail = None;
-            if !shared {
-                let legacy: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM restore_journal WHERE restore_id=?1)",
-                    params![restore_id],
-                    |row| row.get(0),
-                )?;
-                if legacy && preparation.is_some() {
-                    return Err(store_conflict(
-                        "prepare a new restore run rather than rewriting legacy recovery metadata",
-                    ));
-                }
-                let detail = encode_detail()
-                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-                if legacy {
-                    legacy_detail = Some(detail);
-                } else {
-                    conn.execute(
-                        "INSERT INTO restore_run_details(restore_id,detail_blob) VALUES(?1,?2)",
-                        params![restore_id, detail],
-                    )?;
-                }
-            }
-            conn.execute(
-                "INSERT INTO restore_journal(restore_id,entry_id,state,detail_blob,updated_at)
-                 VALUES(?1,?2,?3,?4,unixepoch())
-                 ON CONFLICT(restore_id,entry_id) DO UPDATE SET
-                   state=excluded.state,
-                   detail_blob=COALESCE(excluded.detail_blob,restore_journal.detail_blob),
-                   updated_at=excluded.updated_at",
-                params![
-                    restore_id,
-                    entry_id,
-                    state,
-                    preparation.or(legacy_detail.as_deref())
-                ],
-            )?;
-            Ok(())
-        })
-    }
-
     /// Bind the finalized consented plan once, after preparation and before
     /// any Installing intent. Preparation's metadata has no consented plan yet.
     pub fn finalize_restore_plan(
@@ -4316,10 +4241,32 @@ impl EngramStore {
         &self,
         restore_id: [u8; 16],
     ) -> Result<(Vec<RestoreRow>, Option<Vec<u8>>), EngramStoreError> {
+        self.read_restore_rows(restore_id, true)
+    }
+
+    /// Like [`Self::restore_rows_shared`], but leaves out the evidence of each
+    /// entry when the run has shared metadata. That evidence grows with every
+    /// restored file and is needed only to recover an interrupted restore.
+    /// Legacy runs still return their blobs, which hold the run's locations.
+    ///
+    /// Never write one of these rows back with [`Self::put_restore_state`]: a
+    /// missing blob would erase the stored evidence.
+    pub fn restore_rows_without_evidence(
+        &self,
+        restore_id: [u8; 16],
+    ) -> Result<(Vec<RestoreRow>, Option<Vec<u8>>), EngramStoreError> {
+        self.read_restore_rows(restore_id, false)
+    }
+
+    fn read_restore_rows(
+        &self,
+        restore_id: [u8; 16],
+        with_evidence: bool,
+    ) -> Result<(Vec<RestoreRow>, Option<Vec<u8>>), EngramStoreError> {
         self.inner
             .with_conn(|conn| {
                 let tx = conn.unchecked_transaction()?;
-                let detail = tx
+                let detail: Option<Vec<u8>> = tx
                     .query_row(
                         "SELECT detail_blob FROM restore_run_details WHERE restore_id=?1",
                         params![restore_id],
@@ -4327,18 +4274,21 @@ impl EngramStore {
                     )
                     .optional()?;
                 let mut stmt = tx.prepare(
-                    "SELECT entry_id, state, detail_blob FROM restore_journal
-                 WHERE restore_id = ?1 ORDER BY entry_id",
+                    "SELECT entry_id, state, CASE WHEN ?2 THEN detail_blob END
+                 FROM restore_journal WHERE restore_id = ?1 ORDER BY entry_id",
                 )?;
                 let rows = stmt
-                    .query_map(params![restore_id], |r| {
-                        Ok(RestoreRow {
-                            restore_id,
-                            entry_id: r.get(0)?,
-                            state: r.get(1)?,
-                            detail_blob: r.get(2)?,
-                        })
-                    })?
+                    .query_map(
+                        params![restore_id, with_evidence || detail.is_none()],
+                        |r| {
+                            Ok(RestoreRow {
+                                restore_id,
+                                entry_id: r.get(0)?,
+                                state: r.get(1)?,
+                                detail_blob: r.get(2)?,
+                            })
+                        },
+                    )?
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(stmt);
                 tx.commit()?;
@@ -4375,7 +4325,8 @@ impl EngramStore {
         self.inner
             .with_conn(|conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT restore_id, state, MAX(updated_at) FROM restore_journal
+                    "SELECT restore_id, state, MAX(updated_at), MAX(expiry_seen_at)
+                     FROM restore_journal
                      GROUP BY restore_id, state ORDER BY restore_id",
                 )?;
                 let rows = stmt
@@ -4384,26 +4335,46 @@ impl EngramStore {
                             fixed_bytes(row.get::<_, Vec<u8>>(0)?, "invalid restore id")?,
                             row.get::<_, String>(1)?,
                             row.get::<_, i64>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
                         ))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut summaries: Vec<RestoreRunSummary> = Vec::new();
-                for (restore_id, state, updated_at) in rows {
+                for (restore_id, state, updated_at, expiry_seen_at) in rows {
                     match summaries.last_mut() {
                         Some(last) if last.restore_id == restore_id => {
                             last.states.insert(state);
                             last.last_updated_at = last.last_updated_at.max(updated_at);
+                            last.expiry_seen_at = last.expiry_seen_at.max(expiry_seen_at);
                         }
                         _ => summaries.push(RestoreRunSummary {
                             restore_id,
                             states: std::collections::BTreeSet::from([state]),
                             last_updated_at: updated_at,
+                            expiry_seen_at,
                         }),
                     }
                 }
                 Ok(summaries)
             })
             .map_err(Into::into)
+    }
+
+    /// Remember when a look first found that the originals kept by this run had
+    /// expired, or forget it with `None`. They are deleted only if a later look
+    /// agrees, because the clock can be wrong for a single one.
+    pub fn set_restore_expiry_seen(
+        &self,
+        restore_id: [u8; 16],
+        seen_at: Option<i64>,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE restore_journal SET expiry_seen_at=?2 WHERE restore_id=?1",
+                params![restore_id, seen_at],
+            )?;
+            Ok(())
+        })
     }
 
     /// Delete every journal row of one restore run. The caller decides the run
@@ -6272,18 +6243,21 @@ impl EngramStore {
 
     pub fn backup_wipe_journal(&self) -> Result<Option<BackupWipeJournal>, EngramStoreError> {
         let row = self.inner.with_conn(|conn| {
-            conn.query_row("SELECT account_id,record_wire,phase,result_json FROM backup_wipe_journal WHERE id=1", [], |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?))
+            conn.query_row("SELECT account_id,record_wire,phase,result_json,credit_noted_act IS record_wire FROM backup_wipe_journal WHERE id=1", [], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, bool>(4)?))
             }).optional()
         })?;
-        row.map(|(account_id, record_wire, phase, result_json)| {
-            Ok(BackupWipeJournal {
-                account_id: fixed_bytes(account_id, "backup wipe account")?,
-                record_wire,
-                phase,
-                result_json,
-            })
-        })
+        row.map(
+            |(account_id, record_wire, phase, result_json, credit_noted)| {
+                Ok(BackupWipeJournal {
+                    account_id: fixed_bytes(account_id, "backup wipe account")?,
+                    record_wire,
+                    phase,
+                    result_json,
+                    credit_noted,
+                })
+            },
+        )
         .transpose()
     }
 
@@ -6291,6 +6265,10 @@ impl EngramStore {
     /// Empty bytes record a join of an already-running wipe: its identity is
     /// bound after the cloud fence lifts, without sending another act.
     /// Only an explicit fresh request may replace a completed operation.
+    ///
+    /// The caller has noted every earlier deletion for lack of credit. That is
+    /// saved with a signed record, because such a deletion leaves no trace in the
+    /// signed history that would show which of the two came first.
     pub fn prepare_backup_wipe(
         &self,
         account_id: [u8; 16],
@@ -6299,8 +6277,23 @@ impl EngramStore {
     ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let phase = if record_wire.is_empty() { "joining" } else { "prepared" };
-            let changed = conn.execute("INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase) VALUES(1,?1,?2,?4) ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,record_wire=excluded.record_wire,phase=excluded.phase,result_json=NULL WHERE ?3 AND backup_wipe_journal.phase='complete' AND backup_wipe_journal.account_id=excluded.account_id", params![account_id, record_wire, fresh, phase])?;
+            let credit_noted_act = (!record_wire.is_empty()).then_some(record_wire);
+            let changed = conn.execute("INSERT INTO backup_wipe_journal(id,account_id,record_wire,phase,credit_noted_act) VALUES(1,?1,?2,?4,?5) ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,record_wire=excluded.record_wire,phase=excluded.phase,result_json=NULL,credit_noted_act=excluded.credit_noted_act WHERE ?3 AND backup_wipe_journal.phase='complete' AND backup_wipe_journal.account_id=excluded.account_id", params![account_id, record_wire, fresh, phase, credit_noted_act])?;
             if changed != 1 { return Err(store_conflict("backup_wipe_already_recorded")); }
+            Ok(())
+        })
+    }
+
+    /// The cloud has taken in the saved act, so nothing is left to send. The
+    /// journal then waits for the wipe like a computer that joined it, and the
+    /// act is bound again from the signed history when the wipe is finished.
+    pub fn await_accepted_backup_wipe(
+        &self,
+        journal: &BackupWipeJournal,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute("UPDATE backup_wipe_journal SET record_wire=x'',phase='joining',credit_noted_act=NULL WHERE id=1 AND account_id=?1 AND record_wire=?2 AND phase='prepared'", params![journal.account_id, journal.record_wire])?;
+            if changed != 1 { return Err(store_conflict("backup_wipe_journal_changed")); }
             Ok(())
         })
     }
@@ -7404,20 +7397,6 @@ mod tests {
         let enabled: i32 = conn
             .query_row(
                 "SELECT sqlite_compileoption_used('DEFAULT_MEMSTATUS=0')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(enabled, 1);
-    }
-
-    #[test]
-    fn sqlite_dbpage_remains_enabled() {
-        // PageDb capture needs the pager's WAL-consistent view of each page.
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        let enabled: i32 = conn
-            .query_row(
-                "SELECT sqlite_compileoption_used('ENABLE_DBPAGE_VTAB')",
                 [],
                 |row| row.get(0),
             )
@@ -10384,9 +10363,29 @@ mod tests {
             Some(b"first expectation".as_slice())
         );
         assert_eq!(detail.as_deref(), Some(b"shared paths".as_slice()));
+        let (rows, detail) = s.restore_rows_without_evidence(id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].entry_id.as_str(), rows[0].state.as_str()),
+            ("a", "prepared")
+        );
+        assert!(rows[0].detail_blob.is_none());
+        assert_eq!(detail.as_deref(), Some(b"shared paths".as_slice()));
         s.inner
             .with_conn_fenced(|conn| conn.execute_batch("DROP TRIGGER refuse_preparation"))
             .unwrap();
+        // Without shared metadata the blob is the only record of the run.
+        let legacy = RestoreRow {
+            restore_id: [0x44; 16],
+            entry_id: "a".into(),
+            state: "committed".into(),
+            detail_blob: Some(b"legacy detail".to_vec()),
+        };
+        s.put_restore_state(&legacy).unwrap();
+        assert_eq!(
+            s.restore_rows_without_evidence(legacy.restore_id).unwrap(),
+            (vec![legacy], None)
+        );
         s.record_restore_preparation(
             id,
             "b",
@@ -10472,7 +10471,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_restore_metadata_follows_journal_account_lifecycle() {
+    fn shared_restore_metadata_survives_a_backup_wipe() {
         let (_dir, s) = store();
         s.record_restore_progress([7; 16], "a", "prepared", || Ok(b"paths".to_vec()))
             .unwrap();
@@ -10483,8 +10482,6 @@ mod tests {
             s.restore_rows_shared([7; 16]).unwrap().1.as_deref(),
             Some(b"paths".as_slice())
         );
-        s.clear_for_unenroll().unwrap();
-        assert_eq!(s.restore_rows_shared([7; 16]).unwrap(), (Vec::new(), None));
     }
 
     #[test]
@@ -13052,7 +13049,7 @@ mod tests {
                     if hub_cuts::is_kept_local_session_table(&table)
                         || table == UNENROLL_FLOORED_TABLE
                         || project_files::LOCAL_TABLES.contains(&table.as_str())
-                        // `finished_restores_outlive_the_enrollment`
+                        // `restores_outlive_the_enrollment`
                         || matches!(table.as_str(), "restore_journal" | "restore_run_details")
                     {
                         continue;
@@ -13086,10 +13083,12 @@ mod tests {
         assert_eq!(allocator, 0);
     }
 
-    /// The copy of the files that a restore replaced is deleted by its rows, so
-    /// they stay until then. A pause belongs to the account.
+    /// The rows of a restore are the only record of where it put the files it
+    /// replaced. A finished one deletes that copy by them, and an interrupted one
+    /// is undone by them, so they stay with their details. A pause belongs to the
+    /// account.
     #[test]
-    fn finished_restores_outlive_the_enrollment() {
+    fn restores_outlive_the_enrollment() {
         for replacing in [false, true] {
             let (_dir, s) = store();
             let account = [6; 16];
@@ -13099,10 +13098,12 @@ mod tests {
                         (1u8, ["committed", "committed"]),
                         (2, ["rolled_back", "committed"]),
                         (3, ["committed", "installing"]),
+                        (4, ["prepared", "prepared"]),
                     ] {
                         for (entry, state) in states.iter().enumerate() {
                             conn.execute(
-                                "INSERT INTO restore_journal VALUES(?1,?2,?3,NULL,1)",
+                                "INSERT INTO restore_journal(restore_id,entry_id,state,updated_at)
+                                 VALUES(?1,?2,?3,1)",
                                 params![[id; 16], entry.to_string(), state],
                             )?;
                         }
@@ -13121,24 +13122,24 @@ mod tests {
                 })
             })
             .unwrap();
+            let restores = || {
+                s.inner
+                    .with_conn(|conn| {
+                        Ok((
+                            table_rows(conn, "restore_journal")?,
+                            table_rows(conn, "restore_run_details")?,
+                        ))
+                    })
+                    .unwrap()
+            };
+            let before = restores();
+            assert_eq!((before.0.len(), before.1.len()), (8, 4));
             if replacing {
                 s.clear_for_replacement(None, false).unwrap();
             } else {
                 s.clear_for_unenroll().unwrap();
             }
-            let ids = |table: &str| -> Vec<u8> {
-                s.inner
-                    .with_conn(|conn| {
-                        conn.prepare(&format!(
-                            "SELECT DISTINCT restore_id FROM {table} ORDER BY restore_id"
-                        ))?
-                        .query_map([], |row| Ok(row.get::<_, Vec<u8>>(0)?[0]))?
-                        .collect()
-                    })
-                    .unwrap()
-            };
-            assert_eq!(ids("restore_journal"), [1, 2]);
-            assert_eq!(ids("restore_run_details"), [1, 2]);
+            assert_eq!(restores(), before);
             assert_eq!(s.backup_pause(account, 2).unwrap().is_some(), replacing);
         }
     }

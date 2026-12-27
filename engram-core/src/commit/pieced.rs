@@ -923,6 +923,38 @@ impl AuthenticatedManifest {
                 .collect(),
         }
     }
+
+    /// When the data of each entry was read, in Unix microseconds. A backup made
+    /// before carried entries kept their time names its own for all of them.
+    pub fn read_times(&self) -> std::collections::BTreeMap<String, u64> {
+        match self {
+            Self::Unpieced(verified) => verified
+                .entries
+                .iter()
+                .map(|e| (e.entry_id.clone(), e.capture_stamp))
+                .collect(),
+            Self::Pieced(authenticated) => authenticated
+                .root
+                .entries
+                .iter()
+                .map(|e| (e.entry_id.clone(), e.capture_stamp))
+                .collect(),
+        }
+    }
+
+    /// The entries whose data is older than the backup, each with the time at
+    /// which it was read, in Unix milliseconds. The root has no time of its own,
+    /// so the backup's is the newest one of an entry: if the backup read no entry
+    /// at all, none of them stands out here.
+    pub fn entries_read_earlier(&self) -> std::collections::BTreeMap<String, u64> {
+        let mut times = self.read_times();
+        let made = times.values().max().copied().unwrap_or(0);
+        times.retain(|_, read_at| *read_at < made);
+        for read_at in times.values_mut() {
+            *read_at /= 1_000;
+        }
+        times
+    }
 }
 
 /// Authenticate either body format and return its authenticated root. The
@@ -1293,6 +1325,65 @@ fn load_unpieced(
     })
 }
 
+/// Check one fetched piece against its root row and open it. Returns the piece's
+/// wire and its plaintext.
+#[cfg(feature = "client")]
+fn open_piece(
+    row: &ObjRef,
+    keys: &PieceKeys,
+    fetched: PieceReadResult,
+) -> Result<(Vec<u8>, Vec<u8>), ManifestResolveError> {
+    let id = row.object_id;
+    let wire = fetched?.ok_or(ManifestResolveError::PieceMissing(id))?;
+    if wire.len() as u64 != row.wire_len || *blake3::hash(&wire).as_bytes() != row.wire_b3 {
+        return Err(ManifestResolveError::PieceWireMismatch(id));
+    }
+    let encoding = crate::envelope::Encoding::from_u8(row.encoding_id)
+        .ok_or(ManifestResolveError::PieceOpenFailed(id))?;
+    let bmk = keys
+        .bmks
+        .get(&row.key_epoch)
+        .ok_or(ManifestResolveError::PieceKeyUnavailable(row.key_epoch))?;
+    let context = crate::envelope::ObjectContext {
+        account_id: keys.account_id,
+        keyset_id: keys.keyset_id,
+        key_epoch: row.key_epoch,
+        object_type: ObjectType::IndexPiece,
+        object_id: id,
+        encoding,
+    };
+    let plaintext = crate::envelope::open(bmk, &context, &wire)
+        .map_err(|_| ManifestResolveError::PieceOpenFailed(id))?;
+    if plaintext.len() as u64 != row.raw_len || piece_digest(&plaintext) != row.digest {
+        return Err(ManifestResolveError::PieceDigestMismatch(id));
+    }
+    Ok((wire, plaintext))
+}
+
+/// The pieces of `rows` that are missing or damaged. The loader stops at the
+/// first one, so a check that wants all of them asks here about the rows after
+/// it. A piece that could not be read is left out, since it may be intact.
+#[cfg(feature = "client")]
+pub fn damaged_pieces(
+    rows: &[ObjRef],
+    keys: &PieceKeys,
+    mut fetch_pieces: impl FnMut(&[[u8; 16]]) -> Vec<PieceReadResult>,
+    width: usize,
+) -> Vec<[u8; 16]> {
+    let mut damaged = Vec::new();
+    for batch in rows.chunks(width.clamp(1, 8)) {
+        let ids: Vec<_> = batch.iter().map(|row| row.object_id).collect();
+        for (row, fetched) in batch.iter().zip(fetch_pieces(&ids)) {
+            damaged.extend(
+                open_piece(row, keys, fetched)
+                    .err()
+                    .and_then(|error| error.damaged_piece()),
+            );
+        }
+    }
+    damaged
+}
+
 /// Like [`load_entries`], reading bounded windows of independent pieces. A
 /// fetch returns one result per input ID, in that order. Authentication and
 /// the first refusal are still in root-table order.
@@ -1363,33 +1454,7 @@ pub fn load_entries_batched<'a>(
                 );
                 for (&piece_index, wire) in batch.iter().zip(results) {
                     let row = &root.pieces[piece_index];
-                    let wire = wire?.ok_or(ManifestResolveError::PieceMissing)?;
-                    if wire.len() as u64 != row.wire_len
-                        || *blake3::hash(&wire).as_bytes() != row.wire_b3
-                    {
-                        return Err(ManifestResolveError::PieceWireMismatch);
-                    }
-                    let encoding = crate::envelope::Encoding::from_u8(row.encoding_id)
-                        .ok_or(ManifestResolveError::PieceOpenFailed)?;
-                    let bmk = keys
-                        .bmks
-                        .get(&row.key_epoch)
-                        .ok_or(ManifestResolveError::PieceKeyUnavailable(row.key_epoch))?;
-                    let context = crate::envelope::ObjectContext {
-                        account_id: keys.account_id,
-                        keyset_id: keys.keyset_id,
-                        key_epoch: row.key_epoch,
-                        object_type: ObjectType::IndexPiece,
-                        object_id: row.object_id,
-                        encoding,
-                    };
-                    let plaintext = crate::envelope::open(bmk, &context, &wire)
-                        .map_err(|_| ManifestResolveError::PieceOpenFailed)?;
-                    if plaintext.len() as u64 != row.raw_len
-                        || piece_digest(&plaintext) != row.digest
-                    {
-                        return Err(ManifestResolveError::PieceDigestMismatch);
-                    }
+                    let (wire, plaintext) = open_piece(row, keys, wire)?;
                     let piece = decode_index_piece(&plaintext)?;
                     let segments = &expected[piece_index];
                     if !segments_match(root, segments, &piece) {

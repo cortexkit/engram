@@ -6,7 +6,7 @@
 //! conversation for as long as that lasts. So this computer asks first, and
 //! leaves the old container alone until there is credit and room.
 
-use super::super::scheduler::session_recovery_now_ms;
+use super::super::scheduler::session_wait_now_ms;
 use crate::*;
 use std::collections::BTreeMap;
 
@@ -32,8 +32,8 @@ struct RoomState {
     promised: BTreeMap<[u8; 16], Promise>,
 }
 
-/// A conversation whose new copy the cloud wouldn't take. Times are in Unix
-/// milliseconds.
+/// A conversation whose new copy the cloud wouldn't take. Times are by
+/// `session_wait_now_ms`.
 #[derive(Clone, Copy)]
 pub(crate) struct RoomWait {
     pub(crate) looked_at_ms: u64,
@@ -144,7 +144,7 @@ impl EngramState {
         session: [u8; 16],
         held: u64,
     ) -> Result<bool, engram_store::EngramStoreError> {
-        let now = session_recovery_now_ms();
+        let now = session_wait_now_ms();
         let mut wait = RoomWait {
             looked_at_ms: now,
             compared_at_ms: now,
@@ -220,13 +220,10 @@ impl EngramState {
         store: &engram_store::EngramStore,
         session: [u8; 16],
     ) -> Result<bool, engram_store::EngramStoreError> {
-        let Some(wait) = self.room_wait(session).filter(|wait| {
-            within(
-                wait.compared_at_ms,
-                session_recovery_now_ms(),
-                COMPARE_AGAIN_MS,
-            )
-        }) else {
+        let Some(wait) = self
+            .room_wait(session)
+            .filter(|wait| within(wait.compared_at_ms, session_wait_now_ms(), COMPARE_AGAIN_MS))
+        else {
             return Ok(false);
         };
         if self.first_copy_fits(target, ks, store, session, wait.held)? {

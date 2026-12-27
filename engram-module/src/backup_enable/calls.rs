@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 use engram_store::BackupRequestUpdate;
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    coordinator::{Setup, State},
+    coordinator::{Setup, State, WaitingBackups},
     flow, SetupCoordinator,
 };
 
@@ -146,14 +146,29 @@ pub(super) fn way_back(state: &EngramState) -> Option<Setup> {
 
 fn way_back_from(state: &EngramState, enrolled: &crate::keystore::PersistedState) -> Option<Setup> {
     use crate::enrollment::replace::FellOut;
-    Some(match state.fell_out_of(enrolled)? {
+    let setup = match state.fell_out_of(enrolled)? {
         FellOut::Removed => Setup::new(State::Removed),
         FellOut::KeysLost { alone } => Setup {
             alone,
             ..Setup::new(State::KeysLost)
         },
         FellOut::Copied => Setup::new(State::Copied),
+    };
+    Some(Setup {
+        waiting_backups: waiting_backups(state),
+        ..setup
     })
+}
+
+/// The backups that getting back in deletes. The page only gives a hint, so a
+/// store that can't be read counts as one without any.
+pub(super) fn waiting_backups(state: &EngramState) -> Option<Box<WaitingBackups>> {
+    let waiting = state.store.as_ref()?.list_unpublished_generations().ok()?;
+    let newest = waiting.iter().map(|backup| backup.created_at).max()?;
+    Some(Box::new(WaitingBackups {
+        count: waiting.len(),
+        newest_at_ms: newest.saturating_mul(1_000),
+    }))
 }
 
 /// The setup of a computer that is enrolled for cloud backup.
@@ -201,7 +216,10 @@ pub(crate) async fn handle(state: &Arc<EngramState>, method: &str, params: Value
             return super::join::cancel_installing(state, key.as_deref());
         }
         let _admission = state.backup_setup.admission.lock().await;
-        if let Some(setup) = state.backup_setup.cancel_question(key.as_deref()) {
+        if let Some(mut setup) = state.backup_setup.cancel_question(key.as_deref()) {
+            if setup.state.is_way_back() {
+                setup.waiting_backups = waiting_backups(state);
+            }
             return Ok(reply(setup));
         }
         if state.backup_setup.joining() {
@@ -258,7 +276,7 @@ fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
     if state.backup_setup.busy() {
         let current = state.backup_setup.snapshot();
         if current.request_key.as_deref() == Some(&key) {
-            if current.quota_bytes != Some(quota) {
+            if current.quota_bytes.map(NonZeroU64::get) != Some(quota) {
                 return Err(Refusal::new(
                     "invalid_request",
                     "requestKey was already used with a different quotaBytes",
@@ -284,7 +302,7 @@ fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
         Refusal::new("busy", "Recovery or enrollment is running on this computer")
     })?;
     let gone = state.setup_of_a_gone_account().map(|old| old.account_id);
-    if ceremony_pending(&scope.store, gone).map_err(crate::store_error)? {
+    if ceremony_pending(&scope.store, gone, None).map_err(crate::store_error)? {
         return Err(Refusal::new(
             "busy",
             "Recovery or enrollment is pending on this computer",
@@ -374,7 +392,7 @@ async fn finish(state: &Arc<EngramState>, mut outcome: flow::Outcome) {
         .setup
         .request_key
         .clone()
-        .zip(outcome.setup.quota_bytes)
+        .zip(outcome.setup.quota_bytes.map(NonZeroU64::get))
         .or_else(|| {
             outcome
                 .pending

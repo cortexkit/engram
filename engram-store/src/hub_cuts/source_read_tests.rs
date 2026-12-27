@@ -310,3 +310,75 @@ fn an_upload_frame_read_rejects_payload_bytes_that_disagree_with_the_index() {
     assert!(matches!(frame(take), Err(HubSourceReadError::Mismatch)));
     assert!(frame(0..(5 * RECORD) as u64).is_ok());
 }
+
+#[test]
+fn an_upload_frame_needs_every_frozen_record_and_asks_for_the_pruned_ones() {
+    let (dir, store, item) = source("source-read-frame-pruned");
+    let store = store.enrollment_scope().unwrap();
+    prune_confirmed_prefix(&store);
+    assert!(matches!(seal_source(&store, &item), CutOutcome::Row(_)));
+    let row = store.hub_source_cut(ID).unwrap().unwrap().row;
+    let range = store.verify_hub_source_range(&row, &item).unwrap().unwrap();
+    let frame = |take: std::ops::Range<u64>, pruned: &[u64]| {
+        store.read_hub_source_frame(
+            SESSION,
+            STREAM,
+            HubFrameRange {
+                floor: range.floor,
+                chaining: range.chaining,
+                tail: &range.tail,
+                records: &range.records,
+            },
+            take,
+            |missing| {
+                assert_eq!(missing, pruned);
+                Ok(missing
+                    .iter()
+                    .map(|&seq| {
+                        let index = seq as usize - 1;
+                        let offset = (index * RECORD) as u64;
+                        let bytes = encode_record_frame(STREAM, offset, &payload(index)).unwrap();
+                        (seq, bytes)
+                    })
+                    .collect())
+            },
+        )
+    };
+    let record = RECORD as u64;
+    // Sequences 1 to 12 were pruned; the record at index 11 has sequence 12.
+    assert_eq!(
+        frame(10 * record + 1..14 * record - 1, &[11, 12]).unwrap(),
+        [
+            &payload(10)[1..],
+            &payload(11)[..],
+            &payload(12)[..],
+            &payload(13)[..RECORD - 1]
+        ]
+        .concat()
+    );
+    // The first and the last frame touch both ends of the frozen list.
+    assert_eq!(frame(0..1, &[1]).unwrap(), [0]);
+    assert_eq!(
+        frame(item.end_offset - 1..item.end_offset, &[]).unwrap(),
+        [RECORDS as u8 - 1]
+    );
+
+    let db = raw_db(&dir);
+    db.execute(
+        "UPDATE session_record_index SET start_offset=start_offset+1 WHERE session_ref=?1 AND seq=16",
+        params![SESSION],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=20",
+        params![SESSION],
+    )
+    .unwrap();
+    for damaged in [15 * record..16 * record, 18 * record..21 * record] {
+        assert!(matches!(
+            frame(damaged, &[]),
+            Err(HubSourceReadError::Mismatch)
+        ));
+    }
+    assert_eq!(frame(16 * record..17 * record, &[]).unwrap(), payload(16));
+}

@@ -14,7 +14,6 @@
 //! startup or Worker-build failure is a test failure; there is no simulated
 //! fallback. The pinned Wrangler resolves configuration and manages local R2;
 //! one direct Miniflare runtime serves requests without Wrangler's HTTP proxy.
-//! Set ENGRAM_RUNTIME_PROXY=1 only for transport comparisons with wrangler dev.
 //! All listeners bind to `127.0.0.1`, and every R2 management command includes
 //! `--local`, so the harness cannot address a deployed Worker or remote bucket.
 //!
@@ -210,7 +209,6 @@ impl<T> Drop for ScenarioGuard<'_, T> {
 /// test; since 4.130 the proxy retries a GET or HEAD that hit this, and any
 /// other failed request is answered with a 500 while the dev server keeps
 /// running (workers-sdk pull requests 15207 and 15252).
-/// `engram-worker/tests/proxy-idle-race.sh` reproduces it against any Wrangler.
 const WRANGLER_VERSION: &str = "4.151.3";
 const JWT_KID: &str = "engram-real-worker-e2e";
 const JWT_SEED: [u8; 32] = [0xA5; 32];
@@ -1151,7 +1149,7 @@ pub struct WorkerHarness {
     port: u16,
     jwks: Option<LocalJwks>,
     worker: Option<WorkerProcess>,
-    /// How many times this harness has started Wrangler; every start after
+    /// How many times this harness has started the runtime; every start after
     /// the first is a restart and is marked as one in the log.
     wrangler_starts: usize,
     spawn_log_start: u64,
@@ -1159,7 +1157,6 @@ pub struct WorkerHarness {
     test_clock: bool,
     credit: bool,
     bindings: HarnessBindings,
-    session_databases: std::collections::BTreeMap<String, PathBuf>,
     /// Script Wrangler runs as `workerd` so its own output is kept (see
     /// `evidence`); `None` when it could not be written, with the reason in
     /// the log.
@@ -1287,7 +1284,6 @@ impl WorkerHarness {
             test_clock,
             credit,
             bindings,
-            session_databases: std::collections::BTreeMap::new(),
             workerd_wrapper,
         };
         for fixture in fixtures {
@@ -1338,18 +1334,6 @@ impl WorkerHarness {
 
     pub fn persist_dir(&self) -> &Path {
         &self.persist_dir
-    }
-
-    /// Open a child-process diagnostic log that will be copied into failure bundles.
-    pub fn diagnostic_log(&self, name: &str) -> std::io::Result<fs::File> {
-        assert!(
-            !name.is_empty() && !name.contains(['/', '\\']),
-            "diagnostic log needs a file name"
-        );
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.root.join(name))
     }
 
     /// Restarting the local runtime is the only supported way to force a cold
@@ -1488,43 +1472,6 @@ impl WorkerHarness {
         Ok(value)
     }
 
-    /// Count session rows from the stored schema. Remember the database path
-    /// before purge: deleteAll can erase Miniflare's name row along with data,
-    /// so rediscovering by name afterwards would mistake lost identity for proof
-    /// that every application row was deleted.
-    pub fn session_row_residue(
-        &mut self,
-        account: [u8; 16],
-        session: [u8; 16],
-    ) -> Result<Vec<(String, i64)>, String> {
-        self.account_claims.claim(account);
-        let name = format!("{}:{}", hex(&account), hex(&session));
-        let known = self.session_databases.get(&name).cloned();
-        let (path, counts) = self.with_worker_stopped(|persist_dir| {
-            let (connection, path) = match known {
-                Some(path) => {
-                    match fs::metadata(&path) {
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((path, Vec::new())),
-                        Err(error) => return Err(error.to_string()),
-                        Ok(_) => {}
-                    }
-                    let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
-                    (connection, path)
-                }
-                None => open_named_do(persist_dir, &name)?,
-            };
-            let mut statement = connection.prepare("SELECT name FROM sqlite_master WHERE type='table' AND substr(name,1,3)='v2_' ORDER BY name").map_err(|e| e.to_string())?;
-            let names = statement.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-            let counts = names.into_iter().map(|name| {
-                let count = connection.query_row(&format!("SELECT COUNT(*) FROM \"{}\"", name.replace('"', "\"\"")), [], |row| row.get::<_, i64>(0)).map_err(|e| e.to_string())?;
-                Ok((name, count))
-            }).collect::<Result<Vec<_>, String>>()?;
-            Ok((path, counts))
-        })?;
-        self.session_databases.insert(name, path);
-        Ok(counts)
-    }
-
     pub fn append_control_record_leaving_roster_projection_stale(
         &mut self,
         account_id: [u8; 16],
@@ -1586,123 +1533,48 @@ impl WorkerHarness {
         } else {
             format!("RESTART (start #{})", self.wrangler_starts)
         };
-        let proxy_runtime = std::env::var_os("ENGRAM_RUNTIME_PROXY").is_some();
-        let runtime_name = if proxy_runtime {
-            "wrangler"
-        } else {
-            "direct Miniflare"
-        };
         evidence::record(
             &self.root,
             &format!(
-                "harness {kind}: starting {runtime_name} on port {} (Worker builds in this process: {builds})",
+                "harness {kind}: starting direct Miniflare on port {} (Worker builds in this process: {builds})",
                 self.port
             ),
         );
         let stderr = log
             .try_clone()
             .map_err(|error| format!("clone Wrangler log handle: {error}"))?;
-        // ENGRAM_RUNTIME_PROXY retains Wrangler's forwarding proxy for comparing
-        // idle-boundary and unread-body failures against the direct runtime.
-        // Normal tests address Miniflare's user runtime directly, so mutations
-        // cannot fail on a stale pooled socket in an extra forwarding hop.
-        let mut command = if proxy_runtime {
-            Command::new(&self.wrangler)
-        } else {
-            Command::new("node")
-        };
-        if proxy_runtime {
-            command
-                .current_dir(&build.dir)
-                .arg("dev")
-                .arg("--local")
-                .arg("--ip")
-                .arg("127.0.0.1")
-                .arg("--port")
-                .arg(self.port.to_string())
-                .arg("--inspector-port")
-                // Keep the inspector kernel-allocated at bind time. A port
-                // selected then released here can be taken by Miniflare's
-                // loopback server before workerd starts, leaving runtime.ready
-                // waiting forever for the inspector's listen event.
-                .arg("0")
-                .arg("--persist-to")
-                .arg(&self.persist_dir)
-                // The derived config: no `[build]`, so this start compiles nothing.
-                .arg("--config")
-                .arg(&build.config)
-                // A second worker in the same process: the stand-in for the
-                // account service's usage ingest, which the engram Worker's
-                // USAGE_INGEST service binding resolves to by service name.
-                .arg("--config")
-                .arg(
-                    self.manifest_dir
-                        .join("tests/usage-ingest-stub/wrangler.toml"),
-                )
-                .arg("--var")
-                .arg(format!("ACCOUNT_JWKS_URL:{jwks_url}"))
-                .arg("--var")
-                .arg("ENGRAM_ENFORCE_ATTESTATION:0")
-                .arg("--var")
-                .arg(format!(
-                    "ENGRAM_CLOUD_PLANE_VERSION:{}",
-                    self.bindings.cloud_plane_version
-                ))
-                .arg("--var")
-                .arg(format!("RECEIPT_KEY:{}", hex(&RECEIPT_KEY)))
-                // `--log-level debug` captures runtime diagnostics for failure bundles:
-                // Wrangler prints workerd's debug and info lines too, not only its
-                // warnings, and makes miniflare start workerd with `--verbose`.
-                // miniflare still drops some workerd lines (stack dumps, for
-                // one), which is why workerd's raw output is also copied by the
-                // wrapper below. Wrangler's whole stdout and stderr go to
-                // `wrangler.log`.
-                .arg("--log-level")
-                .arg("debug")
-                .arg("--show-interactive-dev-session=false");
-            if self.bindings.worker_token_seed {
-                command
-                    .arg("--var")
-                    .arg(format!("WORKER_TOKEN_SEED:{}", hex(&WORKER_TOKEN_SEED)));
-            }
-            if self.bindings.test_row_counters {
-                command.arg("--var").arg("TEST_ROW_COUNTERS:1");
-            }
-            if self.credit {
-                command.arg("--var").arg("ENGRAM_CREDIT:1");
-            }
-        } else {
-            let mut bindings = serde_json::json!({
-                "ACCOUNT_JWKS_URL": jwks_url,
-                "ENGRAM_ENFORCE_ATTESTATION": "0",
-                "ENGRAM_CLOUD_PLANE_VERSION": self.bindings.cloud_plane_version.to_string(),
-                "RECEIPT_KEY": hex(&RECEIPT_KEY),
-            });
-            if self.bindings.worker_token_seed {
-                bindings["WORKER_TOKEN_SEED"] = hex(&WORKER_TOKEN_SEED).into();
-            }
-            if self.bindings.test_row_counters {
-                bindings["TEST_ROW_COUNTERS"] = "1".into();
-            }
-            if self.test_clock {
-                bindings["TEST_CLOCK"] = "1".into();
-            }
-            if self.credit {
-                bindings["ENGRAM_CREDIT"] = "1".into();
-            }
-            command
-                .current_dir(&build.dir)
-                .arg(self.manifest_dir.join("tests/direct-runtime.cjs"))
-                .arg(&build.config)
-                .arg(
-                    self.manifest_dir
-                        .join("tests/usage-ingest-stub/wrangler.toml"),
-                )
-                .arg(&self.persist_dir)
-                .arg(self.port.to_string())
-                .arg("0")
-                .arg(bindings.to_string());
+        // Address the user runtime directly rather than adding a forwarding hop.
+        let mut command = Command::new("node");
+        let mut bindings = serde_json::json!({
+            "ACCOUNT_JWKS_URL": jwks_url,
+            "ENGRAM_ENFORCE_ATTESTATION": "0",
+            "ENGRAM_CLOUD_PLANE_VERSION": self.bindings.cloud_plane_version.to_string(),
+            "RECEIPT_KEY": hex(&RECEIPT_KEY),
+        });
+        if self.bindings.worker_token_seed {
+            bindings["WORKER_TOKEN_SEED"] = hex(&WORKER_TOKEN_SEED).into();
         }
+        if self.bindings.test_row_counters {
+            bindings["TEST_ROW_COUNTERS"] = "1".into();
+        }
+        if self.test_clock {
+            bindings["TEST_CLOCK"] = "1".into();
+        }
+        if self.credit {
+            bindings["ENGRAM_CREDIT"] = "1".into();
+        }
+        command
+            .current_dir(&build.dir)
+            .arg(self.manifest_dir.join("tests/direct-runtime.cjs"))
+            .arg(&build.config)
+            .arg(
+                self.manifest_dir
+                    .join("tests/usage-ingest-stub/wrangler.toml"),
+            )
+            .arg(&self.persist_dir)
+            .arg(self.port.to_string())
+            .arg("0")
+            .arg(bindings.to_string());
         command
             .env("CI", "1")
             .env("NO_COLOR", "1")
@@ -1719,9 +1591,6 @@ impl WorkerHarness {
             )
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
-        if self.test_clock && proxy_runtime {
-            command.arg("--var").arg("TEST_CLOCK:1");
-        }
         // miniflare runs `MINIFLARE_WORKERD_PATH` in place of its bundled
         // workerd; the wrapper copies workerd's raw output, which Wrangler
         // filters, into `workerd.log`.
@@ -1729,14 +1598,14 @@ impl WorkerHarness {
             command.env("MINIFLARE_WORKERD_PATH", wrapper);
         }
         let worker = WorkerProcess::spawn(&mut command)
-            .map_err(|error| format!("start Wrangler: {error}"))?;
+            .map_err(|error| format!("start direct Miniflare: {error}"))?;
         #[cfg(not(windows))]
         let pgid = worker.child.lock().unwrap_or_else(|p| p.into_inner()).id() as i32;
         self.worker = Some(worker);
         #[cfg(not(windows))]
         {
-            // Write the record before waiting on readiness so the reaper can
-            // find the group if the test process is killed during startup.
+            // Record the worker process group before waiting for readiness so
+            // cleanup can find it if the test process is killed during startup.
             let record = OwnerRecord {
                 owner_pid: std::process::id(),
                 worker_pgid: pgid,
@@ -1884,9 +1753,9 @@ impl WorkerHarness {
                 .unwrap_or_else(|p| p.into_inner())
                 .try_wait()
         });
-        let workerd = match evidence::dead_workerd(&self.root, self.port) {
+        let workerd = match evidence::dead_workerd(&self.root) {
             Some(pid) => format!("workerd pid {pid} has exited"),
-            None => format!("workerds {:?}", evidence::workerds(&self.root, self.port)),
+            None => format!("workerds {:?}", evidence::workerds(&self.root)),
         };
         let runtime = serde_json::json!({
             "owner_pid": std::process::id(),
@@ -1894,7 +1763,7 @@ impl WorkerHarness {
             "worker_port": self.port,
             "inspector_port": 0,
             "wrangler_starts": self.wrangler_starts,
-            "workerds": format!("{:?}", evidence::workerds(&self.root, self.port)),
+            "workerds": format!("{:?}", evidence::workerds(&self.root)),
         });
         let metadata = fs::write(self.root.join("RUNTIME.json"), runtime.to_string())
             .err()
@@ -1906,7 +1775,7 @@ impl WorkerHarness {
             "real Worker on port {} at {reason}: process {exited:?}, {workerd}\n{}\n--- last {count} lines of the Wrangler log ---\n{wrangler_tail}\n{}\n{kept}",
             self.port,
             evidence::timeline(&self.root),
-            evidence::workerd_tail(&self.root, self.port),
+            evidence::workerd_tail(&self.root),
         )
     }
 
@@ -2410,76 +2279,6 @@ impl WorkerClient {
         )
     }
 
-    pub fn post_signed_operation(
-        &self,
-        account_id: [u8; 16],
-        body: Vec<u8>,
-    ) -> Result<HttpResponse, String> {
-        self.send(
-            self.authorized(
-                self.http
-                    .post(format!("{}/account/{}/op", self.base_url, hex(&account_id))),
-                false,
-            )
-            .body(body),
-        )
-    }
-
-    pub fn post_account_signed_operation(
-        &self,
-        account_id: [u8; 16],
-        body: Vec<u8>,
-    ) -> Result<HttpResponse, String> {
-        self.send(
-            self.authorized(
-                self.http
-                    .post(format!("{}/account/{}/op", self.base_url, hex(&account_id))),
-                true,
-            )
-            .body(body),
-        )
-    }
-
-    /// Post a signed operation carrying an engram-enable attestation header.
-    ///
-    /// The edge cannot forward the inbound request object, so it rebuilds one
-    /// and copies selected headers. Anything omitted from that copy vanishes
-    /// silently: the Durable Object sees absence, not a mismatch. This is the
-    /// only client surface that can observe whether the header survived the
-    /// rebuild, because the DO verifies the attestation on its own side.
-    pub fn post_account_signed_operation_with_attestation(
-        &self,
-        account_id: [u8; 16],
-        body: Vec<u8>,
-        attestation: &str,
-    ) -> Result<HttpResponse, String> {
-        self.send(
-            self.authorized(
-                self.http
-                    .post(format!("{}/account/{}/op", self.base_url, hex(&account_id))),
-                true,
-            )
-            .header("x-engram-enable-attestation", attestation)
-            .body(body),
-        )
-    }
-
-    pub fn purge_execute_with_worker_token(
-        &self,
-        account_id: [u8; 16],
-        cursor: Option<&str>,
-    ) -> Result<HttpResponse, String> {
-        let mut request = self.http.delete(format!(
-            "{}/account/{}/purge",
-            self.base_url,
-            hex(&account_id)
-        ));
-        if let Some(cursor) = cursor {
-            request = request.query(&[("cursor", cursor)]);
-        }
-        self.send(self.authorized(request, false))
-    }
-
     pub fn state(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
         self.send(
             self.authorized(
@@ -2490,34 +2289,12 @@ impl WorkerClient {
         )
     }
 
-    pub fn retain_test_row(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
-        self.send(self.authorized(
-            self.http.get(format!(
-                "{}/account/{}/state?test_retain=1",
-                self.base_url,
-                hex(&account_id)
-            )),
-            false,
-        ))
-    }
-
     /// Make the account object panic on purpose (the test binding only), so a
     /// trial can check that the panic's message reaches the runtime log.
     pub fn panic_test_object(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
         self.send(self.authorized(
             self.http.get(format!(
                 "{}/a/{}/state?test_panic=1",
-                self.base_url,
-                hex(&account_id)
-            )),
-            false,
-        ))
-    }
-
-    pub fn session_reseed_status(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
-        self.send(self.authorized(
-            self.http.get(format!(
-                "{}/account/{}/session-reseed-status",
                 self.base_url,
                 hex(&account_id)
             )),
@@ -2623,12 +2400,6 @@ impl WorkerClient {
             return plain;
         };
         let root = self.log_path.parent().unwrap_or(Path::new("."));
-        let port = self
-            .base_url
-            .rsplit(':')
-            .next()
-            .and_then(|port| port.parse().ok())
-            .unwrap_or(0);
         // A dying workerd drops its connections before its parent reaps it,
         // and until then it still counts as alive; so a request can fail a
         // moment before the death is visible. Look again for up to a second.
@@ -2638,7 +2409,7 @@ impl WorkerClient {
         let exited = loop {
             let exited = worker.lock().unwrap_or_else(|p| p.into_inner()).try_wait();
             if matches!(exited, Ok(Some(_)))
-                || evidence::dead_workerd(root, port).is_some()
+                || evidence::dead_workerd(root).is_some()
                 || Instant::now() >= deadline
             {
                 break exited;
@@ -2649,7 +2420,7 @@ impl WorkerClient {
             Ok(Some(status)) => format!("local Worker runtime exited ({status})"),
             // Wrangler can outlive its workerd for a while, or replace it; a
             // dead workerd is the runtime failing all the same.
-            _ => match evidence::dead_workerd(root, port) {
+            _ => match evidence::dead_workerd(root) {
                 Some(pid) => format!(
                     "local Worker runtime's workerd (pid {pid}) has exited, Wrangler still running; {plain};"
                 ),
@@ -2667,7 +2438,7 @@ impl WorkerClient {
             "{what} during {scenario}; last runtime restart owner: {}\n{}\n--- last {count} lines of the Wrangler log ---\n{tail}\n{}\n{kept}",
             self.runtime_gate.as_ref().map_or("untracked standalone runtime", |gate| gate.restart_owner()),
             evidence::timeline(root),
-            evidence::workerd_tail(root, port)
+            evidence::workerd_tail(root)
         )
     }
 
@@ -3429,13 +3200,9 @@ mod cascade_tests {
         let mut harness = WorkerHarness::start(wrangler, &[]).unwrap();
         let client = harness.client_for_account([0x9A; 16]).unwrap();
         let wrangler_pid = harness.worker.as_ref().unwrap().child.lock().unwrap().id();
-        let started = evidence::workerds(&harness.root, harness.port);
-        let workerd = started
-            .runtime()
+        let workerd = *evidence::workerds(&harness.root)
+            .last()
             .expect("wrapper recorded the Worker runtime");
-        // The default runtime is one direct Miniflare process: there is no
-        // Wrangler dev proxy in front of the Worker runtime.
-        assert!(started.proxy().is_none(), "{started:?}");
         assert_ne!(
             workerd, wrangler_pid,
             "the pid must be workerd's, not Wrangler's"
@@ -3584,7 +3351,6 @@ mod runtime_gate_tests {
             test_clock: true,
             credit: false,
             bindings: HarnessBindings::default(),
-            session_databases: Default::default(),
             workerd_wrapper: None,
         };
         let gate = harness.runtime_gate();

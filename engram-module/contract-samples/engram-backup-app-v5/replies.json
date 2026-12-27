@@ -17,7 +17,9 @@
                   "overwrites": "nothing outside that folder",
                   "params": {
                     "device": "00000000000000000000000000000001",
+                    "entry": "configs/tree",
                     "generation": 1,
+                    "manifestId": "11111111111111111111111111111111",
                     "paths": [
                       "configs/tree/data.bin"
                     ],
@@ -49,7 +51,9 @@
                   "overwrites": "nothing outside that folder",
                   "params": {
                     "device": "00000000000000000000000000000001",
+                    "entry": "configs/tree",
                     "generation": 1,
+                    "manifestId": "11111111111111111111111111111111",
                     "paths": [
                       "configs/tree/notes"
                     ],
@@ -80,7 +84,9 @@
                   "overwrites": "nothing outside that folder",
                   "params": {
                     "device": "00000000000000000000000000000001",
+                    "entry": "configs/tree",
                     "generation": 1,
+                    "manifestId": "11111111111111111111111111111111",
                     "paths": [
                       "configs/tree"
                     ],
@@ -102,6 +108,21 @@
         "code": "browse_path_not_found",
         "detail": {},
         "message": "No backup directory matches this path."
+      }
+    },
+    "computer-removal": {
+      "frame": "response",
+      "method": "engram.revoke",
+      "reply": {
+        "result": {
+          "complete": true,
+          "keyEpoch": 1,
+          "revoked": true,
+          "rotation": "landed"
+        }
+      },
+      "request": {
+        "devicePseudonym": "33333333333333333333333333333333"
       }
     },
     "computers": {
@@ -160,6 +181,71 @@
             }
           ]
         }
+      }
+    },
+    "computers-own-old-entry": {
+      "frame": "response",
+      "method": "backup.computers",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "addedAt": 1799999940000,
+              "computer": "00000000000000000000000000000001",
+              "lastBackupAt": 1800000000000,
+              "lastGeneration": 2,
+              "machine": null,
+              "name": "Example computer",
+              "restorePoints": 1,
+              "state": "up_to_date",
+              "thisComputer": true
+            },
+            {
+              "addedAt": 1799999940000,
+              "computer": "22222222222222222222222222222222",
+              "machine": "0123456789abcdef0123456789abcdef",
+              "name": "Example peer",
+              "replacedBy": "00000000000000000000000000000001",
+              "restorePoints": 0,
+              "state": "behind",
+              "thisComputer": false
+            }
+          ]
+        }
+      }
+    },
+    "computers-removed-computer": {
+      "frame": "response",
+      "method": "backup.computers",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "addedAt": 1799999940000,
+              "computer": "00000000000000000000000000000001",
+              "lastBackupAt": 1800000000000,
+              "lastGeneration": 1,
+              "machine": null,
+              "name": "Example computer",
+              "restorePoints": 1,
+              "state": "up_to_date",
+              "thisComputer": true
+            },
+            {
+              "computer": "33333333333333333333333333333333",
+              "lastBackupAt": 1800000000000,
+              "lastGeneration": 1,
+              "machine": null,
+              "name": "Example peer",
+              "removed": true,
+              "restorePoints": 1,
+              "thisComputer": false
+            }
+          ]
+        }
+      },
+      "request": {
+        "includeRemoved": true
       }
     },
     "computers-with-names": {
@@ -359,6 +445,48 @@
         }
       }
     },
+    "delete-preview-removed-computer-everything": {
+      "frame": "response",
+      "method": "backup.delete_restore_points",
+      "reply": {
+        "result": {
+          "computer": "66666666666666666666666666666666",
+          "delete": [
+            {
+              "generation": 4,
+              "manifestId": "6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a"
+            },
+            {
+              "generation": 5,
+              "manifestId": "67676767676767676767676767676767"
+            }
+          ],
+          "keep": [],
+          "remaining": 0,
+          "removesLast": true,
+          "viewDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    "delete-preview-removed-computer-keeps-last-copy": {
+      "frame": "response",
+      "method": "backup.delete_restore_points",
+      "reply": {
+        "result": {
+          "computer": "66666666666666666666666666666666",
+          "delete": [],
+          "freesAboutBytes": 0,
+          "keep": [
+            {
+              "generation": 4,
+              "reason": "holds_last_copy"
+            }
+          ],
+          "remaining": 0,
+          "viewDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
     "delete-unsupported-computers": {
       "frame": "error",
       "method": "backup.delete_restore_points",
@@ -479,6 +607,24 @@
             "code": "export_failed",
             "detail": {
               "message": "no recovery wrapper can open generation 1: the chain-named wrapper is not stored cloud-side"
+            }
+          },
+          "startedAt": 1800000000000
+        }
+      }
+    },
+    "export-status-interrupted-after-absence": {
+      "frame": "response",
+      "method": "export.status",
+      "reply": {
+        "result": {
+          "bytesDone": 0,
+          "objectsDone": 0,
+          "phase": "failed",
+          "refusal": {
+            "code": "interrupted_by_restart",
+            "detail": {
+              "message": "The job stopped when Backup and Restore restarted."
             }
           },
           "startedAt": 1800000000000
@@ -822,6 +968,23 @@
           "sentence": "Cloud backup is paused: add credit to your CortexKit account. Your backups are deleted on 2030-02-20 unless credit is added.",
           "state": "out_of_credit",
           "usedBytes": 25019
+        }
+      }
+    },
+    "overview-paused-after-upload-lapses": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "paused",
+          "lastBackupAt": 1800000000000,
+          "paused": {},
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "Backups are paused until you resume them. The backup that was uploading goes on after that. Keep this computer on and online longer, until the backup finishes. The last upload sent 7 of 19 pieces before it had to start over.",
+          "state": "paused"
         }
       }
     },
@@ -1279,6 +1442,7 @@
               "entries": 1,
               "generation": 1,
               "kind": "manual",
+              "manifestId": "11111111111111111111111111111111",
               "newBytes": 12417,
               "objects": 3,
               "sizeBytes": 96014,
@@ -1308,6 +1472,7 @@
               "entries": 1,
               "generation": 1,
               "kind": "manual",
+              "manifestId": "11111111111111111111111111111111",
               "newBytes": 12417,
               "objects": 3,
               "sizeBytes": 96014,
@@ -1327,6 +1492,7 @@
               "entries": 1,
               "generation": 2,
               "kind": "manual",
+              "manifestId": "11111111111111111111111111111111",
               "newBytes": 12417,
               "objects": 4,
               "sizeBytes": 96014,
@@ -1351,6 +1517,37 @@
               "deletable": true,
               "deletableReason": null,
               "generation": 5,
+              "manifestId": "11111111111111111111111111111111",
+              "state": "kept",
+              "thisComputer": false
+            }
+          ]
+        }
+      }
+    },
+    "restore-points-removed-computer-last-copies": {
+      "frame": "response",
+      "method": "backup.list",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "capturedAt": 1800000000000,
+              "computer": "66666666666666666666666666666666",
+              "deletable": false,
+              "deletableReason": "holds_last_copy",
+              "generation": 4,
+              "manifestId": "11111111111111111111111111111111",
+              "state": "kept",
+              "thisComputer": false
+            },
+            {
+              "capturedAt": 1800000000000,
+              "computer": "66666666666666666666666666666666",
+              "deletable": false,
+              "deletableReason": "holds_last_copy",
+              "generation": 5,
+              "manifestId": "11111111111111111111111111111111",
               "state": "kept",
               "thisComputer": false
             }
@@ -1375,6 +1572,7 @@
               "entries": 1,
               "generation": 1,
               "kind": "manual",
+              "manifestId": "11111111111111111111111111111111",
               "newBytes": 12417,
               "objects": 3,
               "sizeBytes": 96014,
@@ -1394,6 +1592,7 @@
               "entries": 1,
               "generation": 2,
               "kind": "manual",
+              "manifestId": "11111111111111111111111111111111",
               "newBytes": 12417,
               "objects": 4,
               "sizeBytes": 96014,

@@ -193,6 +193,8 @@ mod private_target {
             let refusal = state.restore_run(&request(generation, root)).unwrap_err();
             assert_eq!(refusal.0, "restore_target_unsafe", "{refusal:?}");
             assert!(scratch_empty(&state));
+            let authors = state.store.as_ref().unwrap().restored_authors("claustrum");
+            assert!(authors.unwrap().is_empty(), "nothing was restored");
         }
         assert_eq!(fs::read(added.join("concurrent")).unwrap(), b"keep me");
         assert_eq!(fs::read_dir(&added).unwrap().count(), 1);
@@ -422,6 +424,7 @@ fn mixed_epoch_deduplicated_generation_restores_and_verifies_after_rotation() {
 
     let source = StagingSource {
         job_reads: None,
+        repeated: None,
         staging_dir: current,
         staging_root: staging_root.into(),
         cloud: None,
@@ -520,9 +523,10 @@ fn restored_single_file(
 }
 
 /// SQLite replays whatever write-ahead log it finds beside a database file, so
-/// putting a database back must not leave the old log there.
+/// putting a database back must not leave the old log there. Only a restore of
+/// the whole entry takes it away, and the caller has to ask for that.
 #[test]
-fn restoring_a_database_by_its_file_path_leaves_no_old_log_beside_it() {
+fn restoring_a_database_beside_an_old_log_takes_its_whole_entry() {
     let _kdf_slot = kdf();
     let (home, state) = fleet_backup_test_fixture();
     let source = home.join("sqlite-source");
@@ -567,6 +571,17 @@ fn restoring_a_database_by_its_file_path_leaves_no_old_log_beside_it() {
         file.file_name().unwrap().to_str().unwrap()
     );
     let mut request = json!({"generation": generation, "targetRoot": root, "paths": [selector]});
+    for overwrite in [false, true] {
+        request["overwrite"] = json!(overwrite);
+        let refusal = state.restore_run(&request).unwrap_err();
+        assert_eq!(refusal.0, "restore_whole_entry_required", "{refusal:?}");
+        assert!(refusal.1.contains("single/data"), "{refusal:?}");
+        assert_eq!(std::fs::read(&note).unwrap(), b"added since");
+        assert!(beside("-wal").exists());
+    }
+
+    request["paths"] = json!(["single/data"]);
+    request["overwrite"] = json!(false);
     let refusal = state.restore_run(&request).unwrap_err();
     assert_eq!(refusal.0, "would_overwrite", "{refusal:?}");
     assert!(refusal.1.contains("note.txt"), "{refusal:?}");
@@ -617,6 +632,791 @@ fn a_file_goes_into_a_folder_behind_a_link_but_never_through_one_inside_it() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// The path of a file can also be the ID of another entry. The entry that comes
+/// with the path decides which of the two is restored.
+#[test]
+fn a_file_and_an_entry_of_the_same_name_are_restored_apart() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let source = home.join("same-name-source");
+    for (folder, file, bytes) in [
+        ("docs", "index", "a file"),
+        ("indexes", "page", "another entry"),
+    ] {
+        std::fs::create_dir_all(source.join(folder)).unwrap();
+        std::fs::write(source.join(folder).join(file), bytes).unwrap();
+    }
+    let descriptor = home.join("same-name-catalog.json");
+    let entry = |id: &str, path: &str| json!({"entry_id":id,"class":"portable","mechanism":"filetree","path":path});
+    let catalog = json!({"schema_version":1,"module_id":"single","entries":[
+        entry("single/docs", "docs"), entry("single/docs/index", "indexes"),
+    ]});
+    std::fs::write(&descriptor, catalog.to_string()).unwrap();
+    let run = state
+        .backup_run_management(&json!({
+            "descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true,
+        }))
+        .unwrap();
+    for (entry, restored, bytes, other) in [
+        (
+            "single/docs",
+            "single_docs/index",
+            "a file",
+            "single_docs_index",
+        ),
+        (
+            "single/docs/index",
+            "single_docs_index/page",
+            "another entry",
+            "single_docs",
+        ),
+    ] {
+        let root = home.join(entry.replace('/', "-"));
+        state
+            .restore_run(&json!({
+                "generation": run["generation"], "targetRoot": root, "entry": entry,
+                "paths": ["single/docs/index"],
+            }))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(restored)).unwrap(), bytes);
+        assert!(!root.join(other).exists(), "{entry}");
+    }
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A database can be one of many files in a folder, and an old log beside it is
+/// replayed there just the same.
+#[test]
+fn a_file_out_of_a_folder_is_not_put_beside_an_old_log() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let source = home.join("folder-source");
+    std::fs::create_dir_all(source.join("tree/deep")).unwrap();
+    for name in [
+        "other",
+        "deep/state",
+        "deep/state-wal",
+        "deep/state-journal",
+    ] {
+        std::fs::write(source.join("tree").join(name), b"backed up").unwrap();
+    }
+    let (generation, root, _) =
+        restored_single_file(&home, &state, &source.join("tree"), "filetree");
+    let folder = root.join("single_data");
+    let read = |name: &str| std::fs::read(folder.join(name)).unwrap();
+    let restore = |names: &[&str]| {
+        let paths: Vec<_> = names
+            .iter()
+            .map(|name| format!("single/data/{name}"))
+            .collect();
+        state.restore_run(&json!({
+            "generation": generation, "targetRoot": root, "paths": paths, "overwrite": true,
+        }))
+    };
+    for name in ["other", "deep/state", "deep/state-wal"] {
+        std::fs::write(folder.join(name), b"changed").unwrap();
+    }
+    for (log, gone) in [("-wal", "-journal"), ("-journal", "-wal")] {
+        std::fs::write(folder.join(format!("deep/state{log}")), b"old log").unwrap();
+        std::fs::remove_file(folder.join(format!("deep/state{gone}"))).unwrap();
+        let refusal = restore(&["other", "deep/state"]).unwrap_err();
+        assert_eq!(refusal.0, "restore_whole_entry_required", "{refusal:?}");
+        assert!(refusal.1.contains("single/data"), "{refusal:?}");
+        assert_eq!(read("deep/state"), b"changed");
+        assert_eq!(read("other"), b"changed", "nothing was written");
+    }
+
+    // The log that comes back with the file belongs to it.
+    restore(&["deep/state", "deep/state-journal"]).unwrap();
+    assert_eq!(read("deep/state"), b"backed up");
+    assert_eq!(read("deep/state-journal"), b"backed up");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A project can list a single file. A restore replaces only that file, so
+/// nothing would move the log of an old database away from beside it.
+#[test]
+fn a_file_that_a_project_lists_is_not_put_beside_an_old_log() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    repos::tests::init_repo(&root, "data.db\nother.db\nother.db-wal\n");
+    let put = |name: &str, bytes: &str| std::fs::write(root.join(name), bytes).unwrap();
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    let files = ["data.db", "other.db", "other.db-wal"];
+    for name in files {
+        put(name, "backed up");
+    }
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let id = |name: &str| repos::file_entry_id(&root, name);
+    let restore = |paths: &[String]| {
+        state.restore_run(&json!({
+            "generation": captured["generation"], "paths": paths, "overwrite": true,
+        }))
+    };
+    let refused = |result: Result<serde_json::Value, (String, String)>, log: &Path| {
+        let (code, message) = result.unwrap_err();
+        assert_eq!(code, "restore_database_log_present", "{message}");
+        assert!(message.contains(&log.display().to_string()), "{message}");
+        message
+    };
+
+    let data = id("data.db");
+    for suffix in ["-wal", "-journal"] {
+        let log = root.join(format!("data.db{suffix}"));
+        std::fs::write(&log, b"old log").unwrap();
+        for name in files {
+            put(name, "changed");
+        }
+        // The file, its entry, and everything in the backup.
+        refused(restore(&[format!("{data}/data.db")]), &log);
+        refused(restore(std::slice::from_ref(&data)), &log);
+        for dry_run in [true, false] {
+            let everything = json!({
+                "generation": captured["generation"], "overwrite": true, "dryRun": dry_run,
+            });
+            refused(state.restore_run(&everything), &log);
+        }
+        assert!(files.iter().all(|name| read(name) == "changed"));
+        std::fs::remove_file(&log).unwrap();
+    }
+    restore(std::slice::from_ref(&data)).unwrap();
+    assert_eq!(read("data.db"), "backed up");
+
+    // The log that comes back with the file belongs to it.
+    restore(&[id("other.db"), id("other.db-wal")]).unwrap();
+    assert_eq!(read("other.db"), "backed up");
+    assert_eq!(read("other.db-wal"), "backed up");
+
+    // Another folder gets the file under the name of its entry.
+    let elsewhere = home.join("elsewhere");
+    let there = || {
+        state.restore_run(&json!({
+            "generation": captured["generation"], "paths": [data], "overwrite": true,
+            "targetRoot": elsewhere,
+        }))
+    };
+    there().unwrap();
+    let key = engram_core::restore::restore_entry_key(&data).unwrap();
+    let log = elsewhere.join(format!("{key}-wal"));
+    std::fs::write(&log, b"old log").unwrap();
+    refused(there(), &log);
+
+    // A program opens the second database while the first file is put back.
+    for name in files {
+        put(name, "changed");
+    }
+    let log = root.join("other.db-journal");
+    let (first, late) = (data.clone(), log.clone());
+    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |entry: &str, _: &Path| {
+            if entry == first {
+                std::fs::write(&late, b"new log").unwrap();
+            }
+        }))
+    });
+    let result = restore(&files.map(id));
+    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| hook.borrow_mut().take());
+    let message = refused(result, &log);
+    assert!(message.contains(&data), "what is back already: {message}");
+    assert_eq!(read("data.db"), "backed up");
+    assert_eq!(read("other.db"), "changed");
+    assert_eq!(std::fs::read(&log).unwrap(), b"new log");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// While its program runs, a database can change only in its log. Whether the log can
+/// be replaced must be known before the database is, or the backup's database would
+/// lie beside the log of the old one.
+#[test]
+fn a_database_and_its_log_are_replaced_together_or_not_at_all() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    // In the order of their names, one file comes between the database and its log.
+    let files = ["a.txt", "data.db", "data.db-more", "data.db-wal"];
+    repos::tests::init_repo(&root, &files.join("\n"));
+    let put_all = |bytes: &str| {
+        for name in files {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+    };
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    put_all("backed up");
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let id = |name: &str| repos::file_entry_id(&root, name);
+    let restore = |names: &[&str]| {
+        let paths: Vec<_> = names.iter().map(|name| id(name)).collect();
+        state.restore_run(&json!({
+            "generation": captured["generation"], "paths": paths, "overwrite": true,
+        }))
+    };
+
+    // The program writes to its log right before the database would be replaced.
+    for names in [&files[1..], &files[..]] {
+        put_all("changed");
+        let (database, log) = (id("data.db"), root.join("data.db-wal"));
+        RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |entry: &str, _: &Path| {
+                if entry == database {
+                    std::fs::write(&log, b"written meanwhile").unwrap();
+                }
+            }))
+        });
+        let result = restore(names);
+        RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| hook.borrow_mut().take());
+        let (code, message) = result.unwrap_err();
+        assert_eq!(code, "restore_plan_changed", "{message}");
+        assert_eq!(read("data.db"), "changed");
+        assert_eq!(read("data.db-wal"), "written meanwhile");
+        let is_first = names[0] == "data.db";
+        assert_eq!(message.contains("before installation"), is_first);
+        assert_eq!(message.contains(&id("a.txt")), !is_first, "{message}");
+        assert_eq!(
+            read("a.txt"),
+            if is_first { "changed" } else { "backed up" }
+        );
+    }
+
+    put_all("changed");
+    let installed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let order = std::rc::Rc::clone(&installed);
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |entry: &str, _: &Path| {
+            order.borrow_mut().push(entry.to_owned());
+            Ok(())
+        }))
+    });
+    let result = restore(&files);
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+    result.unwrap();
+    assert!(files.iter().all(|name| read(name) == "backed up"));
+    let expected = ["a.txt", "data.db", "data.db-wal", "data.db-more"].map(id);
+    assert_eq!(*installed.borrow(), expected);
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A module may take over the conversations of the computer that made the backup
+/// only if it got that computer's data.
+#[test]
+fn only_a_restore_that_succeeded_says_whose_data_a_module_has() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    write_fleet_module(&home, "mod-a", "mod-a/tree", 1);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let restore = |fails: bool| {
+        RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_: &str, _: &Path| {
+                if fails {
+                    return Err("injected: the restore fails".into());
+                }
+                Ok(())
+            }))
+        });
+        let result = state.restore_run(&json!({
+            "generation": captured["generation"], "paths": ["mod-a/tree"],
+            "targetRoot": home.join("restored"),
+        }));
+        RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+        result
+    };
+    let authors = || {
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .restored_authors("mod-a")
+            .unwrap()
+    };
+    restore(true).unwrap_err();
+    assert!(authors().is_empty());
+    restore(false).unwrap();
+    let own = state.enrollment().unwrap().device_pseudonym;
+    assert_eq!(authors(), [own].into());
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn restored_authors_follow_only_the_committed_entries_in_a_partial_restore() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    write_fleet_module(&home, "mod-a", "mod-a/tree", 1);
+    write_fleet_module(&home, "mod-b", "mod-b/tree", 2);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let target = home.join("restored");
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|id, _| {
+            if id == "mod-b/tree" {
+                return Err("injected: the second replacement failed validation".into());
+            }
+            Ok(())
+        }));
+    });
+    let result = state.restore_run(&json!({
+        "generation": captured["generation"], "paths": ["mod-a/tree", "mod-b/tree"],
+        "targetRoot": target,
+    }));
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+
+    let (code, message) = result.unwrap_err();
+    assert_eq!(code, "restore_failed", "{message}");
+    assert!(message.contains("stay committed: mod-a/tree"), "{message}");
+    assert_eq!(
+        std::fs::read(target.join("mod-a_tree/data.bin")).unwrap(),
+        vec![1; 96_000]
+    );
+    assert!(!target.join("mod-b_tree").exists());
+    let store = state.store.as_ref().unwrap();
+    let own = state.enrollment().unwrap().device_pseudonym;
+    assert_eq!(store.restored_authors("mod-a").unwrap(), [own].into());
+    assert!(store.restored_authors("mod-b").unwrap().is_empty());
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// Replacing a large database takes a while. A log that is written or appears then
+/// must not end up beside the database of the backup.
+#[test]
+fn a_database_is_put_back_if_its_log_changes_during_the_swap() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    std::fs::create_dir_all(&root).unwrap();
+    let probe = root.join("CaseProbe");
+    std::fs::write(&probe, b"case probe").unwrap();
+    let log_name = if root.join("caseprobe").try_exists().unwrap() {
+        "data.db-WAL"
+    } else {
+        "data.db-wal"
+    };
+    std::fs::remove_file(probe).unwrap();
+    let files = ["a.txt", "data.db", log_name];
+    repos::tests::init_repo(&root, &files.join("\n"));
+    let put_all = |bytes: &str| {
+        for name in files {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+    };
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    put_all("backed up");
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let id = |name: &str| repos::file_entry_id(&root, name);
+    let restore = || {
+        state.restore_run(&json!({
+            "generation": captured["generation"], "paths": files.map(id), "overwrite": true,
+        }))
+    };
+    let kept_originals = || {
+        let runs = std::fs::read_dir(home.join("engram/restore-backups")).unwrap();
+        runs.map(|run| std::fs::read_dir(run.unwrap().path()).unwrap().count())
+            .sum::<usize>()
+    };
+
+    let mut kept = 0;
+    for (late, reported, code, initially_missing) in [
+        ("data.db-wal", log_name, "restore_plan_changed", false),
+        ("data.db-wal", log_name, "restore_plan_changed", true),
+        (
+            "data.db-journal",
+            "data.db-journal",
+            "restore_database_log_present",
+            true,
+        ),
+    ] {
+        put_all("changed");
+        if initially_missing && reported == log_name {
+            std::fs::remove_file(root.join(log_name)).unwrap();
+        }
+        let (database, live, log) = (id("data.db"), root.join("data.db"), root.join(late));
+        RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |entry: &str, _: &Path| {
+                if entry == database {
+                    assert_eq!(std::fs::read(&live).unwrap(), b"backed up");
+                    std::fs::write(&log, b"written meanwhile").unwrap();
+                }
+                Ok(())
+            }))
+        });
+        let result = restore();
+        RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+        let (found, message) = result.unwrap_err();
+        assert_eq!(found, code, "{message}");
+        for part in [
+            root.join(reported).display().to_string(),
+            "data.db had just been replaced and is back as it was. Neither the database".into(),
+            format!("stay committed: {}.", id("a.txt")),
+        ] {
+            assert!(message.contains(&part), "{part}: {message}");
+        }
+        assert!(!message.contains("before installation"), "{message}");
+        assert_eq!(read("data.db"), "changed");
+        assert_eq!(read(late), "written meanwhile");
+        assert_eq!(read("a.txt"), "backed up");
+        // The original is at its place, so there is no copy of it.
+        kept += 1;
+        assert_eq!(kept_originals(), kept, "only that of a.txt");
+        let left_over = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .find(|name| name.starts_with(".data.db"));
+        assert_eq!(left_over, None);
+
+        // Nothing has to be repaired before the next restore.
+        if late == "data.db-journal" {
+            std::fs::remove_file(root.join(late)).unwrap();
+        }
+        restore().unwrap();
+        assert!(files.iter().all(|name| read(name) == "backed up"));
+        kept += files.len();
+        assert_eq!(kept_originals(), kept);
+    }
+
+    drop(state);
+    let state = ceremony_test_state_at(home.join("engram")).1;
+    boot_recovery(&state).unwrap();
+    state.check_global_restore_recovery().unwrap();
+    assert!(files.iter().all(|name| read(name) == "backed up"));
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_database_is_put_back_if_a_log_appears_outside_its_install_group() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    let (database, selected_log) = ("Ledger.db", "ledger.db-WAL");
+    repos::tests::init_repo(&root, &format!("{database}\n{selected_log}\n"));
+    let live = root.join(database);
+    let selected = root.join(selected_log);
+    let late = root.join("Ledger.db-wal");
+    for file in [&live, &selected] {
+        std::fs::write(file, b"backed up").unwrap();
+    }
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    std::fs::write(&live, b"original database").unwrap();
+    std::fs::remove_file(&selected).unwrap();
+
+    let database = repos::file_entry_id(&root, database);
+    let (during, swapped, log) = (database.clone(), live.clone(), late.clone());
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |entry: &str, _: &Path| {
+            if entry == during {
+                assert_eq!(std::fs::read(&swapped).unwrap(), b"backed up");
+                std::fs::write(&log, b"new log").unwrap();
+            }
+            Ok(())
+        }))
+    });
+    let result = state.restore_run(&json!({
+        "generation": captured["generation"],
+        "paths": [database, repos::file_entry_id(&root, selected_log)],
+        "overwrite": true,
+    }));
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+    let (code, message) = result.unwrap_err();
+    assert_eq!(code, "restore_database_log_present", "{message}");
+    assert_eq!(std::fs::read(&live).unwrap(), b"original database");
+    assert_eq!(std::fs::read(&late).unwrap(), b"new log");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The log of a backup would be replayed over the database that is here now, and
+/// that database isn't among the originals that a restore keeps.
+#[test]
+fn a_log_is_not_put_beside_a_database_that_stays() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    repos::tests::init_repo(&root, "data.db\ndata.db-wal\nnotes-journal\ntree/\n");
+    std::fs::create_dir_all(root.join("tree")).unwrap();
+    let files = [
+        "data.db",
+        "data.db-wal",
+        "notes-journal",
+        "tree/x.db",
+        "tree/x.db-journal",
+    ];
+    let put_all = |bytes: &str| {
+        for name in files {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+    };
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    put_all("backed up");
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let listed = |name: &str| repos::file_entry_id(&root, name);
+    let in_folder = |name: &str| format!("{}/{name}", repos::entry_id(&root, "tree"));
+    let restore = |paths: &[String]| {
+        state.restore_run(&json!({
+            "generation": captured["generation"], "paths": paths, "overwrite": true,
+        }))
+    };
+
+    // A folder beside the log is no database.
+    std::fs::create_dir(root.join("notes")).unwrap();
+    put_all("changed");
+    for (database, log, code) in [
+        (
+            listed("data.db"),
+            listed("data.db-wal"),
+            "restore_database_log_present",
+        ),
+        (
+            in_folder("x.db"),
+            in_folder("x.db-journal"),
+            "restore_whole_entry_required",
+        ),
+    ] {
+        let refusal = restore(&[listed("notes-journal"), log.clone()]).unwrap_err();
+        assert_eq!(refusal.0, code, "{refusal:?}");
+        assert!(
+            refusal.1.contains("Restore the database together with"),
+            "{refusal:?}"
+        );
+        assert!(files.iter().all(|name| read(name) == "changed"));
+        restore(&[database, log]).unwrap();
+        put_all("changed");
+    }
+    restore(&[listed("notes-journal")]).unwrap();
+    assert_eq!(read("notes-journal"), "backed up");
+
+    // Without a database there is nothing that the log could change.
+    std::fs::remove_file(root.join("tree/x.db")).unwrap();
+    restore(&[in_folder("x.db-journal")]).unwrap();
+    assert_eq!(read("tree/x.db-journal"), "backed up");
+    assert!(!root.join("tree/x.db").exists());
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+fn assert_v010_file_journal(state: &EngramState, live: &Path) -> PathBuf {
+    let store = state.store.as_ref().unwrap();
+    let summary = store
+        .restore_run_summaries()
+        .unwrap()
+        .into_iter()
+        .find(|run| run.states.contains("installed"))
+        .expect("the interrupted swap is still installed");
+    let rows = RestoreRunRows::load(store, summary.restore_id).unwrap();
+    let [row] = &rows[..] else {
+        panic!("expected one installed entry")
+    };
+    let parts: Vec<_> = row.entry_id.split('/').collect();
+    let ["repo", _, "file", hex] = &parts[..] else {
+        panic!("not a v0.1.0 file entry: {}", row.entry_id);
+    };
+    assert!(hex.len().is_multiple_of(2));
+    let leaf = String::from_utf8(
+        hex.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    // The released verifier recognizes a file only if include-list parsing
+    // returns the decoded name unchanged.
+    assert!(
+        matches!(engram_core::repo_backup::parse(&leaf).as_deref(), Ok([item]) if item.path == leaf),
+        "v0.1.0 would treat {leaf:?} as a directory",
+    );
+    let detail = rows.recovery_detail().unwrap();
+    assert_eq!(detail.target(&row.entry_id).unwrap(), live);
+    assert_eq!(
+        detail.preparations[&row.entry_id]
+            .nodes
+            .keys()
+            .collect::<Vec<_>>(),
+        [&leaf]
+    );
+    assert_eq!(detail.consented_plan.len(), 1);
+    assert_eq!(detail.consented_plan[0].entry_id, row.entry_id);
+    assert_eq!(detail.consented_plan[0].path, leaf);
+    let key = engram_core::restore::restore_entry_key(&row.entry_id).unwrap();
+    detail.scratch_dirs[&row.entry_id].join("undo").join(key)
+}
+
+/// Web projects are full of names like this one. A project's `.engram` list refuses it
+/// as a pattern, but the folder that holds the file can be listed.
+#[test]
+fn a_file_with_the_name_of_a_pattern_is_restored_and_undone_as_a_file() {
+    const NAME: &str = "[id].tsx";
+    let _kdf_slot = kdf();
+    let (home, mut state) = fleet_backup_test_fixture();
+    let source = home.join("pattern-source");
+    std::fs::create_dir_all(source.join("tree")).unwrap();
+    std::fs::write(source.join("tree").join(NAME), b"backed up").unwrap();
+    let (generation, folder, out_of_a_folder) =
+        restored_single_file(&home, &state, &source.join("tree"), "filetree");
+    let from_folder = json!({
+        "generation": generation, "targetRoot": folder, "overwrite": true,
+        "paths": [format!("single/data/{NAME}")],
+    });
+
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    repos::tests::init_repo(&root, "app/\n");
+    let out_of_a_project = root.join("app").join(NAME);
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    std::fs::write(&out_of_a_project, b"backed up").unwrap();
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let from_project = json!({
+        "generation": captured["generation"], "overwrite": true,
+        "paths": [format!("{}/{NAME}", repos::entry_id(&root, "app"))],
+    });
+
+    for (request, live) in [
+        (from_folder, out_of_a_folder),
+        (from_project, out_of_a_project),
+    ] {
+        for present in [true, false] {
+            // The file as it was before the restore, and a check for that.
+            let put_back = || {
+                std::fs::remove_file(&live).unwrap();
+                if present {
+                    std::fs::write(&live, b"mine").unwrap();
+                }
+            };
+            let assert_undone = |how: &str| {
+                assert_eq!(live.exists(), present, "{how}: {}", live.display());
+                if present {
+                    assert_eq!(std::fs::read(&live).unwrap(), b"mine", "{how}");
+                }
+            };
+
+            put_back();
+            let result = state.restore_run(&request).unwrap();
+            assert_eq!(result["restored"], request["paths"]);
+            assert_eq!(result["plan"][0]["path"], NAME);
+            assert_eq!(std::fs::read(&live).unwrap(), b"backed up");
+            if present {
+                let copies = PathBuf::from(result["preRestoreBackup"].as_str().unwrap());
+                let copy = std::fs::read_dir(copies).unwrap().next().unwrap().unwrap();
+                assert_eq!(std::fs::read(copy.path()).unwrap(), b"mine");
+            }
+
+            put_back();
+            RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(|_, _| Err("the new file is refused".into())))
+            });
+            let refusal = state.restore_run(&request).unwrap_err();
+            assert_eq!(refusal.0, "restore_failed", "{refusal:?}");
+            assert_undone("refused after the swap");
+
+            RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(|_, _| panic!("the program stops")))
+            });
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                state.restore_run(&request)
+            }));
+            RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+            assert!(stopped.is_err());
+            assert_eq!(std::fs::read(&live).unwrap(), b"backed up");
+            let undo = assert_v010_file_journal(&state, &live);
+            if present {
+                // Equal length, different contents: recovery must verify the digest.
+                std::fs::write(&live, b"user edit").unwrap();
+                drop(state);
+                state = ceremony_test_state_at(home.join("engram")).1;
+                boot_recovery(&state).unwrap();
+                let refusal = state.check_restore_recovery_paths([&live]).unwrap_err();
+                assert_eq!(refusal.0, "restore_recovery_pending");
+                assert_eq!(std::fs::read(&live).unwrap(), b"user edit");
+                assert_eq!(std::fs::read(&undo).unwrap(), b"mine");
+                std::fs::write(&live, b"backed up").unwrap();
+            }
+            drop(state);
+            state = ceremony_test_state_at(home.join("engram")).1;
+            register_test_roots(&state, vec![root.clone()]);
+            boot_recovery(&state).unwrap();
+            assert_undone("stopped after the swap");
+            state.check_restore_recovery_paths([&live]).unwrap();
+
+            state.restore_run(&request).unwrap();
+            assert_eq!(std::fs::read(&live).unwrap(), b"backed up");
+        }
+    }
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_file_with_the_name_of_a_pattern_keeps_its_name_in_restore_consequences() {
+    const NAME: &str = "[id].tsx";
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let source = home.join("pattern-source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join(NAME), b"backed up").unwrap();
+    let (generation, root, file) = restored_single_file(&home, &state, &source, "filetree");
+    let request = json!({
+        "generation": generation, "targetRoot": root, "overwrite": true,
+        "paths": [format!("single/data/{NAME}")], "keepBackup": false,
+    });
+    std::fs::write(&file, b"mine").unwrap();
+
+    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|_, live| {
+            std::fs::write(live, b"changed during restore").unwrap();
+        }));
+    });
+    let result = state.restore_run(&request);
+    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| hook.borrow_mut().take());
+    let (code, message) = result.unwrap_err();
+    assert_eq!(code, "restore_plan_changed", "{message}");
+    assert!(message.contains(&format!("{NAME}:Replace")), "{message}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"changed during restore");
+
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|id, scratch| {
+            let key = engram_core::restore::restore_entry_key(id).unwrap();
+            std::fs::write(scratch.join("undo").join(key), b"changed after swap").unwrap();
+            Ok(())
+        }));
+    });
+    let result = state.restore_run(&request);
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+    let result = result.unwrap();
+    let retained = &result["retainedUnconsentedData"][0];
+    assert_eq!(retained["unconsentedPaths"], json!([NAME]));
+    assert_eq!(
+        std::fs::read(retained["path"].as_str().unwrap()).unwrap(),
+        b"changed after swap"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"backed up");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn restoring_an_ordinary_file_by_its_path_only_writes_that_file() {
     let _kdf_slot = kdf();
@@ -636,6 +1436,21 @@ fn restoring_an_ordinary_file_by_its_path_only_writes_that_file() {
         .unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"backed up");
     assert_eq!(std::fs::read(&sibling).unwrap(), b"added since");
+
+    // The name of a neighbour alone must not turn this into a replacement of
+    // the whole folder, also if the caller allows files to be replaced.
+    std::fs::write(&file, b"changed").unwrap();
+    let journal = file.with_file_name("notes-journal");
+    std::fs::write(&journal, b"a diary").unwrap();
+    let refusal = state
+        .restore_run(&json!({
+            "generation": generation, "targetRoot": root, "paths": ["single/data/notes"], "overwrite": true,
+        }))
+        .unwrap_err();
+    assert_eq!(refusal.0, "restore_whole_entry_required", "{refusal:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"changed");
+    assert_eq!(std::fs::read(&sibling).unwrap(), b"added since");
+    assert_eq!(std::fs::read(&journal).unwrap(), b"a diary");
     drop(state);
     std::fs::remove_dir_all(home).unwrap();
 }

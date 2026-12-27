@@ -25,11 +25,15 @@ pub(super) fn attempt() -> Attempt {
         fell_out: None,
         old_id: None,
         own_entry: false,
+        agreed_to_lose: None,
         retry_at_ms: None,
     }
 }
 
-async fn start_without_test_contention(state: &Arc<EngramState>, params: Value) -> Answer {
+pub(super) async fn start_without_test_contention(
+    state: &Arc<EngramState>,
+    params: Value,
+) -> Answer {
     // Independent fixtures share the process-wide ceremony lock. A busy
     // result from that lock does not say anything about this fixture's setup.
     tokio::time::timeout(Duration::from_secs(60), async {
@@ -240,6 +244,31 @@ async fn backup_join_asks_nobody_while_the_other_computer_takes_no_request() {
         // Without the pause it gets as far as asking for the list of computers.
         assert_eq!(shown.reason, reason);
     }
+}
+
+#[tokio::test]
+async fn backup_join_keeps_a_sent_request_when_the_first_read_after_absence_fails() {
+    for confirm_by_known in [false, true] {
+        let (_directory, state) = fixture();
+        let mut attempt = attempt();
+        attempt.started_ms -= 3 * DAY_MS;
+        attempt.request = Some("already-sent".into());
+        attempt.confirm_by_ms = confirm_by_known.then_some(attempt.started_ms + DAY_MS);
+        assert!(way_back_tests::step_after_restart(&state, &mut attempt)
+            .await
+            .is_none());
+        let (_, _, saved) = journal(&state).unwrap().unwrap();
+        assert_eq!(saved.request, attempt.request);
+    }
+
+    let (_directory, state) = fixture();
+    let mut attempt = attempt();
+    attempt.started_ms -= 10 * DAY_MS;
+    attempt.request = Some("already-sent".into());
+    let ended = way_back_tests::step_after_restart(&state, &mut attempt)
+        .await
+        .unwrap();
+    assert_eq!(ended.reason, Some("timed_out"));
 }
 
 #[tokio::test]
@@ -662,6 +691,17 @@ async fn backup_join_names_a_locked_vault_while_it_waits_and_finishes_once_it_op
     assert!(join.install().await.unwrap().state == State::On);
 }
 
+/// Trying again doesn't make the old keys readable, so the attempt must not go on for
+/// days.
+#[tokio::test]
+async fn backup_join_ends_when_the_answer_has_no_place_beside_unreadable_old_keys() {
+    let join = Answered::new().await;
+    let vault = join.state.keystore.as_ref().unwrap().test_vault();
+    vault.set_item("keys", 7, br#"{"format":2}"#.to_vec());
+    let ended = join.install().await.expect("the join must not go on");
+    assert_eq!(ended.reason, Some("old_keys_unreadable"));
+}
+
 #[test]
 fn backup_join_names_the_proxy_while_it_waits() {
     use crate::https::test_proxy::{refusing_proxy, run_child, server, EXPECTED_CODE};
@@ -767,4 +807,40 @@ async fn setup_ends_before_anybody_is_asked_when_the_folder_can_never_take_the_k
     assert!(ended.setup.state == State::Failed);
     assert_eq!(ended.setup.reason, Some("internal"));
     assert!(ended.pending.is_none());
+}
+
+/// Backup keys that only a newer version can read must not be deleted, so the new
+/// ones would find no place after the cloud has the new backup.
+#[tokio::test]
+async fn setup_ends_before_anybody_is_asked_when_the_vault_has_unreadable_old_keys() {
+    let (_directory, state) = fixture();
+    let vault = state.keystore.as_ref().unwrap().test_vault();
+    vault.set_item("keys", 7, br#"{"format":2}"#.to_vec());
+    // There is no service to talk to, so any call would only wait.
+    let mut attempt = attempt();
+    let ended = way_back_tests::step_after_restart(&state, &mut attempt)
+        .await
+        .expect("the join must not go on");
+    assert_eq!(ended.reason, Some("old_keys_unreadable"));
+    assert!(attempt.request.is_none());
+    state.backup_setup.finished(ended);
+
+    let ended = flow::attempt(
+        Arc::clone(&state),
+        "enable".into(),
+        1_000_000_000,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(ended.setup.state == State::Failed);
+    assert_eq!(ended.setup.reason, Some("old_keys_unreadable"));
+    assert!(ended.pending.is_none());
+
+    // An operator who carries the messages is told before there is one.
+    let refused = state
+        .enroll_request(&json!({"accountId": "11".repeat(16)}))
+        .unwrap_err();
+    assert_eq!(refused.0, "old_keys_unreadable");
+    let store = state.store.as_ref().unwrap();
+    assert!(store.pending_enrollment().unwrap().is_none());
 }

@@ -1,0 +1,11 @@
+{
+  "method": "archive.delete",
+  "reply": {
+    "code": "operator_presence_unavailable",
+    "detail": {
+      "daemonCode": "operator_presence_unavailable",
+      "reason": "provider_error"
+    },
+    "message": "operator confirmation refused this operation"
+  }
+}

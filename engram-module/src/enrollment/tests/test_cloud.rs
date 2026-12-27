@@ -8,12 +8,16 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
+type AfterAnswer = Box<dyn FnOnce(&mut Vec<control::ControlRecord>) + Send>;
 type ObserveControlSend = Box<dyn FnMut(&[u8]) + Send>;
 type CompetingRotation =
     Box<dyn FnOnce(&[control::ControlRecord]) -> control::ControlRecord + Send>;
 
 pub(crate) struct CloudState {
     pub chain: Vec<control::ControlRecord>,
+    /// What happens to the history right after the next "sync", "auth" or
+    /// "chain" was answered, as by another computer.
+    pub after_answer: Option<(&'static str, AfterAnswer)>,
     pub sent: Vec<Vec<u8>>,
     pub refuse_append: bool,
     pub refuse_rotation: bool,
@@ -46,6 +50,12 @@ pub(crate) struct CloudState {
     pub answer_all: Option<(u16, &'static str)>,
     /// The rows of the list of backups. `None` refuses it.
     pub generations: Option<Vec<Value>>,
+    /// The cloud's clock, if it isn't the one of the test.
+    pub now_ms: Option<u64>,
+    /// When a computer last renewed its lease or gave it back.
+    pub contacts: BTreeMap<[u8; 16], u64>,
+    /// Changes what a read of the list says about the last contact.
+    pub contact_reply: Option<fn(&mut Value)>,
     device_names: BTreeMap<[u8; 16], DeviceNameRecord>,
 }
 
@@ -56,6 +66,14 @@ pub(crate) enum SyncFault {
     Transport,
     Malformed,
     RouteMissing,
+}
+
+impl CloudState {
+    fn answered(&mut self, family: &str) {
+        if let Some((_, change)) = self.after_answer.take_if(|(after, _)| *after == family) {
+            change(&mut self.chain);
+        }
+    }
 }
 
 pub(crate) struct TestCloud {
@@ -70,6 +88,7 @@ impl TestCloud {
     pub fn start(chain: Vec<control::ControlRecord>, joiner: Option<[u8; 32]>) -> Self {
         let state = Arc::new(Mutex::new(CloudState {
             chain,
+            after_answer: None,
             sent: Vec::new(),
             refuse_append: false,
             refuse_rotation: false,
@@ -93,6 +112,9 @@ impl TestCloud {
             judge_by_key: false,
             answer_all: None,
             generations: Some(Vec::new()),
+            now_ms: None,
+            contacts: BTreeMap::new(),
+            contact_reply: None,
             device_names: BTreeMap::new(),
         }));
         Self::serve_device(state, joiner)
@@ -330,7 +352,7 @@ fn serve(
             assert!(roster.devices.contains_key(&request.device_public));
             let mut ephemeral = Zeroizing::new([0; 32]);
             getrandom::getrandom(&mut *ephemeral).unwrap();
-            json!(sync::verify_and_seal(
+            let reply = json!(sync::verify_and_seal(
                 sync_key,
                 &[sync::device_pseudonym(&request.device_public)].into(),
                 &request,
@@ -342,7 +364,9 @@ fn serve(
                 },
                 *ephemeral,
             )
-            .unwrap())
+            .unwrap());
+            state.answered("sync");
+            reply
         }
         ("POST", "auth") => {
             let claims = b64url_encode(
@@ -350,9 +374,10 @@ fn serve(
                     .to_string()
                     .as_bytes(),
             );
+            state.answered("auth");
             json!({"token": format!("test.{claims}.test")})
         }
-        ("GET", "roster") => {
+        ("GET", path) if path == "roster" || path.starts_with("roster?") => {
             let mut reply = json!({
                 "head": crate::hex32(&roster.head),
                 "generation": 0,
@@ -360,6 +385,18 @@ fn serve(
             });
             if !state.device_names.is_empty() {
                 reply["names"] = json!(state.device_names.values().collect::<Vec<_>>());
+            }
+            if let Some(id) = path.strip_prefix("roster?contact=") {
+                let device = crate::hex_to_16(id).unwrap();
+                assert!(roster.devices.values().any(|listed| *listed == device));
+                reply["contact"] = json!({
+                    "device": id,
+                    "now_ms": state.now_ms.unwrap_or(now),
+                    "renewed_at_ms": state.contacts.get(&device),
+                });
+                if let Some(change) = state.contact_reply {
+                    change(&mut reply);
+                }
             }
             reply
         }
@@ -388,6 +425,7 @@ fn serve(
         }
         ("GET", "state") => json!({
             "calling_device_head": null,
+            "roster": roster.devices.values().map(crate::hex16).collect::<Vec<_>>(),
             "used_bytes": 0,
             "quota_bytes": 10_000_000,
             "recovery_renew_readers_pending": state.readers_pending.iter().map(crate::hex16).collect::<Vec<_>>(),
@@ -412,6 +450,7 @@ fn serve(
                 }
             }
             mock_respond(stream, "application/octet-stream", &bytes);
+            state.answered("chain");
             return;
         }
         ("POST", "roster" | "recovery") => {

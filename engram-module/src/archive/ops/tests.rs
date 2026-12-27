@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use subc_protocol::session::OperatorConfirmReply;
 use tokio::sync::mpsc;
 
 const ARCHIVE: Id = [0x12; 16];
@@ -32,7 +34,8 @@ const PASSWORD_PARAMS: PasswordParams = PasswordParams {
 const WRAP_KEY: [u8; 32] = [0x36; 32];
 
 fn fixture() -> (TestDirectory, Arc<EngramState>) {
-    let (path, state) = ceremony_test_state();
+    let (path, mut state) = ceremony_test_state();
+    state.operator = crate::operator_confirm::Connection::new(&["operator.confirm".into()]);
     fs::create_dir(path.join("archives")).unwrap();
     (TestDirectory(path), Arc::new(state))
 }
@@ -119,8 +122,12 @@ async fn bind(state: &Arc<EngramState>, frame: Frame) {
     assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
 }
 
-async fn call(state: &Arc<EngramState>, method: &str, params: Value) -> (FrameType, Value) {
-    let (tx, mut rx) = mpsc::channel(2);
+async fn start_call(
+    state: &Arc<EngramState>,
+    method: &str,
+    params: Value,
+) -> (mpsc::Sender<Frame>, mpsc::Receiver<Frame>) {
+    let (tx, rx) = mpsc::channel(2);
     let request = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
@@ -131,7 +138,45 @@ async fn call(state: &Arc<EngramState>, method: &str, params: Value) -> (FrameTy
     )
     .unwrap();
     handle_frame(request, &tx, state).await.unwrap();
-    let reply = rx.recv().await.unwrap();
+    (tx, rx)
+}
+
+async fn next_frame(rx: &mut mpsc::Receiver<Frame>) -> Frame {
+    tokio::time::timeout(Duration::from_secs(8), rx.recv())
+        .await
+        .expect("expected an archive management frame")
+        .unwrap()
+}
+
+async fn approve_delete(state: &Arc<EngramState>, tx: &mpsc::Sender<Frame>, prompt: Frame) {
+    assert_eq!(prompt.header.ty, FrameType::Request);
+    assert_eq!((prompt.header.channel, prompt.header.epoch), (0, 0));
+    let question: Value = serde_json::from_slice(&prompt.body).unwrap();
+    assert_eq!(question["op"], "operator.confirm");
+    let reply = Frame::build(
+        FrameType::Response,
+        crate::control_flags(),
+        0,
+        0,
+        prompt.header.corr,
+        serde_json::to_vec(&OperatorConfirmReply::confirmed()).unwrap(),
+    )
+    .unwrap();
+    handle_frame(reply, tx, state).await.unwrap();
+}
+
+async fn call(state: &Arc<EngramState>, method: &str, params: Value) -> (FrameType, Value) {
+    let (tx, mut rx) = start_call(state, method, params).await;
+    let mut reply = next_frame(&mut rx).await;
+    if reply.header.ty == FrameType::Request {
+        assert_eq!(method, DELETE_OP);
+        approve_delete(state, &tx, reply).await;
+        reply = next_frame(&mut rx).await;
+    }
+    route_reply(reply)
+}
+
+fn route_reply(reply: Frame) -> (FrameType, Value) {
     assert_eq!(
         (reply.header.channel, reply.header.epoch, reply.header.corr),
         (9, 3, 43)
@@ -530,10 +575,25 @@ async fn delete_checks_every_live_restore_cut_and_does_not_remove_its_link() {
     let accepted = [0x22; 16];
     bind(&state, desktop_management_bind_frame()).await;
     let params = json!({"archiveId": hex16(&ARCHIVE)});
+    let (tx, mut rx) = start_call(&state, DELETE_OP, params.clone()).await;
+    let prompt = next_frame(&mut rx).await;
+    assert_eq!(prompt.header.ty, FrameType::Request);
+    assert!(path.exists());
+    assert!(store.archive_record(ARCHIVE).unwrap().is_some());
+    assert!(state
+        .hub_cuts
+        .archive_locks
+        .for_id(ARCHIVE)
+        .try_lock()
+        .is_ok());
+    // A restore can start after the question is sent but before the operator answers.
     store
         .start_archive_restore(importing, [0x23; 16], &link, [0x24; 32])
         .unwrap();
-    refusal(&state, "archive.delete", params.clone(), "archive_in_use").await;
+    approve_delete(&state, &tx, prompt).await;
+    let (ty, reply) = route_reply(next_frame(&mut rx).await);
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "archive_in_use");
     store
         .start_archive_restore(accepted, [0x23; 16], &link, [0x24; 32])
         .unwrap();
@@ -556,6 +616,69 @@ async fn delete_checks_every_live_restore_cut_and_does_not_remove_its_link() {
         .start_archive_restore([0x25; 16], [0x23; 16], &link, [0x24; 32])
         .unwrap_err();
     assert!(matches!(error, EngramStoreError::Conflict(e) if e.reason == "archive_not_found"));
+}
+
+/// Windows refuses to delete a file that another program has open. A folder in its
+/// place is refused by every system.
+#[tokio::test]
+async fn an_archive_whose_file_cannot_be_deleted_stays_and_can_be_deleted_later() {
+    let (dir, state) = fixture();
+    let bytes = password_archive(ARCHIVE, 1, b"");
+    let path = seed_import(&dir, ARCHIVE, 1, "password", false, &bytes);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    bind(&state, desktop_management_bind_frame()).await;
+    let params = json!({"archiveId": hex16(&ARCHIVE)});
+    refusal(&state, "archive.delete", params.clone(), "internal_error").await;
+    let store = state.store.as_ref().unwrap();
+    assert!(store.archive_record(ARCHIVE).unwrap().is_some());
+
+    // As after a crash between the two steps: the file is gone, its record isn't.
+    fs::remove_dir(&path).unwrap();
+    let listed = result(&state, "archive.list", json!({})).await;
+    assert_eq!(listed["archives"][0]["reason"], "damaged");
+    refusal(
+        &state,
+        "archive.read",
+        read_request(ARCHIVE, 0, 1),
+        "archive_not_found",
+    )
+    .await;
+    assert_eq!(result(&state, "archive.delete", params).await, json!({}));
+    let listed = result(&state, "archive.list", json!({})).await;
+    assert_eq!(listed["archives"], json!([]));
+}
+
+/// The first deletion removes the file, but the folder can't be written to the disk.
+/// After a power failure the file could be back, so its record has to stay until that
+/// has worked, also if the file is already gone.
+#[test]
+fn an_archive_keeps_its_record_until_the_deletion_of_its_file_is_on_the_disk() {
+    use engram_core::durability::set_test_barrier;
+    let (dir, state) = fixture();
+    let bytes = password_archive(ARCHIVE, 1, b"");
+    let path = seed_import(&dir, ARCHIVE, 1, "password", false, &bytes);
+    let params = json!({"archiveId": hex16(&ARCHIVE)});
+    let record = || {
+        let store = state.store.as_ref().unwrap();
+        store.archive_record(ARCHIVE).unwrap()
+    };
+    set_test_barrier(Some(Box::new(|_| Err(io::Error::other("no disk")))));
+    for _ in 0..2 {
+        let refused = delete(&state, &params).map_err(|refusal| refusal.0);
+        assert_eq!(refused, Err("internal_error".to_owned()));
+        assert!(!path.exists());
+        assert!(record().is_some());
+    }
+    set_test_barrier(None);
+    delete(&state, &params).unwrap();
+    assert!(record().is_none());
+
+    // Without the whole folder there is nothing left that could come back.
+    seed_import(&dir, ARCHIVE, 1, "password", false, &bytes);
+    fs::remove_dir_all(dir.0.join("archives")).unwrap();
+    delete(&state, &params).unwrap();
+    assert!(record().is_none());
 }
 
 #[tokio::test]

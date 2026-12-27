@@ -36,6 +36,7 @@ use crate::{
         archive_seal_account,
         cleanup::{self, CleanupError, Paths},
         tickets::{self, Purpose, Refusal, TicketKey},
+        unknown,
     },
     cut_ops,
     keystore::Keystore,
@@ -261,7 +262,7 @@ pub(crate) fn status(store: &EngramStore, id: Id) -> DoorResult<Value> {
     let mut archive = json!({"state":archive_state});
     if let Some(code) = job.failure_code {
         archive["code"] = json!(code);
-        cut_ops::add_sentence(&mut archive, &code);
+        cut_ops::add_sentence(&mut archive, &code, job.failure_detail.as_deref());
     }
     if let Some(detail) = job.failure_detail {
         archive["detail"] = json!(detail);
@@ -491,6 +492,8 @@ enum Failure {
     Verify(&'static str),
     Interrupted(Option<&'static str>),
     Source(&'static str),
+    /// The history is in the cloud backup, which no longer lists this computer.
+    Removed,
     Retry(String),
 }
 
@@ -515,6 +518,7 @@ impl Failure {
                 match source {
                     HubSourceReadError::Gone => Self::Source("cut_range_not_local"),
                     HubSourceReadError::Lost => Self::Source("cut_history_lost"),
+                    HubSourceReadError::Removed => Self::Removed,
                     HubSourceReadError::Untrusted => Self::Source("cut_history_untrusted"),
                     HubSourceReadError::Mismatch => Self::Source("cut_digest_mismatch"),
                     HubSourceReadError::Unavailable(message) => Self::Retry(message.clone()),
@@ -534,6 +538,7 @@ impl Failure {
             Self::Verify(step) => ("verify_failed", Some(step)),
             Self::Interrupted(detail) => ("interrupted", detail),
             Self::Source(code) => (code, None),
+            Self::Removed => ("cut_history_lost", Some(cut_ops::NOT_IN_BACKUP)),
             Self::Retry(_) => unreachable!("a read that can succeed later fails no archive"),
         }
     }
@@ -835,10 +840,62 @@ pub(crate) fn write_and_observe_temp_for_test(
 pub(super) async fn run(state: &Arc<EngramState>, data_dir: &Path) {
     let data_dir = Arc::new(PathBuf::from(data_dir));
     finish_cleanup(state, &data_dir).await;
+    tokio::join!(
+        write_archives(state, &data_dir),
+        add_unknown_archives(state, &data_dir)
+    );
+}
+
+async fn write_archives(state: &Arc<EngramState>, data_dir: &Arc<PathBuf>) {
     loop {
         let work = state.hub_cuts.archive_writer.next().await;
-        if run_work(state, &data_dir, work).await {
+        if run_work(state, data_dir, work).await {
             state.hub_cuts.archive_writer.defer(work);
+        }
+    }
+}
+
+/// Take the files into the archive list that the local database doesn't know.
+/// Each is read as a whole for its checksum, so this runs once after the start,
+/// one file after the other. What fails stays in the folder for the next start.
+async fn add_unknown_archives(state: &Arc<EngramState>, data_dir: &Arc<PathBuf>) {
+    let (task, folder) = (Arc::clone(state), Arc::clone(data_dir));
+    let found = tokio::task::spawn_blocking(move || {
+        unknown::find(&folder, task.store.as_ref().unwrap()).map_err(|error| error.to_string())
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()));
+    let found = match found {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "could not look for archive files that are missing in the list"
+            );
+            return;
+        }
+    };
+    for id in found {
+        let (task, folder) = (Arc::clone(state), Arc::clone(data_dir));
+        let added = tokio::task::spawn_blocking(move || {
+            let locks = &task.hub_cuts.archive_locks;
+            unknown::add(&folder, locks, task.store.as_ref().unwrap(), id)
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+        match added {
+            Ok(false) => {}
+            Ok(true) => tracing::info!(
+                archive_id = %crate::hex16(&id),
+                "added an archive file to the list that the local database didn't know"
+            ),
+            Err(error) => tracing::warn!(
+                archive_id = %crate::hex16(&id),
+                error = %error,
+                "an archive file that the local database doesn't know could not be read; it stays \
+                in the folder, but it is not in the list"
+            ),
         }
     }
 }

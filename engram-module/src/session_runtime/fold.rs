@@ -49,6 +49,8 @@ pub(crate) struct FoldRecoveryJournal {
     pub(crate) expiries: Vec<([u8; 16], u64)>,
     pub(crate) history_unrepairable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) writer_stop_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stale_cas_header: Option<[u8; 32]>,
     #[serde(default)]
     pub(crate) confirmed_last_seq: u64,
@@ -68,6 +70,20 @@ pub(crate) struct FoldRecoveryJournal {
     pub(crate) idle_release_retry: Option<WriterRetry>,
 }
 
+// Packaged versions name the build commit even while the Cargo version stays the same.
+pub(super) const WRITER_STOP_VERSION: &str = match option_env!("ENGRAM_BUILD_REV") {
+    Some(revision) => revision,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+impl FoldRecoveryJournal {
+    pub(crate) fn writer_stop(&self) -> Option<&str> {
+        (self.writer_stop_version.as_deref() == Some(WRITER_STOP_VERSION))
+            .then_some(self.history_unrepairable.as_deref())
+            .flatten()
+    }
+}
+
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WriterRetry {
     pub(crate) not_before_unix_ms: u64,
@@ -82,7 +98,7 @@ impl WriterRetry {
         let failures = previous.map_or(0, |retry| retry.consecutive_failures);
         let delay = SESSION_WRITER_INTERVAL
             .saturating_mul(2u32.saturating_pow(failures.into()))
-            .min(std::time::Duration::from_secs(5 * 60));
+            .min(LONGEST_WRITER_WAIT);
         Self {
             not_before_unix_ms: now.saturating_add(delay.as_millis() as u64),
             force_fold,
@@ -106,13 +122,26 @@ pub(crate) fn request_session_flush(state: &EngramState, session: [u8; 16]) -> R
     Ok(())
 }
 
+/// The longest wait that the writer saves for a conversation, whether after a
+/// failure or because the cloud asked for one.
+const LONGEST_WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Whether a saved wait that ends at `until` is still running. A longer wait
+/// than there is means that the clock was put back, and waiting for the old time
+/// could take days.
+pub(crate) fn writer_wait_running(until: u64, now: u64) -> bool {
+    (1..=LONGEST_WRITER_WAIT.as_millis() as u64).contains(&until.saturating_sub(now))
+}
+
+/// A cycle that began in the future counts as over, for the same reason.
 pub(crate) fn session_flush_due(journal: &FoldRecoveryJournal, pending: bool, now: u64) -> bool {
     journal.flush_requested
         || journal.flush_backlog
         || (pending
             && journal
                 .cycle_started_unix_ms
-                .is_none_or(|last| now.saturating_sub(last) >= 5 * 60 * 1000))
+                .and_then(|last| now.checked_sub(last))
+                .is_none_or(|elapsed| elapsed >= 5 * 60 * 1000))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -714,7 +743,7 @@ pub(crate) fn recover_expired_fold_v3(
         ks,
         session,
         plan,
-        session_wall_now_ms().saturating_add(5 * 60 * 1000),
+        session_wall_now_ms().saturating_add(LONGEST_WRITER_WAIT.as_millis() as u64),
     )?;
     Ok(true)
 }
@@ -1226,11 +1255,14 @@ fn walk_session_headers(
     Ok(chain)
 }
 
-/// The cloud plane version decides whether folds may write ESC2/ESI2 and
-/// whether compaction runs. A failed probe keeps the legacy plane: an ESC1
-/// head stays ESC1, and an ESC2 head refuses to fold until a later pass.
-pub(crate) fn session_plane_version(target: &cloud::CloudTarget) -> u64 {
-    target.ensure_cloud_plane_version().unwrap_or(2)
+/// A reported version is evidence; a failed health read is not an old Worker.
+pub(crate) fn session_plane_version(target: &cloud::CloudTarget) -> Result<u64, cloud::CloudError> {
+    match target.ensure_cloud_plane_version() {
+        Err(cloud::CloudError::CloudPlaneVersionMismatch {
+            found: Some(version),
+        }) => Ok(version),
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -1346,7 +1378,10 @@ pub(crate) fn writer_compaction_step<
     {
         return Ok(());
     }
-    let plane_version = session_plane_version(target);
+    let Ok(plane_version) = session_plane_version(target) else {
+        // Compaction is optional; the next writer pass can check again.
+        return Ok(());
+    };
     if engram_core::session_plane::require_session_retention_plane(plane_version).is_err() {
         return Ok(());
     }

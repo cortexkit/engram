@@ -123,6 +123,7 @@ mod install_handoff;
 #[path = "restore/planning.rs"]
 mod planning;
 pub use planning::validate_restore_item_paths;
+pub(crate) use planning::RestorableItemPaths;
 pub use planning::{plan_restore_preview, validate_entries_for_restore, RestorePreview};
 #[path = "restore/rollback.rs"]
 mod rollback;
@@ -1477,18 +1478,32 @@ pub fn restore_umask() -> u32 {
     RESTORE_UMASK.get().copied().unwrap_or(0)
 }
 
-/// The permissions of a folder that a restore creates. Backups do not record
-/// folder permissions.
+/// The permissions of a project folder that a restore creates. Backups do not
+/// record folder permissions.
 #[cfg(unix)]
 pub fn new_directory_mode() -> u32 {
     0o755 & !restore_umask()
 }
 
+/// The permissions of a folder that a restore of `entry_id` creates. Modules
+/// keep secrets and chats in their data, so nobody else may look into it.
 #[cfg(unix)]
-fn restore_directory_modes(live: &Path, parked: Option<PathBuf>) -> std::io::Result<()> {
+fn created_directory_mode(entry_id: &str) -> u32 {
+    if entry_id.starts_with("repo/") {
+        new_directory_mode()
+    } else {
+        0o700
+    }
+}
+
+#[cfg(unix)]
+fn restore_directory_modes(
+    live: &Path,
+    parked: Option<PathBuf>,
+    default_mode: u32,
+) -> std::io::Result<()> {
     use std::{io::ErrorKind, os::unix::fs::PermissionsExt};
 
-    let default_mode = new_directory_mode();
     let mut pending = vec![(live.to_path_buf(), parked)];
     let mut modes = Vec::new();
     while let Some((path, mut parked)) = pending.pop() {
@@ -1907,19 +1922,7 @@ impl RestoreRun<'_> {
         // This scan catches plan drift before durable journal intent or parking;
         // late_write_before_revalidation_refuses_and_preserves_original_target
         // exercises a writer changing live after consent.
-        let preparation = journal.preparation(entry_id).ok_or_else(|| {
-            RestoreError::PreparedExpectationMissing {
-                entry_id: entry_id.to_string(),
-            }
-        })?;
-        let current_plan = self.plan_prepared_entry(entry_id, &preparation)?;
-        let consequences = new_destructive_consequences(entry_id, consented_plan, &current_plan);
-        if !consequences.is_empty() {
-            return Err(RestoreError::PlanChanged {
-                entry_id: entry_id.to_string(),
-                consequences,
-            });
-        }
+        let preparation = self.refuse_drift(entry_id, consented_plan, journal)?;
         // Every path the install, commit, and rollback steps below create,
         // write, or rename into is checked for links here, while the journal
         // still says Prepared. A refusal at this point leaves the live tree
@@ -2121,9 +2124,11 @@ impl RestoreRun<'_> {
         match offline_validate(&live) {
             Ok(()) => {
                 #[cfg(unix)]
-                if let Err(error) =
-                    restore_directory_modes(&live, (!original_was_absent).then_some(undo))
-                {
+                if let Err(error) = restore_directory_modes(
+                    &live,
+                    (!original_was_absent).then_some(undo),
+                    created_directory_mode(entry_id),
+                ) {
                     self.rollback_entry_against_plan(
                         entry_id,
                         Some(consented_plan),
@@ -2135,7 +2140,26 @@ impl RestoreRun<'_> {
                 record(RestoreState::ValidatedOffline, journal)?;
             }
             Err(why) => {
-                self.rollback_entry_against_plan(entry_id, Some(consented_plan), true, journal)?;
+                // Move the new tree away instead of deleting it: if the program stops
+                // in between, recovery can go on from every step.
+                let put_back = self
+                    .rollback_failed_journal_write(
+                        entry_id,
+                        &preparation,
+                        consented_plan,
+                        original_was_absent,
+                    )
+                    .and_then(|()| journal.record(entry_id, RestoreState::RolledBack));
+                match put_back {
+                    Ok(()) => self.discard_rolled_back_temp(entry_id),
+                    // Somebody has already changed the new tree, for example.
+                    Err(_) => self.rollback_entry_against_plan(
+                        entry_id,
+                        Some(consented_plan),
+                        true,
+                        journal,
+                    )?,
+                }
                 return Err(RestoreError::ValidationFailed(why));
             }
         }

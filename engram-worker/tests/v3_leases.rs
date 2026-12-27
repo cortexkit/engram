@@ -196,6 +196,89 @@ fn v3_device_lease_other_instance_and_server_clock_terms() {
     );
 }
 
+/// A read of the list as it reaches the account through the edge.
+fn roster(client: &WorkerClient, now: u64, query: &str) -> HttpResponse {
+    let route = format!("roster{query}");
+    let now = now.to_string();
+    let credential = V2Credential::WorkerToken;
+    client
+        .get_v2_with_header(ACCOUNT, &route, credential, "x-engram-test-now-ms", &now)
+        .unwrap()
+}
+
+#[test]
+fn a_roster_read_tells_the_last_contact_of_a_computer_only_when_asked() {
+    let Some(f) = start() else {
+        return;
+    };
+    let id = |key: &SigningKey| {
+        engram_worker_harness::hex(&device_pseudonym(&key.verifying_key().to_bytes()))
+    };
+    let (own, other) = (id(&f.device), id(&f.second_device));
+    let contact =
+        |now: u64| ok(roster(&f.first, now, &format!("?contact={other}")))["contact"].take();
+    let at =
+        |now: u64, renewed: Value| json!({"device":other,"now_ms":now,"renewed_at_ms":renewed});
+    let plain = ok(roster(&f.first, f.now, ""));
+    let members = plain.as_object().unwrap().keys().collect::<Vec<_>>();
+    assert_eq!(members, ["devices", "generation", "head"]);
+    assert_eq!(
+        contact(f.now),
+        at(f.now, Value::Null),
+        "it never had a lease"
+    );
+
+    // It opens a conversation that nobody else knows.
+    let lease = acquire(&f.second, f.now + 1, INSTANCE);
+    ok(send(&f.second, f.now + 2, bind(lease.term, INSTANCE, 0)));
+    assert_eq!(contact(f.now + 3), at(f.now + 3, json!(f.now + 1)));
+    let renew =
+        json!({"operation":"v3.device_lease_renew","term":lease.term,"instance_id":INSTANCE});
+    ok(send(&f.second, f.now + 1_000, renew));
+    // It is shut down in order. That gives the lease back and is a contact, too.
+    ok(send(
+        &f.second,
+        f.now + 2_000,
+        release_device(lease.term, INSTANCE),
+    ));
+    let later = f.now + 90 * 24 * 60 * 60 * 1_000;
+    assert_eq!(contact(later), at(later, json!(f.now + 2_000)));
+    let asked_for = |id: &str| ok(roster(&f.first, f.now, &format!("?contact={id}")));
+    assert_eq!(asked_for(&own)["contact"]["renewed_at_ms"], Value::Null);
+    assert_eq!(
+        ok(roster(&f.first, f.now, "")),
+        plain,
+        "a plain read stays as it was"
+    );
+
+    for query in [
+        "?contact=".into(),
+        "?contact".into(),
+        format!("?contact={}", &other[1..]),
+        format!("?contact={}", other.to_uppercase()),
+        format!("?contact={}", "77".repeat(16)),
+        format!("?contact={other}&contact={other}"),
+        format!("?contact={other}&contact={own}"),
+    ] {
+        let refused = roster(&f.first, f.now, &query);
+        assert_eq!(refused.status, 400, "{query}: {}", refused.text());
+        assert_eq!(
+            refused.json().unwrap()["code"],
+            "invalid_roster_query",
+            "{query}"
+        );
+    }
+    let signed_in = f
+        .first
+        .get_v2(
+            ACCOUNT,
+            &format!("roster?contact={other}"),
+            V2Credential::AccountJwt,
+        )
+        .unwrap();
+    assert_eq!(signed_in.status, 403, "{}", signed_in.text());
+}
+
 #[test]
 fn v3_device_lease_release_fences_old_instance_without_resetting_term() {
     let Some(f) = start() else {

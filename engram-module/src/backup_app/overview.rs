@@ -28,13 +28,14 @@ pub(super) struct OverviewInputs {
     pub(super) now_ms: u64,
     pub(super) progress: Option<Value>,
     pub(super) health_problem: Option<Value>,
+    pub(super) upload_lapse_notice: Option<String>,
     pub(super) pause: Option<BackupPause>,
     /// Backups were paused while the running backup was already working. A
     /// backup that somebody starts during a pause isn't held by it.
     pub(super) run_paused: bool,
     pub(super) held_upload: Option<HeldUpload>,
     pub(super) credit: Option<super::credit::Reading>,
-    /// A staged backup waits because the network is metered.
+    /// A backup or a conversation waits because the network is metered.
     pub(super) metered_hold: bool,
     /// The account's backups are being deleted until then, so there is none.
     pub(super) wipe_ready_at_ms: Option<u64>,
@@ -45,6 +46,10 @@ pub(super) struct OverviewInputs {
 impl OverviewInputs {
     pub(super) fn render(self) -> Value {
         let out_of_credit = self.credit.is_some_and(|credit| credit.status.exhausted());
+        // After that day the backups are gone, so no other problem hides it.
+        let credit_first = self
+            .credit
+            .is_some_and(super::credit::Reading::threatens_backups);
         // Such a run stops within a minute, or goes on only because somebody
         // waits for its answer; backups as a whole are paused already.
         let stopping = self.pause.is_some()
@@ -64,7 +69,7 @@ impl OverviewInputs {
             } else {
                 "backing_up"
             }
-        } else if self.health_problem.is_some() {
+        } else if self.health_problem.is_some() && !credit_first {
             "failing"
         } else if out_of_credit {
             super::credit::PAUSED
@@ -86,12 +91,19 @@ impl OverviewInputs {
                 reply["code"] = json!("paused");
                 reply["sentence"] = json!(paused_sentence(pause, self.now_ms, self.held_upload));
             }
-        } else if let Some(problem) = &self.health_problem {
+        } else if let Some(problem) = self.health_problem.as_ref().filter(|_| !credit_first) {
             reply["code"] = problem["code"].clone();
             reply["sentence"] = problem["sentence"].clone();
         } else if out_of_credit {
             reply["code"] = json!(super::credit::PAUSED);
-            if let Some(sentence) = self.credit.and_then(super::credit::Reading::notice) {
+            if let Some(mut sentence) = self.credit.and_then(super::credit::Reading::notice) {
+                if let Some(other) = self
+                    .health_problem
+                    .as_ref()
+                    .and_then(|problem| problem["sentence"].as_str())
+                {
+                    sentence = format!("{sentence} {other}");
+                }
                 reply["sentence"] = json!(sentence);
             }
         } else if let Some(pause) = self.pause {
@@ -104,8 +116,13 @@ impl OverviewInputs {
                 self.now_ms
             ));
         } else if self.metered_hold {
-            reply["code"] = json!("network_metered");
+            reply["code"] = json!(super::METERED_CODE);
             reply["sentence"] = json!(super::METERED_SENTENCE);
+        }
+        if let Some(notice) = self.upload_lapse_notice {
+            reply["sentence"] = json!(reply["sentence"]
+                .as_str()
+                .map_or_else(|| notice.clone(), |sentence| format!("{sentence} {notice}"),));
         }
         if let Some(credit) = self.credit {
             reply["credit"] = json!(credit.status);
@@ -199,10 +216,18 @@ impl EngramState {
             run_paused,
             held_upload,
             health_problem: self.backup_health_problem_at(account, cloud_configured, now_ms, pause),
+            upload_lapse_notice: self
+                .health_cache
+                .read()
+                .ok()
+                .filter(|snap| {
+                    snap.account_id == Some(account) && cloud_configured && !snap.account_gone
+                })
+                .and_then(|snap| snap.upload_lapses.notice()),
             pause,
             credit: self.backup_usage_cache.credit.latest(account),
             metered_hold: cloud_configured
-                && stats.staged_unpublished > 0
+                && (stats.staged_unpublished > 0 || self.conversations_wait_to_upload())
                 && self.metered_network_holds_uploads(),
             wipe_ready_at_ms: self.backup_usage_cache.wipe_ready_at_ms(account, now_ms),
             last_backup_at,
@@ -211,13 +236,16 @@ impl EngramState {
     }
 
     pub(crate) fn backup_overview(&self, params: &Value) -> Result<Value, Refusal> {
-        self.overview(params, true, None).map(|(_, reply)| reply)
+        self.overview(params, Some(super::usage::OVERVIEW_WAIT), None)
+            .map(|(_, reply)| reply)
     }
 
+    /// With `usage_wait`, a usage reading that isn't fresh is read again, and the
+    /// overview waits at most that long for it. A later answer reaches the watches.
     pub(super) fn overview(
         &self,
         params: &Value,
-        refresh: bool,
+        usage_wait: Option<std::time::Duration>,
         transition: Option<super::progress::Transition>,
     ) -> Result<(Option<[u8; 16]>, Value), Refusal> {
         let recovery_problem = self
@@ -264,14 +292,23 @@ impl EngramState {
         let now_ms = now_ms();
         let cached = self.backup_usage_cache.latest(ks.account_id);
         // A usage refresh persists a sample; recovery may only read cached usage.
-        let (configured, reading, error) = if refresh && self.recovery_request_refusal().is_none() {
+        let usage_wait = usage_wait.filter(|_| self.recovery_request_refusal().is_none());
+        let (configured, reading, error) = if let Some(wait) = usage_wait {
             match self.cloud_target_for_publish(params) {
                 Ok(Some(target)) => {
                     let reading = if cached.is_some_and(|reading| reading_is_fresh(reading, now_ms))
                     {
                         cached
                     } else {
-                        Self::fetch_usage(&target, &ks).ok().or(cached)
+                        // The keys can't be copied, so the background gets its own.
+                        let own_keys = self
+                            .enrollment_checked()
+                            .ok()
+                            .flatten()
+                            .filter(|own| own.account_id == ks.account_id);
+                        own_keys
+                            .and_then(|own| self.read_usage_in_background(target, own).wait(wait))
+                            .or(cached)
                     };
                     (true, reading, None)
                 }
@@ -376,9 +413,7 @@ impl EngramState {
             .begin_watch_refresh(ks.account_id, now_ms())
         {
             if let Ok(Some(target)) = self.cloud_target_for_publish(&params) {
-                if Self::fetch_usage(&target, &ks).is_ok() {
-                    self.backup_activity.notify();
-                }
+                self.read_usage_in_background(target, ks);
             }
         }
     }

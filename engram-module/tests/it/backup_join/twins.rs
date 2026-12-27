@@ -10,7 +10,7 @@ use crate::{
 use std::path::PathBuf;
 
 const JOIN: &str = "engram.backup_join";
-const QUESTION: &str = "Give this computer an entry of its own in your backups? Another computer uses the same one, after a copied disk or a restored copy. A new series starts; the backups made so far stay.";
+const QUESTION: &str = "Give this computer an entry of its own in your backups? Another computer uses the same one, after a copied disk or a restored copy. Uploaded backups stay; 1 backup not yet uploaded is deleted.";
 /// A conversation that was on the disk when it was copied.
 const COMMON: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a";
 /// One that somebody began on a copy, before that had an entry of its own.
@@ -239,6 +239,16 @@ async fn two_computers(url: &str, jwt: &str) {
     original.daemon.set_enabled(true).await;
     original.app = original.daemon.desktop().await;
     let mut copy = Twin::new(copy).await;
+    // The original was not enrolled at its first start. Its first scheduled
+    // recovery check can therefore finish only after this restart. Snapshot
+    // the setup after that write, not while the person declines the join.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !original.setup().0["completed_recovery_check"]["at_ms"].is_u64() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the original completed its recovery check after restarting");
     let (shared, shared_setup) = (original.device(), original.setup());
     assert_eq!(copy.device(), shared);
     copy.overview_until(|view| view["state"] == "up_to_date")
@@ -262,13 +272,29 @@ async fn two_computers(url: &str, jwt: &str) {
         .as_str()
         .unwrap()
         .starts_with("Another computer is backing up as this one."));
+    // The refused run made no backup. This one waits here for its upload. The
+    // copy's own entry, which the person is asked about next, can't upload it.
+    let waiting = copy.call("backup.run", json!({"stageOnly":true})).await;
+    assert_eq!(waiting["published"], false, "{waiting}");
+    let staged_at_ms: i64 = rusqlite::Connection::open_with_flags(
+        data(&copy.daemon.home).join("store.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .query_row(
+        "SELECT created_at * 1000 FROM generations WHERE device_seq = ?1",
+        [waiting["generation"].as_i64().unwrap()],
+        |row| row.get(0),
+    )
+    .unwrap();
     let before = copy.setup();
 
     // The person says no.
     let declined = copy.call(JOIN, json!({"requestKey":"no"})).await;
     assert_eq!(
         declined["setup"],
-        json!({"state":"copied", "reason":"declined", "requestKey":"no"})
+        json!({"state":"copied", "reason":"declined", "requestKey":"no",
+            "waitingBackups":{"count":1,"newestAtMs":staged_at_ms}})
     );
     assert_eq!(copy.setup(), before);
     let asked = support::prompt_events(&copy.daemon.home.join("operator.events"));
@@ -346,18 +372,18 @@ async fn two_computers(url: &str, jwt: &str) {
         .await;
     assert_eq!(shown["setup"], json!({"state":"on"}));
 
-    // The backups made so far can be restored from here, too.
+    // The uploaded backups can be restored from here, too.
     let target = copy.daemon.home.join("restored");
     let restore = json!({
         "device":shared, "generation":first["generation"], "targetRoot":target, "confirm":true,
     });
     copy.call("restore.run", restore).await;
-    let files: Vec<_> = std::fs::read_dir(&target)
+    let mut files: Vec<_> = std::fs::read_dir(&target)
         .unwrap()
-        .map(|entry| entry.unwrap().path())
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
         .collect();
-    assert_eq!(files.len(), 1, "{files:?}");
-    assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "first");
+    files.sort();
+    assert_eq!(files, ["first", "notes.txt\n"]);
 
     // With its old identity, the copy let go of the conversations. So the
     // original doesn't have to wait minutes until it can write again, and the

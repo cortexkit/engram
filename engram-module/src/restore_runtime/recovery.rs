@@ -109,6 +109,40 @@ fn restore_retirement_has_work(work: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// The clock can be wrong for a while, for example until the computer has
+/// synchronised it after a start. One look with such a clock must not delete the
+/// only way back from a restore. The first look that finds the originals expired
+/// is therefore only noted, and a look that finds them not expired forgets it.
+/// The note is in the store, so a computer that is on for an hour a day gets
+/// there too.
+fn expiry_is_confirmed(
+    store: &engram_store::EngramStore,
+    summary: &engram_store::RestoreRunSummary,
+    expired: bool,
+    now_unix: i64,
+) -> bool {
+    // A note from the future was itself written by a wrong clock.
+    let first_seen = expired.then(|| {
+        summary
+            .expiry_seen_at
+            .filter(|seen| *seen <= now_unix)
+            .unwrap_or(now_unix)
+    });
+    if first_seen != summary.expiry_seen_at
+        && store
+            .set_restore_expiry_seen(summary.restore_id, first_seen)
+            .is_err()
+    {
+        return false;
+    }
+    first_seen.is_some_and(|seen| now_unix.saturating_sub(seen) >= EXPIRED_COPY_SECOND_LOOK_SECS)
+}
+
+fn folder_observed_missing(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        && path.parent().is_some_and(|parent| parent.is_dir())
+}
+
 impl EngramState {
     /// Remove restore scratch trees that cannot contain parked live data.
     /// Rows whose only state is Prepared mean installation never began. A missing journal is
@@ -609,6 +643,7 @@ impl EngramState {
                     ),
                 };
                 let mut journal = StoreJournal {
+                    origin: None,
                     job: None,
                     store,
                     restore_id,
@@ -764,7 +799,8 @@ impl EngramState {
     /// - the pre-restore copy in each scratch directory's `restore-backups/`
     ///   (or legacy `restore-backups/<id>/`) of a run whose every entry
     ///   is Committed and whose journal positively records keepBackup consent,
-    ///   once PRE_RESTORE_COPY_RETENTION_SECS have passed since commit. A copy
+    ///   once PRE_RESTORE_COPY_RETENTION_SECS have passed since commit, and a
+    ///   second look at least a day after the first agrees. A copy
     ///   without readable consent, or whose run rolled back or is unresolved,
     ///   is never removed. Safety copies under restore-unconsented are not swept;
     /// - the journal rows of a finished run older than the same period, once
@@ -797,13 +833,17 @@ impl EngramState {
             if !restore_run_is_finished(&summary.states) || retained_runs.contains(&name) {
                 continue;
             }
-            let Ok(rows) = RestoreRunRows::load(store, summary.restore_id) else {
+            let Ok(run) = RestoreRunLocations::load(store, summary.restore_id) else {
                 continue;
             };
+            // A run that changed since the summaries were read is judged anew
+            // on the next pass.
+            if run.states() != summary.states {
+                continue;
+            }
             let legacy = restore_root.join(&name);
-            let Ok(work_dirs) = rows
-                .iter()
-                .map(|row| rows.work_dir(row, &legacy))
+            let Ok(work_dirs) = run
+                .work_dirs(&legacy)
                 .collect::<Result<std::collections::BTreeSet<_>, _>>()
             else {
                 continue;
@@ -812,11 +852,11 @@ impl EngramState {
                 >= summary
                     .last_updated_at
                     .saturating_add(PRE_RESTORE_COPY_RETENTION_SECS);
+            let copies_expired = restore_run_is_committed(&summary.states)
+                && run.records_backup_retention() == Ok(true)
+                && expiry_is_confirmed(store, &summary, expired, now_unix);
             for work in work_dirs.iter().filter(|work| *work != &legacy) {
-                if expired
-                    && restore_run_is_committed(&summary.states)
-                    && self.restore_backup_has_recorded_retention(summary.restore_id) == Ok(true)
-                {
+                if copies_expired {
                     match engram_core::restore::remove_pre_restore_copy(work, "restore-backups") {
                         Ok(Some(path)) => sweep.removed_pre_restore_copies.push(path),
                         Ok(None) => {}
@@ -850,16 +890,10 @@ impl EngramState {
                     .refused
                     .push(format!("restore work directory of run {name}: {error:?}")),
             }
-            let expired = now_unix
-                >= summary
-                    .last_updated_at
-                    .saturating_add(PRE_RESTORE_COPY_RETENTION_SECS);
             if !expired {
                 continue;
             }
-            if restore_run_is_committed(&summary.states)
-                && self.restore_backup_has_recorded_retention(summary.restore_id) == Ok(true)
-            {
+            if copies_expired {
                 match engram_core::restore::remove_pre_restore_copy(&backup_root, &name) {
                     Ok(Some(path)) => sweep.removed_pre_restore_copies.push(path),
                     Ok(None) => {}
@@ -870,13 +904,18 @@ impl EngramState {
                     }
                 }
             }
-            let nothing_on_disk = [&restore_root, &backup_root].into_iter().all(|root| {
-                matches!(
-                    std::fs::symlink_metadata(root.join(&name)),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                )
+            // The local roots are optional. If the data directory is present,
+            // a missing root also proves that its per-run folder is gone.
+            let local_gone = [&restore_root, &backup_root].into_iter().all(|root| {
+                folder_observed_missing(&root.join(&name)) || folder_observed_missing(root)
             });
-            let nothing_on_disk = nothing_on_disk && work_dirs.iter().all(|work| matches!(std::fs::symlink_metadata(work), Err(error) if error.kind() == std::io::ErrorKind::NotFound));
+            // A missing target parent may be on an unplugged drive. Keep the
+            // journal so it still points to the originals when the drive returns.
+            let nothing_on_disk = local_gone
+                && work_dirs
+                    .iter()
+                    .filter(|work| *work != &legacy)
+                    .all(|work| folder_observed_missing(work));
             if nothing_on_disk && store.delete_restore_run(summary.restore_id).is_ok() {
                 sweep.pruned_runs.push(summary.restore_id);
             }
@@ -900,38 +939,47 @@ impl EngramState {
         sweep
     }
 
-    pub(crate) fn restore_backup_has_recorded_retention(
-        &self,
-        restore_id: [u8; 16],
-    ) -> Result<bool, String> {
-        let store = self.store.as_ref().ok_or("restore store unavailable")?;
-        let rows = RestoreRunRows::load(store, restore_id).map_err(|error| error.to_string())?;
-        if rows.is_empty() {
-            return Ok(false);
-        }
-        if let Some(detail) = &rows.detail {
-            return detail
-                .as_ref()
-                .map(|detail| detail.keep_backup)
-                .map_err(Clone::clone);
-        }
-        for row in rows.iter() {
-            let blob = row
-                .detail_blob
-                .as_deref()
-                .ok_or("restore retention consent unavailable")?;
-            let detail: RestoreJournalDetail =
-                serde_json::from_slice(blob).map_err(|error| error.to_string())?;
-            if !detail.keep_backup {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+    /// Read every restore run once for `backup.status`. Both inventories of kept
+    /// copies use the result, so they can't disagree about a run. It must never
+    /// authorize a deletion: the retention pass reads the journal again.
+    pub(crate) fn restore_run_statuses(&self) -> Result<Vec<RestoreRunStatus>, String> {
+        let (Some(store), Some(kf)) = (self.store.as_ref(), self.keystore.as_ref()) else {
+            return Ok(Vec::new());
+        };
+        let restore_root = kf.data_dir().join("restore");
+        let summaries = store
+            .restore_run_summaries()
+            .map_err(|error| error.to_string())?;
+        Ok(summaries
+            .into_iter()
+            .map(|summary| {
+                let legacy = restore_root.join(hex16(&summary.restore_id));
+                let (sibling_dirs, backup_retention) =
+                    match RestoreRunLocations::load(store, summary.restore_id) {
+                        Ok(run) => (
+                            run.work_dirs(&legacy)
+                                .flatten()
+                                .filter(|work| *work != legacy)
+                                .collect(),
+                            run.records_backup_retention(),
+                        ),
+                        Err(error) => (Default::default(), Err(error.to_string())),
+                    };
+                RestoreRunStatus {
+                    summary,
+                    sibling_dirs,
+                    backup_retention,
+                }
+            })
+            .collect())
     }
 
     /// Safety copies have no expiry; expose their size and creation time so an
     /// operator can inspect and remove them without guessing at hidden storage.
-    pub(crate) fn unconsented_restore_copies_status(&self) -> serde_json::Value {
+    pub(crate) fn unconsented_restore_copies_status(
+        &self,
+        runs: &Result<Vec<RestoreRunStatus>, String>,
+    ) -> serde_json::Value {
         fn bytes_beneath(path: &std::path::Path) -> std::io::Result<u64> {
             let metadata = std::fs::symlink_metadata(path)?;
             if !metadata.is_dir() {
@@ -966,23 +1014,11 @@ impl EngramState {
                 entry.path(),
             ));
         }
-        if let Some(store) = &self.store {
-            if let Ok(summaries) = store.restore_run_summaries() {
-                for summary in summaries {
-                    if let Ok(rows) = RestoreRunRows::load(store, summary.restore_id) {
-                        let legacy = kf
-                            .data_dir()
-                            .join("restore")
-                            .join(hex16(&summary.restore_id));
-                        for row in rows.iter() {
-                            if let Ok(work) = rows.work_dir(row, &legacy) {
-                                let copy = work.join("restore-unconsented");
-                                if work != legacy && copy.is_dir() {
-                                    paths.push((hex16(&summary.restore_id), copy));
-                                }
-                            }
-                        }
-                    }
+        for run in runs.iter().flatten() {
+            for work in &run.sibling_dirs {
+                let copy = work.join("restore-unconsented");
+                if copy.is_dir() {
+                    paths.push((hex16(&run.summary.restore_id), copy));
                 }
             }
         }
@@ -1009,12 +1045,16 @@ impl EngramState {
     }
 
     /// `backup.status.preRestoreCopies`: every directory under
-    /// `restore-backups/`, the state of its run, and when retention removes it.
-    /// `expiresUnix` is null when the copy is never removed automatically:
-    /// its restore run has not reached the Committed state, or the run's
+    /// `restore-backups/`, the state of its run, and in `expiresUnix` when its
+    /// seven days end. The copy is removed at least a day after that, once a
+    /// second look agrees. `expiresUnix` is null when the copy is never removed
+    /// automatically: its restore run has not reached the Committed state, or the run's
     /// recovery record cannot be read or does not record `keepBackup: true`
     /// (the user's consent to a temporary copy).
-    pub(crate) fn pre_restore_copies_status(&self) -> serde_json::Value {
+    pub(crate) fn pre_restore_copies_status(
+        &self,
+        runs: &Result<Vec<RestoreRunStatus>, String>,
+    ) -> serde_json::Value {
         let Some(kf) = self.keystore.as_ref() else {
             return json!([]);
         };
@@ -1024,14 +1064,9 @@ impl EngramState {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return json!({ "error": error.to_string() }),
         };
-        let summaries = match self
-            .store
-            .as_ref()
-            .map(|store| store.restore_run_summaries())
-        {
-            Some(Ok(summaries)) => summaries,
-            Some(Err(error)) => return json!({ "error": error.to_string() }),
-            None => Vec::new(),
+        let runs = match runs {
+            Ok(runs) => runs,
+            Err(error) => return json!({ "error": error }),
         };
         let mut copies: Vec<(String, PathBuf)> = entries
             .into_iter()
@@ -1044,21 +1079,11 @@ impl EngramState {
                     .map(|name| (name.to_string(), entry.path()))
             })
             .collect();
-        if let Some(store) = &self.store {
-            for summary in &summaries {
-                if let Ok(rows) = RestoreRunRows::load(store, summary.restore_id) {
-                    let legacy = kf
-                        .data_dir()
-                        .join("restore")
-                        .join(hex16(&summary.restore_id));
-                    for row in rows.iter() {
-                        if let Ok(work) = rows.work_dir(row, &legacy) {
-                            let copy = work.join("restore-backups");
-                            if work != legacy && copy.is_dir() {
-                                copies.push((hex16(&summary.restore_id), copy));
-                            }
-                        }
-                    }
+        for run in runs {
+            for work in &run.sibling_dirs {
+                let copy = work.join("restore-backups");
+                if copy.is_dir() {
+                    copies.push((hex16(&run.summary.restore_id), copy));
                 }
             }
         }
@@ -1067,18 +1092,27 @@ impl EngramState {
         copies
             .into_iter()
             .map(|(name, copy)| {
-                let summary = hex_to_16(&name).and_then(|restore_id| {
-                    summaries
-                        .iter()
-                        .find(|summary| summary.restore_id == restore_id)
+                let run = hex_to_16(&name).and_then(|restore_id| {
+                    runs.iter().find(|run| run.summary.restore_id == restore_id)
                 });
-                let (run_state, expires) = match summary {
+                let summary = run.map(|run| &run.summary);
+                let (run_state, expires) = match run {
                     None => ("unjournaled", None),
-                    Some(summary) if restore_run_is_committed(&summary.states) => {
-                        let expiry = (self.restore_backup_has_recorded_retention(summary.restore_id) == Ok(true)).then(|| summary.last_updated_at.saturating_add(PRE_RESTORE_COPY_RETENTION_SECS));
+                    Some(run) if restore_run_is_committed(&run.summary.states) => {
+                        let expiry = (run.backup_retention == Ok(true)).then(|| {
+                            run.summary
+                                .last_updated_at
+                                .saturating_add(PRE_RESTORE_COPY_RETENTION_SECS)
+                        });
                         ("committed", expiry)
                     }
-                    Some(summary) if summary.states.iter().all(|state| state == "rolled_back") => {
+                    Some(run)
+                        if run
+                            .summary
+                            .states
+                            .iter()
+                            .all(|state| state == "rolled_back") =>
+                    {
                         ("rolled_back", None)
                     }
                     Some(_) => ("unresolved", None),
@@ -1091,7 +1125,7 @@ impl EngramState {
                         .filter(|summary| restore_run_is_committed(&summary.states))
                         .map(|summary| summary.last_updated_at),
                     "expiresUnix": expires,
-                    "retentionError": summary.and_then(|summary| self.restore_backup_has_recorded_retention(summary.restore_id).err()),
+                    "retentionError": run.and_then(|run| run.backup_retention.as_ref().err()),
                 })
             })
             .collect()

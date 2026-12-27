@@ -242,6 +242,14 @@ pub(crate) fn completed(
                 )),
             )
         }
+        // The upload of a waiting backup in front of a project's. It is still
+        // staged and goes on later.
+        Err((code, sentence)) if code == super::STEPPED_ASIDE_CODE => (
+            trigger,
+            BackupRunOutcome::Staged,
+            Some(code.clone()),
+            Some(sentence.clone()),
+        ),
         // These are sentences this module wrote itself, without a path.
         Err((code, sentence))
             if code == super::credit::PAUSED
@@ -257,7 +265,7 @@ pub(crate) fn completed(
         // Use the health sentence rather than persist raw paths or replies from
         // the cloud, which can contain credentials supplied by the caller.
         Err(error) => {
-            let (code, _) = crate::https::name_proxy_fault(error.clone());
+            let (code, _) = crate::https::name_local_fault(error.clone());
             let sentence = crate::health::backup_run_failure_sentence(
                 &code,
                 now_ms() / 1000,

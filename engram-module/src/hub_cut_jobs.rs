@@ -39,6 +39,12 @@ use crate::{
 
 const STEP_UNAVAILABLE: &str = "hub_cut_step_unavailable";
 const CAPACITY_STEP: &str = "stream capacity";
+/// The steps that wait for an answer from the hub. A queued upload that stopped
+/// at one of them waits until the hub can be reached.
+const HUB_STEPS: [&str; 3] = [HUB_CONNECT, STREAM_INFO, OBJECT_WRITE];
+const HUB_CONNECT: &str = "hub connect";
+const STREAM_INFO: &str = "stream info";
+const OBJECT_WRITE: &str = "object write";
 pub(crate) const MOVE_TOO_LARGE: &str = "hub_move_too_large";
 // The provisioned byte cap for the hub's OBJ_cuts object store. Upload also
 // checks the live stream config in case its limit is different.
@@ -237,20 +243,26 @@ pub(crate) fn source_status(store: &EngramStore, id: [u8; 16]) -> DoorResult<Val
             let mut value = json!({"state":cut.row.state,"handoff":handoff,"upload":{
                 "state":cut.upload_state,"objects":cut.objects,"objectCount":cut.object_count,"bytes":cut.bytes
             }});
-            if let Some(code) = cut.failure_code {
-                if code == MOVE_TOO_LARGE {
-                    value["upload"]["code"] = json!(code);
+            if let Some(detail) = &cut.failure_detail {
+                value["upload"]["detail"] = json!(detail);
+                // This says why it waits. A failure has `failure`, too.
+                if cut.upload_state == "queued" && HUB_STEPS.contains(&detail.as_str()) {
+                    value["upload"]["code"] = json!("hub_unavailable");
                 }
-                value["failure"] = json!({"code":code});
-                crate::cut_ops::add_sentence(&mut value["failure"], &code);
             }
-            if let Some(detail) = cut.failure_detail {
-                let section = if cut.row.state == CutState::Failed {
-                    "failure"
-                } else {
-                    "upload"
-                };
-                value[section]["detail"] = json!(detail);
+            if let Some(code) = cut.failure_code {
+                let mut failure = json!({"code":code});
+                let detail = cut.failure_detail.as_deref();
+                if let Some(detail) = detail {
+                    failure["detail"] = json!(detail);
+                }
+                crate::cut_ops::add_sentence(&mut failure, &code, detail);
+                // Agents and Projects looks for the reason in `upload`, and
+                // newer readers in `failure`.
+                for (key, member) in failure.as_object().expect("built as an object") {
+                    value["upload"][key] = member.clone();
+                }
+                value["failure"] = failure;
             }
             value
         }
@@ -457,7 +469,15 @@ impl UploadStop {
                 HubError::StorageRefused => "cut_store_full",
                 HubError::MessageTooLarge => "hub_message_too_large",
                 HubError::NotGranted => "hub_not_granted",
-                _ => "hub_unavailable",
+                HubError::Unavailable => {
+                    return Self::Retry {
+                        step,
+                        cause: error.to_string(),
+                    }
+                }
+                // An upload reads no file back, so these are faults of this
+                // program and would come again.
+                HubError::NotFound | HubError::VerifyFailed => "unavailable",
             };
             Self::failed(code, step, error)
         }
@@ -484,6 +504,9 @@ impl From<HubSourceReadError> for UploadStop {
         match error {
             HubSourceReadError::Gone => Self::failed("cut_range_not_local", step, error),
             HubSourceReadError::Lost => Self::failed("cut_history_lost", step, error),
+            HubSourceReadError::Removed => {
+                Self::failed("cut_history_lost", crate::cut_ops::NOT_IN_BACKUP, error)
+            }
             HubSourceReadError::Untrusted => Self::failed("cut_history_untrusted", step, error),
             HubSourceReadError::Mismatch => Self::failed("cut_digest_mismatch", step, error),
             // These messages may contain cloud response bodies; log only the error class.
@@ -567,7 +590,7 @@ async fn write_object(
     frames: impl Stream<Item = UploadResult<Vec<u8>>> + Send,
 ) -> UploadResult<()> {
     let journal = UploadStop::unavailable("object journal");
-    let write = UploadStop::hub("object write");
+    let write = UploadStop::hub(OBJECT_WRITE);
     let pending = || gate(store.hub_source_upload_pending(id).map_err(&journal)?);
     let name = object.to_string();
     let mut writer = ObjectWriter::begin(hub, object, |_| {
@@ -648,7 +671,7 @@ async fn upload(
     let hub = access
         .objects()
         .await
-        .map_err(UploadStop::hub("hub connect"))?;
+        .map_err(UploadStop::hub(HUB_CONNECT))?;
     let pending = || {
         gate(
             store
@@ -660,7 +683,7 @@ async fn upload(
     let info = hub
         .stream_info()
         .await
-        .map_err(UploadStop::hub("stream info"))?;
+        .map_err(UploadStop::hub(STREAM_INFO))?;
     pending()?;
     if info.max_bytes > 0 {
         let limit = info.max_bytes as u64;

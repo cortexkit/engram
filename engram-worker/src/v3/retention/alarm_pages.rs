@@ -353,6 +353,7 @@ async fn remove_page<B: SqlBackend + 'static>(
                 .registers()
                 .map_err(core_error)?
                 .watermark;
+            let mut devices = BTreeSet::new();
             for (key, _) in candidates {
                 // Re-read the current generation and every deletion fence in
                 // the transaction that removes its rows, after the mirror I/O.
@@ -379,6 +380,10 @@ async fn remove_page<B: SqlBackend + 'static>(
                     "DELETE FROM v3_generations WHERE device=? AND rank=? AND state=3",
                     &[blob(key.device), number(key.rank)?],
                 )?;
+                devices.insert(key.device);
+            }
+            for device in devices {
+                rows.forget_device_name(device)?;
             }
             state.scan = scan;
         }

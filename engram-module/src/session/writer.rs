@@ -1,6 +1,7 @@
 //! Barrier-first writer loop for session tails and checkpoint tokens.
 
 use crate::session_wall_now_ms as unix_now_ms;
+use crate::writer_wait_running;
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
@@ -163,6 +164,8 @@ pub enum UploadError {
     CloudPlaneVersionMismatch,
     StorageCeiling,
     CreditExhausted(crate::backup_app::credit::Exhausted),
+    /// Backups were paused or the network became metered during the upload.
+    SteppedAside,
     /// The account refuses session writes until a backup wipe finishes
     /// (`backup_wipe_required` or `backup_wipe_in_progress`). A waiting
     /// state: the session's local write-ahead log keeps the records, and
@@ -735,7 +738,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             .map_err(|error| WriterError::Wal(error.to_string()))?
         {
             self.debounce = Duration::from_millis(debounce);
-            if self.local_now(now) < retry_at {
+            if writer_wait_running(retry_at, self.local_now(now)) {
                 return Ok(0);
             }
         }
@@ -940,7 +943,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             .map_err(|error| WriterError::Wal(error.to_string()))?
         {
             self.debounce = Duration::from_millis(debounce);
-            if self.local_now(now) < retry_at {
+            if writer_wait_running(retry_at, self.local_now(now)) {
                 return Err(WriterError::Backpressure(retry_at - self.local_now(now)));
             }
         }

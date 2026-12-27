@@ -172,8 +172,8 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["purge"],
     ),
     (
-        "alarm_retry_uses_runtime_exponential_backoff",
-        alarm_retry_uses_runtime_exponential_backoff,
+        "alarm_retries_quickly_with_growing_pauses",
+        alarm_retries_quickly_with_growing_pauses,
         &["state"],
     ),
     (
@@ -229,6 +229,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
         "alarm_retries_an_early_failure",
         alarm_retries_an_early_failure,
+        &["state"],
+    ),
+    (
+        "alarm_failure_leaves_a_durable_wake_without_a_client_rearm",
+        alarm_failure_leaves_a_durable_wake_without_a_client_rearm,
         &["state"],
     ),
     (
@@ -4477,6 +4482,42 @@ fn alarm_retries_an_early_failure(harness: &ScenarioMutex<WorkerHarness>) -> Res
     )
 }
 
+fn alarm_failure_leaves_a_durable_wake_without_a_client_rearm(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = Account::create(&harness, 0xa5, 1_000_000)?;
+    let quiet = |body| {
+        account.client.post_v2(
+            account.id,
+            "test-usage?alarm-probe-only=1",
+            &body,
+            V2Credential::AccountJwt,
+        )
+    };
+    // Invoke the handler by hand so the runtime cannot supply its own retry.
+    // Give it an earlier start time so the fifteen-minute wake is seconds away.
+    let started = now_ms() - 15 * 60 * 1000 + 2_000;
+    let response = quiet(serde_json::json!({"op":"alarm_fail_once", "runAt":started}))?;
+    assert_response(&response, 200, "manual failing alarm")?;
+    let result = response.json()?;
+    assert_equal(result["failed"].as_bool(), Some(true), "the alarm failed")?;
+    assert_equal(
+        result["scheduled"].as_u64(),
+        Some(started + 15 * 60 * 1000),
+        "durable fallback",
+    )?;
+    wait_for(
+        &account,
+        "fallback wake without a request rearming it",
+        |_| {
+            let response = quiet(serde_json::json!({"op":"alarm_attempts"}))?;
+            assert_response(&response, 200, "alarm attempt count")?;
+            Ok(response.json()?["attempts"].as_u64() == Some(2))
+        },
+    )
+}
+
 fn purge_drains_partial_hour_and_keeps_refused_facts(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
@@ -6328,31 +6369,45 @@ fn purge_wipe_finishes_on_alarms_without_more_client_deletes(
     Ok(())
 }
 
-fn alarm_retry_uses_runtime_exponential_backoff(
+fn alarm_retries_quickly_with_growing_pauses(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
     let account = Account::create(&harness, 0xef, 1_000_000)?;
-    test_usage(&account, serde_json::json!({"op":"alarm_fail_once"}))?;
-    wait_for(&account, "runtime alarm retry", |account| {
-        let result = test_usage(account, serde_json::json!({"op":"alarm_attempts"}))?;
-        Ok(result["attempts"]
-            .as_u64()
-            .is_some_and(|attempts| attempts >= 2))
-    })?;
-    let result = test_usage(&account, serde_json::json!({"op":"alarm_attempts"}))?;
-    assert_equal(
-        result["attempts"].as_u64(),
-        Some(2),
-        "runtime retries the thrown alarm",
+    test_usage(
+        &account,
+        serde_json::json!({"op":"alarm_fail_once", "failures":2}),
     )?;
-    let delay = result["retry_delay_ms"]
-        .as_u64()
-        .ok_or("retry delay absent")?;
-    if delay < 1900 {
-        return Err(format!(
-            "fixed-delay rearm bypassed runtime backoff: {delay} ms"
-        ));
+    let attempts = |account: &Account| -> Result<serde_json::Value, String> {
+        // A regular request can wake due work. Observe without rearming so
+        // the time between attempts measures only the scheduled retry.
+        let response = account.client.post_v2(
+            account.id,
+            "test-usage?alarm-probe-only=1",
+            &serde_json::json!({"op":"alarm_attempts"}),
+            V2Credential::AccountJwt,
+        )?;
+        assert_response(&response, 200, "alarm attempt count")?;
+        response.json()
+    };
+    for (count, minimum_ms) in [(2, 1_900), (3, 3_900)] {
+        wait_for(&account, "quick alarm retry", |account| {
+            let result = attempts(account)?;
+            Ok(result["attempts"]
+                .as_u64()
+                .is_some_and(|attempts| attempts >= count))
+        })?;
+        let result = attempts(&account)?;
+        assert_equal(result["attempts"].as_u64(), Some(count), "alarm attempts")?;
+        let delay = result["retry_delay_ms"]
+            .as_u64()
+            .ok_or("retry delay absent")?;
+        if !(minimum_ms..15_000).contains(&delay) {
+            return Err(format!(
+                "alarm attempt {count} took {delay} ms; expected {minimum_ms} to 15000 ms"
+            ));
+        }
+        eprintln!("alarm attempt {count} after {delay} ms");
     }
     Ok(())
 }

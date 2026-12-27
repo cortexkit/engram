@@ -1,3 +1,4 @@
+pub(crate) mod newest_backup;
 pub(crate) mod outage;
 pub(crate) mod recovery;
 pub(crate) mod retention;
@@ -255,7 +256,7 @@ impl EngramState {
         // Without a Worker, fail for a missing ledger row before prompting.
         // With a Worker, a missing row can still have a signed deletion.
         if self.cloud_target_for_read(params)?.is_none() {
-            self.preflight_export_point(ks, generation_seq, None, true)?;
+            self.preflight_export_point(ks, params, None, true)?;
         }
         Ok(())
     }
@@ -265,37 +266,41 @@ impl EngramState {
         params: &serde_json::Value,
         ks: &keystore::Keystore,
     ) -> Result<(), (String, String)> {
-        let (rank, _) = export_params(params)?;
         let target = self.cloud_worker_target_for_read(params, ks)?;
-        self.preflight_export_point(ks, rank, target.as_ref(), true)
+        self.preflight_export_point(ks, params, target.as_ref(), true)
     }
 
     fn preflight_export_point(
         &self,
         ks: &keystore::Keystore,
-        rank: u64,
+        params: &serde_json::Value,
         target: Option<&cloud::CloudTarget>,
-        allow_missing_offline: bool,
+        for_job: bool,
     ) -> Result<(), (String, String)> {
+        let (rank, _) = export_params(params)?;
+        let choice = restore_runtime::identity::Choice::of_export(params)?;
         let store = self
             .store
             .as_ref()
             .ok_or(("no_storage".into(), "no managed storage".into()))?;
         let local = store.generation(Some(rank)).map_err(store_error)?;
         let allow_offline = || {
-            Ok((allow_missing_offline && local.is_none())
+            Ok((for_job && local.is_none())
                 || crate::generation_deletions::generation_allows_offline(store, local.as_ref())?)
         };
         if let Some(chain) = self.generation_read_chain(ks, target, allow_offline)? {
             chain.check_requested(target, ks, ks.device_pseudonym, rank, local.as_ref())?;
+            if let Some(target) = target {
+                choice.number_is_taken(target, ks, local.as_ref(), !for_job)?;
+            }
         }
-        if local.is_none() {
+        let Some(local) = local else {
             return Err((
                 "export_failed".into(),
                 export::ExportError::GenerationNotFound(rank).to_string(),
             ));
-        }
-        Ok(())
+        };
+        choice.check_manifest(local.manifest_object_id, rank)
     }
 
     pub(crate) fn export_generation_inner(
@@ -333,6 +338,11 @@ impl EngramState {
             "export_cloud_not_configured".into(),
             "this computer is not set up for cloud backup".into(),
         ))?;
+        let reads = cloud::ReadRun::bounded();
+        let target = target.with_read_run(match job {
+            Some(job) => reads.until(job.stop()),
+            None => reads,
+        });
         // No cloud-plane version preflight here: export only READS objects, and
         // the cutover runbook exports against the old Worker before deploying
         // the new one. The preflight guards mutating calls.
@@ -341,7 +351,7 @@ impl EngramState {
             return Err(backup_app::not_in_backup());
         }
         if job.is_none() {
-            self.preflight_export_point(&keystore, generation_seq, Some(&target), false)?;
+            self.preflight_export_point(&keystore, params, Some(&target), false)?;
         }
         if let Err(error) = token {
             // An outage doesn't refuse the export yet: the cached recovery copy
@@ -374,20 +384,30 @@ impl EngramState {
             ),
         }
         .map_err(|error| ("export_failed".into(), error.to_string()))?;
-        if !result.missing.is_empty() {
-            let mut detail = format!(
-                "export retained at {dir} for inspection, but {} objects are missing or invalid: {}",
-                result.missing.len(),
-                result.missing.join(", ")
-            );
+        if !result.missing.is_empty() || result.not_asked > 0 {
+            let mut detail = format!("export retained at {dir} for inspection, but ");
+            if !result.missing.is_empty() {
+                detail.push_str(&format!(
+                    "{} objects are missing or invalid: {}. ",
+                    result.missing.len(),
+                    result.missing.join(", ")
+                ));
+            }
             if result.unreadable > 0 {
                 detail.push_str(&format!(
-                    ". The cloud could not be read for {} of them, which doesn't mean the backup \
-                     is damaged; export again once it can be reached",
+                    "The cloud could not be read for {} of them, which doesn't mean the backup \
+                     is damaged; export again once it can be reached. ",
                     result.unreadable
                 ));
             }
-            return Err(("export_incomplete".into(), detail));
+            if result.not_asked > 0 {
+                detail.push_str(&format!(
+                    "{} objects were left out without asking for them, because the cloud had \
+                     stopped answering; export again once it can be reached. ",
+                    result.not_asked
+                ));
+            }
+            return Err(("export_incomplete".into(), detail.trim_end().into()));
         }
         serde_json::to_value(result).map_err(|error| ("export_failed".into(), error.to_string()))
     }
@@ -406,7 +426,10 @@ impl EngramState {
         params: &serde_json::Value,
         caller: engram_store::CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
-        let _guard = RunGuard::acquire(self, RunKind::Publish)?;
+        let guard = RunGuard::acquire(self, RunKind::Publish)?;
+        if caller == engram_store::CaptureCaller::Scheduler {
+            guard.nobody_asked();
+        }
         let scope = self.store.as_ref().zip(
             self.enrollment_checked()
                 .ok()
@@ -442,9 +465,7 @@ impl EngramState {
                     backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())?;
                 }
             }
-            let mut retry = params.clone();
-            retry["stalePublicationBaseRetry"] = json!(true);
-            let environment = capture_environment(self, &retry);
+            let environment = capture_environment(self, params);
             // A full backup overtaken by a partial one stays staged until the
             // recapture is published, so the scheduler comes back here on every
             // sample. Repeated failures must stop that as they stop its own
@@ -457,20 +478,22 @@ impl EngramState {
             }
             let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
             let mut cost = None;
-            result = self.backup_run_inner(&retry, &mut cost, caller);
+            let mut run = capture::run::RunContext::new(caller);
+            run.recaptured_for_new_base = true;
+            result = self.backup_run_in_context(params, &mut cost, &mut run);
             if let (Some((store, account)), Some(activity)) = (scope, &activity) {
                 backup_app::history::completed(
                     activity,
                     store,
                     account,
                     BackupRunTrigger::Capture(capture::run::generation_trigger(caller)),
-                    &retry,
+                    params,
                     &result,
                     false,
                 );
             }
             if let Some(store) = &self.store {
-                let outcome = self.outcome_for_the_count(&retry, &result);
+                let outcome = self.outcome_for_the_count(&run, &result);
                 store
                     .record_capture_attempt_with_cost(
                         outcome.as_ref().map(|(code, _)| code.as_str()),
@@ -674,7 +697,7 @@ impl EngramState {
                 ));
             }
         }
-        let journal = match resume_publication_journal(&ks, &bmk, generation.key_epoch, &staging_dir) {
+        let mut journal = match resume_publication_journal(&ks, &bmk, generation.key_epoch, &staging_dir) {
             Ok(journal) => journal,
             Err(engram_core::staging::StageError::Envelope(_)) => {
                 return self.recover_unusable_staging(params, generation, UnusableStaging::DamagedJournal);
@@ -689,22 +712,32 @@ impl EngramState {
         };
 
         // Journals written before publication could be resumed do not have an immutable cloud plan.
-        let (declaration, reused_object_ids, expected_head) = match &journal.publication {
-            Some(plan) => (
-                plan.declaration.clone(),
-                plan.pin_ids.clone(),
-                plan.expected_head.as_ref().map(|head| cloud::WireRefOwned {
-                    object_id: head.object_id,
-                }),
-            ),
-            None => {
-                return self.recover_unusable_staging(
-                    params,
-                    generation,
-                    UnusableStaging::LegacyJournal,
-                );
-            }
+        let Some(engram_core::staging::PublicationPlan {
+            mut declaration,
+            pin_ids: reused_object_ids,
+            expected_head: planned_head,
+            ..
+        }) = journal.publication.take()
+        else {
+            return self.recover_unusable_staging(
+                params,
+                generation,
+                UnusableStaging::LegacyJournal,
+            );
         };
+        // The journal lists every file of the backup. That can be tens of
+        // megabytes, and an upload can take hours, so what is needed from it
+        // later is taken now. The manifest takes its file and database items
+        // directly from the sealed staging journal, before deduplication changes
+        // any references.
+        let size_bytes = journal
+            .entries
+            .values()
+            .flatten()
+            .try_fold(0u64, |sum, item| sum.checked_add(item.raw_len))
+            .filter(|&size| i64::try_from(size).is_ok());
+        let page_db_deaths = page_db_head_deaths(&journal);
+        drop(journal);
         // Debug builds only: grow the binary declaration with entries sharing
         // the real closure, so a test can push the declaration across the
         // cloud's per-page byte limit and force a multi-page commit. Shared
@@ -712,9 +745,8 @@ impl EngramState {
         // reserves and receives nothing extra. Skipped-entry reasons are not
         // sent in the binary declaration pages, so inflating them would leave
         // the page count unchanged.
-        let declaration = match params["testInflateDeclarationBytes"].as_u64() {
+        match params["testInflateDeclarationBytes"].as_u64() {
             Some(padding) if cfg!(debug_assertions) => {
-                let mut declaration = declaration;
                 let objects: Vec<_> = declaration.closure.iter().map(|c| c.object_id).collect();
                 let entry_bytes = 21 + 16 * objects.len() as u64;
                 let mut remaining = padding;
@@ -744,10 +776,12 @@ impl EngramState {
                     remaining = remaining.saturating_sub(entry_bytes);
                     index += 1;
                 }
-                declaration
             }
-            _ => declaration,
-        };
+            _ => {}
+        }
+        // Journals of older versions can be in another order. The upload puts its
+        // own copy in order, unless this one already is.
+        declaration.normalize();
 
         // A fresh attempt starts cloud work only after validating its staging.
         // An interrupted attempt reuses the target that checked its remote head.
@@ -766,7 +800,7 @@ impl EngramState {
             ));
         }
         let newest = store.newest_publication_head().map_err(store_error)?;
-        if Self::generation_is_stale(Some(&journal), newest.as_ref()) {
+        if Self::base_is_stale(planned_head.as_ref(), newest.as_ref()) {
             if Self::superseded_only_by_a_partial_backup(store, generation, newest.as_ref()) {
                 return Err(("stale_publication_base".into(), "a partial backup was published after this full one was staged; the full one is kept until a new full backup is published".into()));
             }
@@ -919,6 +953,7 @@ impl EngramState {
                     "calling device head is not a known local publication".into(),
                 ));
             }
+            self.end_copied_state();
             head_checked_before_attempt = !landed;
         }
 
@@ -999,14 +1034,6 @@ impl EngramState {
                 }
             })
         };
-        // The manifest takes its file and database items directly from the
-        // sealed staging journal, before deduplication changes any references.
-        let size_bytes = journal
-            .entries
-            .values()
-            .flatten()
-            .try_fold(0u64, |sum, item| sum.checked_add(item.raw_len))
-            .filter(|&size| i64::try_from(size).is_ok());
         // Keep local staged rows until reading the cloud head confirms whether
         // this exact publication succeeded or was superseded. Retire stale
         // plans only after that confirmation.
@@ -1030,10 +1057,14 @@ impl EngramState {
                     .map_err(store_error)?
                     .is_some();
             // Test reuse without a reserved source through the real Worker,
-            // without corrupting its generation sets or encrypted manifest.
+            // without corrupting its generation sets or encrypted manifest. A
+            // backup that was made again after such a refusal uploads normally.
             if cfg!(debug_assertions)
                 && params["testPublishWithoutSources"].as_bool() == Some(true)
-                && (stale_dedup_retry_available(params)
+                && (self
+                    .consecutive_stale_dedup_self_heals
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == 0
                     || params["testRepeatPublishWithoutSources"].as_bool() == Some(true))
             {
                 store
@@ -1051,11 +1082,13 @@ impl EngramState {
                     device_pseudonym: ks.device_pseudonym,
                     pub_id: attempt.pub_id,
                     rank: generation.device_seq,
-                    declaration: declaration.clone(),
-                    reused_object_ids: reused_object_ids.clone(),
+                    declaration: &declaration,
+                    reused_object_ids: &reused_object_ids,
                     store,
                     staging_dir: staging_dir.clone(),
-                    expected_head: expected_head.clone(),
+                    expected_head: planned_head.as_ref().map(|head| cloud::WireRefOwned {
+                        object_id: head.object_id,
+                    }),
                     head_checked_before_attempt: std::mem::take(&mut head_checked_before_attempt),
                     new_head: cloud::WireRefOwned {
                         object_id: generation.manifest_object_id,
@@ -1074,20 +1107,25 @@ impl EngramState {
                 },
             );
             if matches!(result, Err(cloud::CloudError::SteppedAside)) {
-                let paused = self.upload_is_paused();
-                if paused {
-                    tracing::info!("an upload stopped because backups were paused");
-                    // The pause may already be over by now, and the scheduler
-                    // should then go on with this upload at once.
-                    self.backup_activity.pause_changed.notify_one();
-                } else {
-                    tracing::info!(
+                let held = self.upload_stopped_by();
+                match held {
+                    Some(UploadHold::Paused) => {
+                        tracing::info!("an upload stopped because backups were paused");
+                        // The pause may already be over by now, and the scheduler
+                        // should then go on with this upload at once.
+                        self.backup_activity.pause_changed.notify_one();
+                    }
+                    Some(_) => tracing::info!(
+                        "an upload stopped because the network is metered now; it continues on \
+                        another network"
+                    ),
+                    None => tracing::info!(
                         "an upload stopped to make way for a request; it continues later"
-                    );
+                    ),
                 }
                 return Err((
                     backup_app::STEPPED_ASIDE_CODE.into(),
-                    backup_app::stepped_aside_sentence(paused).into(),
+                    backup_app::stepped_aside_sentence(held).into(),
                 ));
             }
             if let Some(detail) = result.as_ref().err().and_then(cloud::credit_refusal) {
@@ -1123,6 +1161,30 @@ impl EngramState {
                     condemned_object_ids,
                 } = lapse_recovery
                 {
+                    let uploaded = store
+                        .publication_upload_receipts(attempt.pub_id)
+                        .ok()
+                        .map(|receipts| receipts.len() as u64);
+                    let total = self
+                        .backup_activity
+                        .snapshot(Some(ks.account_id))
+                        .and_then(|progress| progress["objectsToUpload"].as_u64())
+                        .filter(|&total| {
+                            total > 0 && uploaded.is_none_or(|uploaded| uploaded <= total)
+                        });
+                    self.update_upload_lapses(kf, &ks, |before| {
+                        // Retrying local cleanup of this generation isn't a new lapse.
+                        if before.count > 0 && before.generation == generation.device_seq {
+                            before
+                        } else {
+                            keystore::UploadLapses {
+                                generation: generation.device_seq,
+                                count: before.count.saturating_add(1),
+                                uploaded,
+                                total,
+                            }
+                        }
+                    });
                     tracing::warn!(
                         pub_id = %hex16(&attempt.pub_id),
                         code = %code,
@@ -1249,6 +1311,13 @@ impl EngramState {
                 "cloud_publish_failed".into(),
                 "v3 publish reply omitted uploadedObjects".into(),
             ))?;
+        newest_backup::remember(
+            store,
+            kf,
+            &ks,
+            generation,
+            Some((uploaded_bytes, uploaded_objects)),
+        );
         store
             .complete_publication_with_page_db_deaths(
                 generation.device_seq,
@@ -1256,12 +1325,33 @@ impl EngramState {
                 uploaded_objects,
                 advanced_cursor.0,
                 advanced_cursor.1,
-                Some(&page_db_head_deaths(&journal)),
+                Some(&page_db_deaths),
             )
             .map_err(store_error)?;
         self.finish_landed_publication(kf, &ks, generation, &target);
 
         Ok(Some(response))
+    }
+
+    fn update_upload_lapses(
+        &self,
+        kf: &keystore::KeystoreFile,
+        ks: &keystore::Keystore,
+        change: impl FnOnce(keystore::UploadLapses) -> keystore::UploadLapses,
+    ) {
+        match kf.update_upload_lapses(ks, change) {
+            Ok(lapses) => {
+                if let Ok(mut snapshot) = self.health_cache.write() {
+                    if snapshot.account_id == Some(ks.account_id) {
+                        snapshot.upload_lapses = lapses;
+                    }
+                }
+                self.backup_activity.notify();
+            }
+            Err(error) => {
+                tracing::warn!(error = ?error, "could not remember uploads that had to start over")
+            }
+        }
     }
 
     fn finish_landed_publication(
@@ -1275,6 +1365,9 @@ impl EngramState {
             return;
         };
         self.backup_usage_cache.credit.published(ks.account_id);
+        if ks.persisted().unknown.upload_lapses().count != 0 {
+            self.update_upload_lapses(kf, ks, |_| keystore::UploadLapses::default());
+        }
         // A successful publish proves the dedup plan was sound, so clear the
         // consecutive-self-heal count; any degraded state lifts and the next
         // stale plan starts its bound from zero.
@@ -1376,13 +1469,21 @@ impl EngramState {
             }
             Some(journal) => match &journal.publication {
                 None => false, // legacy journal: never stale by this predicate
-                Some(plan) => match (&plan.expected_head, newest_published) {
-                    (None, None) => false,   // planned against empty head, still empty → matches
-                    (None, Some(_)) => true, // planned against empty head, now a head exists → stale
-                    (Some(_), None) => true, // planned against a head, none exists now → stale
-                    (Some(planned), Some(pub_row)) => planned.object_id != pub_row.object_id,
-                },
+                Some(plan) => Self::base_is_stale(plan.expected_head.as_ref(), newest_published),
             },
+        }
+    }
+
+    /// The same for the head that a journal's plan expects.
+    fn base_is_stale(
+        planned: Option<&engram_core::staging::StagedCommitRef>,
+        newest_published: Option<&engram_store::PublicationHead>,
+    ) -> bool {
+        match (planned, newest_published) {
+            (None, None) => false,   // planned against empty head, still empty → matches
+            (None, Some(_)) => true, // planned against empty head, now a head exists → stale
+            (Some(_), None) => true, // planned against a head, none exists now → stale
+            (Some(planned), Some(pub_row)) => planned.object_id != pub_row.object_id,
         }
     }
 }

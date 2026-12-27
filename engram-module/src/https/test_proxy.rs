@@ -184,6 +184,28 @@ pub(crate) fn proxy_to(server: SocketAddr) -> Listener {
     })
 }
 
+/// Stands before the plain HTTP `server` and passes everything on, but answers that
+/// what has `missing` in its address isn't there.
+pub(crate) fn server_without(server: SocketAddr, missing: String) -> Listener {
+    Listener::start(move |mut stream, seen| {
+        let Some(head) = read_head(&mut stream) else {
+            return;
+        };
+        let (request, headers) = head.split_once("\r\n").unwrap();
+        seen.lock().unwrap().push(request.into());
+        if request.contains(&missing) {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+        // One request for each connection, or the next one would pass unseen.
+        let mut server = TcpStream::connect(server).unwrap();
+        write!(server, "{request}\r\nConnection: close\r\n{headers}").unwrap();
+        tunnel(stream, server);
+    })
+}
+
 /// An HTTP proxy that answers every request with this status.
 pub(crate) fn refusing_proxy(status: &'static str) -> Listener {
     Listener::start(move |mut stream, seen| {

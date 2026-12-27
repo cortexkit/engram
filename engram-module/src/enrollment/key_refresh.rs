@@ -57,9 +57,9 @@ impl KeyRequest {
     }
 }
 
-/// The account that a request names, once its signature is checked.
-pub(crate) fn requested_account(blob: &str) -> Result<[u8; 16], Refusal> {
-    open_request(blob).map(|(_, request)| request.account_id)
+/// The account that a request names and the key of the computer that signed it.
+pub(crate) fn requested_account(blob: &str) -> Result<([u8; 16], [u8; 32]), Refusal> {
+    open_request(blob).map(|(_, request)| (request.account_id, request.device_key))
 }
 
 fn open_request(blob: &str) -> Result<(Vec<u8>, refresh::RefreshRequest), Refusal> {

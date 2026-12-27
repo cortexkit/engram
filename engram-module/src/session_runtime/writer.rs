@@ -13,6 +13,17 @@ pub(crate) struct SessionBackupStatus {
     pub(crate) lease_read_failed: bool,
     pub(crate) blocked: std::collections::BTreeMap<[u8; 16], SessionBackupBlocker>,
     pub(crate) held_elsewhere: std::collections::BTreeSet<[u8; 16]>,
+    /// Some conversation from here has records that aren't uploaded yet.
+    pub(crate) uploads_waiting: bool,
+}
+
+pub(crate) fn has_records_to_upload(store: &engram_store::EngramStore, session: [u8; 16]) -> bool {
+    store.session_wal_watermark(session).unwrap_or(0)
+        > store
+            .writer_uploaded_through(session)
+            .ok()
+            .flatten()
+            .unwrap_or(0)
 }
 
 const STALE_CAS_CONTEXT: &str = "stale_cas_context";
@@ -87,6 +98,10 @@ pub(crate) fn session_upload_error(
         session::writer::UploadError::CreditExhausted(detail) => {
             (crate::backup_app::credit::PAUSED.into(), detail.sentence())
         }
+        session::writer::UploadError::SteppedAside => (
+            crate::backup_app::STEPPED_ASIDE_CODE.into(),
+            "the upload stopped and goes on later".into(),
+        ),
         other => (fallback.into(), format!("{other:?}")),
     }
 }
@@ -131,6 +146,15 @@ fn unconfirmed_prepared_tails(
                     .iter()
                     .any(|proof| proof.object_id.0 == row.claim.object_id)
         }))
+}
+
+/// Whether a pass ended because uploads wait. Nothing failed then, and the next
+/// pass goes on where this one stopped.
+pub(crate) fn session_uploads_wait(code: &str) -> bool {
+    matches!(
+        code,
+        crate::backup_app::credit::PAUSED | crate::backup_app::STEPPED_ASIDE_CODE
+    )
 }
 
 pub(crate) fn session_writer_error(
@@ -306,20 +330,33 @@ impl EngramState {
                 .map_err(|e| ("writer_fold_failed".into(), e.to_string()))?;
             let mut journal = read_fold_journal(store, session_ref)
                 .map_err(|e| ("writer_fold_failed".into(), e))?;
-            if let Some(message) = journal.history_unrepairable {
-                return Err((session_writer_stop_code(&message).into(), message));
+            if let Some(message) = journal.writer_stop() {
+                return Err((session_writer_stop_code(message).into(), message.into()));
             }
+            let retrying_old_stop = journal.history_unrepairable.take().is_some();
+            journal.writer_stop_version = None;
             journal.cycle_started_unix_ms = Some(session_wall_now_ms());
             journal.flush_requested = false;
             write_fold_journal(store, session_ref, &journal)
                 .map_err(|e| ("writer_fold_failed".into(), e))?;
+            if retrying_old_stop {
+                if let Ok(mut cache) = self.health_cache.write() {
+                    cache.session_history_errors.remove(&session_ref);
+                }
+            }
             (journal.stale_cas_header.is_some(), journal.writer_retry)
         };
         let result =
             self.attempt_session_writer_pass(target, ks, session_ref, force_fold, store, stale_cas);
         let mut lease_handover = false;
         if let Err((code, reason)) = &result {
-            if reason.starts_with("writer_defect:") || reason.starts_with("first_copy_floor_") {
+            let first_copy_stop = reason.starts_with("first_copy_floor_")
+                && !matches!(
+                    reason.as_str(),
+                    "first_copy_floor_plane_version_unsupported"
+                        | "first_copy_floor_cut_reservations_full"
+                );
+            if reason.starts_with("writer_defect:") || first_copy_stop {
                 return Err(self.persist_session_writer_stop(store, session_ref, reason.clone()));
             }
             lease_handover = matches!(
@@ -359,13 +396,13 @@ impl EngramState {
             self.finish_session_writer_pass(store, session_ref)?;
             Ok(outcome)
         });
-        let credit_paused = result
+        let uploads_wait = result
             .as_ref()
-            .is_err_and(|(code, _)| code == crate::backup_app::credit::PAUSED);
+            .is_err_and(|(code, _)| session_uploads_wait(code));
         if let Ok(mut progress) = self.session_progress_health.lock() {
             match &result {
-                Err((_, reason)) if !credit_paused => {
-                    let fault = crate::https::ProxyFault::marked_in(reason);
+                Err((_, reason)) if !uploads_wait => {
+                    let fault = crate::https::LocalFault::marked_in(reason);
                     progress.upload_errors.insert(session_ref, fault);
                 }
                 _ => {
@@ -374,7 +411,11 @@ impl EngramState {
             }
         }
         if let Err((code, reason)) = &result {
-            if !lease_handover && !credit_paused {
+            if code == crate::backup_app::STEPPED_ASIDE_CODE {
+                // Go on as soon as uploads may, not up to five minutes later.
+                self.note_session_backlog(store, session_ref)?;
+            }
+            if !lease_handover && !uploads_wait {
                 let retry = WriterRetry::after_failure(
                     previous_retry,
                     force_fold,
@@ -391,6 +432,20 @@ impl EngramState {
             }
         }
         result
+    }
+
+    fn note_session_backlog(
+        &self,
+        store: &engram_store::EngramStore,
+        session_ref: [u8; 16],
+    ) -> Result<(), (String, String)> {
+        let failed = |error: String| ("writer_fold_failed".to_string(), error);
+        let _guard = FOLD_RECOVERY_LANE
+            .lock()
+            .map_err(|error| failed(error.to_string()))?;
+        let mut journal = read_fold_journal(store, session_ref).map_err(failed)?;
+        journal.flush_backlog = true;
+        write_fold_journal(store, session_ref, &journal).map_err(failed)
     }
 
     fn attempt_session_writer_pass(
@@ -715,6 +770,7 @@ impl EngramState {
             let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
             let mut journal = read_fold_journal(store, session_ref)?;
             journal.history_unrepairable = Some(message.clone());
+            journal.writer_stop_version = Some(super::fold::WRITER_STOP_VERSION.into());
             journal.writer_retry = None;
             write_fold_journal(store, session_ref, &journal)
         })();
@@ -750,8 +806,8 @@ impl EngramState {
         if let Some(store) = self.store.as_ref() {
             for row in rows {
                 if let Ok(journal) = read_fold_journal(store, row.session_ref) {
-                    if let Some(message) = journal.history_unrepairable {
-                        errors.insert(row.session_ref, message);
+                    if let Some(message) = journal.writer_stop() {
+                        errors.insert(row.session_ref, message.into());
                     }
                 }
             }
@@ -813,13 +869,9 @@ impl EngramState {
             if observed.contains(&session) {
                 continue;
             }
-            let writer_deferred = store.session_wal_watermark(session).unwrap_or(0)
-                > store
-                    .writer_uploaded_through(session)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0)
-                && session::WriterDeferral::for_row(row).is_some();
+            let pending = has_records_to_upload(store, session);
+            status.uploads_waiting |= pending;
+            let writer_deferred = pending && session::WriterDeferral::for_row(row).is_some();
             let renewal_overdue = matches!(row.state, LeaseState::Active | LeaseState::Uncertain)
                 && row
                     .renewal_deadline_unix_ms
@@ -875,7 +927,7 @@ impl EngramState {
     }
 
     fn log_session_writer_failure(&self, session_ref: [u8; 16], code: &str, reason: &str) {
-        if code == crate::backup_app::credit::PAUSED {
+        if session_uploads_wait(code) {
             return;
         }
         let Ok(mut progress) = self.session_progress_health.lock() else {
@@ -1166,7 +1218,7 @@ impl EngramState {
         }
         if let Some((retry_at, _)) = store.writer_schedule(session_ref).map_err(store_error)? {
             let now = session_wall_now_ms();
-            if now < retry_at {
+            if writer_wait_running(retry_at, now) {
                 return Err((
                     "batch_floor".into(),
                     format!("retry in {}ms", retry_at - now),
@@ -1538,7 +1590,14 @@ impl EngramState {
             // ESC2/ESI2 objects are written only once the operator has set
             // the cloud plane to the retention version; until then the fold
             // stays ESC1 exactly as before.
-            let plane_version = session_plane_version(target);
+            let plane = session_plane_version(target);
+            let plane_version = if first_copy_through.is_some() {
+                plane.map_err(cloud_route_error)?
+            } else {
+                // An existing legacy head can still fold without the new formats.
+                // A head using the newer format will wait rather than write the older format.
+                plane.unwrap_or(2)
+            };
             let input = if let Some(through) = first_copy_through {
                 session::state::FoldInput::FirstCopy { through }
             } else {

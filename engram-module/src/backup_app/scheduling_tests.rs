@@ -57,6 +57,7 @@ pub(super) async fn approve_action(
     corr: u64,
     params: Value,
 ) -> Value {
+    crate::test_support::bind_operator(state, 10, 2);
     let task = tokio::spawn({
         let (state, tx, frame) = (Arc::clone(state), tx.clone(), request(method, corr, params));
         async move { handle_frame(frame, &tx, &state).await.unwrap() }
@@ -87,6 +88,7 @@ async fn pause_and_resume_are_routine_and_replaying_pause_does_not_reapply_it() 
     let (path, mut state, account) = enrolled_local_state();
     state.operator = operator_confirm::Connection::new(&["operator.confirm".into()]);
     let state = Arc::new(state);
+    crate::test_support::bind_operator(&state, 10, 2);
     let (tx, mut rx) = mpsc::channel(10);
     for method in [pause::PAUSE, pause::RESUME] {
         assert!(approval::ROUTINE_CONFIRM_OPERATIONS.contains(&method));
@@ -149,6 +151,119 @@ async fn pause_and_resume_are_routine_and_replaying_pause_does_not_reapply_it() 
         .unwrap();
     assert_eq!(next(&mut rx, FrameType::Response).await.1, first);
     assert!(store.backup_pause(account, NOW).unwrap().is_none());
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn scheduler_keeps_future_start_and_extended_pauses_until_their_end() {
+    let _kdf = kdf();
+    let (path, state, source, descriptor) = backup_test_fixture();
+    let account = state.enrollment().unwrap().account_id;
+    let state = Arc::new(state);
+    let store = state.store.as_ref().unwrap();
+    // Capture admission runs on its own thread and reads the real clock, so
+    // seed relative to real now rather than the thread-local test clock.
+    let now = super::now_ms();
+    let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    let stored_rows = || {
+        db.query_row(
+            "SELECT count(*) FROM backup_pause WHERE account_id=?1",
+            rusqlite::params![account],
+            |row| row.get::<_, i64>(0).map(|count| count as u64),
+        )
+        .unwrap()
+    };
+    // Writes go through put_pause without clearing beforehand, so extensions
+    // and conversions rely on put_pause keeping the earlier start.
+    let put = |started_at_ms: u64, until_at_ms: Option<u64>| {
+        store
+            .with_backup_app_write(account, |write| {
+                write.put_pause(BackupPause {
+                    started_at_ms,
+                    until_at_ms,
+                })
+            })
+            .unwrap();
+    };
+
+    // A backwards clock step left this timed pause starting after now.
+    put(now + 10 * 60_000, Some(now + 2 * HOURLY_MS));
+    assert!(pause::scheduled_is_paused(&state, store, account, now).unwrap());
+    capture_scheduler_tick(Arc::clone(&state), &due_capture_inputs(), {
+        let descriptor = descriptor.clone();
+        let source = source.clone();
+        move |_| {
+            json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            })
+        }
+    })
+    .await;
+    assert!(
+        store.generation_with_trigger(1).unwrap().is_none(),
+        "scheduler captured during a valid future-start pause"
+    );
+    assert_eq!(stored_rows(), 1);
+    assert!(!pause::scheduled_is_paused(&state, store, account, now + 2 * HOURLY_MS).unwrap());
+    assert_eq!(stored_rows(), 0, "scheduler removed the expired pause");
+
+    // Day-20 extension for 20 more days: 40-day total length, 20 days left.
+    let extended = BackupPause {
+        started_at_ms: now - 20 * DAY,
+        until_at_ms: Some(now + 20 * DAY),
+    };
+    put(now - 20 * DAY, Some(now + 5 * DAY));
+    put(now, Some(now + 20 * DAY));
+    assert_eq!(store.backup_pause(account, now).unwrap(), Some(extended));
+    assert!(pause::scheduled_is_paused(&state, store, account, now).unwrap());
+    assert_eq!(stored_rows(), 1, "extension must survive the scheduler");
+    assert!(!pause::scheduled_is_paused(&state, store, account, now + 20 * DAY).unwrap());
+    assert_eq!(stored_rows(), 0, "scheduler removed the ended extension");
+
+    // Indefinite-to-timed transition of a 40-day-old pause for 20 more days.
+    let converted = BackupPause {
+        started_at_ms: now - 40 * DAY,
+        until_at_ms: Some(now + 20 * DAY),
+    };
+    put(now - 40 * DAY, None);
+    put(now, Some(now + 20 * DAY));
+    assert_eq!(store.backup_pause(account, now).unwrap(), Some(converted));
+    assert!(pause::scheduled_is_paused(&state, store, account, now).unwrap());
+    assert_eq!(
+        stored_rows(),
+        1,
+        "converted pause must survive the scheduler"
+    );
+    assert!(!pause::scheduled_is_paused(&state, store, account, now + 20 * DAY).unwrap());
+    assert_eq!(
+        stored_rows(),
+        0,
+        "scheduler removed the ended converted pause"
+    );
+
+    // Negative control: an invalid pause does not hold the scheduler and is
+    // deleted, and the next due tick captures a generation.
+    put(now, Some(now + 30 * DAY + 1));
+    assert!(!pause::scheduled_is_paused(&state, store, account, now).unwrap());
+    assert_eq!(stored_rows(), 0, "scheduler removed the invalid pause");
+    capture_scheduler_tick(Arc::clone(&state), &due_capture_inputs(), {
+        let descriptor = descriptor.clone();
+        let source = source.clone();
+        move |_| {
+            json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            })
+        }
+    })
+    .await;
+    assert!(store.generation_with_trigger(1).unwrap().is_some());
+
+    drop(db);
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -313,6 +428,7 @@ fn paused_scheduler_and_overview_watch_follow_a_real_capture() {
     state.refresh_health_cache();
     proxy.take_requests();
     let state = Arc::new(state);
+    crate::test_support::bind_operator(&state, 10, 2);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -595,6 +711,8 @@ fn health_and_overview_name_the_metered_network_without_raising_severity() {
     let _kdf = kdf();
     let key = include_bytes!("../enrollment/tests/recovery-derived-key-v1/success.json");
     for (staged, hours, overview_state, code) in [
+        // Only a conversation waits.
+        (0, 1, "up_to_date", "network_metered"),
         (1, 1, "up_to_date", "network_metered"),
         (1, 37, "behind", "network_metered"),
         (BACKPRESSURE_CAPTURE_LIMIT, 1, "failing", "capture_halted"),
@@ -606,6 +724,12 @@ fn health_and_overview_name_the_metered_network_without_raising_severity() {
         mark_cloud_enrollment(&state);
         state.settings.test_cloud_url("http://offline.invalid");
         state.refresh_health_cache();
+        state
+            .health_cache
+            .write()
+            .unwrap()
+            .session_backup
+            .uploads_waiting = staged == 0;
         let account = state.enrollment().unwrap().account_id;
         let overview = |state: &EngramState| {
             state
@@ -632,10 +756,10 @@ fn health_and_overview_name_the_metered_network_without_raising_severity() {
         assert_eq!(reply["code"], code);
         assert_eq!(reply["sentence"], METERED_SENTENCE);
 
-        state.settings = settings::Current::for_test(config::EngramConfig {
+        state.settings = Arc::new(settings::Current::for_test(config::EngramConfig {
             metered_upload_optin: true,
             ..Default::default()
-        });
+        }));
         state.settings.test_cloud_url("http://offline.invalid");
         let allowed = state.health_report_with_summary();
         assert_eq!((allowed.0, allowed.1), (plain.0, plain.1));
@@ -684,4 +808,82 @@ fn history_names_the_metered_network_for_scheduled_backups() {
     );
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A computer that waits for credit or another network asks the cloud nothing,
+/// and it looks at the network only if a backup waits for that.
+#[tokio::test(start_paused = true)]
+async fn a_computer_that_waits_makes_no_request_and_notices_the_end() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _kdf = kdf();
+    let hour = Duration::from_secs(3_600);
+    let (url, requests) = health_double(vec![(200, "{}".into()); 8]);
+    for staged in [0, 1] {
+        let (path, state) =
+            tokio::task::spawn_blocking(move || publish_staleness_fixture(Some(3_600), staged))
+                .await
+                .unwrap();
+        mark_cloud_enrollment(&state);
+        state.settings.test_cloud_url(&url);
+        let account = state.enrollment().unwrap().account_id;
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&looks);
+        *state.signals.test_network.lock().unwrap() = Some(Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            signals::Network::Unmetered
+        }));
+        let state = Arc::new(state);
+        let waits = |state: &Arc<EngramState>| {
+            let state = Arc::clone(state);
+            async move {
+                let look = capture::scheduler::held_backups_may_upload(&state);
+                tokio::time::timeout(hour, look).await.is_err()
+            }
+        };
+
+        // The latest look says metered, so the end of that isn't known yet.
+        on_a_metered_network(&state);
+        assert!(waits(&state).await, "the look is recent enough");
+        assert_eq!(looks.load(Ordering::SeqCst), 0);
+
+        let refusal = json!({"code":"credit_exhausted",
+            "detail":{"sinceMs":1,"deleteAfterMs":2_000_000_000_000u64}});
+        let refusal = super::credit::Exhausted::parse(402, &refusal.to_string()).unwrap();
+        let credit = &state.backup_usage_cache.credit;
+        let now = session_wait_now_ms();
+        state.signals.last.lock().unwrap().take();
+        credit.refused(account, now, refusal);
+        assert!(waits(&state).await, "a minute hasn't passed");
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert_eq!(looks.load(Ordering::SeqCst), 0);
+
+        // The minute is over.
+        credit.refused(account, now - 60_000, refusal);
+        let since = tokio::time::Instant::now();
+        assert_eq!(waits(&state).await, staged == 0, "{staged} waiting");
+        if staged > 0 {
+            assert!(since.elapsed() <= Duration::from_secs(70));
+        }
+        credit.admitted(account);
+
+        // The computer changes to another network after a while.
+        on_a_metered_network(&state);
+        let changing = Arc::clone(&state);
+        let change = async move {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            changing.signals.age();
+        };
+        let since = tokio::time::Instant::now();
+        let (waited, ()) = tokio::join!(waits(&state), change);
+        assert_eq!(waited, staged == 0);
+        assert_eq!(looks.load(Ordering::SeqCst), usize::from(staged > 0) * 2);
+        if staged > 0 {
+            assert!(since.elapsed() <= Duration::from_secs(610));
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        drop(state);
+        // A timed-out look can leave a blocking task holding the store.
+        wait_for_store_closed(&path);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

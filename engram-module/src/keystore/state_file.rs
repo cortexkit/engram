@@ -123,6 +123,44 @@ pub(crate) struct RecoveryRenewalState {
     pub(crate) different_key: bool,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct CompletedRecoveryCheck {
+    pub(crate) at_ms: u64,
+    pub(crate) local_key_id: Option<[u8; 16]>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UploadLapses {
+    pub(crate) generation: u64,
+    pub(crate) count: u32,
+    pub(crate) uploaded: Option<u64>,
+    pub(crate) total: Option<u64>,
+}
+
+impl UploadLapses {
+    pub(crate) fn notice(self) -> Option<String> {
+        if self.count < 2 {
+            return None;
+        }
+        let progress = match (self.uploaded, self.total) {
+            (Some(uploaded), Some(total)) => format!(
+                "The last upload sent {uploaded} of {total} pieces before it had to start over."
+            ),
+            (Some(0), None) => {
+                "The last upload had to start over before any pieces were sent.".into()
+            }
+            (Some(1), None) => "The last upload sent 1 piece before it had to start over.".into(),
+            (Some(uploaded), None) => {
+                format!("The last upload sent {uploaded} pieces before it had to start over.")
+            }
+            (None, _) => "How far the last upload got is unknown.".into(),
+        };
+        Some(format!(
+            "Keep this computer on and online longer, until the backup finishes. {progress}"
+        ))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RecoveryRenewalJournal {
     pub(crate) derivation_seed: [u8; 32],
@@ -261,6 +299,35 @@ impl UnknownFields {
 
     pub(crate) fn record_recovery_renewal(&mut self, recovery: RecoveryRenewalState) {
         recovery.record(&mut self.0);
+    }
+
+    pub(crate) fn completed_recovery_check(&self) -> Option<CompletedRecoveryCheck> {
+        CompletedRecoveryCheck::deserialize(self.0.get("completed_recovery_check")?).ok()
+    }
+
+    pub(super) fn record_completed_recovery_check(&mut self, check: CompletedRecoveryCheck) {
+        self.0.insert(
+            "completed_recovery_check".into(),
+            serde_json::to_value(check).expect("fixed recovery check fields"),
+        );
+    }
+
+    pub(crate) fn upload_lapses(&self) -> UploadLapses {
+        self.0
+            .get("upload_lapses")
+            .and_then(|value| UploadLapses::deserialize(value).ok())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn record_upload_lapses(&mut self, lapses: UploadLapses) {
+        if lapses.count == 0 {
+            self.remove("upload_lapses");
+        } else {
+            self.0.insert(
+                "upload_lapses".into(),
+                serde_json::to_value(lapses).expect("fixed upload lapse fields"),
+            );
+        }
     }
 
     pub(crate) fn recovery_move(&self) -> RecoveryMoveState {

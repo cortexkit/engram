@@ -56,11 +56,8 @@ impl EngramAccountDo {
                 since_ms: expected_since_ms,
             }),
             Call::Backup => return Response::from_json(&self.show_backup().await?),
-            Call::StartOver {
-                account,
-                expected_genesis,
-            } => {
-                return Response::from_json(&self.start_over(account, expected_genesis).await?);
+            Call::StartOver(asked) => {
+                return Response::from_json(&self.start_over(asked).await?);
             }
         };
         let (followup, frozen) = self.purge_runtime_state().await?;

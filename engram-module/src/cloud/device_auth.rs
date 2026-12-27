@@ -3,6 +3,8 @@ use super::{
     CloudError, CloudTarget, HttpReply, MintCreds, StaleHeadResync, TokenState,
     TOKEN_REFRESH_MARGIN_SECS,
 };
+use crate::https::LocalFault;
+use engram_core::cloud::gateway::{GatewayError, EXPIRY_TOO_FAR};
 use engram_core::signed_req::{req_to_bytes, sign_req, Operation};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Duration;
@@ -15,6 +17,64 @@ const LEGACY_RESOURCE_ID: [u8; 32] = [0; 32];
 
 /// How long a signed sign-in request stays valid.
 pub(super) const SIGNED_LIFETIME_MS: u64 = 120_000;
+
+#[cfg(test)]
+thread_local! {
+    /// How far this computer's clock is off in a test, for its sign-ins only.
+    pub(crate) static TEST_CLOCK_OFFSET_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// This computer's clock, by which it signs in.
+fn sign_in_clock_ms() -> u64 {
+    let now = now_ms();
+    #[cfg(test)]
+    let now = now.saturating_add_signed(TEST_CLOCK_OFFSET_MS.get());
+    now
+}
+
+/// Whether the refusal of a sign-in that was valid until `expires_at` proves that
+/// this computer's clock and the cloud's disagree.
+fn refused_for_the_clock(text: &str, expires_at: u64) -> bool {
+    let Some(code) = typed_refusal_code(text) else {
+        return false;
+    };
+    match code.strip_prefix("device_auth_fence:") {
+        // The cloud's clock had passed the end of the request. If this one hasn't
+        // even now, it is behind. Otherwise the request may just have taken too
+        // long, for example because the computer slept.
+        Some("Expired") => sign_in_clock_ms() < expires_at,
+        // The end was further in the future than a sign-in ever asks for.
+        Some(fence) => fence == format!("{:?}", GatewayError::Precondition(EXPIRY_TOO_FAR)),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_sign_in_does_not_prove_a_wrong_clock() {
+    let refused = |fence: &str| serde_json::json!({ "code": fence }).to_string();
+    let expired = refused("device_auth_fence:Expired");
+    let now = now_ms();
+    // By this computer's clock the request is still valid, by the cloud's it isn't.
+    assert!(refused_for_the_clock(&expired, now + SIGNED_LIFETIME_MS));
+    // It ran out here as well, so it only took too long.
+    assert!(!refused_for_the_clock(&expired, now - 1));
+
+    let ahead = GatewayError::Precondition(EXPIRY_TOO_FAR);
+    let ahead = refused(&format!("device_auth_fence:{ahead:?}"));
+    assert!(refused_for_the_clock(&ahead, now + SIGNED_LIFETIME_MS));
+    for other in [
+        "device_auth_fence:NonceReplayed",
+        "device_auth_fence:Precondition(\"account is being purged\")",
+        "device_auth_account_mismatch",
+    ] {
+        assert!(
+            !refused_for_the_clock(&refused(other), now + SIGNED_LIFETIME_MS),
+            "{other}"
+        );
+    }
+    assert!(!refused_for_the_clock("Expired", now + SIGNED_LIFETIME_MS));
+}
 
 fn control_reader_resource_id() -> [u8; 32] {
     let mut id = [0; 32];
@@ -230,7 +290,7 @@ impl CloudTarget {
         // Sign every send afresh, including the fallback. The Worker records
         // each successful mint's nonce, so a resend after a lost reply must
         // use a new nonce to succeed.
-        let send_auth = |resource_id| -> Result<HttpReply, AttemptError> {
+        let send_auth = |resource_id, expires_at| -> Result<HttpReply, AttemptError> {
             let mut idempotency = [0u8; 16];
             getrandom::getrandom(&mut idempotency)
                 .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -242,7 +302,7 @@ impl CloudTarget {
                 &op_body,
                 idempotency,
                 Self::nonce(),
-                now_ms().saturating_add(SIGNED_LIFETIME_MS),
+                expires_at,
                 creds.control_head,
                 creds.account_generation,
             ));
@@ -254,7 +314,8 @@ impl CloudTarget {
 
         let mut resource_id = control_reader_resource_id();
         let mut attempt = || -> Result<HttpReply, AttemptError> {
-            let mut reply = send_auth(resource_id)?;
+            let mut expires_at = sign_in_clock_ms().saturating_add(SIGNED_LIFETIME_MS);
+            let mut reply = send_auth(resource_id, expires_at)?;
             if resource_id != LEGACY_RESOURCE_ID
                 && reply.status == 409
                 && typed_refusal_code(&reply.error_text()).as_deref()
@@ -264,10 +325,15 @@ impl CloudTarget {
                 // the zero ID. Keep that ID for any transport retries of this
                 // mint so the compatibility handshake itself is not repeated.
                 resource_id = LEGACY_RESOURCE_ID;
-                reply = send_auth(resource_id)?;
+                expires_at = sign_in_clock_ms().saturating_add(SIGNED_LIFETIME_MS);
+                reply = send_auth(resource_id, expires_at)?;
             }
             if reply.status != 200 {
-                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+                let mut text = reply.error_text();
+                if refused_for_the_clock(&text, expires_at) {
+                    text = LocalFault::Clock.mark(&text);
+                }
+                return Err(CloudError::Rejected(reply.status, text).into());
             }
             Ok(reply)
         };

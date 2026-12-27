@@ -23,7 +23,10 @@ pub(crate) use backup_setup::WriteVerdict;
 mod cut_off;
 mod device_auth;
 pub(crate) use device_auth::WorkerTokenCache;
+#[cfg(test)]
+pub(crate) use device_auth::TEST_CLOCK_OFFSET_MS;
 mod device_name;
+pub(crate) use device_name::LastContact;
 mod http;
 mod lifecycle;
 mod outage;
@@ -223,9 +226,13 @@ pub struct CloudTarget {
     /// refusal run one sync and share the token it mints.
     stale_head_resync_lock: std::sync::Arc<std::sync::Mutex<()>>,
     usage_observer: Option<crate::backup_app::UsageObserver>,
+    /// Set for the conversation uploads that Engram makes by itself.
+    upload_stop: Option<std::sync::Arc<crate::upload_gate::UploadStop>>,
     sync_cleanup: Option<crate::generation_deletions::SyncCleanup>,
     membership: crate::enrollment::membership::Membership,
     account_gone: bool,
+    /// What the object reads of one run share.
+    read_run: Option<std::sync::Arc<ReadRun>>,
     #[cfg(test)]
     object_read_metrics: Option<std::sync::Arc<object_read_metrics::ObjectReadMetrics>>,
 }
@@ -243,9 +250,11 @@ impl CloudTarget {
             stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             usage_observer: None,
+            upload_stop: None,
             sync_cleanup: None,
             membership: Default::default(),
             account_gone: false,
+            read_run: None,
             #[cfg(test)]
             object_read_metrics: None,
         }
@@ -511,17 +520,6 @@ impl CloudTarget {
         Ok(reply)
     }
 
-    /// Probe at the point of a retention operation, rather than caching a
-    /// capability across targets or assuming every v2 Worker has been upgraded.
-    /// Callers surface the shared refusal code before any local or cloud write.
-    #[allow(dead_code)] // Shared preflight for the not-yet-registered checkpoint, trim and release methods.
-    pub fn ensure_session_retention_plane(&self) -> Result<u64, CloudError> {
-        let version = self.ensure_cloud_plane_version()?;
-        engram_core::session_plane::require_session_retention_plane(version)
-            .map_err(|code| CloudError::Rejected(409, code.to_owned()))?;
-        Ok(version)
-    }
-
     pub fn discard_worker_token(&self) {
         self.worker_tokens
             .token
@@ -557,24 +555,53 @@ const RESTORE_PIN_TTL_MS: u64 = 60 * 60 * 1000;
 const PIN_RELEASE_ON_DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const RESTORE_PIN_RENEW_AFTER_MS: u64 = RESTORE_PIN_TTL_MS * 2 / 3;
 
-fn restore_pin_renew_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
-    last.is_none_or(|previous| {
-        now.saturating_duration_since(previous)
-            >= std::time::Duration::from_millis(RESTORE_PIN_RENEW_AFTER_MS)
+/// When a restore pin was last set or renewed, by both clocks. On macOS and
+/// Linux the monotonic one stands still while the computer sleeps, and the pin
+/// runs out in the cloud all the same. The wall clock can be set back.
+#[derive(Clone, Copy)]
+struct PinRenewal {
+    wall_ms: u64,
+    monotonic: std::time::Instant,
+}
+
+impl PinRenewal {
+    fn now() -> Self {
+        Self {
+            wall_ms: now_ms(),
+            monotonic: std::time::Instant::now(),
+        }
+    }
+}
+
+/// Whether to renew, which is as soon as one of the clocks says so.
+fn restore_pin_renew_due(last: Option<PinRenewal>, now: PinRenewal) -> bool {
+    last.is_none_or(|last| {
+        now.wall_ms.saturating_sub(last.wall_ms) >= RESTORE_PIN_RENEW_AFTER_MS
+            || now.monotonic.saturating_duration_since(last.monotonic)
+                >= std::time::Duration::from_millis(RESTORE_PIN_RENEW_AFTER_MS)
     })
 }
 
-/// RAII guard for a cloud restore's explicit object closure. A failed
-/// renewal is terminal: callers must stop before reading unpinned data.
+/// The cloud doesn't renew a pin that ran out, and forgets it after a while.
+fn restore_pin_ran_out(error: &CloudError) -> bool {
+    let CloudError::Rejected(status, body) = error else {
+        return false;
+    };
+    matches!(
+        (*status, typed_refusal_code(body).as_deref()),
+        (409, Some("pin_expired_renew_refused")) | (404, Some("pin"))
+    )
+}
+
+/// RAII guard for a cloud restore's explicit object closure. If the pin can't
+/// be kept or set again, callers must stop before reading unpinned data.
 #[derive(Clone)]
 pub struct CloudRestorePin {
     account_id: [u8; 16],
     device: [u8; 16],
     rank: u64,
     pin_id: [u8; 16],
-    /// Monotonic renewal bookkeeping; wall-clock rollback must not delay
-    /// renewal of an active restore pin.
-    last_renewed: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    last_renewed: std::sync::Arc<std::sync::Mutex<Option<PinRenewal>>>,
     released: std::sync::Arc<RestorePinRelease>,
 }
 
@@ -769,6 +796,8 @@ pub enum PublishProgress {
 mod publish;
 pub(crate) use publish::{publish_blocking, PublishArgs};
 mod quota;
+mod read_run;
+pub(crate) use read_run::ReadRun;
 mod reservation_extension;
 pub(crate) use reservation_extension::waiting_reservations_to_extend;
 #[cfg(test)]
@@ -1485,9 +1514,30 @@ impl CloudRestorePin {
         device: [u8; 16],
         rank: u64,
     ) -> Result<Self, CloudError> {
+        let pin = Self::unset(target, account_id, device, rank);
+        pin.set(false)?;
+        Ok(pin)
+    }
+
+    /// A pin that ends at `expires_at`, as if the computer had slept since its
+    /// last renewal.
+    #[cfg(test)]
+    pub(crate) fn acquire_until(
+        target: CloudTarget,
+        account_id: [u8; 16],
+        device: [u8; 16],
+        rank: u64,
+        expires_at: u64,
+    ) -> Result<Self, CloudError> {
+        let pin = Self::unset(target.clone(), account_id, device, rank);
+        target.restore_pin_set(account_id, pin.pin_id, device, rank, expires_at)?;
+        Ok(pin)
+    }
+
+    fn unset(target: CloudTarget, account_id: [u8; 16], device: [u8; 16], rank: u64) -> Self {
         let mut pin_id = [0u8; 16];
         getrandom::getrandom(&mut pin_id).expect("OS CSPRNG");
-        let pin = Self {
+        Self {
             released: std::sync::Arc::new(RestorePinRelease {
                 target: Some(target),
                 account_id,
@@ -1499,9 +1549,7 @@ impl CloudRestorePin {
             rank,
             pin_id,
             last_renewed: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        };
-        pin.set(false)?;
-        Ok(pin)
+        }
     }
 
     pub fn ensure_valid(&self) -> Result<(), CloudError> {
@@ -1517,30 +1565,38 @@ impl CloudRestorePin {
 
     fn set(&self, renew: bool) -> Result<(), CloudError> {
         let mut last = self.last_renewed.lock().expect("restore pin mutex");
-        if renew && !restore_pin_renew_due(*last, std::time::Instant::now()) {
+        // Read before the request: its answer may take a while, and the pin
+        // ends counted from here.
+        let now = PinRenewal::now();
+        if renew && !restore_pin_renew_due(*last, now) {
             return Ok(());
         }
-        let expires_at = now_ms().saturating_add(RESTORE_PIN_TTL_MS);
-        if renew {
-            self.released
-                .target
-                .as_ref()
-                .expect("live restore pin target")
-                .restore_pin_renew(self.account_id, self.pin_id, expires_at)?;
-        } else {
-            self.released
-                .target
-                .as_ref()
-                .expect("live restore pin target")
-                .restore_pin_set(
-                    self.account_id,
-                    self.pin_id,
-                    self.device,
-                    self.rank,
-                    expires_at,
-                )?;
+        let expires_at = now.wall_ms.saturating_add(RESTORE_PIN_TTL_MS);
+        let target = self
+            .released
+            .target
+            .as_ref()
+            .expect("live restore pin target");
+        let renewed = renew
+            && match target.restore_pin_renew(self.account_id, self.pin_id, expires_at) {
+                Ok(()) => true,
+                // It ran out while the computer slept. The cloud sets it again
+                // unless the backup is gone. If only some entries of the backup
+                // are kept there, it holds just those, so another entry can
+                // turn out to be missing later, when its data is read.
+                Err(error) if restore_pin_ran_out(&error) => false,
+                Err(error) => return Err(error),
+            };
+        if !renewed {
+            target.restore_pin_set(
+                self.account_id,
+                self.pin_id,
+                self.device,
+                self.rank,
+                expires_at,
+            )?;
         }
-        *last = Some(std::time::Instant::now());
+        *last = Some(now);
         Ok(())
     }
 }
@@ -1592,6 +1648,10 @@ pub enum CloudError {
     /// No reply arrived: no network, a proxy that let nothing through, or a
     /// connection that broke off.
     Unanswered(#[allow(dead_code)] String),
+    /// The object was not asked for, because the run had been cancelled or its
+    /// earlier reads had gone without an answer for too long. That says nothing
+    /// about the object.
+    NotAsked,
     /// A reply that can't be used, or something on this computer that kept the
     /// request from being made or its result from being saved.
     // Payloads surface through Debug formatting in the module's typed errors.
@@ -2588,8 +2648,8 @@ fn v3_publication_bounds(
 /// mostly-reused generation need nearly twice its real space. The upload loop
 /// PUTs only claims in `object_ids`, so the reserved total and the bytes sent
 /// come from this one list and cannot disagree.
-fn publication_upload_plan(
-    claims: &[client_ops::PublishClaim],
+fn publication_upload_plan<'a>(
+    claims: impl IntoIterator<Item = &'a client_ops::PublishClaim>,
     reused_object_ids: &[[u8; 16]],
 ) -> Result<PublicationUploadPlan, CloudError> {
     let reused = reused_object_ids
@@ -2779,6 +2839,11 @@ impl CloudTarget {
             return Err(CloudError::Http("invalid claim receipt count".into()));
         }
         accepted(expires_at)?;
+        let stoppable = self
+            .upload_stop
+            .as_ref()
+            .map(|stop| Ok::<_, CloudError>((stop, cut_off::CutOffClient::new()?)))
+            .transpose()?;
         for ((upload, claim), receipt) in uploads.iter().zip(&claims).zip(&receipts) {
             let header = ClaimHeader {
                 batch_id: batch_id.0,
@@ -2793,13 +2858,29 @@ impl CloudTarget {
                 "v3 session upload",
                 |_| Ok(()),
                 || {
-                    let reply = exchange(
-                        self.client()
-                            .put(format!("{}/o/{}", self.base_url, hex(&upload.object_id)))
+                    let url = format!("{}/o/{}", self.base_url, hex(&upload.object_id));
+                    let reply = if let Some((stop, wire)) = &stoppable {
+                        // An object that wasn't sent in full is sent again by the
+                        // next pass, as after a crash.
+                        self.refuse_stopped_upload()?;
+                        let request = wire
+                            .client()
+                            .put(url)
                             .bearer_auth(self.bearer()?)
                             .header(CLAIM_HEADER, &header)
-                            .body(upload.bytes.clone()),
-                    )?;
+                            .body(upload.bytes.clone());
+                        wire.send_unless_stopped(request, || stop.since())
+                            .ok_or(CloudError::SteppedAside)?
+                            .and_then(refuse_edge_loss)?
+                    } else {
+                        exchange(
+                            self.client()
+                                .put(url)
+                                .bearer_auth(self.bearer()?)
+                                .header(CLAIM_HEADER, &header)
+                                .body(upload.bytes.clone()),
+                        )?
+                    };
                     if reply.status != 200 {
                         return Err(AttemptError::UploadReply(CloudError::Rejected(
                             reply.status,
@@ -3083,6 +3164,7 @@ mod tests {
 
     mod device_auth;
     mod publish_refusal;
+    mod restore_pin;
     mod upload_lanes;
 
     #[test]
@@ -3114,6 +3196,39 @@ mod tests {
             "unused".into(),
             None,
         );
+        let declaration = PublicationDeclaration {
+            entries: vec![PublicationEntry {
+                entry_pseudonym: [4; 16],
+                disposition: PublicationDisposition::Captured,
+                object_count: 65_535,
+            }],
+            closure: (1..65_536u128)
+                .map(|n| PublishClaim {
+                    object_id: n.to_be_bytes(),
+                    object_type: 0,
+                    wire_len: 1,
+                    wire_b3: [0; 32],
+                })
+                .collect(),
+            support: (1..65_536u128)
+                .map(|n| PublicationSupport {
+                    entry_pseudonym: [4; 16],
+                    object_id: n.to_be_bytes(),
+                })
+                .collect(),
+        };
+        let mut one_more = declaration.clone();
+        one_more.entries[0].object_count += 1;
+        one_more.closure.push(PublishClaim {
+            object_id: 65_536u128.to_be_bytes(),
+            object_type: 0,
+            wire_len: 1,
+            wire_b3: [0; 32],
+        });
+        one_more.support.push(PublicationSupport {
+            entry_pseudonym: [4; 16],
+            object_id: 65_536u128.to_be_bytes(),
+        });
         let mut args = PublishArgs {
             size_bytes: None,
             account_id: [1; 16],
@@ -3123,28 +3238,8 @@ mod tests {
             device_pseudonym: [2; 16],
             pub_id: [3; 16],
             rank: 1,
-            declaration: PublicationDeclaration {
-                entries: vec![PublicationEntry {
-                    entry_pseudonym: [4; 16],
-                    disposition: PublicationDisposition::Captured,
-                    object_count: 65_535,
-                }],
-                closure: (1..65_536u128)
-                    .map(|n| PublishClaim {
-                        object_id: n.to_be_bytes(),
-                        object_type: 0,
-                        wire_len: 1,
-                        wire_b3: [0; 32],
-                    })
-                    .collect(),
-                support: (1..65_536u128)
-                    .map(|n| PublicationSupport {
-                        entry_pseudonym: [4; 16],
-                        object_id: n.to_be_bytes(),
-                    })
-                    .collect(),
-            },
-            reused_object_ids: vec![],
+            declaration: &declaration,
+            reused_object_ids: &[],
             store: &store,
             staging_dir: directory.0.join("missing-staging"),
             expected_head: None,
@@ -3165,17 +3260,7 @@ mod tests {
             target.publish(&args),
             Err(CloudError::StagingRootMissing)
         ));
-        args.declaration.entries[0].object_count += 1;
-        args.declaration.closure.push(PublishClaim {
-            object_id: 65_536u128.to_be_bytes(),
-            object_type: 0,
-            wire_len: 1,
-            wire_b3: [0; 32],
-        });
-        args.declaration.support.push(PublicationSupport {
-            entry_pseudonym: [4; 16],
-            object_id: 65_536u128.to_be_bytes(),
-        });
+        args.declaration = &one_more;
         assert!(
             args.declaration.validate().is_ok(),
             "the old payload-only gate admitted this graph"
@@ -4276,23 +4361,6 @@ mod tests {
         );
     }
 
-    use super::{restore_pin_renew_due, RESTORE_PIN_RENEW_AFTER_MS};
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn monotonic_restore_renewal_ignores_wall_clock_rollback() {
-        let monotonic_now = Instant::now();
-        let last = monotonic_now - Duration::from_millis(RESTORE_PIN_RENEW_AFTER_MS + 1);
-        let wall_clock_before = 9_000u64;
-        let wall_clock_after = 1u64;
-        assert!(
-            wall_clock_after < wall_clock_before,
-            "test must model rollback"
-        );
-        assert!(restore_pin_renew_due(Some(last), monotonic_now));
-        assert!(restore_pin_renew_due(None, monotonic_now));
-    }
-
     /// One scripted answer of `scripted_server`.
     pub(super) enum Step {
         Reply(u16, Vec<u8>),
@@ -4303,38 +4371,6 @@ mod tests {
 
     pub(super) fn json_step(status: u16, body: serde_json::Value) -> Step {
         Step::Reply(status, body.to_string().into_bytes())
-    }
-
-    #[test]
-    fn retention_probe_refuses_plane_two_but_keeps_legacy_preflight() {
-        let (target, server) = scripted_server(vec![
-            json_step(200, serde_json::json!({"version": 2})),
-            json_step(200, serde_json::json!({"version": 2})),
-            json_step(200, serde_json::json!({"version": 3})),
-        ]);
-        assert_eq!(target.ensure_cloud_plane_version().unwrap(), 2);
-        assert!(matches!(target.ensure_session_retention_plane(),
-            Err(CloudError::Rejected(409, code)) if code == "plane_version_unsupported"));
-        assert_eq!(target.ensure_session_retention_plane().unwrap(), 3);
-        let seen = server.join().unwrap();
-        assert_eq!(seen.len(), 3);
-        assert!(seen
-            .iter()
-            .all(|(method, path, body)| method == "GET" && path == "/health" && body.is_empty()));
-    }
-
-    #[test]
-    fn retention_probe_never_infers_support_from_invalid_or_failed_health() {
-        for step in [
-            json_step(200, serde_json::json!({})),
-            json_step(200, serde_json::json!({"version": "3"})),
-            json_step(200, serde_json::json!({"version": 1})),
-            json_step(403, serde_json::json!({"version": 3})),
-        ] {
-            let (target, server) = scripted_server(vec![step]);
-            assert!(target.ensure_session_retention_plane().is_err());
-            assert_eq!(server.join().unwrap().len(), 1);
-        }
     }
 
     #[test]
@@ -5148,7 +5184,7 @@ mod paging_and_pin_tests {
             device: [2; 16],
             rank: 1,
             pin_id: [3; 16],
-            last_renewed: Arc::new(std::sync::Mutex::new(Some(std::time::Instant::now()))),
+            last_renewed: Arc::new(std::sync::Mutex::new(Some(PinRenewal::now()))),
             released: Arc::new(RestorePinRelease {
                 target: None,
                 account_id: [1; 16],

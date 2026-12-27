@@ -118,6 +118,7 @@ impl EngramState {
         let _run = RunGuard::acquire_over_upload(self, RunKind::Backup)?;
         guard.keep_earlier_keys(kf).map_err(ceremony_failure)?;
         let setup_scope = crate::backup_enable::setup_scope(kf);
+        crate::publication::newest_backup::forget(kf)?;
         self.with_session_clear(store, || store.clear_for_new_setup(setup_scope))?;
         super::replace::remove_local_copies(kf)?;
         guard
@@ -160,12 +161,18 @@ impl EngramState {
 }
 
 /// Whether an enrollment or a recovery is in the middle of something here. What
-/// is left of one in the account `gone` isn't: it goes with the old setup.
+/// is left of one in the account `gone` isn't: it goes with the old setup. Nor is
+/// a request for a new entry in the account `going_on`, which the caller goes on
+/// with.
 pub(crate) fn ceremony_pending(
     store: &EngramStore,
     gone: Option<[u8; 16]>,
+    going_on: Option<[u8; 16]>,
 ) -> Result<bool, engram_store::EngramStoreError> {
-    let request = store.pending_enrollment()?.map(|row| row.account_id);
+    let request = store
+        .pending_enrollment()?
+        .map(|row| row.account_id)
+        .filter(|account| Some(*account) != going_on);
     let recovery = store.pending_recovery_confirm()?.map(|row| row.account_id);
     Ok([request, recovery]
         .into_iter()

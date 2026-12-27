@@ -233,6 +233,89 @@ fn malformed_descriptor_in_two_module_fleet_captures_the_valid_module() {
     let _ = std::fs::remove_dir_all(data_home);
 }
 
+/// A module's list breaks while a backup runs, and the cloud then refuses that
+/// backup. The run captures again and meets the rejected list only there, so
+/// that attempt has to put it on record.
+#[test]
+fn a_descriptor_that_breaks_before_the_recapture_is_recorded_once() {
+    let Some(modules) = modules_rejected_after_a_recapture([0xb6; 16], None) else {
+        return;
+    };
+    assert_eq!(modules, ["beta"]);
+}
+
+/// The same, but the first attempt met another rejected list already. The
+/// backup that comes out carries both modules forward, so both are named.
+#[test]
+fn a_recapture_names_the_modules_that_it_met_itself() {
+    let Some(modules) = modules_rejected_after_a_recapture([0xb7; 16], Some("gamma")) else {
+        return;
+    };
+    assert_eq!(modules, ["beta", "gamma"]);
+}
+
+/// The modules that are on record as rejected after a run that captured twice.
+/// The list of `broken_before` is broken for both attempts, and that of "beta"
+/// only for the second one. Returns None without a Worker runtime.
+fn modules_rejected_after_a_recapture(
+    account: [u8; 16],
+    broken_before: Option<&str>,
+) -> Option<Vec<String>> {
+    let _kdf_slot = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_worker, home, state, mut params) = fleet_worker_fixture(account)?;
+    register_test_roots(&state, vec![]);
+    write_fleet_module(&home, "alpha", "alpha/state", 0x11);
+    write_fleet_module(&home, "beta", "beta/state", 0x22);
+    if let Some(module) = broken_before {
+        write_fleet_module(&home, module, &format!("{module}/state"), 0x44);
+    }
+    let first = state.backup_run_management(&params).unwrap();
+    assert_eq!(first["published"], true, "{first}");
+    let store = state.store.as_ref().unwrap();
+    assert!(store.descriptor_rejection_status().unwrap().is_none());
+
+    // Beta stays the same, so the backup reuses its uploaded data. The cloud
+    // refuses that once, because the upload doesn't name where it comes from.
+    write_fleet_module(&home, "alpha", "alpha/state", 0x33);
+    params["testPublishWithoutSources"] = json!(true);
+    if let Some(module) = broken_before {
+        write_fleet_descriptor(&home, module, "{");
+    }
+    let broken_home = home.clone();
+    let mut broken = false;
+    capture::run::capture_pass_test_hook::set(move |_, _, _| {
+        if !std::mem::replace(&mut broken, true) {
+            write_fleet_descriptor(&broken_home, "beta", "{");
+        }
+    });
+    let result = state.backup_run_management(&params);
+    capture::run::capture_pass_test_hook::clear();
+    let result = result.expect("the valid module is still backed up");
+
+    assert_eq!(result["published"], true, "{result}");
+    assert_eq!(
+        result["generation"].as_u64(),
+        first["generation"].as_u64().map(|seq| seq + 2),
+        "the run captured twice: {result}"
+    );
+    let rejection = store.descriptor_rejection_status().unwrap().unwrap();
+    assert_eq!(rejection.count, 1);
+    assert!(rejection.active());
+    assert_eq!(rejection.rejected_generation, result["generation"].as_u64());
+    let modules = rejection
+        .modules
+        .into_iter()
+        .map(|module| module.module_id)
+        .collect();
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(home);
+    Some(modules)
+}
+
 #[cfg(unix)]
 #[test]
 fn unreadable_descriptor_metadata_is_invalid_and_not_captured() {
@@ -248,7 +331,7 @@ fn unreadable_descriptor_metadata_is_invalid_and_not_captured() {
     assert!(
         discovery.modules.iter().any(|module| matches!(
             module,
-            fleet::ModuleCatalog::Invalid { module_id, error }
+            fleet::ModuleCatalog::Invalid { module_id, error, .. }
                 if module_id == "beta" && error.contains("descriptor metadata")
         )),
         "permission uncertainty must be invalid, not not-enrolled: {:?}",
@@ -949,7 +1032,6 @@ fn recapture_after_sweep_signs_fresh_reserved_sequence_and_surviving_parent() {
 #[test]
 fn boot_preserves_complete_plans_until_publication_admission() {
     let _kdf_slot = crate::test_support::kdf();
-    startup_preserves_obsolete_plan_as_a_recapture_signal();
     let (path, state, source, descriptor) = backup_test_fixture();
     state
         .backup_run_management(&json!({

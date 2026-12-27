@@ -1,0 +1,17 @@
+{
+  "method": "cut.status",
+  "reply": {
+    "result": {
+      "archive": {
+        "code": "cut_history_lost",
+        "detail": "not in the backup",
+        "message": "This Fonso can't be moved or archived: the older part of a long conversation is only in the cloud backup, and this computer was removed from it. Let this computer back into the backup, then try again. The chat itself goes on working here.",
+        "state": "failed"
+      },
+      "handoff": {
+        "state": "not_started"
+      },
+      "state": "pending"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "method": "archive.delete",
+  "reply": {
+    "code": "operator_declined",
+    "detail": {
+      "daemonCode": "operator_declined",
+      "reason": "person"
+    },
+    "message": "operator confirmation refused this operation"
+  }
+}

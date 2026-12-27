@@ -4,7 +4,7 @@ use crate::{session_door, EngramState, ModuleError};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-use subc_protocol::{Frame, FrameType, Principal};
+use subc_protocol::{EnvelopeHeader, Frame, FrameType, Principal};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -170,7 +170,7 @@ fn storage(error: impl std::fmt::Display) -> Value {
 
 pub(crate) async fn emit(
     writer: &mpsc::Sender<Frame>,
-    request: &Frame,
+    request: &EnvelopeHeader,
     ty: FrameType,
     value: Value,
 ) -> Result<(), ModuleError> {
@@ -182,7 +182,7 @@ async fn refuse(
     state: &EngramState,
     call: session_door::metrics::Call,
     writer: &mpsc::Sender<Frame>,
-    request: &Frame,
+    request: &EnvelopeHeader,
     error: Value,
 ) -> Result<(), ModuleError> {
     let value = crate::session_door::error_body(error);
@@ -199,17 +199,17 @@ async fn refuse(
 
 async fn send_body(
     writer: &mpsc::Sender<Frame>,
-    request: &Frame,
+    request: &EnvelopeHeader,
     ty: FrameType,
     body: Vec<u8>,
 ) -> Result<(), ModuleError> {
     let frame = Frame::build_with_version(
-        request.header.ver,
+        request.ver,
         ty,
         crate::control_flags(),
-        request.header.channel,
-        request.header.epoch,
-        request.header.corr,
+        request.channel,
+        request.epoch,
+        request.corr,
         body,
     )
     .map_err(|error| ModuleError::Message(error.to_string()))?;
@@ -224,13 +224,16 @@ pub(crate) async fn start(
     state: &Arc<EngramState>,
     params: Value,
 ) -> Result<(), ModuleError> {
+    // Delivery only needs the routing header and the parsed watch state.
+    let Frame { header, body } = frame;
+    drop(body);
     let stream = state
         .management_routes
         .lock()
         .unwrap()
-        .get(&frame.header.channel)
+        .get(&header.channel)
         .cloned()
-        .filter(|binding| binding.epoch == frame.header.epoch)
+        .filter(|binding| binding.epoch == header.epoch)
         .ok_or_else(|| json!({"error":"caller_forbidden"}))
         .and_then(|binding| session_door::stream(binding.principal.as_ref(), binding.scoped));
     let call = state
@@ -241,17 +244,17 @@ pub(crate) async fn start(
         state.session_door_metrics.refused(call, &code);
         return crate::send_route_error(
             writer,
-            frame.header.ver,
-            frame.header.channel,
-            frame.header.epoch,
-            frame.header.corr,
+            header.ver,
+            header.channel,
+            header.epoch,
+            header.corr,
             &code,
             &reason,
         )
         .await;
     }
     let admitted = stream.and_then(|stream| {
-        if !frame.header.flags.is_subscription() {
+        if !header.flags.is_subscription() {
             return Err(crate::session_door::invalid_field("subscription"));
         }
         let session = EngramState::session_ref(&params)
@@ -260,9 +263,9 @@ pub(crate) async fn start(
     });
     let (session, stream) = match admitted {
         Ok(value) => value,
-        Err(error) => return refuse(state, call, writer, &frame, error).await,
+        Err(error) => return refuse(state, call, writer, &header, error).await,
     };
-    let key = (frame.header.channel, frame.header.epoch, frame.header.corr);
+    let key = (header.channel, header.epoch, header.corr);
     let token = Arc::new(CancellationToken::new());
     let stream: Arc<str> = stream.into();
     if !state
@@ -273,7 +276,7 @@ pub(crate) async fn start(
             state,
             call,
             writer,
-            &frame,
+            &header,
             crate::session_door::invalid_field("corr"),
         )
         .await;
@@ -281,13 +284,13 @@ pub(crate) async fn start(
     let state = Arc::clone(state);
     let writer = writer.clone();
     tokio::spawn(async move {
-        let result = run(&frame, &writer, &state, session, stream, &token).await;
+        let result = run(&header, &writer, &state, session, stream, &token).await;
         // Stop counting the watch as soon as delivery ends, but keep the
         // correlation reserved until the terminal frame has been queued.
         token.cancel();
         let result = match result {
-            Ok(End::Cancelled) => emit(&writer, &frame, FrameType::StreamEnd, json!({})).await,
-            Ok(End::Refused(error)) => refuse(&state, call, &writer, &frame, error).await,
+            Ok(End::Cancelled) => emit(&writer, &header, FrameType::StreamEnd, json!({})).await,
+            Ok(End::Refused(error)) => refuse(&state, call, &writer, &header, error).await,
             Ok(End::Closed) => Ok(()),
             Err(error) => Err(error),
         };
@@ -306,7 +309,7 @@ enum End {
 }
 
 async fn run(
-    frame: &Frame,
+    header: &EnvelopeHeader,
     writer: &mpsc::Sender<Frame>,
     state: &Arc<EngramState>,
     session: [u8; 16],
@@ -349,7 +352,7 @@ async fn run(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Ok(End::Cancelled),
-                    result = emit(writer, frame, FrameType::StreamData, notice.clone()) => result?,
+                    result = emit(writer, header, FrameType::StreamData, notice.clone()) => result?,
                 }
                 previous = Some(notice);
             }

@@ -25,7 +25,7 @@ fn recover_scoped(state: &EngramState, scope: Scope) -> Result<(), Refusal> {
     let now = now_ms();
     let rows = scope
         .store
-        .backup_jobs(scope.account, now)
+        .backup_jobs_for_recovery(scope.account)
         .map_err(storage)?;
     for row in rows {
         // A newer build may have written it, before this older one was put
@@ -98,7 +98,7 @@ fn recover_scoped(state: &EngramState, scope: Scope) -> Result<(), Refusal> {
         scope
             .store
             .with_backup_app_write(scope.account, |write| {
-                write.update_job_status(row.job_id, &status.encode(), now)
+                write.finish_recovered_job(&row, &status.encode(), now)
             })
             .map_err(storage)?;
     }

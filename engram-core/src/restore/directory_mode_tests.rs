@@ -1,43 +1,63 @@
+/// Folders that existed keep their own permissions. New ones are private in a
+/// module's data, where secrets and chats are, and ordinary in a project.
 #[cfg(unix)]
 #[test]
-fn restore_small_committed_directories_use_parked_modes_or_umask_default() {
+fn restored_directories_keep_their_modes_and_new_ones_are_private_for_modules() {
     use super::tests::{entry, item_for, tempdir, MemJournal, MemSource};
     use super::*;
     use std::{collections::HashMap, os::unix::fs::PermissionsExt};
 
     let base = tempdir("directory-modes");
-    let live = base.join("live");
-    fs::create_dir_all(live.join("existing")).unwrap();
-    fs::write(live.join("existing/f"), b"old").unwrap();
-    fs::set_permissions(&live, fs::Permissions::from_mode(0o751)).unwrap();
-    fs::set_permissions(live.join("existing"), fs::Permissions::from_mode(0o750)).unwrap();
+    let project = "repo/2f7265706f/tree/74726565";
+    let lives = [("module/store", 0o700), (project, 0o755)].map(|(id, created)| {
+        let live = base.join(id.split('/').next().unwrap());
+        fs::create_dir_all(live.join("existing")).unwrap();
+        fs::write(live.join("existing/f"), b"old").unwrap();
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o751)).unwrap();
+        fs::set_permissions(live.join("existing"), fs::Permissions::from_mode(0o750)).unwrap();
+        (id, live, created)
+    });
+    let absent = base.join("absent");
     let (first, (first_id, first_bytes)) = item_for("existing/f", b"new", [1; 16]);
     let (second, (second_id, second_bytes)) = item_for("new/deep/f", b"also new", [2; 16]);
     let source = MemSource(HashMap::from([
         (first_id, first_bytes),
         (second_id, second_bytes),
     ]));
+    let items = || vec![first.clone(), second.clone()];
+    let mut targets: BTreeMap<_, _> = lives
+        .iter()
+        .map(|(id, live, _)| (id.to_string(), live.clone()))
+        .collect();
+    targets.insert("module/absent".into(), absent.clone());
+    let entries: Vec<_> = targets.keys().map(|id| entry(id, items())).collect();
     let run = RestoreRun {
         scratch_dirs: Default::default(),
-        targets: BTreeMap::from([("entry".into(), live.clone())]),
+        targets,
         work_dir: base.join("work"),
         source: &source,
         retain_backup_dir: None,
         unconsented_backup_dir: None,
     };
     let mut journal = MemJournal::default();
-    run.prepare(&[entry("entry", vec![first, second])], &mut journal)
-        .unwrap();
-    let plan = run.plan_entry("entry").unwrap();
-    run.install_entry("entry", &plan, &mut journal, &|_| Ok(()))
-        .unwrap();
+    run.prepare(&entries, &mut journal).unwrap();
+    for id in run.targets.keys() {
+        let plan = run.plan_entry(id).unwrap();
+        run.install_entry(id, &plan, &mut journal, &|_| Ok(()))
+            .unwrap();
+        assert_eq!(journal.states()[id], RestoreState::Committed);
+    }
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
-    assert_eq!(mode(&live), 0o751);
-    assert_eq!(mode(&live.join("existing")), 0o750);
-    assert_eq!(mode(&live.join("new")), 0o755);
-    assert_eq!(mode(&live.join("new/deep")), 0o755);
-    assert_eq!(mode(&live.join("existing/f")), 0o644);
-    assert_eq!(journal.states()["entry"], RestoreState::Committed);
+    for (id, live, created) in &lives {
+        assert_eq!(mode(live), 0o751, "{id}");
+        assert_eq!(mode(&live.join("existing")), 0o750, "{id}");
+        assert_eq!(mode(&live.join("new")), *created, "{id}");
+        assert_eq!(mode(&live.join("new/deep")), *created, "{id}");
+        assert_eq!(mode(&live.join("existing/f")), 0o644, "{id}");
+    }
+    for folder in ["", "existing", "new", "new/deep"] {
+        assert_eq!(mode(&absent.join(folder)), 0o700, "{folder}");
+    }
     fs::remove_dir_all(base).unwrap();
 }
 

@@ -308,6 +308,22 @@ pub(crate) fn insert_archive_job(
     Ok(())
 }
 
+/// Insert the record of a file that no cut of this store wrote.
+fn insert_archive_record(conn: &Connection, record: &ArchiveRecord) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO session_archive_records (archive_id,size,sha256,created_at,protection)
+         VALUES (?1,?2,?3,?4,?5)",
+        params![
+            record.archive_id,
+            sql_u64(record.size)?,
+            record.sha256,
+            sql_u64(record.created_at)?,
+            record.protection
+        ],
+    )?;
+    Ok(())
+}
+
 /// Read a source job by its cut ID within an existing transaction.
 pub(crate) fn archive_job(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<Option<ArchiveJob>> {
     conn.query_row(
@@ -516,13 +532,16 @@ impl EngramStore {
         })
     }
 
-    pub fn idle_archive_uploads(&self, cutoff: u64) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+    pub fn idle_archive_uploads(
+        &self,
+        cutoff: u64,
+    ) -> Result<Vec<([u8; 16], u64)>, EngramStoreError> {
         Ok(self.inner.with_conn(|conn| {
             let mut query = conn.prepare(
-                "SELECT upload_id FROM session_archive_import_uploads WHERE state='open' AND last_activity<=?1",
+                "SELECT upload_id,last_activity FROM session_archive_import_uploads WHERE state='open' AND last_activity<=?1",
             )?;
             let rows = query.query_map(params![sql_u64(cutoff)?], |row| {
-                fixed_bytes(row.get(0)?, "invalid archive upload ID")
+                Ok((fixed_bytes(row.get(0)?, "invalid archive upload ID")?, super::get_unsigned(row, 1)?))
             })?;
             rows.collect()
         })?)
@@ -533,12 +552,12 @@ impl EngramStore {
     pub fn expire_archive_upload(
         &self,
         id: [u8; 16],
-        cutoff: u64,
+        last_activity: u64,
     ) -> Result<bool, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             Ok(conn.execute(
-                "DELETE FROM session_archive_import_uploads WHERE upload_id=?1 AND state='open' AND last_activity<=?2",
-                params![id, sql_u64(cutoff)?],
+                "DELETE FROM session_archive_import_uploads WHERE upload_id=?1 AND state='open' AND last_activity=?2",
+                params![id, sql_u64(last_activity)?],
             )? == 1)
         })
     }
@@ -603,12 +622,7 @@ impl EngramStore {
                  WHERE upload_id=?1 AND state='publishing' AND archive_id=?2 AND sha256=?3 AND size=?4",
                 params![upload_id, record.archive_id, record.sha256, sql_u64(record.size)?],
             )?)?;
-            conn.execute(
-                "INSERT INTO session_archive_records (archive_id,size,sha256,created_at,protection)
-                 VALUES (?1,?2,?3,?4,?5)",
-                params![record.archive_id, sql_u64(record.size)?, record.sha256, sql_u64(record.created_at)?, record.protection],
-            )?;
-            Ok(())
+            insert_archive_record(conn, record)
         })
     }
 
@@ -627,6 +641,19 @@ impl EngramStore {
                 params![upload_id, record.archive_id, record.sha256, sql_u64(record.size)?],
             )?)?;
             Ok(())
+        })
+    }
+
+    /// Record a published file that this store doesn't know. Returns `false` if
+    /// its ID has an owner by now. The caller holds the archive ID lock since
+    /// before it read the file.
+    pub fn add_archive_record(&self, record: &ArchiveRecord) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            if archive_id_owner(conn, record.archive_id)?.is_some() {
+                return Ok(false);
+            }
+            insert_archive_record(conn, record)?;
+            Ok(true)
         })
     }
 
@@ -654,9 +681,18 @@ impl EngramStore {
         })?)
     }
 
-    /// Delete an unreferenced record. The caller holds the archive ID lock
-    /// until it unlinks the file so a later publication can't lose its file.
-    pub fn delete_archive_record(&self, id: [u8; 16]) -> Result<(), EngramStoreError> {
+    /// Delete an unreferenced record together with its file. `remove_file` runs
+    /// inside the write transaction, after all checks: if it fails, the record
+    /// stays and the call can be repeated. If the program ends before the commit,
+    /// a record without a file is left, which can be deleted in the same way. A
+    /// file without a record would be listed as a new one after the next start.
+    /// The caller holds the archive ID lock, so no publication can put a new file
+    /// under this name meanwhile.
+    pub fn delete_archive_record(
+        &self,
+        id: [u8; 16],
+        remove_file: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let writing_cut = archive_writing_cut(conn, id)?
                 .ok_or_else(|| store_conflict("archive_not_found"))?;
@@ -683,7 +719,7 @@ impl EngramStore {
                 "DELETE FROM session_archive_records WHERE archive_id=?1",
                 params![id],
             )?;
-            Ok(())
+            remove_file().map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
         })
     }
 

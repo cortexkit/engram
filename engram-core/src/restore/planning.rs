@@ -9,22 +9,34 @@ struct PathSpelling<'a> {
     child: Option<&'a str>,
 }
 
-pub fn validate_restore_item_paths<'a>(
-    entry_id: &str,
-    item_paths: impl IntoIterator<Item = &'a str>,
-) -> Result<(), RestoreError> {
-    let mut paths = BTreeMap::<String, PathSpelling<'a>>::new();
-    let collision = |first: &str, second: &str| RestoreError::ItemPathCollision {
-        entry_id: entry_id.to_owned(),
-        first: first.to_owned(),
-        second: second.to_owned(),
-    };
-    for item_path in item_paths {
+/// The item paths of one entry that can all be restored side by side, also on a
+/// computer that ignores case.
+pub(crate) struct RestorableItemPaths<'a> {
+    entry_id: &'a str,
+    paths: BTreeMap<String, PathSpelling<'a>>,
+}
+
+impl<'a> RestorableItemPaths<'a> {
+    pub(crate) fn new(entry_id: &'a str) -> Self {
+        Self {
+            entry_id,
+            paths: BTreeMap::new(),
+        }
+    }
+
+    /// Add `item_path`, or say which earlier path it collides with. A refused
+    /// path leaves no trace, so the caller can go on without it.
+    pub(crate) fn add(&mut self, item_path: &'a str) -> Result<(), RestoreError> {
+        let collision = |first: &str, second: &str| RestoreError::ItemPathCollision {
+            entry_id: self.entry_id.to_owned(),
+            first: first.to_owned(),
+            second: second.to_owned(),
+        };
         if !path_ok(item_path) {
             return Err(RestoreError::HostilePath(item_path.to_owned()));
         }
         let key = crate::path_identity::filesystem_path_comparison_key(item_path);
-        if let Some(first) = paths.get(&key) {
+        if let Some(first) = self.paths.get(&key) {
             return Err(collision(first.child.unwrap_or(first.original), item_path));
         }
 
@@ -32,11 +44,12 @@ pub fn validate_restore_item_paths<'a>(
         // leaves: distinct files can otherwise merge differently spelled parents.
         let mut prefix = item_path;
         let mut folded = key.as_str();
+        let mut parents = Vec::new();
         while let Some((parent, _)) = prefix.rsplit_once('/') {
             let (parent_key, _) = folded
                 .rsplit_once('/')
                 .expect("folding preserves separators");
-            if let Some(first) = paths.get(parent_key) {
+            if let Some(first) = self.paths.get(parent_key) {
                 if first.child.is_none() {
                     return Err(collision(first.original, item_path));
                 }
@@ -46,25 +59,36 @@ pub fn validate_restore_item_paths<'a>(
                 // This spelling already introduced all of its ancestors.
                 break;
             }
-            paths.insert(
+            parents.push((
                 parent_key.to_owned(),
                 PathSpelling {
                     original: parent,
                     child: Some(item_path),
                 },
-            );
+            ));
             prefix = parent;
             folded = parent_key;
         }
-        paths.insert(
+        self.paths.extend(parents);
+        self.paths.insert(
             key,
             PathSpelling {
                 original: item_path,
                 child: None,
             },
         );
+        Ok(())
     }
-    Ok(())
+}
+
+pub fn validate_restore_item_paths<'a>(
+    entry_id: &'a str,
+    item_paths: impl IntoIterator<Item = &'a str>,
+) -> Result<(), RestoreError> {
+    let mut paths = RestorableItemPaths::new(entry_id);
+    item_paths
+        .into_iter()
+        .try_for_each(|item_path| paths.add(item_path))
 }
 use crate::commit::{Entry, ItemKind};
 use std::{

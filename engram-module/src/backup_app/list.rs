@@ -43,7 +43,7 @@ impl Blocker {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct Generation {
     #[serde(deserialize_with = "hex_id")]
     pub(super) device: [u8; 16],
@@ -84,6 +84,8 @@ impl Generation {
             "computer": crate::hex16(&self.device),
             "thisComputer": is_own,
             "generation": self.rank,
+            // The number alone can mean another backup later.
+            "manifestId": crate::hex16(&self.manifest_id),
             "capturedAt": self.captured_at,
             "state": match self.state {
                 GenerationState::Retained => "kept",
@@ -339,9 +341,9 @@ mod tests {
     fn the_list_names_a_proxy_that_kept_it_from_the_cloud() {
         let read = |text: String| {
             let failure = GenerationPage::read_with(None, |_| Err(cloud::CloudError::Http(text)));
-            crate::https::name_proxy_fault(failure.err().unwrap()).0
+            crate::https::name_local_fault(failure.err().unwrap()).0
         };
-        let fault = crate::https::ProxyFault::Refused;
+        let fault = crate::https::LocalFault::Refused;
         assert_eq!(read(fault.mark("no tunnel")), fault.code());
         assert_eq!(read("reset".into()), "cloud_read_error");
     }
@@ -364,6 +366,7 @@ mod tests {
             .reply([0; 16], None)
             .unwrap();
             assert_eq!(row["state"], display_state, "{state}: {blocked}");
+            assert_eq!(row["manifestId"], "22".repeat(16));
             assert_eq!(row["deletable"], deletable, "{state}: {blocked}");
             assert_eq!(
                 row.get("deletableReason"),

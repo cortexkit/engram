@@ -315,14 +315,18 @@ impl Computer {
             json!({"device": hex(&device), "generation": generation, "targetRoot": target, "confirm": true}),
         )
         .await;
-        // The notes are the only file in a backup here. A single project file
-        // is restored under the name of its entry.
-        let files: Vec<_> = std::fs::read_dir(&target)
+        // The notes and the list that selected them are restored separately.
+        let mut files: Vec<_> = std::fs::read_dir(&target)
             .unwrap()
-            .map(|entry| entry.unwrap().path())
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
             .collect();
-        assert_eq!(files.len(), 1, "{files:?}");
-        std::fs::read_to_string(&files[0]).unwrap()
+        assert_eq!(files.len(), 2, "{files:?}");
+        let list = files
+            .iter()
+            .position(|file| file == "notes.txt\n")
+            .expect("restored project list");
+        files.swap_remove(list);
+        files.pop().unwrap()
     }
 }
 
@@ -747,7 +751,7 @@ fn a_computer_that_lost_its_keys_gets_back_with_the_button_on_the_real_local_wor
         assert_eq!(b.restored_notes(old, 2).await, "Laptop, second");
 
         // Another computer could still use the old entry, after a copied disk. So
-        // it stays until nobody has backed up under it for a week.
+        // it stays until this computer has found it unused on 30 days.
         let mut noted = b
             .keystore_until(|keystore| keystore["replaced_entry_quiet"].is_object())
             .await;
@@ -755,8 +759,11 @@ fn a_computer_that_lost_its_keys_gets_back_with_the_button_on_the_real_local_wor
         assert_eq!(quiet["newest"][0], 2, "{quiet}");
         a.write_and_back_up("Desk, meanwhile").await;
         assert!(a.listed().contains(&json!(old)), "too early");
-        let week = 7 * 24 * 60 * 60 * 1_000;
-        quiet["since_ms"] = json!(quiet["since_ms"].as_u64().unwrap() - week);
+        // Today's look is the thirtieth, by the cloud's clock.
+        let day = 24 * 60 * 60 * 1_000;
+        let first = quiet["since_ms"].as_u64().unwrap();
+        quiet["since_ms"] = json!(first - 30 * day);
+        quiet["days"] = json!([29, first / day - 1]);
         let path = b
             .daemon
             .temp_dir

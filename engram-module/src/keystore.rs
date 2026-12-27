@@ -57,8 +57,9 @@ use state_file::FileShape;
 #[cfg(test)]
 use state_file::LegacyFile;
 pub(crate) use state_file::{
-    PersistedState, RecoveryMoveGate, RecoveryMoveState, RecoveryRenewalJournal,
-    RecoveryRenewalState, UnknownFields, VerifiedRecoveryCopy,
+    CompletedRecoveryCheck, PersistedState, RecoveryMoveGate, RecoveryMoveState,
+    RecoveryRenewalJournal, RecoveryRenewalState, UnknownFields, UploadLapses,
+    VerifiedRecoveryCopy,
 };
 use vault::{KeysVault, VaultError, VaultSession};
 
@@ -419,6 +420,11 @@ pub enum KeystoreError {
     /// that is not a keys item. Both copies are kept and nothing is stripped;
     /// a person has to decide which is right. The text names what differs.
     VaultConflict(String),
+    /// The vault holds backup keys of an earlier setup, or its list of them, in a
+    /// form that this version can't read. A new setup would have to delete them,
+    /// so it can't be installed. A newer version may be able to read them.
+    #[allow(dead_code)]
+    KeysUnreadable(String),
     /// The state file says enrolled and the vault answered `list` without a
     /// `keys` item. Not retryable: `engram.recover` with the recovery code is
     /// the only way to restore the keys.
@@ -444,12 +450,16 @@ impl From<VaultError> for KeystoreError {
     }
 }
 
+/// Why no new setup can begin on this computer: see
+/// `KeystoreError::KeysUnreadable`.
+pub(crate) const OLD_KEYS_UNREADABLE: &str = "old_keys_unreadable";
+
 /// The error code and detail a key failure is reported with, or `None` for a
 /// failure of the state file itself. These codes pass through to callers
 /// unchanged so that each one can say what to do: wait for the vault
 /// (`keys_unavailable`), have a person compare the copies
-/// (`keystore_vault_conflict`), recover with the recovery code
-/// (`keys_missing`), or retry the ceremony deliberately
+/// (`keystore_vault_conflict`), update this program (`old_keys_unreadable`),
+/// recover with the recovery code (`keys_missing`), or retry the ceremony deliberately
 /// (`module_secret_version_conflict`).
 pub(crate) fn vault_failure(error: &KeystoreError) -> Option<(String, String)> {
     let (code, detail) = match error {
@@ -460,6 +470,13 @@ pub(crate) fn vault_failure(error: &KeystoreError) -> Option<(String, String)> {
         KeystoreError::VaultConflict(detail) => (
             "keystore_vault_conflict",
             format!("the vault's backup keys disagree with the keystore: {detail}"),
+        ),
+        KeystoreError::KeysUnreadable(_) => (
+            OLD_KEYS_UNREADABLE,
+            "The Credential Vault holds backup keys from an earlier setup that this version can't \
+             read. Update CortexKit and try again. If that doesn't help, report it with \
+             `ck doctor --issue`."
+                .to_string(),
         ),
         KeystoreError::KeysMissing => (
             "keys_missing",
@@ -883,11 +900,18 @@ impl KeystoreFile {
     ///
     /// The mutation guard is held from the existence check to the file
     /// commit, so a concurrent installer in this process finds the winner's
-    /// file and never touches its keys. A `keys` item with no state file is an
-    /// orphan, left by an enrollment that crashed before its file was
-    /// committed; it is deleted at the version `list` reports. The fresh
-    /// `keys` is put only after a `list` on the same session shows none, and is read back and
-    /// compared before the file makes the enrollment real.
+    /// file and never touches its keys.
+    ///
+    /// A `keys` item with no state file can be left by an enrollment that
+    /// crashed before its file was committed, but it can also belong to a setup
+    /// whose data folder was lost. Archive files may need those keys, and this
+    /// can be their only copy, so they go into the earlier keys before the item
+    /// is deleted. If they can't be read or kept, nothing is deleted and nothing
+    /// is enrolled. `check_can_keep_keys` finds that out before anything begins.
+    ///
+    /// The fresh `keys` is put only after a `list` on the same session shows
+    /// none, and is read back and compared before the file makes the enrollment
+    /// real.
     pub(crate) fn install(&self, ks: &Keystore) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
         self.require_no_erasure()?;
@@ -904,8 +928,9 @@ impl KeystoreFile {
         let keys = ks.keys();
         let encoded = keys.encode();
         let mut session = self.custody.vault.open()?;
-        if let Some(orphan) = listed_keys(session.as_mut())? {
-            session.delete(KEYS_ITEM_NAME, Some(orphan))?;
+        if listed_keys(session.as_mut())?.is_some() {
+            let kept = earlier_keys::keep_stored(session.as_mut())?;
+            session.delete(KEYS_ITEM_NAME, Some(kept))?;
             if listed_keys(session.as_mut())?.is_some() {
                 return Err(KeystoreError::KeysUnavailable(
                     "the vault still lists the keys item it just deleted".into(),
@@ -1789,6 +1814,50 @@ impl KeystoreFile {
         })
     }
 
+    pub(crate) fn record_completed_recovery_check(
+        &self,
+        account: [u8; 16],
+        device: [u8; 16],
+        keyset: [u8; 16],
+        check: CompletedRecoveryCheck,
+    ) -> Result<(), KeystoreError> {
+        self.update_state(|state| {
+            if (state.account_id, state.device_pseudonym, state.keyset_id)
+                != (account, device, keyset)
+                || state.cloud_purged
+            {
+                return Err(KeystoreError::Conflict(
+                    "the enrollment changed during the recovery key check",
+                ));
+            }
+            state.unknown.record_completed_recovery_check(check);
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn update_upload_lapses(
+        &self,
+        ks: &Keystore,
+        change: impl FnOnce(UploadLapses) -> UploadLapses,
+    ) -> Result<UploadLapses, KeystoreError> {
+        let mut lapses = UploadLapses::default();
+        self.update_state(|state| {
+            if (state.account_id, state.device_pseudonym) != (ks.account_id, ks.device_pseudonym)
+                || state.cloud_purged
+            {
+                return Err(KeystoreError::Conflict(
+                    "the backup enrollment changed during the upload",
+                ));
+            }
+            let before = state.unknown.upload_lapses();
+            lapses = change(before);
+            if before != lapses {
+                state.unknown.record_upload_lapses(lapses);
+            }
+            Ok(before != lapses)
+        })?;
+        Ok(lapses)
+    }
     /// Change this enrollment's recovery move record. A keystore enrolled in
     /// another account is refused rather than changed.
     pub(crate) fn update_recovery_move(

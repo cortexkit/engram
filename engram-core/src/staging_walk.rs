@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::{
     refuse_symlink_root, CaptureMechanism, CapturePlan, CaptureRoots, EntryRoot, PageDbClosureNeed,
@@ -13,7 +13,7 @@ mod source;
 use source::{exceeds_plain_file_limit, in_use, refused_open, Kind};
 pub(super) use source::{read_open_file, FiletreeSource, SealRead};
 
-type PrunedPaths = BTreeSet<Vec<OsString>>;
+pub(super) type PrunedPaths = BTreeSet<Vec<OsString>>;
 
 fn folded_components(path: &Path) -> Vec<OsString> {
     path.components()
@@ -27,7 +27,210 @@ fn folded_components(path: &Path) -> Vec<OsString> {
         .collect()
 }
 
-fn is_pruned(path: &Path, prunes: &PrunedPaths) -> bool {
+/// How a report names a module's settings folder that wasn't read, because nobody
+/// knows what the module keeps on this computer.
+pub(super) const LIST_REJECTED: &str = "the list of its module was rejected";
+
+pub(super) const SETTINGS_ENTRY: &str = "engram/settings";
+/// The settings of all modules, inside the configuration folder.
+const SETTINGS_FOLDER: &str = "cortexkit";
+
+/// Paths in the settings folder that modules keep out of backups. Engram backs up
+/// that folder for all modules, so a module's own list isn't at hand there. The
+/// paths are relative to the configuration folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsExclusions {
+    paths: Vec<PathBuf>,
+    /// The folders of modules whose list was rejected. Nobody knows then what in
+    /// them has to stay on this computer, so they aren't read. What an earlier
+    /// backup holds of them may stay.
+    unread: Vec<PathBuf>,
+}
+
+impl SettingsExclusions {
+    /// What the list of one module keeps out. That can only be in its own folder,
+    /// `cortexkit/<module id>`, so that no module leaves the settings of another one
+    /// without a backup. A module's data folder has the same name, and its list
+    /// counts only if it names that folder.
+    pub fn declared_by(plan: &CapturePlan) -> Self {
+        let own = folded_components(&Path::new(SETTINGS_FOLDER).join(&plan.module_id));
+        Self {
+            paths: settings_paths(plan)
+                .filter(|(_, path)| folded_components(path).starts_with(&own))
+                .map(|(_, path)| path.to_path_buf())
+                .collect(),
+            unread: Vec::new(),
+        }
+    }
+
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    /// The folders of modules whose list was rejected.
+    pub fn unread(&self) -> &[PathBuf] {
+        &self.unread
+    }
+
+    /// Take them out of an earlier copy of the entry `entry_id`, which can be older
+    /// than the module's wish.
+    pub fn remove_from(&self, entry_id: &str, items: &mut Vec<super::StagedItem>) {
+        if entry_id != SETTINGS_ENTRY || self.paths.is_empty() {
+            return;
+        }
+        let excluded: Vec<_> = self
+            .paths
+            .iter()
+            .map(|path| folded_components(path))
+            .collect();
+        items.retain(|item| {
+            let path = folded_components(&Path::new(SETTINGS_FOLDER).join(&item.path));
+            !excluded.iter().any(|excluded| path.starts_with(excluded))
+        });
+    }
+}
+
+/// Ends the report of a module's settings folder that the backup doesn't have at
+/// all, not even in an earlier copy.
+const NO_COPY: &str = "; no backup has a copy of it";
+
+/// Why the settings folder of a module isn't in any backup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsMissing {
+    /// Its list was rejected, so nobody knows what it keeps on this computer.
+    ListRejected,
+    /// Its list keeps the whole folder on this computer.
+    KeptHere,
+}
+
+/// The name of a settings folder that `report` says wasn't walked, if that is all
+/// a module has there and not only a part of it.
+fn module_folder(report: &str) -> Option<&str> {
+    let (path, _) = report.strip_prefix("path '")?.rsplit_once("' ")?;
+    let path = Path::new(path);
+    let inside = path.parent()?.file_name()? == SETTINGS_FOLDER;
+    path.file_name()?.to_str().filter(|_| inside)
+}
+
+/// The module whose settings folder no backup has, from the report of a skip of
+/// `entry_id`. `None` for every other report, also of one that an earlier version
+/// wrote.
+pub fn settings_without_a_copy<'a>(
+    entry_id: &str,
+    report: &'a str,
+) -> Option<(&'a str, SettingsMissing)> {
+    if entry_id != SETTINGS_ENTRY {
+        return None;
+    }
+    let module = module_folder(report.strip_suffix(NO_COPY)?)?;
+    let why = if report.contains(LIST_REJECTED) {
+        SettingsMissing::ListRejected
+    } else {
+        SettingsMissing::KeptHere
+    };
+    Some((module, why))
+}
+
+impl super::Journal {
+    /// Say in the reports which modules' settings folders no backup has. This
+    /// comes after earlier copies were filled in. Without `knows_earlier`, that
+    /// one couldn't be read, so nothing is said about a folder that it may have.
+    pub fn report_settings_without_a_copy(&mut self, knows_earlier: bool) {
+        let Some(reports) = self.skip_reports.get_mut(SETTINGS_ENTRY) else {
+            return;
+        };
+        let items = self.entries.get(SETTINGS_ENTRY);
+        for (cause, report) in reports {
+            if *cause != super::CaptureSkipCause::NonPortablePathPruned
+                || report.ends_with(NO_COPY)
+                || (!knows_earlier && report.contains(LIST_REJECTED))
+            {
+                continue;
+            }
+            let Some(module) = module_folder(report) else {
+                continue;
+            };
+            let copied = items.into_iter().flatten().any(|item| {
+                item.path
+                    .strip_prefix(module)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            });
+            if !copied {
+                report.push_str(NO_COPY);
+            }
+        }
+    }
+}
+
+/// Whether `path` is inside the settings folder. The folder itself doesn't count:
+/// left out, it would leave a backup without any settings.
+fn is_below_settings_folder(path: &Path) -> bool {
+    let folded = folded_components(path);
+    let folder = folded_components(Path::new(SETTINGS_FOLDER));
+    folded.len() > folder.len()
+        && folded.starts_with(&folder)
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+/// Every path in the settings folder that `plan` declares as not portable, with the
+/// id of its entry.
+fn settings_paths(plan: &CapturePlan) -> impl Iterator<Item = (&str, &Path)> {
+    let folder = folded_components(Path::new(SETTINGS_FOLDER));
+    plan.excluded_filetrees
+        .iter()
+        .filter(move |entry| {
+            entry.root == EntryRoot::ConfigHome
+                && folded_components(&entry.rel_path).starts_with(&folder)
+        })
+        .map(|entry| (entry.entry_id.as_str(), entry.rel_path.as_path()))
+}
+
+/// Declarations about the settings folder that don't count, because their path is
+/// outside the module's own folder there.
+pub(crate) fn foreign_settings_paths(plan: &CapturePlan) -> Vec<(&str, &Path)> {
+    let own = SettingsExclusions::declared_by(plan);
+    settings_paths(plan)
+        .filter(|(_, path)| !own.paths.iter().any(|own| own == path))
+        .collect()
+}
+
+/// Let the plan that backs up the settings folder leave out what the lists of all
+/// `plans` keep out of it, and the folders of the modules in `rejected`, whose lists
+/// can't be used. A file such as `cortexkit/<module id>.jsonc` is read as always,
+/// because no list can keep it out. Returns all of that, for the earlier copies of
+/// the entry.
+pub fn share_settings_exclusions<'a, 'b>(
+    plans: impl IntoIterator<Item = &'a mut CapturePlan>,
+    rejected: impl IntoIterator<Item = &'b str>,
+) -> SettingsExclusions {
+    let plans: Vec<_> = plans.into_iter().collect();
+    let all = SettingsExclusions {
+        paths: plans
+            .iter()
+            .flat_map(|plan| SettingsExclusions::declared_by(plan).paths)
+            .filter(|path| is_below_settings_folder(path))
+            .collect(),
+        unread: rejected
+            .into_iter()
+            .map(|module_id| Path::new(SETTINGS_FOLDER).join(module_id))
+            .filter(|path| is_below_settings_folder(path))
+            .collect(),
+    };
+    for plan in plans {
+        if plan
+            .include
+            .iter()
+            .any(|entry| is_engram_settings(plan, entry))
+        {
+            plan.settings_exclusions = all.clone();
+        }
+    }
+    all
+}
+
+pub(super) fn is_pruned(path: &Path, prunes: &PrunedPaths) -> bool {
     !prunes.is_empty() && prunes.contains(&folded_components(path))
 }
 
@@ -55,11 +258,31 @@ impl CaptureRoots<'_> {
         let root = folded_components(root);
         plan.excluded_filetrees
             .iter()
-            .filter_map(|entry| {
-                let path = self.resolve(entry.root).ok()?.join(&entry.rel_path);
-                let path = folded_components(&path);
+            .map(|entry| (entry.root, entry.rel_path.as_path()))
+            .chain(
+                plan.settings_exclusions
+                    .paths
+                    .iter()
+                    .chain(&plan.settings_exclusions.unread)
+                    .map(|path| (EntryRoot::ConfigHome, path.as_path())),
+            )
+            .filter_map(|(base, path)| {
+                let path = folded_components(&self.resolve(base).ok()?.join(path));
                 path.starts_with(&root).then_some(path)
             })
+            .collect()
+    }
+
+    /// The part of [`filetree_prunes`](Self::filetree_prunes) that is left out only
+    /// because the list of its module was rejected.
+    pub(super) fn unread_settings(self, plan: &CapturePlan) -> PrunedPaths {
+        let Ok(base) = self.resolve(EntryRoot::ConfigHome) else {
+            return PrunedPaths::new();
+        };
+        plan.settings_exclusions
+            .unread
+            .iter()
+            .map(|path| folded_components(&base.join(path)))
             .collect()
     }
 
@@ -79,8 +302,9 @@ impl CaptureRoots<'_> {
         let expected = crate::repo_backup::root_is_file(&entry.entry_id);
         let source =
             FiletreeSource::open(base).map_err(|error| StageError::Io(error).at_source(base))?;
-        let source = source
-            .skipping_unreadable(is_settings || matches!(entry.root, EntryRoot::Workspace(_)));
+        let source = source.skipping_unreadable(
+            is_settings || entry.filled_by_people || matches!(entry.root, EntryRoot::Workspace(_)),
+        );
         let walked = walk_files_pruning(&source, &root, false, &prunes, expected)
             .map_err(|error| error.at_source(&root))?;
         for file in walked.regular {
@@ -142,12 +366,13 @@ impl CaptureRoots<'_> {
             .fold(0, u64::saturating_add)
     }
 
-    /// The bytes of everything `plan` includes: at most what a first backup
-    /// writes to staging. A source that can't be sized counts as nothing,
-    /// because capture can't read it either.
+    /// The bytes of the sources that must fit before a first backup starts.
+    /// Folders that people fill take the disk space left after other entries.
+    /// A source that can't be sized counts as nothing.
     pub fn source_bytes(self, plan: &CapturePlan) -> u64 {
         plan.include
             .iter()
+            .filter(|entry| !entry.filled_by_people)
             .map(|entry| match entry.mechanism {
                 CaptureMechanism::Filetree => {
                     let mut bytes = 0u64;
@@ -200,10 +425,10 @@ pub(super) fn check_workspace_root_kind(
 
 pub(super) fn is_engram_settings(plan: &CapturePlan, entry: &crate::catalog::PlannedEntry) -> bool {
     plan.module_id == "engram"
-        && entry.entry_id == "engram/settings"
+        && entry.entry_id == SETTINGS_ENTRY
         && entry.root == EntryRoot::ConfigHome
         && entry.mechanism == CaptureMechanism::Filetree
-        && entry.rel_path == Path::new("cortexkit")
+        && entry.rel_path == Path::new(SETTINGS_FOLDER)
 }
 
 pub(super) fn filetree_source_root(base: &Path, rel_path: &Path) -> Result<PathBuf, StageError> {
@@ -275,13 +500,25 @@ pub(super) fn bounded_path_report(
     basename: Option<&str>,
     paths: &[PathBuf],
 ) -> String {
+    bounded_name_report(
+        prefix,
+        paths.iter().map(|path| {
+            filetree_item_path(root, path, basename).unwrap_or_else(|| format!("{path:?}"))
+        }),
+    )
+}
+
+pub(super) fn bounded_name_report(
+    prefix: &str,
+    names: impl ExactSizeIterator<Item = String>,
+) -> String {
+    let count = names.len();
     const LIMIT: usize = 16 * 1024;
     // Reserve room for the omission count even when the path list is full.
     const COUNT_SPACE: usize = 64;
     let mut reason = String::from(prefix);
     let mut listed = 0;
-    for path in paths {
-        let name = filetree_item_path(root, path, basename).unwrap_or_else(|| format!("{path:?}"));
+    for name in names {
         if reason.len() + name.len() + 4 + COUNT_SPACE > LIMIT {
             break;
         }
@@ -293,12 +530,12 @@ pub(super) fn bounded_path_report(
         reason.push('\'');
         listed += 1;
     }
-    if listed < paths.len() {
+    if listed < count {
         use std::fmt::Write as _;
         if listed != 0 {
             reason.push_str("; ");
         }
-        let _ = write!(reason, "{} additional paths omitted", paths.len() - listed);
+        let _ = write!(reason, "{} additional paths omitted", count - listed);
     }
     reason
 }

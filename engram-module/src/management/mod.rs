@@ -478,6 +478,26 @@ impl Drop for InFlightOp<'_> {
     }
 }
 
+/// Refuse a request because the table that says who sent it can't be read. A
+/// panic while it was locked leaves it like that until the next start.
+pub(crate) async fn refuse_unknown_caller(
+    writer: &mpsc::Sender<Frame>,
+    header: &subc_protocol::EnvelopeHeader,
+) -> Result<(), ModuleError> {
+    send_route_error(
+        writer,
+        header.ver,
+        header.channel,
+        header.epoch,
+        header.corr,
+        "internal_error",
+        "Engram can't tell which program sent this, because of an earlier internal failure. \
+         Nothing was done. Restart CortexKit and try again.",
+    )
+    .await
+}
+
+#[cfg(test)]
 pub(crate) async fn handle_management_request(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -521,6 +541,19 @@ pub(crate) async fn handle_management_request_from(
         return send_route_error_body(writer, ver, channel, epoch, corr, error).await;
     }
 
+    // A request keeps the caller that it came from if a route close removes the
+    // binding before the spawned handler starts.
+    let binding = match admitted_binding {
+        Some(binding) => Some(binding),
+        None => {
+            let routes = state.management_routes.lock();
+            let found = routes.map(|routes| routes.get(&channel).cloned());
+            let Ok(found) = found.map_err(drop) else {
+                return refuse_unknown_caller(writer, &frame.header).await;
+            };
+            found
+        }
+    };
     let archive_ticket = request.method == archive::tickets::TICKET_OP;
     if request.method == session_door::OFFSETS_WATCH {
         return session_offsets_watch::start(frame, writer, state, request.params).await;
@@ -530,14 +563,9 @@ pub(crate) async fn handle_management_request_from(
         request.method.as_str(),
         backup_join::REQUEST | backup_join::STATUS
     ) {
-        let computer = {
-            let routes = state.management_routes.lock().unwrap();
-            admitted_binding
-                .as_ref()
-                .or_else(|| routes.get(&channel))
-                .filter(|binding| binding.epoch == epoch)
-                .and_then(|binding| binding.join_computer.clone())
-        };
+        let computer = binding
+            .filter(|binding| binding.epoch == epoch)
+            .and_then(|binding| binding.join_computer);
         let Some(computer) = computer else {
             return send_route_error(
                 writer,
@@ -556,15 +584,13 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => crate::backup_app::jobs::refuse(writer, &frame, error).await,
+            Err(error) => crate::backup_app::jobs::refuse(writer, &frame.header, error).await,
         };
     }
     let (forbidden, trusted_desktop, project_desktop, paired, peer, local_module) = {
-        let routes = state.management_routes.lock().unwrap();
-        // A paired request keeps its original restrictions if a route close
-        // removes the binding before the spawned handler starts.
-        let binding = admitted_binding.as_ref().or_else(|| routes.get(&channel));
-        let forbidden = binding.is_some_and(|binding| {
+        let binding = binding.as_ref();
+        // Without a binding nobody knows who calls, so it isn't the operator.
+        let forbidden = binding.is_none_or(|binding| {
             binding.epoch != epoch
                 || binding.scoped
                 || matches!(
@@ -705,10 +731,10 @@ pub(crate) async fn handle_management_request_from(
                 } else {
                     code
                 };
-                return jobs::refuse(writer, &frame, (code, reason).into()).await;
+                return jobs::refuse(writer, &frame.header, (code, reason).into()).await;
             }
             if backup_app_read || job || pause || method == backup_app::watch::WATCH {
-                return jobs::refuse(writer, &frame, (code, reason).into()).await;
+                return jobs::refuse(writer, &frame.header, (code, reason).into()).await;
             }
             return send_route_error(writer, ver, channel, epoch, corr, &code, &reason).await;
         }
@@ -718,7 +744,7 @@ pub(crate) async fn handle_management_request_from(
         let _in_flight = InFlightOp::track(state, corr, &request.method);
         return match project::handle(state, request.params).await {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error).await,
         };
     }
     if setup_op {
@@ -743,7 +769,7 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error).await,
         };
     }
     if method == BACKUP_OVERVIEW_OP {
@@ -766,7 +792,7 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error).await,
         };
     }
     if request.method == delete_restore_points::OPERATION {
@@ -775,7 +801,7 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error).await,
         };
     }
     if pause {
@@ -785,7 +811,7 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error).await,
         };
     }
     if request.method == jobs::WATCH {
@@ -795,7 +821,7 @@ pub(crate) async fn handle_management_request_from(
         let _in_flight = InFlightOp::track(state, corr, &request.method);
         return match jobs::handle(state, writer, &frame, &request.method, request.params).await {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error).await,
         };
     }
     if request.method == RECOVERY_MOVE_OP {
@@ -1135,6 +1161,7 @@ pub(crate) async fn run_management_op(
     let op = method.clone();
     let mut params = params;
     match tokio::task::spawn_blocking(move || {
+        approval.require_same_account(&state)?;
         secrets.lend(&mut params, |params| {
             if let Some(effect) = approval.recovery {
                 return state.recover_prepared(params, Some(effect));
@@ -1218,7 +1245,8 @@ pub(crate) fn dispatch_management_op(
         ENROLL_CHALLENGE_OP => state.enroll_challenge(params),
         ENROLL_APPROVE_OP => state.enroll_approve(params),
         ENROLL_COMPLETE_OP => state.enroll_complete(params),
-        REVOKE_OP => state.revoke(params),
+        // A removal takes the person's answer with it, so it never comes this way.
+        REVOKE_OP => state.revoke_prepared(params, None),
         RECOVERY_CONFIRM_OP => state.recovery_confirm(params),
         PURGE_OP => state.purge(params),
         BACKUP_WIPE_OP => backup_wipe::handle(state, params),

@@ -175,6 +175,18 @@ fn ck_engram_manifest_prints_registration_manifest_offline() {
     let manifest: subc_protocol::manifest::ModuleManifest =
         serde_json::from_str(stdout.trim_end()).expect("--manifest prints a ModuleManifest");
     let wire = serde_json::to_value(&manifest).expect("manifest serializes");
+    // The release script reads this member. It isn't part of the registration.
+    let mut printed: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
+    assert_eq!(
+        printed["provenance"]
+            .as_object_mut()
+            .unwrap()
+            .remove("release_store_format"),
+        Some(serde_json::json!(
+            engram_store::RELEASE_STORE_FORMAT.to_string()
+        ))
+    );
+    assert_eq!(printed, wire);
     assert_eq!(wire["module_id"], serde_json::json!("engram"));
     assert_eq!(
         wire["protocol_ver"],
@@ -222,6 +234,12 @@ fn module_examples_print_help_and_refuse_unknown() {
     assert!(!stdout.is_empty(), "fleet_op --help prints usage");
     let (code, _, _) = run(&bin, &["-h"]);
     assert_eq!(code, 0, "fleet_op -h exits 0");
+    let (code, stdout, _) = run(&bin, &["--bogus", "-h"]);
+    assert_eq!(
+        code, 0,
+        "fleet_op help takes precedence over unknown options"
+    );
+    assert!(!stdout.is_empty(), "fleet_op help prints usage");
     let (code, _, stderr) = run(&bin, &["--bogus"]);
     assert_eq!(code, 2, "fleet_op unknown option exits 2");
     assert!(

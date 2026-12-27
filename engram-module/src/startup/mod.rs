@@ -115,6 +115,11 @@ pub(crate) fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     }
     state.sweep_restore_retention(unix_now_secs()).log();
 
+    // Before the reclaim below, which deletes the staging folder of every backup
+    // that the database doesn't know. The one of the newest uploaded backup holds
+    // the copies that stand in for data that can't be read.
+    state.adopt_newest_backup();
+
     // Every capture holds the run guard this recovery holds, so a
     // generation-shaped directory without a ledger row cannot be an
     // in-flight capture.
@@ -205,7 +210,10 @@ pub(crate) fn repair_private_data(
     keystore: &mut keystore::KeystoreFile,
 ) {
     let data_dir = keystore.data_dir();
+    // Only the Windows repair acts on these folders. Elsewhere, reading the
+    // records of all past restores would only delay the start.
     let scratch_roots = store
+        .filter(|_| cfg!(windows))
         .map(|store| journal_scratch_roots(store, &data_dir))
         .unwrap_or_default();
     match private_data::repair_inventory(&data_dir, &scratch_roots) {
@@ -252,17 +260,15 @@ pub(crate) fn journal_scratch_roots(
     };
     let mut roots = std::collections::BTreeSet::new();
     for summary in summaries {
-        let Ok(rows) = RestoreRunRows::load(store, summary.restore_id) else {
+        let Ok(run) = RestoreRunLocations::load(store, summary.restore_id) else {
             continue;
         };
         let legacy = data_dir.join("restore").join(hex16(&summary.restore_id));
-        for row in rows.iter() {
-            if let Ok(root) = rows.work_dir(row, &legacy) {
-                if root != legacy {
-                    roots.insert(root);
-                }
-            }
-        }
+        roots.extend(
+            run.work_dirs(&legacy)
+                .flatten()
+                .filter(|root| *root != legacy),
+        );
     }
     roots.into_iter().collect()
 }

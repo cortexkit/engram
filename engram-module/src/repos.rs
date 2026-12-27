@@ -23,6 +23,7 @@ pub type RootReply = Result<Vec<PathBuf>, (Cause, String)>;
 // A dot names the bound folder itself, and cannot collide with a listed path:
 // the .engram parser rejects dot components.
 const WHOLE_FOLDER: &str = ".";
+const INCLUDE_LIST: &str = ".engram";
 const ROOT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -144,12 +145,13 @@ enum PlainFolders {
 
 #[derive(Clone)]
 enum RootProbeSuccess {
-    Listed(Vec<(String, PathBuf)>),
+    Listed {
+        entries: Vec<(String, PathBuf)>,
+        approved_list: Option<[u8; 32]>,
+    },
     /// `in_checkout`: a Git checkout, whose files are only backed up through
     /// a tracked list.
-    NoList {
-        in_checkout: bool,
-    },
+    NoList { in_checkout: bool },
 }
 
 #[derive(Clone)]
@@ -249,6 +251,10 @@ pub fn file_entry_id(root: &Path, relative: &str) -> String {
     entry_id(root, relative).replacen("/tree/", "/file/", 1)
 }
 
+pub(crate) fn is_implicit_list(kind: &str, relative: &str) -> bool {
+    kind == "file" && relative == INCLUDE_LIST
+}
+
 fn filetree_entry(entry_id: String, rel_path: PathBuf, root_index: usize) -> PlannedEntry {
     PlannedEntry {
         entry_id,
@@ -262,6 +268,7 @@ fn filetree_entry(entry_id: String, rel_path: PathBuf, root_index: usize) -> Pla
         validate_hook: None,
         exclude_tables: Vec::new(),
         capture: None,
+        filled_by_people: false,
     }
 }
 
@@ -310,6 +317,23 @@ fn require_real_git(
     ))
 }
 
+/// The only variables of this process that Git gets, each by its name. Without
+/// the home folder Git doesn't read the person's settings, so the folder they
+/// allowed with `safe.directory`, as Git itself advises, would stay refused.
+/// On Windows, Git looks for that folder in `HOMEDRIVE` and `HOMEPATH` before
+/// `USERPROFILE`, and a company can put it on another drive.
+/// Without `PATH` a Git outside the system's default folders isn't found.
+/// Nothing else is passed on, because this process can hold secrets in its
+/// environment.
+const GIT_ENVIRONMENT: [&str; 6] = [
+    "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "PATH",
+];
+
 fn git_check(
     root: &Path,
     args: &[&str],
@@ -319,6 +343,11 @@ fn git_check(
     run_bounded(
         Command::new(git_program(root))
             .env_clear()
+            .envs(
+                GIT_ENVIRONMENT
+                    .iter()
+                    .filter_map(|name| Some((name, std::env::var_os(name)?))),
+            )
             .arg("-C")
             .arg(root)
             .args(args),
@@ -437,7 +466,7 @@ pub(crate) fn path_metadata_inside(
 /// Whether the folder or one above it holds a `.git`, as every checkout does.
 /// Only then is there anything to ask Git, so a folder outside Git is backed up
 /// on a computer without Git too.
-fn in_checkout(root: &Path) -> bool {
+pub(crate) fn in_checkout(root: &Path) -> bool {
     root.ancestors()
         .any(|folder| fs::symlink_metadata(folder.join(".git")).is_ok())
 }
@@ -483,7 +512,7 @@ fn probe_root(root: &Path, probe: &RootProbe) -> RootProbeResult {
             }
         }
         let in_checkout = in_checkout(root);
-        let include = root.join(".engram");
+        let include = root.join(INCLUDE_LIST);
         probe.set_step("checking .engram");
         let Some(meta) = path_metadata(&include)? else {
             return Ok(RootProbeSuccess::NoList { in_checkout });
@@ -539,6 +568,7 @@ fn probe_root(root: &Path, probe: &RootProbe) -> RootProbeResult {
         probe.set_step("reading .engram");
         let text = fs::read_to_string(include)
             .map_err(|e| (Cause::WorkspaceUnreadable, format!("reading .engram: {e}")))?;
+        let approved_list = (!in_checkout).then(|| *blake3::hash(text.as_bytes()).as_bytes());
         let includes = engram_core::repo_backup::parse(&text).map_err(|e| {
             (
                 Cause::RepoInvalidInclude,
@@ -587,7 +617,13 @@ fn probe_root(root: &Path, probe: &RootProbe) -> RootProbeResult {
             entries.retain(|(_, rel_path)| !rel_path.starts_with(&include.path));
             entries.push((entry_id, relative.into()));
         }
-        Ok(RootProbeSuccess::Listed(entries))
+        if approved_list.is_some() {
+            entries.push((file_entry_id(root, INCLUDE_LIST), INCLUDE_LIST.into()));
+        }
+        Ok(RootProbeSuccess::Listed {
+            entries,
+            approved_list,
+        })
     })();
     RootProbeResult {
         outcome,
@@ -703,8 +739,10 @@ fn discover_with(result: RootReply, plain_folders: PlainFolders) -> Discovery {
         plan: CapturePlan {
             module_id: "engram".into(),
             include: Vec::new(),
+            approved_file_digests: Default::default(),
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
+            settings_exclusions: Default::default(),
         },
         skips: Vec::new(),
         unlisted_roots: Vec::new(),
@@ -738,7 +776,16 @@ fn discover_with(result: RootReply, plain_folders: PlainFolders) -> Discovery {
             discovery.unlisted_roots.push(root.clone());
         }
         match result.outcome {
-            Ok(RootProbeSuccess::Listed(entries)) => {
+            Ok(RootProbeSuccess::Listed {
+                entries,
+                approved_list,
+            }) => {
+                if let Some(digest) = approved_list {
+                    discovery
+                        .plan
+                        .approved_file_digests
+                        .insert(file_entry_id(&root, INCLUDE_LIST), digest);
+                }
                 discovery.plan.include.extend(
                     entries
                         .into_iter()
@@ -793,11 +840,12 @@ pub fn original_target(id: &str, roots: &[PathBuf]) -> Result<PathBuf, (String, 
     let relative = String::from_utf8(crate::hex_decode(parts[3]).ok_or_else(invalid)?)
         .map_err(|_| invalid())?;
     let whole_folder = parts[2] == "tree" && relative == WHOLE_FOLDER;
+    let implicit_list = is_implicit_list(parts[2], &relative);
     if whole_folder {
         if root.parent().is_none() {
             return Err(invalid());
         }
-    } else {
+    } else if !implicit_list {
         let parsed = engram_core::repo_backup::parse(&relative).map_err(|_| invalid())?;
         if parsed.len() != 1 || parsed[0].path != relative {
             return Err(invalid());
@@ -819,12 +867,32 @@ pub fn original_target(id: &str, roots: &[PathBuf]) -> Result<PathBuf, (String, 
             ),
         ));
     }
+    if implicit_list {
+        if !roots
+            .iter()
+            .any(|bound| bound.as_os_str() == root.as_os_str())
+        {
+            return Err(invalid());
+        }
+        if in_checkout(&root) {
+            return Err((
+                "repo_target_refused".into(),
+                "a plain folder's .engram list cannot be restored into a Git checkout".into(),
+            ));
+        }
+    }
     let target = if whole_folder {
         root
     } else {
         root.join(relative)
     };
-    path_metadata(&target).map_err(|(_, e)| ("repo_target_refused".into(), e))?;
+    let metadata = path_metadata(&target).map_err(|(_, e)| ("repo_target_refused".into(), e))?;
+    if implicit_list && metadata.is_some_and(|meta| !meta.is_file()) {
+        return Err((
+            "repo_target_refused".into(),
+            ".engram must be a regular file".into(),
+        ));
+    }
     Ok(target)
 }
 
@@ -914,19 +982,16 @@ pub(crate) mod tests {
         block.changed.notify_all();
     }
 
-    #[cfg(unix)]
     pub(crate) struct FakeGitGuard {
         root: PathBuf,
     }
 
-    #[cfg(unix)]
     impl Drop for FakeGitGuard {
         fn drop(&mut self) {
             test_roots().lock().unwrap().remove(&self.root);
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn install_fake_git(
         root: &Path,
         program: PathBuf,
@@ -1361,12 +1426,16 @@ pub(crate) mod tests {
 
         let found = discover_for_project(Ok(vec![listed.clone(), whole.clone()]));
         assert!(found.skips.is_empty(), "{:?}", found.skips);
-        assert_eq!(found.plan.include.len(), 2);
+        assert_eq!(found.plan.include.len(), 3);
         assert_eq!(
             found.plan.include[0].entry_id,
             file_entry_id(&listed, "keep")
         );
-        assert_eq!(found.plan.include[1].entry_id, entry_id(&whole, "."));
+        assert_eq!(
+            found.plan.include[1].entry_id,
+            file_entry_id(&listed, ".engram")
+        );
+        assert_eq!(found.plan.include[2].entry_id, entry_id(&whole, "."));
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -1389,8 +1458,192 @@ pub(crate) mod tests {
             .iter()
             .map(|e| e.entry_id.clone())
             .collect();
-        assert_eq!(ids, vec![file_entry_id(&listed, "keep")]);
+        assert_eq!(
+            ids,
+            vec![
+                file_entry_id(&listed, "keep"),
+                file_entry_id(&listed, ".engram")
+            ]
+        );
         assert_eq!(found.unlisted_roots, vec![plain]);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn plain_project_list_capture_uses_the_approved_bytes() {
+        use engram_core::staging::{CaptureRoots, CaptureSkipCause, Staging};
+
+        let base = temp();
+        let root = base.join("plain");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("keep"), b"listed").unwrap();
+        fs::write(root.join("omit"), b"private").unwrap();
+        let list = root.join(".engram");
+        let id = file_entry_id(&root, ".engram");
+        let mut next = 0u128;
+        let large = format!(
+            "keep\n# {}\n",
+            "x".repeat(engram_core::filetree_pack::PACK_MEMBER_MAX as usize)
+        );
+        for (index, approved, changed) in [
+            (0, "keep\n", false),
+            (1, "keep\n", true),
+            (2, "", false),
+            (3, large.as_str(), false),
+            (4, large.as_str(), true),
+        ] {
+            fs::write(&list, approved).unwrap();
+            let discovery = if index == 2 {
+                discover_for_project(Ok(vec![root.clone()]))
+            } else {
+                discover(Ok(vec![root.clone()]))
+            };
+            assert!(discovery.skips.is_empty(), "{:?}", discovery.skips);
+            if changed {
+                fs::write(&list, approved.replacen("keep", "omit", 1)).unwrap();
+            }
+            let staging = Staging {
+                bmk: &[7; 32],
+                chunker_bmk_epoch0: &[7; 32],
+                account_id: [1; 16],
+                keyset_id: [2; 16],
+                key_epoch: 0,
+                dir: base.join(format!("stage-{index}")),
+            };
+            let journal = staging
+                .capture_filetrees_uncommitted(
+                    &discovery.plan,
+                    CaptureRoots::data(&base).with_workspaces(&discovery.roots),
+                    &mut || {
+                        next += 1;
+                        next.to_le_bytes()
+                    },
+                    None,
+                )
+                .unwrap();
+            assert!(!journal.entries.contains_key(&file_entry_id(&root, "omit")));
+            assert_eq!(
+                journal.entries.contains_key(&file_entry_id(&root, "keep")),
+                !approved.is_empty()
+            );
+            if changed {
+                assert!(!journal.entries.contains_key(&id));
+                assert_eq!(
+                    journal.skip_reports[&id][0].0,
+                    CaptureSkipCause::WorkspaceUnreadable
+                );
+                assert_eq!(
+                    fs::read_dir(&staging.dir).unwrap().count(),
+                    1,
+                    "only the listed file was staged"
+                );
+            } else {
+                assert!(
+                    journal.skip_reports.is_empty(),
+                    "{:?}",
+                    journal.skip_reports
+                );
+                let [item] = journal.entries[&id].as_slice() else {
+                    panic!("expected one list item")
+                };
+                assert_eq!(item.path, ".engram");
+                assert_eq!(item.digest, *blake3::hash(approved.as_bytes()).as_bytes());
+            }
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn implicit_project_list_original_target_requires_canonical_id_and_plain_bound_root() {
+        let base = temp();
+        let root = base.join("plain");
+        fs::create_dir(&root).unwrap();
+        let bound = std::slice::from_ref(&root);
+        let list = root.join(".engram");
+        let id = file_entry_id(&root, ".engram");
+        assert_eq!(original_target(&id, bound).unwrap(), list);
+        assert_eq!(
+            original_target(&id, &[]).unwrap_err().0,
+            "repo_root_not_bound"
+        );
+        assert_eq!(crate::decode_repo_entry_id(&id).unwrap().1, ".engram");
+        for forged in [
+            entry_id(&root, ".engram"),
+            file_entry_id(&root, ".ENGRAM"),
+            file_entry_id(&root, "./.engram"),
+            file_entry_id(&root, "x/../.engram"),
+            file_entry_id(&root.join("."), ".engram"),
+            id.replace("2e656e6772616d", "2E656E6772616D"),
+        ] {
+            assert_eq!(
+                original_target(&forged, bound).unwrap_err().0,
+                "repo_entry_invalid",
+                "{forged}"
+            );
+        }
+        // A nested file with the same basename is still an ordinary declared path.
+        assert_eq!(
+            original_target(&file_entry_id(&root, "sub/.engram"), bound).unwrap(),
+            root.join("sub/.engram")
+        );
+        fs::create_dir(&list).unwrap();
+        assert_eq!(
+            original_target(&id, bound).unwrap_err().0,
+            "repo_target_refused"
+        );
+        fs::remove_dir(&list).unwrap();
+        fs::create_dir(base.join(".git")).unwrap();
+        assert_eq!(
+            original_target(&id, bound).unwrap_err().0,
+            "repo_target_refused"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn plain_project_list_still_refuses_self_include_and_nonregular_sources() {
+        let base = temp();
+        let root = base.join("plain");
+        fs::create_dir(&root).unwrap();
+        let list = root.join(".engram");
+        for invalid in [".engram\n", ".ENGRAM/\n", "./.engram\n", "../private\n"] {
+            fs::write(&list, invalid).unwrap();
+            let discovery = discover_for_project(Ok(vec![root.clone()]));
+            assert!(discovery.plan.include.is_empty(), "{invalid}");
+            assert_eq!(discovery.skips[0].cause, Cause::RepoInvalidInclude);
+        }
+        fs::remove_file(&list).unwrap();
+        fs::create_dir(&list).unwrap();
+        let discovery = discover(Ok(vec![root.clone()]));
+        assert!(discovery.plan.include.is_empty());
+        assert_eq!(discovery.skips[0].cause, Cause::RepoInvalidInclude);
+        fs::remove_dir(&list).unwrap();
+        #[cfg(unix)]
+        {
+            fs::write(base.join("outside"), "# otherwise valid\n").unwrap();
+            std::os::unix::fs::symlink(base.join("outside"), &list).unwrap();
+            let discovery = discover(Ok(vec![root.clone()]));
+            assert!(discovery.plan.include.is_empty());
+            assert_eq!(discovery.skips[0].cause, Cause::WorkspaceSymlink);
+            assert_eq!(
+                original_target(
+                    &file_entry_id(&root, ".engram"),
+                    std::slice::from_ref(&root)
+                )
+                .unwrap_err()
+                .0,
+                "repo_target_refused"
+            );
+            fs::remove_file(&list).unwrap();
+        }
+        fs::write(&list, "missing\n").unwrap();
+        let discovery = discover(Ok(vec![root.clone()]));
+        assert_eq!(discovery.plan.include.len(), 1);
+        assert_eq!(
+            discovery.plan.include[0].entry_id,
+            file_entry_id(&root, ".engram")
+        );
+        assert_eq!(discovery.skips[0].cause, Cause::RepoPathMissing);
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -1445,6 +1698,82 @@ pub(crate) mod tests {
         fs::remove_dir_all(base).unwrap();
     }
 
+    /// Git needs the home folder for the person's own settings, for example a
+    /// folder they allowed, and `PATH` to be found. Every other variable stays
+    /// here, because one of them can be a secret.
+    #[cfg(unix)]
+    #[test]
+    fn git_gets_the_home_folder_and_path_and_nothing_else() {
+        let base = temp();
+        let root = base.join("checkout");
+        init_repo(&root, "docs/\n");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        let seen = base.join("environment");
+        let git = script(
+            &base.join("git"),
+            &format!("/usr/bin/env > '{}'; exit 1", seen.display()),
+        );
+        let guard = install_fake_git(&root, git, Duration::from_secs(10));
+        discover(Ok(vec![root.clone()]));
+        drop(guard);
+
+        let seen = fs::read_to_string(seen).unwrap();
+        let passed: std::collections::BTreeMap<_, _> = seen
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            // The shell that runs the stand-in for Git sets these itself.
+            .filter(|(name, _)| !["PWD", "OLDPWD", "SHLVL", "_"].contains(name))
+            .collect();
+        let expected = [
+            "HOME",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "PATH",
+        ];
+        for name in expected {
+            if let Some(value) = std::env::var_os(name) {
+                assert_eq!(
+                    passed.get(name).copied(),
+                    value.to_str(),
+                    "Git must get {name}"
+                );
+            }
+        }
+        // This test itself runs with more variables than these, so passing the
+        // whole environment on would show here.
+        let own = |name: &str| expected.contains(&name);
+        assert!(std::env::vars_os().any(|(name, _)| name.to_str().is_some_and(|name| !own(name))));
+        let others: Vec<_> = passed.keys().filter(|name| !own(name)).collect();
+        assert!(others.is_empty(), "Git also got {others:?}");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_gets_the_variables_that_windows_keeps_the_home_folder_in() {
+        let base = temp();
+        let root = base.join("checkout");
+        fs::create_dir_all(&root).unwrap();
+        // It prints all its variables.
+        let program = base.join("git.cmd");
+        fs::write(&program, "@set\r\n").unwrap();
+        let timeout = Duration::from_secs(30);
+        let guard = install_fake_git(&root, program, timeout);
+        let output = git_check(&root, &["version"], Instant::now() + timeout, timeout).unwrap();
+        drop(guard);
+
+        let printed = String::from_utf8_lossy(&output.stdout);
+        for name in ["HOMEDRIVE", "HOMEPATH", "USERPROFILE"] {
+            let got = printed
+                .lines()
+                .any(|line| line.split_once('=').is_some_and(|(key, _)| key == name));
+            assert_eq!(got, std::env::var_os(name).is_some(), "{name}");
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
     /// Neither needs Git: a folder outside a checkout, and a checkout that
     /// asks for no backup.
     #[cfg(unix)]
@@ -1465,10 +1794,14 @@ pub(crate) mod tests {
             .map(|root| install_fake_git(root, base.join("not-there"), Duration::from_secs(10)));
 
         let found = discover(Ok(vec![plain.clone(), no_list.clone(), listed.clone()]));
-        assert_eq!(found.plan.include.len(), 1);
+        assert_eq!(found.plan.include.len(), 2);
         assert_eq!(
             found.plan.include[0].entry_id,
             file_entry_id(&plain, "keep")
+        );
+        assert_eq!(
+            found.plan.include[1].entry_id,
+            file_entry_id(&plain, ".engram")
         );
         assert_eq!(found.unlisted_roots, [no_list]);
         assert_eq!(found.skips.len(), 1, "{:?}", found.skips);

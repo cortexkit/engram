@@ -18,11 +18,18 @@ pub(super) enum Local {
     File([u8; 32]),
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FILES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn fingerprint(file: File) -> io::Result<Local> {
     let meta = file.metadata()?;
     if !meta.is_file() || engram_core::native_paths::is_link(&meta) {
         return Ok(Local::Other);
     }
+    #[cfg(test)]
+    FILES_READ.set(FILES_READ.get() + 1);
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(file)?;
     Ok(Local::File(*hasher.finalize().as_bytes()))
@@ -35,6 +42,11 @@ pub(super) fn split(path: &str) -> (&Path, &str) {
 
 pub(super) fn read(dir: Option<&native::Directory>, name: &str) -> io::Result<Local> {
     dir.map_or(Ok(Local::Missing), |dir| dir.read(name))
+}
+
+/// Whether anything is called `name`, without reading it.
+pub(super) fn exists(dir: Option<&native::Directory>, name: &str) -> io::Result<bool> {
+    dir.map_or(Ok(false), |dir| dir.exists(name))
 }
 
 pub(super) struct Temp<'a> {

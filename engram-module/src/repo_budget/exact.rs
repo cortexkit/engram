@@ -17,7 +17,8 @@ impl PackedCaptureIndex {
 }
 
 type CaptureError = (String, String);
-type CarryCopies = BTreeMap<String, Vec<StagedItem>>;
+/// Items of an earlier backup by entry, and when their data was read.
+type CarryCopies = BTreeMap<String, (Vec<StagedItem>, Option<u64>)>;
 
 /// Fit the exact packed closure before sealing pieces, using only captured
 /// items. Optional older copies are tried after the fresh inventory fits.
@@ -33,6 +34,15 @@ pub(crate) fn fit_index(
     let mut index = build(journal)?;
     if index.closure_len() <= limit {
         return Ok(index);
+    }
+    if leave_out_largest(
+        journal,
+        &budget.filled_by_people,
+        limit,
+        staging_dir,
+        |journal| Ok(build(journal)?.closure_len()),
+    )? {
+        index = build(journal)?;
     }
 
     let mut evicted = BTreeSet::new();
@@ -72,10 +82,13 @@ pub(crate) fn fit_index(
             .collect::<Vec<_>>();
         let mut copies = load_carry(&ids);
         for id in carry_candidates {
-            let Some(items) = copies.remove(&id) else {
+            let Some((items, read_at)) = copies.remove(&id) else {
                 continue;
             };
             journal.entries.insert(id.clone(), items);
+            journal
+                .carried_read_at
+                .extend(read_at.map(|read_at| (id.clone(), read_at)));
             match build(journal) {
                 Ok(with_copy) if with_copy.closure_len() <= limit => {
                     index = with_copy;

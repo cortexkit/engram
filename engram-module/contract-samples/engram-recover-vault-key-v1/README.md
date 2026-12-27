@@ -35,7 +35,7 @@ Before acting, they ask for the computer's own confirmation (except restore
 previews). The displayed summaries are:
 
 - `recover backup account <accountId> using your vault's recovery key and enroll this computer with a fresh device key`
-- `restore "claustrum/store", "claustrum/trust" from backup <generation> of computer <first 8 characters of source-device> into "<targetRoot>"; no existing file is replaced`
+- `restore "store" of Credential Vault, "trust" of Credential Vault from backup <generation> of computer <first 8 characters of source-device> into "<targetRoot>"; no existing file is replaced`
 
 A long path loses its middle, so that the question stays within 200 characters.
 The computer appears by its name in quotation marks instead of the 8 characters

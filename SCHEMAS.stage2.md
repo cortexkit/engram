@@ -4,6 +4,11 @@ All requests are `{ "method": string, "params": object }` on the module
 management route. Responses are `{ "result": object }`; a rejected request
 is a typed route error. Hex strings are lowercase and fixed-width.
 
+A request on a connection that the daemon hasn't bound refuses with
+`caller_forbidden`. If Engram can't tell whose connection it is, because of an earlier
+internal failure, every request refuses with `internal_error` until Engram is
+restarted.
+
 ## Common reply limit
 
 All management and `session-door` replies are capped at
@@ -22,7 +27,8 @@ from the person at the machine through the daemon's operator confirmation.
 Arguments are validated before confirmation, and a refusal never enters the
 operation.
 `confirm:true` and confirmation phrases remain required where documented;
-they do not replace operator presence. Callers must allow **at least 300 s**
+they do not replace operator presence. `engram.revoke` doesn't need `confirm`
+(see [Removing a computer and recovery](#removing-a-computer-and-recovery)). Callers must allow **at least 300 s**
 for a gated call (the confirmation exchange alone may take 290 s).
 
 The daemon uses Touch ID on macOS, Windows Hello (or a secure-desktop
@@ -55,9 +61,9 @@ Gated methods: `engram.purge`, `engram.backup_wipe`, `engram.unenroll`, `engram.
 `engram.export_generation`, `engram.generation_retirement_backfill`,
 `restore.run` except `dryRun:true`, `session.force_take`,
 `session.park_repair`, `backup.pause`, `backup.resume`, `restore.start`,
-`export.start`, and `backup.delete_restore_points` on a real call with a
-nonempty plan to confirm. Read-only status, capture, verify, ordinary backups
-and coordinated session writes/handoff do not require presence.
+`export.start`, `archive.delete`, and `backup.delete_restore_points` on a real
+call with a nonempty plan to confirm. Read-only status, capture, verify, ordinary
+backups and coordinated session writes/handoff do not require presence.
 
 `engram.backup_wipe` accepts optional boolean `fresh` (default `false`), plus
 an optional `accountJwt`. The first call durably
@@ -65,17 +71,34 @@ records its signed wipe act before sending it. Without a local journal, a
 default call may start only the first clean start of an unready account. A
 ready account refuses with `backup_wipe_fresh_required`; a running wipe is
 joined without signing another act. The join intent is durable while the
-cloud wipe runs, and is bound to the verified act after completion.
+cloud wipe runs, and is bound to the verified act after completion. If the
+running wipe was a deletion for lack of credit, there is no such act, and the
+join intent is removed instead.
 Calls without `fresh` resume
 that same act, including local clearing and control-chain synchronization;
 after completion they return its recorded result without another cloud wipe.
+As long as this computer doesn't know that the cloud has taken the act in, such
+a call asks the person again before it does anything, because the other computers
+may have backed up since. The question says that the wipe takes the backups and
+conversation copies of all computers up to now. After a no (`operator_declined`)
+nothing has changed: the wipe is still recorded, and this computer's uploads go on
+waiting for it. Once the cloud has taken the act in, later calls ask nothing.
+If another record took the act's place in the account's history before it
+landed, a resume signs the same wipe for the new end of the history. If that history already has another wipe at or after this place,
+the resume joins it instead. A deletion for lack of credit since then counts as
+the recorded wipe, too: the resume sends no act, completes the record and keeps
+what was backed up after that deletion. Only `fresh:true` can wipe that. If a
+version that couldn't tell the order recorded the wipe, the resume refuses with
+`backup_wipe_fresh_required` instead and deletes nothing.
 One call waits up to ten minutes for the cloud wipe; a longer wipe finishes on
 a later call. When the resume finds this device already has a publication
 head on the wiped account, it records the wipe complete without clearing local
 backup state, which now describes that publication.
 `fresh:true` explicitly requests another destructive wipe and still requires
 operator confirmation. It refuses while any phase of the recorded wipe is
-incomplete. A ready cloud account alone never requests a fresh wipe. While a
+incomplete, unless that wipe was never accepted and either another record took
+its place in the history or the cloud has deleted the backups for lack of
+credit since. A ready cloud account alone never requests a fresh wipe. While a
 recorded wipe is incomplete, captures still stage, but publication and session
 uploads wait (`publish_backup_wipe_pending`, not a capture failure).
 
@@ -95,7 +118,9 @@ key when enrolling for cloud backup, seals a format-2 recovery copy, and returns
 no code. `localOnly:true` in development does not need an account token or
 cloud recovery copy. Older local-only enrollments keep working.
 
-A removed device cannot mint its own worker token. To erase that device's
+A removed device cannot mint its own worker token. `engram.purge` on it refuses
+with `device_not_enrolled` and records nothing, because the account and its
+backups go on without that device. To erase that device's
 local enrollment without purging the live account, call `engram.unenroll`
 with `confirmPhrase:"delete my local engram enrollment"`, a fresh
 `accountJwt`, and no `workerUrl`. Before
@@ -118,16 +143,25 @@ the account lives, it keeps those.
 | `operator_presence_unavailable` | Presence could not be established, the connection/deadline failed, the reply was malformed, or the daemon returned an unknown code. |
 | `operator_confirm_failed` | The daemon lacks `operator.confirm`, rejected the summary, or does not permit this module/caller route to request confirmation. |
 
+A yes counts only for the account that the question was about. If this computer
+left that account or joined another one while the question was open, the
+operation refuses with `account_changed`, and nothing was done.
+
+An operation asks nothing only if it is on Engram's list of those that don't have
+to. One that has neither a question nor a place on that list refuses with
+`internal_error`. Only the trusted desktop app may call `archive.delete`. The
+app's press-and-hold does not replace the daemon's operator confirmation.
+
 These errors include `detail.daemonCode` with the daemon's refusal code (or
 a local diagnostic such as `unsupported_control_frame` for an older daemon).
 If the daemon supplies a reason, it is reported separately as `detail.reason`.
 Every failure refuses the operation. Approval authorizes only that one
 in-flight operation: legacy recovery-code redisplays and idempotent sets ask again,
-and no approval is cached. One operation asks once: a call without `fresh`
-that resumes this device's recorded, unfinished `engram.backup_wipe`, and an
-`engram.purge` call that resumes this device's recorded purge, ask nothing,
-because the person already approved that exact recorded act and the resume
-sends no new one. A fresh operation asks again. A question holds at most
+and no approval is cached. A call without `fresh` that goes on with an
+`engram.backup_wipe` that the cloud has taken in, and an `engram.purge` call that
+resumes this device's recorded purge, ask nothing, because they send no
+new act. A wipe that may not have reached the cloud asks again, and so does a
+fresh operation. A question holds at most
 200 characters. A long folder path or name loses its middle, shown as `...`,
 and a long list of restored parts becomes a complete count. Anything else that
 is too long is refused with `invalid_request`, never cut off. Values from the
@@ -185,7 +219,7 @@ archive files of the old account still open here.
 | --- | --- |
 | `off` | Backup is off. While `setup` also has `checking: true`, Engram is still asking the account service whether the account has a backup already, so do not offer to turn one on. `checking` is left out once that is known, or when the service could not be asked. |
 | `needs_credit` | The account needs credit. |
-| `needs_account` | Sign in to CortexKit on the target computer. |
+| `needs_account` | Sign in to CortexKit on the target computer. This is also the state while that computer is still signed in with an account that was deleted: nothing but another sign-in helps then. |
 | `needs_recovery_key` | Create the target computer's Credential Vault recovery key. |
 | `waiting_for_person` | The vault is asking for confirmation. `confirmByMs` is when its question closes, in Unix milliseconds: two minutes after it was asked, or later if another question was open on this computer. |
 | `setting_up` | Checking the prerequisites, uploading, or resolving the outcome of an upload. |
@@ -196,13 +230,27 @@ archive files of the old account still open here.
 | `copied` | Another computer backs up under this one's entry in the account, after a copied disk or a restored copy, so this one stopped. Top level is `failing` with `cloud_equivocation_detected` or `publish_cloud_equivocation_detected`. `engram.backup_join` gives this computer an entry of its own. |
 | `failed` | Setup could not finish. |
 
+Beside `removed`, `keys_lost` and `copied`, `waitingBackups: {count, newestAtMs}`
+says that this many backups still wait on this computer for their upload, and when
+the newest of them was made (Unix milliseconds). Getting back in deletes them and
+makes a new backup, so a page can say beside its button: "A backup from 9:14 that
+wasn't uploaded yet is replaced by a new one." The member is left out if none waits.
+The uploaded backups stay.
+
 `requestKey` and `quotaBytes` identify the running or last attempt when known.
 `off` can carry `reason`: `declined`, `timed_out`, `nobody_can_confirm`,
 `cancelled` or `interrupted`. `failed` can carry `update_required`,
 `account_not_active`, `old_backup_cleanup`, `vault_unavailable`,
 `cloud_unavailable`, `cloud_proxy_unreachable`, `cloud_proxy_refused`,
-`cloud_proxy_sign_in` (see [Refusal and health codes](#refusal-and-health-codes))
-or `internal`. `old_backup_cleanup` means the account's
+`cloud_proxy_sign_in`, `clock_wrong`, `cloud_certificate_date` (see
+[Refusal and health codes](#refusal-and-health-codes)), `old_keys_unreadable` or
+`internal`. `old_keys_unreadable` means that this computer's Credential Vault
+holds backup keys of an earlier setup in a form that this version can't read.
+Archive files may need them, so they are never deleted, and the setup ends before
+a person confirms anything. A page can say: "The Credential Vault holds backup
+keys from an earlier setup that this version can't read. Update CortexKit and try
+again. If that doesn't help, report it with `ck doctor --issue`." A locked vault is
+`vault_unavailable`. `old_backup_cleanup` means the account's
 backup was deleted a short time ago and the cloud still removes it. Trying again
 after `cleanupUntilMs` (Unix milliseconds) usually works; `cleanupUntilMs` is
 missing if the cloud didn't name a time. No other computer is involved, so the page must
@@ -251,7 +299,8 @@ every five seconds. While it is `setting_up`, setup may carry the reason it is
 waiting: `computer_away` for the other computer, `vault_unavailable` for this
 computer's vault, for example because it is locked, `cloud_proxy_unreachable`,
 `cloud_proxy_refused` or `cloud_proxy_sign_in` for the proxy in this computer's
-network settings (as in `failed` when backup is turned on), or `asked_too_often`,
+network settings, `clock_wrong` or `cloud_certificate_date` for its clock (as in `failed` when backup is
+turned on), or `asked_too_often`,
 because the other computer takes only three requests per hour that nobody
 allows. The proxy can be in the way before the other computer is asked, if an old
 setup has to make room first, and after the approval. `asked_too_often` comes with `retryAtMs`, the time (Unix milliseconds) at which
@@ -259,7 +308,11 @@ this computer asks again. It asks nobody before that. Setup goes on by itself
 when the wait is over, and can be cancelled meanwhile. On success setup becomes
 `on`. Otherwise it returns to `needs_approval` with a reason: `declined`,
 `timed_out`, `cancelled`, `not_paired`, `interrupted`, `update_required`,
-`cloud_unavailable`, `vault_unavailable` or `internal`.
+`cloud_unavailable`, `vault_unavailable`, `old_keys_unreadable` (as in `failed`,
+and before the other computer is asked, except as said below) or `internal`.
+Once the request was sent, a failed read by itself does not return setup to
+`needs_approval`. Setup keeps checking for the other computer's answer while
+that answer can still be kept there.
 
 **A computer that fell out of the backup** joins in the same way, with a new
 device key. An attempt that ends without success returns to `removed` or
@@ -268,20 +321,27 @@ device key. An attempt that ends without success returns to `removed` or
 doesn't continue the one this computer knows, or still lists its old key, so
 this computer kept its old setup. A backup that was deleted and started again in the same
 account is no such case: a computer of the old one shows `removed` and joins the
-new one, and archive files from before still open on it. A person can try it with another computer of the
+new one, and archive files from before still open on it. For that the vault has
+to keep the old keys beside those of earlier setups. If it can't read these, the
+attempt ends with `old_keys_unreadable` after the other computer has answered, and
+the new entry stays in the list of computers until a person removes it.
+After `computers_disagree`, a person can try it with another computer of the
 account and can't do more about it on their own: turning backup off here
 (`engram.unenroll`) makes the same check and refuses, too. If the disagreement
 persists, a person can report it with `ck doctor --issue`. The old enrollment stays until the answer is
 checked. Then it is replaced in steps that survive a crash. If the vault locks in
 the middle, setup shows `setting_up` with `vault_unavailable` and goes on by
-itself. Older backups stay in the cloud under the computer's old id, and its new
-backups start a new series.
+itself. Uploaded backups stay in the cloud under the computer's old id, and its
+new backups start a new series. A backup that still waited here for its upload is
+deleted. As long as one waits, `waitingBackups` says so beside `removed` and
+`keys_lost`.
 
 After lost keys the account still lists the old id beside the new one, so
 `backup.computers` shows this computer twice for a while. The old one goes by
-itself after seven days in which nobody backed up under it. If somebody does, it
+itself after this computer has looked on 30 days, by the cloud's clock, and found
+nobody who used it. If somebody backs up or opens a conversation under it, it
 belongs to another computer, for example the one whose disk was copied to set up
-this one, and stays.
+this one, and stays. Until then its row has `replacedBy` on this computer.
 
 **A computer that shares its entry with another one** (`copied`) gets an entry of
 its own with the same call, `engram.backup_join {requestKey}`, without `computer`.
@@ -293,14 +353,27 @@ is missing, and so is `confirmByMs`: the daemon ends the question after a while,
 but doesn't say when. After a yes the call returns with `setting_up`, and the rest
 goes on in the background, also if the app closes.
 
+The new entry can't upload a backup that was made under the old one. If any wait
+here for their upload, the question says how many will be deleted. The uploaded
+ones stay.
+
 Without a yes nothing is recorded or changed, and setup is `copied` again with
-`reason`: `declined`, `timed_out`, `cancelled`, `interrupted` (the app closed) or
-`nobody_can_confirm`. The same request key can ask again. For 30 seconds after a
+`reason`: `declined`, `timed_out`, `cancelled`, `interrupted` (the app closed),
+`backup_added` or `nobody_can_confirm`. The same request key can ask again. For 30 seconds after a
 person's no the daemon asks nothing, and a call returns with `declined` at once.
-After a yes, setup can end in `copied` with `computers_disagree` or `internal`, or
+After a yes, setup can end in `copied` with `computers_disagree`, `backup_added` or `internal`, or
 in `removed` with `interrupted` if another computer removed the shared entry.
 
-The entry that both used stays as it is, with its key and its backups. The other
+`backup_added` means that another backup was made here before the new entry was,
+either while the question was open or after the yes. The person hasn't agreed to
+lose that one, so nothing was deleted. The new entry may be in the account by
+then, and the next yes goes on with it for seven days after it was added. A later
+yes ends in `copied` with `internal`, and the one after that makes another entry.
+The first one stays in the list of computers then until a person removes it. Nothing
+is deleted by that. A page can say: "Another backup was made since you agreed.
+Nothing was deleted. Try again."
+
+The entry that both used stays as it is, with its key and its uploaded backups. The other
 computer goes on with it and never shows `copied` because of this: only a
 computer whose backup was refused stops. This one starts a new series.
 
@@ -313,7 +386,13 @@ in the same step, so that either computer can go on with them at once.
 
 `copied` means that the newest backup under this computer's entry is one that it
 didn't make. A computer that was put back from its own older copy is in the same
-place, also if no second one exists, and the same call helps it and loses nothing.
+place, also if no second one exists, and the same call helps it. It loses no
+uploaded backup.
+It ends when the cloud names a newest backup that this computer knows, with an
+entry of its own, or when a wipe or a deletion for lack of credit has removed all
+backups. If such a wipe still waits to be finished, that is what the page has to
+say. A backup that is only made here, or that can't reach the cloud,
+leaves it as it is.
 So two computers can show `copied` at the same time, for example a copied one and
 the original after it was put back. Each needs its own press: an entry for one of
 them changes nothing for the other.
@@ -335,10 +414,10 @@ records how Engram files such a card.
 | Operation | Reply (`result`) |
 | --- | --- |
 | `engram.join_request {request, requestBlob}` | Records one request and files or resumes its card. Returns `waiting_for_person` with `expiresAtMs`, `approved` without blobs, or the terminal state. A new request withdraws the computer's older open card. More than three new cards per hour that nobody allows returns `too_many_requests` with `detail.retryAfterMs`; a request that a person allowed doesn't count. |
-| `engram.join_request {request, refreshBlob}` | For a computer that is in the backup and lacks changed backup keys. Returns `{state: "keys", refreshBlob}` with every backup key sealed for that computer, without a card and without storing the request. Refusals: `not_in_backup` (the asking computer is not on the account's list, or is being removed), `history_mismatch` (the two know different account histories), `not_enrolled` (the asked computer isn't in the backup or lacks keys itself), `account_mismatch`, `too_many_requests` with `detail.retryAfterMs` (once a minute per computer) and `unavailable`, for example while the cloud or the vault can't be reached. An older Engram refuses it with `invalid_request`. |
+| `engram.join_request {request, refreshBlob}` | For a computer that is in the backup and lacks changed backup keys. Returns `{state: "keys", refreshBlob}` with every backup key sealed for that computer, without a card and without storing the request. Refusals: `not_in_backup` (the asking computer is not on the account's list, or is being removed, or its join ended on the asked computer before it got its answer), `history_mismatch` (the two know different account histories), `not_enrolled` (the asked computer isn't in the backup or lacks keys itself), `account_mismatch`, `too_many_requests` with `detail.retryAfterMs` (once a minute per computer) and `unavailable`, for example while the cloud or the vault can't be reached. An older Engram refuses it with `invalid_request`. |
 | `engram.join_request {request, withdraw:true}` | Returns the resulting state. `approved` means the requester already started collecting the sealed answer; `unavailable` means the withdrawal was not confirmed. |
 | `engram.join_status {}` | Returns `{inBackup: boolean}`. |
-| `engram.join_status {request}` | Returns the original computer's request state, after a look at the answers in Approvals. `waiting_for_person` includes `expiresAtMs`. The first `approved` read starts the ceremony; after it finishes, reads include `challengeBlob` and `approveBlob`. An approval no computer collects within a day becomes `timed_out`. Other states are `declined`, `withdrawn`, `not_found` and `failed` with `code`. A completed answer is retained for seven days. If the request ends before the answer was read, the approver takes the computer off the account list again without changing the keys. |
+| `engram.join_status {request}` | Returns the original computer's request state, after a look at the answers in Approvals. `waiting_for_person` includes `expiresAtMs`. The first `approved` read starts the ceremony; after it finishes, reads include `challengeBlob` and `approveBlob`. An approval no computer collects within a day becomes `timed_out`. Other states are `declined`, `withdrawn`, `not_found` and `failed` with `code`. A completed answer is retained for seven days. If the request ends before the answer was read, the approver takes the computer off the account list again without changing the keys. If that doesn't work for a week, the health of the approver names the computer and asks to remove it from the list by hand. |
 
 ## Join completion
 
@@ -366,6 +445,16 @@ signature does not authorize a `RecoveryReset` on this route. Send the reset
 to `POST /a/:id/recovery` with the account JWT, then use `/roster` with the
 bootstrap device's worker token to append a `RosterRekey`.
 
+`GET /a/:id/roster` with the same token returns `{devices, head, generation}` and
+`names` if there are any. With `?contact=<device id>`, 32 lowercase hex characters, it
+also has `contact: {device, now_ms, renewed_at_ms}`: the same id, the cloud's
+clock, and when that computer last renewed its session lease or gave it back.
+`renewed_at_ms` is `null` if it has no lease, because it never opened a
+conversation or the backups were wiped since. An id that isn't on the list, is
+spelled otherwise or comes twice refuses with `400 invalid_roster_query`. An
+older Worker ignores the question and answers without `contact`, which says
+nothing about the computer.
+
 `RecoveryRenew` changes only the recovery authority and the current copy
 locator. Its active roster signer names a different locator, the current key
 epoch (`wrapper_epoch`), and the BLAKE3 ciphertext hash (`new_wrapper_ct_hash`)
@@ -381,6 +470,25 @@ uses ordinary capacity, not the recovery or rotation reserve.
 | 409 | `readers_not_ready` | An active computer does not yet report a reader that understands `RecoveryRenew`. |
 
 ## Removing a computer and recovery
+
+`engram.revoke {devicePseudonym, declineRotation?}` removes a computer from the
+account's backup, or finishes a removal that has begun.
+
+- `devicePseudonym` is the computer's ID, 32 hex characters, as in the `computer`
+  member of `backup.computers`. While a removal is pending on this computer, it
+  can be left out, and another ID is refused with `revoke_target_mismatch`.
+- `declineRotation` is an optional boolean, `false` by default (see below).
+- The person at this computer is always asked, also when the desktop app sends
+  the call. Older callers also send `confirm:true`. It is still accepted and
+  changes nothing. `confirm` with any other value is refused with
+  `confirmation_required`, before anybody is asked.
+
+Once the keys have changed, the reply is
+`{revoked:true, rotation:"landed", keyEpoch, complete:true}`, with
+`recoveryCode` in the one case described below. The recorded samples in
+`engram-module/contract-samples/engram-backup-app-v5` hold the request and its
+reply as `computer-removal`, and the list of computers afterwards as
+`computers-removed-computer`.
 
 By default, `engram.revoke` uploads the next epoch's recovery copy before it
 appends the revoke, so the key rotation that follows never waits for a free copy slot.
@@ -406,6 +514,7 @@ changing the keys or recovery copy. A successful reply for that choice
 includes `revoked:true`, `rotationDeclined:true` and `complete:true`; the
 removed device may still hold the old keys. A retry of a recorded revoke uses
 the choice saved in its journal, even if the request supplies a different one.
+`recovery_key_outdated` refuses this choice, too.
 
 The question names the computer if this process has read its name from the
 cloud, and otherwise shows the first 8 characters of its ID. It also says that
@@ -413,11 +522,18 @@ the removed computer's backups stay until the person deletes them. It doesn't
 mention further computers of the account: they get the changed keys by
 themselves.
 
-A rotation is refused as `recovery_key_outdated` while this computer's vault
+A removal is refused as `recovery_key_outdated` while this computer's vault
 holds a recovery key the account has moved on from: it differs from the key on
-the current recovery copy and this computer's key never matched that copy. The
-startup and daily check runs once more before the refusal. A computer whose key
-matched the copy and was replaced since holds the newer key, and is not refused.
+the current recovery copy and this computer's key never matched that copy. This
+holds with `declineRotation:true` as well, because the removed computer would keep
+keys that open every backup. The startup and daily check runs once more before the
+refusal. If this computer's own record of the copy already shows it, the refusal
+comes before the person is asked. A computer whose key matched the copy and was
+replaced since holds the newer key, and is not refused. Neither is a removal with
+`declineRotation:true` that is in the account's history already: it goes on. So does
+a new one from a vault that has no recovery key at all, because then none is
+outdated. If the vault doesn't answer or the current copy can't be read, nobody can
+tell, and the removal is refused as one with a key change is.
 
 The vault's recovery key can also change while a revoke waits for its rotation.
 The confirmation then says so, and the confirmed call finishes the rotation that
@@ -510,13 +626,14 @@ samples](engram-module/contract-samples/engram-recover-vault-key-v1/README.md).
 | Refusal code | Operation | Meaning |
 | --- | --- | --- |
 | `recovery_copy_limit` | `engram.revoke` | The account has no free recovery copy slot (the Worker answered `wrapper_count_limit`). The revoke was not appended and its journal entry is dropped, so nothing is left half done. |
-| `recovery_key_outdated` | `engram.revoke` | This computer's vault does not have the recovery key that protects the backups now. Nothing changed. Import the current recovery key on this computer and try again, or use `declineRotation:true` for a removal that has not started. |
+| `recovery_key_outdated` | `engram.revoke` | This computer's vault does not have the recovery key that protects the backups now. Nothing changed. Import the current recovery key on this computer and try again. `declineRotation:true` is refused in the same way. |
 | `recovery_key_changed` | `engram.revoke` | The vault's recovery key changed again while the confirmed call ran. Ask for a new confirmation. |
 | `revoke_changed` | `engram.revoke` | The removal, or the recovery key it would use, is no longer what the person confirmed. Ask for a new confirmation. |
 | `rotation_unsettled` | `engram.revoke` | The key rotation prepared for this removal may still reach the account, so it was kept. Nothing changed. Try again later. |
 | `wrapper_count_limit` | recovery copy upload | The Worker refuses a recovery copy PUT with this code when the account already holds the maximum number of copies and this upload found none to give up. |
 | `wrapper_missing` | rotation or renewal append | The Worker does not hold the recovery copy that the record names. Nothing landed. The daemon uploads the copy again and sends the same record once more; a later call or check goes on from there. |
 | `wrapper_hash_mismatch` | rotation or renewal append | The stored copy is not the one the record was signed for. Nothing landed. |
+| `old_keys_unreadable` | `engram.recover`, `engram.enroll_request`, `engram.enroll_complete` | The Credential Vault holds backup keys of an earlier setup that this version can't read, and the new keys need their place. Nothing is written. Update CortexKit and try again. |
 | `recovery_input_mismatch` | `engram.recover` | The credential kind does not match the current copy's format. Nothing is written. |
 | `recovery_changed` | `engram.recover` | The question named a new device key, and the computer now only lacks keys, or the other way round, for example because it was removed meanwhile. Nothing changed. Ask for a new confirmation. |
 | `recovery_key_wrong` | `engram.recover` | The supplied credential did not open the current copy. Nothing is written. |
@@ -532,15 +649,18 @@ retired. No operator confirmation or account JWT is needed.
 
 The response is `{entries, sizeNote}`. Each entry has `entryId`, `device`
 (capturing device pseudonym), `deviceStatus` (`thisDevice`, `enrolledDevice`,
-or `removedDevice`), `rank`, `capturedAtMs` (Unix milliseconds), `objectCount`,
-and `logicalBytes`. The daemon authenticates the generation's encrypted
+or `removedDevice`), `rank`, `manifestId` (32 hex characters that name that
+backup for good), `capturedAtMs` (when the entry's data was read, in Unix
+milliseconds), `objectCount`, and `logicalBytes`. The daemon authenticates the generation's encrypted
 manifest and reads the selected entry: `objectCount` counts distinct objects
 directly referenced by its items (not indirect support), and `logicalBytes`
 is the sum of item lengths before compression. Neither measures stored bytes;
 shared objects may make the space actually freed smaller.
 
-`engram.release_entry_floors {entries:[{device, entryId, rank}]}` releases
-exactly the listed floors. Use the device, entry ID and rank from the list.
+`engram.release_entry_floors {entries:[{device, entryId, rank, manifestId?}]}`
+releases exactly the listed floors. Use the values from the list. A caller should
+send `manifestId`: numbers start over after a backup wipe, so the rank alone can
+mean a later backup of the same entry.
 The selectors must be nonempty and unique by device and entry ID; one act
 allows at most 1,024 selectors. A live entry refuses with
 `floor_entry_live`; a missing, already released or changed floor refuses with
@@ -578,7 +698,7 @@ and reported without preventing startup.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `meteredUploadOptin` | `false` | Allow scheduled uploads on metered networks. |
+| `meteredUploadOptin` | `false` | Allow scheduled backups and conversations to upload on metered networks. |
 | `backupHour` | unset | Preferred local hour (`0`–`23`) to start a scheduled backup; unset runs every 24 hours. |
 
 Only `meteredUploadOptin` and `backupHour` are settings. Managed settings
@@ -629,6 +749,39 @@ If undo retirement fails after a commit, the entry is still in `restored` and
 also appears in `cleanupPending` (an array of entry IDs). This field is absent
 when every entry's retirement succeeded. Startup recovery retries the cleanup;
 the restored entry does not need to be installed again.
+
+### `readAtMs`: an entry that is older than its backup
+
+If a backup doesn't read an entry, it takes the entry over from the backup before
+it. The entry keeps the time at which its data was read, also when it is taken over
+several times. The reasons are:
+
+- The entry's data is missing or can't be read, or the module's list was rejected.
+- Nobody could say which projects there are, or a project is over the size limit.
+- The backup is of a single project (`backup.project_run`). It takes over
+  everything outside that project, so this is normal there and no sign of a fault.
+
+`readAtMs: {"<entry ID>": <Unix milliseconds>}`
+
+`restore.run` names each entry it touches whose data was read earlier than the
+backup, in a dry run as well as in a real one. The `result` of a finished
+`restore.start` job has the same member. A job that ended while the program was
+stopped (`recovered:true`) has no `result` and doesn't name them. In `backup.browse` the time is a number
+on the entry's row. `readAtMs` is absent when there is nothing to name.
+
+- A missing time means that the entry was read with this backup, that the
+  backup was made by a program that didn't note it, or that the noted time was
+  later than the backup because the clock was put back since.
+- The signed table has a time for each entry and none for the backup, so the
+  newest time in the whole table counts as the backup's. A backup that read no
+  entry at all therefore names none.
+- An entry that was read counts as read even if all its bytes were already backed
+  up.
+- An entry that was read can still hold parts from an earlier backup: single files
+  that couldn't be read, or in `engram/settings` the whole folder of a module whose
+  list was rejected. Only `lastGeneration.skips` on the computer that made the
+  backup names these parts. The backup itself doesn't, so another computer can't
+  tell.
 
 ### `damaged`: a database that was damaged when it was backed up
 
@@ -784,7 +937,8 @@ Response:
 The classification is committed before the response is sent. `admittedWalSeq`
 identifies an appended record and is null on a poll. `durableOffset` is the
 local end. `writerUpload` reports upload progress, deferral or an `error`
-separately from local admission. Do not append again to retry an upload.
+separately from local admission. An upload that is due but has to wait is
+`{deferred: "paused" | "out_of_credit" | "network_metered"}`. Do not append again to retry an upload.
 
 The separate `session-door` internal service uses
 `session.admit {sessionRef, fromOffset, bytes}` (hex payload) and
@@ -825,6 +979,11 @@ Response: `{ "sessions": [{ "sessionRef": "<32 hex>", "leaseState":
 string, "pubOk": string, "term": u64, "tokenLastSeq": u64,
 "tokenLastHash": "<64 hex>"|null, "durableWatermark": u64|null,
 "ackThroughSeq": u64, "acquireId": "<32 hex>"|null }] }`.
+
+A conversation stopped by this version can report `writerError: {code, message}`.
+A different version gives a recorded stop another try. A failed cloud version
+read, a cloud version that's too old for the first copy, or full reservations
+leave the upload waiting to retry rather than recording a stop.
 
 ### `session.register`
 
@@ -910,9 +1069,11 @@ a non-matching commit still returns `claim_expired`.
 
 ## `backup.status` signals
 
-`backup.status` reports `signals`, the scheduler's most recent power and
-network sample. It is `null` before the first sample, which happens on the
-scheduler's first tick; otherwise it is:
+`backup.status` reports `signals`, the most recent power and network sample.
+The scheduler takes one when it looks for work. While something uploads or
+waits for another network, a new one is taken when the last is 50 seconds old;
+everything that decides about uploads shares it. It is `null` before the first
+sample; otherwise it is:
 
 ```json
 { "sampledAt": <unix seconds>,
@@ -936,7 +1097,7 @@ uploading, so a missing answer never stops a scheduled upload on its own.
 
 ## Exporting a generation
 
-`engram.export_generation {generationSeq, dir, accountJwt?, device?}`
+`engram.export_generation {generationSeq, dir, manifestId?, accountJwt?, device?}`
 exports this device's generation to a new directory and requires operator
 confirmation. The device can use its own worker token without an account JWT. Success is `{objects, bytes,
 missing, wrapperEpoch, wrapperSource}` with an empty `missing` array. The
@@ -946,7 +1107,11 @@ copy named by the verified current account history, or `localFallback` when
 cloud access is unavailable and a local copy covers the selected generation.
 `wrapperEpoch` identifies that copy, not the generation's epoch. A credential
 refusal is not a reason to fall back. `export_incomplete` means the output
-directory was retained for inspection but is not a complete export.
+directory was retained for inspection but is not a complete export. Its message
+names the objects that are missing or invalid. If the cloud doesn't answer at all
+for about a minute, or for up to about 15 minutes if each request has to run into
+its timeout, the export stops asking it, copies what is on this computer,
+and gives only the number of the objects it left out for that.
 
 ## Backup app (`engram-backup-app-v5`)
 
@@ -1020,11 +1185,12 @@ action result.
   uploading goes on after that.", or "The newest backup is uploaded after
   that." if none of it has been uploaded. `out_of_credit` has
   `code: "out_of_credit"` and a notice (not a health error) with the deletion
-  date in local time. If the cloud has already deleted the backups, the notice
+  date in local time. While that date is still to come, `out_of_credit` wins
+  over `failing`, and the sentence of the other problem follows the notice. If the cloud has already deleted the backups, the notice
   gives the deletion date until this computer next publishes successfully.
   `behind` and `up_to_date` have `code: "network_metered"` and a notice (not a
-  health error) while a backup waits to upload only because the scheduler's
-  latest network sample is metered and `meteredUploadOptin` is off. Once three
+  health error) while a backup or a conversation waits to upload only because
+  the latest network sample is metered and `meteredUploadOptin` is off. Once three
   backups wait, or the latest published full backup is old enough to degrade
   health, the state is `failing` as for any other cause, with its usual code
   and the same sentence. While a backup wipe is finishing, the account has no
@@ -1039,11 +1205,17 @@ action result.
   omitted while paused, out of credit, or failing. `usedBytes`, `limitBytes` and `fullBy` are
   available only after a successful cloud usage read for this account, and
   `fullBy` only when the forecast can compute it. A usage reading less than
-  ten minutes old can be reused. `progress` is present while backing up, and
+  ten minutes old can be reused. An older one is read again, but the reply waits
+  at most a second for that and then carries the earlier reading, if there is one.
+  The new reading arrives as a change of a watch, or in a later read. `progress` is present while backing up, and
   beside `paused` until the running backup has stopped.
   `backing_up`, `behind` and `up_to_date` can come without a `sentence`; every
   other state has one, and so will states added later, so an app can show it
   for a state it does not know.
+  After two uploads in a row have to start over because they ran out of time,
+  `sentence` also asks the person to keep this computer on and online until
+  the backup finishes, and reports how far the last upload got when known.
+  This notice does not change `state` or `code`. A completed upload clears it.
   `recoveryKey` is `{set:true, id}` for a format-2 recovery copy, with its
   32-character lowercase hexadecimal id from the current copy's frame.
   Format 1 and local-only accounts report `{set:false, id:null}`. If the
@@ -1112,9 +1284,28 @@ action result.
   `{entryId, reason, everCaptured}`; `everCaptured:false` means there is no copy
   yet. Health is degraded and names the module, and the overview is `failing`
   with the same sentence. `file_unreadable`: single files in a project folder or
-  in the CortexKit settings folder could not be read; the rest of the folder was
+  in the CortexKit settings folder, or in a folder that its module declares as
+  filled by people, could not be read; the rest of the folder was
   backed up, together with the earlier copies of these files. Health names the
-  first ones without being degraded. `git_unavailable` and `repo_git_refused`: a
+  first ones without being degraded. These causes only occur for a folder that
+  people fill: `files_over_backup_limit`: the largest
+  files didn't fit under the object limit; `files_over_disk_space`: files that
+  didn't fit on this computer's disk; `name_pair_left_out`: files whose
+  names a computer that ignores upper and lower case can't tell from those of
+  other files or folders there. For these, `reason` names the left-out files (up
+  to 16 KiB, then the number of the others), the rest of the folder was backed
+  up, and health names the first ones without being degraded.
+  `folder_over_backup_limit` and `folder_over_disk_space`: there was no room
+  for anything new of the folder under the object limit or on this computer's disk.
+  `reason` ends with what became of the last copy, health is degraded, and the
+  overview is `failing`. `non_portable_path_pruned`: a path wasn't read.
+Either a module's list keeps it out of backups, or it is the settings folder of a
+module whose list was rejected, so that nobody knows what the module keeps on this
+computer. An earlier copy of that folder is kept. The two have the same `cause`;
+only the `reason` tells them apart, so don't show every such skip as a module's
+wish. If no backup has anything of a module's settings folder, the `reason` ends
+with `; no backup has a copy of it`, and health names the module in one sentence
+without being degraded for it. `git_unavailable` and `repo_git_refused`: a
   project was left out because Git isn't installed or refused its folder. Health
   is degraded for every project folder that was listed but left out, and
   `repoBackup.skips` has it until the next full backup. When Agents and Projects
@@ -1129,12 +1320,15 @@ action result.
 - **`backup.list {computer?, cursor?, limit?}`** returns restore points in
   Worker key order (computer, then generation ascending), optionally filtered
   to a computer. Each row has `computer`, `thisComputer`, `generation`,
-  `capturedAt`, `state`, `deletable`, and `deletableReason`. A deletable row
+  `manifestId`, `capturedAt`, `state`, `deletable`, and `deletableReason`. A deletable row
   has `deletableReason:null`. Otherwise the reason is `newest`, `in_use`,
   `holds_last_copy`, or `removing`; `not_available` means the Worker did not
-  report deletion eligibility. `newest` and `holds_last_copy` apply only to a
-  computer that is on the account: the points of a removed computer can all be
-  deleted. Use `deletable`, not `state`, for selection.
+  report deletion eligibility. `deletable` is about this point alone. `newest`
+  applies only to a computer that is on the account. For a removed computer,
+  `holds_last_copy` means that the point goes only together with all others of that
+  computer that aren't `removing` yet: `backup.delete_restore_points` for all of
+  them, or with a later `olderThan`, deletes them. The only point that such a
+  computer has left is `deletable`. Use `deletable`, not `state`, for selection.
   `retained` maps to `kept`, `quarantined` to `restorable_until`, and both
   `retired` and `removing` to `removing` (no longer restorable). Removed rows
   are not listed. `restorableUntil` requires a quarantined row and a deadline
@@ -1151,7 +1345,8 @@ action result.
 - **`backup.browse {generation, computer?, entry?, path?, cursor?, limit?}`**
   defaults to this computer. Without `entry`, rows have `entry`, `kind`
   (`module_database`, `folder`, `repo`, or `settings`), `size`, `items` (count),
-  and `restoreOptions`. With `entry`, the rows describe immediate children of
+  `restoreOptions`, and `readAtMs` if the entry is older than the backup (see
+  [`readAtMs`](#readatms-an-entry-that-is-older-than-its-backup)). With `entry`, the rows describe immediate children of
   the entry root or of a relative `/`-separated `path`, in name byte order:
   `name`, `kind` (`file`, `folder`, or `symlink`), `restoreOptions`, and `size`
   for files. `modifiedAt` is omitted because the signed index does not carry
@@ -1159,19 +1354,42 @@ action result.
   Browsing uses the published index, not staging or file content.
 - **`restoreOptions`** refer to the entry or child in the row.
   Each is `{kind, title, overwrites, operation, params}`. The `to_folder`
-  recipe calls `restore.start` with `{device: computer, generation,
-  paths:[entry], targetRoot:"<chosen>"}`. `to_original` omits `targetRoot` and
+  recipe calls `restore.start` with `{device: computer, generation, manifestId,
+  entry, paths:[entry], targetRoot:"<chosen>"}`. `to_original` omits `targetRoot` and
   is offered for a repo in a bound checkout on this computer. Substitute the
   chosen destination, and add a fresh `requestKey` when calling
   `restore.start`. Child rows use the selector
   `<entry ID>/<relative child path>`. Both
-  `restore.start` and `restore.run` resolve the longest matching entry ID;
-  an unmatched entry or child is refused. A child file restore only writes
-  that file. A folder restore mirrors the chosen subtree, including removing
+  `restore.start` and `restore.run` look for `paths` only in `entry`, so a file
+  is never taken for another entry whose ID is the same text. Without `entry`
+  they resolve the longest matching entry ID. An unmatched entry or child is
+  refused. A child file restore only writes
+  that file. The exception is a module's database whose recorded file name isn't
+  the one that the module uses now, as is usual for a paged database: its path
+  selects the whole entry, and `overwrite:true` then also deletes the other files
+  in its folder. If an old database log (`-wal` or `-journal`) lies
+  beside the place where the file would go, and isn't restored with it, the call is refused with
+  `restore_whole_entry_required`, because the log could change the restored file.
+  A restore of the whole entry moves the log away. A project can also have a
+  single file as an entry, and restoring that entry moves nothing else away. It is
+  refused with `restore_database_log_present`, also when the whole entry or
+  everything is restored. The person has to close the program and move the log. The
+  same two codes refuse the log of a database if that database is at the target and
+  isn't restored with it: the log would change a database that it doesn't belong to.
+  All these checks run when the restore starts, in a dry run too, and again right before
+  each file is replaced. A folder restore mirrors the chosen subtree, including removing
   files added within it since capture, subject to overwrite consent. Siblings
   outside the selected path are untouched. A link inside a restore point is
   restored with its folder, not on its own; its `restoreOptions` is empty.
-- **`backup.computers {}`** returns `{items}` from the locally verified roster
+- **`manifestId`** is optional in the parameters of `restore.start`,
+  `restore.run`, `backup.verify`, `export.start` and `engram.export_generation`:
+  32 hex characters that name one backup for good, together with `generation`
+  (`generationSeq` for an export). `backup.list` gives it for each row. A number
+  can go to another backup, because numbers start over after a backup wipe, and
+  two computers can share one entry after a disk was copied. If the number means
+  another backup now, the call is refused with `restore_point_changed`. Read the
+  list again then. Without `manifestId` the number alone decides.
+- **`backup.computers {includeRemoved?}`** returns `{items}` from the locally verified roster
   on the ordinary local operator route or to a desktop app using a paired
   connection from another computer.
   Each row has `computer` and `thisComputer`, plus `addedAt` when the signed
@@ -1185,12 +1403,21 @@ action result.
   for the others. `restorePoints` counts the restore points the cloud keeps,
   without those being deleted or about to expire. It always comes from the
   cloud read, for this computer too. Unknown summaries are
-  omitted. A removed computer isn't listed here; its restore points are in
-  `backup.list` until they are deleted. The exception is a removal that a person
-  has to repeat, because the backup keys haven't changed for ten minutes and
-  this computer can't finish that by itself: then the list has the row
-  `{computer, thisComputer:false, machine:null, removed:true, keyChangeOwed:true}`,
-  with `name` if this process has read it before. It is no member of the backup.
+  omitted. A removed computer is no member of the backup any more. With
+  `includeRemoved:true`, and as long as the
+  cloud holds a backup of it, the list has the row
+  `{computer, thisComputer:false, machine:null, removed:true, name}`, with the
+  summary members except `state`. Its restore points are in `backup.list`, whose
+  rows carry the same `computer`. The row goes with its last backup. The cloud
+  deleted the names of computers that were removed before it could keep them, so
+  such a computer has no row. An older Worker keeps no name either. `replacedBy`,
+  with the ID of this computer's own row, marks the earlier entry of this computer,
+  which lost its keys and got a new entry. A page can say: "Old entry of this
+  computer, goes away by itself". Only that computer knows it, so no other one has
+  the mark. It is gone once the entry is, or once somebody else backs up under it. A removal
+  that a person has to repeat, because the backup keys haven't changed for ten
+  minutes and this computer can't finish that by itself, has a row in any case,
+  also with `keyChangeOwed:true`, and with `name` if it is known.
   `engram.revoke` for it finishes the removal, and the row is gone once the keys
   have changed. If the unfinished removal is of a computer that is still on the
   list, its ordinary row has `keyChangeOwed:true`. For a known summary, `state` is `up_to_date` if the last backup
@@ -1208,8 +1435,11 @@ outside those folders forward from this computer's newest published generation.
 Git checkouts still require a tracked `.engram` list. A folder outside Git uses
 its `.engram` list if present and otherwise backs up the whole folder. Only this
 on-request backup captures an unlisted folder outside Git; the nightly backup
-takes a folder, Git or not, only through its `.engram` list. Once the backup
-account is gone, the request is refused with `account_gone` and says the same as
+takes a folder, Git or not, only through its `.engram` list. Both capture the
+valid list itself in a plain folder, even when it selects no paths. The list is
+skipped if the captured bytes differ from the list that selected the paths.
+Once the backup account is gone, the request is refused with `account_gone`
+and says the same as
 `backup.overview` with that code.
 
 If this computer's last full backup is still waiting to upload, it uploads
@@ -1221,7 +1451,9 @@ in its place, also while backups are paused. Its row stands between the two.
 While the waiting backup uploads, `progress` carries `waitingBackup: true`. If
 it can't upload, the request refuses `waiting_backup_not_uploaded` and captures
 nothing. That includes a metered network while `meteredUploadOptin` is off,
-judged by the scheduler's latest network sample. `backup.publish` still uploads
+judged by the latest network sample; the message names the network and the
+setting. If somebody pauses backups meanwhile, the waiting backup stops as any
+upload does, and the message says so. `backup.publish` still uploads
 the waiting backup on a metered network, as any upload a person asks for does.
 
 The reply is `{computer: {id, name}, generation, folders: [{path, files, bytes,
@@ -1263,19 +1495,37 @@ which are `{path, copy}`. A conflict leaves the destination alone and puts the
 incoming content beside it. A file changed on both sides is a conflict. So is a
 file that differs from the incoming one and was last brought from another
 computer, even if nobody edited it here: the incoming one may be older. The
-computer it came from can still update it. `removedOnSource` lists only files
-last brought from this same computer. An existing copy is eligible for
-replacement only if an earlier bring recorded it and its bytes are unchanged. If a crash
-completed a copy's rename but not its record, the next bring leaves that copy
-alone and may add another at the next suffix. Source removals never delete
-local files. If either stops at a file, the message starts with that file's
-relative path. Files before it are brought and recorded, so the next bring goes
-on from there. A file marked read-only here is replaced and stays read-only.
-Preview does not modify files or take a restore pin. Preview also
-accepts `list` (any category except `unchanged`), `after` (a relative path), and
-`limit` (1–100). This returns `generation`, just the named list in path order
-after `after`, and `next` (the last returned path if more remain, otherwise
-`null`).
+computer it came from can still update it. Some files belong together by their
+names: SQLite keeps the log of the database `x.db` in `x.db-wal` or
+`x.db-journal`, and an old log would change a new database. So a file isn't
+replaced or added beside such a log that this bring doesn't replace as well, and
+a log isn't put beside a file that stays as it is. Both are conflicts, also for
+ordinary files with such names. A database is replaced only once its logs are
+downloaded, too, and they then follow it at once. If this computer stops in between,
+the new database lies beside the old log until the next bring. No program should open
+it before that. `removedOnSource` lists only files
+last brought from this same computer. `skipped` lists links, the root
+`.engram` captured with a plain folder when the destination is inside Git, and
+on Windows also files whose name or folder name Windows can't hold; the rest is
+brought.
+An existing copy is replaced only if an earlier bring recorded it, its bytes
+are unchanged, no log lies beside it, and it came from this same computer. A copy from another computer
+with the same name, or from one that wasn't recorded, stays, and the new one
+gets the next free name. A computer that got back into the backup with a new id
+counts as the same one, by its machine id. It doesn't if another computer on the
+account has that machine id, too, as after copying a disk: then either of them
+can have had the old id. This computer remembers that for the time after one of the
+two left the account, but it only notices it if files are brought here, from any
+computer, while both are on the account. If a crash completed a copy's rename but not its
+record, the next bring leaves that copy alone and may add another at the next
+suffix. Source removals never delete local files. If a preview or a bring stops
+at a file, the message starts with that file's relative path. Files before it
+are brought and recorded, so the next bring goes on from there. A file marked
+read-only here is replaced and stays read-only. Preview does not modify files
+or take a restore pin. Preview also accepts `list` (any category except
+`unchanged`), `after` (a relative path), and `limit` (1–100). This returns
+`generation`, just the named list in path order after `after`, and `next` (the
+last returned path if more remain, otherwise `null`).
 
 Bring and preview refuse `not_enrolled`, `source_not_backed_up`, or
 `target_not_project_folder` when their prerequisites are missing. Bring
@@ -1296,7 +1546,14 @@ events after it; omitting it starts at the current head. Each completed bring
 emits `{seq, projectId, targetRoot, generation, from: {computer, machine, name},
 conflicts, newFiles, updated, at}` with counts but no per-file paths. `seq`
 increases on this computer; keep up to 1,000 events no older than 30 days.
-`gap: true` means some events after the supplied cursor are no longer retained.
+`gap: true` means that events after the supplied cursor are missing: they are no
+longer kept, or the cursor is beyond the newest event because this computer's
+database was replaced by an earlier copy. The numbers can then be lower than the
+supplied cursor, so go on from the `seq` of the next event. The replacement is
+noticed only while the new numbers are still below the cursor. If they have passed
+it before the reader connects again, the events that took the same numbers again
+are missing without `gap:true`. So don't rely on having seen every event;
+`project_files.sources` always has the last bring of each folder.
 
 ### Changing the quota
 
@@ -1319,7 +1576,8 @@ Success is `{computer, delete: [{generation, manifestId, newBytes?}], keep:
 [{generation, reason}], remaining, freesAboutBytes?}`. `keep` lists the
 selected rows that cannot be deleted, using their deletion blocker as the
 reason. An explicit generation missing from the list has reason `changed`.
-`freesAboutBytes` is an estimate (display it as “about X GB”): the sum of
+`freesAboutBytes` is an upper limit (display it as “up to X GB”), because other
+backups can still use some of the data: the sum of
 `newBytes` for the selected `delete` rows, omitted if any value is unknown.
 Storage is reclaimed later by the sweep, not by this call.
 
@@ -1331,7 +1589,12 @@ Storage is reclaimed later by the sweep, not by this call.
   default). Treat the digest as opaque.
   `removesLast:true` says that nothing of that computer stays in the cloud
   after exactly this selection. It is judged by all of the computer's points as
-  the Worker lists them, and otherwise left out.
+  the Worker lists them, and otherwise left out. Only then does `delete` have the
+  points of a removed computer that hold a last copy. In every other selection they
+  are in `keep` with `holds_last_copy`. One call takes at most 256 points, so for a
+  computer with more of them, first the points without a last copy go. Once the rest
+  fits into one call, it goes as a whole. An older daemon keeps those points and
+  refuses with `restore_point_holds_last_copy` if they are named.
 - A real call with explicit `generations` refuses if any of them would be
   kept. With `olderThan`, it skips the `keep` rows. If there is nothing to
   delete it returns `deleted:false` without a prompt or control record.
@@ -1343,9 +1606,9 @@ Storage is reclaimed later by the sweep, not by this call.
   the points as removing at once. `landed_unreconciled` means the deletion
   landed but that local sync failed.
   If the selection is all that is left of a removed computer, the prompt says
-  that nothing of that computer stays in the cloud, and it names the computer
-  if this daemon has read its name since it started. Otherwise it shows the
-  start of its ID.
+  that nothing of that computer stays in the cloud. The prompt names another
+  computer by its name. If that can't be read, it shows the ID, or the start of
+  it.
   The act is all or nothing. Retry a lost reply with the same `requestKey`
   and parameters to get the first answer without signing a second deletion.
   For a new attempt after a rank refusal, preview again with a new key.
@@ -1369,9 +1632,9 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   reads. Specify `generation` when restoring another computer's point.
   `dryRun:true` refuses `invalid_request`; preview through `restore.run`
   instead.
-- **`export.start {requestKey, generationSeq, dir, device?, accountJwt?}`**
+- **`export.start {requestKey, generationSeq, dir, manifestId?, device?, accountJwt?}`**
   takes the `engram.export_generation` parameters: use the restore point's
-  `generation` as `generationSeq`. Only local generations may be exported;
+  `generation` as `generationSeq`, and its `manifestId`. Only local generations may be exported;
   another computer's point refuses `device_not_local`. `dir` must be a new
   directory outside module staging.
 - Both starts validate the request and perform operator confirmation before
@@ -1385,6 +1648,10 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   end of an upload. The upload starts nothing new and stops. Objects in flight
   have 30 seconds to finish and are then cut off, so the reply can take up to a
   minute; after that the request refuses `busy`.
+  A scheduled upload also stops this way when the computer changes to a metered
+  network while `meteredUploadOptin` is off, within about a minute; the `reason`
+  in the history then names the network. It continues when the network is no
+  longer metered.
   Any other run refuses `busy` at once: a backup that is still reading the
   modules, a `backup.project_run`, and another of these requests. The stopped
   upload continues on the scheduler's next look without sending a confirmed
@@ -1400,13 +1667,16 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   A successful job's `result` is the unchanged `restore.run` or
   `engram.export_generation` result. A failed job has `refusal: {code, detail}`
   instead. A restore recovered to completion after restart can report `done`
-  with `recovered:true` and no `result`. Jobs are account-scoped and kept for
-  at most 7 days and at most 20 jobs. A restart before install records
-  `interrupted_by_restart`; during restore install the journal determines the
+  with `recovered:true` and no `result`. Jobs are account-scoped and capped
+  at 20. Status is available for 7 days from the start; if an unfinished job
+  was already older than that at restart, its recovered status is available
+  for 7 days from recovery without changing `startedAt`. A restart before
+  install records `interrupted_by_restart`; during restore install the journal determines the
   final status, including the refusal code if recovery fails.
 - **`restore.cancel {jobId, requestKey}`** and **`export.cancel {jobId,
   requestKey}`** return the current status. Cancellation is cooperative at
-  object boundaries; an accepted response may still show the active phase.
+  object boundaries, and a failed read of an object isn't tried again after it;
+  an accepted response may still show the active phase.
   Restore cancellation cannot interrupt install; once the installing journal
   step is recorded, it refuses `restore_installing`. Export cancellation
   removes the unfinished output directory when cleanup succeeds. Its
@@ -1427,6 +1697,7 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   or the request refuses `invalid_request`. A pause survives restart and
   blocks scheduled captures, staged uploads and scheduled verification.
   Pausing also stops the upload that runs at that moment, scheduled or manual,
+  that of a `backup.project_run` and the waiting full backup before it included,
   within a minute, the same way as for a restore: confirmed objects stay
   confirmed, and an object that was cut off is sent again later, which the edge
   answers with the receipt it already has if the first one arrived. A backup
@@ -1434,9 +1705,12 @@ to such a build, is unsupported. See [the signed act and rank check order](DESTR
   run is no failure (see "An upload makes way" above); its `detail` and the
   `reason` in the history say that it goes on when the pause ends.
   Pausing is an event: it doesn't stop a `backup.run` or `backup.publish` that
-  somebody starts during the pause, unless they pause again. A
-  `backup.project_run` goes on, because a person waits for its answer, and
-  conversations are saved as usual. During the pause the scheduler keeps the
+  somebody starts during the pause, unless they pause again. A stopped
+  `backup.project_run` refuses `unavailable` with the same sentence as `message`;
+  its capture stays staged and uploads after the pause. If the full backup before
+  it was stopped, it refuses `waiting_backup_not_uploaded`. Conversations are
+  saved on this computer as usual and upload after the pause (see "Session
+  uploads that wait" in `SESSION_WRITER_CONTRACT.md`). During the pause the scheduler keeps the
   cloud's place for the stopped upload. When the pause ends, by time or by
   `backup.resume`, the scheduler looks at once and goes on with the upload. It
   clears an expired pause then. Re-pausing retains
@@ -1481,6 +1755,8 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `no_storage`, `store_error` | Required local storage is unavailable or a local read/write failed. |
 | `cloud_config_invalid`, `publish_cloud_not_configured`, `cloud_read_error` | Invalid cloud settings, absent Worker configuration, or failed usage/generation reads. Overview reports cloud configuration problems as a failing value. An unreadable keystore also yields a failing overview; usage then returns `{}`. Missing peer summaries do not by themselves refuse `backup.computers`. |
 | `cloud_proxy_unreachable`, `cloud_proxy_refused`, `cloud_proxy_sign_in` | The proxy in this computer's network settings doesn't answer, doesn't connect to the backup service, or wants a sign-in. They take the place of any code that says no more than that the cloud can't be reached, such as `cloud_unreachable`, `cloud_read_error` or `publish_upload_transient`, in refusals, job refusals, history and overview, and of `cloud_unavailable` as the reason of a failed setup. They pass when the network changes, and everything is retried as for an unreachable cloud. |
+| `clock_wrong` | This computer's clock is minutes or more ahead of the cloud's or behind it, so the cloud refuses to sign it in. It takes the place of the same codes as the proxy codes do, and of `gateway_refused`. It passes when the clock is set, and everything is retried as for an unreachable cloud. |
+| `cloud_certificate_date` | By this computer's clock, the certificate of the backup service has expired or isn't valid yet. As a rule the clock is off by months, because a smaller error leads to `clock_wrong`. It takes the place of the same codes and is retried in the same way. Every other certificate that can't be verified stays `cloud_certificate_unverified`. |
 | `not_found`, `objects_unavailable`, `object_corrupt`, `browse_signer_unverified` | Browse could not find a restorable generation, fetch a needed object, validate the index, or verify its signer, respectively. Key and keystore failures keep their existing classifications. |
 | `browse_path_not_found`, `browse_not_directory` | Browse could not resolve an entry/directory path (including a path to a file), or was asked for children of a database entry. |
 | `request_key_reused` | Same operation and key, different parameters. |
@@ -1489,13 +1765,17 @@ job is a status with `refusal: {code, detail}`, not a failed status request.
 | `restore_point_deleted` | DeleteGenerations: the point is already Removing. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `removing`. A restore, export, or verify refused because of a signed deletion has no `detail.ranks`. |
 | `restore_point_is_newest` | DeleteGenerations: the point is the head of a computer on the account. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `newest`. |
 | `restore_point_in_use` | DeleteGenerations: a restore pin, open upload reservation, or local restore, export, or verify protects the point, or the reservation scan cannot rule out a source. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `in_use`. |
-| `restore_point_holds_last_copy` | DeleteGenerations: the point holds an active entry floor of a computer on the account. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `holds_last_copy`. |
+| `restore_point_holds_last_copy` | DeleteGenerations: the point holds an active entry floor. A removed computer's point is refused only as long as another point of that computer would stay. `detail` is `{ranks: [{generation, reason}, ...]}`; the triggering reason is `holds_last_copy`. |
 | `delete_not_supported_by_all_computers` | DeleteGenerations: at least one active computer has not reported a control-chain decoder version (`controlReader`), or its latest signed device-auth report gives a value below `1`, the first version that decodes the act. `detail` is `{computers: [hex pseudonym, ...]}`. |
 | `generation_required`, `restore_paths_unmatched` | Restore of another computer's point without a generation, or a requested restore path that matches no entry or item. |
 | `device_not_local`, `export_failed`, `export_cloud_not_configured` | Export from another computer, invalid/failed export (e.g. unknown generation or existing destination), or no cloud configured for export. |
 | `busy`, `restore_recovery_pending` | Start could not take the run slot or cannot run until restore recovery is resolved. `detail.jobId` is present when a job for this account holds the slot. |
 | `operator_declined`, `operator_presence_unavailable`, `operator_confirm_failed` | Confirmation was declined, presence could not be obtained, or confirmation failed. Pause/resume also report `detail.daemonCode` when confirmation refuses. |
 | `unknown_job` | Unknown, expired, wrong-account, or wrong-kind job id. |
+| `restore_point_changed` | The `manifestId` of a restore, an export or a check isn't the backup that has this number now. Nothing was written. Read the list again. |
+| `restore_point_conflict` | Restore, export or check of a backup by its number: one waits here for its upload, and the cloud has a different backup with that number, from another computer that uses the same entry. Nothing was written. Send the `manifestId` of the waiting one to restore, export or check that. The one in the cloud can be restored once this computer has an entry of its own, which deletes the waiting one. |
+| `restore_whole_entry_required` | Restore of a single file with an old database log beside it at the target. The file wasn't replaced. Restore the whole entry instead, which also replaces or deletes the other files in its folder. Also the restore of a single log beside a database that isn't restored with it: the message then asks to restore both. |
+| `restore_database_log_present` | Restore of a file that a project lists by itself, with an old database log (`-wal` or `-journal`) beside it at the target. The log could change the restored file. The message is a sentence to show: it names the log and asks to close the program, move the log to another folder if it is still there, and restore again. Also the restore of such a log beside a database that isn't restored with it: the sentence then asks to restore both. The file wasn't replaced. If other entries were restored before it, the sentence names them. |
 | `restored_database_damaged` | `restore.run` with `privateTarget` and without `allowDamaged`: a database was already damaged when it was backed up, or couldn't be checked. `detail.damaged` names it. Nothing was written. |
 | `restore_installing` | Restore cancellation is too late to interrupt installation. |
 | `interrupted_by_restart` | Terminal job refusal when restart interrupted work before install. Other background refusals keep the existing restore/export classifications (for example `target_in_use`, `restore_failed`, or `export_incomplete`). |
@@ -1517,7 +1797,8 @@ was removed from the account), `key_change_owed`, `capture_halted`, `paused`,
 `backup_health_degraded`. Publish and capture failures can instead retain
 their classified codes, such as `publish_storage_ceiling_exceeded`,
 `publish_cloud_unreachable`, `cloud_proxy_unreachable`, `cloud_proxy_refused`,
-`cloud_proxy_sign_in`, `publish_cloud_publish_terminal`,
+`cloud_proxy_sign_in`, `clock_wrong`, `cloud_certificate_date`,
+`publish_cloud_publish_terminal`,
 `stale_publication_base`, or `capture_failed`. With `keys_out_of_date`, `setup`
 stays `on` and there is nothing to press: the computer gets the changed keys from
 another one by itself, and the sentence names the computer to turn on or to
@@ -1573,6 +1854,9 @@ and [archive refusals](SESSION_WRITER_CONTRACT.md#archive-management-refusals).
 | `archive.import_commit` | `{uploadId, sha256}` | `{archiveId}` |
 | `archive.delete` | `{archiveId}` | `{}` |
 
+An unfinished archive import is deleted only after two checks at least a day
+apart both find that it has been idle for at least a day.
+
 An archive ticket is a bearer secret (64 lowercase hex digits). It binds on
 its first admitted cut, expires after 15 minutes unused and is dropped when
 the cut releases or aborts, or when Engram restarts. A computer with backup
@@ -1586,12 +1870,30 @@ In `archive.list`, the envelope's `protection` is the kind this computer
 would write (`account_keys` or `password`; after a purge `password`, although
 older account-key files still open here). Rows are ordered by `createdAt`
 (Unix milliseconds) descending and then by `archiveId` ascending. Only a
-published archive has a row. A readable account-key row has `locked: false`
+published archive has a row. A file in the archive folder that the local
+database doesn't know, because it was copied there or the database was replaced
+or put back, gets its row soon after the next start. It gets none if it can't be
+read, was cut off or isn't named after its own archive ID, but it stays in the
+folder. A readable account-key row has `locked: false`
 and `label`; a locked row has no label and a `reason` of `password`,
 `protection_unavailable`, `account` or `damaged`. Missing files and size
 mismatches list as `damaged`. Listing checks the header and, for an unlocked
 row, its manifest; it does not verify stream frames. `spent` marks a prior
 restore acceptance, not a prohibition on restoring again.
+
+After the trusted desktop app is admitted and the archive ID is validated,
+`archive.delete` asks for one fresh [operator confirmation](#operator-approval).
+The prompt names that exact archive ID and warns that it may be the only copy.
+Previously restored (`spent`) archives also require confirmation. If the person
+declines or presence cannot be verified, neither the file nor its row changes.
+
+After confirmation, `archive.delete` checks under the archive's lock that any
+writing or restore cut using the archive has been released or aborted. Only then
+does it remove the file and its row. If the file can't be removed, for example
+because another program on Windows has it open, the call fails and the row stays.
+If the program ends after removing the file but before removing the row, the row
+stays: it lists as `damaged`, a read refuses `archive_not_found`, and another
+confirmed `archive.delete` removes the row.
 
 Offsets and lengths count raw bytes; `bytes` is lowercase hex. A read returns
 at most 1 MiB per call, clamps at the file end and returns empty `bytes` for

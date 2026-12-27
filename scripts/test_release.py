@@ -44,12 +44,13 @@ def executable(path, script):
     path.chmod(0o755)
 
 
-def program(path, revision, version=VERSION, mark="", manifest_revision=None, store_schema="83"):
+def program(path, revision, version=VERSION, mark="", manifest_revision=None, store_schema="85",
+            store_format="83"):
     """Write a stand-in for ck-engram that reports this version and commit."""
     provenance = {"build_git_sha": manifest_revision or revision}
     if mark:
         provenance = {"build_git_sha_absence_reason": "declined_dirty"}
-    provenance["store_schema_version"] = store_schema
+    provenance |= {"store_schema_version": store_schema, "release_store_format": store_format}
     executable(path, f"""case "$1" in
   --version) echo 'ck-engram {version} ({revision[:12]}{mark})' ;;
   --manifest) echo '{json.dumps({"module": "engram", "provenance": provenance})}' ;;
@@ -431,15 +432,18 @@ class ArchiveTest(ScratchRepository):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("REHEARSAL: built without windows-arm64", result.stdout)
 
-    def test_a_release_whose_store_schema_is_unknown_is_refused(self):
+    def test_a_release_whose_store_format_is_unknown_is_refused(self):
         # Without the number the installer makes no copy of the store, and an
-        # undone upgrade would leave a store that the old program can't open.
+        # undone upgrade could leave a store that the old program can't use.
         own = assets.own_target()
-        for schema in (None, "", "0", "83-dirty"):
-            with self.subTest(schema=schema):
-                program(self.program, self.revision, store_schema=schema)
+        wrong = [({name: number}, message) for name, message in
+                 (("store_format", "names no store format to declare"), ("store_schema", "names no store schema number"))
+                 for number in (None, "", "0", "83-dirty")]
+        for numbers, reason in (*wrong, ({"store_format": "86"}, "its newest schema is 85")):
+            with self.subTest(numbers=numbers):
+                program(self.program, self.revision, **numbers)
                 self.pack_all()
-                self.assertRefused(self.assemble(ENGRAM_REQUIRES_CORE="0.25.0"), "names no store schema number")
+                self.assertRefused(self.assemble(ENGRAM_REQUIRES_CORE="0.25.0"), reason)
                 shutil.rmtree(self.built)
         program(self.program, self.revision)
         self.pack_all()

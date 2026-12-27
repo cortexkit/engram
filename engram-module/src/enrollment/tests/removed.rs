@@ -99,6 +99,30 @@ fn an_open_page_finds_out_about_the_removal_without_a_backup() {
     );
 }
 
+/// The account doesn't list a removed computer, just as a deleted account
+/// doesn't, but its backups are still there for the other computers.
+#[test]
+fn a_removed_computer_is_not_told_that_the_backups_were_deleted() {
+    let _slot = kdf();
+    let (_path, state, _, cloud) = two_computers();
+    remove_this_computer(&state, &cloud);
+    let purge = json!({
+        "confirmPhrase": "delete my cloud backups permanently",
+        "accountJwt": "account.sign.in",
+    });
+    let refusal = state.purge(&purge).unwrap_err();
+    assert_eq!(refusal.0, "device_not_enrolled", "{refusal:?}");
+    let store = state.store.as_ref().unwrap();
+    assert!(!store.cloud_purged().unwrap());
+    assert!(store.pending_purge().unwrap().is_none());
+    assert!(!state.enrollment().unwrap().cloud_purged);
+
+    // An account that is gone lists nobody, and that still counts as deleted.
+    cloud.state.lock().unwrap().answer_all = Some((404, "account not found"));
+    assert_eq!(state.purge(&purge).unwrap()["purged"], true);
+    assert!(state.enrollment().unwrap().cloud_purged);
+}
+
 #[test]
 fn reads_on_a_removed_computer_say_that_it_was_removed() {
     let _slot = kdf();

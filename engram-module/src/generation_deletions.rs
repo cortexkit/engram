@@ -82,7 +82,7 @@ impl ReadChain {
             Some(row) => Some(row.manifest_object_id),
             None if deleted_ranks(&self.0, device).any(|(deleted, _)| deleted == rank) => {
                 let target = target.ok_or_else(chain_unavailable)?;
-                cloud_generation_row(target, ks, device, rank, true)?
+                cloud_generation_row(target, ks, device, rank, false)?
                     .as_ref()
                     .map(generation_manifest_id)
                     .transpose()?
@@ -93,22 +93,22 @@ impl ReadChain {
     }
 }
 
+/// The cloud's row of one backup. It asks for the page that starts there: the
+/// cloud lists the backups of all computers in one order, and works out for each
+/// row whether that backup can be deleted.
 pub(crate) fn cloud_generation_row(
     target: &CloudTarget,
     ks: &Keystore,
     device: Id,
     rank: u64,
-    single_page: bool,
+    retry: bool,
 ) -> Result<Option<serde_json::Value>, ReadError> {
     if rank == 0 {
         return Ok(None);
     }
-    let rows = if single_page {
-        target.restore_generation_page(&ks.account_id, &ks.device_pseudonym, &device, rank)
-    } else {
-        target.get_generations(&ks.account_id)
-    }
-    .map_err(cloud_read_error)?;
+    let rows = target
+        .restore_generation_page(&ks.account_id, &ks.device_pseudonym, &device, rank, retry)
+        .map_err(cloud_read_error)?;
     Ok(rows.into_iter().find(|row| {
         row["device"].as_str().and_then(crate::hex_to_16) == Some(device)
             && row["rank"].as_u64() == Some(rank)

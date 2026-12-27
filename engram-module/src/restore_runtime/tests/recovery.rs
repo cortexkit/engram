@@ -1,3 +1,4 @@
+use crate::restore_runtime::RESTORE_AFTER_ENTRY_COMMIT;
 use crate::test_support::*;
 use crate::*;
 
@@ -61,6 +62,60 @@ fn live_entry_id_shapes_complete_an_ordinary_multi_entry_restore() {
         );
     }
 
+    drop(state);
+    let _ = std::fs::remove_dir_all(data_home);
+    let _ = std::fs::remove_dir_all(target_root);
+}
+
+/// Each entry is installed against its own part of the plan. With another
+/// entry's part, its replaced and deleted files would look like files that
+/// appeared after the user agreed, and the restore would refuse or keep them.
+#[test]
+fn overwriting_several_entries_checks_each_against_its_own_plan() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    let entries = [("many/a", 0x11), ("many/b", 0x22), ("many/c", 0x33)];
+    let declarations =
+        entries.map(|(entry_id, byte)| (entry_id, entry_id.split_once('/').unwrap().1, byte));
+    write_fleet_module_entries(&data_home, "many", &declarations);
+    state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let generation = state
+        .store
+        .as_ref()
+        .unwrap()
+        .unpublished_generation(None)
+        .unwrap()
+        .unwrap();
+    let target_root = short_test_dir("own-plan");
+    let live = |entry_id: &str| {
+        target_root.join(engram_core::restore::restore_entry_key(entry_id).unwrap())
+    };
+    // Entries with one, two and three changes, so that a shifted part of the
+    // plan can't fit another entry.
+    for (extra, (entry_id, _)) in entries.iter().enumerate() {
+        std::fs::create_dir_all(live(entry_id)).unwrap();
+        std::fs::write(live(entry_id).join("data.bin"), entry_id.as_bytes()).unwrap();
+        for n in 0..extra {
+            std::fs::write(live(entry_id).join(format!("extra{n}")), b"live only").unwrap();
+        }
+    }
+
+    let result = state
+        .restore_run(&json!({
+            "generation": generation.device_seq,
+            "targetRoot": target_root,
+            "overwrite": true,
+            "keepBackup": false,
+            "captureOnly": true,
+        }))
+        .unwrap();
+
+    assert_eq!(result["retainedUnconsentedData"], json!([]));
+    for (entry_id, byte) in entries {
+        assert_single_file(&live(entry_id), "data.bin", &vec![byte; 96_000]);
+    }
     drop(state);
     let _ = std::fs::remove_dir_all(data_home);
     let _ = std::fs::remove_dir_all(target_root);
@@ -159,6 +214,55 @@ fn restore_run_maps_target_in_use_and_lists_entries_already_committed() {
         &[],
     );
     assert_eq!(code, "restore_failed");
+}
+
+/// A person who only reads that an entry was refused would think that nothing changed.
+#[test]
+fn every_refusal_of_an_install_names_the_entries_that_are_already_in_place() {
+    use engram_core::restore::RestoreError;
+    let io = || std::io::Error::other("no disk");
+    let path = std::path::PathBuf::from("restore-target");
+    let errors = || {
+        [
+            RestoreError::TargetInUse {
+                path: path.clone(),
+                source: io(),
+            },
+            RestoreError::UnsupportedReparsePoint {
+                path: path.clone(),
+                tag: 1,
+            },
+            RestoreError::PreparedContentChanged {
+                entry_id: "b/two".into(),
+                path: path.clone(),
+            },
+            RestoreError::PreparedExpectationMissing {
+                entry_id: "b/two".into(),
+            },
+            RestoreError::JournalWrite(io()),
+            RestoreError::PostSwapJournalFailure {
+                write: Box::new(RestoreError::JournalWrite(io())),
+                rollback: Box::new(RestoreError::Io(io())),
+            },
+            RestoreError::PlanChanged {
+                entry_id: "b/two".into(),
+                consequences: Vec::new(),
+            },
+            RestoreError::ValidationFailed("other".into()),
+        ]
+    };
+    for error in errors() {
+        let (_, message) = restore_install_refusal("b/two", error, &["a/one".to_string()]);
+        assert!(
+            message.contains("already committed by this restore stay committed: a/one"),
+            "{message}"
+        );
+        assert!(!message.contains("before installation"), "{message}");
+    }
+    for error in errors() {
+        let (_, message) = restore_install_refusal("b/two", error, &[]);
+        assert!(!message.contains("already committed"), "{message}");
+    }
 }
 
 // Windows-only: a handle opened without FILE_SHARE_DELETE blocks renaming
@@ -806,7 +910,7 @@ fn restore_journal_write_failures_have_their_own_code_and_preserve_originals() {
 #[test]
 fn restore_post_swap_journal_failures_park_prepared_and_restore_preimage() {
     let _kdf_slot = crate::test_support::kdf();
-    for failed_state in ["installed", "validated_offline", "committed"] {
+    for failed_write in ["installed", "validated_offline", "committed", "author"] {
         for absent in [false, true] {
             let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
             if absent {
@@ -815,10 +919,23 @@ fn restore_post_swap_journal_failures_park_prepared_and_restore_preimage() {
                 std::fs::write(live_entry.join("data.bin"), b"original").unwrap();
             }
             let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
-            conn.execute_batch(&format!(
+            if failed_write == "author" {
+                // A failed author insert must never leave the entry committed, even
+                // briefly before filesystem rollback writes its own journal state.
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_restore_author BEFORE INSERT ON restored_module_authors
+                     BEGIN SELECT RAISE(FAIL, 'author unavailable'); END;
+                     CREATE TRIGGER reject_late_rollback BEFORE UPDATE ON restore_journal
+                     WHEN OLD.state = 'committed' AND NEW.state = 'rolled_back'
+                     BEGIN SELECT RAISE(FAIL, 'failed author insert left a committed row'); END;",
+                )
+                .unwrap();
+            } else {
+                conn.execute_batch(&format!(
                 "CREATE TRIGGER fail_restore_record BEFORE INSERT ON restore_journal
-                 WHEN NEW.state = '{failed_state}' BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;"
-            )).unwrap();
+                 WHEN NEW.state = '{failed_write}' BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;"
+                )).unwrap();
+            }
             let error = state
                 .restore_run(&json!({
                     "generation": generation, "targetRoot": target_root,
@@ -827,13 +944,20 @@ fn restore_post_swap_journal_failures_park_prepared_and_restore_preimage() {
                 .unwrap_err();
             assert_eq!(
                 error.0, "restore_journal_failed",
-                "{failed_state}: {error:?}"
+                "{failed_write}: {error:?}"
             );
             assert_eq!(
                 latest_restore_state(&conn),
                 "rolled_back",
-                "failed transition: {failed_state}"
+                "failed write: {failed_write}"
             );
+            assert!(state
+                .store
+                .as_ref()
+                .unwrap()
+                .restored_authors("configs")
+                .unwrap()
+                .is_empty());
             let scratch = journal_failure_scratch(&target_root);
             assert_single_file(
                 &scratch.join("tmp/configs_tree"),
@@ -1149,6 +1273,7 @@ fn restore_journal_plan_bytes_are_linear_in_entry_count() {
         let plan_bytes = serde_json::to_vec(&detail).unwrap().len() as u64;
         let mut journal = StoreJournal {
             job: None,
+            origin: None,
             store: &store,
             restore_id: [42; 16],
             detail,
@@ -1216,6 +1341,7 @@ fn restore_journal_preparation_evidence_survives_reopen_and_progress() {
     };
     let mut journal = StoreJournal {
         job: None,
+        origin: None,
         store: &store,
         restore_id: id,
         detail,
@@ -1282,6 +1408,7 @@ fn restore_recovery_before_park_leaves_zero_unrecovered_runs() {
     store.delete_restore_run(id).unwrap();
     let mut journal = StoreJournal {
         job: None,
+        origin: None,
         store: &store,
         restore_id: id,
         detail,
@@ -1340,6 +1467,7 @@ fn seed_shared_startup_restore(
     store.delete_restore_run(restore_id).unwrap();
     let mut journal = StoreJournal {
         job: None,
+        origin: None,
         store,
         restore_id,
         detail,
@@ -1419,6 +1547,63 @@ fn ambiguous_restore_health_names_paths_and_manual_repair_allows_startup() {
     );
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The files of an interrupted restore stay on this computer when its backup
+/// setup goes away, so the record that names them has to stay, too.
+#[test]
+fn an_ambiguous_restore_stays_guarded_after_the_enrollment_is_gone() {
+    let _kdf_slot = crate::test_support::kdf();
+    for replacing in [false, true] {
+        let id = [0x4a; 16];
+        let (path, descriptor, live) = startup_restore_fixture(id, "installed", true, true);
+        upgrade_startup_fixture_to_shared(&descriptor, id);
+        let undo = path
+            .join("restore")
+            .join(hex16(&id))
+            .join("undo")
+            .join("configs_tree");
+        std::fs::write(live.join("data.bin"), b"owner wrote here").unwrap();
+        {
+            let store = engram_store::EngramStore::open(&descriptor).unwrap();
+            if replacing {
+                store.clear_for_replacement(None, false).unwrap();
+            } else {
+                store.clear_for_unenroll().unwrap();
+            }
+        }
+
+        let state = startup_restore_state(&path, &descriptor);
+        state.recover_pending_restore_runs().unwrap();
+        let refusal = state.check_restore_recovery_paths([&live]).unwrap_err();
+        assert_eq!(refusal.0, "restore_recovery_pending");
+        assert!(refusal.1.contains("configs_tree"), "{}", refusal.1);
+        state
+            .check_restore_recovery_paths([path.join("unrelated")])
+            .unwrap();
+        assert_eq!(
+            std::fs::read(live.join("data.bin")).unwrap(),
+            b"owner wrote here"
+        );
+        assert_eq!(
+            std::fs::read(undo.join("data.bin")).unwrap(),
+            b"pre-restore data"
+        );
+        drop(state);
+
+        // The repair that a person makes still ends it.
+        std::fs::rename(&live, path.join("saved-live")).unwrap();
+        std::fs::rename(&undo, &live).unwrap();
+        let state = startup_restore_state(&path, &descriptor);
+        state.recover_pending_restore_runs().unwrap();
+        state.check_restore_recovery_paths([&live]).unwrap();
+        assert_eq!(
+            state.store.as_ref().unwrap().restore_rows(id).unwrap()[0].state,
+            "rolled_back"
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }
 
 fn seed_restore_unit_staging(
@@ -1530,6 +1715,7 @@ async fn restore_run_refuses_overlapping_install_targets_including_selection_all
             serde_json::to_vec(&json!({"method":RESTORE_RUN_OP,"params":params})).unwrap(),
         )
         .unwrap();
+        crate::test_support::bind_operator(&state, 7, 1);
         handle_management_request(request, &tx, &state)
             .await
             .unwrap();
@@ -2124,12 +2310,15 @@ fn target_sibling_journal_recovers_every_crash_state_and_expires_backups() {
                 b"restored data"
             );
             assert_eq!(
-                state.pre_restore_copies_status()[0]["path"],
+                state.pre_restore_copies_status(&state.restore_run_statuses())[0]["path"],
                 backup.to_string_lossy().as_ref()
             );
             state.sweep_restore_retention(unix_now_secs());
             assert!(copy.exists());
-            state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+            sweep_expired_copies(
+                &state,
+                unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1,
+            );
             assert!(!scratch.exists());
             assert!(state
                 .store
@@ -2174,20 +2363,195 @@ fn target_sibling_retained_copy_expires_only_after_seven_days() {
     row.detail_blob = Some(serde_json::to_vec(&detail).unwrap());
     store.put_restore_state(&row).unwrap();
     assert_eq!(
-        state.pre_restore_copies_status()[0]["path"],
+        state.pre_restore_copies_status(&state.restore_run_statuses())[0]["path"],
         scratch.join("restore-backups").to_string_lossy().as_ref()
     );
     state.sweep_restore_retention(unix_now_secs());
     assert!(copy.exists());
     assert!(!store.restore_rows(restore_id).unwrap().is_empty());
-    let sweep =
-        state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+    let sweep = sweep_expired_copies(
+        &state,
+        unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1,
+    );
     assert_eq!(
         sweep.removed_pre_restore_copies,
         vec![scratch.join("restore-backups")]
     );
     assert!(!scratch.exists());
     assert!(store.restore_rows(restore_id).unwrap().is_empty());
+}
+
+/// Kept originals of `count` entries, each beside its own target, in one
+/// committed run that recorded `keepBackup: true`.
+fn committed_run_with_sibling_copies(
+    path: &std::path::Path,
+    store: &engram_store::EngramStore,
+    restore_id: [u8; 16],
+    count: usize,
+) -> std::collections::BTreeSet<PathBuf> {
+    use engram_core::restore::{PreparedEntry, RestoreJournal, RestoreState};
+    let mut detail = RestoreJournalDetail {
+        paths: None,
+        target_root: path.join("restore-target"),
+        keep_backup: true,
+        consented_plan: Vec::new(),
+        scratch_dirs: Default::default(),
+        targets: Default::default(),
+        preparations: Default::default(),
+        damaged: Default::default(),
+    };
+    let ids: Vec<_> = (0..count).map(|n| format!("configs/tree{n}")).collect();
+    let mut copies = std::collections::BTreeSet::new();
+    for id in &ids {
+        let key = engram_core::restore::restore_entry_key(id).unwrap();
+        let target = path.join("restore-target").join(&key);
+        let scratch =
+            engram_core::restore::target_scratch_dir(&target, &hex16(&restore_id)).unwrap();
+        let copy = scratch.join("restore-backups");
+        std::fs::create_dir_all(copy.join(&key)).unwrap();
+        std::fs::write(copy.join(&key).join("data.bin"), b"original").unwrap();
+        detail.targets.insert(id.clone(), target);
+        detail.scratch_dirs.insert(id.clone(), scratch);
+        copies.insert(copy);
+    }
+    assert_eq!(copies.len(), count);
+    let mut journal = StoreJournal {
+        job: None,
+        origin: None,
+        store,
+        restore_id,
+        detail,
+    };
+    for id in &ids {
+        journal
+            .record_preparation(id, RestoreState::Prepared, PreparedEntry::default())
+            .unwrap();
+        journal.record(id, RestoreState::Committed).unwrap();
+    }
+    copies
+}
+
+#[test]
+fn restore_housekeeping_reads_each_run_once_however_many_copies_it_kept() {
+    use rusqlite::trace::TraceEvent;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _kdf_slot = crate::test_support::kdf();
+    for count in [1, 12] {
+        let id = [0xDA; 16];
+        let (path, descriptor, _) = startup_restore_fixture([0xDB; 16], "committed", false, true);
+        let state = startup_restore_state(&path, &descriptor);
+        let store = state.store.as_ref().unwrap();
+        store.delete_restore_run([0xDB; 16]).unwrap();
+        let copies = committed_run_with_sibling_copies(&path, store, id, count);
+
+        let reads = |run: &mut dyn FnMut()| {
+            let details = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&details);
+            store
+                .with_test_sql_trace(
+                    move |event| {
+                        if let TraceEvent::Stmt(_, sql) = event {
+                            if sql.contains("SELECT detail_blob FROM restore_run_details") {
+                                observed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    },
+                    run,
+                )
+                .unwrap();
+            details.load(Ordering::Relaxed)
+        };
+
+        let mut status = json!(null);
+        let status_reads = reads(&mut || {
+            let runs = state.restore_run_statuses();
+            status = state.pre_restore_copies_status(&runs);
+            assert_eq!(state.unconsented_restore_copies_status(&runs), json!([]));
+        });
+        assert_eq!(status_reads, 1, "{count} copies");
+        let status = status.as_array().unwrap();
+        assert_eq!(status.len(), count);
+        for copy in status {
+            assert_eq!(copy["runState"], "committed");
+            assert!(copy["expiresUnix"].is_number());
+            assert!(copy["retentionError"].is_null());
+        }
+
+        let expired = unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1;
+        let mut sweep = RestoreRetentionSweep::default();
+        for look in [expired, expired + EXPIRED_COPY_SECOND_LOOK_SECS] {
+            assert!(sweep.removed_pre_restore_copies.is_empty());
+            let sweep_reads = reads(&mut || sweep = state.sweep_restore_retention(look));
+            assert_eq!(sweep_reads, 1, "{count} copies");
+        }
+        assert_eq!(
+            std::collections::BTreeSet::from_iter(sweep.removed_pre_restore_copies),
+            copies
+        );
+        assert_eq!(sweep.pruned_runs, [id]);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
+fn expired_originals_are_not_forgotten_when_their_drive_is_missing() {
+    let _kdf_slot = crate::test_support::kdf();
+    let fixture = [0xDB; 16];
+    let id = [0xD9; 16];
+    let (path, descriptor, _) = startup_restore_fixture(fixture, "committed", false, true);
+    let state = startup_restore_state(&path, &descriptor);
+    let store = state.store.as_ref().unwrap();
+    store.delete_restore_run(fixture).unwrap();
+    let copies = committed_run_with_sibling_copies(&path, store, id, 1);
+    let copy = copies.first().unwrap();
+    let parent = copy.parent().unwrap().parent().unwrap();
+    let unplugged = path.join("unplugged");
+    std::fs::rename(parent, &unplugged).unwrap();
+
+    let expired = restore_run_last_updated(&state, id) + PRE_RESTORE_COPY_RETENTION_SECS;
+    let sweep = sweep_expired_copies(&state, expired);
+    assert!(sweep.pruned_runs.is_empty());
+    std::fs::rename(&unplugged, parent).unwrap();
+    assert!(copy.is_dir());
+    let sweep = state.sweep_restore_retention(expired + 2 * EXPIRED_COPY_SECOND_LOOK_SECS);
+    assert_eq!(sweep.removed_pre_restore_copies, vec![copy.clone()]);
+    assert_eq!(sweep.pruned_runs, [id]);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Runs of older versions record the consent in every row. One row that says no
+/// keeps the originals of the whole run.
+#[test]
+fn legacy_copy_is_kept_when_one_entry_did_not_agree_to_its_removal() {
+    let _kdf_slot = crate::test_support::kdf();
+    let id = [0xDC; 16];
+    let (path, descriptor, _) = startup_restore_fixture(id, "committed", false, true);
+    add_startup_restore_row(&descriptor, id, "other/tree", "committed");
+    let copy = plant_pre_restore_copy(&path, id);
+    let state = startup_restore_state(&path, &descriptor);
+    let store = state.store.as_ref().unwrap();
+    let mut row = store.restore_rows(id).unwrap().pop().unwrap();
+    assert_eq!(row.entry_id, "other/tree");
+    let mut detail: RestoreJournalDetail =
+        serde_json::from_slice(row.detail_blob.as_ref().unwrap()).unwrap();
+    detail.keep_backup = false;
+    row.detail_blob = Some(serde_json::to_vec(&detail).unwrap());
+    store.put_restore_state(&row).unwrap();
+
+    let status = state.pre_restore_copies_status(&state.restore_run_statuses());
+    assert!(status[0]["expiresUnix"].is_null());
+    assert!(status[0]["retentionError"].is_null());
+    let sweep = sweep_expired_copies(
+        &state,
+        unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1,
+    );
+    assert!(sweep.removed_pre_restore_copies.is_empty());
+    assert_single_file(&copy.join("configs_tree"), "data.bin", b"pre-restore data");
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
@@ -2226,6 +2590,7 @@ fn store_journal_read_failure_is_not_an_empty_success() {
     .unwrap();
     let journal = StoreJournal {
         job: None,
+        origin: None,
         store: &store,
         restore_id,
         detail,
@@ -2305,11 +2670,16 @@ fn recorded_keep_backup_copy_expires_after_retention() {
     let backup = path.join("restore-backups").join(hex16(&restore_id));
     std::fs::create_dir_all(&backup).unwrap();
     std::fs::write(backup.join("original"), b"consented copy").unwrap();
-    assert!(state.pre_restore_copies_status()[0]["expiresUnix"].is_number());
+    assert!(
+        state.pre_restore_copies_status(&state.restore_run_statuses())[0]["expiresUnix"]
+            .is_number()
+    );
     assert_eq!(
-        state
-            .sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1)
-            .removed_pre_restore_copies,
+        sweep_expired_copies(
+            &state,
+            unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1
+        )
+        .removed_pre_restore_copies,
         vec![backup.clone()]
     );
     assert!(!backup.exists());
@@ -2324,13 +2694,16 @@ fn unconsented_restore_copies_are_visible_with_size_creation_and_no_expiry() {
     let backup = path.join("restore-unconsented").join(hex16(&restore_id));
     std::fs::create_dir_all(backup.join("entry")).unwrap();
     std::fs::write(backup.join("entry/private"), b"secret").unwrap();
-    let status = state.unconsented_restore_copies_status();
+    let status = state.unconsented_restore_copies_status(&state.restore_run_statuses());
     assert_eq!(status[0]["restoreId"], hex16(&restore_id));
     assert_eq!(status[0]["path"], backup.to_string_lossy().as_ref());
     assert_eq!(status[0]["sizeBytes"], 6);
     assert!(status[0]["createdUnix"].is_number() || status[0]["createdError"].is_string());
     assert!(status[0]["expiresUnix"].is_null());
-    state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+    sweep_expired_copies(
+        &state,
+        unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1,
+    );
     assert_eq!(
         std::fs::read(backup.join("entry/private")).unwrap(),
         b"secret"
@@ -3122,6 +3495,7 @@ fn startup_retires_readonly_original_and_restored_trees() {
         store.delete_restore_run(id).unwrap();
         let mut journal = StoreJournal {
             job: None,
+            origin: None,
             store: &store,
             restore_id: id,
             detail,
@@ -3171,8 +3545,10 @@ fn startup_retries_expired_readonly_copy_without_chmodding_outside_link_target()
     }
 
     let state = startup_restore_state(&path, &descriptor);
-    let sweep =
-        state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+    let sweep = sweep_expired_copies(
+        &state,
+        unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1,
+    );
     assert_eq!(sweep.removed_pre_restore_copies, [copy]);
     assert_eq!(
         std::fs::symlink_metadata(&outside)
@@ -3240,7 +3616,7 @@ fn pre_restore_copy_survives_until_expiry_and_is_removed_after_it() {
     let committed = restore_run_last_updated(&state, restore_id);
     let expiry = committed + PRE_RESTORE_COPY_RETENTION_SECS;
 
-    let status = state.pre_restore_copies_status();
+    let status = state.pre_restore_copies_status(&state.restore_run_statuses());
     assert_eq!(status[0]["restoreId"], json!(hex16(&restore_id)));
     assert_eq!(status[0]["runState"], json!("committed"));
     assert_eq!(status[0]["committedUnix"], json!(committed));
@@ -3253,17 +3629,53 @@ fn pre_restore_copy_survives_until_expiry_and_is_removed_after_it() {
         "kept until expiry"
     );
 
-    let sweep = state.sweep_restore_retention(expiry);
+    let sweep = sweep_expired_copies(&state, expiry);
     assert_eq!(sweep.removed_pre_restore_copies, vec![copy.clone()]);
     assert!(!copy.exists(), "removed once expired");
     assert!(path.join("restore-backups").is_dir());
     assert_eq!(sweep.pruned_runs, vec![restore_id]);
-    assert_eq!(state.pre_restore_copies_status(), json!([]));
+    assert_eq!(
+        state.pre_restore_copies_status(&state.restore_run_statuses()),
+        json!([])
+    );
     assert_eq!(
         std::fs::read(live_entry.join("data.bin")).unwrap(),
         b"restored data",
         "retention never touches the live target"
     );
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// The clock is ahead for one look and right again for the next. Later the copy
+/// really expires, and a second look on another day removes it.
+#[test]
+fn pre_restore_copy_survives_a_clock_that_is_wrong_for_one_look() {
+    let _kdf_slot = crate::test_support::kdf();
+    const DAY: i64 = 24 * 60 * 60;
+    let restore_id = [0xBA; 16];
+    let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
+    let copy = plant_pre_restore_copy(&path, restore_id);
+    let state = startup_restore_state(&path, &descriptor);
+    let expiry = restore_run_last_updated(&state, restore_id) + PRE_RESTORE_COPY_RETENTION_SECS;
+    for (look, why) in [
+        (expiry + DAY, "a wrong clock"),
+        (expiry - DAY, "the right one"),
+        (expiry + 3 * DAY, "wrong again: the first look is forgotten"),
+    ] {
+        let sweep = state.sweep_restore_retention(look);
+        assert!(sweep.removed_pre_restore_copies.is_empty(), "{why}");
+        assert!(sweep.pruned_runs.is_empty(), "{why}");
+        assert!(copy.join("configs_tree/data.bin").exists(), "{why}");
+    }
+    // The first look with the right clock finds a note from the future.
+    for look in [expiry + 1, expiry + DAY] {
+        let sweep = state.sweep_restore_retention(look);
+        assert!(sweep.removed_pre_restore_copies.is_empty());
+    }
+    let sweep = state.sweep_restore_retention(expiry + 1 + DAY);
+    assert_eq!(sweep.removed_pre_restore_copies, vec![copy]);
+    assert_eq!(sweep.pruned_runs, vec![restore_id]);
     drop(state);
     let _ = std::fs::remove_dir_all(path);
 }
@@ -3287,11 +3699,11 @@ fn pre_restore_copy_of_uncommitted_run_is_never_removed() {
         let copy = plant_pre_restore_copy(&path, restore_id);
         let state = startup_restore_state(&path, &descriptor);
 
-        let status = state.pre_restore_copies_status();
+        let status = state.pre_restore_copies_status(&state.restore_run_statuses());
         assert_eq!(status[0]["expiresUnix"], json!(null), "{states:?}");
         assert_ne!(status[0]["runState"], json!("committed"), "{states:?}");
 
-        let sweep = state.sweep_restore_retention(far_future);
+        let sweep = sweep_expired_copies(&state, far_future);
         assert!(sweep.removed_pre_restore_copies.is_empty(), "{states:?}");
         assert!(copy.join("configs_tree/data.bin").exists(), "{states:?}");
         assert!(
@@ -3458,30 +3870,11 @@ async fn startup_without_pending_restore_runs_leaves_completed_data_untouched() 
 }
 
 #[test]
-fn a_restore_notes_whose_backup_it_is_before_the_first_file_is_in_place() {
-    struct Hook;
-    impl Drop for Hook {
-        fn drop(&mut self) {
-            RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| hook.borrow_mut().take());
-        }
-    }
+fn restored_authors_survive_a_restart_at_the_journal_commit() {
+    struct Interrupted;
     let _kdf_slot = crate::test_support::kdf();
-    let (path, state, generation, target_root, _) = restore_safety_fixture(true);
+    let (path, state, generation, target_root, live) = restore_safety_fixture(true);
     let own = state.enrollment().unwrap().device_pseudonym;
-    let authors = || {
-        let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
-        let mut rows = db
-            .prepare("SELECT module_id,author FROM restored_module_authors")
-            .unwrap();
-        let rows = rows
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        rows
-    };
     let run = |extra: &str, value: bool| {
         state.restore_run(&json!({
             "generation": generation,
@@ -3492,25 +3885,63 @@ fn a_restore_notes_whose_backup_it_is_before_the_first_file_is_in_place() {
     };
     run("dryRun", true).unwrap();
     assert_eq!(run("overwrite", false).unwrap_err().0, "would_overwrite");
-    assert!(authors().is_empty(), "nothing was restored");
+    assert!(state
+        .store
+        .as_ref()
+        .unwrap()
+        .restored_authors("configs")
+        .unwrap()
+        .is_empty());
 
-    let (seen, before_install) = std::sync::mpsc::channel();
+    // The refused overwrite can leave a prepared row for its own run.
+    let active_journal_state = |db: &rusqlite::Connection| {
+        db.query_row(
+            "SELECT state FROM restore_journal WHERE state != 'prepared'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
     let database = path.join("store.db");
-    let _hook = Hook;
-    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move |_: &str, _: &std::path::Path| {
-            let count = rusqlite::Connection::open(&database)
-                .unwrap()
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_, _| {
+            let db = rusqlite::Connection::open(&database).unwrap();
+            assert_eq!(active_journal_state(&db), "installed");
+            let count = db
                 .query_row("SELECT count(*) FROM restored_module_authors", [], |row| {
                     row.get::<_, i64>(0)
                 })
                 .unwrap();
-            seen.send(count).unwrap();
+            assert_eq!(count, 0, "the swap is not yet committed");
+            Ok(())
         }));
     });
-    run("overwrite", true).unwrap();
-    assert_eq!(before_install.try_iter().collect::<Vec<_>>(), [1]);
-    assert_eq!(authors(), [("configs".to_owned(), own.to_vec())]);
+    RESTORE_AFTER_ENTRY_COMMIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| std::panic::panic_any(Interrupted)));
+    });
+    let interrupted =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run("overwrite", true)));
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| *hook.borrow_mut() = None);
+    RESTORE_AFTER_ENTRY_COMMIT.with(|hook| *hook.borrow_mut() = None);
+    assert!(interrupted.unwrap_err().is::<Interrupted>());
+    drop(state);
+
+    let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    assert_eq!(active_journal_state(&db), "committed");
+    drop(db);
+    let (_, state) = ceremony_test_state_at(path.clone());
+    assert_eq!(
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .restored_authors("configs")
+            .unwrap(),
+        [own].into(),
+        "the author must already be durable at the committed journal transition"
+    );
+    boot_recovery(&state).unwrap();
+    assert_single_file(&live, "data.bin", &vec![0x5a; 96_000]);
 
     drop(state);
     let _ = std::fs::remove_dir_all(path);

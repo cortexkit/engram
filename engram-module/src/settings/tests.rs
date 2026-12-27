@@ -784,7 +784,7 @@ fn view(generation: u64, status: ConfigStatus, backup_hour: Option<u8>) -> Confi
 
 fn new_state() -> Arc<EngramState> {
     Arc::new(EngramState {
-        settings: Current::default(),
+        settings: Current::default().into(),
         ..EngramState::default()
     })
 }

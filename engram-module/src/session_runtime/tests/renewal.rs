@@ -76,7 +76,7 @@ fn renewal_defers_while_a_door_mint_is_in_flight_real_worker() {
         });
         let while_held = outcome.recv_timeout(Duration::from_secs(5));
         release.send(()).unwrap();
-        assert!(door.join().unwrap().is_some());
+        assert!(door.join().unwrap().is_ok());
         assert!(
             matches!(while_held, Ok(session::renewal::Outcome::RetrySetup)),
             "renewal must return RetrySetup before the door's mint reply is released"
@@ -104,6 +104,7 @@ fn renewal_retries_after_a_server_side_mint_failure_real_worker() {
         (500, *b"renew-mint-500!!"),
         (503, *b"renew-mint-503!!"),
         (429, *b"renew-mint-429!!"),
+        (408, *b"renew-mint-408!!"),
     ] {
         let _kdf = kdf();
         let _serial = SESSION_FIX_TESTS

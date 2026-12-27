@@ -1835,7 +1835,7 @@ impl<B: SqlBackend> SqlRows<B> {
                 .map(|device| vec![SqlParam::Blob(device.to_vec())])
                 .collect::<Vec<_>>();
             self.write_values("INSERT INTO v2_roster(device) VALUES", &values, "", false)?;
-            self.remove_unrostered_device_names()?;
+            self.remove_unused_device_names()?;
             return Ok(());
         }
         if let Effect::SetReseedPending(devices) = effect {
@@ -2512,6 +2512,17 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 .map(|row| fixed(row.device.clone(), "device"))
                 .collect::<R<Vec<_>>>()?,
         })
+    }
+
+    fn device_enrolled(&self, device: &Pseudonym) -> R<bool> {
+        let rows = self
+            .counting
+            .query_typed::<V2RosterSqlRow>(
+                "SELECT device FROM v2_roster WHERE device=?",
+                &[SqlParam::Blob(device.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(rows.first().is_some_and(|row| row.device == device))
     }
 
     fn wrapper(&self, locator: &[u8; 32]) -> R<Option<WrapperRow>> {

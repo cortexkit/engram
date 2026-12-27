@@ -13,8 +13,8 @@ use crate::{
         account_gone::{ceremony_pending, ACCOUNT_EXISTS},
         recovery_seal::{vault_genesis, RecoverySealKey},
     },
-    https::{proxy_fault_behind, ProxyFault},
-    keystore::{backup_setup::PendingSetup, KeystoreError, KeystoreFile},
+    https::{local_fault_behind, LocalFault},
+    keystore::{backup_setup::PendingSetup, KeystoreError, KeystoreFile, OLD_KEYS_UNREADABLE},
     EngramState,
 };
 
@@ -200,6 +200,10 @@ async fn run_attempt(
     if !folder_takes_keys(&file).await {
         return Err(Setup::failure("internal"));
     }
+    // A vault that doesn't answer yet is waited for below.
+    if let Err(KeystoreError::KeysUnreadable(_)) = can_keep_keys(&file).await {
+        return Err(Setup::failure(OLD_KEYS_UNREADABLE));
+    }
     let unfinished = Arc::clone(state);
     if blocking(move || unfinished.finish_setting_aside())
         .await
@@ -233,6 +237,14 @@ async fn run_attempt(
         let (Some(account), Some(seal)) = (check.account, check.key) else {
             return Err(check.setup);
         };
+        // Now the vault has answered, and nobody has confirmed anything yet.
+        match can_keep_keys(&file).await {
+            Ok(()) => {}
+            Err(KeystoreError::KeysUnreadable(_)) => {
+                return Err(Setup::failure(OLD_KEYS_UNREADABLE));
+            }
+            Err(_) => return Err(Setup::failure("vault_unavailable")),
+        }
         let recovery_key_id = seal.id;
         let keys =
             vault_genesis(account, Some(quota), seal).map_err(|_| Setup::failure("internal"))?;
@@ -293,6 +305,13 @@ pub(super) async fn folder_takes_keys(file: &KeystoreFile) -> bool {
         );
     }
     !unsupported
+}
+
+/// Whether the new keys could be installed beside what the vault holds (see
+/// `check_can_keep_keys`).
+pub(super) async fn can_keep_keys(file: &KeystoreFile) -> Result<(), KeystoreError> {
+    let file = file.clone();
+    blocking(move || file.check_can_keep_keys()).await
 }
 
 enum Confirmation {
@@ -463,9 +482,9 @@ async fn make_room(state: &Arc<EngramState>, cancel: &CancellationToken) -> Resu
             "busy" if started.elapsed() < SHORT_WAIT => pause(cancel, SHORT_RETRY).await?,
             "keys_unavailable" | "keys_missing" => return Err(Setup::failure("vault_unavailable")),
             "cloud_unreachable" | "gateway_refused" => {
-                let fault = proxy_fault_behind(&code, &detail);
+                let fault = local_fault_behind(&code, &detail);
                 return Err(Setup::failure(
-                    fault.map_or("cloud_unavailable", ProxyFault::code),
+                    fault.map_or("cloud_unavailable", LocalFault::code),
                 ));
             }
             _ => return Err(Setup::failure("internal")),
@@ -482,14 +501,14 @@ enum Upload {
     AccountInactive,
     OldBackupCleanup { until_ms: Option<u64> },
     Refused,
-    NotPastProxy(ProxyFault),
+    NotPastProxy(LocalFault),
     Internal,
 }
 
 impl Upload {
     /// The end of an upload whose last request got no answer, and that can't be in
     /// the cloud.
-    fn unanswered(fault: Option<ProxyFault>) -> Self {
+    fn unanswered(fault: Option<LocalFault>) -> Self {
         fault.map_or(Self::Refused, Self::NotPastProxy)
     }
 }
@@ -720,7 +739,7 @@ async fn save(
                 return Err(KeystoreError::AlreadyEnrolled);
             }
             if let Some(store) = store {
-                if ceremony_pending(&store, gone)
+                if ceremony_pending(&store, gone, None)
                     .map_err(|_| KeystoreError::Conflict("pending ceremonies could not be read"))?
                 {
                     return Err(KeystoreError::Conflict(
@@ -882,7 +901,7 @@ fn retryable(setup: &Setup) -> bool {
     matches!(
         setup.reason,
         Some("vault_unavailable" | "cloud_unavailable")
-    ) || setup.reason.and_then(ProxyFault::from_code).is_some()
+    ) || setup.reason.and_then(LocalFault::from_code).is_some()
 }
 
 pub(super) fn account_failure(error: account::Error) -> Setup {
@@ -890,8 +909,9 @@ pub(super) fn account_failure(error: account::Error) -> Setup {
         account::Error::Refused { code, .. } => match code.as_str() {
             "out_of_credit" => Setup::new(State::NeedsCredit),
             "backup_exists" => Setup::new(State::NeedsApproval),
-            "machine_revoked" => Setup::new(State::NeedsAccount),
-            "account_deleted" | "account_not_active" => Setup::failure("account_not_active"),
+            // A deleted account never comes back. Only another sign-in helps.
+            "machine_revoked" | "account_deleted" => Setup::new(State::NeedsAccount),
+            "account_not_active" => Setup::failure("account_not_active"),
             "auth_failed" => Setup::failure("update_required"),
             "invalid_request" | "token_bound" => Setup::failure("internal"),
             _ => Setup::failure("cloud_unavailable"),
@@ -927,10 +947,12 @@ pub(super) fn vault_failure(error: vault::Error) -> Setup {
             ("approval_unavailable", Some("no_presence" | "unsupported_platform")) => {
                 Setup::stopped("nobody_can_confirm")
             }
-            ("account_login_required" | "machine_revoked", _) => Setup::new(State::NeedsAccount),
+            ("account_login_required" | "machine_revoked" | "account_deleted", _) => {
+                Setup::new(State::NeedsAccount)
+            }
             ("out_of_credit", _) => Setup::new(State::NeedsCredit),
             ("backup_exists", _) => Setup::new(State::NeedsApproval),
-            ("account_deleted" | "account_not_active", _) => Setup::failure("account_not_active"),
+            ("account_not_active", _) => Setup::failure("account_not_active"),
             ("exchange_disabled" | "rate_limited", _) => Setup::failure("cloud_unavailable"),
             _ => Setup::failure("vault_unavailable"),
         },

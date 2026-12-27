@@ -1,3 +1,4 @@
+use super::published_base::{Contents, Unreadable};
 use crate::*;
 
 /// `decode_generation_manifest_at` with no cloud: a signer outside the current
@@ -58,19 +59,21 @@ pub(crate) fn decode_generation_manifest_with_chain(
     fetch_piece: &mut dyn FnMut([u8; 16]) -> Result<Option<Vec<u8>>, String>,
     selection: engram_core::commit::Selection,
 ) -> Result<Vec<engram_core::commit::Entry>, String> {
-    let bmk = ks
-        .bmk_for_epoch(row.key_epoch)
-        .ok_or_else(|| format!("generation {} key epoch is unavailable", row.device_seq))?;
-    let context = engram_core::envelope::ObjectContext {
-        account_id: ks.account_id,
-        keyset_id: ks.keyset_id,
-        object_id: row.manifest_object_id,
-        object_type: engram_core::envelope::ObjectType::Manifest,
-        key_epoch: row.key_epoch,
-        encoding: engram_core::envelope::Encoding::Zstd,
-    };
-    let plaintext = engram_core::envelope::open(&bmk, &context, wire)
-        .map_err(|error| format!("opening manifest envelope: {error:?}"))?;
+    let authenticated = authenticate_generation_manifest(row, ks, wire, chain_wires)?;
+    let piece_keys = pieced_keys_from_keystore(ks);
+    engram_core::commit::load_entries(authenticated, &piece_keys, fetch_piece, selection)
+        .map(|loaded| loaded.entries)
+        .map_err(|error| format!("loading entries: {error}"))
+}
+
+/// The part of `decode_generation_manifest_with_chain` that needs no pieces.
+fn authenticate_generation_manifest(
+    row: &engram_store::GenerationRow,
+    ks: &keystore::Keystore,
+    wire: &[u8],
+    chain_wires: &dyn Fn() -> Result<Option<Vec<Vec<u8>>>, String>,
+) -> Result<engram_core::commit::AuthenticatedManifest, String> {
+    let plaintext = open_generation_manifest(row, ks, wire)?;
     let verifier = VerifierCell::new();
     let authenticated = verify_root_with_available_chain(
         row.manifest_object_id,
@@ -86,10 +89,28 @@ pub(crate) fn decode_generation_manifest_with_chain(
         ks,
     )
     .map_err(|(code, detail)| format!("verifying manifest [{code}]: {detail}"))?;
-    let piece_keys = pieced_keys_from_keystore(ks);
-    engram_core::commit::load_entries(authenticated, &piece_keys, fetch_piece, selection)
-        .map(|loaded| loaded.entries)
-        .map_err(|error| format!("loading entries: {error}"))
+    Ok(authenticated)
+}
+
+/// Decrypt a backup's manifest, without checking who signed it.
+pub(crate) fn open_generation_manifest(
+    row: &engram_store::GenerationRow,
+    ks: &keystore::Keystore,
+    wire: &[u8],
+) -> Result<Vec<u8>, String> {
+    let bmk = ks
+        .bmk_for_epoch(row.key_epoch)
+        .ok_or_else(|| format!("generation {} key epoch is unavailable", row.device_seq))?;
+    let context = engram_core::envelope::ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id: row.manifest_object_id,
+        object_type: engram_core::envelope::ObjectType::Manifest,
+        key_epoch: row.key_epoch,
+        encoding: engram_core::envelope::Encoding::Zstd,
+    };
+    engram_core::envelope::open(&bmk, &context, wire)
+        .map_err(|error| format!("opening manifest envelope: {error:?}"))
 }
 
 pub(crate) fn local_generation_manifest_entries(
@@ -157,13 +178,29 @@ pub(crate) struct CarriedModules {
     /// Entry id -> (module id, the entry's staged items, unchanged).
     pub(crate) entries:
         std::collections::BTreeMap<String, (String, Vec<engram_core::staging::StagedItem>)>,
+    /// Folder with a rejected list -> the other module that this list names. The
+    /// folder can be that module's own one under a new name.
+    pub(crate) claimed: std::collections::BTreeMap<String, String>,
+    /// Entry id -> why its copy in that generation can't be taken over.
+    pub(crate) unreadable: std::collections::BTreeMap<String, String>,
 }
 
 impl CarriedModules {
+    /// Note which entries that `is_needed` picks can't be taken over from `base`.
+    fn note_unreadable(&mut self, base: &CarryBase, is_needed: impl Fn(&str) -> bool) {
+        for entry_id in base.unreadable.keys().filter(|id| is_needed(id)) {
+            if let Some(why) = base.why_unreadable(entry_id) {
+                self.unreadable.insert(entry_id.clone(), why);
+            }
+        }
+    }
+
+    /// With the entries of the module that the list in this folder names.
     pub(crate) fn entry_ids_of(&self, module_id: &str) -> Vec<&str> {
+        let claimed = self.claimed.get(module_id);
         self.entries
             .iter()
-            .filter(|(_, (owner, _))| owner == module_id)
+            .filter(|(_, (owner, _))| owner == module_id || Some(owner) == claimed)
             .map(|(entry_id, _)| entry_id.as_str())
             .collect()
     }
@@ -179,16 +216,41 @@ impl CarriedModules {
             .iter()
             .map(|(module_id, error)| {
                 let entry_ids = self.entry_ids_of(module_id);
+                let names = [Some(module_id), self.claimed.get(module_id)];
+                let prefixes = names.map(|name| name.map(|name| format!("{name}/")));
+                let is_of_module = |id: &str| {
+                    prefixes
+                        .iter()
+                        .flatten()
+                        .any(|prefix| id.starts_with(prefix))
+                };
+                let unreadable = self
+                    .unreadable
+                    .iter()
+                    .filter(|(entry_id, _)| is_of_module(entry_id))
+                    .map(|(entry_id, why)| format!("; {entry_id} is missing, because {why}"))
+                    .collect::<String>();
                 let carried = match (self.from_generation, entry_ids.is_empty()) {
+                    (Some(generation), true) if !unreadable.is_empty() => {
+                        format!("no entry could be carried from generation {generation}")
+                    }
                     (Some(generation), false) => format!(
                         "carried {} entries unchanged from generation {generation}: {}",
                         entry_ids.len(),
                         entry_ids.join(", ")
                     ),
-                    (Some(generation), true) => format!(
-                        "generation {generation} holds no entries named '{module_id}/...', so \
-                         this generation has none for the module"
-                    ),
+                    (Some(generation), true) => {
+                        let claimed = self
+                            .claimed
+                            .get(module_id)
+                            .map(|claimed| format!(" or '{claimed}/...'"))
+                            .unwrap_or_default();
+                        format!(
+                            "generation {generation} holds no entries named \
+                             '{module_id}/...'{claimed}, so this generation has none for the \
+                             module"
+                        )
+                    }
                     (None, _) => "no earlier generation to carry entries from, so this \
                                   generation has none for the module"
                         .to_string(),
@@ -197,7 +259,7 @@ impl CarriedModules {
                     entry_id: module_id.clone(),
                     repo_limit: None,
                     cause: engram_store::GenerationCaptureSkipCause::DescriptorRejected,
-                    reason: format!("{error}; {carried}"),
+                    reason: format!("{error}; {carried}{unreadable}"),
                 }
             })
             .collect()
@@ -217,6 +279,10 @@ impl CarriedModules {
                     self.from_generation,
                     self.entries.contains_key(&source.entry_id),
                 ) {
+                    _ if self.unreadable.contains_key(&source.entry_id) => format!(
+                        "this generation has none, because {}",
+                        self.unreadable[&source.entry_id]
+                    ),
                     (Some(generation), true) => {
                         format!("carried unchanged from generation {generation}")
                     }
@@ -243,12 +309,106 @@ impl CarriedModules {
 }
 
 /// The generation a capture carries entries forward from: its device
-/// sequence number, the key epoch its objects were sealed under, and its
-/// staged journal.
+/// sequence number, the key epoch its staged objects were sealed under, and
+/// its journal.
 pub(crate) struct CarryBase {
     pub(crate) generation: u64,
     pub(crate) key_epoch: u32,
     pub(crate) journal: engram_core::staging::Journal,
+    /// Entries of that generation that can't be taken over, and why. Empty if the
+    /// journal was read from staging.
+    pub(crate) unreadable: std::collections::BTreeMap<String, String>,
+}
+
+impl CarryBase {
+    pub(crate) fn why_unreadable(&self, entry_id: &str) -> Option<String> {
+        let reason = self.unreadable.get(entry_id)?;
+        Some(format!(
+            "its copy in generation {} could not be read: {reason}",
+            self.generation
+        ))
+    }
+}
+
+/// When the data of the entries that a capture takes over from an earlier backup
+/// was read. The new backup would otherwise claim to have read it itself, and on
+/// another computer nobody could see that such an entry is older than the rest.
+pub(crate) struct CarriedTimes<'a> {
+    published: &'a PublishedBase<'a>,
+    /// The backup that every such entry of this capture comes from.
+    base: Option<engram_store::GenerationRow>,
+    /// The times in that backup's signed root, read when the first is needed.
+    read: std::cell::OnceCell<std::collections::BTreeMap<String, u64>>,
+    /// Whether the log already says that they couldn't be read.
+    logged: &'a std::cell::Cell<bool>,
+}
+
+impl<'a> CarriedTimes<'a> {
+    pub(crate) fn new(
+        store: &engram_store::EngramStore,
+        ks: &keystore::Keystore,
+        published: &'a PublishedBase<'a>,
+        logged: &'a std::cell::Cell<bool>,
+    ) -> Result<Self, (String, String)> {
+        Ok(Self {
+            published,
+            base: carry_base_row(store, ks, published)?,
+            read: Default::default(),
+            logged,
+        })
+    }
+
+    /// In Unix microseconds. An entry that was itself taken over keeps its time.
+    /// Without a readable root, this is when the earlier backup was captured. The
+    /// time can be in the future if the clock was put back since; the new backup
+    /// then signs its own time instead. `None` without an earlier backup.
+    pub(crate) fn of(&self, entry_id: &str) -> Option<u64> {
+        let base = self.base.as_ref()?;
+        let times = self.read.get_or_init(|| {
+            self.published
+                .root(base)
+                .map(|root| root.read_times())
+                .unwrap_or_else(|error| {
+                    if !self.logged.replace(true) {
+                        tracing::warn!(
+                            generation_ref = base.device_seq,
+                            error = %error.reason,
+                            "the age of data taken over from the previous backup is only \
+                            estimated, because that backup's contents list could not be read"
+                        );
+                    }
+                    Default::default()
+                })
+        });
+        let captured = base.created_at.saturating_mul(1_000_000);
+        Some(times.get(entry_id).copied().unwrap_or(captured))
+    }
+
+    pub(crate) fn note(&self, journal: &mut engram_core::staging::Journal, entry_id: &str) {
+        if let Some(read_at) = self.of(entry_id) {
+            journal.carried_read_at.insert(entry_id.to_owned(), read_at);
+        }
+    }
+}
+
+/// The backup that a capture takes entries over from (see `carry_base_journal`).
+fn carry_base_row(
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    published: &PublishedBase<'_>,
+) -> Result<Option<engram_store::GenerationRow>, (String, String)> {
+    match published.row {
+        Some(row) => Ok(Some(row.clone())),
+        None if ks.builds_on_staging() => store.generation(None).map_err(|error| {
+            (
+                "store_unreadable".to_string(),
+                format!(
+                    "cannot read the newest local generation to carry entries forward: {error:?}"
+                ),
+            )
+        }),
+        None => Ok(None),
+    }
 }
 
 /// A portable entry of a valid module whose declared source does not exist
@@ -257,6 +417,8 @@ pub(crate) struct AbsentPortableSource {
     pub(crate) module_id: String,
     pub(crate) entry_id: String,
     pub(crate) path: std::path::PathBuf,
+    /// Its last copy only gets the room that everything else leaves.
+    pub(crate) filled_by_people: bool,
 }
 
 /// The entries of `module_id` in `base`, ready to be published again by a
@@ -612,7 +774,10 @@ impl EngramState {
 
     /// Collect the last good entries of every rejected module, and the last
     /// good copy of every portable entry whose source is absent, from the
-    /// generation this capture builds on.
+    /// generation this capture builds on. `claimed` holds the modules that
+    /// rejected lists in other folders name, by folder. Their entries are
+    /// carried as well: after a rename of its folder, a module's entries still
+    /// have the old name.
     ///
     /// That generation is the one whose objects the new generation may
     /// reference: on a cloud device the newest PUBLISHED generation (its
@@ -622,7 +787,10 @@ impl EngramState {
     /// objects of an unpublished generation exist only in its own staging
     /// directory, which a later publication would not upload.
     ///
-    /// A base generation whose journal cannot be read refuses the capture.
+    /// If the journal of an uploaded base is gone, its entries come from the
+    /// cloud. If the page map of one database can't be read there, only that one is
+    /// left out, and the skip says so; the cloud keeps the last backup that has it.
+    /// A base generation that cannot be read at all refuses the capture.
     /// Proceeding would publish a generation without the module's data, and
     /// retention would then age out the generations that still hold it while
     /// every surface reported the module as carried.
@@ -630,36 +798,42 @@ impl EngramState {
         &self,
         store: &engram_store::EngramStore,
         ks: &keystore::Keystore,
-        published: Option<&engram_store::GenerationRow>,
+        published: &PublishedBase<'_>,
         rejected: &[(String, String)],
+        claimed: &std::collections::BTreeMap<String, String>,
         absent: &[AbsentPortableSource],
     ) -> Result<CarriedModules, (String, String)> {
-        let not_captured = rejected
-            .iter()
-            .map(|(module_id, _)| module_id.as_str())
+        let modules = || {
+            rejected
+                .iter()
+                .map(|(module_id, _)| module_id)
+                .chain(claimed.values())
+        };
+        let not_captured = modules()
+            .map(String::as_str)
             .chain(absent.iter().map(|source| source.entry_id.as_str()))
             .collect::<Vec<_>>();
-        let Some(CarryBase {
-            generation: device_seq,
-            key_epoch,
-            journal,
-        }) = self.carry_base_journal(store, ks, published, &not_captured)?
-        else {
+        let Some(base) = self.carry_base_journal(store, ks, published, &not_captured)? else {
             return Ok(CarriedModules::default());
         };
+        let key_epoch = base.key_epoch;
         let mut carried = CarriedModules {
-            from_generation: Some(device_seq),
+            from_generation: Some(base.generation),
+            claimed: claimed.clone(),
             ..Default::default()
         };
-        for (module_id, _) in rejected {
-            for (entry_id, items) in carried_module_entries(&journal, key_epoch, module_id) {
+        for module_id in modules() {
+            for (entry_id, items) in carried_module_entries(&base.journal, key_epoch, module_id) {
                 carried.entries.insert(entry_id, (module_id.clone(), items));
             }
+            let prefix = format!("{module_id}/");
+            carried.note_unreadable(&base, |id| id.starts_with(&prefix));
         }
         // An absent source's entry is named exactly by its (valid) module's
         // plan, so it is looked up by id rather than by prefix.
         for source in absent {
-            if let Some(items) = journal.entries.get(&source.entry_id) {
+            carried.note_unreadable(&base, |id| id == source.entry_id);
+            if let Some(items) = base.journal.entries.get(&source.entry_id) {
                 carried.entries.insert(
                     source.entry_id.clone(),
                     (source.module_id.clone(), carried_items(items, key_epoch)),
@@ -669,11 +843,13 @@ impl EngramState {
         Ok(carried)
     }
 
+    /// The backup of one project takes over everything else, and it becomes the
+    /// newest one. So it refuses if any other entry can't be read.
     pub(super) fn carry_forward_other_projects(
         &self,
         store: &engram_store::EngramStore,
         ks: &keystore::Keystore,
-        published: Option<&engram_store::GenerationRow>,
+        published: &PublishedBase<'_>,
         roots: &[PathBuf],
     ) -> Result<CarriedModules, (String, String)> {
         let Some(base) =
@@ -681,6 +857,16 @@ impl EngramState {
         else {
             return Ok(CarriedModules::default());
         };
+        if let Some((entry_id, why)) = base
+            .unreadable
+            .keys()
+            .find_map(|id| Some((id, base.why_unreadable(id)?)))
+        {
+            return Err((
+                "carry_forward_unavailable".into(),
+                format!("{entry_id} can't be taken over into the backup of one project: {why}"),
+            ));
+        }
         let selected = roots
             .iter()
             .map(|root| hex_bytes(root.to_string_lossy().as_bytes()))
@@ -705,6 +891,7 @@ impl EngramState {
         Ok(CarriedModules {
             from_generation: Some(base.generation),
             entries,
+            ..Default::default()
         })
     }
 
@@ -713,38 +900,48 @@ impl EngramState {
     /// published head, the same one every other reuse source uses, so carried
     /// entries can only come from a generation retention still protects. See
     /// `carry_forward_rejected_modules` for the local-only fallback and why
-    /// an unreadable journal refuses the capture. `not_captured` names the
+    /// an unreadable base refuses the capture. `not_captured` names the
     /// modules or entries being carried, for that refusal's message.
     pub(crate) fn carry_base_journal(
         &self,
         store: &engram_store::EngramStore,
         ks: &keystore::Keystore,
-        published: Option<&engram_store::GenerationRow>,
+        published: &PublishedBase<'_>,
         not_captured: &[&str],
     ) -> Result<Option<CarryBase>, (String, String)> {
-        let unreadable = |what: &str, error: String| {
-            (
-                "store_unreadable".to_string(),
-                format!("cannot read {what} to carry entries forward: {error}"),
-            )
-        };
-        let base = match published {
-            Some(row) => Some(row.clone()),
-            None if ks.builds_on_staging() => store
-                .generation(None)
-                .map_err(|error| unreadable("the newest local generation", format!("{error:?}")))?,
-            None => None,
-        };
-        let Some(base) = base else {
+        let Some(base) = carry_base_row(store, ks, published)? else {
             return Ok(None);
         };
-        let (mut journal, _) = self.resume_generation_journal(&base, ks).map_err(|error| {
+        let contents = match self.resume_generation_journal(&base, ks) {
+            Ok((journal, _)) => Ok(Contents {
+                journal,
+                unreadable: Default::default(),
+            }),
+            Err(staged) if published.row.is_some() => {
+                published.contents(&base).map_err(|uploaded| Unreadable {
+                    reason: format!("{staged}; {}", uploaded.reason),
+                    ..uploaded
+                })
+            }
+            Err(staged) => Err(staged.into()),
+        };
+        let Contents {
+            mut journal,
+            unreadable,
+        } = contents.map_err(|Unreadable { reason, outage }| {
+            // An outage passes, so it isn't counted as a failure, and the schedule
+            // tries again in a few minutes. Once this run has read the modules' data,
+            // that would repeat most of a backup each time, so then it counts.
+            let code = if outage && !published.reads_sources.get() {
+                engram_store::TRANSIENT_DEDUP_READ_CODE
+            } else {
+                "carry_forward_unavailable"
+            };
             (
-                "carry_forward_unavailable".to_string(),
+                code.to_string(),
                 format!(
-                    "modules or entries {} are not being captured and generation {}'s staged \
-                     journal, \
-                     which holds their last good entries, cannot be read: {error}",
+                    "modules or entries {} are not being captured and generation {}, \
+                     which holds their last good entries, cannot be read: {reason}",
                     not_captured.join(", "),
                     base.device_seq
                 ),
@@ -757,6 +954,7 @@ impl EngramState {
             generation: base.device_seq,
             key_epoch: base.key_epoch,
             journal,
+            unreadable,
         }))
     }
 
@@ -816,6 +1014,7 @@ impl EngramState {
             .is_some_and(|row| observed == (Some(row.manifest_object_id), Some(row.commit_hash)))
             || (published.is_none() && observed == (None, None))
         {
+            self.end_copied_state();
             return Ok(());
         }
         if let Some(row) = pending

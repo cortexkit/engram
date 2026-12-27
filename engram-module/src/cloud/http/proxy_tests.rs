@@ -7,7 +7,7 @@ use crate::cloud::cut_off::CutOffClient;
 use crate::cloud::{
     exchange, retry_on_upload, retrying, AttemptError, CloudError, CloudTarget, TRANSPORT_ATTEMPTS,
 };
-use crate::https::{name_proxy_fault, test_proxy::*, ProxyFault};
+use crate::https::{name_local_fault, test_proxy::*, LocalFault};
 
 const CHILDREN: &str = "cloud::http::proxy_tests";
 
@@ -75,7 +75,7 @@ fn reaches_the_server() {
 fn a_proxy_that_does_not_answer_is_named_and_never_gone_around() {
     let server = server();
     let url = format!("http://{NAME}:{PASSWORD}@{}", nobody());
-    let code = ProxyFault::Unreachable.code();
+    let code = LocalFault::Unreachable.code();
     child(
         "says_whose_fault_it_was",
         &server,
@@ -95,7 +95,7 @@ fn a_proxy_with_a_wrong_certificate_is_named_and_not_the_server() {
     );
     let variables = [
         ("HTTPS_PROXY", url.as_str()),
-        (EXPECTED_CODE, ProxyFault::Unreachable.code()),
+        (EXPECTED_CODE, LocalFault::Unreachable.code()),
     ];
     child("says_whose_fault_it_was", &server, &variables);
     assert!(!proxy.requests().is_empty());
@@ -105,8 +105,8 @@ fn a_proxy_with_a_wrong_certificate_is_named_and_not_the_server() {
 #[test]
 fn a_proxy_that_refuses_or_wants_a_sign_in_is_named() {
     for (status, fault) in [
-        ("403 Forbidden", ProxyFault::Refused),
-        ("407 Proxy Authentication Required", ProxyFault::SignIn),
+        ("403 Forbidden", LocalFault::Refused),
+        ("407 Proxy Authentication Required", LocalFault::SignIn),
     ] {
         let server = server();
         let proxy = refusing_proxy(status);
@@ -149,7 +149,7 @@ fn attempts(base: &str) -> [(u32, CloudError); 2] {
 #[ignore = "runs in a child process with a proxy"]
 fn says_whose_fault_it_was() {
     let code = std::env::var(EXPECTED_CODE).unwrap();
-    let fault = ProxyFault::from_code(&code).unwrap();
+    let fault = LocalFault::from_code(&code).unwrap();
     let named = (code.clone(), fault.message().to_owned());
     let mut texts = Vec::new();
     let log = crate::test_support::captured_log(|| {
@@ -173,8 +173,8 @@ fn says_whose_fault_it_was() {
                 "{error:?}"
             );
             let detail = format!("{error:?}");
-            assert_eq!(ProxyFault::marked_in(&detail), Some(fault), "{detail}");
-            assert_eq!(ProxyFault::marked_in(&format!("{usual:?}")), None);
+            assert_eq!(LocalFault::marked_in(&detail), Some(fault), "{detail}");
+            assert_eq!(LocalFault::marked_in(&format!("{usual:?}")), None);
             texts.push(detail);
         }
 
@@ -192,7 +192,7 @@ fn says_whose_fault_it_was() {
         let transient = engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE;
         let failure = publish_phase_error((transient.into(), detail));
         assert_eq!(failure.0, transient);
-        assert_eq!(name_proxy_fault(failure), named);
+        assert_eq!(name_local_fault(failure), named);
 
         // The first request of an upload, with the code that an outage has there too.
         let phase = |base| {
@@ -205,7 +205,7 @@ fn says_whose_fault_it_was() {
         let failure = phase(server_url());
         assert_eq!(failure.0, phase(format!("https://{}", nobody())).0);
         texts.push(failure.1.clone());
-        assert_eq!(name_proxy_fault(failure), named);
+        assert_eq!(name_local_fault(failure), named);
 
         // A restore names the proxy too, and one that needs no cloud goes on without it.
         use crate::restore_runtime::source;
@@ -214,7 +214,7 @@ fn says_whose_fault_it_was() {
             panic!("the account's history came from nowhere");
         };
         texts.push(failure.1.clone());
-        assert_eq!(name_proxy_fault(failure), named);
+        assert_eq!(name_local_fault(failure), named);
         let offline = source::manifest_verifier_for_local_read(Some(&target), &[0; 16], "test");
         assert!(matches!(offline, Ok(None)));
     });

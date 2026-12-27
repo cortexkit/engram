@@ -108,6 +108,16 @@ pub(crate) fn purge_slice_backoff(incomplete_slices: u32) -> std::time::Duration
     std::time::Duration::from_millis((250u64 << incomplete_slices.min(5)).min(5000))
 }
 
+/// What the cloud's account lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccountListing {
+    /// The account doesn't exist, or it lists no computer at all.
+    Nobody,
+    /// It lists other computers, but not this one.
+    OnlyOthers,
+    ThisDevice,
+}
+
 /// Is this device's enrollment gone from the cloud?
 ///
 /// Not "does the account exist": a purged account and a never-used one are
@@ -118,15 +128,16 @@ pub(crate) fn purge_slice_backoff(incomplete_slices: u32) -> std::time::Duration
 /// token, which an account with an empty roster cannot mint, so a 404 there is
 /// unobservable by construction.
 ///
-/// Fails closed in both directions that matter: a transport failure returns
-/// Err rather than "absent", and a response with NO roster field returns Err
+/// Fails closed in every direction that matters: a transport failure returns
+/// Err rather than "absent", and so does a 404 that isn't the account's own
+/// answer, for example for a route that the cloud doesn't know. A response with NO roster field returns Err,
 /// rather than reading a missing field as an empty roster. The caller deletes
 /// the only copy of a device key on the strength of this answer.
-pub(crate) fn purge_account_absent(
+fn account_listing(
     target: &cloud::CloudTarget,
     account_id: [u8; 16],
     device_pseudonym: [u8; 16],
-) -> Result<bool, cloud::CloudError> {
+) -> Result<AccountListing, cloud::CloudError> {
     match target.get_state(&account_id) {
         Ok(state) => {
             let roster = state.get("roster").and_then(|value| value.as_array()).ok_or(
@@ -135,11 +146,18 @@ pub(crate) fn purge_account_absent(
                 ),
             )?;
             let mine = hex16(&device_pseudonym);
-            Ok(!roster
+            Ok(if roster.is_empty() {
+                AccountListing::Nobody
+            } else if roster
                 .iter()
-                .any(|device| device.as_str() == Some(mine.as_str())))
+                .any(|device| device.as_str() == Some(mine.as_str()))
+            {
+                AccountListing::ThisDevice
+            } else {
+                AccountListing::OnlyOthers
+            })
         }
-        Err(cloud::CloudError::Rejected(404, _)) => Ok(true),
+        Err(error) if error.is_account_gone_refusal() => Ok(AccountListing::Nobody),
         Err(error) => Err(error),
     }
 }
@@ -318,12 +336,14 @@ impl EngramState {
                     "pending purge belongs to another account".into(),
                 ));
             }
-            // With a dispatched intent, an absent account means PURGED. Without
-            // that intent, the same observation means NOT ENROLLED. The local
-            // intent is the only witness because successful deletion destroys
-            // the server-side purge flag and roster.
-            if purge_account_absent(&target, ks.account_id, ks.device_pseudonym)
+            // With a dispatched intent, an account without this device means
+            // PURGED, even if it lists others: they can have started a new
+            // backup since. Without that intent, the same observation means NOT
+            // ENROLLED. The local intent is the only witness because successful
+            // deletion destroys the server-side purge flag and roster.
+            if account_listing(&target, ks.account_id, ks.device_pseudonym)
                 .map_err(cloud_route_error)?
+                != AccountListing::ThisDevice
             {
                 return complete_local_purge(
                     self,
@@ -349,9 +369,19 @@ impl EngramState {
             // were enrolled to it. A transport failure still returns Err and is
             // propagated, so nothing is recorded on a network outage -- only a
             // definitive answer that the account is gone.
-            if purge_account_absent(&target, ks.account_id, ks.device_pseudonym)
-                .map_err(cloud_route_error)?
-            {
+            let listing = account_listing(&target, ks.account_id, ks.device_pseudonym)
+                .map_err(cloud_route_error)?;
+            // An account that lists others is alive. This device was removed
+            // from it, so nothing was deleted, and it can't sign a deletion.
+            if listing == AccountListing::OnlyOthers {
+                return Err((
+                    "device_not_enrolled".into(),
+                    "this computer is no longer in the backup account, so it can't delete the \
+                     account's backups; nothing was deleted"
+                        .into(),
+                ));
+            }
+            if listing == AccountListing::Nobody {
                 // Completion is only recordable against a dispatched intent, so
                 // write the intent first rather than adding a second way to set
                 // the purged flag. The ordering invariant is unchanged (intent,
@@ -409,18 +439,9 @@ impl EngramState {
         loop {
             let result = match target.purge_execute(ks.account_id) {
                 Ok(result) => result,
-                Err(cloud::CloudError::Rejected(412, _)) => {
-                    return complete_local_purge(
-                        self,
-                        kf,
-                        store,
-                        ks.account_id,
-                        json!({"ok":"purged","reconciled":true,"evidence":"purge_fence"}),
-                    );
-                }
                 Err(error) => {
-                    match purge_account_absent(&target, ks.account_id, ks.device_pseudonym) {
-                        Ok(true) => {
+                    match account_listing(&target, ks.account_id, ks.device_pseudonym) {
+                        Ok(AccountListing::Nobody | AccountListing::OnlyOthers) => {
                             return complete_local_purge(
                                 self,
                                 kf,
@@ -432,7 +453,7 @@ impl EngramState {
                         // Name the mint outcome alongside the sweep error. A bare
                         // fallback error reports the expired account JWT and hides
                         // whichever refusal actually stopped the sweep.
-                        Ok(false) | Err(_) => {
+                        Ok(AccountListing::ThisDevice) | Err(_) => {
                             return Err((
                                 "cloud_unreachable".into(),
                                 format!(
@@ -505,6 +526,7 @@ impl EngramState {
         let plan = self.unenroll_candidate(kf, params)?;
         plan.recheck(approved)?;
         let marker = plan.marker();
+        crate::publication::newest_backup::forget(kf)?;
         self.with_session_clear(store, || store.clear_for_unenroll())?;
         // Deleted after the store transaction commits: a crash in between
         // leaves at most orphaned ciphertext that no row refers to, never a
@@ -760,6 +782,13 @@ impl EngramState {
                 }
             }
         }
+        if enrollment.is_none() {
+            // Before anything in the account changes: at the end the recovered
+            // keys need the place of those that the vault still holds. With an
+            // enrollment here, the account's history says below whether it has
+            // other keys.
+            kf.check_can_keep_keys().map_err(ceremony_failure)?;
+        }
         let effect = match &outdated {
             Some(_) => RecoveryEffect::MissingKeys,
             None => RecoveryEffect::NewDeviceKey,
@@ -814,7 +843,7 @@ impl EngramState {
         if let Some(old) = &replaced {
             // Whether the key belongs to this account's backup shows when it opens
             // the copy that this history names. Nothing changes before that.
-            old.check_answer(&chain, &roster)?;
+            old.check_answer(kf, &chain, &roster)?;
         }
         let can_retire = existing.is_none() && pending_rekey.is_none();
         let displaced = pending_reset
@@ -1088,7 +1117,7 @@ impl EngramState {
                 bootstrap.note_old_entry(key);
             }
             let mut ceremonies = ceremony_guard.open(kf).map_err(ceremony_failure)?;
-            self.replace_enrollment(&ceremony_guard, &mut ceremonies, &bootstrap)?;
+            self.replace_enrollment(&ceremony_guard, &mut ceremonies, &bootstrap, None)?;
             bootstrap
         } else {
             kf.store_recovered(&bootstrap)

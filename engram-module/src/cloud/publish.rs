@@ -16,9 +16,11 @@ pub(crate) struct PublishArgs<'a> {
     pub device_pseudonym: [u8; 16],
     pub pub_id: [u8; 16],
     pub rank: u64,
-    pub declaration: client_ops::PublicationDeclaration,
+    /// Borrowed, because every attempt of an upload sends the same one and it can
+    /// be megabytes.
+    pub declaration: &'a client_ops::PublicationDeclaration,
     /// Reused objects are not locally staged and cost the reservation nothing.
-    pub reused_object_ids: Vec<[u8; 16]>,
+    pub reused_object_ids: &'a [[u8; 16]],
     pub store: &'a engram_store::EngramStore,
     pub staging_dir: std::path::PathBuf,
     pub expected_head: Option<WireRefOwned>,
@@ -46,6 +48,48 @@ pub(crate) struct PublishArgs<'a> {
     pub step_aside: Option<cut_off::StepAside<'a>>,
 }
 
+/// The declaration in the one order that the Worker accepts. Only one that an older
+/// version saved can need a copy.
+fn in_order(
+    declaration: &client_ops::PublicationDeclaration,
+) -> std::borrow::Cow<'_, client_ops::PublicationDeclaration> {
+    if declaration.check_canonical_order().is_ok() {
+        return std::borrow::Cow::Borrowed(declaration);
+    }
+    let mut sorted = declaration.clone();
+    sorted.normalize();
+    std::borrow::Cow::Owned(sorted)
+}
+
+/// Every entry with its objects, for a declaration that is in order and has passed
+/// `validate`. So the objects of one entry stand together, sorted, and none twice.
+fn declared_entries(
+    declaration: &client_ops::PublicationDeclaration,
+) -> Vec<engram_core::cloud::v3::publication::Entry> {
+    let support = declaration.support.as_slice();
+    declaration
+        .entries
+        .iter()
+        .map(|entry| {
+            let pseudonym = entry.entry_pseudonym;
+            let first = support.partition_point(|edge| edge.entry_pseudonym < pseudonym);
+            let end = support.partition_point(|edge| edge.entry_pseudonym <= pseudonym);
+            engram_core::cloud::v3::publication::Entry {
+                pseudonym,
+                disposition: match &entry.disposition {
+                    client_ops::PublicationDisposition::Captured => 0,
+                    client_ops::PublicationDisposition::Skipped(_) => 1,
+                    client_ops::PublicationDisposition::Excluded(_) => 2,
+                },
+                members: support[first..end]
+                    .iter()
+                    .map(|edge| edge.object_id)
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
 /// Publish on the module's blocking pool.
 pub(crate) fn publish_blocking(
     target: &CloudTarget,
@@ -63,7 +107,7 @@ impl CloudTarget {
     ) -> Result<(serde_json::Value, (u64, [u8; 16])), CloudError> {
         use engram_core::cloud::v3::{
             claim::ClaimHeader,
-            publication::{self, Counts, Declaration, Entry, Page, Upload},
+            publication::{self, Counts, Declaration, Page, Upload},
             publish_wire::{self, Begin, Envelope, Reply, Request, Source},
             session::Hex,
         };
@@ -84,8 +128,7 @@ impl CloudTarget {
             );
         };
         let invalid = |error: &dyn std::fmt::Display| CloudError::Http(error.to_string());
-        let mut declaration = p.declaration.clone();
-        declaration.normalize();
+        let declaration = in_order(p.declaration);
         v3_publication_bounds(&declaration, p.new_head.object_id)?;
         declaration
             .validate()
@@ -99,17 +142,17 @@ impl CloudTarget {
                     CloudError::StagingMissing(error.to_string())
                 }
             })?;
-        let mut all_claims = declaration.closure.clone();
-        all_claims.push(client_ops::PublishClaim {
+        let manifest_claim = client_ops::PublishClaim {
             object_id: p.new_head.object_id,
             object_type: engram_core::envelope::ObjectType::Manifest as u8,
             wire_len: manifest_wire.len() as u64,
             wire_b3: *blake3::hash(&manifest_wire).as_bytes(),
-        });
-        let plan = publication_upload_plan(&all_claims, &p.reused_object_ids)?;
-        let mut claims: Vec<_> = all_claims
-            .into_iter()
+        };
+        let all_claims = || declaration.closure.iter().chain([&manifest_claim]);
+        let plan = publication_upload_plan(all_claims(), p.reused_object_ids)?;
+        let mut claims: Vec<_> = all_claims()
             .filter(|c| plan.object_ids.contains(&c.object_id))
+            .cloned()
             .collect();
         claims.sort_by_key(|c| c.object_id);
         let batches = claims.len().div_ceil(V3_PUBLISH_CLAIM_CAP) as u64;
@@ -211,7 +254,7 @@ impl CloudTarget {
                 );
             let candidates = match &request {
                 Request::ClaimBatch { claims, .. } => claims.iter().map(|c| c.object_id).collect(),
-                _ => p.reused_object_ids.clone(),
+                _ => p.reused_object_ids.to_vec(),
             };
             if upload_permission {
                 self.admit_credit_upload(p.account_id)?;
@@ -566,30 +609,7 @@ impl CloudTarget {
             activity.finishing();
         }
         uploads.sort_by_key(|u| u.claim.object_id);
-        let entries = declaration
-            .entries
-            .iter()
-            .map(|e| {
-                let disposition = match &e.disposition {
-                    client_ops::PublicationDisposition::Captured => 0,
-                    client_ops::PublicationDisposition::Skipped(_) => 1,
-                    client_ops::PublicationDisposition::Excluded(_) => 2,
-                };
-                let mut members: Vec<_> = declaration
-                    .support
-                    .iter()
-                    .filter(|s| s.entry_pseudonym == e.entry_pseudonym)
-                    .map(|s| s.object_id)
-                    .collect();
-                members.sort();
-                members.dedup();
-                Entry {
-                    pseudonym: e.entry_pseudonym,
-                    disposition,
-                    members,
-                }
-            })
-            .collect::<Vec<_>>();
+        let entries = declared_entries(&declaration);
         let counts_wire = Counts {
             entries: entries.len() as u64,
             members: entries.iter().map(|e| e.members.len() as u64).sum(),
@@ -683,7 +703,7 @@ impl CloudTarget {
             })?;
             committing.set(true);
             match fenced_write("v3 commit", || once(commit.clone(), false), head_landing)
-                .map_err(|e| e.with_publish_candidates(p.reused_object_ids.clone()))
+                .map_err(|e| e.with_publish_candidates(p.reused_object_ids.to_vec()))
             {
                 Ok(Fenced::Answered(Reply::HeadCasCommitted { manifest_id, rank }))
                     if manifest_id.0 == p.new_head.object_id && rank == p.rank => {}
@@ -705,5 +725,84 @@ impl CloudTarget {
         let mut response = publish_success_response(p.rank, counts);
         response["reservedBytes"] = serde_json::json!(reservation.bytes);
         Ok((response, p.journal_cursor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_core::cloud::v3::publication::{Declaration, Entry};
+
+    /// Journals of older versions hold the declaration in the order in which the
+    /// backup was made, and the upload that a restart resumes must send the same
+    /// bytes for them.
+    #[test]
+    fn a_declaration_in_any_order_becomes_the_same_bytes() {
+        use client_ops::{
+            PublicationDisposition, PublicationEntry, PublicationSupport, PublishClaim,
+        };
+        // Entry 3 has no objects, and 1 shares some with 2.
+        let members: [&[u8]; 4] = [&[1, 5, 9], &[2, 5], &[], &[3, 4, 9]];
+        let sorted = client_ops::PublicationDeclaration {
+            entries: (1..)
+                .zip(members)
+                .map(|(entry, objects)| PublicationEntry {
+                    entry_pseudonym: [entry; 16],
+                    disposition: if objects.is_empty() {
+                        PublicationDisposition::Skipped("absent".into())
+                    } else {
+                        PublicationDisposition::Captured
+                    },
+                    object_count: objects.len() as u64,
+                })
+                .collect(),
+            closure: [1, 2, 3, 4, 5, 9]
+                .map(|object| PublishClaim {
+                    object_id: [object; 16],
+                    object_type: 0,
+                    wire_len: 1,
+                    wire_b3: [0; 32],
+                })
+                .into(),
+            support: (1..)
+                .zip(members)
+                .flat_map(|(entry, objects)| {
+                    objects.iter().map(move |&object| PublicationSupport {
+                        entry_pseudonym: [entry; 16],
+                        object_id: [object; 16],
+                    })
+                })
+                .collect(),
+        };
+        sorted.validate().unwrap();
+        assert!(matches!(in_order(&sorted), std::borrow::Cow::Borrowed(_)));
+
+        let encode = |entries| {
+            Declaration {
+                entries,
+                uploads: vec![],
+            }
+            .encode()
+            .unwrap()
+        };
+        let expected = encode(
+            (1..)
+                .zip(members)
+                .map(|(entry, objects)| Entry {
+                    pseudonym: [entry; 16],
+                    disposition: u8::from(objects.is_empty()),
+                    members: objects.iter().map(|&object| [object; 16]).collect(),
+                })
+                .collect(),
+        );
+        for turn in 0..4 {
+            let mut shuffled = sorted.clone();
+            shuffled.entries.rotate_left(turn % 4);
+            shuffled.support.rotate_left(turn * 3 % 8);
+            shuffled.closure.reverse();
+            let sent = in_order(&shuffled);
+            assert_eq!(*sent, sorted, "turn {turn}");
+            assert_eq!(encode(declared_entries(&sent)), expected, "turn {turn}");
+        }
     }
 }

@@ -5,7 +5,9 @@ use engram_core::staging::GenerationClosureOverCap;
 use engram_store::{GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip};
 
 mod exact;
+mod filled;
 pub(crate) use exact::{fit_index, PackedCaptureIndex};
+pub(crate) use filled::{leave_out_largest, refresh_skips};
 
 /// A fresh object can be shared by an omitted entry and a retained one. Only
 /// remove staged files absent from every retained entry, including copies
@@ -108,9 +110,14 @@ pub(crate) struct RepoBudget {
     /// no figure has no copy to carry. Read once per run and kept across
     /// attempts.
     pub carry_objects: Option<BTreeMap<String, u64>>,
+    /// Currently selected lists must describe this capture, not an earlier one.
+    pub(crate) implicit_lists: BTreeSet<String>,
     /// Entries outside a targeted capture are mandatory, not candidates for
     /// repo eviction. The new restore point must still contain them unchanged.
     pub(crate) protected_entries: BTreeSet<String>,
+    /// Folders that people fill. They only get the room that everything else
+    /// leaves, so their files go before any project folder.
+    pub(crate) filled_by_people: BTreeSet<String>,
     pub changed: bool,
     replan: Option<String>,
     /// Diagnostics of omissions made in place, without a restart, written by
@@ -268,6 +275,7 @@ impl RepoBudget {
                     let copy = self
                         .carry_objects
                         .as_ref()
+                        .filter(|_| !self.implicit_lists.contains(id))
                         .and_then(|copies| copies.get(id))
                         .copied();
                     let carry = copy.is_some_and(|copy| {
@@ -465,6 +473,32 @@ mod tests {
 
     fn over(projection: &BTreeMap<String, u64>, limit: u64) -> GenerationClosureOverCap {
         engram_core::staging::generation_closure_within(projection, limit).unwrap_err()
+    }
+
+    #[test]
+    fn implicit_project_list_never_carries_a_previous_copy_when_omitted() {
+        let id = "repo/2f70726f6a656374/file/2e656e6772616d";
+        let projection = BTreeMap::from([("module/state".into(), 2), (id.into(), 4)]);
+        let budget = || RepoBudget {
+            carry_objects: Some(BTreeMap::from([(id.into(), 1)])),
+            implicit_lists: BTreeSet::from([id.into()]),
+            ..Default::default()
+        };
+        let mut restarting = budget();
+        restarting.refusal(
+            RefusalGate::EntryCapture,
+            &projection,
+            &projection,
+            over(&projection, 3),
+        );
+        assert!(restarting.changed);
+        assert_eq!(restarting.skipped[id], (4, false));
+        let mut in_place = budget();
+        let omitted = in_place
+            .evict_in_place(&projection, over(&projection, 3), 0)
+            .unwrap();
+        assert_eq!(omitted, vec![(id.into(), false)]);
+        assert!(!in_place.changed);
     }
 
     /// A dropped fresh entry's last good copy is carried only when the same

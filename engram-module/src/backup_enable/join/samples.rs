@@ -177,15 +177,15 @@ async fn backup_join_app_samples_match_management_frames() {
     );
     for (fault, sample) in [
         (
-            ProxyFault::Unreachable,
+            LocalFault::Unreachable,
             "overview_setting_up_cloud_proxy_unreachable",
         ),
         (
-            ProxyFault::Refused,
+            LocalFault::Refused,
             "overview_setting_up_cloud_proxy_refused",
         ),
         (
-            ProxyFault::SignIn,
+            LocalFault::SignIn,
             "overview_setting_up_cloud_proxy_sign_in",
         ),
     ] {

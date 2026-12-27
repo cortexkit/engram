@@ -5,6 +5,11 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
 
+/// The key of the computer that sent this request to join.
+pub(super) fn requesting_key(blob: &str) -> Result<[u8; 32], Refusal> {
+    decode_request(blob).map(|request| request.initiator_signing_public)
+}
+
 fn decode_request(blob: &str) -> Result<EnrollmentRequest, Refusal> {
     b64url_decode(blob)
         .and_then(|bytes| EnrollmentRequest::decode(&bytes).ok())
@@ -80,6 +85,9 @@ pub(super) trait Ceremony: Sync {
     async fn approve(&self, challenge_id: &str) -> Result<SealedAnswer, ApprovalError>;
     /// Take the computer that `approve` added off the account's list again.
     async fn undo(&self, request_blob: &str, challenge_id: &str) -> Result<(), Refusal>;
+    /// Whether the account lists the computer that sent this request, as far as this
+    /// computer knows.
+    async fn listed(&self, request_blob: &str) -> Result<bool, Refusal>;
     /// The backup keys, sealed for the computer that asks for them.
     async fn hand_over_keys(&self, blob: &str) -> Result<Zeroizing<String>, Refusal>;
 }
@@ -165,6 +173,16 @@ impl Ceremony for Arc<EngramState> {
         blocking(self, move |state| state.undo_unanswered_add(&request, id))
             .await
             .map_err(|_| unavailable())?
+    }
+
+    async fn listed(&self, request_blob: &str) -> Result<bool, Refusal> {
+        let key = requesting_key(request_blob)?;
+        blocking(self, move |state| {
+            let keys = state.enrollment_checked()?.ok_or_else(unavailable)?;
+            Ok(keys.roster_devices.iter().any(|(listed, _)| *listed == key))
+        })
+        .await
+        .map_err(|_| unavailable())?
     }
 
     async fn hand_over_keys(&self, blob: &str) -> Result<Zeroizing<String>, Refusal> {

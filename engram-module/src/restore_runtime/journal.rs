@@ -45,6 +45,7 @@ impl RestoreJournalDetail {
 /// module store before the corresponding filesystem step.
 pub(crate) struct StoreJournal<'a> {
     pub(crate) job: Option<&'a crate::backup_app::jobs::Job>,
+    pub(crate) origin: Option<super::source::RestoreOrigin>,
     pub(crate) store: &'a engram_store::EngramStore,
     pub(crate) restore_id: [u8; 16],
     pub(crate) detail: RestoreJournalDetail,
@@ -60,8 +61,14 @@ pub(crate) struct RecoveredRestoreRun {
 
 /// How long a committed restore's pre-restore copy (`restore-backups/<id>/`)
 /// and a finished run's journal rows are kept after the run last changed
-/// state. See the retention comment in `restore_run`.
+/// state, by this computer's clock at both times. A copy stays longer, because a
+/// second look has to agree (`EXPIRED_COPY_SECOND_LOOK_SECS`). See the retention
+/// comment in `restore_run`.
 pub(crate) const PRE_RESTORE_COPY_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// How long after the first look that found a pre-restore copy expired a second
+/// one has to agree before the copy is deleted.
+pub(crate) const EXPIRED_COPY_SECOND_LOOK_SECS: i64 = 24 * 60 * 60;
 
 /// Seconds since the Unix epoch, the unit of the store's `updated_at` columns.
 pub(crate) fn unix_now_secs() -> i64 {
@@ -187,12 +194,15 @@ impl RestoreRunRows {
         store: &engram_store::EngramStore,
         restore_id: [u8; 16],
     ) -> Result<Self, engram_store::EngramStoreError> {
-        let (rows, detail) = store.restore_rows_shared(restore_id)?;
-        Ok(Self {
+        Ok(Self::decode(store.restore_rows_shared(restore_id)?))
+    }
+
+    fn decode((rows, detail): (Vec<engram_store::RestoreRow>, Option<Vec<u8>>)) -> Self {
+        Self {
             rows,
             detail: detail
                 .map(|blob| serde_json::from_slice(&blob).map_err(|error| error.to_string())),
-        })
+        }
     }
 
     pub(crate) fn work_dir(
@@ -238,6 +248,72 @@ impl RestoreRunRows {
         }
         Ok(detail)
     }
+}
+
+/// Where a restore run keeps its files, and whether the originals it kept may
+/// expire. Housekeeping asks this about every finished run every few minutes,
+/// so the evidence of each restored file stays in the store. Recovery needs that
+/// evidence and must load [`RestoreRunRows`]; the rows are private here because
+/// writing one of them back would erase it.
+pub(crate) struct RestoreRunLocations(RestoreRunRows);
+
+impl RestoreRunLocations {
+    pub(crate) fn load(
+        store: &engram_store::EngramStore,
+        restore_id: [u8; 16],
+    ) -> Result<Self, engram_store::EngramStoreError> {
+        let rows = store.restore_rows_without_evidence(restore_id)?;
+        Ok(Self(RestoreRunRows::decode(rows)))
+    }
+
+    pub(crate) fn states(&self) -> std::collections::BTreeSet<String> {
+        self.0.iter().map(|row| row.state.clone()).collect()
+    }
+
+    /// The scratch directory of every entry. Several entries can share one.
+    pub(crate) fn work_dirs<'a>(
+        &'a self,
+        legacy: &'a std::path::Path,
+    ) -> impl Iterator<Item = Result<PathBuf, String>> + 'a {
+        self.0.iter().map(move |row| self.0.work_dir(row, legacy))
+    }
+
+    /// Whether the journal positively records that the user agreed to a
+    /// temporary copy of the originals (`keepBackup: true`). Only that answer
+    /// lets the copy expire; every legacy row has to say so for itself.
+    pub(crate) fn records_backup_retention(&self) -> Result<bool, String> {
+        if self.0.is_empty() {
+            return Ok(false);
+        }
+        if let Some(detail) = &self.0.detail {
+            return detail
+                .as_ref()
+                .map(|detail| detail.keep_backup)
+                .map_err(Clone::clone);
+        }
+        for row in self.0.iter() {
+            let blob = row
+                .detail_blob
+                .as_deref()
+                .ok_or("restore retention consent unavailable")?;
+            let detail: RestoreJournalDetail =
+                serde_json::from_slice(blob).map_err(|error| error.to_string())?;
+            if !detail.keep_backup {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// One restore run as `backup.status` describes it.
+pub(crate) struct RestoreRunStatus {
+    pub(crate) summary: engram_store::RestoreRunSummary,
+    /// Scratch directories beside the restore targets. The legacy directory
+    /// under the data folder is not one of them.
+    pub(crate) sibling_dirs: std::collections::BTreeSet<PathBuf>,
+    /// See [`RestoreRunLocations::records_backup_retention`].
+    pub(crate) backup_retention: Result<bool, String>,
 }
 
 pub(crate) fn restore_undo_root_has_entries(undo_root: &std::path::Path) -> std::io::Result<bool> {
@@ -311,18 +387,42 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
         // A journal write failure must surface loudly — the engine's
         // durability contract is what crash recovery stands on.
         let write = || {
-            self.store
-                .record_restore_progress(self.restore_id, entry_id, state_str, || {
-                    serde_json::to_vec(&self.detail)
-                })
-                .map_err(|error| {
-                    engram_core::restore::RestoreError::JournalWrite(std::io::Error::other(error))
-                })
+            let detail = || serde_json::to_vec(&self.detail);
+            let association = match (state, self.origin) {
+                (S::Committed, Some(origin)) => origin
+                    .restored_module(entry_id)
+                    .map(|module| (module, origin.author)),
+                _ => None,
+            };
+            let result = match association {
+                Some((module, author)) => self.store.record_committed_restore_entry(
+                    self.restore_id,
+                    entry_id,
+                    module,
+                    author,
+                    detail,
+                ),
+                None => {
+                    self.store
+                        .record_restore_progress(self.restore_id, entry_id, state_str, detail)
+                }
+            };
+            result.map_err(|error| {
+                engram_core::restore::RestoreError::JournalWrite(std::io::Error::other(error))
+            })
         };
         match self.job {
             Some(job) => job.journal_transition(state, write)?,
             None => write()?,
         };
+        #[cfg(test)]
+        if state == S::Committed {
+            super::RESTORE_AFTER_ENTRY_COMMIT.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+        }
         Ok(())
     }
 

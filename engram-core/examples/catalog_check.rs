@@ -29,6 +29,9 @@
 //! entry id. Capture ignores such keys, so a misspelling silently does nothing
 //! (a misspelled `exclude_tables` backs every table up); the warning is the
 //! only place it shows. Warnings do not change the exit status.
+//! The check also warns about top-level data that no entry names, and folders
+//! that the entries only cover in part. If data belongs only on this computer,
+//! name it in an `excluded` entry with a reason to clear the warning.
 //!
 //! Scan and report logic lives in `engram_core::catalog_placement`, not in this
 //! example, so daemon tests can compare the check with `fleet::discover` over the
@@ -53,7 +56,10 @@ use engram_core::catalog_placement::{self, Preflight};
 mod cli;
 
 fn main() {
-    const USAGE: &str = "usage: catalog_check [--help] [fleet-data-home]\nRead-only preflight for the daemon's fleet backup capture.";
+    const USAGE: &str = "usage: catalog_check [--help] [fleet-data-home]\n\
+        Read-only preflight for the daemon's fleet backup capture. Warns about data that no entry \
+        names. To keep it on this computer and clear the warning, name it in an excluded entry \
+        with a reason.";
     let args: Vec<String> = std::env::args().skip(1).collect();
     cli::check_help(&args, USAGE);
     for arg in &args {

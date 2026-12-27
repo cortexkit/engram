@@ -273,25 +273,25 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             return Some(response);
         }
     }
-    let bindings = match &request {
-        LifecycleRequest::GenesisCreate { control_record, .. } => {
-            Some(genesis_bindings(control_record))
-        }
-        _ => None,
+    let LifecycleRequest::GenesisCreate { control_record, .. } = &request else {
+        let applied = apply_quota(rows, account_do, account_id, request).await;
+        return Some(match applied {
+            Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+            Err(error) => refusal(error),
+        });
     };
+    let bindings = genesis_bindings(control_record);
     let effects = match lifecycle_effects(rows, account_id, request) {
         Ok(effects) => effects,
         Err(error) => return Some(refusal(error)),
     };
-    let applied = match bindings {
-        Some(bindings) => apply_genesis(rows, account_do, effects, bindings).await,
-        None => apply_effects(rows, account_do, effects).await,
-    };
-    Some(match applied {
-        Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
-        Err(RowsError::Conflict(code)) => typed_error(409, &code),
-        Err(error) => crate::internal_error("lifecycle", &error),
-    })
+    Some(
+        match apply_genesis(rows, account_do, effects, bindings).await {
+            Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+            Err(RowsError::Conflict(code)) => typed_error(409, &code),
+            Err(error) => crate::internal_error("lifecycle", &error),
+        },
+    )
 }
 
 async fn genesis_credit_denial(
@@ -308,6 +308,30 @@ async fn genesis_credit_denial(
         Err(crate::credit::ReadError::AccountDeleted) => Some(typed_error(403, "account_deleted")),
         Err(crate::credit::ReadError::Unavailable) => Some(typed_error(503, "unavailable")),
     }
+}
+
+/// Apply an unsigned `quota_set`. It writes the whole row of registers back, so
+/// the row has to be read in the same transaction. Otherwise a purge or a new
+/// retention policy that commits in between would be undone.
+async fn apply_quota<B: rows_sql::SqlBackend + 'static>(
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+    account_id: [u8; 16],
+    request: LifecycleRequest,
+) -> rows_sql::R<()> {
+    if crate::test_hooks_enabled(&account_do.env) {
+        account_do
+            .test_quota_commit_pause
+            .wait()
+            .await
+            .map_err(|error| RowsError::Storage(error.to_string()))?;
+    }
+    account_do
+        .in_ownership_transaction(rows, move |write_rows| {
+            let effects = lifecycle_effects(write_rows, account_id, request)?;
+            write_rows.apply(&effects)
+        })
+        .await
 }
 
 /// Set readiness when a new account is initialized, separately from ordinary

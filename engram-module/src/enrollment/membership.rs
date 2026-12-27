@@ -31,7 +31,7 @@ pub(crate) enum Out {
 }
 
 impl Out {
-    fn of(refusal: &CloudError) -> Option<Self> {
+    pub(crate) fn of(refusal: &CloudError) -> Option<Self> {
         if refusal.is_device_not_enrolled_refusal() {
             Some(Self::Removed)
         } else if refusal.is_account_gone_refusal() {

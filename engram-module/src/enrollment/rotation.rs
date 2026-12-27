@@ -479,8 +479,11 @@ type VerifiedChain = (
 
 /// When the person said yes to a removal.
 enum Answer<'a> {
-    /// Just now, to this question. `None` if the caller asked nobody.
-    Now(Option<&'a crate::approval::RevokePlan>),
+    /// Just now, to this question.
+    Now(&'a crate::approval::RevokePlan),
+    /// Nobody was asked. Only tests of the removal itself may do that.
+    #[cfg(test)]
+    NotAsked,
     /// When the removal began. This run goes on with it in the background, and
     /// may do only what that answer still covers. `owed` if the history is
     /// known to wait for the key change.
@@ -488,9 +491,65 @@ enum Answer<'a> {
 }
 
 impl EngramState {
-    /// Refuse a key change that would lock the recovery copy to a recovery key
-    /// the account has moved on from. This computer's record of the copy can be
-    /// behind, so the daily check runs once before that answer is final.
+    /// The same rule before the person is asked, so that nobody agrees to a
+    /// removal that is refused right afterwards. `noted` is this computer's
+    /// record. It is enough to go on, but it can be behind, for example after
+    /// the right key was imported. So the daily check, which asks nobody, runs
+    /// once before a refusal. Returns what locks the copy now.
+    pub(crate) fn vault_key_for_question(
+        &self,
+        params: &serde_json::Value,
+        noted: &keystore::PersistedState,
+        vault: [u8; 16],
+    ) -> Result<CopySeal, (String, String)> {
+        let outdated = |state: &keystore::PersistedState| {
+            super::recovery_seal::vault_key_is_outdated(
+                vault,
+                CopySeal::cached(state),
+                state.unknown.recovery_renewal().last_matched_id,
+            )
+        };
+        if !outdated(noted) {
+            return Ok(CopySeal::cached(noted));
+        }
+        let checked = super::recovery_renewal::check_enrollment_for(self, params);
+        let now = self
+            .keystore
+            .as_ref()
+            .map_or(Ok(None), |kf| kf.reporting_enrollment(false))
+            .map_err(crate::state::enrollment_load_failure)?
+            .ok_or_else(super::recovery_renewal::enrollment_changed)?;
+        if outdated(&now.state) {
+            return Err(checked
+                .err()
+                .unwrap_or_else(super::recovery_seal::outdated_key_refusal));
+        }
+        Ok(CopySeal::cached(&now.state))
+    }
+
+    /// This computer's recovery key, for a removal that keeps the backup keys. It
+    /// seals nothing then, but the removed computer could go on reading every
+    /// backup, so this is no way round importing the current key first. `None`
+    /// if the vault has no recovery key, because then none is outdated.
+    pub(crate) fn vault_key_of_a_removal_without_key_change(
+        &self,
+        copy: CopySeal,
+    ) -> Result<Option<[u8; 16]>, (String, String)> {
+        // An old recovery code can't be outdated.
+        if !matches!(copy, CopySeal::Vault(_)) {
+            return Ok(None);
+        }
+        match self.recovery_seal_key() {
+            Ok(key) => Ok(Some(key.id)),
+            Err((code, _)) if code == "recovery_key_missing" => Ok(None),
+            Err(refusal) => Err(refusal),
+        }
+    }
+
+    /// Refuse a removal while this computer's recovery key is one that the account
+    /// has moved on from. A key change would even lock the recovery copy to it.
+    /// This computer's record of the copy can be behind, so the daily check runs
+    /// once before that answer is final.
     fn require_current_vault_key(
         &self,
         (target, kf, store): (
@@ -528,18 +587,44 @@ impl EngramState {
         Ok((ks, verified))
     }
 
+    /// The same for a removal that keeps the backup keys.
+    fn require_no_outdated_key(
+        &self,
+        cloud: (
+            &cloud::CloudTarget,
+            &keystore::KeystoreFile,
+            &engram_store::EngramStore,
+        ),
+        ks: keystore::Keystore,
+        verified: VerifiedChain,
+    ) -> Result<(keystore::Keystore, VerifiedChain), (String, String)> {
+        let frame = super::recovery_seal::current_frame(cloud.0, &verified.0, &verified.1)?;
+        match self.vault_key_of_a_removal_without_key_change(CopySeal::from(&frame))? {
+            Some(vault) => self.require_current_vault_key(cloud, ks, verified, vault),
+            None => Ok((ks, verified)),
+        }
+    }
+
+    /// Remove a computer without asking anybody.
+    #[cfg(test)]
     pub(crate) fn revoke(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.revoke_prepared(params, None)
+        self.remove_computer(params, Answer::NotAsked)
     }
 
+    /// Remove a computer after a person said yes to `approved`. The question is
+    /// the only thing that stands before a removal, so without one this refuses.
     pub(crate) fn revoke_prepared(
         &self,
         params: &serde_json::Value,
         approved: Option<&crate::approval::RevokePlan>,
     ) -> Result<serde_json::Value, (String, String)> {
+        let approved = approved.ok_or((
+            "confirmation_required".into(),
+            "a person has to confirm the removal of a computer".into(),
+        ))?;
         self.remove_computer(params, Answer::Now(approved))
     }
 
@@ -547,7 +632,7 @@ impl EngramState {
     /// refuses if the removal never reached the account's history, or if the
     /// person would have to agree to something else by now.
     pub(super) fn resume_removal(&self, owed: bool) -> Result<serde_json::Value, (String, String)> {
-        self.remove_computer(&json!({"confirm": true}), Answer::Earlier { owed })
+        self.remove_computer(&json!({}), Answer::Earlier { owed })
     }
 
     fn remove_computer(
@@ -560,12 +645,6 @@ impl EngramState {
             resume_revoke, still_seals_a_copy,
         };
 
-        if params["confirm"].as_bool() != Some(true) {
-            return Err((
-                "confirmation_required".into(),
-                "confirm:true is required".into(),
-            ));
-        }
         // Capture and publish must not keep using an epoch while a revoke retires it.
         // A backup whose upload steps aside for this is made again under the new key.
         let _guard = match answer {
@@ -576,8 +655,10 @@ impl EngramState {
         use crate::approval::RevokePlan;
         let mut plan = crate::approval::prepare_revoke(self, params)?;
         let check_plan = |plan: &RevokePlan| match answer {
-            Answer::Now(Some(approved)) => approved.require_unchanged(plan),
-            Answer::Now(None) | Answer::Earlier { .. } => Ok(()),
+            Answer::Now(approved) => approved.require_unchanged(plan),
+            #[cfg(test)]
+            Answer::NotAsked => Ok(()),
+            Answer::Earlier { .. } => Ok(()),
         };
         let store = self
             .store
@@ -605,7 +686,7 @@ impl EngramState {
             // recognised in the account's history by what its seed derives.
             let renewal = plan
                 .new_key()
-                .filter(|_| matches!(answer, Answer::Now(_)))
+                .filter(|_| !matches!(answer, Answer::Earlier { .. }))
                 .map(|recovery_key_id| {
                     let mut derivation_seed = [0; 32];
                     fill_random(&mut derivation_seed)?;
@@ -648,6 +729,15 @@ impl EngramState {
                     plan.new_key().is_some(),
                     reached,
                 )?;
+            }
+            // One that keeps the keys and that is in the history already has nothing
+            // left to refuse.
+            let still_removes = journal.decline_rotation
+                && committed_revoke(&verified.0, &journal).is_none()
+                && verified.1.devices.values().any(|id| *id == journal.target);
+            if still_removes {
+                (ks, verified) =
+                    self.require_no_outdated_key((&target, kf, store), ks, verified)?;
             }
             if still_seals {
                 if journal.recovery_key_id.is_some() {
@@ -776,7 +866,7 @@ impl EngramState {
         };
         let listed = verified.1.devices.values().any(|id| *id == pseudonym);
         let asked = match answer {
-            Answer::Now(Some(approved)) => approved,
+            Answer::Now(approved) => approved,
             _ => &plan,
         };
         if asked.finishes_removal_of(pseudonym) && owed.is_none() && !listed {
@@ -794,6 +884,9 @@ impl EngramState {
         let (ks, verified) = match &key {
             Some(key) => {
                 self.require_current_vault_key((&target, kf, store), ks, verified, key.id)?
+            }
+            None if listed && plan.declines_key_change() => {
+                self.require_no_outdated_key((&target, kf, store), ks, verified)?
             }
             None => (ks, verified),
         };

@@ -4,10 +4,15 @@ use super::*;
 use crate::{
     backup_enable::{contract_samples::Route, own_entry},
     cloud::CloudError,
+    enrollment::tests::{
+        household::{Home, Household},
+        test_cloud::TestCloud,
+    },
     keystore::vault::VaultError,
     operator_confirm,
-    test_support::{ceremony_test_state_at, desktop_management_bind_frame, stop_as_a_copy},
+    test_support::{ceremony_test_state_at, desktop_management_bind_frame, kdf, stop_as_a_copy},
 };
+use engram_core::control::RecordBody;
 use std::{collections::BTreeMap, future};
 
 pub(super) const OVERVIEW: &str = "backup.overview";
@@ -117,6 +122,47 @@ impl Samples {
     pub(super) fn add(&mut self, name: &'static str, when: &str, mut frame: Value) {
         frame["when"] = json!(when);
         assert!(self.0.insert(name, frame).is_none(), "{name}");
+    }
+}
+
+/// The page can say from when the backup is that getting back in replaces.
+#[tokio::test]
+async fn backup_join_says_whether_a_backup_waits_here_beside_the_way_back() {
+    for fall_out in [
+        (|state| cloud_says(state, true)) as fn(&EngramState),
+        |state| state.keystore.as_ref().unwrap().lose_keys_for_test(),
+        stop_as_a_copy,
+    ] {
+        let (_directory, mut app) = enrolled().await;
+        let before = crate::backup_app::now_ms();
+        stage_a_backup(&app.state, 1);
+        // Nothing is replaced as long as this computer is in the backup.
+        let overview = app.send(OVERVIEW, json!({})).await;
+        assert_eq!(setup_of(&overview), &json!({"state":"on"}));
+
+        fall_out(&app.state);
+        let overview = app.send(OVERVIEW, json!({})).await;
+        let waiting = setup_of(&overview)["waitingBackups"].clone();
+        assert_eq!(waiting["count"], 1, "{overview}");
+        let newest = waiting["newestAtMs"].as_u64().unwrap();
+        assert!((before - 1_000..=crate::backup_app::now_ms()).contains(&newest));
+        assert_eq!(waiting.as_object().unwrap().len(), 2, "{waiting}");
+
+        // It stays right without another change of the state.
+        stage_a_backup(&app.state, 2);
+        let overview = app.send(OVERVIEW, json!({})).await;
+        assert_eq!(setup_of(&overview)["waitingBackups"]["count"], 2);
+        let store = app.state.store.as_ref().unwrap();
+        for backup in store.list_unpublished_generations().unwrap() {
+            store
+                .delete_generation(backup.device_seq, "uploaded elsewhere")
+                .unwrap();
+        }
+        let overview = app.send(OVERVIEW, json!({})).await;
+        assert!(
+            setup_of(&overview).get("waitingBackups").is_none(),
+            "{overview}"
+        );
     }
 }
 
@@ -230,6 +276,24 @@ async fn backup_join_way_back_samples_match_management_frames() {
         app.state.backup_setup.finished(ended);
         samples.add(name, when, app.send(OVERVIEW, json!({})).await);
     }
+
+    let ended = attempt.setup(attempt.ended(needs_approval("declined"), &app.state));
+    stage_a_backup(&app.state, 1);
+    app.state.backup_setup.finished(Setup {
+        reason: None,
+        request_key: None,
+        ..ended
+    });
+    other_computers_answer(&app.state);
+    let mut waiting = app.send(OVERVIEW, json!({})).await;
+    let at = &mut waiting["reply"]["result"]["setup"]["waitingBackups"]["newestAtMs"];
+    assert!(at.is_u64(), "{at}");
+    *at = json!(1_790_000_000_000_u64);
+    samples.add(
+        "overview_removed_backup_waits",
+        "Removed, and a backup still waits here for its upload. Getting back in replaces it with a new one.",
+        waiting,
+    );
 
     let (_directory, mut app) = enrolled().await;
     app.state.keystore.as_ref().unwrap().lose_keys_for_test();
@@ -447,6 +511,25 @@ pub(super) async fn step_after_restart(
         .unwrap()
 }
 
+/// Only the other computer's answer says whether the vault has to keep this
+/// computer's keys beside those of earlier setups.
+#[tokio::test]
+async fn backup_join_of_a_removed_computer_does_not_end_for_unreadable_earlier_keys() {
+    let (_directory, app) = enrolled().await;
+    cloud_says(&app.state, true);
+    let vault = app.state.keystore.as_ref().unwrap().test_vault();
+    vault.set_item("earlier-keys", 3, b"not the keys".to_vec());
+    let mut attempt = Attempt {
+        fell_out: Some(State::Removed),
+        ..super::tests::attempt()
+    };
+    // There is no service to talk to, so it can wait for a long time.
+    let step = step_after_restart(&app.state, &mut attempt);
+    let ended = tokio::time::timeout(Duration::from_secs(3), step).await;
+    let reason = ended.ok().flatten().and_then(|setup| setup.reason);
+    assert_ne!(reason, Some("old_keys_unreadable"));
+}
+
 /// After the other computer said yes, Engram restarts, and no request is noted
 /// any more. The attempt succeeded only if this computer's enrollment is a new
 /// one, not the one it had before.
@@ -505,7 +588,7 @@ async fn backup_join_of_a_copied_computer_ends_if_the_shared_entry_was_removed()
     for removed in [false, true] {
         let (_directory, app) = enrolled().await;
         stop_as_a_copy(&app.state);
-        let mut attempt = Attempt::own_entry(&app.state, "request".into());
+        let mut attempt = Attempt::own_entry(&app.state, "request".into(), Vec::new());
         cloud_says(&app.state, removed);
         let ended = step_after_restart(&app.state, &mut attempt).await;
         let Some(ended) = ended else {
@@ -641,12 +724,185 @@ async fn backup_join_copied_samples_match_management_frames() {
     crate::backup_join::record_samples("copied.json", samples.0);
 }
 
-#[test]
-fn backup_join_question_for_an_entry_of_its_own_fits() {
-    assert_eq!(
-        operator_confirm::summary(own_entry::QUESTION.into()).unwrap(),
-        own_entry::QUESTION
-    );
+/// Let a backup of this computer wait for its upload.
+fn stage_a_backup(state: &EngramState, id: u8) {
+    let store = state.store.as_ref().unwrap();
+    store
+        .record_generation_full(
+            store.reserve_generation().unwrap(),
+            [id; 16],
+            [id; 32],
+            [id; 16],
+            0,
+            engram_store::ChunkPolicy::ContentDefined,
+            1,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+}
+
+/// The new entry can't take over a backup that still waits here. The person has
+/// to agree to lose it, so one that is made after they were asked stops the
+/// change, and the next question counts it.
+#[tokio::test]
+async fn backup_join_says_which_waiting_backups_an_entry_of_its_own_deletes() {
+    let (_directory, app) = enrolled().await;
+    stop_as_a_copy(&app.state);
+    stage_a_backup(&app.state, 1);
+    let answer = own_entry::start(&app.state, json!({"requestKey":"request"}), |question| {
+        assert!(
+            question.contains("1 backup not yet uploaded is deleted"),
+            "{question}"
+        );
+        stage_a_backup(&app.state, 2);
+        future::ready(Ok(()))
+    })
+    .await
+    .unwrap();
+    let mut setup = answer["setup"].clone();
+    let waiting = setup.as_object_mut().unwrap().remove("waitingBackups");
+    assert_eq!(waiting.unwrap()["count"], 2);
+    assert_eq!(setup, copied("backup_added", "request"));
+    assert!(journal(&app.state).unwrap().is_none());
+
+    let answer = own_entry::start(&app.state, json!({"requestKey":"request"}), |question| {
+        assert!(
+            question.contains("2 backups not yet uploaded are deleted"),
+            "{question}"
+        );
+        future::ready(Ok(()))
+    })
+    .await
+    .unwrap();
+    app.state.backup_setup.stop();
+    assert_eq!(answer["setup"]["state"], "setting_up", "{answer}");
+}
+
+/// The entry can be made long after the yes, for example once the internet is
+/// back. A backup that was made meanwhile must not go with the others.
+#[tokio::test]
+async fn backup_join_deletes_no_backup_that_was_made_after_the_yes() {
+    for added in [false, true] {
+        let (_directory, app) = enrolled().await;
+        stop_as_a_copy(&app.state);
+        stage_a_backup(&app.state, 1);
+        let mut attempt = Attempt::own_entry(&app.state, "request".into(), vec![[1; 16]]);
+        if added {
+            stage_a_backup(&app.state, 2);
+        }
+        cloud_says(&app.state, false);
+        let ended = step_after_restart(&app.state, &mut attempt).await;
+        let store = app.state.store.as_ref().unwrap();
+        let left = store.list_unpublished_generations().unwrap().len();
+        if added {
+            let ended = attempt.ended(ended.unwrap(), &app.state);
+            assert!(ended.state == State::Copied);
+            assert_eq!(ended.reason, Some("backup_added"));
+            assert_eq!(left, 2);
+        } else {
+            assert!(ended.is_none(), "it only waits for the cloud");
+            assert_eq!(left, 1);
+        }
+    }
+}
+
+/// A copied computer whose attempt has added an entry to the account's history, and
+/// then ended for a backup that was made after the yes.
+async fn with_an_entry_that_it_does_not_use_yet() -> (tempfile::TempDir, TestCloud, Arc<EngramState>)
+{
+    let home = tokio::task::spawn_blocking(|| {
+        let _slot = kdf();
+        let mut home = Household::new();
+        home.b.state.keystore.as_mut().unwrap().machine =
+            Some("22222222222222222222222222222222".parse().unwrap());
+        stop_as_a_copy(&home.b.state);
+        stage_a_backup(&home.b.state, 1);
+        home.b.add_own_entry_and_stop();
+        stage_a_backup(&home.b.state, 2);
+        home
+    })
+    .await
+    .unwrap();
+    let Household { cloud, b, .. } = home;
+    let Home {
+        directory, state, ..
+    } = b;
+    let state = Arc::new(state);
+    let mut attempt = Attempt::own_entry(&state, "first".into(), vec![[1; 16]]);
+    let ended = step_after_restart(&state, &mut attempt).await.unwrap();
+    assert_eq!(ended.reason, Some("backup_added"));
+    let (scope, pending, _) = journal(&state).unwrap().unwrap();
+    let shown = finish(&state, &scope, &pending, &attempt, ended)
+        .await
+        .unwrap();
+    assert!(shown.state == State::Copied);
+    (directory, cloud, state)
+}
+
+/// Nobody else has the key of that entry. If the next yes made another one, it would
+/// stay in the list as a computer that doesn't exist.
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_join_goes_on_with_the_entry_that_an_ended_attempt_has_added() {
+    let (_directory, cloud, state) = with_an_entry_that_it_does_not_use_yet().await;
+    let entries = || cloud.state.lock().unwrap().chain.len();
+    let (before, shared) = (entries(), calls::enrolled_id(&state));
+    // So that the new place doesn't begin with a backup.
+    let pause = engram_store::BackupPause {
+        started_at_ms: now_ms(),
+        until_at_ms: None,
+    };
+    let account = calls::enrolled_account(&state).unwrap();
+    let store = state.store.as_ref().unwrap();
+    store
+        .with_backup_app_write(account, |write| write.put_pause(pause))
+        .unwrap();
+
+    let answer = own_entry::start(&state, json!({"requestKey":"second"}), |question| {
+        assert!(
+            question.contains("2 backups not yet uploaded are deleted"),
+            "{question}"
+        );
+        future::ready(Ok(()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer["setup"]["state"], "setting_up", "{answer}");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while [None, shared.clone()].contains(&calls::enrolled_id(&state)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the entry was not taken");
+    state.backup_setup.stop();
+
+    assert_eq!(entries(), before, "no second entry");
+    let own = state.keystore.as_ref().unwrap().load().unwrap().unwrap();
+    let own = ed25519_dalek::SigningKey::from_bytes(&own.device_seed).verifying_key();
+    let cloud = cloud.state.lock().unwrap();
+    let RecordBody::RosterAdd { new_pubkey, .. } = &cloud.chain.last().unwrap().body else {
+        panic!("the newest record adds the entry");
+    };
+    assert_eq!(new_pubkey, own.as_bytes());
+}
+
+/// The shared key signs nothing any more once another computer has taken the shared
+/// entry off the list. What it began must not keep this computer from asking there.
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_join_forgets_an_entry_that_the_shared_key_can_no_longer_finish() {
+    let (_directory, _cloud, state) = with_an_entry_that_it_does_not_use_yet().await;
+    let store = state.store.as_ref().unwrap();
+    assert!(store.pending_enrollment().unwrap().is_some());
+    cloud_says(&state, true);
+    let _ = calls::overview_setup(&state);
+    other_computers_answer(&state);
+    let params = json!({"requestKey":"other"});
+    let started = super::tests::start_without_test_contention(&state, params).await;
+    state.backup_setup.stop();
+    assert_eq!(started.unwrap()["setup"]["state"], "setting_up");
+    assert!(store.pending_enrollment().unwrap().is_none());
 }
 
 #[tokio::test]
@@ -678,7 +934,10 @@ async fn backup_join_changes_nothing_on_a_copied_computer_without_a_yes() {
     ] {
         // The same key can ask again, because nothing was recorded.
         let answer = own_entry::start(&app.state, json!({"requestKey":"request"}), |question| {
-            assert_eq!(question, own_entry::QUESTION);
+            assert!(
+                question.ends_with("the backups made so far stay."),
+                "{question}"
+            );
             future::ready(Err(refusal))
         })
         .await

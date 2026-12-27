@@ -48,6 +48,25 @@ fn free_space(data_dir: &Path, params: &serde_json::Value) -> std::io::Result<u6
     }
 }
 
+/// Fresh objects of an optional folder may use only what is free now, after all
+/// other entries and any previous objects of this folder have staged.
+pub(super) fn filled_room(staging_dir: &Path, params: &serde_json::Value) -> u64 {
+    let free = free_space(staging_dir, params).unwrap_or_default();
+    // The test reading doesn't fall when staging writes to the real disk.
+    let written = if cfg!(debug_assertions) && params["testFreeDiskBytes"].is_u64() {
+        std::fs::read_dir(staging_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok()?.metadata().ok())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .fold(0, u64::saturating_add)
+    } else {
+        0
+    };
+    free.saturating_sub(written).saturating_sub(RESERVE)
+}
+
 /// How many bytes the backup is expected to write: nothing it writes is known
 /// yet, so this leans on the last backup, or on all sources for the first one.
 fn expected_bytes(
@@ -71,11 +90,13 @@ fn expected_bytes(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check(
     store: &engram_store::EngramStore,
     capture_set: &[(String, CapturePlan, std::path::PathBuf)],
     config_home: Option<&Path>,
     workspaces: &[std::path::PathBuf],
+    filled: &std::collections::BTreeSet<&str>,
     data_dir: &Path,
     params: &serde_json::Value,
 ) -> Result<(), (String, String)> {
@@ -93,7 +114,9 @@ pub(super) fn check(
         engram_core::staging::CaptureRoots::new(source_root, config_home)
             .with_workspaces(workspaces)
     };
-    let recent = store.recent_full_backup_sizes(2).map_err(store_error)?;
+    let recent = store
+        .recent_full_backup_sizes(2, filled)
+        .map_err(store_error)?;
     let expected = expected_bytes(&recent, backup_app::now_ms() / 1000, || {
         capture_set
             .iter()

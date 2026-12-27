@@ -115,6 +115,7 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
     assert_eq!(first["items"][2]["entry"], "configs/whole");
     assert_eq!(first["items"][2]["kind"], "folder");
     assert_eq!(first["items"][2]["items"], 1);
+    let manifest = crate::hex16(&row.manifest_object_id);
     let folder = &first["items"][1];
     assert_eq!(folder["entry"], "configs/tree");
     assert_eq!(folder["kind"], "folder");
@@ -125,7 +126,9 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
         json!({
             "kind":"to_folder", "title":"Restore to a folder", "overwrites":"nothing outside that folder",
             "operation":"restore.start", "params":{
-                "device":own, "generation":row.device_seq, "paths":["configs/tree"], "targetRoot":"<chosen>",
+                "device":own, "generation":row.device_seq, "manifestId":manifest,
+                "entry":"configs/tree", "paths":["configs/tree"],
+                "targetRoot":"<chosen>",
             },
         })
     );
@@ -142,7 +145,8 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
         assert_eq!(
             repo["restoreOptions"][1]["params"],
             json!({
-                "device":own, "generation":row.device_seq, "paths":[repo["entry"]],
+                "device":own, "generation":row.device_seq, "manifestId":manifest,
+                "entry":repo["entry"], "paths":[repo["entry"]],
             })
         );
         let children = browse(json!({"entry":repo["entry"]})).unwrap();
@@ -160,6 +164,7 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
                 child["name"].as_str().unwrap()
             );
             assert_eq!(options[1]["params"]["paths"], json!([selector]));
+            assert_eq!(options[1]["params"]["entry"], repo["entry"]);
             assert!(options[1]["params"].get("targetRoot").is_none());
         }
     }
@@ -168,7 +173,9 @@ fn browse_reads_only_selected_cloud_pieces_under_the_capture_guard() {
         json!([{
             "kind":"to_folder", "title":"Restore to a folder", "overwrites":"nothing outside that folder",
             "operation":"restore.start", "params":{
-                "device":own, "generation":row.device_seq, "paths":[path], "targetRoot":"<chosen>",
+                "device":own, "generation":row.device_seq, "manifestId":manifest,
+                "entry":"configs/tree", "paths":[path],
+                "targetRoot":"<chosen>",
             },
         }])
     };

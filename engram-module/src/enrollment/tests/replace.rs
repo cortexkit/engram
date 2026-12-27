@@ -4,8 +4,10 @@ use super::household::{addition, pseudonym, Home, Household, ACCOUNT};
 use crate::cloud::CloudError;
 use crate::enrollment::ceremony::APPROVAL_CLOCK;
 use crate::enrollment::key_refresh::HISTORY_MISMATCH;
+use crate::enrollment::old_entry::{DAY_MS, QUIET_DAYS};
 use crate::enrollment::replace::{self, FellOut, Replaced};
-use crate::enrollment::revoke::{take_off_list, KEYS_STAY, ORDINARY_CONTROL_LIMIT, QUIET_FOR_MS};
+use crate::enrollment::revoke::{take_off_list, KEYS_STAY, ORDINARY_CONTROL_LIMIT};
+use crate::keystore::replacement::QuietEntry;
 use crate::keystore::{crash_at, vault::VaultError, CrashPoint, KeystoreError};
 use crate::test_support::{door_admit, kdf};
 use crate::*;
@@ -84,6 +86,13 @@ fn b_lost_its_keys() -> Household {
 fn remember_something(home: &Home) {
     let store = home.state.store.as_ref().unwrap();
     store.save_backup_join_consent_cursor(3).unwrap();
+    std::fs::write(newest_backup_note(home), b"{}").unwrap();
+}
+
+fn newest_backup_note(home: &Home) -> PathBuf {
+    home.directory
+        .path()
+        .join(crate::publication::newest_backup::FILE)
 }
 
 fn remembers(home: &Home) -> bool {
@@ -144,6 +153,7 @@ fn assert_new_place(home: &Household, old: &keystore::Keystore, before: &Before,
     assert_eq!(now.bmks, home.a.load().bmks, "{what}");
     assert!(!b.file().replacement_pending().unwrap(), "{what}");
     assert!(!remembers(b), "the old identity's records are gone: {what}");
+    assert!(!newest_backup_note(b).exists(), "{what}");
     let aside = b.directory.path().join("keystore.replaced.json");
     before.assert_same_state(&std::fs::read(aside).unwrap(), what);
     assert_eq!(b.state.fell_out(), None, "{what}");
@@ -303,6 +313,50 @@ fn a_computer_gets_into_a_backup_that_started_again_in_its_account() {
     }
 }
 
+/// A removed computer goes on with the backup keys that it has, so it doesn't
+/// matter whether it can still read those of an earlier setup. In a backup that
+/// started again its own keys have to go beside them.
+#[test]
+fn unreadable_earlier_keys_stop_only_a_computer_that_has_to_keep_its_own_beside_them() {
+    let _slot = kdf();
+    let damaged = Some((3, b"not the keys".to_vec()));
+    for by_recovery in [false, true] {
+        for started_again in [false, true] {
+            let what = format!("recovery: {by_recovery}, started again: {started_again}");
+            let home = if started_again {
+                let home = Household::new();
+                remember_something(&home.b);
+                home.a_starts_again();
+                home.b.state.check_membership();
+                home
+            } else {
+                b_was_removed()
+            };
+            let (old, before) = (home.b.load(), Before::of(&home.b));
+            let vault = home.b.file().test_vault();
+            vault.set_item("earlier-keys", 3, b"not the keys".to_vec());
+            let history = home.chain();
+
+            let result = if by_recovery {
+                home.b.state.recover(&recovery(&home))
+            } else {
+                let request = ask(&home.b).unwrap_or_else(|error| panic!("{what}: {error:?}"));
+                let blobs = let_in(&home.a, &request);
+                home.b.state.enroll_join_complete(&blobs)
+            };
+            if started_again {
+                assert_eq!(result.unwrap_err().0, "old_keys_unreadable", "{what}");
+                before.assert_unchanged(&home.b, &what);
+                assert!(!by_recovery || home.chain() == history, "{what}");
+            } else {
+                result.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+                assert_new_place(&home, &old, &before, &what);
+            }
+            assert_eq!(vault.item("earlier-keys"), damaged, "{what}");
+        }
+    }
+}
+
 /// A history with another keyset can come from a backup that started again, but
 /// it doesn't prove that. A key refresh asks no person, so it never accepts one. A
 /// join doesn't either, if the history lists the key that this computer has.
@@ -422,21 +476,21 @@ fn a_computer_that_lost_its_keys_takes_its_old_entry_off_and_no_key_changes() {
     assert_new_place(&home, &old, &before, "lost");
     let joined = home.chain().len();
     let noted = home.b.load().old_entry_quiet().unwrap();
-    let off_at = noted.since_ms + QUIET_FOR_MS;
-    for now in [noted.since_ms, off_at - 1] {
-        home.b.state.take_old_entry_off_at(now).unwrap();
+    for day in 1..QUIET_DAYS {
+        look_on(&home, &home.b, &noted, day).unwrap();
         assert_eq!(home.b.load().old_entry(), Some(old_key));
-        assert_eq!(home.b.load().old_entry_quiet().as_ref(), Some(&noted));
+        let days = home.b.load().old_entry_quiet().unwrap().days.unwrap();
+        assert_eq!(days.0, day);
         assert_eq!(home.chain().len(), joined, "too early");
     }
 
     // The cloud can't take the removal now, so it stays noted.
     home.cloud.state.lock().unwrap().refuse_append = true;
-    home.b.state.take_old_entry_off_at(off_at).unwrap_err();
+    look_on(&home, &home.b, &noted, QUIET_DAYS).unwrap_err();
     assert_eq!(home.b.load().old_entry(), Some(old_key));
 
     home.cloud.state.lock().unwrap().refuse_append = false;
-    home.b.state.take_old_entry_off_at(off_at).unwrap();
+    look_on(&home, &home.b, &noted, QUIET_DAYS).unwrap();
     assert_eq!(home.b.load().old_entry(), None);
     assert_eq!(home.b.load().old_entry_quiet(), None);
     let chain = home.chain();
@@ -453,8 +507,154 @@ fn a_computer_that_lost_its_keys_takes_its_old_entry_off_and_no_key_changes() {
     home.a.state.check_membership();
     assert!(!home.a.state.lacks_backup_keys());
     let count = home.chain().len();
-    home.b.state.take_old_entry_off_at(off_at).unwrap();
+    look_on(&home, &home.b, &noted, QUIET_DAYS).unwrap();
     assert_eq!(home.chain().len(), count, "once is enough");
+}
+
+/// Until the earlier entry goes, the list has this computer twice.
+#[test]
+fn the_list_of_computers_marks_the_own_old_entry() {
+    let _slot = kdf();
+    let home = Household::new();
+    let old = hex16(&home.b.load().device_pseudonym);
+    let marks = |home: &Home| {
+        let reply = home.state.backup_computers(&json!({})).unwrap();
+        let rows = reply["items"].as_array().unwrap().iter();
+        rows.filter(|row| row.get("replacedBy").is_some())
+            .map(|row| (row["computer"].clone(), row["replacedBy"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let copy = new_computer_from_the_files_of_b(&home);
+    let new = hex16(&copy.load().device_pseudonym);
+    assert_eq!(marks(&copy), [(json!(old), json!(new))]);
+    // Nothing in the account's history says that the two are one computer.
+    home.a.state.check_membership();
+    assert_eq!(marks(&home.a), []);
+
+    // Somebody else uses it, so it doesn't go away.
+    let first = copy.load().old_entry_quiet().unwrap();
+    backed_up(&home, home.b.load().device_pseudonym, 5);
+    look_on(&home, &copy, &first, 1).unwrap();
+    assert_eq!(marks(&copy), []);
+}
+
+/// `home` looks at its earlier entry `day` days after the first look, by the cloud's
+/// clock.
+fn look_on(
+    all: &Household,
+    home: &Home,
+    first: &QuietEntry,
+    day: u32,
+) -> Result<(), (String, String)> {
+    all.cloud.state.lock().unwrap().now_ms = Some(first.since_ms + u64::from(day) * DAY_MS);
+    home.state.take_old_entry_off()
+}
+
+/// The next `days` days of looks that find nobody.
+fn quiet_days(
+    all: &Household,
+    home: &Home,
+    first: &QuietEntry,
+    days: std::ops::RangeInclusive<u32>,
+) {
+    for day in days {
+        look_on(all, home, first, day).unwrap();
+    }
+}
+
+#[test]
+fn only_days_on_which_the_old_entry_was_found_quiet_count() {
+    let _slot = kdf();
+    let home = Household::new();
+    let key = home.b.signer().verifying_key().to_bytes();
+    let copy = new_computer_from_the_files_of_b(&home);
+    let first = copy.load().old_entry_quiet().unwrap();
+    // Off for weeks, or a clock that jumped: it is one more day on which this
+    // computer looked, and not a month in which nobody was there.
+    for (day, counted) in [(1, 1), (1, 1), (45, 2), (400, 3)] {
+        look_on(&home, &copy, &first, day).unwrap();
+        assert_eq!(copy.load().old_entry(), Some(key), "day {day}");
+        assert_eq!(
+            copy.load().old_entry_quiet().unwrap().days.unwrap().0,
+            counted
+        );
+    }
+    let left = QUIET_DAYS - 3;
+    quiet_days(&home, &copy, &first, 401..=400 + left - 1);
+    assert_eq!(copy.load().old_entry(), Some(key));
+    look_on(&home, &copy, &first, 400 + left).unwrap();
+    assert_eq!(copy.load().old_entry(), None);
+    let roster = control::verify_chain(&home.chain()).unwrap();
+    assert!(!roster.devices.contains_key(&key));
+}
+
+/// The conversation is one that this computer knows nothing about.
+#[test]
+fn a_computer_that_opens_conversations_under_the_old_entry_keeps_it() {
+    let _slot = kdf();
+    // It is still on at the next look, or it was shut down in order long before.
+    for looks_after in [1, 20] {
+        let home = Household::new();
+        let device = home.b.load().device_pseudonym;
+        let copy = new_computer_from_the_files_of_b(&home);
+        let store = copy.state.store.as_ref().unwrap();
+        assert!(!store.session_has_local_state(CONVERSATION).unwrap());
+        let first = copy.load().old_entry_quiet().unwrap();
+        let was_there = |at: u64| {
+            home.cloud.state.lock().unwrap().contacts.insert(device, at);
+        };
+        // From before the copy looked for the first time.
+        was_there(first.since_ms);
+        quiet_days(&home, &copy, &first, 1..=2);
+        assert!(copy.load().old_entry().is_some());
+
+        was_there(first.since_ms + 2 * DAY_MS + 1);
+        let chain = home.chain();
+        quiet_days(&home, &copy, &first, 2 + looks_after..=2 * QUIET_DAYS);
+        assert_eq!(copy.load().old_entry(), None, "it isn't ours");
+        assert_eq!(home.chain(), chain, "nobody takes it off later");
+    }
+}
+
+/// Only an explicit null says that the entry has no lease.
+#[test]
+fn a_day_on_which_the_cloud_does_not_tell_the_last_contact_does_not_count() {
+    let _slot = kdf();
+    let home = Household::new();
+    let key = home.b.signer().verifying_key().to_bytes();
+    let copy = new_computer_from_the_files_of_b(&home);
+    let first = copy.load().old_entry_quiet().unwrap();
+    quiet_days(&home, &copy, &first, 1..=QUIET_DAYS - 1);
+    let chain = home.chain();
+    let noted = copy.load().old_entry_quiet();
+    let answers = |change| home.cloud.state.lock().unwrap().contact_reply = change;
+    let no_answer: [fn(&mut serde_json::Value); 6] = [
+        // An older Worker takes no notice of the question.
+        |reply| drop(reply.as_object_mut().unwrap().remove("contact")),
+        |reply| reply["contact"] = json!(null),
+        |reply| {
+            let contact = reply["contact"].as_object_mut().unwrap();
+            drop(contact.remove("renewed_at_ms"));
+        },
+        |reply| drop(reply["contact"].as_object_mut().unwrap().remove("now_ms")),
+        |reply| drop(reply["contact"].as_object_mut().unwrap().remove("device")),
+        |reply| reply["contact"]["device"] = json!("77".repeat(16)),
+    ];
+    for (which, change) in no_answer.into_iter().enumerate() {
+        answers(Some(change));
+        for day in [QUIET_DAYS, 2 * QUIET_DAYS] {
+            look_on(&home, &copy, &first, day).unwrap_err();
+            assert_eq!(copy.load().old_entry(), Some(key), "answer {which}");
+            assert_eq!(copy.load().old_entry_quiet(), noted, "answer {which}");
+        }
+    }
+    assert_eq!(home.chain(), chain);
+    answers(Some(|reply| {
+        assert!(reply["contact"]["renewed_at_ms"].is_null());
+    }));
+    look_on(&home, &copy, &first, QUIET_DAYS).unwrap();
+    assert_eq!(copy.load().old_entry(), None);
+    assert_eq!(home.chain().len(), chain.len() + 1);
 }
 
 /// The cloud lists a backup of `device`.
@@ -489,20 +689,20 @@ fn a_computer_that_still_backs_up_under_the_old_entry_keeps_it() {
             backed_up(&home, device, rank);
         }
         let copy = new_computer_from_the_files_of_b(&home);
-        let start = copy.load().old_entry_quiet().unwrap().since_ms;
+        let first = copy.load().old_entry_quiet().unwrap();
         assert_eq!(copy.load().old_entry(), Some(key));
 
         // Only its own backups count, not those of the new entry or of Desk.
         backed_up(&home, copy.load().device_pseudonym, 1);
         backed_up(&home, home.a.load().device_pseudonym, 9);
-        copy.state.take_old_entry_off_at(start + 1).unwrap();
+        look_on(&home, &copy, &first, 0).unwrap();
         assert_eq!(copy.load().old_entry(), Some(key));
 
         // The original backs up once, and the copy finds out late.
         backed_up(&home, device, 5);
         let chain = home.chain();
-        for now in [start + QUIET_FOR_MS, start + 9 * QUIET_FOR_MS] {
-            copy.state.take_old_entry_off_at(now).unwrap();
+        for day in [1, QUIET_DAYS, 9 * QUIET_DAYS] {
+            look_on(&home, &copy, &first, day).unwrap();
             assert_eq!(copy.load().old_entry(), None, "it isn't ours");
             assert_eq!(copy.load().old_entry_quiet(), None);
             assert_eq!(home.chain(), chain, "nobody takes it off later");
@@ -526,16 +726,14 @@ fn deleting_old_backups_is_no_sign_of_another_computer() {
             backed_up(&home, device, rank);
         }
         let copy = new_computer_from_the_files_of_b(&home);
-        let start = copy.load().old_entry_quiet().unwrap().since_ms;
+        let first = copy.load().old_entry_quiet().unwrap();
         home.cloud.state.lock().unwrap().generations = Some(Vec::new());
         if let Some(rank) = left {
             backed_up(&home, device, rank);
         }
-        copy.state.take_old_entry_off_at(start + 1).unwrap();
+        look_on(&home, &copy, &first, 0).unwrap();
         assert_eq!(copy.load().old_entry(), Some(key), "it is still quiet");
-        copy.state
-            .take_old_entry_off_at(start + QUIET_FOR_MS)
-            .unwrap();
+        quiet_days(&home, &copy, &first, 1..=QUIET_DAYS);
         assert_eq!(copy.load().old_entry(), None);
         let roster = control::verify_chain(&home.chain()).unwrap();
         assert!(!roster.devices.contains_key(&key));
@@ -551,37 +749,34 @@ fn without_an_answer_about_its_backups_the_old_entry_stays() {
     home.cloud.state.lock().unwrap().generations = None;
     let b = new_computer_from_the_files_of_b(&home);
     let chain = home.chain();
-    let day = QUIET_FOR_MS / 7;
-    let start = crate::backup_app::now_ms() + day;
-    let unanswered = |now: u64| {
-        b.state.take_old_entry_off_at(now).unwrap_err();
-        assert_eq!(b.load().old_entry(), Some(key));
-        assert_eq!(home.chain(), chain);
-    };
-    let answered = |now: u64| {
-        b.state.take_old_entry_off_at(now).unwrap();
-        b.load().old_entry()
-    };
-    // The note has no time, like one from an older version. The days without an
-    // answer don't count.
+    // The days without an answer don't count, and neither does the note of an
+    // older version, which counted by the clock of this computer.
     assert_eq!(b.load().old_entry_quiet(), None);
-    unanswered(start + 30 * day);
+    let older = QuietEntry {
+        since_ms: 1_000,
+        newest: None,
+        days: None,
+    };
+    b.file().note_quiet_entry(key, &older).unwrap();
+    b.state.take_old_entry_off().unwrap_err();
     let rows = |rows| home.cloud.state.lock().unwrap().generations = rows;
     rows(Some(Vec::new()));
-    assert_eq!(answered(start + 31 * day), Some(key));
-    assert_eq!(answered(start + 37 * day), Some(key));
-    rows(None);
-    unanswered(start + 38 * day);
-
-    // The clock was wrong before. The time starts again.
+    b.state.take_old_entry_off().unwrap();
+    let first = b.load().old_entry_quiet().unwrap();
+    assert_eq!(first.days.unwrap().0, 0);
+    quiet_days(&home, &b, &first, 1..=QUIET_DAYS - 1);
+    for unanswered in [
+        None,
+        Some(vec![json!({"device": hex16(&device), "rank": 1})]),
+    ] {
+        rows(unanswered);
+        look_on(&home, &b, &first, QUIET_DAYS).unwrap_err();
+        assert_eq!(b.load().old_entry(), Some(key));
+        assert_eq!(home.chain(), chain);
+    }
     rows(Some(Vec::new()));
-    assert_eq!(answered(start), Some(key));
-    assert_eq!(b.load().old_entry_quiet().unwrap().since_ms, start);
-    assert_eq!(answered(start + 6 * day), Some(key));
-    rows(Some(vec![json!({"device": hex16(&device), "rank": 1})]));
-    unanswered(start + 7 * day);
-    rows(Some(Vec::new()));
-    assert_eq!(answered(start + 7 * day), None);
+    look_on(&home, &b, &first, QUIET_DAYS).unwrap();
+    assert_eq!(b.load().old_entry(), None);
     let roster = control::verify_chain(&home.chain()).unwrap();
     assert!(!roster.devices.contains_key(&key));
 }
@@ -674,12 +869,13 @@ fn crash_and_restart(home: &mut Household, step: CrashPoint, before: &Before, wh
     );
 }
 
-/// Nobody uses this computer's old entry, so in the end it goes.
-fn old_entry_goes_after_a_week(home: &Home) {
-    home.state.take_old_entry_off().unwrap();
-    let later = crate::backup_app::now_ms() + QUIET_FOR_MS;
-    home.state.take_old_entry_off_at(later).unwrap();
-    assert_eq!(home.load().old_entry(), None);
+/// Nobody uses B's old entry, so in the end it goes.
+fn old_entry_goes_in_the_end(home: &Household) {
+    home.b.state.take_old_entry_off().unwrap();
+    if let Some(first) = home.b.load().old_entry_quiet() {
+        quiet_days(home, &home.b, &first, 1..=QUIET_DAYS);
+    }
+    assert_eq!(home.b.load().old_entry(), None);
 }
 
 #[test]
@@ -710,7 +906,7 @@ fn a_crash_after_any_step_of_a_join_ends_in_the_old_setup_or_in_the_new_one() {
 
             assert_new_place(&home, &old, &before, &what);
             assert_eq!(home.b.load().old_entry().is_some(), lost, "{what}");
-            old_entry_goes_after_a_week(&home.b);
+            old_entry_goes_in_the_end(&home);
             let roster = control::verify_chain(&home.chain()).unwrap();
             assert!(!roster.devices.contains_key(&old_key), "{what}");
         }
@@ -751,7 +947,7 @@ fn the_recovery_key_replaces_lost_keys_and_survives_a_crash_after_any_step() {
         );
         assert_eq!(now.bmks, home.a.load().bmks, "{what}");
         assert!(now.old_entry().is_some(), "{what}");
-        old_entry_goes_after_a_week(&home.b);
+        old_entry_goes_in_the_end(&home);
         assert!(!remembers(&home.b), "{what}");
         home.b.assert_key_not_in_files(&now.device_seed, &what);
         let roster = control::verify_chain(&home.chain()).unwrap();
@@ -977,11 +1173,11 @@ fn a_copied_computer_gets_an_entry_beside_the_shared_one_in_steps_that_survive_a
 
         if let Some(step) = step {
             crash_at(step);
-            home.b.state.make_own_entry().unwrap_err();
+            home.b.state.make_own_entry(None).unwrap_err();
             crash_and_restart(&mut home, step, &before, &what);
         }
         if matches!(step, None | Some(CrashPoint::ReplacementKeys)) {
-            home.b.state.make_own_entry().unwrap();
+            home.b.state.make_own_entry(None).unwrap();
         }
 
         assert_new_place(&home, &old, &before, &what);
@@ -1021,7 +1217,7 @@ fn a_signed_entry_of_its_own_gets_into_the_history_later() {
         crate::test_support::stop_as_a_copy(&home.b.state);
         let shared = home.b.load().device_pseudonym;
         home.cloud.state.lock().unwrap().refuse_append = true;
-        home.b.state.make_own_entry().unwrap_err();
+        home.b.state.make_own_entry(None).unwrap_err();
         home.cloud.state.lock().unwrap().refuse_append = false;
         let chain = home.chain();
         if overtaken {
@@ -1029,14 +1225,14 @@ fn a_signed_entry_of_its_own_gets_into_the_history_later() {
             // that shares the entry can do that, too, at the same moment.
             let another = ed25519_dalek::SigningKey::from_bytes(&[0x74; 32]);
             home.append(&home.b.signer(), addition(&another));
-            let (code, _) = home.b.state.make_own_entry().unwrap_err();
+            let (code, _) = home.b.state.make_own_entry(None).unwrap_err();
             assert!(!crate::backup_join::is_permanent(&code), "{code}");
             assert_eq!(home.b.load().device_pseudonym, shared);
-            home.b.state.make_own_entry().unwrap();
+            home.b.state.make_own_entry(None).unwrap();
         } else {
             let tomorrow = (now_micros() / 1_000) as i64 + 24 * 60 * 60 * 1_000;
             APPROVAL_CLOCK.with_borrow_mut(|clock| *clock = Some(Box::new(move || tomorrow)));
-            let made = home.b.state.make_own_entry();
+            let made = home.b.state.make_own_entry(None);
             APPROVAL_CLOCK.with_borrow_mut(|clock| *clock = None);
             made.unwrap();
         }

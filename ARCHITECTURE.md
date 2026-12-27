@@ -182,11 +182,31 @@ Entry ids are `<module_id>/<name>` with a non-empty name, and `repo/` is
 reserved for engram's own repo entries. A malformed descriptor, or one naming
 an absent source, is isolated to its module: that module's entries carry their
 previous generation's copies forward, health degrades with a
-`descriptorRejection`, and every other module is captured as usual. An entry
+`descriptorRejection`, and every other module is captured as usual. If the list
+lies in the folder of another module, the copies of the module it names are
+carried, too, unless that one is captured from its own folder: the folder can have
+been renamed, and the earlier copies still have the old name. An entry
 whose data is there but can't be read is isolated the same way
 (`staging_faults.rs`, `capture/set_aside.rs`): only faults of the source are set
 aside, while a fault of staging, the store or the object cap still fails the
-generation. A declared
+generation. What is carried forward comes from the staging journal of the
+backup the capture builds on. If that is an uploaded backup whose journal is
+missing or damaged, `capture/published_base.rs` rebuilds it from the signed
+manifest in the cloud and the page maps it names. A copy of these that is damaged
+here is read from the cloud, too. If one page map can't be read there, either, a full
+backup only leaves out that database if it isn't captured itself, and the skip says
+so. A backup of one project takes over everything else, so it refuses. If the
+cloud gives no verdict, the run ends with `dedup_cloud_read_unavailable`, which
+doesn't count as a failure. It does count once the run has read the modules' data,
+because the schedule would otherwise repeat that every few minutes. An entry carried forward keeps
+the time at which its data was read (`capture_stamp` in the signed root).
+`CarriedTimes` in `capture/manifest.rs` takes it from the signed root of the
+backup the entry comes from, or that backup's capture time in the ledger if the
+root can't be read here or in the cloud. The staging journal doesn't
+store these times, because a program put back by an undone update refuses a
+journal with a field it doesn't know. The same goes for the cause of a skip: the
+journal names every cause that the first released version doesn't know
+`file_unreadable`, and the generation's row in the store has the exact one. A declared
 portable source that has never been captured and is still absent shows only in
 metrics (`absentPortableSources[].everCaptured: false`).
 
@@ -196,6 +216,20 @@ folder is absent or its config home cannot be resolved, engram reports
 `settings_source_absent` and backs up the rest without degrading health. A
 symlink in the folder is skipped and reported, as is a file this account can't
 read or, on Windows, another program holds open; if the folder itself is a symlink, the whole entry is set aside.
+A module keeps a part of its settings out of backups by declaring the path with
+`"root": "config-home"` and any class but `portable`. That counts only inside
+its own folder there, `cortexkit/<module id>`. Such a path is left out of new
+full backups, and of an earlier copy that stands in there for something that isn't
+read. A backup of a single project reads no module lists and takes the settings
+over as they are in the backup before it. Backups made before keep the path. While a module's list is rejected, nobody knows which
+paths these are, so its whole folder there isn't read and is reported. The items of
+the folder in the earlier backup are carried unchanged. A file beside the folder,
+such as `cortexkit/<module id>.jsonc`, is always backed up. A list that lies in the
+folder of another module is rejected, too. It then counts as rejected for the module
+it names as well, unless that one has a usable list in its own folder. A module
+without any list never said what it keeps back, so its settings folder is backed up
+whole. That is also so after its data folder was deleted, until it writes its list
+again.
 Engram's own `store.db` is rebuildable and is not backed up.
 
 **Classes and mechanisms** (`catalog.rs`). Only `portable` entries are
@@ -216,9 +250,10 @@ capture-hold call, `capture_hold.rs`).
 - *WholeDb*: SQLite online-backup snapshot into private staging, integrity
   check, then CDC. The plaintext snapshot is deleted before return.
 - *PageDb*: reads pages through the SQLite pager (`sqlite_dbpage`, enabled in
-  `.cargo/config.toml`) on a `mode=ro` connection of a WAL database, and
-  refuses when only the `-wal` companion is missing. If the module closed the
-  database, neither companion exists and the file is complete: both database
+  `.cargo/config.toml`) on a `mode=ro` connection of a WAL database. Both
+  database mechanisms refuse a WAL database when only the `-wal` companion is
+  missing, because its newest commits are missing with it. If the module closed the
+  database, neither companion exists and the file is complete: both
   mechanisms then read it `immutable` and refuse it if the module opened it
   meanwhile (`capture_db/closed.rs`). Changed pages are packed into
   encrypted slabs. A page map (a `Base`, or a `Patch` chained by `prev`/`seq`)
@@ -234,7 +269,8 @@ capture-hold call, `capture_hold.rs`).
   predecessor maps and moves pages only if that is not enough, or stays a
   `Patch` and moves pages, whichever uploads less.
   The published map of each database is cached, assembled, in
-  `page-map-cache/`, so the next capture needs no map objects. After a publish
+  `page-map-cache/`, so the next capture needs no map objects. The file is
+  rewritten only when the published map changed. After a publish
   and at startup, a cached map is deleted when neither the last two full
   published backups nor any current catalog names its entry. One unreadable
   catalog stops that cleanup. A lost cache file only costs a rebuild.
@@ -254,29 +290,40 @@ ones are refused; triggers that maintain excluded tables produce warnings in
 `enumerate {}` as `reserved:engram` (`repos.rs`). Only projects' currently
 `bound` root records qualify, never workspace roots or worker worktrees, and no
 cached list is used. An unavailable, refusing or malformed reply skips repo
-backup with a named reason; module backup still proceeds. Each checkout opts in
-with a git-tracked root `.engram` file, a UTF-8 include list documented in
+backup with a named reason; module backup still proceeds. Each bound folder opts
+in to nightly capture with a root `.engram` file (Git must track it in a
+checkout), a UTF-8 include list documented in
 `engram-core/src/repo_backup.rs`: one relative file or recursive directory per
 line, optional trailing `/`, `#` comments and blank lines. Globs (`*`, `?`,
 `[`), negation (`!`), absolute paths, `..` segments, `.git` components and
-`.engram` itself are refused by name. Invalid lines or linked roots or path
-components reject only that repo; links inside trees are skipped and reported.
+an explicit declaration of the root `.engram` are refused by name. Invalid
+lines, links at the root and links in listed paths reject only that repo;
+links inside trees are skipped and reported.
 A missing listed path is a per-line note; a missing checkout is a skip, never a
 deletion of earlier backups. Repo entry ids encode the absolute checkout path
-and the included relative path. Restoring to the original path requires that
-checkout to be a bound root in a fresh enumeration; otherwise the caller gives
-`targetRoot`, as mixed module and repo selections must.
+and the included relative path. In a plain folder the validated `.engram` is
+also captured as a file entry, even for an empty list. The in-memory plan binds
+it to the digest of the bytes used to select paths; a mismatched capture is
+skipped without substituting a previous list. Restoring to the original path
+requires a bound root in a fresh enumeration. If that root is now in Git,
+Engram refuses to put a plain folder's list back there. The caller can give
+`targetRoot` to restore to a separate destination, as mixed module and repo
+selections must.
 
 **Order and cadence.** A fleet capture runs `FLEET_CAPTURE_PASSES`: whole-db
-entries, ordinary filetrees, page-db entries, then filetrees marked
-`"capture": "after_databases"` (valid only on portable filetrees). So a late
+entries, ordinary filetrees (project folders among them), page-db entries,
+filetrees marked `"capture": "after_databases"` (valid only on portable
+filetrees), then folders that people fill. So a late
 entry's walk starts only after every database entry of the generation has
 finished reading its source. Within a pass, a module's entries are captured
-serially in its catalog's `entries` order. The scheduler (`scheduler.rs`, a
+serially in its catalog's `entries` order; the folders that people fill are in
+order of their entry ids instead. The scheduler (`scheduler.rs`, a
 five-minute sampler) runs a full capture once the last one is 24 hours old, and
 at 72 hours whatever the power state. No filesystem or session event triggers a
 capture: the event input is hard-wired off. On a metered network capture still
-stages locally and upload waits. Capture stops after three staged generations
+stages locally and upload waits; `upload_gate.rs` is the one place that says
+whether Engram may upload by itself (a pause, missing credit or a metered
+network), for backups and session uploads alike. Capture stops after three staged generations
 await publication, and after three consecutive real failures in an unchanged
 environment (a new executable, catalog, config or source re-arms it; a
 successful run resets the streak). A run that failed only because the cloud gave
@@ -295,7 +342,44 @@ leaves out repo entries largest first (ties by entry id), carrying each one's
 newest published copy if that still fits. It records `repo_over_backup_limit`
 skips, names them in health, and publishes the rest. Module entries are never
 left out: if modules alone exceed the cap, the capture refuses
-`generation_closure_over_cap`.
+`generation_closure_over_cap`. The one exception is a folder that
+people fill.
+
+**Folders that people fill.** A portable filetree entry with
+`"filled_by_people": true` is a folder in which the module doesn't decide what
+lies. Nothing in it may cost another entry its backup (`staging_filled.rs`):
+
+- It is captured last, so every other count is exact by then, and it has no
+  part in the estimates that steer the others. It gets what is left of the
+  object cap, minus 64 objects for index pieces. Small files (packs) come first,
+  then the large ones from the smallest to the largest. The first that doesn't
+  fit ends it, and it and all larger ones are left out. Skip
+  `files_over_backup_limit`; an older copy of such a file isn't carried.
+- The disk estimate doesn't count these folders. They can stage only what
+  still fits while keeping the same disk reserve as the rest of the backup.
+  Reused objects don't need that space. Files left out for this reason are
+  reported separately as `files_over_disk_space`.
+- If not even the packs fit, or none of the files that have any content, nothing
+  new is taken and the last copy is carried if it fits. Skip
+  `folder_over_backup_limit`. The copies of such a folder that is missing or
+  can't be read wait for the same room. A folder that can't stage anything new
+  because of disk space keeps its last copy by the same rule and reports
+  `folder_over_disk_space`.
+- If the packed index still needs more objects than the cap has, the largest
+  files of the folder that was captured last go first
+  (`repo_budget/filled.rs`), before any project folder is looked at.
+- Restore refuses two paths that a computer that ignores case can't tell apart.
+  In any other module folder such a pair sets the whole entry aside. Here the
+  first path in byte order stays, by the same rule of restore, and the others are
+  left out. Skip `name_pair_left_out`.
+- Files that can't be read are left out alone and links are reported, as in
+  project folders.
+
+Left-out files are only a note in health. A folder of which nothing new was
+backed up degrades it. In two cases capture can't tell such a folder from
+others and carries its last copy before anything is captured, like that of any
+module: in the backup of a single project, which reads no catalogs, and when the
+catalog of its module was rejected.
 
 **Staging.** Sealed objects, the manifest root, its newly sealed index pieces
 and an encrypted staging journal (`staging_journal.rs`, MessagePack, local
@@ -360,8 +444,10 @@ both forever.
   length and BLAKE3 (`PieceWireMismatch`), the key for the row's epoch
   (`PieceKeyUnavailable`), envelope open (`PieceOpenFailed`), plaintext length
   and digest (`PieceDigestMismatch`), and segments against spans
-  (`PieceLayoutMismatch`). A selection naming every entry also checks
-  `state_root`. Cloud reads of selected pieces use ordered windows of at most
+  (`PieceLayoutMismatch`). A missing or damaged piece is named in its refusal,
+  and the daily check then looks at the pieces after it too, so that the next
+  backup reuses none of the damaged ones. A selection naming every entry also
+  checks `state_root`. Cloud reads of selected pieces use ordered windows of at most
   eight. Export and the post-publish index cache retain verified ciphertext.
   No caller decodes pieces outside the loader.
 - *Sources.* Restore, capture reuse and local-source verify
@@ -462,7 +548,9 @@ A module entry is restored beside the live store, never over it: the owner
 module imports it (`RESTORE_CONTRACT.md`). A repo entry may restore to
 its original checkout path, as described under Repos.
 
-`backup.verify` checks a published generation from staging or the cloud. The
+`backup.verify` checks a published generation from staging or the cloud, or one
+that waits here for its upload. If the cloud has another computer's generation
+under the number of a waiting one, a call with only the number is refused. The
 default local source reads the index from staging and asks the cloud for the
 data objects staging no longer holds; `reads` counts both. Full
 verify streams every multi-reference item in manifest order and compares its
@@ -544,7 +632,8 @@ durable end (`offset_mismatch`); it is local work and never waits for an
 upload. `session.offsets` reads `{durableOffset, cloudOffset}` locally;
 `session.status` says whether a session lives here, elsewhere or nowhere, and a
 session that lives elsewhere can't be written here (`session_door/place.rs`);
-`session.cover` drives a bounded writer pass and reports its confirmed progress;
+`session.cover` drives a bounded writer pass and reports its confirmed progress,
+or only reports it while uploads wait;
 `session.read` reads flat byte ranges, from the cloud copy when local history
 was folded away; `session.digest` answers the stream's SHA-256 from the local
 index. Refusals are a closed, classified set (`STREAM_REFUSALS`,
@@ -653,7 +742,7 @@ route and no implemented server reconstruction from R2 mirrors. See
 
 - **Genesis.** `POST /a/:id/lifecycle` `genesis_create` carries a device-signed
   genesis record. The ordinary account-JWT path also requires the `engram-enable`
-  attestation from a fresh sign-in when `ENGRAM_ENFORCE_ATTESTATION=1`. With the attestation alone, the Worker
+  attestation from a fresh sign-in, unless `ENGRAM_ENFORCE_ATTESTATION` is exactly `0`, which only tests set. With the attestation alone, the Worker
   always checks the URL account, genesis hash and wrapper locator against the
   permission. The initial storage ceiling must be 1–50 GB (decimal bytes).
   Retrying the identical record acknowledges the original commit without
@@ -868,20 +957,65 @@ route and no implemented server reconstruction from R2 mirrors. See
   another device, or the old identity, holds one, it asks again after 30 seconds
   and then less and less often, up to every five minutes. After lost keys the
   new device signs the removal of its old roster entry itself, but only after
-  seven days in which nobody published a backup under it: a device set up from a
+  it found the entry unused on 30 days: a device set up from a
   copy of another one's disk, without its keychain, also has a state file
-  without keys, and the other one goes on under that entry. The note about the
-  old entry says which backup was its newest at the replacement, and the daily
-  check compares. If there is a newer one, the entry belongs to somebody else
-  and stays for good; without an answer it asks again the next day. The reason
+  without keys, and the other one goes on under that entry, maybe after a
+  holiday. The note about the old entry says which backup was its newest at the
+  replacement and on how many days the daily check found nobody. The days are
+  those of the cloud's clock, and one on which this device didn't look or got no
+  answer doesn't count. A newer backup, or a session lease that the old entry
+  renewed or gave back since, means that the entry belongs to somebody else and
+  stays for good. The time of that contact comes with a read of the roster that asks
+  for it (`GET /roster?contact=<device id>`). A Worker that can't tell yet gives no
+  answer, so the entry stays until it can. The reason
   in that record says that the backup keys stay as they are, so no other
   computer rotates them. The new state file remembers the old entry until it is
   off the roster.
-- **Two computers with one entry.** After a copied disk, or a store put back
-  from a copy, two devices hold one device key, and publication stops the one
+- **A database that was replaced.** An undone update puts an earlier `store.db`
+  back if the update changed `RELEASE_STORE_FORMAT`, and a damaged one is replaced
+  by an empty one. Then the ledger doesn't
+  know the generations published since. A signature can't show that they are this
+  device's own, because the copy of a disk holds the same key. So
+  `newest-backup.json` in the data directory (`publication/newest_backup.rs`)
+  holds the account, the device and the whole ledger row of the newest published
+  generation, and no secrets. It is written when the cloud confirmed the
+  publication, before the ledger says so. Boot recovery reads it before it
+  reclaims unindexed staging, which would delete the journal of that generation.
+  An older program that runs in between does delete it, and entries to carry
+  forward then come from the cloud. If account and device are the enrolled ones and the
+  ledger's newest published number is lower, one transaction retires the waiting
+  generations up to that number and inserts the row as published. A waiting full
+  generation with a lower number stays if the published one is partial. If this very
+  generation waits, it stays, and the next publication finds it in the cloud. No
+  comparison with the cloud changes. Everything that clears the ledger on purpose
+  deletes the file first: a backup wipe from any device, a deletion for lack of
+  credit, unenroll, a replaced enrollment and one that is set aside. A purge
+  keeps the ledger and the file. An older program ignores the file, also when it
+  clears the ledger. So the file names the newest wipe and the newest deletion for
+  lack of credit that the device had dealt with (`cloud_wipe.settled` in the state
+  file, `adopted_credit_wipe_at_ms` in the store). If either is later at the start,
+  boot recovery deletes the file and doesn't use it. A computer can also deal with a
+  wipe only after a backup from after it was uploaded. The cloud still has that
+  backup then, so its file gets the position of the wipe, too.
+  The other way round, the earlier `store.db` can be from before a wipe, and the
+  file from after it. Generation numbers start again at 1 after a wipe, so nothing
+  can be told from them. The database therefore keeps the newest wipe before its
+  newest uploaded generation (`backups_after_wipe`). If the file names a later one,
+  or a later deletion for lack of credit, the same transaction removes the uploaded
+  generations from the ledger before it adds the new one. Waiting ones stay. The
+  wipe then counts as not dealt with again, so the conversations are compared with
+  the cloud and those whose copy is gone are uploaded once more. A
+  `store.db` that no version with this column has published from doesn't say when
+  it is from, and keeps its list. If its newest number is higher than the one in the
+  file, the next backup stops as below, and the same way out helps. If it is lower,
+  backups from after the wipe with a number that the old list also has can be
+  restored only on another computer.
+- **Two computers with one entry.** After a copied disk, or a data directory put
+  back from a copy, two devices hold one device key, and publication stops the one
   whose head the other has passed (`cloud_equivocation_detected`). No other
   device can tell the two apart, so the stopped one adds itself: the daemon asks
-  the person at that computer first (`backup_enable/own_entry.rs`), then the
+  the person at that computer first (`backup_enable/own_entry.rs`) and says how
+  many backups that wait for their upload the change deletes. Then the
   device runs the join's ceremony with itself as approver. The shared key signs
   a `ROSTER_ADD` for a new key, and the replacement above installs it. The
   shared entry, its key and its head stay with the other device. Both have the
@@ -911,11 +1045,16 @@ route and no implemented server reconstruction from R2 mirrors. See
   enrollment, and one without was never sent.
 - **Earlier keys.** The vault item `earlier-keys` (`keystore/earlier_keys.rs`)
   holds the backup keys of enrollments that were set aside, or replaced by one
-  with another keyset, each with its account and keyset id. They open archive
-  files and nothing else. A file names the account and the epoch, not the
-  keyset, so the reader tries the current keys first and then every earlier set
-  of that account. The device keys aren't kept. Only an unenroll after a purge,
-  or of an account that is gone, erases the item.
+  with another keyset, each with its account and keyset id. A new enrollment
+  that finds keys in the vault without a state file keeps them there as well. If
+  it can't read them, setup, join and recovery refuse before a person confirms or
+  the account changes. A computer that fell out needs `earlier-keys` only if the
+  account's history has another keyset. A recovery knows that before it changes
+  anything, a join only from the approver's answer. They open archive files and
+  nothing else. A file names the account and the epoch, not the keyset, so the
+  reader tries the current keys first and then every earlier set of that account.
+  The device keys aren't kept. Only an unenroll after a purge, or of an account
+  that is gone, erases the item.
 - **Unenroll.** After its purge check, the daemon writes an erasure marker,
   deletes the ceremony and operational vault items, unlinks the state file,
   then removes the marker. While the marker remains, startup loads no keys

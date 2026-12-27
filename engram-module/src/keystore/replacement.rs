@@ -26,19 +26,25 @@ use zeroize::Zeroizing;
 /// long as the computer still has to take that entry off.
 const OLD_ENTRY: &str = "replaced_device_key";
 
-/// What this computer last saw of backups under that entry.
+/// What this computer last saw of that entry.
 const OLD_ENTRY_QUIET: &str = "replaced_entry_quiet";
 
 /// Another computer goes on with the identity that this enrollment replaces.
 const SHARED: &str = "replaced_shared_identity";
 
-/// The newest backup under this computer's earlier entry, and since when it has
-/// been the newest one, as far as this computer knows.
+/// What this computer knows about the use of its earlier entry since it got a
+/// new one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct QuietEntry {
+    /// When the first look was, by the cloud's clock.
     pub(crate) since_ms: u64,
-    /// Its number and the ID of its manifest. `None` if there is no backup.
+    /// The number of its newest backup and the ID of the manifest. `None` if there
+    /// is no backup.
     pub(crate) newest: Option<(u64, [u8; 16])>,
+    /// On how many days since then the entry was found quiet, and the last such
+    /// day, counted from 1970. Older versions didn't count.
+    #[serde(default)]
+    pub(crate) days: Option<(u32, u64)>,
 }
 
 impl PersistedState {
@@ -124,7 +130,17 @@ impl KeystoreFile {
         })
     }
 
-    /// Note what was seen of backups under the earlier entry `key`.
+    /// As after this computer lost its keys and got a new entry.
+    #[cfg(test)]
+    pub(crate) fn note_old_entry_for_test(&self, key: [u8; 32]) {
+        self.update_state(|state| {
+            state.unknown.insert(OLD_ENTRY, serde_json::json!(key));
+            Ok(true)
+        })
+        .unwrap();
+    }
+
+    /// Note what was seen of the earlier entry `key`.
     pub(crate) fn note_quiet_entry(
         &self,
         key: [u8; 32],

@@ -34,8 +34,9 @@ MAC_FILES = {
 PLAIN_TARGETS = ("linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TARGETS = (MAC_TARGET, *PLAIN_TARGETS)
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-# The database below the module's data folder that nothing can rebuild. The
-# installer copies it before an upgrade, so that an undo can put it back.
+# The database below the module's data folder that nothing can rebuild. If its
+# declared format differs from the installed release's, the installer copies it
+# before an upgrade, and an undo puts the copy back.
 STORE = "store.db"
 # The documentation site needs the page that matches the installed version.
 PAGE = "module-engram.md"
@@ -299,18 +300,26 @@ def own_target():
     return f"{system}-{machine}"
 
 
-def store_schema(directory, targets):
-    """Ask the program for its newest store schema, so the number can't be forgotten here."""
+def store_format(directory, targets):
+    """Ask the program which store format the release declares, so the number can't be forgotten here.
+
+    It is the oldest format whose program can still use the store, not the newest
+    schema (`RELEASE_STORE_FORMAT` in engram-store says why).
+    """
     target = own_target()
     if target not in targets:
-        raise ValueError(f"assembling needs the {target} archive: its program names the store's schema number")
+        raise ValueError(f"assembling needs the {target} archive: its program names the store's format")
     with ZipFile(archive_path(directory, target)) as archive, program_scratch() as scratch:
         member = archive_member(archive, target)
         manifest = json.loads(run_program(extract_program(archive, member, scratch), "--manifest"))
-    schema = str((manifest.get("provenance") or {}).get("store_schema_version", ""))
-    if not re.fullmatch(r"[1-9][0-9]*", schema):
-        raise ValueError(f"--manifest names no store schema number: {schema!r}")
-    return int(schema)
+    provenance = manifest.get("provenance") or {}
+    declared, newest = (str(provenance.get(name, "")) for name in ("release_store_format", "store_schema_version"))
+    for name, number in (("store format to declare", declared), ("store schema number", newest)):
+        if not re.fullmatch(r"[1-9][0-9]*", number):
+            raise ValueError(f"--manifest names no {name}: {number!r}")
+    if int(declared) > int(newest):
+        raise ValueError(f"--manifest declares store format {declared}, but its newest schema is {newest}")
+    return int(declared)
 
 
 def check_inventory(directory, expected):
@@ -344,7 +353,7 @@ def release_manifest(directory, targets, revision, floor):
     """What CortexKit's installer reads before it installs this release."""
     manifest: dict[str, object] = {
         "binaries": {BINARY: {"reports": reported_commit(revision)}},
-        "stores": {STORE: store_schema(directory, targets)},
+        "stores": {STORE: store_format(directory, targets)},
     }
     if floor is not None:
         manifest["requires_core"] = floor

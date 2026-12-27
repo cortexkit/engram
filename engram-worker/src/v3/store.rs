@@ -20,6 +20,9 @@ const PAGE: usize = 256;
 pub(crate) const BLOB_CHUNK: usize = 512 * 1024;
 const MEMBERS_PER_CHUNK: usize = 8192;
 const UNCHARGED_RETAIN_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// Ids that one statement of `prefetch_indexes` looks up. Each adds a level to
+/// the statement's expression, and Cloudflare allows 100 levels.
+const INDEX_PROBES: usize = 64;
 
 mod activation;
 #[cfg(test)]
@@ -148,6 +151,12 @@ struct DecisionSnapshot {
     batches: BTreeMap<BatchKey, Option<std::sync::Arc<Batch>>>,
     uncharged_page: Option<uncharged::Interval>,
     scan_uncharged: BTreeMap<Id, bool>,
+    /// Ids that `prefetch_indexes` looked up and that name no index.
+    not_indexes: BTreeSet<Id>,
+    /// Prefetched ids that name an index, with its record once it was read.
+    /// Only prefetched ids are kept, so a cleanup that walks every session of
+    /// the account does not collect all their members here.
+    indexes: BTreeMap<Id, Option<std::sync::Arc<Index>>>,
 }
 
 impl<'a, B: SqlBackend> SqlStore<'a, B> {
@@ -981,31 +990,75 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
         .collect()
     }
     fn index(&self, id: Id) -> Result<Option<Index>> {
-        self.one::<IndexRecord>(
-            "SELECT payload FROM v3_index_sets WHERE index_id=?",
-            &[blob(id)],
-        )?
-        .map(|record| {
-            let mut index = record.metadata;
-            if index.finalized {
-                let key = OwnerKey::index(id);
-                index.members = engram_core::cloud::v3::idset::read(
-                    key,
-                    0,
-                    record.chunks,
-                    record.digest,
-                    |chunk| {
-                        SetStore::prepared(self.rows)
-                            .get_chunk(key, chunk)
-                            .ok()
-                            .flatten()
-                    },
-                )
-                .map_err(storage_error)?;
+        let mut prefetched = false;
+        if let Some(snapshot) = self.decision.borrow().as_ref() {
+            if snapshot.not_indexes.contains(&id) {
+                return Ok(None);
             }
-            Ok(index)
-        })
-        .transpose()
+            if let Some(known) = snapshot.indexes.get(&id) {
+                if let Some(index) = known {
+                    return Ok(Some((**index).clone()));
+                }
+                prefetched = true;
+            }
+        }
+        let index = self.read_index(id)?;
+        if let Some(index) = index.as_ref().filter(|_| prefetched) {
+            if let Some(snapshot) = self.decision.borrow_mut().as_mut() {
+                snapshot
+                    .indexes
+                    .insert(id, Some(std::sync::Arc::new(index.clone())));
+            }
+        }
+        Ok(index)
+    }
+    fn prefetch_indexes(&self, ids: &[Id]) -> Result<()> {
+        // Outside a transaction there is no snapshot that could hold the
+        // answers, so every lookup has to read the current row.
+        let unknown: Vec<Id> = match self.decision.borrow().as_ref() {
+            Some(snapshot) => ids
+                .iter()
+                .filter(|id| {
+                    !snapshot.not_indexes.contains(*id) && !snapshot.indexes.contains_key(*id)
+                })
+                .copied()
+                .collect(),
+            None => return Ok(()),
+        };
+        #[derive(Deserialize)]
+        struct Row {
+            found: String,
+        }
+        for ids in unknown.chunks(INDEX_PROBES) {
+            // One EXISTS per id and not one `IN` list: SQLite walks an `IN`
+            // list through a temporary table, and Cloudflare bills each of its
+            // entries as a row read. An EXISTS that finds nothing reads no
+            // row, and nearly all of these ids are not indexes.
+            let probes = vec!["EXISTS(SELECT 1 FROM v3_index_sets WHERE index_id=?)"; ids.len()];
+            // The empty string keeps the result a string for a single id too.
+            let row = self
+                .query::<Row>(
+                    &format!("SELECT ''||{} AS found", probes.join("||")),
+                    &ids.iter().map(blob).collect::<Vec<_>>(),
+                )?
+                .pop()
+                .filter(|row| row.found.len() == ids.len())
+                .ok_or(Refusal::SetCorrupt)?;
+            let mut decision = self.decision.borrow_mut();
+            let snapshot = decision.as_mut().ok_or(Refusal::SetCorrupt)?;
+            for (id, found) in ids.iter().zip(row.found.bytes()) {
+                match found {
+                    b'0' => {
+                        snapshot.not_indexes.insert(*id);
+                    }
+                    b'1' => {
+                        snapshot.indexes.insert(*id, None);
+                    }
+                    _ => return Err(Refusal::SetCorrupt),
+                }
+            }
+        }
+        Ok(())
     }
     fn pins(&self) -> Result<Vec<Pin>> {
         let mut pins = Vec::new();
@@ -1133,6 +1186,33 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
 }
 
 impl<B: SqlBackend> SqlStore<'_, B> {
+    fn read_index(&self, id: Id) -> Result<Option<Index>> {
+        self.one::<IndexRecord>(
+            "SELECT payload FROM v3_index_sets WHERE index_id=?",
+            &[blob(id)],
+        )?
+        .map(|record| {
+            let mut index = record.metadata;
+            if index.finalized {
+                let key = OwnerKey::index(id);
+                index.members = engram_core::cloud::v3::idset::read(
+                    key,
+                    0,
+                    record.chunks,
+                    record.digest,
+                    |chunk| {
+                        SetStore::prepared(self.rows)
+                            .get_chunk(key, chunk)
+                            .ok()
+                            .flatten()
+                    },
+                )
+                .map_err(storage_error)?;
+            }
+            Ok(index)
+        })
+        .transpose()
+    }
     fn put_index(&self, id: Id, index: &Index) -> Result<()> {
         if let Some(old) = self.index(id)? {
             if old.finalized {

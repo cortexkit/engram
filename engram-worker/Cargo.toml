@@ -31,7 +31,6 @@ serde_bytes = "0.11"
 wasm-bindgen = "0.2"
 
 [dev-dependencies]
-ed25519-dalek = { workspace = true }
 engram-core = { workspace = true, features = ["client", "capture-db"] }
 engram-worker-harness = { path = "../engram-worker-harness" }
 # Host-side driver for the async retry rule, so the JWKS rotation logic

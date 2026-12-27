@@ -537,10 +537,6 @@ fn scheduler_publish_grant_is_scoped_to_the_scheduler_caller() {
 fn stale_dedup_self_heal_is_bounded_and_resets_on_successful_publish() {
     let _kdf_slot = crate::test_support::kdf();
     let counter = std::sync::atomic::AtomicU32::new(0);
-    assert!(stale_dedup_retry_available(&json!({})));
-    assert!(!stale_dedup_retry_available(
-        &json!({"staleDedupRetry": true})
-    ));
     for expected in 1..=MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS {
         assert_eq!(next_stale_dedup_self_heal(&counter), Ok(expected));
     }

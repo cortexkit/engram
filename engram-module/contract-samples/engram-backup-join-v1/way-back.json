@@ -103,6 +103,43 @@
     },
     "when": "The cloud refused this computer as removed. Which computers can help isn't known yet."
   },
+  "overview_removed_backup_waits": {
+    "frame": "response",
+    "method": "backup.overview",
+    "reply": {
+      "result": {
+        "code": "publish_device_not_enrolled",
+        "sentence": "This computer was removed from your backups.",
+        "setup": {
+          "computers": [
+            {
+              "id": "11111111111111111111111111111111",
+              "name": "Home Desk",
+              "state": "ready"
+            },
+            {
+              "id": "33333333333333333333333333333333",
+              "lastSeenMs": 1790000000000,
+              "name": "Work Desk",
+              "state": "away"
+            },
+            {
+              "id": "44444444444444444444444444444444",
+              "name": "Study",
+              "state": "unavailable"
+            }
+          ],
+          "state": "removed",
+          "waitingBackups": {
+            "count": 1,
+            "newestAtMs": 1790000000000
+          }
+        },
+        "state": "failing"
+      }
+    },
+    "when": "Removed, and a backup still waits here for its upload. Getting back in replaces it with a new one."
+  },
   "overview_removed_cancelled": {
     "frame": "response",
     "method": "backup.overview",

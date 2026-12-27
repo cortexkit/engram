@@ -18,20 +18,23 @@ const QUOTA: u64 = 50_000_000_000;
 /// Press "Turn on backup", and stop before the attempt does anything.
 async fn enable(app: &mut Route) -> Value {
     let args = json!({"requestKey":"example-setup", "quotaBytes":QUOTA});
-    // Other unit fixtures may briefly hold the process-wide ceremony lock.
-    let frame = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let frame = app.send(calls::ENABLE, args.clone()).await;
-            if frame["reply"]["code"] != "busy" {
-                return frame;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let frame = app.send(calls::ENABLE, args.clone()).await;
+        if frame["reply"]["code"] != "busy" {
+            app.state.backup_setup.stop();
+            return frame;
         }
-    })
-    .await
-    .expect("test ceremony lock did not become available");
-    app.state.backup_setup.stop();
-    frame
+        // Other tests hold the process-wide lock in real time. Waiting for them
+        // must not advance the sample's account refresh clock.
+        assert!(
+            std::time::Instant::now() < deadline,
+            "test ceremony lock did not become available"
+        );
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(5)))
+            .await
+            .unwrap();
+    }
 }
 
 /// What the attempt does with the old setup once it may. The purge stands in for
@@ -78,9 +81,20 @@ fn started_elsewhere() -> Setup {
     }
 }
 
+/// The vault passes on what the account service answers.
+fn still_signed_in_with_the_deleted_account() -> Setup {
+    flow::vault_failure(vault::Error::Refused {
+        code: "account_deleted".into(),
+        reason: None,
+        retry_after_ms: None,
+    })
+}
+
 /// The page keeps saying what happened above every state of the setup.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn backup_enable_account_gone_samples_match_management_frames() {
+    // The fixture supplies account reads. Keep overview from starting a live
+    // refresh that can replace the fixture's offer before the frame is built.
     let mut samples = Samples::default();
     let (_directory, mut app) = gone().await;
     samples.add(
@@ -96,8 +110,8 @@ async fn backup_enable_account_gone_samples_match_management_frames() {
         ),
         (
             "overview_needs_account",
-            "Nobody is signed in on this computer.",
-            Setup::new(State::NeedsAccount),
+            "Nobody is signed in on this computer, or it is still signed in with the deleted account.",
+            still_signed_in_with_the_deleted_account(),
         ),
         (
             "overview_needs_credit",

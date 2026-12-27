@@ -4,7 +4,7 @@ mod incoming;
 pub(crate) mod ports;
 
 pub(crate) use ceremony::{is_permanent, scrub_reply};
-pub(crate) use incoming::{handle, run, IncomingCoordinator};
+pub(crate) use incoming::{handle, left_on_list, run, IncomingCoordinator};
 
 use engram_core::wire_hex;
 use serde_json::{json, Map, Value};
@@ -16,7 +16,7 @@ use subc_protocol::{
 pub(crate) const REQUEST: &str = "engram.join_request";
 pub(crate) const STATUS: &str = "engram.join_status";
 const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
-const RETENTION_MS: u64 = 7 * DAY_MS;
+pub(crate) const RETENTION_MS: u64 = 7 * DAY_MS;
 
 pub(crate) fn share_declaration() -> Map<String, Value> {
     let Value::Object(declaration) = json!({"shares": [{

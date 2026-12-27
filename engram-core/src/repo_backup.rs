@@ -116,6 +116,10 @@ pub(crate) fn root_is_file(entry_id: &str) -> Option<bool> {
 /// File-root repo entries need a file install, not the wrapper directory used
 /// by module filetrees. The `file` segment in the entry ID records the captured
 /// root's shape even when the checkout is missing or its current type changed.
+///
+/// A file taken out of a folder can have any name, such as `[id].tsx` or `a#b`,
+/// also one that an include list refuses as a pattern or a comment.
+#[cfg(feature = "client")]
 pub fn file_basename(entry_id: &str) -> Option<String> {
     let parts = entry_id.split('/').collect::<Vec<_>>();
     if parts.len() != 4 || parts[0] != "repo" || parts[2] != "file" {
@@ -135,16 +139,69 @@ pub fn file_basename(entry_id: &str) -> Option<String> {
         })
         .collect::<Option<Vec<_>>>()?;
     let relative = String::from_utf8(bytes).ok()?;
-    let includes = parse(&relative).ok()?;
-    if includes.len() != 1 || includes[0].path != relative {
+    let is_file = if parts[1].starts_with(EARLIER_SELECTION) {
+        parse(&relative).is_ok_and(|list| matches!(&list[..], [only] if only.path == relative))
+    } else {
+        crate::restore::validate_restore_path(&relative) && !relative.contains('\0')
+    };
+    if !is_file {
         return None;
     }
     relative.rsplit('/').next().map(str::to_owned)
 }
 
+/// How the second part of an ID began that an earlier version gave to a file it
+/// restored out of a folder. That version read the name like a line of an include
+/// list, and a file whose name the list refuses was installed as a folder. Its
+/// journal can still wait for recovery, which has to find the shape that is on
+/// the disk.
+#[cfg(feature = "client")]
+const EARLIER_SELECTION: &str = "restore-";
+
+/// The ID under which a restore installs one file that it takes out of an entry.
+/// It only appears in the journal of that restore. `key` tells the files of one
+/// restore apart.
+#[cfg(feature = "client")]
+pub fn selected_file_id(key: &str, name: &str) -> String {
+    use std::fmt::Write as _;
+    let mut id = format!("repo/selected-{key}/file/");
+    for byte in name.bytes() {
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn a_selected_file_is_a_file_whatever_its_name_is() {
+        for name in [
+            "[id].tsx",
+            "a]b",
+            "a*b",
+            "why?",
+            "#1 notes.md",
+            "page#2",
+            "!draft",
+            " spaces ",
+            "two\nlines",
+            ".engram",
+            "plain.txt",
+        ] {
+            let id = selected_file_id("00", name);
+            assert_eq!(file_basename(&id).as_deref(), Some(name), "{id}");
+            // An earlier version restored it as a folder if the list refuses it.
+            let earlier = id.replacen("selected-", "restore-", 1);
+            let expected = matches!(name, "plain.txt" | "a]b").then_some(name);
+            assert_eq!(file_basename(&earlier).as_deref(), expected, "{earlier}");
+        }
+        for name in ["", "..", "/a", "a/../b", "a\\b", "a\0b"] {
+            assert_eq!(file_basename(&selected_file_id("00", name)), None);
+        }
+    }
 
     #[test]
     fn parser_refuses_every_unsupported_form_by_name() {

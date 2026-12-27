@@ -772,7 +772,17 @@ fn container_closure(s: &impl Store, c: &Container) -> Result<Vec<Id>> {
         };
     };
     let mut error = None;
-    let ids = closure::closure(c.session_ref, &c.set, token.0, |id| match s.index(*id) {
+    // The walk asks of every member whether it is itself an index, and nearly
+    // all are plain slabs. Announce each list before the walk reaches it.
+    s.prefetch_indexes(&c.set)?;
+    let lookup = |id: &Id| -> Result<Option<Index>> {
+        let index = s.index(*id)?;
+        if let Some(index) = &index {
+            s.prefetch_indexes(&index.members)?;
+        }
+        Ok(index)
+    };
+    let ids = closure::closure(c.session_ref, &c.set, token.0, |id| match lookup(id) {
         Ok(i) => i,
         Err(e) => {
             error = Some(e);
@@ -964,6 +974,7 @@ pub fn index_finalize(
         };
     }
     let old = checked_closure(s, &c)?;
+    s.prefetch_indexes(&members)?;
     for child in &members {
         if active_deletion(s, *child)? {
             return Err(Refusal::ObjectBeingDeleted);

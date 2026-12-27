@@ -15,8 +15,10 @@ use crate::{
     enrollment::{
         account_gone::{ceremony_pending, ACCOUNT_EXISTS},
         key_refresh::HISTORY_MISMATCH,
+        replace::BACKUP_ADDED,
     },
-    https::{proxy_fault_behind, ProxyFault},
+    https::{local_fault_behind, LocalFault},
+    keystore::{KeystoreError, OLD_KEYS_UNREADABLE},
     EngramState,
 };
 use engram_store::{BackupRequestPending, BackupRequestUpdate};
@@ -92,6 +94,10 @@ pub(super) struct Attempt {
     /// has confirmed that here, and no other computer takes part.
     #[serde(default)]
     own_entry: bool,
+    /// The backups that waited here for their upload when the person agreed to
+    /// lose them for an entry of its own.
+    #[serde(default)]
+    pub(super) agreed_to_lose: Option<Vec<[u8; 16]>>,
     /// The other computer refused the request because of too many before it, and
     /// takes the next one at this time.
     #[serde(default)]
@@ -99,7 +105,7 @@ pub(super) struct Attempt {
 }
 
 impl Attempt {
-    pub(super) fn own_entry(state: &EngramState, key: String) -> Self {
+    pub(super) fn own_entry(state: &EngramState, key: String, waiting: Vec<[u8; 16]>) -> Self {
         Self {
             key,
             named: None,
@@ -114,6 +120,7 @@ impl Attempt {
             fell_out: Some(State::Copied),
             old_id: calls::enrolled_id(state),
             own_entry: true,
+            agreed_to_lose: Some(waiting),
             retry_at_ms: None,
         }
     }
@@ -163,7 +170,8 @@ impl Attempt {
             // computer removed this one.
             let now = calls::way_back(state);
             setup.state = now.as_ref().map_or(home, |now| now.state);
-            setup.alone = now.is_some_and(|now| now.alone);
+            setup.alone = now.as_ref().is_some_and(|now| now.alone);
+            setup.waiting_backups = now.and_then(|now| now.waiting_backups);
         }
         setup
     }
@@ -176,6 +184,18 @@ impl Attempt {
 
     fn expired(&self) -> bool {
         now_ms() >= self.ends_at_ms()
+    }
+
+    fn reply_wait_expired(&self) -> bool {
+        let retention = match (self.request.is_some(), self.confirm_by_ms) {
+            (false, _) => 0,
+            (true, Some(_)) => crate::backup_join::RETENTION_MS,
+            // We might have sent the request at the end of our first day.
+            // Allow time for its card and for the other computer to collect
+            // the approval before counting its week of keeping the answer.
+            (true, None) => 2 * DAY_MS + crate::backup_join::RETENTION_MS,
+        };
+        now_ms() >= self.ends_at_ms().saturating_add(retention)
     }
 
     /// How long the other computer still takes no request. That is an hour at
@@ -365,6 +385,9 @@ fn start_locked(
                 current.clone(),
             )
         })?;
+    if way_back.is_some() {
+        forget_unused_entry(state, &scope)?;
+    }
     let _guard = crate::keystore::ceremony::try_lock().ok_or_else(|| {
         Refusal::new("busy", "Recovery or enrollment is running on this computer")
     })?;
@@ -374,7 +397,7 @@ fn start_locked(
             "Enrollment changed while backup join was starting",
         ));
     }
-    require_nothing_pending(state, &scope)?;
+    require_nothing_pending(state, &scope, None)?;
     let attempt = Attempt {
         key,
         named,
@@ -389,6 +412,7 @@ fn start_locked(
         fell_out: way_back.map(|setup| setup.state),
         old_id: calls::enrolled_id(state),
         own_entry: false,
+        agreed_to_lose: None,
         retry_at_ms: None,
     };
     binding.record_pending(
@@ -399,9 +423,36 @@ fn start_locked(
     Ok(calls::reply(state.backup_setup.snapshot()))
 }
 
-pub(super) fn require_nothing_pending(state: &EngramState, scope: &Scope) -> Result<(), Refusal> {
+/// An attempt to get an entry beside the shared one can end for a backup that was
+/// made meanwhile, and leaves its request for the next yes. If this computer then
+/// falls out of the backup, the shared key can't finish that request any more.
+fn forget_unused_entry(state: &EngramState, scope: &Scope) -> Result<(), Refusal> {
+    let store = &scope.store;
+    let request = store.pending_enrollment().map_err(crate::store_error)?;
+    let Some(account) = request
+        .map(|request| request.account_id)
+        .filter(|account| Some(*account) == calls::enrolled_account(state))
+    else {
+        return Ok(());
+    };
+    let joining = store
+        .pending_backup_join_request(scope.account)
+        .map_err(crate::store_error)?;
+    if joining.is_none() {
+        state.cancel_join_ceremony(account)?;
+    }
+    Ok(())
+}
+
+/// `going_on` is the account in which this computer may already have begun a new
+/// entry that the caller goes on with.
+pub(super) fn require_nothing_pending(
+    state: &EngramState,
+    scope: &Scope,
+    going_on: Option<[u8; 16]>,
+) -> Result<(), Refusal> {
     let gone = state.setup_of_a_gone_account().map(|old| old.account_id);
-    if ceremony_pending(&scope.store, gone).map_err(crate::store_error)?
+    if ceremony_pending(&scope.store, gone, going_on).map_err(crate::store_error)?
         || scope
             .store
             .pending_backup_join_request(scope.account)
@@ -774,6 +825,13 @@ async fn step(
             if !flow::folder_takes_keys(file).await {
                 return Ok(Some(needs_approval("internal")));
             }
+            // A vault that doesn't answer is waited for when the request is made.
+            // That also checks what a computer that fell out has to keep.
+            if attempt.fell_out.is_none() {
+                if let Err(KeystoreError::KeysUnreadable(_)) = flow::can_keep_keys(file).await {
+                    return Ok(Some(needs_approval(OLD_KEYS_UNREADABLE)));
+                }
+            }
         }
         let computer = match poll.call(modules.computers()).await? {
             Ok(list) => list
@@ -837,10 +895,10 @@ async fn step(
             }
         }
         if let Err(failure) = jobs::blocking(state, |state| state.make_room_for_a_join()).await? {
-            return Ok(if failure.0 == ACCOUNT_EXISTS {
-                Some(needs_approval("interrupted"))
-            } else {
-                keep_waiting(state, attempt, waiting_on(&failure))
+            return Ok(match failure.0.as_str() {
+                ACCOUNT_EXISTS => Some(needs_approval("interrupted")),
+                OLD_KEYS_UNREADABLE => Some(needs_approval(OLD_KEYS_UNREADABLE)),
+                _ => keep_waiting(state, attempt, waiting_on(&failure)),
             });
         }
         let account = attempt
@@ -863,6 +921,9 @@ async fn step(
                     || code == "already_enrolled" && attempt.fell_out.is_none() =>
             {
                 return Ok(Some(needs_approval("internal")));
+            }
+            Err((code, _)) if code == OLD_KEYS_UNREADABLE => {
+                return Ok(Some(needs_approval(OLD_KEYS_UNREADABLE)));
             }
             Err(failure) => return Ok(keep_waiting(state, attempt, waiting_on(&failure))),
         };
@@ -900,6 +961,15 @@ async fn step(
             }
             advance(scope, pending, attempt)?;
             return Ok(keep_waiting(state, attempt, Some(ASKED_TOO_OFTEN)));
+        }
+        Err(error) if attempt.request.is_some() => {
+            // A transport or routing refusal doesn't tell us what happened to
+            // the request. The answer may already be waiting on the computer.
+            return Ok(keep_waiting(
+                state,
+                attempt,
+                (error.code == "fed_peer_away").then_some(COMPUTER_AWAY),
+            ));
         }
         Err(error) => {
             return Ok(match error.code.as_str() {
@@ -966,7 +1036,7 @@ fn keep_waiting(
     attempt: &Attempt,
     waiting_on: Option<&'static str>,
 ) -> Option<Setup> {
-    if attempt.expired() {
+    if attempt.reply_wait_expired() {
         return Some(needs_approval("timed_out"));
     }
     state.backup_setup.transition(attempt.progress(waiting_on));
@@ -974,12 +1044,13 @@ fn keep_waiting(
 }
 
 /// What a failed step of this computer waits for, if a person can help with it:
-/// its vault, for example because it is locked, or the proxy in its settings.
+/// its vault, for example because it is locked, or its proxy or
+/// clock.
 pub(super) fn waiting_on((code, detail): &(String, String)) -> Option<&'static str> {
     if code == "keys_unavailable" {
         return Some(VAULT_UNAVAILABLE);
     }
-    proxy_fault_behind(code, detail).map(ProxyFault::code)
+    local_fault_behind(code, detail).map(LocalFault::code)
 }
 
 /// Install the keys from the other computer's answer. `None` means to try
@@ -1005,6 +1076,10 @@ async fn install_keys(
         // The history in the answer doesn't continue the one that this computer
         // knows, or still has it on the list. Nothing here has changed.
         Err((code, _)) if code == HISTORY_MISMATCH => Ok(Some(needs_approval(COMPUTERS_DISAGREE))),
+        // The answer has other backup keys, and the vault can't keep the old ones.
+        Err((code, _)) if code == OLD_KEYS_UNREADABLE => {
+            Ok(Some(needs_approval(OLD_KEYS_UNREADABLE)))
+        }
         Err((code, _))
             if matches!(
                 code.as_str(),
@@ -1073,7 +1148,10 @@ async fn finish(
     mut setup: Setup,
 ) -> Result<Setup, Refusal> {
     if setup.state != State::On {
-        if let Some(account) = attempt.account {
+        // The new entry may be in the account's history by now, and only this
+        // request has its key. The person's next yes goes on with it.
+        let goes_on = setup.reason == Some(BACKUP_ADDED);
+        if let Some(account) = attempt.account.filter(|_| !goes_on) {
             jobs::blocking(state, move |state| state.cancel_join_ceremony(account)).await??;
         }
         setup.first_computer = state.backup_setup.snapshot().first_computer;

@@ -130,7 +130,7 @@ impl EngramStore {
     /// Forget every row that belongs to the account this device was enrolled
     /// to, keeping only what belongs to the DEVICE or to the store itself.
     ///
-    /// Restores that are finished stay: they name files on this computer.
+    /// The records of restores stay: they name files on this computer.
     ///
     /// The table list is derived from `sqlite_master` rather than written out
     /// here. A hand-written list is checked against nothing: migration 36
@@ -232,20 +232,12 @@ impl EngramStore {
                         [],
                     )?,
                     ("backup_pause", Some(_)) => 0,
-                    // A finished restore keeps the files it replaced for a week.
-                    // Without its rows, nothing would ever delete that copy.
-                    ("restore_journal", _) => conn.execute(
-                        "DELETE FROM restore_journal WHERE restore_id IN (
-                             SELECT restore_id FROM restore_journal
-                             WHERE state NOT IN ('committed','rolled_back'))",
-                        [],
-                    )?,
-                    // In the order of names, this comes after `restore_journal`.
-                    ("restore_run_details", _) => conn.execute(
-                        "DELETE FROM restore_run_details
-                         WHERE restore_id NOT IN (SELECT restore_id FROM restore_journal)",
-                        [],
-                    )?,
+                    // These rows say where a restore put the files it replaced on this
+                    // computer. A finished restore deletes that copy by them after a
+                    // week. One that was interrupted is undone by them at the next
+                    // start, or guards its files until a person has looked at them.
+                    // Neither needs the account, and the rows are never sent anywhere.
+                    ("restore_journal" | "restore_run_details", _) => 0,
                     (restored_authors::AUTHORS | restored_authors::LOST, Some(_)) => 0,
                     _ => conn.execute(&format!("DELETE FROM \"{table}\""), [])?,
                 };

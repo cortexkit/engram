@@ -24,6 +24,26 @@ struct LeaseRow {
     renewed_at: u64,
 }
 
+/// When `device` last renewed its lease or gave it back, or `None` if it has no
+/// lease row. An account that never held a conversation may lack the table.
+pub(crate) fn renewed_at<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    device: [u8; 16],
+) -> crate::account_do::rows_sql::R<Option<u64>> {
+    #[derive(serde::Deserialize)]
+    struct Renewed {
+        renewed_at: u64,
+    }
+    match rows.counting().query_typed::<Renewed>(
+        "SELECT renewed_at FROM v3_device_leases WHERE device=?",
+        &[SqlParam::Blob(device.to_vec())],
+    ) {
+        Ok(found) => Ok(found.first().map(|row| row.renewed_at)),
+        Err(error) if error.contains("no such table: v3_device_leases") => Ok(None),
+        Err(error) => Err(crate::account_do::rows_sql::RowsError::Storage(error)),
+    }
+}
+
 /// The session entry point for the device fence and opportunistic renewal.
 /// SessionCas, SessionClaimBatch, IndexDeclare/Chunk/Finalize and every Cut
 /// mutation must call this before loading the container binding or checking
@@ -118,12 +138,13 @@ fn lease_reply(lease: Lease, previous: Option<[u8; 16]>, renewed_at: u64) -> Dev
 
 pub(crate) async fn handle<B: SqlBackend + 'static>(
     route: Route,
+    body: Option<serde_json::Value>,
     req: &mut Request,
     rows: &SqlRows<B>,
     account: &EngramAccountDo,
 ) -> Result<Response> {
     if route == Route::ContainerRead {
-        return super::sessions::handle(route, req, rows, account).await;
+        return super::sessions::handle(route, body, req, rows, account).await;
     }
     let Some(device) = req
         .headers()
@@ -132,9 +153,8 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     else {
         return crate::typed_error(403, "device_token_required");
     };
-    let body = match req.json::<serde_json::Value>().await {
-        Ok(body) => body,
-        Err(_) => return refusal(Refusal::InvalidInput),
+    let Some(body) = super::session_request_body(req, body).await else {
+        return refusal(Refusal::InvalidInput);
     };
     account.test_v3_body_pause().await?;
     // No await follows until this request's transactions commit, so this

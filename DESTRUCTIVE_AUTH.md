@@ -21,7 +21,7 @@ enrolled device; a GitHub login alone does not authorize destruction.
 
 An enrolled machine does not need a GitHub login for signed actions. Each
 destructive operation requires one approval (Touch ID on macOS), not another
-approval when retrying or resuming that same recorded operation.
+approval when resuming an operation that the cloud has already taken in.
 
 So `signed_act` is admitted under a device worker token as well as the account
 JWT. The device signature was always the authority; the JWT added nothing a
@@ -37,9 +37,11 @@ recovering after every device is lost are the human bootstrap.
 
 The threat this design closed is unchanged: an account JWT alone still cannot
 destroy anything. What changed is that an enrolled device no longer needs one.
-Presence (Touch ID) is asked once when an operation starts; resuming the
-operation's recorded act (a backup wipe journal, a purge intent) does not ask
-again, because the person approved that exact act.
+Presence (Touch ID) is asked when an operation starts. Resuming an act that the
+cloud has taken in (a backup wipe journal past `prepared`, a purge intent) does
+not ask again, because nothing more is sent. A backup wipe that may not have
+reached the cloud asks again: until it is sent, the other computers go on backing
+up, and the wipe would delete that, too.
 
 While a backup wipe runs, the account still serves token mint (`/auth`),
 sealed sync, `GET /chain` and `GET /roster`. They touch only rows the wipe
@@ -147,7 +149,7 @@ and cannot use the chain's last eight reserved slots.
 | The generation is already Removing | `restore_point_deleted` | `{ranks: [{generation, reason}, ...]}`; reason `removing` |
 | The generation is the head of a computer on the roster | `restore_point_is_newest` | `{ranks: [{generation, reason}, ...]}`; reason `newest` |
 | A live restore pin or an open reservation protects the generation, or the open reservation scan exceeds its cap | `restore_point_in_use` | `{ranks: [{generation, reason}, ...]}`; reason `in_use` |
-| An active entry floor protects the generation of a computer on the roster | `restore_point_holds_last_copy` | `{ranks: [{generation, reason}, ...]}`; reason `holds_last_copy` |
+| An active entry floor protects the generation, and its computer is on the roster or keeps another generation | `restore_point_holds_last_copy` | `{ranks: [{generation, reason}, ...]}`; reason `holds_last_copy` |
 
 The Worker checks reader compatibility before the rank checks. Among the rank
 checks, the first match in table order determines each rank's reason. The
@@ -160,9 +162,11 @@ directly.
 
 A computer that was taken off the account gets no newer backup, so its head and
 its entry floors would hold its last backups for good. For a target device that
-isn't on the roster, those two checks therefore don't apply, and the act also
-releases the entry floors at the named ranks and clears the stored head if a
-named generation is the head. The roster is read in the transaction that takes
+isn't on the roster, the head check therefore doesn't apply. The entry floor check
+doesn't apply if the act names every generation of that device that isn't Removing
+yet: a last copy may go with everything, but not unnoticed with one old backup.
+The act also releases the entry floors at the named ranks and clears the stored
+head if a named generation is the head. The roster is read in the transaction that takes
 in the act, whatever the signer saw before. Generations that the act doesn't
 name stay and age by the retention policy. Only the signed act does this:
 leaving the roster alone changes no protection.
@@ -236,8 +240,8 @@ operator approval: the module holds those keys even when a local program is
 the caller. Destructive and secret-bearing management operations therefore
 also require a fresh daemon-mediated presence approval (Touch ID on macOS)
 when the operation starts. Every refusal fails closed, and a new operation
-asks again; resuming a recorded backup wipe or purge does not, because the
-person approved that exact recorded act. See
+asks again; resuming a backup wipe or purge that the cloud has taken in does
+not, because it sends nothing more. See
 `SCHEMAS.stage2.md`, "Operator approval", for the methods, named refusals and
 caller timeout. `ReseedOverride` tooling still requires the recovery code as
 well.

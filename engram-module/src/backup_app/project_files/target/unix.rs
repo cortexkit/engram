@@ -19,6 +19,10 @@ pub(in super::super) struct Root {
 pub(in super::super) struct Directory(OwnedFd);
 
 impl Root {
+    pub(in super::super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(in super::super) fn open(path: &Path) -> io::Result<Self> {
         Ok(Self {
             path: path.into(),
@@ -112,6 +116,15 @@ impl Directory {
         match fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => Ok(Some(widen(stat.st_mode) & 0o777)),
             Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// A name that is too long can't exist.
+    pub(super) fn exists(&self, name: &str) -> io::Result<bool> {
+        match fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(Errno::NOENT | Errno::NAMETOOLONG) => Ok(false),
             Err(error) => Err(error.into()),
         }
     }

@@ -1,7 +1,7 @@
 use super::usage::{forecast, Forecast};
 use super::*;
 use crate::health::{HealthSnapshot, PublishFailure};
-use crate::https::ProxyFault;
+use crate::https::LocalFault;
 use crate::management::{dispatch_management_op, BACKUP_OVERVIEW_OP, BACKUP_USAGE_OP};
 use crate::test_support::{
     ceremony_test_state, kdf, publish_staleness_fixture, upload_retry_fixture,
@@ -179,6 +179,97 @@ fn overview_fixture(last_backup_at: Option<u64>) -> (std::path::PathBuf, EngramS
     (path, state, account)
 }
 
+#[test]
+fn a_slow_cloud_does_not_hold_up_the_overview_and_its_answer_reaches_the_watches() {
+    use crate::test_support::{mock_read_request, mock_respond};
+    use std::time::{Duration, Instant};
+    let _kdf = kdf();
+    let (path, state, _) = overview_fixture(Some(NOW - HOUR));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let params = json!({
+        "workerUrl": format!("http://{}", listener.local_addr().unwrap()),
+    });
+    let (answer, may_answer) = std::sync::mpsc::channel::<()>();
+    // The middle part of the token says when it expires.
+    let replies = [
+        json!({"token": "head.eyJleHAiOjk5OTk5OTk5OTl9.signature"}),
+        json!({"used_bytes": 300, "quota_bytes": 1000}),
+    ];
+    let cloud = std::thread::spawn(move || {
+        let mut paths = Vec::new();
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            paths.push(mock_read_request(&mut stream).1);
+            if paths.len() == 1 {
+                may_answer.recv().unwrap();
+            }
+            mock_respond(
+                &mut stream,
+                "application/json",
+                reply.to_string().as_bytes(),
+            );
+        }
+        paths
+    });
+    let look = || {
+        let wait = Some(Duration::from_millis(50));
+        with_test_clock(NOW + HOUR, || state.overview(&params, wait, None))
+            .unwrap()
+            .1
+    };
+
+    let watch = state.backup_activity.subscribe();
+    for _ in 0..3 {
+        let shown = look();
+        assert_eq!(shown["state"], "up_to_date");
+        assert_eq!(shown["usedBytes"], 100, "what was known before");
+    }
+    assert!(!watch.has_changed().unwrap());
+    answer.send(()).unwrap();
+    let paths = cloud.join().unwrap();
+    // A second read would have signed in before the first one asked for the usage.
+    assert!(paths[0].ends_with("/auth"), "{paths:?}");
+    assert!(paths[1].ends_with("/state"), "{paths:?}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !watch.has_changed().unwrap() {
+        assert!(Instant::now() < deadline, "the watches heard nothing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(look()["usedBytes"], 300);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn a_new_usage_reading_counts_after_the_clock_was_put_back() {
+    let _kdf = kdf();
+    // The reading of this fixture was made at `NOW`.
+    let (path, state, account) = overview_fixture(None);
+    let observer = state.usage_observer().unwrap().scoped().unwrap();
+    let observe = |now, read_at_ms, used_bytes: u64| {
+        let state_reply = json!({"used_bytes": used_bytes, "quota_bytes": 1000});
+        let reading = UsageReading::from_state(&state_reply, read_at_ms).unwrap();
+        with_test_clock(now, || observer.observe(account, reading));
+        let cached = state.backup_usage_cache.latest(account).unwrap();
+        cached.used_bytes
+    };
+    // An answer that arrives late doesn't replace a newer one.
+    assert_eq!(observe(NOW + HOUR, NOW - HOUR, 200), 100);
+    // It is a day before `NOW` again, so the fixture's reading can't be newer.
+    // The watch of an open page asks for a new one, and only once.
+    let asks = |now| state.backup_usage_cache.begin_watch_refresh(account, now);
+    assert!(!asks(NOW));
+    assert!(asks(NOW - DAY));
+    assert!(!asks(NOW - DAY));
+    assert_eq!(observe(NOW - DAY, NOW - DAY, 300), 300);
+    // The clock is put back again: now the watch's last question is from the
+    // future, too.
+    assert!(asks(NOW - 2 * DAY));
+    drop(observer);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 fn read_overview(state: &EngramState) -> Value {
     with_test_clock(NOW, || {
         dispatch_management_op(
@@ -200,7 +291,6 @@ fn credit_date() -> u64 {
 
 #[test]
 fn credit_pause_health_stays_ok_and_one_retry_serves_both_upload_lanes() {
-    use std::time::{Duration, Instant};
     let _kdf = kdf();
     let (path, state, account) = overview_fixture(Some(NOW - 60 * DAY));
     state.settings.test_cloud_url("http://unused");
@@ -210,7 +300,7 @@ fn credit_pause_health_stays_ok_and_one_retry_serves_both_upload_lanes() {
         .to_string();
     let detail = credit::Exhausted::parse(402, &wire).unwrap();
     let retry = &state.backup_usage_cache.credit;
-    let start = Instant::now();
+    let start = crate::session_wait_now_ms();
     retry.refused(account, start, detail);
     state.health_cache.write().unwrap().capture_halted = true;
 
@@ -225,30 +315,53 @@ fn credit_pause_health_stays_ok_and_one_retry_serves_both_upload_lanes() {
     assert_eq!(overview["credit"]["deleteAfterMs"], at);
     assert!(overview.get("nextBackupAt").is_none());
 
-    assert!(retry.waiting(account, start + Duration::from_secs(299)));
-    assert_eq!(
-        retry.admit(account, start + Duration::from_secs(299)),
-        Err(detail)
-    );
-    assert_eq!(
-        retry.admit(account, start + Duration::from_secs(300)),
-        Ok(())
-    );
-    assert_eq!(
-        retry.admit(account, start + Duration::from_secs(300)),
-        Err(detail)
-    );
-    assert_eq!(
-        retry.admit([0xff; 16], start + Duration::from_secs(300)),
-        Ok(())
-    );
+    assert!(retry.waiting(account, start + 59_000));
+    assert_eq!(retry.admit(account, start + 59_000), Err(detail));
+    assert_eq!(retry.admit(account, start + 60_000), Ok(()));
+    assert_eq!(retry.admit(account, start + 60_000), Err(detail));
+    assert_eq!(retry.admit([0xff; 16], start + 60_000), Ok(()));
     retry.observe(
         account,
         &json!({"credit":{"mode":"prepaid","state":"ok","sinceMs":null,"deleteAfterMs":null}}),
     );
-    assert!(!retry.waiting(account, start + Duration::from_secs(301)));
+    assert!(!retry.waiting(account, start + 61_000));
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn the_deletion_date_comes_before_every_other_problem() {
+    let _kdf = kdf();
+    let at = credit_date();
+    let other = "The backup keystore could not be read.";
+    let shown = |status: Value, deleted: Option<u64>| {
+        super::overview::OverviewInputs {
+            now_ms: NOW,
+            health_problem: Some(json!({"code":"keystore_unreadable","sentence":other})),
+            credit: Some(credit::Reading {
+                status: credit::Status::read(&json!({ "credit": status })).unwrap(),
+                deleted,
+            }),
+            ..Default::default()
+        }
+        .render()
+    };
+    let mut status =
+        json!({"mode":"prepaid","state":"out_of_credit","sinceMs":at-DAY,"deleteAfterMs":at});
+    let reply = shown(status.clone(), None);
+    assert_eq!(reply["state"], "out_of_credit");
+    assert_eq!(reply["code"], "out_of_credit");
+    assert_eq!(
+        reply["sentence"],
+        format!("Cloud backup is paused: add credit to your CortexKit account. Your backups are deleted on 2040-01-15 unless credit is added. {other}")
+    );
+    // Without backups that could be lost, the other problem comes first.
+    let gone = shown(status.clone(), Some(at));
+    status["neverFunded"] = json!(true);
+    for reply in [gone, shown(status, None)] {
+        assert_eq!(reply["state"], "failing");
+        assert_eq!(reply["sentence"], other);
+    }
 }
 
 #[test]
@@ -305,7 +418,7 @@ fn credit_never_funded_is_not_described_as_running_out() {
     state
         .backup_usage_cache
         .credit
-        .refused(account, std::time::Instant::now(), detail);
+        .refused(account, crate::session_wait_now_ms(), detail);
     assert_eq!(state.health_report().1, sentence);
     assert_eq!(read_overview(&state)["sentence"], sentence);
 
@@ -387,9 +500,9 @@ fn overview_health_and_history_name_the_proxy_that_stopped_an_upload() {
     let (path, state, account) = overview_fixture(None);
     let store = state.store.as_ref().unwrap();
     for fault in [
-        ProxyFault::Unreachable,
-        ProxyFault::Refused,
-        ProxyFault::SignIn,
+        LocalFault::Unreachable,
+        LocalFault::Refused,
+        LocalFault::SignIn,
     ] {
         for code in ["cloud_health_failed", "publish_upload_transient"] {
             let failure = (code.to_owned(), fault.mark("no tunnel"));

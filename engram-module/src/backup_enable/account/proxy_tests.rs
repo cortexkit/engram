@@ -37,15 +37,15 @@ async fn asks_the_account_service() {
 fn turning_backup_on_names_the_proxys_fault() {
     let test = format!("{CHILDREN}::says_whose_fault_it_was");
     let server = server();
-    let run = |url: &str, fault: ProxyFault| {
+    let run = |url: &str, fault: LocalFault| {
         let variables = [("HTTPS_PROXY", url), (EXPECTED_CODE, fault.code())];
         run_child(&test, server.address, &variables);
     };
     let away = format!("http://{NAME}:{PASSWORD}@{}", nobody());
-    run(&away, ProxyFault::Unreachable);
+    run(&away, LocalFault::Unreachable);
     for (status, fault) in [
-        ("403 Forbidden", ProxyFault::Refused),
-        ("407 Proxy Authentication Required", ProxyFault::SignIn),
+        ("403 Forbidden", LocalFault::Refused),
+        ("407 Proxy Authentication Required", LocalFault::SignIn),
     ] {
         run(&refusing_proxy(status).proxy_url("http"), fault);
     }
@@ -65,7 +65,7 @@ fn says_whose_fault_it_was() {
             let client = Client::new(server_url()).unwrap();
             client.eligibility(&vault::test_token()).await.err()
         });
-        let fault = ProxyFault::from_code(&code).unwrap();
+        let fault = LocalFault::from_code(&code).unwrap();
         assert_eq!(error, Some(Error::Proxy(fault)));
         assert_eq!(account_failure(error.unwrap()).reason, Some(fault.code()));
     });

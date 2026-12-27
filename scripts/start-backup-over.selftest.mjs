@@ -45,12 +45,20 @@ async function call(args, looks = [], started) {
 }
 
 const look = ["backup", { account_id: ACCOUNT }];
-const startOver = ["start_over", { account_id: ACCOUNT, expected_genesis: GENESIS }];
+const deletion = (computer, although_recent = []) => [
+  "start_over",
+  { account_id: ACCOUNT, expected_genesis: GENESIS, shown: backup(computer).computers, although_recent },
+];
+const startOver = deletion();
 const execute = [ACCOUNT, GENESIS, "--execute"];
+const FIRST = "11".repeat(16);
+const SECOND = "22".repeat(16);
+const although = (device) => ["--although-recent", device];
 
 for (const args of [
   [], ["short"], [ACCOUNT, "--execute"], [ACCOUNT, GENESIS], [ACCOUNT, "ab", "--execute"],
   [ACCOUNT, GENESIS.toUpperCase(), "--execute"], [...execute, "extra"], [ACCOUNT, "--force"],
+  [ACCOUNT, ...although(FIRST)], [...execute, "--although-recent"], [...execute, ...although("1111")],
 ]) {
   const usage = await call(args);
   assert.deepEqual([usage.code, usage.calls], [2, []], `usage: ${args}`);
@@ -64,6 +72,26 @@ for (const shown of [GENESIS, "1111", "2222", "backups:        3", "sessions:   
 assert.doesNotMatch(looked.text, /CAREFUL/);
 for (const seen of [{ newest_backup_at_ms: NOW - DAY }, { last_contact_at_ms: NOW - DAY }]) {
   assert.match((await call([ACCOUNT], [backup(seen)])).text, /CAREFUL: 1111/);
+  // A computer that was here lately stops the deletion until it is named.
+  for (const args of [execute, [...execute, ...although(SECOND)]]) {
+    const stopped = await call(args, [backup(seen)]);
+    assert.deepEqual([stopped.code, stopped.calls], [1, [look]]);
+    assert.match(stopped.text, /Nothing was deleted/);
+    assert.ok(stopped.text.includes(`--although-recent ${FIRST}`));
+    assert.ok(!stopped.text.includes(`--although-recent ${SECOND}`));
+  }
+  const named = await call([...execute, ...although(FIRST)], [backup(seen), refusal("unknown_account")], running("objects"));
+  assert.deepEqual([named.code, named.calls], [0, [look, deletion(seen, [FIRST]), look]]);
+}
+// No known contact is not a long time without contact.
+const unknown = (await call([ACCOUNT], [backup({ newest_backup_at_ms: null })])).text;
+assert.match(unknown, /newest backup:  unknown\n    last contact:   unknown\n    Nobody can tell/);
+assert.doesNotMatch(unknown, /never/);
+assert.doesNotMatch(looked.text, /Nobody can tell/);
+for (const code of ["computers_changed", "computer_recent"]) {
+  const refused = await call(execute, [backup()], { ...refusal(code), computers: [FIRST] });
+  assert.deepEqual([refused.code, refused.calls], [1, [look, startOver]]);
+  assert.match(refused.text, new RegExp(`${code}\n.*${FIRST}\nNothing was deleted`));
 }
 
 const done = await call(execute, [backup(), running("rows"), refusal("unknown_account")], running("objects"));

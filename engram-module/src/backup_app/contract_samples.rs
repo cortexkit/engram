@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 
 #[cfg(unix)]
 mod project_files;
+mod removal;
 #[cfg(unix)]
 mod vault_restore;
 
@@ -175,6 +176,24 @@ impl Samples<'_> {
                     } else {
                         "Example peer"
                     });
+                }
+            }
+        }
+        // Manifest IDs are random. They aren't added to `ids`, because a job gets
+        // its fixture ID from the number of entries there.
+        let fix_manifest = |id: &mut Value| {
+            assert!(id.as_str().and_then(crate::hex_to_16).is_some());
+            *id = json!("11".repeat(16));
+        };
+        if (method, ty) == ("backup.list", FrameType::Response) {
+            for item in reply["result"]["items"].as_array_mut().unwrap() {
+                fix_manifest(&mut item["manifestId"]);
+            }
+        }
+        if (method, ty) == ("backup.browse", FrameType::Response) {
+            for item in reply["result"]["items"].as_array_mut().unwrap() {
+                for option in item["restoreOptions"].as_array_mut().unwrap() {
+                    fix_manifest(&mut option["params"]["manifestId"]);
                 }
             }
         }
@@ -1112,6 +1131,7 @@ fn backup_app_contract_samples_match_production_replies() {
         &client,
         account,
     ));
+    runtime.block_on(own_old_entry_reply(&mut route, &mut samples));
     runtime.block_on(owed_key_change_replies(&mut route, &mut samples, account));
     paused_upload_replies(&runtime, &mut samples);
     damaged_database_replies(&runtime, &mut samples);
@@ -1120,6 +1140,7 @@ fn backup_app_contract_samples_match_production_replies() {
     runtime.block_on(credit_replies(&mut route, &mut samples, account));
     recovery_move_reply(&worker, &runtime, &mut samples, &params);
     credit_enable_replies(worker_runtime, &runtime, &mut samples, &params);
+    removal::replies(&worker, &runtime, &mut samples, &params);
     drop(route);
     fs::remove_dir_all(&path).unwrap();
     samples.check(&v4);
@@ -1468,11 +1489,89 @@ async fn removed_computer_replies(
         )
         .await;
     assert_eq!(preview["result"]["removesLast"], true);
+
+    // It had stopped backing up something that only an older backup still has.
+    let (manifest, entry) = ([0x6Au8; 16], [0x6Bu8; 16]);
+    hook(json!({"operation":"retention_fixture", "data":{
+        "action":"seed", "device":GONE, "rank":4, "manifest":manifest, "full":[manifest],
+        "generation_section":[manifest], "sections":[[entry, [manifest]]],
+        "state":0, "published_at":SAMPLE_AT - 86_400_000, "head":false, "captured":[entry],
+    }}));
+    let list = route
+        .call(
+            samples,
+            "restore-points-removed-computer-last-copies",
+            "backup.list",
+            json!({"computer":computer}),
+            None,
+        )
+        .await;
+    for row in list["result"]["items"].as_array().unwrap() {
+        assert_eq!(row["deletableReason"], "holds_last_copy", "{row}");
+    }
+    let kept = route
+        .call(
+            samples,
+            "delete-preview-removed-computer-keeps-last-copy",
+            "backup.delete_restore_points",
+            json!({"computer":computer,"generations":[4],"dryRun":true,"requestKey":"gone-old"}),
+            None,
+        )
+        .await;
+    assert_eq!(kept["result"]["delete"], json!([]));
+    assert_eq!(
+        kept["result"]["keep"],
+        json!([{"generation":4,"reason":"holds_last_copy"}])
+    );
+    let everything = route
+        .call(
+            samples,
+            "delete-preview-removed-computer-everything",
+            "backup.delete_restore_points",
+            json!({"computer":computer,"olderThan":SAMPLE_AT + 1,"dryRun":true,"requestKey":"gone-all"}),
+            None,
+        )
+        .await;
+    assert_eq!(everything["result"]["keep"], json!([]));
+    assert_eq!(everything["result"]["removesLast"], true);
     for table in ["v3_generations", "v3_entry_floors", "v3_floors"] {
         hook(json!({"operation":"sweep_fixture", "data":{
             "action":"sql", "sql":format!("DELETE FROM {table} WHERE device=x'{computer}'"),
         }}));
     }
+}
+
+/// This computer had lost its keys and got a new entry, and the list still has the
+/// earlier one.
+async fn own_old_entry_reply(route: &mut Route, samples: &mut Samples<'_>) {
+    let kf = route.state.keystore.clone().unwrap();
+    let old = tokio::task::block_in_place(|| {
+        let ks = kf.load().unwrap().unwrap();
+        let own = ks.device_pseudonym;
+        let mut others = ks.roster_devices.iter().filter(|(_, id)| *id != own);
+        let (key, _) = *others.next().unwrap();
+        kf.note_old_entry_for_test(key);
+        key
+    });
+    let computers = route
+        .call(
+            samples,
+            "computers-own-old-entry",
+            "backup.computers",
+            json!({}),
+            None,
+        )
+        .await;
+    let rows = computers["result"]["items"].as_array().unwrap();
+    let this = rows.iter().find(|row| row["thisComputer"] == true).unwrap();
+    let marked: Vec<_> = rows
+        .iter()
+        .filter(|row| row.get("replacedBy").is_some())
+        .collect();
+    assert_eq!(marked.len(), 1);
+    assert_eq!(marked[0]["thisComputer"], false);
+    assert_eq!(marked[0]["replacedBy"], this["computer"]);
+    tokio::task::block_in_place(|| kf.forget_old_entry(old).unwrap());
 }
 
 /// A computer was removed, and the backup keys haven't changed since: once while
@@ -1582,6 +1681,53 @@ fn paused_upload_replies(runtime: &tokio::runtime::Runtime, samples: &mut Sample
         None,
     ));
     assert_eq!(waits["result"]["sentence"], ending["result"]["sentence"]);
+    let keys = state.enrollment().unwrap();
+    state
+        .keystore
+        .as_ref()
+        .unwrap()
+        .update_upload_lapses(&keys, |_| crate::keystore::UploadLapses {
+            generation: 3,
+            count: 2,
+            uploaded: Some(7),
+            total: Some(19),
+        })
+        .unwrap();
+    state.refresh_health_cache();
+    let after_lapses = runtime.block_on(route.call(
+        samples,
+        "overview-paused-after-upload-lapses",
+        "backup.overview",
+        json!({}),
+        None,
+    ));
+    assert_eq!(after_lapses["result"]["state"], "paused");
+    assert!(after_lapses["result"]["sentence"]
+        .as_str()
+        .unwrap()
+        .contains("7 of 19 pieces"));
+    let then = super::now_ms() - 8 * 86_400_000;
+    let job_id = [0x45; 16];
+    store.with_backup_app_write(account, |write| {
+        write.insert_job(&engram_store::BackupJob {
+            job_id,
+            kind: engram_store::BackupJobKind::Export,
+            started_at_ms: then,
+            status: serde_json::to_vec(&json!({"phase":"planning", "startedAt":then, "bytesDone":0, "objectsDone":0})).unwrap(),
+        }, then)
+    }).unwrap();
+    super::jobs::recover_jobs(&state).unwrap();
+    let interrupted = runtime.block_on(route.call(
+        samples,
+        "export-status-interrupted-after-absence",
+        "export.status",
+        json!({"jobId":crate::hex16(&job_id)}),
+        None,
+    ));
+    assert_eq!(
+        interrupted["result"]["refusal"]["code"],
+        "interrupted_by_restart"
+    );
     let at = super::now_ms();
     super::history::record(
         &store,
@@ -1726,6 +1872,7 @@ struct Route {
 impl Route {
     fn new(mut state: EngramState) -> Self {
         state.operator = operator_confirm::Connection::new(&["operator.confirm".into()]);
+        crate::test_support::bind_operator(&state, 10, 2);
         let (tx, rx) = mpsc::channel(16);
         Self {
             state: Arc::new(state),

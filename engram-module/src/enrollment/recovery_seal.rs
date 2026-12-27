@@ -191,7 +191,9 @@ impl EngramState {
     pub(crate) fn recovery_seal_key(&self) -> Result<RecoverySealKey, Refusal> {
         #[cfg(test)]
         if !self.connection_file_path.exists() {
-            return TEST_REPLY.with(|reply| decode_reply(reply.get()));
+            let vaults = TEST_VAULTS.lock().unwrap();
+            let own = vaults.get(&self.connection_file_path).copied();
+            return decode_reply(own.unwrap_or_else(|| TEST_REPLY.get()));
         }
         if !crate::outgoing::serving() {
             return Err(refusal("unavailable"));
@@ -392,6 +394,20 @@ thread_local! {
     static TEST_REPLY: std::cell::Cell<&'static [u8]> = const {
         std::cell::Cell::new(include_bytes!("tests/recovery-derived-key-v1/no_recovery_key.json"))
     };
+}
+
+/// What a computer's vault answers on every thread, by its connection file.
+#[cfg(test)]
+static TEST_VAULTS: std::sync::Mutex<
+    std::collections::BTreeMap<std::path::PathBuf, &'static [u8]>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Like `with_test_reply`, for a call that goes through the management route
+/// and so reads the vault on another thread. It holds as long as the process.
+#[cfg(test)]
+pub(crate) fn set_test_vault(state: &EngramState, body: &'static [u8]) {
+    let mut vaults = TEST_VAULTS.lock().unwrap();
+    vaults.insert(state.connection_file_path.clone(), body);
 }
 
 #[cfg(test)]

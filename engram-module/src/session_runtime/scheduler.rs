@@ -13,11 +13,22 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How far ahead the computer's clock is wrong for the code on this thread.
+    static WALL_CLOCK_AHEAD_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn session_wall_now() -> std::time::Duration {
+    let now = std::time::SystemTime::now();
+    #[cfg(test)]
+    let now = now + std::time::Duration::from_millis(WALL_CLOCK_AHEAD_MS.get());
+    now.duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
 pub(crate) fn session_wall_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_millis() as u64)
-        .unwrap_or(0)
+    session_wall_now().as_millis() as u64
 }
 
 pub(super) fn session_recovery_now_ms() -> u64 {
@@ -28,10 +39,81 @@ pub(super) fn session_recovery_now_ms() -> u64 {
     session_wall_now_ms()
 }
 
+/// The time of `session_wait_now_ms`, with what both clocks said at the last
+/// look.
+struct WaitClock {
+    now: std::time::Duration,
+    wall: std::time::Duration,
+    monotonic: std::time::Instant,
+}
+
+impl WaitClock {
+    /// Go on by the time that has passed since the last look, by the clock that
+    /// says more.
+    fn read(
+        &mut self,
+        wall: std::time::Duration,
+        monotonic: std::time::Instant,
+    ) -> std::time::Duration {
+        let passed = monotonic
+            .saturating_duration_since(self.monotonic)
+            .max(wall.saturating_sub(self.wall));
+        *self = Self {
+            now: self.now.saturating_add(passed),
+            wall,
+            monotonic,
+        };
+        self.now
+    }
+}
+
+// A test sets the clock for its own thread, and must not end the waits of
+// others.
+#[cfg(test)]
+thread_local! {
+    static WAIT_CLOCK: std::sync::Mutex<Option<WaitClock>> = const { std::sync::Mutex::new(None) };
+}
+#[cfg(not(test))]
+static WAIT_CLOCK: std::sync::Mutex<Option<WaitClock>> = std::sync::Mutex::new(None);
+
+/// The clock for the waits that only this process knows: when to ask again for
+/// a session, look again for room, and the like. A wait ends as soon as one of
+/// the computer's two clocks says so. The one that shows the time can be put
+/// back, and a wait of a second that began while it was a day ahead would then
+/// last a day. On macOS and Linux the other one stands still while the computer
+/// sleeps, and a wait of minutes would only go on after waking. The times of
+/// this clock are good for nothing but comparing them with each other. A time
+/// that is saved has to come from `session_recovery_now_ms`.
+pub(crate) fn session_wait_now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = cloud::SESSION_TEST_NOW_MS.get() {
+        return now;
+    }
+    let read = |clock: &std::sync::Mutex<Option<WaitClock>>| {
+        let mut clock = clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (wall, monotonic) = (session_wall_now(), std::time::Instant::now());
+        clock
+            .get_or_insert(WaitClock {
+                now: wall,
+                wall,
+                monotonic,
+            })
+            .read(wall, monotonic)
+    };
+    #[cfg(test)]
+    let now = WAIT_CLOCK.with(read);
+    #[cfg(not(test))]
+    let now = read(&WAIT_CLOCK);
+    now.as_millis() as u64
+}
+
 #[derive(Default)]
 pub(crate) struct SessionWriterScheduler {
     pub(crate) target: Option<cloud::CloudTarget>,
     pub(crate) deferrals: std::collections::HashMap<[u8; 16], Option<session::WriterDeferral>>,
+    /// When to try a session again, by `session_wait_now_ms`.
     pub(crate) retry_after: std::collections::HashMap<[u8; 16], u64>,
     hub_retry_delay_ms: std::collections::HashMap<[u8; 16], u64>,
     /// Hub sessions whose bind this tick skipped because another holder had
@@ -39,14 +121,16 @@ pub(crate) struct SessionWriterScheduler {
     /// retry asking for a prompt wake; rebuilt on every tick.
     hub_bind_blocked: std::collections::HashSet<[u8; 16]>,
     /// Conversations with records from here that another device holds: when to
-    /// ask for them again, and the delay that led to that time.
+    /// ask for them again by `session_wait_now_ms`, and the delay that led to
+    /// that time.
     foreign_binds: std::collections::HashMap<[u8; 16], (u64, u64)>,
     binding_repair_after: Option<[u8; 16]>,
-    binding_repair_rescan_at: Option<std::time::Instant>,
+    /// By `session_wait_now_ms`.
+    binding_repair_rescan_at: Option<u64>,
     binding_repair_settled: std::collections::HashSet<([u8; 16], [u8; 16])>,
     /// When to look again at another computer's wipe that couldn't be dealt
-    /// with yet.
-    wipe_recheck_at: Option<std::time::Instant>,
+    /// with yet, by `session_wait_now_ms`.
+    wipe_recheck_at: Option<u64>,
     released_containers: super::container_removal::ReleasedContainers,
     #[cfg(test)]
     pub(crate) before_verification: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -57,7 +141,7 @@ pub(crate) struct SessionWriterScheduler {
 struct BindingRepairBatch {
     pending: Vec<engram_store::hub_cuts::HandedOffBindingCandidate>,
     after: Option<[u8; 16]>,
-    rescan_at: Option<std::time::Instant>,
+    rescan_at: Option<u64>,
 }
 
 impl BindingRepairBatch {
@@ -80,14 +164,14 @@ fn renewal_identity(base_url: &str, ks: &keystore::Keystore) -> [u8; 32] {
 }
 
 /// Whether the Worker would refuse the same renewal mint again, so renewal
-/// should wait until the enrollment or the target changes. A 5xx or a 429
-/// describes the Worker at that moment, and a stale-head 409 is repaired by
-/// syncing; any other 4xx, `device_not_enrolled` among them, is about the
-/// credentials themselves. Transport losses are not refusals at all.
+/// should wait until the enrollment or the target changes. A reply that is no
+/// verdict, such as a timeout or a busy server, only describes that moment. If
+/// another computer changed the account, reading its history again repairs the
+/// refusal. Any other 4xx, `device_not_enrolled`
+/// among them, is about the credentials themselves. Transport losses are not
+/// refusals at all.
 fn renewal_mint_refusal_is_final(error: &cloud::CloudError) -> bool {
-    matches!(error, cloud::CloudError::Rejected(status, _)
-        if (400..500).contains(status) && *status != 429)
-        && !error.is_stale_head_mint_refusal()
+    matches!(error, cloud::CloudError::Rejected(400..=499, _)) && !error.is_outage()
 }
 
 fn needs_lease_recovery(store: &engram_store::EngramStore, row: &engram_store::LeaseRow) -> bool {
@@ -188,7 +272,7 @@ impl SessionWriterScheduler {
     pub(crate) fn age_binding_repair_rescan(&mut self, elapsed: std::time::Duration) {
         self.binding_repair_rescan_at = self
             .binding_repair_rescan_at
-            .and_then(|due| due.checked_sub(elapsed));
+            .map(|due| due.saturating_sub(elapsed.as_millis() as u64));
     }
 
     #[cfg(test)]
@@ -203,8 +287,8 @@ impl SessionWriterScheduler {
         // A handoff latch can outlive its cloud binding. Scan a bounded batch
         // and advance past settled latches without obtaining a Worker token.
         const BATCH: u32 = 4;
-        const RESCAN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-        let now = std::time::Instant::now();
+        const RESCAN_MS: u64 = 5 * 60 * 1_000;
+        let now = session_wait_now_ms();
         if self.binding_repair_rescan_at.is_some_and(|due| now < due) {
             return None;
         }
@@ -212,7 +296,7 @@ impl SessionWriterScheduler {
             .handed_off_binding_candidates(self.binding_repair_after, BATCH)
             .ok()?;
         let (after, rescan_at) = if pending.len() < BATCH as usize {
-            (None, Some(now + RESCAN))
+            (None, Some(now.saturating_add(RESCAN_MS)))
         } else {
             (pending.last().map(|candidate| candidate.session_ref), None)
         };
@@ -246,8 +330,23 @@ impl SessionWriterScheduler {
             .map_or(30_000, |(_, delay)| (delay * 2).min(300_000));
         self.foreign_binds.insert(
             session,
-            (session_recovery_now_ms().saturating_add(delay), delay),
+            (session_wait_now_ms().saturating_add(delay), delay),
         );
+    }
+
+    /// A session with records from here could not be bound. One that waits for
+    /// the computer it moved from asks again soon, and less often from then on.
+    fn pause_bind(&mut self, session: [u8; 16], waiting_for_source: bool) {
+        let delay = if waiting_for_source {
+            let delay = self.hub_retry_delay_ms.entry(session).or_default();
+            *delay = (*delay * 2).clamp(1_000, 60_000);
+            *delay
+        } else {
+            self.hub_retry_delay_ms.remove(&session);
+            30_000
+        };
+        self.retry_after
+            .insert(session, session_wait_now_ms().saturating_add(delay));
     }
 
     fn record_deferral(&mut self, row: &engram_store::LeaseRow) -> Option<session::WriterDeferral> {
@@ -259,7 +358,7 @@ impl SessionWriterScheduler {
     }
 
     pub(crate) fn next_retry_at(&self) -> Option<tokio::time::Instant> {
-        let now = session_wall_now_ms();
+        let now = session_wait_now_ms();
         // An already-due hub retry asks for a prompt wake only while a busy
         // lane held its bind back. A tick that stopped before binding (no
         // network for a token, an unfinished wipe, a failed control sync)
@@ -1057,13 +1156,21 @@ impl EngramState {
             match preflight {
                 Ok((true, true, removable)) => remove = removable,
                 Ok((true, false, _)) => {
+                    // The last fold is an upload like any other. Without it the
+                    // lease isn't given back early, but it ends by itself.
+                    if self.upload_gate().hold(ks.account_id).is_some() {
+                        self.session_background
+                            .release_needs_upload()
+                            .insert(session_ref);
+                        return Ok(IdleSessionRelease::Deferred);
+                    }
                     // A byte-free head may never trigger an ordinary fold.
                     // Demand the same final fold as handoff, then let a later
                     // scheduler tick confirm its publication and settlement.
                     if let Err((code, detail)) =
                         self.drive_session_writer_in_store(target, ks, session_ref, true, store)
                     {
-                        if code == crate::backup_app::credit::PAUSED {
+                        if session_uploads_wait(&code) {
                             return Ok(IdleSessionRelease::Deferred);
                         }
                         self.restart_session_idle_observation(session_ref)?;
@@ -1173,7 +1280,7 @@ impl EngramState {
         store: &engram_store::EngramStore,
         scheduler: &mut SessionWriterScheduler,
     ) -> Result<bool, (String, String)> {
-        let now = session_wall_now_ms();
+        let now = session_wait_now_ms();
         let mut handed_to_verification = false;
         let held = store.locally_held_containers().map_err(store_error)?;
         scheduler
@@ -1225,7 +1332,7 @@ impl EngramState {
             };
             if !active().map_err(store_error)? {
                 let foreign = scheduler.foreign_binds.get(&session);
-                if foreign.is_some_and(|(deadline, _)| session_recovery_now_ms() < *deadline)
+                if foreign.is_some_and(|(deadline, _)| now < *deadline)
                     || scheduler
                         .retry_after
                         .get(&session)
@@ -1271,17 +1378,7 @@ impl EngramState {
                             .is_some()
                         && store.lease_loss_cause(session).map_err(store_error)?
                             == Some(engram_store::LeaseLossCause::ForeignHolder);
-                    let delay = if waiting_for_source {
-                        let delay = scheduler.hub_retry_delay_ms.entry(session).or_default();
-                        *delay = (*delay * 2).clamp(1_000, 60_000);
-                        *delay
-                    } else {
-                        scheduler.hub_retry_delay_ms.remove(&session);
-                        30_000
-                    };
-                    scheduler
-                        .retry_after
-                        .insert(session, session_wall_now_ms().saturating_add(delay));
+                    scheduler.pause_bind(session, waiting_for_source);
                     if let Err(error) = result {
                         self.log_session_recovery_failure(session, &error.to_string());
                     }
@@ -1350,7 +1447,7 @@ impl EngramState {
         // A failed attempt's deadline holds on every path, before any cloud
         // work. The job that failed wakes this loop as it finishes, so a path
         // that ignored the deadline would retry a lasting failure at once.
-        if retry_after.is_some_and(|deadline| session_recovery_now_ms() < deadline) {
+        if retry_after.is_some_and(|deadline| session_wait_now_ms() < deadline) {
             return RecoveryAttempt::Deferred(retry_after);
         }
         let row = match store.get_lease_state(session) {
@@ -1435,14 +1532,14 @@ impl EngramState {
                 // mark tells the door it is resuming this restart.
                 lane.mark_restart_resume();
                 self.log_previous_lease_wait(session);
-                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(5_000)))
+                RecoveryAttempt::Deferred(Some(session_wait_now_ms().saturating_add(5_000)))
             }
             Err(error @ DriverError::LeaseRowChanged) => {
                 // Discard the driver's stale expectation. The next pass
                 // checks the fresh row's eligibility and reloads the driver;
                 // waiting briefly lets concurrent row updates settle.
                 self.log_session_recovery_retry(session, &error.to_string());
-                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(1_000)))
+                RecoveryAttempt::Deferred(Some(session_wait_now_ms().saturating_add(1_000)))
             }
             Err(
                 error @ (DriverError::ForeignHolder
@@ -1454,14 +1551,14 @@ impl EngramState {
                 );
                 lane.clear_queued_verification();
                 self.note_session_held_elsewhere(session);
-                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
+                RecoveryAttempt::Deferred(Some(session_wait_now_ms().saturating_add(30_000)))
             }
             Err(error) => {
                 self.log_session_recovery_failure(
                     session,
                     &format!("lease_reacquire_failed: {error}"),
                 );
-                RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(30_000)))
+                RecoveryAttempt::Deferred(Some(session_wait_now_ms().saturating_add(30_000)))
             }
         }
     }
@@ -1483,7 +1580,7 @@ impl EngramState {
         // scheduler, which would otherwise start the same job again straight
         // away for as long as the change lasts.
         let retry_soon =
-            || RecoveryAttempt::Deferred(Some(session_recovery_now_ms().saturating_add(5_000)));
+            || RecoveryAttempt::Deferred(Some(session_wait_now_ms().saturating_add(5_000)));
         let Some(ks) = self.enrollment().filter(|ks| {
             !ks.cloud_purged && (ks.account_id, ks.device_pseudonym, ks.control_head) == identity
         }) else {
@@ -1569,7 +1666,7 @@ impl EngramState {
             }) {
                 lane.clear_queued_verification();
             }
-            let soon = session_recovery_now_ms().saturating_add(30_000);
+            let soon = session_wait_now_ms().saturating_add(30_000);
             RecoveryAttempt::Deferred(Some(
                 room_wait.map_or(soon, |wait| soon.max(wait.next_look_ms())),
             ))
@@ -1891,10 +1988,35 @@ impl EngramState {
         };
         // A live lease can still need recovery or its final idle release.
         // A plain inactive row does not need a new Worker token.
+        let gate = self.upload_gate();
+        let account = ks.account_id;
+        let hold = std::cell::OnceCell::new();
+        // Asked only for a conversation that has something to upload, because it
+        // can take a look at the network.
+        let hold = || *hold.get_or_init(|| gate.hold(account));
+        let only_waits = |row: &engram_store::LeaseRow| {
+            row.state == engram_store::LeaseState::Active
+                && (has_records_to_upload(store, row.session_ref)
+                    || session_trim_pending(store, row.session_ref).unwrap_or(false)
+                    || store
+                        .session_discard_upload_pending(row.session_ref)
+                        .unwrap_or(false)
+                    || self
+                        .session_background
+                        .release_needs_upload()
+                        .contains(&row.session_ref))
+                && target.session_runtime(account).is_ok_and(|runtime| {
+                    runtime.lock().is_ok_and(|lease| {
+                        lease
+                            .has_live_binding(row.session_ref, row.classification_term.unwrap_or(0))
+                    })
+                })
+                && hold().is_some()
+        };
         let session_work = rows.iter().any(|row| {
             self.session_lane_for(row.session_ref)
                 .has_queued_verification()
-                || needs_lease_recovery(store, row)
+                || (needs_lease_recovery(store, row) && !only_waits(row))
                 || self.parked_check_due(&ks, row)
                 || (matches!(
                     row.state,
@@ -2059,6 +2181,9 @@ impl EngramState {
         };
         let ks = Arc::new(ks);
         let now = session_recovery_now_ms();
+        // After a refusal for lack of credit, one conversation finds out whether
+        // there is credit again. The others would only ask the cloud for nothing.
+        let one_at_most = self.backup_usage_cache.credit.refused_last(ks.account_id);
         for candidate in &rows {
             let mut row = candidate.clone();
             if history_errors.contains_key(&row.session_ref)
@@ -2107,6 +2232,11 @@ impl EngramState {
                     continue;
                 }
             };
+            if !idle {
+                self.session_background
+                    .release_needs_upload()
+                    .remove(&row.session_ref);
+            }
             if idle && row.state == engram_store::LeaseState::Inactive {
                 // A completed idle release needs only local health cleanup.
                 self.clear_released_session_health(row.session_ref);
@@ -2131,14 +2261,16 @@ impl EngramState {
                 }
             };
             let reason = scheduler.record_deferral(&row);
-            if self
-                .backup_usage_cache
-                .credit
-                .waiting(ks.account_id, std::time::Instant::now())
-            {
+            if !idle && (reason.is_some() || writer_ready(store, row.session_ref, now).is_none()) {
                 continue;
             }
-            if !idle && (reason.is_some() || writer_ready(store, row.session_ref, now).is_none()) {
+            // Giving back an idle lease is no upload, unless one has to come first.
+            let uploads = !idle
+                || self
+                    .session_background
+                    .release_needs_upload()
+                    .contains(&row.session_ref);
+            if uploads && hold().is_some() {
                 continue;
             }
             drop(_lane);
@@ -2149,6 +2281,9 @@ impl EngramState {
                     state.run_scheduled_session_upload(&target, &ks, &store, row.session_ref);
                 }),
             );
+            if one_at_most {
+                break;
+            }
         }
         // Recovery can have replaced an overdue lease with a freshly verified
         // one. Don't put the pre-recovery deadline back into the health cache.
@@ -2166,8 +2301,10 @@ impl EngramState {
         store: &engram_store::EngramStore,
         ks: keystore::Keystore,
     ) -> bool {
-        let now = std::time::Instant::now();
-        if scheduler.wipe_recheck_at.is_some_and(|at| now < at) {
+        if scheduler
+            .wipe_recheck_at
+            .is_some_and(|at| session_wait_now_ms() < at)
+        {
             return false;
         }
         let adopted = ensure_worker_token_resyncing(target, &ks, self.keystore.as_ref())
@@ -2186,7 +2323,11 @@ impl EngramState {
                 Some(crate::backup_wipe::WIPE_RECHECK)
             }
         };
-        scheduler.wipe_recheck_at = wait.map(|wait| now + wait);
+        // The attempt asks the cloud about each conversation and can take longer
+        // than the pause, which would be over before it began if it counted from
+        // the start of the attempt.
+        scheduler.wipe_recheck_at =
+            wait.map(|wait| session_wait_now_ms().saturating_add(wait.as_millis() as u64));
         wait.is_none()
     }
 
@@ -2225,6 +2366,9 @@ impl EngramState {
         {
             return;
         }
+        let target = &target
+            .clone()
+            .with_upload_stop(self.upload_stop(ks.account_id));
         match self.release_idle_session_in_store(target, ks, session_ref, store) {
             Ok(IdleSessionRelease::Released | IdleSessionRelease::Deferred) => return,
             Ok(IdleSessionRelease::NotReady) => {}
@@ -2242,10 +2386,14 @@ impl EngramState {
         let Some(force_fold) = writer_ready(store, session_ref, session_recovery_now_ms()) else {
             return;
         };
+        // This job can have waited for others while a pause began.
+        if self.upload_gate().hold(ks.account_id).is_some() {
+            return;
+        }
         if let Err((code, detail)) =
             self.drive_scheduled_session_writer(target, ks, session_ref, force_fold, store, &guard)
         {
-            if code != crate::backup_app::credit::PAUSED {
+            if !session_uploads_wait(&code) {
                 self.log_session_recovery_failure(
                     session_ref,
                     &format!("writer: {code}: {detail}"),
@@ -2266,7 +2414,7 @@ fn idle_release_backing_off(store: &engram_store::EngramStore, id: [u8; 16], now
     read_fold_journal(store, id)
         .ok()
         .and_then(|journal| journal.idle_release_retry)
-        .is_some_and(|retry| now < retry.not_before_unix_ms)
+        .is_some_and(|retry| writer_wait_running(retry.not_before_unix_ms, now))
 }
 
 /// Replace the idle release backoff, writing the journal only if it changes.
@@ -2285,20 +2433,27 @@ fn update_idle_release_retry(
     write_fold_journal(store, session_ref, &journal)
 }
 
-fn writer_ready(store: &engram_store::EngramStore, id: [u8; 16], now: u64) -> Option<bool> {
+pub(super) fn writer_ready(
+    store: &engram_store::EngramStore,
+    id: [u8; 16],
+    now: u64,
+) -> Option<bool> {
     let journal = read_fold_journal(store, id).ok()?;
-    if journal.history_unrepairable.is_some()
+    if journal.writer_stop().is_some()
         || journal
             .writer_retry
-            .is_some_and(|retry| now < retry.not_before_unix_ms)
+            .is_some_and(|retry| writer_wait_running(retry.not_before_unix_ms, now))
         || (journal.replan_pending
             && store
                 .writer_schedule(id)
                 .ok()
                 .flatten()
-                .is_some_and(|(at, _)| now < at))
+                .is_some_and(|(at, _)| writer_wait_running(at, now)))
     {
         return None;
+    }
+    if journal.history_unrepairable.is_some() {
+        return Some(!session_trim_pending(store, id).unwrap_or(false));
     }
     let pending = store.session_wal_watermark(id).unwrap_or(0) > journal.confirmed_last_seq;
     let recovering = store.pending_writer_fold_plan(id).ok().flatten().is_some()
@@ -2318,4 +2473,140 @@ fn writer_ready(store: &engram_store::EngramStore, id: [u8; 16], now: u64) -> Op
         || journal.replan_pending
         || journal.writer_retry.is_some_and(|retry| retry.force_fold);
     Some(force_fold && !session_trim_pending(store, id).unwrap_or(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The clock is right again before the first of these waits ends. None of
+    /// them may last the day that it was ahead by.
+    #[test]
+    fn a_wait_that_began_while_the_clock_was_a_day_ahead_ends_on_time() {
+        let state = EngramState::default();
+        let mut scheduler = SessionWriterScheduler::default();
+        let [moved, held_elsewhere, failed] = [[1; 16], [2; 16], [3; 16]];
+        // The process runs already when somebody changes the clock.
+        session_wait_now_ms();
+
+        WALL_CLOCK_AHEAD_MS.set(24 * 60 * 60 * 1_000);
+        scheduler.pause_bind(moved, true);
+        scheduler.pause_foreign_bind(held_elsewhere);
+        // A check that ends without a result is tried again later.
+        let check = state.session_background.verification.reserve(failed, 1);
+        drop(check.unwrap());
+        state.apply_finished_verifications(&mut scheduler, &mut Default::default());
+        WALL_CLOCK_AHEAD_MS.set(0);
+
+        let left = |deadline: u64| deadline.saturating_sub(session_wait_now_ms());
+        assert!(left(scheduler.retry_after[&moved]) <= 1_000);
+        for deadline in [
+            scheduler.foreign_binds[&held_elsewhere].0,
+            scheduler.retry_after[&failed],
+        ] {
+            assert!((15_000..=30_000).contains(&left(deadline)));
+        }
+        let wake = scheduler.next_retry_at().unwrap();
+        assert!(wake <= tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+    }
+
+    /// The clock that shows the time goes on while the computer sleeps, and the
+    /// other one doesn't.
+    #[test]
+    fn a_wait_also_ends_while_the_computer_sleeps() {
+        let mut scheduler = SessionWriterScheduler::default();
+        let held_elsewhere = [1; 16];
+        scheduler.pause_foreign_bind(held_elsewhere);
+        let deadline = scheduler.foreign_binds[&held_elsewhere].0;
+        assert!(deadline > session_wait_now_ms());
+        WALL_CLOCK_AHEAD_MS.set(60 * 60 * 1_000);
+        let after_waking = session_wait_now_ms();
+        WALL_CLOCK_AHEAD_MS.set(0);
+        assert!(after_waking >= deadline);
+    }
+
+    #[test]
+    fn the_clock_of_the_waits_follows_the_clock_that_says_more() {
+        let secs = std::time::Duration::from_secs;
+        let started = std::time::Instant::now();
+        let mut clock = WaitClock {
+            now: secs(1_000),
+            wall: secs(1_000),
+            monotonic: started,
+        };
+        for (wall, awake, now, what) in [
+            (1_010, 10, 1_010, "both go on"),
+            (4_610, 20, 4_610, "an hour of sleep"),
+            (610, 30, 4_620, "the clock is put back"),
+            (640, 60, 4_650, "and goes on from there"),
+        ] {
+            assert_eq!(
+                clock.read(secs(wall), started + secs(awake)),
+                secs(now),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pause_after_a_failed_look_at_a_wipe_counts_from_the_end_of_the_look() {
+        let _kdf = crate::test_support::kdf();
+        let (path, state) = crate::test_support::ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        const SLOW: std::time::Duration = std::time::Duration::from_millis(1_500);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            crate::test_support::mock_read_request(&mut stream);
+            std::thread::sleep(SLOW);
+            // No token in it, so the look fails.
+            crate::test_support::mock_respond(&mut stream, "application/json", b"{}");
+        });
+        let target = cloud::CloudTarget::new(url, String::new(), None);
+        let store = state.store.as_ref().unwrap();
+        let ks = state.enrollment().unwrap();
+        let mut scheduler = SessionWriterScheduler::default();
+        let began = session_wait_now_ms();
+        assert!(!state.adopt_pending_wipe(&target, &mut scheduler, store, ks));
+        server.join().unwrap();
+        let again = scheduler.wipe_recheck_at.expect("the look failed");
+        let pause = SLOW + crate::backup_wipe::WIPE_RECHECK;
+        assert!(again >= began + pause.as_millis() as u64);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// The first one holds back every conversation for up to an hour. The other one
+    /// holds back the cleanup after a move.
+    #[test]
+    fn the_waits_for_a_wipe_and_for_moved_conversations_also_end_during_sleep() {
+        let _kdf = crate::test_support::kdf();
+        let (path, state) = crate::test_support::ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        // No token in any of the answers, so every look fails.
+        let (url, requests) = crate::test_support::health_double(vec![(200, "{}".into()); 8]);
+        let target = cloud::CloudTarget::new(url, String::new(), None);
+        let store = state.store.as_ref().unwrap();
+        let mut scheduler = SessionWriterScheduler::default();
+        let mut look = || {
+            let ks = state.enrollment().unwrap();
+            assert!(!state.adopt_pending_wipe(&target, &mut scheduler, store, ks));
+            assert!(scheduler.pending_binding_repairs(store).is_none());
+            (
+                requests.load(std::sync::atomic::Ordering::SeqCst),
+                scheduler.binding_repair_rescan_at.expect("nothing moved"),
+            )
+        };
+        let (asked, rescan_at) = look();
+        assert!(asked > 0);
+        assert_eq!(look(), (asked, rescan_at), "both waits have begun");
+        WALL_CLOCK_AHEAD_MS.set(60 * 60 * 1_000);
+        let after_waking = look();
+        WALL_CLOCK_AHEAD_MS.set(0);
+        assert!(after_waking.0 > asked);
+        assert!(after_waking.1 > rescan_at);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

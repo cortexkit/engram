@@ -137,7 +137,7 @@ pub(super) fn verified_roster(rows: &impl rows_sql::AccountRows) -> rows_sql::R<
 }
 
 fn require_enrolled(rows: &impl rows_sql::AccountRows, device: &[u8; 16]) -> rows_sql::R<()> {
-    if rows.roster()?.devices.contains(device) {
+    if rows.device_enrolled(device)? {
         Ok(())
     } else {
         Err(rows_sql::RowsError::Conflict("device_not_enrolled".into()))
@@ -171,16 +171,6 @@ mod roster_routes;
 mod sync_routes;
 #[path = "wrapper_row_routes.rs"]
 mod wrapper_row_routes;
-
-async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
-    rows: &rows_sql::SqlRows<B>,
-    account_do: &EngramAccountDo,
-    effects: Vec<rows_sql::Effect>,
-) -> std::result::Result<(), rows_sql::RowsError> {
-    account_do
-        .in_ownership_transaction(rows, move |write_rows| write_rows.apply(&effects))
-        .await
-}
 
 /// Record the nonce a sealed sync consumed, admitted while a backup wipe runs.
 /// A device must be able to learn its head during a wipe that outlives its token.
@@ -304,11 +294,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         return Some(response);
     }
     match crate::v3::request_route(req).await {
-        Ok(crate::v3::RouteProbe::Matched(route)) => {
-            return Some(dispatch_v3(route, req, rows, account_do).await)
+        Ok((crate::v3::RouteProbe::Matched(route), body)) => {
+            return Some(dispatch_v3(route, body, req, rows, account_do).await)
         }
-        Ok(crate::v3::RouteProbe::NotV3) => {}
-        Ok(crate::v3::RouteProbe::InvalidRequest) => {
+        Ok((crate::v3::RouteProbe::NotV3, _)) => {}
+        Ok((crate::v3::RouteProbe::InvalidRequest, _)) => {
             return Some(crate::typed_error(400, "invalid_request"))
         }
         Err(error) => return Some(Err(error)),
@@ -574,6 +564,7 @@ mod state_head_tests {
 
 async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
     route: crate::v3::routes::Route,
+    session_body: Option<serde_json::Value>,
     req: &mut Request,
     rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
@@ -606,14 +597,18 @@ async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
         | Route::ContainerRelease
         | Route::ContainerRemove
         | Route::ContainerTake
-        | Route::ContainerRead => v3::leases::handle(route, req, rows, account_do).await,
+        | Route::ContainerRead => {
+            v3::leases::handle(route, session_body, req, rows, account_do).await
+        }
         Route::SessionClaimBatch
         | Route::SessionCas
         | Route::IndexDeclare
         | Route::IndexChunk
         | Route::IndexFinalize
         | Route::CutHandoff
-        | Route::CutTakeover => v3::sessions::handle(route, req, rows, account_do).await,
+        | Route::CutTakeover => {
+            v3::sessions::handle(route, session_body, req, rows, account_do).await
+        }
         Route::ReleaseEntryFloors
         | Route::RetentionPolicySet
         | Route::DeleteGenerations

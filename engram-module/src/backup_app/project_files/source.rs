@@ -4,18 +4,22 @@ use crate::cloud::{CloudError, CloudRestorePin, CloudTarget};
 use crate::enrollment::device_name;
 use crate::generation_deletions::ReadChain;
 use crate::keystore::Keystore;
+use crate::restore_runtime::repeated_reads::{object_requests, RepeatedReads};
 use crate::restore_runtime::{manifest_entries_refusal, StagingSource, CLOUD_OBJECT_READS};
 use crate::{hex16, hex_bytes, hex_to_32, pieced_keys_from_keystore, store_error, EngramState};
 use engram_core::commit::{self, Entry, PieceLoadOptions, Selection};
 use engram_store::project_files::ProjectFileSource;
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+/// The computers on the account's signed list, each with the machine id it
+/// published, if any.
+pub(super) type Listed = BTreeMap<[u8; 16], Option<String>>;
 
 pub(super) struct Incoming {
     pub(super) record: ProjectFileSource,
     pub(super) entries: Vec<Entry>,
     pub(super) source: StagingSource,
-    /// The computers on the account's signed list.
-    pub(super) listed: std::collections::BTreeSet<[u8; 16]>,
+    pub(super) listed: Listed,
 }
 
 fn not_backed_up() -> Error {
@@ -166,6 +170,7 @@ pub(super) fn load(
             keystore: Arc::clone(&ks),
             missing_cloud_objects: Default::default(),
             job_reads: None,
+            repeated: None,
         };
         let (root, _) = source.read_manifest_root(
             row.manifest_id,
@@ -206,11 +211,26 @@ pub(super) fn load(
             },
         )
         .map_err(manifest_entries_refusal)?;
-        let metadata = cloud
+        if bring {
+            source.repeated = RepeatedReads::of(object_requests(
+                loaded.entries.iter().flat_map(|entry| &entry.items),
+            ));
+        }
+        let mut metadata = cloud
             .get_roster(&ks.account_id)
-            .ok()
-            .and_then(|reply| device_name::roster_metadata(&ks, &reply).remove(&computer));
-        let (machine, name) = metadata.map_or((None, None), |row| (row.machine, Some(row.name)));
+            .map(|reply| device_name::roster_metadata(&ks, &reply))
+            .unwrap_or_default();
+        let listed = chain
+            .listed_computers()?
+            .into_iter()
+            .map(|id| {
+                let machine = metadata.get(&id).and_then(|row| row.machine.clone());
+                (id, machine)
+            })
+            .collect();
+        let (machine, name) = metadata
+            .remove(&computer)
+            .map_or((None, None), |row| (row.machine, Some(row.name)));
         return Ok(Incoming {
             record: ProjectFileSource {
                 target_root: target.to_string_lossy().into_owned(),
@@ -225,7 +245,7 @@ pub(super) fn load(
             },
             entries: loaded.entries,
             source,
-            listed: chain.listed_computers()?,
+            listed,
         });
     }
     Err(not_backed_up())

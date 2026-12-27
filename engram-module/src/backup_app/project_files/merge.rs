@@ -1,7 +1,9 @@
 use super::{
+    source::Listed,
     target::{self, Local, Root, Temp},
     Error,
 };
+use crate::database_logs::{database_of, logs_of};
 use engram_core::{
     commit::{Entry, Item, ItemKind},
     native_paths::windows_component_ok,
@@ -88,6 +90,34 @@ impl Page {
         })?;
         Ok(Some(Self { list, after, limit }))
     }
+
+    /// Whether this page depends on the local file at `path`. Finding out means
+    /// reading the whole file, and a project can hold gigabytes.
+    fn needs_local(
+        &self,
+        path: &str,
+        incoming: [u8; 32],
+        baseline: Option<&FileBaseline>,
+        computer: [u8; 16],
+    ) -> bool {
+        // Which name a conflict copy gets depends on the copies before it, so
+        // that list starts from the first file on every page.
+        if self.list != "conflicts" && self.after.as_deref().is_some_and(|after| path <= after) {
+            return false;
+        }
+        let last = baseline.and_then(|baseline| baseline.digest);
+        // What `decide` can still answer, whatever the local file holds.
+        match self.list {
+            "newFiles" => last.is_none(),
+            "updated" => {
+                last.is_some_and(|last| last != incoming)
+                    && baseline.is_some_and(|baseline| baseline.computer == Some(computer))
+            }
+            "keptLocal" => last == Some(incoming),
+            "conflicts" => last != Some(incoming),
+            _ => false,
+        }
+    }
 }
 
 impl Report {
@@ -119,6 +149,15 @@ impl Report {
             bucket.items.push(item);
             bucket.bytes += bytes;
         }
+    }
+
+    /// Whether the requested page has all its items and knows that more follow.
+    fn page_is_done(&self) -> bool {
+        self.page.as_ref().is_some_and(|page| {
+            self.buckets
+                .get(page.list)
+                .is_some_and(|bucket| bucket.more)
+        })
     }
 
     pub(super) fn outcome(&self, at: u64) -> Value {
@@ -162,6 +201,94 @@ enum Decision {
     Conflict,
 }
 
+impl Decision {
+    /// Whether the incoming content is at its own place after the bring.
+    fn leaves_the_incoming(&self) -> bool {
+        matches!(self, Self::Unchanged | Self::New | Self::Update)
+    }
+
+    /// The list that names a file which was put in its place.
+    fn list(&self) -> &'static str {
+        if *self == Self::New {
+            "newFiles"
+        } else {
+            "updated"
+        }
+    }
+}
+
+/// The files that this bring puts here, and what earlier ones left.
+struct Incoming<'a> {
+    files: &'a BTreeMap<String, Item>,
+    baselines: &'a BTreeMap<String, FileBaseline>,
+    computer: [u8; 16],
+}
+
+impl Incoming<'_> {
+    /// What `decide` says about the file at `path` by itself. `None` if this
+    /// bring has no such file.
+    fn alone(&self, dir: Option<&target::Directory>, path: &str) -> io::Result<Option<Decision>> {
+        let Some(item) = self.files.get(path).filter(|item| can_arrive(path, item)) else {
+            return Ok(None);
+        };
+        let baseline = self.baselines.get(path);
+        Ok(Some(decide(
+            item.digest,
+            target::read(dir, target::split(path).1)?,
+            baseline.and_then(|baseline| baseline.digest),
+            baseline.is_some_and(|baseline| baseline.computer == Some(self.computer)),
+        )))
+    }
+
+    /// Whether `file` has only incoming logs beside it after the bring.
+    fn brings_all_logs(&self, dir: Option<&target::Directory>, file: &str) -> io::Result<bool> {
+        for log in logs_of(file) {
+            let brought = match self.alone(dir, &log)? {
+                Some(decision) => decision.leaves_the_incoming(),
+                None => !target::exists(dir, target::split(&log).1)?,
+            };
+            if !brought {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The logs beside `file` that have to be put in their place together with it.
+    fn logs_to_install(
+        &self,
+        dir: Option<&target::Directory>,
+        file: &str,
+    ) -> io::Result<Vec<(String, Decision)>> {
+        let mut logs = Vec::new();
+        for log in logs_of(file) {
+            if let Some(decision @ (Decision::New | Decision::Update)) = self.alone(dir, &log)? {
+                logs.push((log, decision));
+            }
+        }
+        Ok(logs)
+    }
+
+    /// Whether the file at `path` can be put in its place without mixing the
+    /// database of one computer with the log of another. SQLite replays the log
+    /// it finds beside a database, and the backup doesn't say which files are
+    /// databases, so only the names count.
+    fn fits_its_neighbours(&self, dir: Option<&target::Directory>, path: &str) -> io::Result<bool> {
+        if !self.brings_all_logs(dir, path)? {
+            return Ok(false);
+        }
+        let Some(database) = database_of(path) else {
+            return Ok(true);
+        };
+        Ok(match self.alone(dir, database)? {
+            Some(decision) => {
+                decision.leaves_the_incoming() && self.brings_all_logs(dir, database)?
+            }
+            None => !target::exists(dir, target::split(database).1)?,
+        })
+    }
+}
+
 /// `last` is what the last bring left here. Only the computer it came from
 /// may replace it: from any other one, an unedited local file can be newer than
 /// the incoming one.
@@ -189,14 +316,26 @@ fn invalid_entry(message: impl std::fmt::Display) -> Error {
     )
 }
 
+/// The rule for paths in every backup, whichever system made it.
 fn safe(path: &str) -> bool {
-    restore::validate_restore_path(path)
-        && !path.contains('\0')
-        && (!cfg!(windows) || path.split('/').all(windows_component_ok))
+    restore::validate_restore_path(path) && !path.contains('\0')
 }
 
-fn project_items(entries: Vec<Entry>) -> Result<BTreeMap<String, Item>, Error> {
+/// Whether this system can hold a file with this path. macOS and Linux back up
+/// names that Windows reserves or changes, such as `aux.c` or `notes: plan.md`.
+fn fits_here(path: &str) -> bool {
+    !cfg!(windows) || path.split('/').all(windows_component_ok)
+}
+
+/// Whether a bring can write this file at all. It leaves out links and names
+/// that this system can't hold.
+fn can_arrive(path: &str, item: &Item) -> bool {
+    item.kind == ItemKind::File && fits_here(path)
+}
+
+fn project_items(entries: Vec<Entry>) -> Result<(BTreeMap<String, Item>, bool), Error> {
     let mut files = BTreeMap::new();
+    let mut has_implicit_list = false;
     for entry in entries {
         let (_, encoded) = entry
             .entry_id
@@ -213,6 +352,10 @@ fn project_items(entries: Vec<Entry>) -> Result<BTreeMap<String, Item>, Error> {
         // entry-id marker, never a component of a restore destination.
         let whole_tree = kind == "tree" && matches!(prefix.as_str(), "" | ".");
         if (!whole_tree && !safe(&prefix)) || !matches!(kind, "tree" | "file") {
+            return Err(invalid_entry(entry.entry_id));
+        }
+        let implicit_list = crate::repos::is_implicit_list(kind, &prefix);
+        if implicit_list && crate::decode_repo_entry_id(&entry.entry_id).is_none() {
             return Err(invalid_entry(entry.entry_id));
         }
         for item in entry.items {
@@ -232,6 +375,7 @@ fn project_items(entries: Vec<Entry>) -> Result<BTreeMap<String, Item>, Error> {
             } else {
                 format!("{prefix}/{}", item.path)
             };
+            has_implicit_list |= implicit_list;
             match files.entry(path) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     slot.insert(item);
@@ -251,7 +395,7 @@ fn project_items(entries: Vec<Entry>) -> Result<BTreeMap<String, Item>, Error> {
     }
     restore::validate_restore_item_paths("repo", files.keys().map(String::as_str))
         .map_err(|error| invalid_entry(format!("{error:?}")))?;
-    Ok(files)
+    Ok((files, has_implicit_list))
 }
 
 fn source_label(record: &ProjectFileSource) -> String {
@@ -336,13 +480,23 @@ fn verified_copy(
 
 struct Conflict<'a> {
     reserved: &'a BTreeSet<String>,
+    brought: &'a Incoming<'a>,
+    path: &'a str,
     baseline: &'a FileBaseline,
+    /// The computer the incoming file comes from, and the file's digest.
+    computer: [u8; 16],
+    incoming: [u8; 32],
     label: &'a str,
     parent: &'a Path,
     name: &'a str,
+    implicit_list: bool,
 }
 
 impl Conflict<'_> {
+    fn list_refused(&self, root: &Root) -> bool {
+        self.implicit_list && crate::repos::in_checkout(root.path())
+    }
+
     fn candidates(&self) -> impl Iterator<Item = (String, String)> + '_ {
         (1..)
             .map(|index| {
@@ -354,25 +508,73 @@ impl Conflict<'_> {
                 };
                 (name, path)
             })
-            .filter(|(_, path)| !self.reserved.contains(&path_key(path)))
+            .filter(|(_, path)| {
+                // The names of a database and its logs belong together.
+                std::iter::once(path.as_str())
+                    .chain(logs_of(path).iter().map(String::as_str))
+                    .chain(database_of(path))
+                    .all(|path| !self.reserved.contains(&path_key(path)))
+            })
     }
 
+    /// Whether the copy can go to `name`, where `current` is now. A person can
+    /// have opened an earlier copy of a database, so its log is looked for, too.
+    fn has_room(
+        &self,
+        dir: Option<&target::Directory>,
+        (name, path): (&str, &str),
+        current: Local,
+    ) -> io::Result<bool> {
+        if !self.acceptable(path, current) {
+            return Ok(false);
+        }
+        if current == Local::File(self.incoming) {
+            // Nothing is replaced.
+            return Ok(true);
+        }
+        let logs = logs_of(name);
+        for name in logs.iter().map(String::as_str).chain(database_of(name)) {
+            if target::exists(dir, name)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// An earlier copy is replaced only by the computer it came from. Two
+    /// computers can have the same name, and one's version must not take the
+    /// place of the other's.
     fn acceptable(&self, path: &str, current: Local) -> bool {
         // An identical but unrecorded file may belong to the user. If a
         // crash finished the rename but not the record, leave that copy
         // alone too; a retry will create another copy with the next suffix.
         current == Local::Missing
-            || self
-                .baseline
-                .copies
-                .get(path)
-                .is_some_and(|digest| current == Local::File(*digest))
+            || self.baseline.copies.get(path).is_some_and(|digest| {
+                current == Local::File(*digest)
+                    && (*digest == self.incoming
+                        || self.baseline.copy_computers.get(path) == Some(&self.computer))
+            })
+    }
+}
+
+/// Note that `computer` left the conflict copy at `path`. A copy that also
+/// stands for the version of another computer, or of an unknown one, gets no
+/// computer: neither of them may replace it later.
+fn record_copy(baseline: &mut FileBaseline, path: &str, digest: [u8; 32], computer: [u8; 16]) {
+    let shared = baseline.copies.get(path) == Some(&digest)
+        && baseline.copy_computers.get(path) != Some(&computer);
+    baseline.copies.insert(path.to_owned(), digest);
+    if shared {
+        baseline.copy_computers.remove(path);
+    } else {
+        baseline.copy_computers.insert(path.to_owned(), computer);
     }
 }
 
 #[cfg(test)]
 thread_local! {
     static AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECORDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BEFORE_INSTALL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -384,33 +586,90 @@ fn after_rename() -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether the file came from this source under an id it had before. A removed
-/// or emptied computer gets back into the backup with a new one. A copied
-/// computer shares its machine id with the original, so the old id must be off
-/// the account's list: two listed computers are never one.
-fn from_an_earlier_id(
-    baseline: &FileBaseline,
+/// The ids that this source had before, among the ones that brought files into
+/// this folder. A removed or emptied computer gets back into the backup with a
+/// new id and is still the same machine.
+///
+/// A copied computer shares its machine id with the original. Two listed
+/// computers are never one, so a listed id is never an earlier one. If another
+/// listed computer has this machine id, too, nothing tells which of the two had
+/// the old id, and neither of them is taken for it. That stays so when one of the
+/// two leaves the list; see [`shared_machines`].
+fn earlier_ids(
     record: &ProjectFileSource,
-    listed: &BTreeSet<[u8; 16]>,
-) -> bool {
-    baseline.machine.is_some()
-        && baseline.machine == record.machine
-        && baseline.computer.is_some_and(|id| !listed.contains(&id))
+    listed: &Listed,
+    machines: &BTreeMap<[u8; 16], String>,
+) -> BTreeSet<[u8; 16]> {
+    let Some(machine) = &record.machine else {
+        return BTreeSet::new();
+    };
+    let is_shared = listed
+        .iter()
+        .any(|(id, other)| *id != record.computer && other.as_ref() == Some(machine));
+    if is_shared {
+        return BTreeSet::new();
+    }
+    machines
+        .iter()
+        .filter(|(id, other)| {
+            **id != record.computer && *other == machine && !listed.contains_key(*id)
+        })
+        .map(|(id, _)| *id)
+        .collect()
 }
 
-/// `listed` holds the computers on the account's signed list.
+/// The machine ids that two listed computers have.
+fn shared_machines(listed: &Listed) -> BTreeSet<&str> {
+    let mut seen = BTreeSet::new();
+    listed
+        .values()
+        .flatten()
+        .map(String::as_str)
+        .filter(|machine| !seen.insert(*machine))
+        .collect()
+}
+
+/// Whether the store already describes the file as `now` does. `stored` is what
+/// it holds, and `machine` the machine id it has for the source. A bring that
+/// finds thousands of unchanged files must not write a transaction for each. The
+/// generation and the time of the bring don't count: nothing reads them per file,
+/// and the record of the whole bring has them.
+fn already_recorded(
+    stored: Option<&FileBaseline>,
+    now: &FileBaseline,
+    record: &ProjectFileSource,
+    machine: Option<&String>,
+) -> bool {
+    stored == Some(now)
+        && (record.machine.is_none() || machine == record.machine.as_ref())
+        && (now.computer != Some(record.computer) || now.source_path.as_ref() == Some(&record.path))
+}
+
+fn record_file(
+    store: &EngramStore,
+    record: &ProjectFileSource,
+    path: &str,
+    baseline: &FileBaseline,
+) -> Result<(), Error> {
+    #[cfg(test)]
+    RECORDED.set(RECORDED.get() + 1);
+    store
+        .record_project_file(record, path, baseline)
+        .map_err(crate::store_error)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     root: &Root,
     store: &EngramStore,
     record: &ProjectFileSource,
-    listed: &BTreeSet<[u8; 16]>,
+    listed: &Listed,
     entries: Vec<Entry>,
     source: &impl MergeSource,
     bring: bool,
     report: &mut Report,
 ) -> Result<(), Error> {
-    let files = project_items(entries)?;
+    let (files, has_implicit_list) = project_items(entries)?;
     let mut reserved = BTreeSet::new();
     for path in files.keys() {
         reserved.insert(path_key(path));
@@ -419,19 +678,65 @@ pub(super) fn run(
     let mut baselines = store
         .project_file_baselines(&record.target_root)
         .map_err(crate::store_error)?;
-    for baseline in baselines.values_mut() {
-        if from_an_earlier_id(baseline, record, listed) {
-            baseline.computer = Some(record.computer);
+    let shared = shared_machines(listed);
+    if bring && !shared.is_empty() {
+        store
+            .note_shared_project_machines(record, &shared)
+            .map_err(crate::store_error)?;
+    }
+    let machines = store
+        .project_file_machines(&record.target_root)
+        .map_err(crate::store_error)?;
+    let was_shared = match &record.machine {
+        Some(machine) => store
+            .project_machine_was_shared(machine)
+            .map_err(crate::store_error)?,
+        None => false,
+    };
+    let earlier_ids = if was_shared {
+        BTreeSet::new()
+    } else {
+        earlier_ids(record, listed, &machines)
+    };
+    // The store still has these files under an earlier id. The conflict copies
+    // move, too: the computer may go on replacing the ones it left itself, also
+    // beside a file that another computer brought.
+    let mut moved = BTreeSet::new();
+    for (path, baseline) in &mut baselines {
+        let ids = baseline
+            .computer
+            .iter_mut()
+            .chain(baseline.copy_computers.values_mut());
+        for id in ids {
+            if earlier_ids.contains(id) {
+                *id = record.computer;
+                moved.insert(path.clone());
+            }
         }
     }
     let label = source_label(record);
     let mut reader = FileItemReader::default();
+    // The logs that are already in place, because their database came before them.
+    let mut installed_logs = BTreeMap::new();
     for (path, item) in &files {
+        if report.page_is_done() {
+            break;
+        }
         if bring {
             source.check_pin(record.generation)?;
         }
-        if item.kind != ItemKind::File {
+        let implicit_list = has_implicit_list && path == ".engram";
+        if !can_arrive(path, item) || (implicit_list && crate::repos::in_checkout(root.path())) {
             report.push("skipped", path, None);
+            continue;
+        }
+        if let Some(list) = installed_logs.remove(path) {
+            report.push(list, path, None);
+            continue;
+        }
+        if report.page.as_ref().is_some_and(|page| {
+            !page.needs_local(path, item.digest, baselines.get(path), record.computer)
+        }) {
             continue;
         }
         // Whatever stops here, the person needs to know at which file.
@@ -444,21 +749,44 @@ pub(super) fn run(
         let current = target::read(dir.as_ref(), name)
             .map_err(io_error)
             .map_err(at_file)?;
-        let baseline = baselines.entry(path.clone()).or_default();
+        let mut baseline = baselines.remove(path).unwrap_or_default();
+        let stored = (bring && !moved.contains(path)).then(|| baseline.clone());
         let decision = decide(
             item.digest,
             current,
             baseline.digest,
             baseline.computer == Some(record.computer),
         );
+        let brought = Incoming {
+            files: &files,
+            baselines: &baselines,
+            computer: record.computer,
+        };
+        let decision = match decision {
+            Decision::New | Decision::Update
+                if !brought
+                    .fits_its_neighbours(dir.as_ref(), path)
+                    .map_err(io_error)
+                    .map_err(at_file)? =>
+            {
+                Decision::Conflict
+            }
+            decision => decision,
+        };
         let conflict = Conflict {
             reserved: &reserved,
-            baseline,
+            brought: &brought,
+            path,
+            baseline: &baseline,
+            computer: record.computer,
+            incoming: item.digest,
             label: &label,
             parent,
             name,
+            implicit_list,
         };
 
+        let mut logs = Vec::new();
         let (list, copy) = match decision {
             Decision::Unchanged => ("unchanged", None),
             Decision::Keep => ("keptLocal", None),
@@ -467,10 +795,15 @@ pub(super) fn run(
             Decision::Conflict if !bring => {
                 let copy = conflict
                     .candidates()
-                    .find_map(|(name, copy)| match target::read(dir.as_ref(), &name) {
-                        Ok(current) if conflict.acceptable(&copy, current) => Some(Ok(copy)),
-                        Ok(_) => None,
-                        Err(error) => Some(Err(io_error(error))),
+                    .find_map(|(name, copy)| {
+                        let room = target::read(dir.as_ref(), &name).and_then(|current| {
+                            conflict.has_room(dir.as_ref(), (&name, &copy), current)
+                        });
+                        match room {
+                            Ok(true) => Some(Ok(copy)),
+                            Ok(false) => None,
+                            Err(error) => Some(Err(io_error(error))),
+                        }
                     })
                     .expect("there are always more suffixes")
                     .map_err(at_file)?;
@@ -494,6 +827,7 @@ pub(super) fn run(
                     item,
                     &mut reader,
                     source,
+                    &mut logs,
                 )
                 .map_err(at_file)?
             }
@@ -501,16 +835,25 @@ pub(super) fn run(
         if let Some(copy) = &copy {
             reserved.insert(path_key(copy));
         }
-        if bring && list != "keptLocal" {
+        if bring && !matches!(list, "keptLocal" | "skipped") {
             if let Some(copy) = &copy {
-                baseline.copies.insert(copy.clone(), item.digest);
+                record_copy(&mut baseline, copy, item.digest, record.computer);
             } else {
                 baseline.digest = Some(item.digest);
                 baseline.computer = Some(record.computer);
             }
-            store
-                .record_project_file(record, path, baseline)
-                .map_err(crate::store_error)?;
+            let machine = machines.get(&record.computer);
+            if !already_recorded(stored.as_ref(), &baseline, record, machine) {
+                record_file(store, record, path, &baseline)?;
+            }
+        }
+        baselines.insert(path.clone(), baseline);
+        for (log, decision) in logs {
+            let baseline = baselines.entry(log.clone()).or_default();
+            baseline.digest = Some(files[&log].digest);
+            baseline.computer = Some(record.computer);
+            record_file(store, record, &log, baseline)?;
+            installed_logs.insert(log, decision.list());
         }
         report.push(list, path, copy.as_deref());
     }
@@ -528,6 +871,8 @@ pub(super) fn run(
     Ok(())
 }
 
+/// Put the incoming file in its place, or beside the local one. The logs that were
+/// put in place with it are added to `installed_logs`.
 #[allow(clippy::too_many_arguments)]
 fn install(
     root: &Root,
@@ -538,10 +883,24 @@ fn install(
     item: &Item,
     reader: &mut FileItemReader,
     source: &dyn ChunkSource,
+    installed_logs: &mut Vec<(String, Decision)>,
 ) -> Result<(&'static str, Option<String>), Error> {
     let mut temp = if decision != Decision::Conflict {
         let (temp, file) = Temp::create(dir).map_err(io_error)?;
         verified_copy(reader, source, item, file, dir, conflict.name)?;
+        // A new database must not wait beside its old log for a download, which can
+        // take long or fail. So its logs are here before any of them is replaced.
+        let brought = conflict.brought;
+        let logs = brought
+            .logs_to_install(Some(dir), conflict.path)
+            .map_err(io_error)?;
+        let mut log_temps = Vec::new();
+        for (log, _) in &logs {
+            let name = target::split(log).1;
+            let (temp, file) = Temp::create(dir).map_err(io_error)?;
+            verified_copy(reader, source, &brought.files[log], file, dir, name)?;
+            log_temps.push((name, temp));
+        }
         #[cfg(test)]
         BEFORE_INSTALL.with(|slot| {
             if let Some(hook) = slot.borrow_mut().take() {
@@ -554,25 +913,42 @@ fn install(
         {
             return Err(unsafe_path(io::Error::other("parent was replaced")));
         }
-        if dir.read(conflict.name).map_err(io_error)? == current {
+        // The file can have been edited or opened during the download.
+        if dir.read(conflict.name).map_err(io_error)? == current
+            && brought
+                .fits_its_neighbours(Some(dir), conflict.path)
+                .map_err(io_error)?
+            && brought
+                .logs_to_install(Some(dir), conflict.path)
+                .map_err(io_error)?
+                == logs
+        {
+            if conflict.list_refused(root) {
+                return Ok(("skipped", None));
+            }
             temp.install(conflict.name).map_err(io_error)?;
+            for (name, temp) in log_temps {
+                temp.install(name).map_err(io_error)?;
+            }
             after_rename()?;
-            return Ok((
-                if decision == Decision::New {
-                    "newFiles"
-                } else {
-                    "updated"
-                },
-                None,
-            ));
+            *installed_logs = logs;
+            return Ok((decision.list(), None));
         }
         Some(temp)
     } else {
         None
     };
     for (name, copy) in conflict.candidates() {
+        if conflict.list_refused(root) {
+            return Ok(("skipped", None));
+        }
         let preimage = dir.read(&name).map_err(io_error)?;
-        if !conflict.acceptable(&copy, preimage) {
+        let has_room = || {
+            conflict
+                .has_room(Some(dir), (&name, &copy), preimage)
+                .map_err(io_error)
+        };
+        if !has_room()? {
             continue;
         }
         if preimage == Local::File(item.digest) {
@@ -590,8 +966,11 @@ fn install(
         {
             return Err(unsafe_path(io::Error::other("parent was replaced")));
         }
-        if dir.read(&name).map_err(io_error)? != preimage {
+        if dir.read(&name).map_err(io_error)? != preimage || !has_room()? {
             continue;
+        }
+        if conflict.list_refused(root) {
+            return Ok(("skipped", None));
         }
         temp.expect("prepared conflict file")
             .install(&name)
@@ -620,6 +999,8 @@ mod tests {
         /// The machine id it published, and the ids on the account's list.
         machine: std::cell::Cell<Option<&'static str>>,
         listed: std::cell::RefCell<BTreeSet<[u8; 16]>>,
+        /// The machine ids of other computers on that list.
+        others: std::cell::RefCell<BTreeMap<[u8; 16], &'static str>>,
     }
 
     impl Fixture {
@@ -634,6 +1015,21 @@ mod tests {
                 from: std::cell::Cell::new((3, "Other PC")),
                 machine: Default::default(),
                 listed: Default::default(),
+                others: Default::default(),
+            }
+        }
+
+        fn record(&self) -> ProjectFileSource {
+            ProjectFileSource {
+                target_root: self.target.to_string_lossy().into(),
+                project_id: "project".into(),
+                computer: [self.from.get().0; 16],
+                machine: self.machine.get().map(Into::into),
+                name: Some(self.from.get().1.into()),
+                path: "/other".into(),
+                generation: 1,
+                brought_at_ms: 100,
+                outcome: Value::Null,
             }
         }
 
@@ -643,6 +1039,17 @@ mod tests {
             bring: bool,
             fail: Option<&str>,
             params: Value,
+        ) -> Result<Value, Error> {
+            self.merge_with_list(files, bring, fail, params, false)
+        }
+
+        fn merge_with_list(
+            &self,
+            files: &[(&str, &str)],
+            bring: bool,
+            fail: Option<&str>,
+            params: Value,
+            implicit_list: bool,
         ) -> Result<Value, Error> {
             let mut chunks = Chunks {
                 objects: BTreeMap::new(),
@@ -675,30 +1082,40 @@ mod tests {
                         symlink_target: String::new(),
                     }
                 })
-                .collect();
-            let entry = Entry {
+                .collect::<Vec<_>>();
+            let (lists, items) = items
+                .into_iter()
+                .partition(|item| implicit_list && item.path == ".engram");
+            let mut entries = vec![Entry {
                 items,
                 ..crate::test_support::restore_test_entry("repo/2f6f74686572/tree/2e", [0; 16])
-            };
-            let record = ProjectFileSource {
-                target_root: self.target.to_string_lossy().into(),
-                project_id: "project".into(),
-                computer: [self.from.get().0; 16],
-                machine: self.machine.get().map(Into::into),
-                name: Some(self.from.get().1.into()),
-                path: "/other".into(),
-                generation: 1,
-                brought_at_ms: 100,
-                outcome: Value::Null,
-            };
+            }];
+            if implicit_list {
+                let id = crate::repos::file_entry_id(&self.home.join("source"), ".engram");
+                entries.push(Entry {
+                    items: lists,
+                    ..crate::test_support::restore_test_entry(&id, [0; 16])
+                });
+            }
+            let record = self.record();
             let root = Root::open(&self.target).unwrap();
             let mut report = Report::with_page(Page::parse(&params).unwrap());
+            let others = self.others.borrow();
+            let listed = self.listed.borrow();
+            let listed: Listed = listed
+                .iter()
+                .map(|id| {
+                    let own = self.machine.get().filter(|_| *id == record.computer);
+                    let machine = others.get(id).copied().or(own);
+                    (*id, machine.map(String::from))
+                })
+                .collect();
             run(
                 &root,
                 &self.store,
                 &record,
-                &self.listed.borrow(),
-                vec![entry],
+                &listed,
+                entries,
                 &chunks,
                 bring,
                 &mut report,
@@ -722,6 +1139,76 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.home);
         }
+    }
+
+    #[test]
+    fn implicit_project_list_preserves_local_edits_and_is_skipped_in_git() {
+        let project = Fixture::new();
+        let merge = |bring| {
+            project
+                .merge_with_list(
+                    &[(".engram", "note\n"), ("sub/.engram", "nested")],
+                    bring,
+                    None,
+                    json!({}),
+                    true,
+                )
+                .unwrap()
+        };
+        project.put(".engram", "my-note\n");
+        let preview = merge(false);
+        assert_eq!(preview["conflicts"][0]["path"], ".engram");
+        let brought = merge(true);
+        assert_eq!(brought["conflicts"], preview["conflicts"]);
+        assert_eq!(project.get(".engram"), "my-note\n");
+        assert_eq!(
+            project.get(brought["conflicts"][0]["copy"].as_str().unwrap()),
+            "note\n"
+        );
+        assert_eq!(project.get("sub/.engram"), "nested");
+
+        fs::remove_file(project.target.join(".engram")).unwrap();
+        fs::create_dir(project.home.join(".git")).unwrap();
+        for bring in [false, true] {
+            let report = merge(bring);
+            assert_eq!(report["skipped"], json!([".engram"]));
+            assert!(!project.target.join(".engram").exists());
+        }
+        // A newly arriving nested list is not the root's implicit opt-in list.
+        let nested = project
+            .merge_with_list(
+                &[(".engram", "note\n"), ("new/.engram", "nested")],
+                true,
+                None,
+                json!({}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(nested["newFiles"], json!(["new/.engram"]));
+        assert_eq!(project.get("new/.engram"), "nested");
+    }
+
+    #[test]
+    fn implicit_project_list_rechecks_git_before_install() {
+        let project = Fixture::new();
+        let target = project.target.clone();
+        BEFORE_INSTALL.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                fs::create_dir(target.join(".git")).unwrap();
+            }))
+        });
+        let report = project
+            .merge_with_list(
+                &[(".engram", "note\n"), ("note", "normal file")],
+                true,
+                None,
+                json!({}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(report["skipped"], json!([".engram"]));
+        assert_eq!(report["newFiles"], json!(["note"]));
+        assert_eq!(fs::read_dir(&project.target).unwrap().count(), 2);
     }
 
     struct Chunks {
@@ -1021,6 +1508,49 @@ mod tests {
         }
     }
 
+    /// How many rows a bring writes, also when it only changes what the store
+    /// knows about a file.
+    #[test]
+    fn project_files_writes_a_row_only_when_something_about_the_file_changed() {
+        let f = Fixture::new();
+        f.put("conflict", "mine");
+        f.machine.set(Some("one"));
+        f.listed.borrow_mut().insert([3; 16]);
+        let files = [("a", "x"), ("b", "x"), ("conflict", "theirs")];
+        let written = |files: &[(&str, &str)]| {
+            RECORDED.set(0);
+            f.bring(files);
+            RECORDED.get()
+        };
+        assert_eq!(written(&files), 3);
+        assert_eq!(written(&files), 0);
+        assert_eq!(written(&[("a", "y"), files[1], files[2]]), 1);
+
+        // The computer now reports another machine id.
+        let files = [("a", "y"), files[1], files[2]];
+        f.machine.set(Some("two"));
+        assert_eq!(written(&files), 3);
+        assert_eq!(written(&files), 0);
+
+        // It left the account and is back with a new id.
+        f.from.set((5, "Other PC"));
+        *f.listed.borrow_mut() = [[5; 16]].into();
+        assert_eq!(written(&files), 3);
+        assert_eq!(written(&files), 0);
+
+        // It left the account again, but its backups are still there.
+        f.listed.borrow_mut().clear();
+        assert_eq!(written(&files), 0);
+
+        // Another computer has the same files. It may update them from now on.
+        f.from.set((4, "Laptop"));
+        f.machine.set(None);
+        f.listed.borrow_mut().insert([4; 16]);
+        assert_eq!(written(&files[..2]), 2);
+        assert_eq!(written(&files[..2]), 0);
+        assert_eq!(f.bring(&[("a", "z")])["updated"], json!(["a"]));
+    }
+
     #[test]
     fn project_files_never_adopts_an_identical_unowned_conflict_copy() {
         let f = Fixture::new();
@@ -1033,6 +1563,208 @@ mod tests {
         f.bring(&[("a", "next")]);
         assert_eq!(f.get("a.from-Other PC"), "incoming");
         assert_eq!(f.get("a.from-Other PC-2"), "next");
+    }
+
+    /// Two computers called "Laptop" get a copy each, and only refresh their own.
+    #[test]
+    fn project_files_of_two_computers_with_one_name_never_replace_each_others_copy() {
+        let f = Fixture::new();
+        f.put("plan", "mine");
+        let bring = |computer, data| {
+            f.from.set((computer, "Laptop"));
+            let preview = f.merge(&[("plan", data)], false, None, json!({})).unwrap();
+            let report = f.bring(&[("plan", data)]);
+            assert_eq!(preview["conflicts"], report["conflicts"]);
+            let copy = report["conflicts"][0]["copy"].as_str().unwrap().to_owned();
+            assert_eq!(f.get(&copy), data);
+            copy
+        };
+        let (first, second) = ("plan.from-Laptop", "plan.from-Laptop-2");
+        assert_eq!(bring(3, "third v1"), first);
+        assert_eq!(bring(4, "fourth v1"), second);
+        assert_eq!(f.get(first), "third v1");
+        assert_eq!(bring(3, "third v2"), first);
+        assert_eq!(bring(4, "fourth v2"), second);
+        assert_eq!(f.get(first), "third v2");
+
+        // The fourth computer now has the same version as the third. The copy
+        // stands for both, so the third can't replace it any more.
+        assert_eq!(bring(4, "third v2"), first);
+        assert_eq!(bring(3, "third v3"), "plan.from-Laptop-3");
+        assert_eq!(bring(4, "fourth v3"), second);
+        assert_eq!(f.get(first), "third v2");
+        assert_eq!(f.get("plan.from-Laptop-3"), "third v3");
+        assert_eq!(f.get("plan"), "mine");
+    }
+
+    /// Computer 3 left the account's list and is back as computer 5. Its copies
+    /// are still its own: one beside a local file, and one beside a file that
+    /// computer 4 brought.
+    #[test]
+    fn project_files_of_a_computer_with_a_new_id_refreshes_its_own_conflict_copies() {
+        let f = Fixture::new();
+        f.put("mine", "mine");
+        f.from.set((4, "Desktop"));
+        f.bring(&[("theirs", "x")]);
+        let conflicts = json!([
+            {"path":"mine","copy":"mine.from-Laptop"},
+            {"path":"theirs","copy":"theirs.from-Laptop"}
+        ]);
+        f.machine.set(Some("one"));
+        for (computer, data) in [(3, "v1"), (5, "v1"), (5, "v2"), (5, "v3")] {
+            f.from.set((computer, "Laptop"));
+            *f.listed.borrow_mut() = [[4; 16], [computer; 16]].into();
+            let files = [("mine", data), ("theirs", data)];
+            let preview = f.merge(&files, false, None, json!({})).unwrap();
+            for report in [preview, f.bring(&files)] {
+                assert_eq!(report["conflicts"], conflicts, "{computer} {data}");
+            }
+            assert_eq!(f.get("mine.from-Laptop"), data);
+            assert_eq!(f.get("theirs.from-Laptop"), data);
+        }
+        assert_eq!(
+            (f.get("mine"), f.get("theirs")),
+            ("mine".into(), "x".into())
+        );
+    }
+
+    /// Laptop is computer 3 and comes back as computer 5. No file here names it
+    /// as the one that brought it: it only left a copy, or another computer
+    /// brought the same files later.
+    #[test]
+    fn project_files_finds_the_copies_of_a_computer_that_no_file_names() {
+        let left_only_a_copy = |f: &Fixture| {
+            f.machine.set(Some("one"));
+            f.bring(&[("plan", "v1")]);
+        };
+        let its_files_came_again = |f: &Fixture| {
+            f.machine.set(Some("one"));
+            f.bring(&[("same", "x"), ("plan", "v1")]);
+            f.from.set((4, "Desktop"));
+            f.machine.set(Some("two"));
+            f.bring(&[("same", "x"), ("plan", "d")]);
+        };
+        let published_its_machine_later = |f: &Fixture| {
+            f.machine.set(None);
+            f.bring(&[("plan", "v1")]);
+            f.machine.set(Some("one"));
+            f.bring(&[("plan", "v1")]);
+        };
+        let comes_back = |before: &dyn Fn(&Fixture), other: Option<&'static str>| {
+            let f = Fixture::new();
+            *f.listed.borrow_mut() = [[3; 16], [4; 16]].into();
+            f.from.set((4, "Desktop"));
+            f.machine.set(Some("two"));
+            f.bring(&[("same", "x"), ("plan", "d")]);
+            f.from.set((3, "Laptop"));
+            before(&f);
+            assert_eq!(f.get("plan.from-Laptop"), "v1");
+
+            f.from.set((5, "Laptop"));
+            f.machine.set(Some("one"));
+            *f.listed.borrow_mut() = [[4; 16], [5; 16], [7; 16]].into();
+            *f.others.borrow_mut() = other
+                .map(|machine| ([7; 16], machine))
+                .into_iter()
+                .collect();
+            let report = f.bring(&[("plan", "v2")]);
+            let copy = report["conflicts"][0]["copy"].as_str().unwrap().to_owned();
+            assert_eq!(f.get(&copy), "v2");
+            assert_eq!(f.get("plan"), "d");
+            copy
+        };
+        let ways: [&dyn Fn(&Fixture); 3] = [
+            &left_only_a_copy,
+            &its_files_came_again,
+            &published_its_machine_later,
+        ];
+        for before in ways {
+            assert_eq!(comes_back(before, Some("three")), "plan.from-Laptop");
+            // A copied computer on the list has the same machine id. Perhaps the
+            // old id was the other one's, so its copy stays.
+            assert_eq!(comes_back(before, Some("one")), "plan.from-Laptop-2");
+        }
+    }
+
+    /// A copied computer never replaces the files of the one it shares its
+    /// machine id with, also under an id that one had before.
+    #[test]
+    fn project_files_of_a_copied_computer_stay_apart_from_the_other_one() {
+        let f = Fixture::new();
+        f.machine.set(Some("one"));
+        f.bring(&[("plan", "v1")]);
+        f.from.set((5, "Copy"));
+        *f.listed.borrow_mut() = [[5; 16], [7; 16]].into();
+        *f.others.borrow_mut() = [([7; 16], "one")].into();
+        let report = f.bring(&[("plan", "older")]);
+        assert_eq!(report["updatedCount"], 0, "{report}");
+        assert_eq!(f.get("plan"), "v1");
+        assert_eq!(f.get("plan.from-Copy"), "older");
+    }
+
+    /// The original leaves the account. Its files here can be newer than those of its
+    /// copy, which now is the only listed computer with this machine id.
+    #[test]
+    fn project_files_of_a_copied_computer_stay_apart_after_the_other_one_left() {
+        let with_the_original = |f: &Fixture| {
+            f.bring(&[("plan", "v1")]);
+        };
+        // The disk is copied after that bring, and then a third computer brings files.
+        let with_a_third_computer = |f: &Fixture| {
+            f.listed.borrow_mut().remove(&[5; 16]);
+            f.bring(&[("plan", "v1")]);
+            f.listed.borrow_mut().insert([5; 16]);
+            f.from.set((4, "Desktop"));
+            f.machine.set(Some("two"));
+            f.bring(&[("other", "x")]);
+        };
+        let ways: [&dyn Fn(&Fixture); 2] = [&with_the_original, &with_a_third_computer];
+        for bring_while_both_are_listed in ways {
+            let f = Fixture::new();
+            f.machine.set(Some("one"));
+            *f.listed.borrow_mut() = [[3; 16], [4; 16], [5; 16]].into();
+            *f.others.borrow_mut() = [([3; 16], "one"), ([5; 16], "one")].into();
+            bring_while_both_are_listed(&f);
+
+            f.from.set((5, "Copy"));
+            f.machine.set(Some("one"));
+            f.listed.borrow_mut().remove(&[3; 16]);
+            let files = [("plan", "older")];
+            let preview = f.merge(&files, false, None, json!({})).unwrap();
+            for report in [preview, f.bring(&files)] {
+                assert_eq!(report["updatedCount"], 0, "{report}");
+                assert_eq!(report["conflicts"][0]["copy"], "plan.from-Copy");
+            }
+            assert_eq!(f.get("plan"), "v1");
+        }
+    }
+
+    /// The program that recorded this copy didn't note its computer.
+    #[test]
+    fn project_files_keeps_a_copy_from_an_unknown_computer() {
+        let f = Fixture::new();
+        f.put("plan", "mine");
+        f.put("plan.from-Other PC", "v1");
+        let copy = "plan.from-Other PC".to_owned();
+        f.store
+            .record_project_file(
+                &f.record(),
+                "plan",
+                &FileBaseline {
+                    copies: [(copy, *blake3::hash(b"v1").as_bytes())].into(),
+                    ..FileBaseline::default()
+                },
+            )
+            .unwrap();
+        for (data, copy) in [
+            ("v1", "plan.from-Other PC"),
+            ("v2", "plan.from-Other PC-2"),
+            ("v3", "plan.from-Other PC-2"),
+        ] {
+            assert_eq!(f.bring(&[("plan", data)])["conflicts"][0]["copy"], copy);
+        }
+        assert_eq!(f.get("plan.from-Other PC"), "v1");
+        assert_eq!(f.get("plan.from-Other PC-2"), "v3");
     }
 
     #[test]
@@ -1048,6 +1780,190 @@ mod tests {
         assert_eq!(report["conflictsCount"], 1);
         assert_eq!(f.get("a"), "late edit");
         assert_eq!(f.get("a.from-Other PC"), "incoming");
+    }
+
+    /// Bring a file twice, with `log` beside it in between, and return where
+    /// the second version is and what the report says.
+    fn bring_beside(f: &Fixture, log: &str) -> Value {
+        f.bring(&[("x.db", "v1")]);
+        f.put(log, "changes made here");
+        let preview = f.merge(&[("x.db", "v2")], false, None, json!({})).unwrap();
+        let report = f.bring(&[("x.db", "v2")]);
+        assert_eq!(preview["conflicts"], report["conflicts"], "{log}");
+        assert_eq!(f.get(log), "changes made here");
+        report
+    }
+
+    /// With a write-ahead log, a database can be edited while its own file
+    /// still has the bytes of the last bring.
+    #[test]
+    fn project_files_never_replaces_a_file_beside_a_log_that_stays() {
+        for log in ["x.db-wal", "x.db-journal"] {
+            let f = Fixture::new();
+            let report = bring_beside(&f, log);
+            assert_eq!(report["updatedCount"], 0, "{report}");
+            assert_eq!(
+                report["conflicts"],
+                json!([{"path":"x.db","copy":"x.db.from-Other PC"}])
+            );
+            assert_eq!(f.get("x.db"), "v1");
+            assert_eq!(f.get("x.db.from-Other PC"), "v2");
+
+            // The person opened the copy as well, and its log is still there.
+            let of_the_copy = log.replace("x.db", "x.db.from-Other PC");
+            f.put(&of_the_copy, "changes made here");
+            for (data, copy) in [
+                ("v3", "x.db.from-Other PC-2"),
+                ("v4", "x.db.from-Other PC-2"),
+            ] {
+                let report = f.bring(&[("x.db", data)]);
+                assert_eq!(report["conflicts"][0]["copy"], copy, "{report}");
+                assert_eq!(f.get(copy), data);
+            }
+            assert_eq!(f.get("x.db.from-Other PC"), "v2");
+
+            // Closing a database without changes removes its log.
+            fs::remove_file(f.target.join(log)).unwrap();
+            assert_eq!(f.bring(&[("x.db", "v5")])["updated"], json!(["x.db"]));
+            assert_eq!(f.get("x.db"), "v5");
+        }
+    }
+
+    /// These systems find the log of `x.db` under this name, too.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn project_files_finds_a_log_in_another_spelling() {
+        let f = Fixture::new();
+        assert_eq!(bring_beside(&f, "X.DB-WAL")["conflictsCount"], 1);
+        assert_eq!(f.get("x.db"), "v1");
+    }
+
+    #[test]
+    fn project_files_replaces_a_database_together_with_its_log() {
+        let f = Fixture::new();
+        f.bring(&[("x.db", "v1"), ("x.db-wal", "log 1")]);
+        let both = [("x.db", "v2"), ("x.db-wal", "log 2")];
+        let report = f.bring(&both);
+        assert_eq!(report["updated"], json!(["x.db", "x.db-wal"]), "{report}");
+        assert_eq!(f.get("x.db-wal"), "log 2");
+
+        // The log is gone on the other computer, and removals don't delete
+        // files here.
+        let report = f.bring(&[("x.db", "v3")]);
+        assert_eq!(report["removedOnSource"], json!(["x.db-wal"]));
+        assert_eq!(report["conflicts"][0]["copy"], "x.db.from-Other PC");
+        assert_eq!(
+            (f.get("x.db"), f.get("x.db-wal")),
+            ("v2".into(), "log 2".into())
+        );
+
+        // One of the two was edited here, so neither is replaced.
+        f.put("x.db-wal", "changes made here");
+        let report = f.bring(&[("x.db", "v4"), ("x.db-wal", "log 4")]);
+        assert_eq!(report["conflictsCount"], 2, "{report}");
+        assert_eq!(f.get("x.db"), "v2");
+        assert_eq!(f.get("x.db-wal"), "changes made here");
+    }
+
+    /// While a log is downloaded, the connection can break off, and the person can
+    /// open the database after that.
+    #[test]
+    fn project_files_replaces_a_database_only_once_its_log_is_here_too() {
+        let f = Fixture::new();
+        f.bring(&[("x.db", "v1"), ("x.db-more", "a"), ("x.db-wal", "log 1")]);
+        let content = || (f.get("x.db"), f.get("x.db-wal"));
+        let second = [("x.db", "v2"), ("x.db-more", "b"), ("x.db-wal", "log 2")];
+        f.merge(&second, true, Some("log 2"), json!({}))
+            .unwrap_err();
+        assert_eq!(content(), ("v1".into(), "log 1".into()));
+        assert_eq!(fs::read_dir(&f.target).unwrap().count(), 3, "no leftovers");
+
+        // The log comes right after its database, not after the file between them.
+        f.merge(&second, true, Some("b"), json!({})).unwrap_err();
+        assert_eq!(content(), ("v2".into(), "log 2".into()));
+
+        // Both were recorded, so newer versions replace them.
+        let report = f.bring(&[("x.db", "v3"), ("x.db-more", "b"), ("x.db-wal", "log 3")]);
+        assert_eq!(
+            report["updated"],
+            json!(["x.db", "x.db-more", "x.db-wal"]),
+            "{report}"
+        );
+        assert_eq!(content(), ("v3".into(), "log 3".into()));
+    }
+
+    #[test]
+    fn project_files_looks_at_the_log_that_it_replaces_again_before_install() {
+        let f = Fixture::new();
+        f.bring(&[("x.db", "v1"), ("x.db-wal", "log 1")]);
+        let log = f.target.join("x.db-wal");
+        BEFORE_INSTALL.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || fs::write(log, "late").unwrap()))
+        });
+        let report = f.bring(&[("x.db", "v2"), ("x.db-wal", "log 2")]);
+        assert_eq!(report["conflictsCount"], 2, "{report}");
+        assert_eq!(f.get("x.db"), "v1");
+        assert_eq!(f.get("x.db-wal"), "late");
+        assert_eq!(f.get("x.db.from-Other PC"), "v2");
+        assert_eq!(f.get("x.db-wal.from-Other PC"), "log 2");
+    }
+
+    /// The log of another computer's database would change the one here.
+    #[test]
+    fn project_files_never_puts_a_log_beside_a_database_that_stays() {
+        let f = Fixture::new();
+        f.bring(&[("x.db", "v1")]);
+        f.put("x.db", "my edit");
+        f.put("notes", "only here");
+        let files = [
+            ("notes-journal", "log"),
+            ("x.db", "v1"),
+            ("x.db-wal", "log"),
+        ];
+        let preview = f.merge(&files, false, None, json!({})).unwrap();
+        for report in [preview, f.bring(&files)] {
+            assert_eq!(report["keptLocal"], json!(["x.db"]), "{report}");
+            assert_eq!(
+                report["conflicts"],
+                json!([
+                    {"path":"notes-journal","copy":"notes-journal.from-Other PC"},
+                    {"path":"x.db-wal","copy":"x.db-wal.from-Other PC"}
+                ])
+            );
+        }
+        assert_eq!(f.get("x.db"), "my edit");
+        for log in ["x.db-wal", "notes-journal"] {
+            assert!(!f.target.join(log).exists(), "{log}");
+        }
+    }
+
+    /// This bring has a file with the name that the log of the copy would have,
+    /// in a spelling that some systems take for the same name.
+    #[test]
+    fn project_files_never_names_a_copy_like_the_database_of_an_incoming_log() {
+        let f = Fixture::new();
+        f.put("x.db", "mine");
+        let files = [("x.db", "theirs"), ("x.db.FROM-other pc-WAL", "log")];
+        let report = f.bring(&files);
+        assert_eq!(
+            report["conflicts"],
+            json!([{"path":"x.db","copy":"x.db.from-Other PC-2"}])
+        );
+        assert_eq!(report["newFiles"], json!(["x.db.FROM-other pc-WAL"]));
+    }
+
+    #[test]
+    fn project_files_looks_for_a_log_again_before_install() {
+        let f = Fixture::new();
+        f.bring(&[("x.db", "v1")]);
+        let log = f.target.join("x.db-wal");
+        BEFORE_INSTALL.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || fs::write(log, "late").unwrap()))
+        });
+        let report = f.bring(&[("x.db", "v2")]);
+        assert_eq!(report["conflictsCount"], 1, "{report}");
+        assert_eq!(f.get("x.db"), "v1");
+        assert_eq!(f.get("x.db.from-Other PC"), "v2");
     }
 
     #[test]
@@ -1067,6 +1983,37 @@ mod tests {
         assert!(fs::metadata(&a).unwrap().permissions().readonly());
         #[cfg(windows)]
         mark(false);
+    }
+
+    /// macOS and Linux allow these names. Where the system can't hold one, the
+    /// rest of the project still arrives.
+    #[test]
+    fn project_files_skips_only_the_names_this_system_cannot_hold() {
+        let f = Fixture::new();
+        let paths = ["aux/inside.txt", "notes: plan.md", "ok.txt", "sub/aux.c"];
+        let files = paths.map(|path| (path, "x"));
+        let (brought, skipped) = if cfg!(windows) {
+            (
+                json!(["ok.txt"]),
+                json!(["aux/inside.txt", "notes: plan.md", "sub/aux.c"]),
+            )
+        } else {
+            (json!(paths), json!([]))
+        };
+        for bring in [false, true] {
+            let report = f.merge(&files, bring, None, json!({})).unwrap();
+            assert_eq!(report["newFiles"], brought, "{report}");
+            assert_eq!(report["skipped"], skipped, "{report}");
+        }
+        assert_eq!(f.get("ok.txt"), "x");
+
+        // No backup holds a path like this one, so it is still damage.
+        for outside in ["../outside.txt", "sub/../../outside.txt"] {
+            let error = f
+                .merge(&[("ok.txt", "x"), (outside, "x")], true, None, json!({}))
+                .unwrap_err();
+            assert_eq!(error.0, "object_corrupt", "{outside}");
+        }
     }
 
     /// Another program has the file open and lets nobody replace it.
@@ -1186,5 +2133,62 @@ mod tests {
             .project_file_baselines(f.target.to_str().unwrap())
             .unwrap()
             .is_empty());
+    }
+
+    /// Every page of a list on its own, and how many local files it read.
+    fn pages(f: &Fixture, files: &[(&str, &str)], list: &str) -> (Vec<Value>, Vec<usize>) {
+        let (mut items, mut reads, mut after) = (Vec::new(), Vec::new(), Value::Null);
+        loop {
+            target::FILES_READ.set(0);
+            let params = json!({"list":list,"limit":2,"after":after});
+            let mut page = f.merge(files, false, None, params).unwrap();
+            reads.push(target::FILES_READ.get());
+            items.extend(page[list].as_array().unwrap().iter().cloned());
+            after = page["next"].take();
+            if after.is_null() {
+                return (items, reads);
+            }
+        }
+    }
+
+    #[test]
+    fn project_files_paged_preview_reads_only_the_files_a_page_depends_on() {
+        let f = Fixture::new();
+        let names = ["a", "b", "c", "d", "e"];
+        f.bring(&[&names.map(|name| (name, "v1"))[..], &[("gone", "v1")]].concat());
+        let next = names.map(|name| (name, "v2"));
+        let whole = f.merge(&next, false, None, json!({})).unwrap();
+
+        // Each page reads its two files and the one that shows that more follow.
+        let (updated, reads) = pages(&f, &next, "updated");
+        assert_eq!(json!(updated), whole["updated"]);
+        assert_eq!(updated.len(), 5);
+        assert_eq!(reads, [3, 3, 1]);
+        // The records alone answer these.
+        for (list, items) in [("removedOnSource", 1), ("keptLocal", 0), ("newFiles", 0)] {
+            let (found, reads) = pages(&f, &next, list);
+            assert_eq!(json!(found), whole[list]);
+            assert_eq!((found.len(), reads), (items, vec![0]), "{list}");
+        }
+
+        // The two long names are cut to the same name for their copies, so the
+        // second one's name depends on a file of an earlier page.
+        let long = ["a", "b"].map(|end| "x".repeat(250) + end);
+        for name in ["b", "d", long[0].as_str(), long[1].as_str()] {
+            f.put(name, "mine");
+        }
+        let next = [
+            ("b", "v2"),
+            ("c", "v2"),
+            ("d", "v2"),
+            (long[0].as_str(), "v2"),
+            (long[1].as_str(), "v2"),
+        ];
+        let whole = f.merge(&next, false, None, json!({})).unwrap();
+        let (conflicts, _) = pages(&f, &next[2..], "conflicts");
+        assert_ne!(conflicts[1]["copy"], conflicts[2]["copy"]);
+        let (conflicts, _) = pages(&f, &next, "conflicts");
+        assert_eq!(json!(conflicts), whole["conflicts"]);
+        assert_eq!(conflicts.len(), 4);
     }
 }

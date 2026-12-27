@@ -203,6 +203,11 @@ fn rollback_failures_preserve_original_and_recovery_converges() {
         let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let error = run
             .install_entry("m", &plan, &mut journal, &|_| {
+                if fail_removal {
+                    // Only a replacement that somebody has changed is removed. An
+                    // unchanged one is moved away.
+                    fs::write(hook_live.join("new"), b"changed").unwrap();
+                }
                 let hook_live = hook_live.clone();
                 let hook_undo = hook_undo.clone();
                 let operations = operations.clone();
@@ -237,7 +242,8 @@ fn rollback_failures_preserve_original_and_recovery_converges() {
             if fail_removal {
                 vec!["remove"]
             } else {
-                vec!["remove", "rename"]
+                // The replacement moves away, and the original is tried twice.
+                vec!["rename", "rename", "rename"]
             }
         );
         assert!(
@@ -246,20 +252,23 @@ fn rollback_failures_preserve_original_and_recovery_converges() {
         );
         assert_eq!(journal.0["m"], RestoreState::Installed);
         assert_eq!(fs::read(undo.join("nested/original")).unwrap(), original);
-        assert!(!run.temp_root("m").unwrap().exists());
+        assert_eq!(run.temp_root("m").unwrap().exists(), !fail_removal);
         assert_eq!(live.exists(), fail_removal);
         assert!(!live.join("new").exists());
         let recovered = run.recover(&plan, &mut journal).unwrap();
-        // The interrupted in-run removal left no exact prepared tree in live
-        // or temp, so boot leaves undo parked until the operator restores it.
-        assert_eq!(recovered.ambiguous_entries, ["m"]);
-        assert_eq!(journal.0["m"], RestoreState::Installed);
-        assert_eq!(fs::read(undo.join("nested/original")).unwrap(), original);
         if fail_removal {
+            // The interrupted in-run removal left no exact prepared tree in live
+            // or temp, so boot leaves undo parked until the operator restores it.
+            assert_eq!(recovered.ambiguous_entries, ["m"]);
+            assert_eq!(journal.0["m"], RestoreState::Installed);
+            assert_eq!(fs::read(undo.join("nested/original")).unwrap(), original);
             fs::rename(&live, work.join("saved-live")).unwrap();
+            fs::rename(&undo, &live).unwrap();
+            assert_eq!(run.recover(&plan, &mut journal).unwrap().rolled_back, ["m"]);
+        } else {
+            // The replacement in temp proves what happened.
+            assert_eq!(recovered.rolled_back, ["m"]);
         }
-        fs::rename(&undo, &live).unwrap();
-        assert_eq!(run.recover(&plan, &mut journal).unwrap().rolled_back, ["m"]);
         assert_eq!(journal.0["m"], RestoreState::RolledBack);
         assert_eq!(fs::read(live.join("nested/original")).unwrap(), original);
         assert!(!undo.exists());

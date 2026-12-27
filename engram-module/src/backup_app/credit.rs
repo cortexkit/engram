@@ -1,9 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::sync::{Arc, Mutex};
 
 pub(crate) const REFUSAL: &str = "credit_exhausted";
 pub(crate) const CHECK_UNAVAILABLE: &str = "credit_state_unavailable";
@@ -14,7 +11,9 @@ const NEVER_FUNDED_ENABLE: &str =
     "Your CortexKit account has no credit yet. Add credit to turn on cloud backup.";
 const NEVER_FUNDED_PAUSE: &str =
     "Your CortexKit account has no credit yet. Add credit to start backing up.";
-const RETRY: Duration = Duration::from_secs(5 * 60);
+/// How soon to try again after a refusal, so that uploads go on about a minute
+/// after somebody added credit.
+const RETRY_MS: u64 = 60 * 1_000;
 
 pub(crate) fn enable_refusal_detail(message: &str) -> Value {
     // The management dispatcher carries a code and message internally. Use
@@ -137,6 +136,14 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
+    /// Whether the backups will be deleted on a day that is still to come.
+    pub(crate) fn threatens_backups(self) -> bool {
+        self.status.exhausted()
+            && self.status.never_funded != Some(true)
+            && self.status.delete_after_ms.is_some()
+            && self.deleted.is_none()
+    }
+
     pub(crate) fn notice(self) -> Option<String> {
         if self.status.exhausted() && self.status.never_funded == Some(true) {
             Some(NEVER_FUNDED_PAUSE.into())
@@ -163,10 +170,13 @@ pub(crate) struct Tracker(Arc<Mutex<Option<Entry>>>);
 struct Entry {
     account: [u8; 16],
     reading: Reading,
-    retry: Option<(Instant, Exhausted)>,
+    /// When to try an upload again, by `session_wait_now_ms`.
+    retry: Option<(u64, Exhausted)>,
     published_after_deletion: Option<u64>,
 }
 
+/// Every `now` here is a time of `session_wait_now_ms`, which goes on while the
+/// computer sleeps.
 impl Tracker {
     pub(crate) fn latest(&self, account: [u8; 16]) -> Option<Reading> {
         self.0
@@ -205,7 +215,7 @@ impl Tracker {
         });
     }
 
-    pub(crate) fn refused(&self, account: [u8; 16], now: Instant, detail: Exhausted) {
+    pub(crate) fn refused(&self, account: [u8; 16], now: u64, detail: Exhausted) {
         let Ok(mut entry) = self.0.lock() else { return };
         let prior = entry.as_ref().filter(|prior| prior.account == account);
         let reading = prior.map(|entry| entry.reading);
@@ -224,14 +234,14 @@ impl Tracker {
                 },
                 deleted: reading.and_then(|prior| prior.deleted),
             },
-            retry: Some((now + RETRY, detail)),
+            retry: Some((now.saturating_add(RETRY_MS), detail)),
             published_after_deletion,
         });
     }
 
     /// Once the account has refused an upload, reserve just one retry for all
     /// local publishers and conversation writers at the end of the backoff.
-    pub(crate) fn admit(&self, account: [u8; 16], now: Instant) -> Result<(), Exhausted> {
+    pub(crate) fn admit(&self, account: [u8; 16], now: u64) -> Result<(), Exhausted> {
         let Ok(mut entry) = self.0.lock() else {
             return Ok(());
         };
@@ -243,12 +253,12 @@ impl Tracker {
             if now < *retry_at {
                 return Err(*reason);
             }
-            *retry_at = now + RETRY;
+            *retry_at = now.saturating_add(RETRY_MS);
         }
         Ok(())
     }
 
-    pub(crate) fn waiting(&self, account: [u8; 16], now: Instant) -> bool {
+    pub(crate) fn waiting(&self, account: [u8; 16], now: u64) -> bool {
         self.0
             .lock()
             .ok()
@@ -259,6 +269,16 @@ impl Tracker {
                     .and_then(|entry| entry.retry)
             })
             .is_some_and(|(deadline, _)| now < deadline)
+    }
+
+    /// Whether the last upload was refused for lack of credit, also once it is
+    /// time to try again.
+    pub(crate) fn refused_last(&self, account: [u8; 16]) -> bool {
+        self.0.lock().is_ok_and(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|entry| entry.account == account && entry.retry.is_some())
+        })
     }
 
     pub(crate) fn admitted(&self, account: [u8; 16]) -> bool {

@@ -254,6 +254,26 @@ fn recovery_move_waits_for_an_unreported_computer_until_it_is_removed() {
     local.clear();
 }
 
+/// The question can be open for minutes, and the yes is about one account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_move_stops_if_the_account_is_another_one_after_the_yes() {
+    let _kdf = kdf();
+    let local = Local::format_one();
+    let member = SigningKey::from_bytes(&[0x95; 32]);
+    let (server, _) = fake_worker(&local.load(), &member);
+    let home = local.state.keystore.as_ref().unwrap().data_dir();
+    let left = move |_| {
+        std::fs::remove_file(home.join("keystore.json")).unwrap();
+        std::future::ready(Ok(()))
+    };
+    let refused = handle(&local.state, params(&server), key_one, left).await;
+    let Err(MoveRefusal::Operation((code, _))) = refused else {
+        panic!("it must not go on")
+    };
+    assert_eq!(code, "account_changed");
+    assert_eq!(sent_renewals(&server), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_move_decline_is_recorded_and_the_op_moves_later() {
     let _kdf = kdf();

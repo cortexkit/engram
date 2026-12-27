@@ -35,10 +35,15 @@ pub enum UploadError {
     InvalidInput(String),
     CloudPlaneVersionMismatch,
     StorageCeiling,
+    CreditExhausted(credit::Exhausted),
+    SteppedAside,
     BackupWipePending,
     Rejected(String),
 }
 ```
+
+`SteppedAside` is no answer of the cloud: the pass stopped itself because
+[uploads wait](#session-uploads-that-wait).
 
 `Rejected(String)` carries transport failures, malformed error responses and
 codes without a typed writer variant. It never consumes a pending tail claim.
@@ -395,6 +400,12 @@ the upload lane. Its latency is cloud upload time, which can exceed a minute
 for a large backlog. The pass it drives continues from what the earlier pass
 uploaded and does not upload those records again. An unknown session returns
 both offsets at zero with no cloud call.
+
+While [session uploads wait](#session-uploads-that-wait), `session.cover` runs no pass, waits for
+nothing and refuses nothing for that reason: it returns the coverage reached so
+far, so `cloudOffset` can be below `durableOffset`. Modules call it by
+themselves, so it follows the same rule as the periodic upload. A pass that it
+drives stops, and answers the same way, when that rule begins to hold.
 
 Door `session.offsets {sessionRef}` returns the same fields without running the
 writer or taking the upload lane, so it answers at once while an upload of the
@@ -781,6 +792,21 @@ that was marked as moved.
 The recorded replies are in the
 [session status samples](engram-module/contract-samples/engram-session-status-v1/README.md).
 
+### Session uploads that wait
+
+The periodic upload of a session waits while backups are paused, while the
+network is metered and `meteredUploadOptin` is off, and for 60 seconds after
+the cloud refused an upload for lack of credit. A pass that is running stops
+within about a minute; its journals let the next one go on from there. That is
+no failure and isn't counted as one. Everything local works meanwhile:
+`session.admit`, reads, checkpoints and trims are accepted, and a trim is signed
+with the next upload. What ends or protects something still reaches the cloud:
+binding a container before a write, renewing the device lease while a session
+has records that aren't uploaded, releasing an idle one, and `session.handoff`
+with the last fold it needs. Only an idle release that would need another
+upload first waits as well. After a refusal for lack of credit, one session at
+a time finds out whether there is credit again.
+
 ### Shared pre-dispatch refusals
 
 Restore recovery can refuse any participant-door call, including cut methods,
@@ -894,15 +920,33 @@ for each trim request the seal cancelled. Source `cut.status {cutId}` returns:
 
 | `state` | Other fields |
 | --- | --- |
-| `pending` | `handoff`, `upload: {state, objects, objectCount, bytes}`, where `upload.state` is `queued` or `uploading`. After a retry, `upload.detail` names the step that stopped the last attempt. |
-| `failed` | `handoff`, the upload counters with `upload.state: "failed"`, and `failure: {code, detail?}`. If stored, `failure.detail` names the step that failed. For `hub_move_too_large`, `upload.code` also carries the code. Abort can clean up the cut without changing this shape. |
+| `pending` | `handoff`, `upload: {state, objects, objectCount, bytes}`, where `upload.state` is `queued` or `uploading`. Once an attempt was interrupted, `upload.detail` names the step that stopped the last one, until the cut is sealed. |
+| `failed` | `handoff`, the upload counters with `upload.state: "failed"`, and `failure: {code, detail?, message?}`. The failed `upload` carries the same `code`, `detail` and `message` for readers that look there; new readers use `failure`. If stored, `failure.detail` names the step that failed, or is `not in the backup` for a `cut_history_lost` that ends once this computer is back in the backup. Abort can clean up the cut without changing this shape. |
 | `sealed` | `handoff`, `manifestSha256` (64 lowercase hex digits), `sealedKey` (lowercase hex encoding of a one-byte scheme followed by its payload), `objectCount`, `bytes` |
 | `aborted` / `released` | `handoff` only |
 
 `objects` counts completed objects, `objectCount` is the number of items plus
-the manifest, and `bytes` counts encrypted wire bytes written. The sealed
-manifest hash and key are stable across retries and restarts while the cut is
-sealed. The key is sealed for the named receiver. Scheme `0x01` uses Hybrid
+the manifest, and `bytes` counts encrypted wire bytes written.
+
+An upload that loses the hub starts again by itself, from the beginning and with
+new objects: after one second at first, then less often, up to every five
+minutes. The same happens while the receiver's key or the source's cloud history
+can't be read, and after a restart of the module, which starts again at once.
+Until the next attempt sends something, `state` is `pending`, `upload.state` is
+`queued`, `objects` and `bytes` are `0`, and `upload.detail` names what stopped the
+last attempt: `hub connect`, `stream info`, `object write`, `receiver key`,
+`source read`, `stream capacity` or `restart recovery`. While it waits because the
+hub can't be reached, `upload.code` is `hub_unavailable`, so that an app can say so.
+There is no `failure`. So counters that fall back to `0` and a code in a `queued`
+upload are not a failure: keep polling while `state` is `pending`. `cut.abort` works at once during such a pause, and the objects of the
+earlier attempts are still released. Repeating the identical `cut.seal` starts the
+next attempt without the pause.
+
+An upload waits for the hub without an end. Only `cut.abort` or `cut.release` ends
+that wait, also while an attempt gets no answer.
+
+The sealed manifest hash and key are stable across retries and restarts while
+the cut is sealed. The key is sealed for the named receiver. Scheme `0x01` uses Hybrid
 Public Key Encryption (HPKE) in base mode (X25519/HKDF-SHA256/ChaCha20-Poly1305).
 Its payload is the 32-byte `enc`
 followed by the 48-byte ciphertext. That is 162 hex digits including the
@@ -1044,7 +1088,9 @@ while writing or after a write failure, `sealed` once the file passes read-back,
 and `released` or `aborted` after those steps. The nested archive state is
 `writing`, `written` or `failed`. The file is not visible to archive operations
 before it reaches `written`. A temporary read failure in the source's cloud
-history leaves the job `writing` and is retried by the writer.
+history leaves the job `writing` and is retried by the writer. After a restart, a write
+under account keys goes on. One with a password fails as `interrupted`, because
+its key was only in memory.
 
 | Archive write failure | Meaning and caller action |
 | --- | --- |
@@ -1052,7 +1098,7 @@ history leaves the job `writing` and is retried by the writer.
 | `verify_failed` | The write or read-back failed; `detail` names `write`, `fsync`, `publish` or `read_back`. Abort the cut. |
 | `interrupted` | A restart lost the password ticket, or the account-key job no longer has the admitting account (`detail: "account"`). Abort the cut. |
 | `cut_range_not_local` | The frozen range is unavailable from both the WAL and eligible cloud history. Abort the cut. |
-| `cut_history_lost` | Cloud backup ended on this computer after the seal, and the older part of a stream was only there; `message` is the sentence to show the person. Abort the cut. |
+| `cut_history_lost` | The older part of a stream is only in the cloud backup, and that ended on this computer after the seal, or the cloud refuses this computer for good: its account was deleted, or it was removed from the account. After a removal, `detail` is `not in the backup`, and a new cut works once this computer is back in the backup. `message` is the sentence to show the person and says which of the two it is. Abort the cut. |
 | `cut_history_untrusted` | The signed cloud history that holds part of the frozen range failed its check; `message` is the sentence to show the person. Abort the cut. |
 | `cut_digest_mismatch` | A source record disagrees with the verified index for the frozen range. Abort the cut. |
 
@@ -1158,6 +1204,13 @@ local route opened by the trusted CortexKit desktop app instead.
 If the desktop app itself receives `operator_carrier_required`, trust its
 build with `ck app trust`, then reconnect and open a new route.
 
+After the trusted desktop check and archive ID validation, `archive.delete`
+requires one fresh daemon operator confirmation for that archive, even if it
+was previously restored (`spent`). An untrusted caller is refused without a
+prompt. Declining or not completing confirmation leaves both the file and its
+record untouched. See [Operator approval](SCHEMAS.stage2.md#operator-approval)
+for the confirmation refusal codes and their `detail.daemonCode` values.
+
 | Code | Methods | Meaning | Caller action |
 | --- | --- | --- | --- |
 | `operator_carrier_required` | `archive.ticket`, `archive.list`, `archive.read`, `archive.delete`, `archive.import_begin`, `archive.import_append`, `archive.import_status`, `archive.import_commit` | The caller is not the trusted desktop app. | Stop |
@@ -1191,7 +1244,8 @@ retrying a mutation.
 These are **job outcomes**, not refusals of the call that started the job.
 In `cut.status`, an upload with `upload.state: "failed"` has a top-level
 `failure: {code}`, with a `message` for the person if the code is
-`cut_history_untrusted`; a failed handoff has `handoff: {state, sessionRef, code}`;
+`cut_history_lost` or `cut_history_untrusted`, and `upload` repeats its members;
+a failed handoff has `handoff: {state, sessionRef, code}`;
 a failed receiver import has `takeover: {state, manifestVerified, index, code, detail}`.
 On a receiver job failure, `index` and `detail` may be null; a vault refusal
 can include its original code as `detail.vaultCode`.
@@ -1199,14 +1253,14 @@ can include its original code as `detail.vaultCode`.
 | Job | Code | Class | Meaning | Caller action |
 | --- | --- | --- | --- | --- |
 | Source upload | `cut_range_not_local` | Stop | The frozen range is unavailable from both the WAL and eligible cloud history. | Call `cut.abort`; do not reseal. |
-| Source upload | `cut_history_lost` | Stop | Cloud backup ended on this computer after the seal, and the older part of a stream was only there. `failure.message` is the sentence to show the person. | Call `cut.abort`; do not reseal. |
+| Source upload | `cut_history_lost` | Stop | The older part of a stream is only in the cloud backup, and that ended on this computer after the seal, or the cloud refuses this computer for good: its account was deleted, or it was removed from the account. After a removal, `failure.detail` is `not in the backup`, and a move under a new cut ID works once this computer is back in the backup. `failure.message` is the sentence to show the person and says which of the two it is. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_history_untrusted` | Stop | The signed cloud history that holds part of the frozen range failed its check. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_digest_mismatch` | Stop | A source record disagrees with the verified index for the frozen range. | Call `cut.abort`; do not reseal. |
 | Source upload | `cut_store_full` | Retry | The cut fits in the hub store by itself but the store does not have enough free space now. If files of the cut's own earlier attempt are still on the hub, the upload waits about a minute for them before it fails. | Call `cut.abort`, then wait before sealing with a new cut ID. |
 | Source upload | `hub_move_too_large` | Stop | The cut exceeds the live hub store's whole capacity, even if it is empty. | Call `cut.abort`; do not reseal. |
 | Source upload | `hub_message_too_large` | Stop | A hub or stream message-size limit rejected the upload. | Call `cut.abort`; do not reseal. |
-| Source upload | `cut_upload_interrupted` | Retry | A restart interrupted the upload. | Call `cut.abort`, then seal with a new cut ID. |
-| Source upload | `hub_unavailable` | Retry | The hub link is unavailable or a hub object exchange failed. | Call `cut.abort`, then wait before sealing with a new cut ID. |
+| Source upload | `cut_upload_interrupted` | Retry | A restart ended the upload in an older version of Engram. This version goes on with it instead. | Call `cut.abort`, then seal with a new cut ID. |
+| Source upload | `hub_unavailable` | Retry | An older version of Engram ended the upload when it lost the hub. This version waits for the hub instead, without an end. | Call `cut.abort`, then wait before sealing with a new cut ID. |
 | Source upload | `hub_not_granted` | Stop | The bus denies engram a hub credential. | Call `cut.abort`; do not reseal. |
 | Source upload | `receiver_key_unavailable` | Stop | No usable bus sealing public key is published for the receiver. | Call `cut.abort`; do not reseal. |
 | Source upload | `unavailable` | Retry | The local upload journal, framing or key lookup failed. | Call `cut.abort`, then seal with a new cut ID. |
@@ -1437,7 +1491,10 @@ If the records about the cloud's copy are cleared before that, for example by a
 backup wipe, the durable end goes back to what has arrived. `session.offsets`
 then reports that lower end with a `cloudOffset` of zero, and a new admission
 goes on there. The next takeover brings in the rest if the cloud has a copy
-again. A version without this rule left the higher end behind. A computer on
+again and nothing was written here meanwhile. A record that was written here takes
+the place of the first missing one. If another computer has uploaded that one again,
+the two histories differ, and the takeover here is refused. Both computers keep the
+records that they have. A version without this rule left the higher end behind. A computer on
 which that has already happened still refuses to take the session over.
 
 ## Compaction plans and publication fencing

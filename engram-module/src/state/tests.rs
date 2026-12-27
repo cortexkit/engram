@@ -230,6 +230,47 @@ fn a_scheduled_verify_that_cannot_run_is_recorded_as_skipped_never_ok() {
     );
 }
 
+/// A clock that ran ahead for a while dates a check far in the future. After the
+/// clock is right again, that check must not count as a recent one.
+#[test]
+fn a_check_dated_in_the_future_does_not_stop_the_daily_check() {
+    use engram_store::ScheduledVerifyOutcome as Outcome;
+    let _kdf_slot = crate::test_support::kdf();
+    let now = 1_900_000_000u64;
+    for outcome in [Outcome::Skipped, Outcome::Ok] {
+        let fixture = MixedGeneration::new();
+        let state = &fixture.state;
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .record_scheduled_verify(&engram_store::ScheduledVerifyRow {
+                attempted_at: now + 30 * 86_400,
+                outcome,
+                generation: Some(1),
+                source: Some("cloud".into()),
+                scope: None,
+                objects_checked: None,
+                encodings_json: None,
+                failure_count: 0,
+                failures_json: None,
+                skip_reason: (outcome == Outcome::Skipped)
+                    .then(|| "the clock was wrong".to_string()),
+            })
+            .unwrap();
+        let ran = state
+            .scheduled_verify_tick(&json!({}), now, true)
+            .unwrap_or_else(|| panic!("the check after {outcome:?} never ran"));
+        assert_eq!(ran.outcome, Outcome::Ok, "{ran:?}");
+        assert!(
+            state
+                .scheduled_verify_tick(&json!({}), now + 300, true)
+                .is_none(),
+            "a check with the right date counts again"
+        );
+    }
+}
+
 #[test]
 fn door_admit_refuses_once_the_device_grant_lapses_before_the_append() {
     let _kdf_slot = crate::test_support::kdf();
@@ -647,14 +688,83 @@ fn a_pause_stops_only_the_run_that_was_in_the_slot() {
     assert!(!stops(), "the pause was over before the upload began");
     drop(reading);
 
+    // A person waits for a project's answer, but pausing has no exception.
     let project = RunGuard::acquire(&state, RunKind::Backup).unwrap();
     project.keep_slot();
     let uploading = state.begin_upload();
+    assert!(!stops(), "an earlier pause doesn't stop it");
     pause(None);
-    assert!(!stops(), "a person waits for this project's copy");
-    assert!(!state.upload_is_paused());
+    assert!(stops(), "a pause stops a project's upload, too");
+    assert!(state.upload_is_paused());
     drop(uploading);
     drop(project);
+    let project = RunGuard::acquire(&state, RunKind::Backup).unwrap();
+    project.keep_slot();
+    pause(None);
+    assert!(!stops(), "it still reads");
+    let uploading = state.begin_upload();
+    assert!(stops());
+    drop(uploading);
+    drop(project);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Only what the schedule started stops when the computer changes to a metered
+/// network. An upload asks several times a second, and all of that needs one look.
+#[test]
+fn a_metered_network_stops_only_an_upload_that_nobody_asked_for() {
+    use signals::Network;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, mut state, _) = enrolled_local_state();
+    let looks = Arc::new(AtomicUsize::new(0));
+    let network = Arc::new(std::sync::Mutex::new(Network::Unmetered));
+    let (counted, answer) = (Arc::clone(&looks), Arc::clone(&network));
+    *state.signals.test_network.lock().unwrap() = Some(Box::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        *answer.lock().unwrap()
+    }));
+    let stops = |state: &EngramState| (0..100).any(|_| state.upload_must_step_aside().is_some());
+    let changes_to = |state: &EngramState, to| {
+        *network.lock().unwrap() = to;
+        // The last look was more than a minute ago.
+        state.signals.last.lock().unwrap().take();
+    };
+
+    let by_hand = RunGuard::acquire(&state, RunKind::Backup).unwrap();
+    let uploading = state.begin_upload();
+    changes_to(&state, Network::Metered);
+    assert!(!stops(&state), "a person asked for it");
+    assert_eq!(looks.load(Ordering::SeqCst), 0);
+    drop(uploading);
+    drop(by_hand);
+
+    let scheduled = RunGuard::acquire(&state, RunKind::Publish).unwrap();
+    scheduled.nobody_asked();
+    changes_to(&state, Network::Unknown);
+    assert!(!stops(&state), "there is no upload yet");
+    let uploading = state.begin_upload();
+    assert!(!stops(&state), "unknown counts as not metered");
+    assert_eq!(looks.load(Ordering::SeqCst), 1, "one look for all of them");
+    changes_to(&state, Network::Metered);
+    assert!(stops(&state));
+    assert_eq!(looks.load(Ordering::SeqCst), 2);
+    assert_eq!(state.upload_stopped_by(), Some(UploadHold::MeteredNetwork));
+    assert!(!state.upload_is_paused());
+    drop(uploading);
+    drop(scheduled);
+
+    state.settings = Arc::new(settings::Current::for_test(config::EngramConfig {
+        metered_upload_optin: true,
+        ..Default::default()
+    }));
+    let scheduled = RunGuard::acquire(&state, RunKind::Publish).unwrap();
+    scheduled.nobody_asked();
+    let uploading = state.begin_upload();
+    assert!(!stops(&state), "the person allowed it");
+    drop(uploading);
+    drop(scheduled);
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }

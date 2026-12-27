@@ -113,8 +113,8 @@ pub async fn put_wrapper(
         return Response::error("not a wrapper frame", 400);
     }
 
-    // The standalone credential always binds both values. The rollout flag
-    // only controls whether an unsigned upload with an account JWT needs it.
+    // The standalone credential always binds both values. The setting
+    // only says whether an unsigned upload with an account JWT needs it.
     let legacy_attestation;
     let attestation = if claims.attestation.is_some() {
         claims.attestation.as_ref()

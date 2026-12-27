@@ -176,3 +176,35 @@ fn a_file_that_was_just_written_is_not_trusted_before_its_time_stamp_settles() {
     found.still_closed().unwrap_err();
     fs::remove_dir_all(tmp).unwrap();
 }
+
+/// Something removed the `-wal` of a database that its module still has open.
+/// SQLite reads such a file without an error, but only up to the last time the
+/// log was written back. The earlier backup is the better copy then.
+#[test]
+fn a_database_that_lost_its_log_is_refused_and_not_backed_up_in_an_old_state() {
+    let tmp = tempdir("lost-log");
+    let live = tmp.join("live.db");
+    let connection = Connection::open(&live).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY);
+             PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (1);",
+        )
+        .unwrap();
+    let lost = tmp.join("lost.db");
+    fs::copy(&live, &lost).unwrap();
+    fs::write(tmp.join("lost.db-shm"), []).unwrap();
+    for refusal in [
+        capture_whole(&tmp, &lost).map(drop).unwrap_err(),
+        capture_pages(&tmp, &lost).map(drop).unwrap_err(),
+    ] {
+        assert!(refusal.is_source_fault(), "{refusal:?}");
+        assert!(
+            format!("{refusal:?}").contains("-wal companion is absent"),
+            "{refusal:?}"
+        );
+    }
+    capture_whole(&tmp, &live).expect("nothing is missing here");
+    drop(connection);
+    fs::remove_dir_all(tmp).unwrap();
+}

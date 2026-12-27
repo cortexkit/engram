@@ -189,7 +189,7 @@ impl EngramStore {
         })
     }
 
-    /// When the third-newest request of `computer` since `since_ms` came, if there
+    /// When the third-newest request of `computer` in `(since_ms, now_ms]` came, if there
     /// are that many. One that a person allowed doesn't count: this keeps a
     /// computer from flooding a person with cards, and that one was welcome.
     /// `failed` also comes only after a yes.
@@ -197,13 +197,15 @@ impl EngramStore {
         &self,
         computer: &str,
         since_ms: u64,
+        now_ms: u64,
     ) -> Result<Option<u64>, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.query_row(
                 "SELECT created_at_ms FROM backup_join_offers WHERE computer=?1 AND created_at_ms>?2
+                   AND created_at_ms<=?3
                    AND phase NOT IN ('authorized','approving','approved','failed')
                  ORDER BY created_at_ms DESC LIMIT 1 OFFSET 2",
-                params![computer, sql_u64(since_ms)?],
+                params![computer, sql_u64(since_ms)?, sql_u64(now_ms)?],
                 |row| get_unsigned(row, 0),
             ).optional()
         })
@@ -258,10 +260,27 @@ impl EngramStore {
         })
     }
 
+    /// The joins for which this computer began to change the account's list and that
+    /// were never handed their answer: running ones, and those that ended with the
+    /// other computer still on the list. A failed join loses its challenge once
+    /// nothing of it is left there.
+    pub fn unanswered_backup_join_offers(&self) -> Result<Vec<BackupJoinOffer>, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM backup_join_offers
+                 WHERE phase IN ('approving','failed') AND challenge_id IS NOT NULL
+                 ORDER BY created_at_ms,request"
+            ))?
+            .query_map([], decode)?
+            .collect()
+        })
+    }
+
     pub fn prune_backup_join_offers(&self, before_ms: u64) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             conn.execute(
-                "DELETE FROM backup_join_offers WHERE phase NOT IN ('authorized','approving') AND finished_at_ms<=?1",
+                "DELETE FROM backup_join_offers WHERE phase NOT IN ('authorized','approving') AND finished_at_ms<=?1
+                   AND NOT (phase='failed' AND challenge_id IS NOT NULL)",
                 [sql_u64(before_ms)?],
             )?;
             Ok(())
@@ -278,6 +297,15 @@ impl EngramStore {
                 )
                 .optional()?
                 .unwrap_or(0))
+        })
+    }
+
+    /// Read the answers of Approvals from the beginning again, because its
+    /// numbers started over. `save_backup_join_consent_cursor` never goes back.
+    pub fn restart_backup_join_consent_cursor(&self) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM backup_join_consent_cursor", [])?;
+            Ok(())
         })
     }
 
@@ -429,6 +457,11 @@ mod tests {
         store.wipe_backup_plane().unwrap();
         assert!(store.backup_join_offer("request").unwrap().is_some());
         assert_eq!(store.backup_join_consent_cursor().unwrap(), 3);
+        store.restart_backup_join_consent_cursor().unwrap();
+        assert_eq!(store.backup_join_consent_cursor().unwrap(), 0);
+        store.save_backup_join_consent_cursor(2).unwrap();
+        store.save_backup_join_consent_cursor(1).unwrap();
+        assert_eq!(store.backup_join_consent_cursor().unwrap(), 2);
         store.clear_for_unenroll().unwrap();
         assert!(store.backup_join_offer("request").unwrap().is_none());
         assert_eq!(store.backup_join_consent_cursor().unwrap(), 0);

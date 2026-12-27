@@ -8,8 +8,8 @@
 //! would hit every other entry as well and has to be seen.
 
 use super::{
-    is_engram_settings, CapturePlan, CaptureRoots, EntryRoot, Journal, PageDbClosureNeed,
-    StageError, StagedItem,
+    is_engram_settings, CapturePlan, CaptureRoots, CaptureSkipCause, EntryRoot, Journal,
+    PageDbClosureNeed, StageError, StagedItem,
 };
 #[cfg(feature = "capture-db")]
 use super::{page_db_closure_need, CaptureMechanism, PageDbStatus};
@@ -30,6 +30,16 @@ pub trait SourceFaults {
     /// last good copy, or `None` if there is no copy. An error ends the
     /// capture.
     fn set_aside(&mut self, fault: SourceFault) -> Result<Option<Vec<StagedItem>>, StageError>;
+
+    /// The items of the last good copy of a folder that people fill, or `None` if
+    /// there is no copy. Its source is fine, but the backup has no room for it.
+    fn last_copy(&mut self, _entry_id: &str) -> Result<Option<Vec<StagedItem>>, StageError> {
+        Ok(None)
+    }
+
+    /// The copy that this returned for `entry_id` doesn't fit into the backup
+    /// either, so nothing stands in for the entry.
+    fn copy_left_out(&mut self, _entry_id: &str) {}
 }
 
 /// For a capture that asked for exactly these entries: any fault ends it.
@@ -63,6 +73,26 @@ fn out_of_resources(error: &std::io::Error) -> bool {
 }
 
 impl StageError {
+    pub(super) fn workspace_skip(&self) -> Option<(CaptureSkipCause, String)> {
+        let cause = match self {
+            Self::FiletreeSourceIo { error, .. }
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                CaptureSkipCause::WorkspaceUnavailable
+            }
+            Self::FiletreeSourceIo { .. } if self.is_source_fault() => {
+                CaptureSkipCause::WorkspaceUnreadable
+            }
+            Self::SymlinkRoot(_) => CaptureSkipCause::WorkspaceSymlink,
+            Self::WorkspaceRootKindChanged { .. } => CaptureSkipCause::WorkspaceRootKindChanged,
+            Self::InvalidItemPath(_) | Self::ItemPathCollision { .. } => {
+                CaptureSkipCause::WorkspaceInvalidName
+            }
+            _ => return None,
+        };
+        Some((cause, format!("workspace source skipped: {self:?}")))
+    }
+
     /// Whether the entry's own data is at fault. Everything else fails the
     /// whole capture.
     pub fn is_source_fault(&self) -> bool {
@@ -120,6 +150,39 @@ impl crate::capture_db::DbCaptureError {
 }
 
 impl Journal {
+    /// Report the paths of a folder that weren't walked. For those in `unread` the
+    /// earlier copy stands in: their module's list was rejected, so nobody knows
+    /// what it keeps on this computer.
+    pub(super) fn record_pruned(
+        &mut self,
+        entry_id: &str,
+        root: &std::path::Path,
+        basename: Option<&str>,
+        pruned: &[std::path::PathBuf],
+        unread: &super::filetree_walk::PrunedPaths,
+    ) {
+        for path in pruned {
+            let reason = if super::filetree_walk::is_pruned(path, unread) {
+                self.unreadable_items
+                    .entry(entry_id.to_owned())
+                    .or_default()
+                    .extend(super::filetree_item_path(root, path, basename));
+                format!(
+                    "not read, because {} and may keep parts of it on this computer; if an earlier \
+                     backup has a copy, that one is kept",
+                    super::filetree_walk::LIST_REJECTED
+                )
+            } else {
+                "declared non-portable and not walked".into()
+            };
+            self.record_skip(
+                entry_id.to_owned(),
+                super::CaptureSkipCause::NonPortablePathPruned,
+                format!("path '{}' {reason}", path.display()),
+            );
+        }
+    }
+
     /// Report the files of a folder that couldn't be read. If nothing in it
     /// could be read, the folder itself is at fault, and an empty entry must
     /// not replace its earlier copy.
@@ -145,18 +208,19 @@ impl Journal {
             super::CaptureSkipCause::FileUnreadable,
             super::bounded_path_report("could not be read: ", root, basename, &unreadable),
         );
-        self.unreadable_items.insert(
-            entry_id.to_owned(),
-            unreadable
-                .iter()
-                .filter_map(|path| super::filetree_item_path(root, path, basename))
-                .collect(),
-        );
+        self.unreadable_items
+            .entry(entry_id.to_owned())
+            .or_default()
+            .extend(
+                unreadable
+                    .iter()
+                    .filter_map(|path| super::filetree_item_path(root, path, basename)),
+            );
         Ok(())
     }
 
-    /// Add the earlier copies of the files that this capture couldn't read,
-    /// and return how many there are. Without them the new copy of the folder
+    /// Add the earlier copies of the files that this capture couldn't or must not
+    /// read, and return how many there are. Without them the new copy of the folder
     /// would replace the only one that still holds these files.
     pub fn keep_unreadable_items(&mut self, entry_id: &str, earlier: Vec<StagedItem>) -> usize {
         let (Some(paths), Some(items)) = (
@@ -254,6 +318,15 @@ impl CaptureRoots<'_> {
         entry: &crate::catalog::PlannedEntry,
         now: std::time::SystemTime,
     ) -> Result<PageDbClosureNeed, StageError> {
+        if entry.filled_by_people {
+            // It takes what the others leave. An estimate would take room from
+            // them, and capture reports whatever is wrong with the source.
+            return Ok(PageDbClosureNeed {
+                floor: 0,
+                estimate: 0,
+                weight: 0,
+            });
+        }
         let is_settings = is_engram_settings(plan, entry);
         match self.filetree_pack_reserve(plan, entry, now, is_settings) {
             // Capture looks at these sources again, in case they appear or

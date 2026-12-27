@@ -10,7 +10,10 @@ use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig, ServerConnection, Stre
 
 use super::{client_builder, CloudTarget};
 use crate::cloud::cut_off::CutOffClient;
-use crate::https::{client_config, CERTIFICATE_UNVERIFIED_CODE, CERTIFICATE_UNVERIFIED_MESSAGE};
+use crate::https::{
+    client_config, name_local_fault, LocalFault, CERTIFICATE_UNVERIFIED_CODE,
+    CERTIFICATE_UNVERIFIED_MESSAGE,
+};
 use rustls::crypto::aws_lc_rs;
 
 mod fixtures;
@@ -174,7 +177,22 @@ fn cloud_https_child() {
             assert_eq!(alpn.as_deref(), Some(b"http/1.1".as_slice()));
             assert!(cortexkit_tls::used_computer_list());
         }
-        "wrong-name" | "expired" => {
+        // By this computer's clock. The certificate may be fine, so this doesn't stop
+        // the schedule, and the sentence names the clock.
+        "expired" => {
+            let upload = upload.map(|reply| reply.status).unwrap_err();
+            for failure in [upload, super::classify_send_error(reply.unwrap_err())] {
+                let error = failure.into_cloud_error();
+                assert!(error.is_outage(), "{error:?}");
+                let refusal = ("cloud_unreachable".into(), format!("{error:?}"));
+                let (code, message) = name_local_fault(refusal);
+                assert_eq!(code, LocalFault::CertificateDate.code());
+                assert_eq!(message, LocalFault::CertificateDate.message());
+            }
+            assert_eq!(alpn, None);
+            assert!(!cortexkit_tls::used_computer_list());
+        }
+        "wrong-name" => {
             assert!(matches!(
                 upload.map(|reply| reply.status),
                 Err(super::AttemptError::Answered(

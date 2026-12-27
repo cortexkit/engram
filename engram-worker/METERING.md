@@ -38,6 +38,9 @@ content-shaped dimension exists.
 | `egress_bytes` | counted | Bytes of object GET bodies when the request carries a restore pin, and of wrapper GET bodies, from the edge's meter post. R2 egress costs us nothing, but the contract registry lists the resource. | Exact for those bodies when the report lands; unpinned object GETs and account-object JSON responses are not counted. |
 | `worker_cpu_ms` | approximated | Not emitted: workers-rs exposes no trustworthy per-account CPU clock, and no value is fabricated. | n/a |
 
+Cloudflare's SQLite cursor `rows_read` and `rows_written` counters measure billed
+database work; SQLite's affected-row count is not a substitute.
+
 Successful standalone `v3.device_lease_renew` requests are excluded from the
 durable `worker_requests`, `do_requests`, and `do_sql_rows_*` totals reported
 to the account service. They update only the deadline on the existing device lease row and
@@ -84,7 +87,9 @@ represents one Worker request and at least one Class B operation, including GET
 points recorded before PUT metering. Failures to log a point undercount usage.
 
 At ten minutes past each UTC hour, the cron queries each of the last 24 complete
-hours using the `CF_ACCOUNT_ID` var and `ENGRAM_ANALYTICS_TOKEN` secret. The
+hours using the `CF_ACCOUNT_ID` var and `ENGRAM_ANALYTICS_TOKEN` secret. At
+12:10 UTC it queries 46 hours instead, leaving some room before the account's
+48-hour intake limit. The
 query weights each sampled point by `_sample_interval`, the number of original
 points it represents, so an hour in which Analytics Engine sampled is billed
 an estimate rather than an exact count. The account object adds the totals to
@@ -92,9 +97,10 @@ an estimate rather than an exact count. The account object adds the totals to
 for the combined source hour, pruning receipts older than 48 hours as it
 records new counts.
 Bytes are not added to `egress_bytes` or `restored_bytes`. A missing
-token or failed query logs and leaves counts unchanged; the next run queries
-the window again.
-A longer outage can lose counts outside that window. Points that become visible
+token or failed query leaves counts unchanged. A failed run logs an error with
+the age of the oldest hour in the catch-up window that might still be missing.
+The next run queries its window again. A longer outage can lose counts outside
+that window. Points that become visible
 after their account and hour were counted are not billed. Counts are dropped while
 an account is erased or purged, and source hours before or straddling a new
 enrollment's `metered_since` are discarded rather than billing the new

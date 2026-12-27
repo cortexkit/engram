@@ -21,7 +21,7 @@ pub(super) const SETTINGS_INVALID: &str = "Backup and Restore's settings can't b
 pub(super) const CATALOG_REJECTED: &str = "A module's backup description is refused, so its data isn't backed up. Send a doctor report for the module named here.";
 pub(super) const RESTORE_INTERRUPTED: &str = "An interrupted restore left files behind. Start Backup and Restore; it finishes or undoes the restore when it starts.";
 pub(super) const DISK_LOW: &str = "Little space is free on the disk that holds Backup and Restore's data, so new backups can't be prepared. Free space on this disk.";
-pub(super) const STORE_NEWER_THAN_PROGRAM: &str = "Backup and Restore's database was upgraded by a newer build, so this build won't start on it. Run `ck upgrade` to install the newest release.";
+pub(super) const STORE_NEWER_THAN_PROGRAM: &str = "Backup and Restore's database was last used by a newer version. This version goes on working with it. Run `ck upgrade` to install the newest release.";
 pub(super) const STAGING_MISSING: &str =
     "A backup waiting to upload lost its files on disk. The next backup captures that data again.";
 

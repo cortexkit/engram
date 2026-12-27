@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     handle_frame,
-    https::ProxyFault,
+    https::LocalFault,
     test_support::{ceremony_test_state, desktop_management_bind_frame, management_bind_frame},
     EngramState,
 };
@@ -230,15 +230,15 @@ async fn backup_enable_samples_match_management_frames() {
         ),
         (
             "failed_cloud_proxy_unreachable",
-            behind_proxy(ProxyFault::Unreachable),
+            behind_proxy(LocalFault::Unreachable),
         ),
         (
             "failed_cloud_proxy_refused",
-            behind_proxy(ProxyFault::Refused),
+            behind_proxy(LocalFault::Refused),
         ),
         (
             "failed_cloud_proxy_sign_in",
-            behind_proxy(ProxyFault::SignIn),
+            behind_proxy(LocalFault::SignIn),
         ),
         ("failed_internal", Setup::failure("internal")),
         (

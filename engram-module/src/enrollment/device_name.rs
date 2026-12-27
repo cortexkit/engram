@@ -78,13 +78,20 @@ fn marker_matches(kf: &KeystoreFile, ks: &Keystore, epoch: u32, name: &str) -> b
 static KNOWN_NAMES: Mutex<BTreeMap<[u8; 16], String>> = Mutex::new(BTreeMap::new());
 
 /// The name of `device`, if this process has read it so far. The cloud drops the
-/// name of a removed computer, so this may be the only place that knows it.
+/// name of a removed computer that has no backup, so this may be the only place
+/// that knows it.
 pub(crate) fn known(device: &[u8; 16]) -> Option<String> {
     KNOWN_NAMES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(device)
         .cloned()
+}
+
+/// As after a restart, for one computer. Other tests share the names.
+#[cfg(test)]
+pub(crate) fn forget(device: &[u8; 16]) {
+    KNOWN_NAMES.lock().unwrap().remove(device);
 }
 
 /// How a question names `device`, in at most `limit` characters: by its name

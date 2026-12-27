@@ -47,7 +47,7 @@ pub(super) const CREDIT_WIPE_MIGRATION: Migration = Migration {
     ",
 };
 
-fn advance_credit_marker(
+pub(super) fn advance_credit_marker(
     conn: &rusqlite::Connection,
     account_id: [u8; 16],
     deleted_at_ms: i64,
@@ -237,6 +237,35 @@ impl EngramStore {
         })
     }
 
+    /// Replace the signed act of a wipe that can no longer land, because another
+    /// record of the account's history has its place. `journal` is the wipe as it
+    /// was read. Fails, changing nothing, if the saved one is no longer the same
+    /// or if the cloud's part of it is already over. What is known about earlier
+    /// deletions for lack of credit goes on to the new act.
+    pub fn replace_prepared_backup_wipe(
+        &self,
+        journal: &super::BackupWipeJournal,
+        record_wire: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        if record_wire.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "a prepared backup wipe needs its signed act".into(),
+            ));
+        }
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "UPDATE backup_wipe_journal SET record_wire=?1,
+                     credit_noted_act=CASE WHEN credit_noted_act=record_wire THEN ?1 END
+                 WHERE id=1 AND account_id=?2 AND record_wire=?3 AND phase='prepared'",
+                params![record_wire, journal.account_id, journal.record_wire],
+            )?;
+            if changed != 1 {
+                return Err(super::store_conflict("backup_wipe_journal_changed"));
+            }
+            Ok(())
+        })
+    }
+
     pub fn adopted_credit_wipe_at(
         &self,
         account_id: [u8; 16],
@@ -266,6 +295,48 @@ impl EngramStore {
                 wipe_backup_plane_rows(conn)?;
             }
             Ok(changed)
+        })
+    }
+
+    /// End a wipe that was recorded here but never deleted anything, because the
+    /// cloud has deleted the backups for lack of credit since. `journal` is the
+    /// wipe as it was read. `clear` says whether that deletion removed what this
+    /// computer's records describe. Fails, changing nothing, if the saved wipe is
+    /// no longer the same or if the cloud's part of it is already over.
+    ///
+    /// A recorded act stays with `result_json` as the answer for a repeated call.
+    /// A record that only waited for a running wipe has no act to keep, so it
+    /// goes.
+    pub fn close_backup_wipe_after_credit_deletion(
+        &self,
+        journal: &super::BackupWipeJournal,
+        result_json: &str,
+        deleted_at_ms: u64,
+        clear: bool,
+    ) -> Result<(), EngramStoreError> {
+        let deleted_at_ms = sql_u64(deleted_at_ms)?;
+        self.with_session_change(None, |conn| {
+            let changed = if journal.phase == "joining" {
+                conn.execute(
+                    "DELETE FROM backup_wipe_journal
+                     WHERE id=1 AND account_id=?1 AND phase='joining'",
+                    params![journal.account_id],
+                )?
+            } else {
+                conn.execute(
+                    "UPDATE backup_wipe_journal SET phase='complete',result_json=?1
+                     WHERE id=1 AND account_id=?2 AND record_wire=?3 AND phase='prepared'",
+                    params![result_json, journal.account_id, journal.record_wire],
+                )?
+            };
+            if changed != 1 {
+                return Err(super::store_conflict("backup_wipe_journal_changed"));
+            }
+            advance_credit_marker(conn, journal.account_id, deleted_at_ms)?;
+            if clear {
+                wipe_backup_plane_rows(conn)?;
+            }
+            Ok(())
         })
     }
 
@@ -353,6 +424,135 @@ mod tests {
         assert!(store.generation(Some(generation)).unwrap().is_none());
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn only_the_unsent_act_that_was_read_can_be_replaced() {
+        let directory = crate::tests::store_dir();
+        let store = EngramStore::open(&crate::tests::descriptor_at(&directory)).unwrap();
+        let account = [9; 16];
+        store.prepare_backup_wipe(account, b"first", false).unwrap();
+        let first = store.backup_wipe_journal().unwrap().unwrap();
+        store
+            .replace_prepared_backup_wipe(&first, b"second")
+            .unwrap();
+        let second = store.backup_wipe_journal().unwrap().unwrap();
+        assert_eq!(second.record_wire, b"second");
+        assert_eq!(second.phase, "prepared");
+        assert!(first.credit_noted && second.credit_noted);
+
+        assert!(store
+            .replace_prepared_backup_wipe(&first, b"third")
+            .is_err());
+        assert!(store.replace_prepared_backup_wipe(&second, b"").is_err());
+        assert_eq!(store.backup_wipe_journal().unwrap().unwrap(), second);
+
+        store.advance_backup_wipe(&second, None).unwrap();
+        let over = store.backup_wipe_journal().unwrap().unwrap();
+        assert_eq!(over.phase, "cloud_complete");
+        assert!(store
+            .replace_prepared_backup_wipe(&second, b"third")
+            .is_err());
+        assert!(store.replace_prepared_backup_wipe(&over, b"third").is_err());
+        assert_eq!(store.backup_wipe_journal().unwrap().unwrap(), over);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The version before this one can replace a finished wipe, or sign an unsent
+    /// one again, without having noted the deletions for lack of credit.
+    #[test]
+    fn a_wipe_of_the_previous_version_does_not_count_as_recorded_after_deletions() {
+        let directory = crate::tests::store_dir();
+        let store = EngramStore::open(&crate::tests::descriptor_at(&directory)).unwrap();
+        let account = [9; 16];
+        let noted = || store.backup_wipe_journal().unwrap().unwrap().credit_noted;
+        let older = |sql: &str| {
+            store
+                .with_conn_fenced(|conn| conn.execute(sql, params![b"older"]))
+                .unwrap()
+        };
+        for phase in ["prepared", "complete"] {
+            store.prepare_backup_wipe(account, b"act", false).unwrap();
+            assert!(noted());
+            if phase == "complete" {
+                let recorded = store.backup_wipe_journal().unwrap().unwrap();
+                store
+                    .close_backup_wipe_after_credit_deletion(&recorded, "{}", 7_000, false)
+                    .unwrap();
+            }
+            assert_eq!(
+                older(
+                    "UPDATE backup_wipe_journal
+                     SET record_wire=?1,phase='prepared',result_json=NULL"
+                ),
+                1
+            );
+            assert!(!noted(), "{phase}");
+            let recorded = store.backup_wipe_journal().unwrap().unwrap();
+            store
+                .replace_prepared_backup_wipe(&recorded, b"signed again")
+                .unwrap();
+            assert!(!noted(), "signing it again tells nothing new");
+            older("DELETE FROM backup_wipe_journal WHERE ?1 IS NOT NULL");
+        }
+        // A call that joins a running wipe has noted nothing either.
+        store.prepare_backup_wipe(account, b"", false).unwrap();
+        assert!(!noted());
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_deletion_for_lack_of_credit_ends_only_a_wipe_that_deleted_nothing() {
+        let account = [9; 16];
+        for (act, clear) in [(&b"act"[..], true), (&b"act"[..], false), (&b""[..], true)] {
+            let directory = crate::tests::store_dir();
+            let store = EngramStore::open(&crate::tests::descriptor_at(&directory)).unwrap();
+            let generation = store
+                .record_generation_full(
+                    store.reserve_generation().unwrap(),
+                    [3; 16],
+                    [4; 32],
+                    [5; 16],
+                    0,
+                    crate::ChunkPolicy::ContentDefined,
+                    1,
+                    1,
+                    &[],
+                    None,
+                )
+                .unwrap();
+            store.prepare_backup_wipe(account, act, false).unwrap();
+            let recorded = store.backup_wipe_journal().unwrap().unwrap();
+            store
+                .close_backup_wipe_after_credit_deletion(&recorded, "{}", 7_000, clear)
+                .unwrap();
+            assert!(!store.backup_wipe_unfinished().unwrap());
+            assert_eq!(store.adopted_credit_wipe_at(account).unwrap(), Some(7_000));
+            assert_eq!(
+                store.generation(Some(generation)).unwrap().is_none(),
+                clear,
+                "only a deletion that removed them clears the records of backups"
+            );
+            let kept = store.backup_wipe_journal().unwrap();
+            assert_eq!(
+                kept.map(|kept| kept.record_wire),
+                (!act.is_empty()).then(|| act.to_vec())
+            );
+
+            // A wipe that the cloud has carried out still has to clear the
+            // records here, whatever was deleted for lack of credit.
+            store.prepare_backup_wipe(account, b"next", true).unwrap();
+            let sent = store.backup_wipe_journal().unwrap().unwrap();
+            store.advance_backup_wipe(&sent, None).unwrap();
+            assert!(store
+                .close_backup_wipe_after_credit_deletion(&sent, "{}", 8_000, true)
+                .is_err());
+            assert_eq!(store.adopted_credit_wipe_at(account).unwrap(), Some(7_000));
+            drop(store);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     /// The computer that took a conversation over has the newer history.

@@ -1,17 +1,19 @@
 pub(crate) mod damaged;
 pub(crate) mod database_names;
+pub(crate) mod identity;
 pub(crate) mod job_plan;
 pub(crate) mod journal;
 #[cfg(any(unix, windows))]
 pub(crate) mod private_target;
 pub(crate) mod recovery;
+pub(crate) mod repeated_reads;
 mod selection;
 pub(crate) mod source;
 pub(crate) use job_plan::validate_job_params;
 
 use database_names::DatabaseRestoreNames;
 pub(crate) use journal::*;
-use selection::{RestoreSelection, ScopedPaths};
+use selection::{install_groups, refuse_mixed_database, RestoreSelection, ScopedPaths};
 pub(crate) use source::*;
 
 use crate::generation_deletions::{
@@ -20,7 +22,8 @@ use crate::generation_deletions::{
 use crate::*;
 
 /// Test seam: runs before each `restore.run` entry install with the entry ID
-/// and its live target, so a test can change the target between entries.
+/// and its live target, so a test can change the target between entries. For a
+/// database and its logs it runs before the first of them is installed.
 #[cfg(test)]
 pub(crate) type RestoreEntryHook = Box<dyn FnMut(&str, &Path)>;
 
@@ -33,6 +36,9 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
     // Runs after the swap and can reject the replacement during validation.
     pub(crate) static RESTORE_AFTER_ENTRY_SWAP: std::cell::RefCell<Option<RestoreAfterSwapHook>> =
+        const { std::cell::RefCell::new(None) };
+    // Runs after the journal commits, before the installer can clean up.
+    static RESTORE_AFTER_ENTRY_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     // Runs when the verified prepared tree hands cleanup over to the install,
     // just before Installing is recorded, so a test can change the live target
@@ -64,10 +70,17 @@ pub(crate) fn target_in_use_refusal(path: &Path, already_done: &str) -> (String,
     )
 }
 
-fn unsupported_reparse_point_refusal(path: &Path, tag: u32) -> (String, String) {
+/// `committed` lists the entries of this run that are already in place.
+fn unsupported_reparse_point_refusal(
+    path: &Path,
+    tag: u32,
+    committed: &[String],
+) -> (String, String) {
     let path = path.display().to_string();
-    let message =
-        format!("restore cannot plan through {path}: unsupported reparse point (tag {tag:#010x})");
+    let message = name_committed(
+        format!("restore cannot plan through {path}: unsupported reparse point (tag {tag:#010x})"),
+        committed,
+    );
     (
         "target_unsupported_reparse_point".into(),
         json!({"message": message, "path": path}).to_string(),
@@ -113,7 +126,7 @@ pub(crate) fn manifest_entries_refusal(
 fn restore_plan_error(error: engram_core::restore::RestoreError) -> (String, String) {
     match error {
         engram_core::restore::RestoreError::UnsupportedReparsePoint { path, tag } => {
-            unsupported_reparse_point_refusal(&path, tag)
+            unsupported_reparse_point_refusal(&path, tag, &[])
         }
         other => ("restore_failed".into(), format!("plan: {other:?}")),
     }
@@ -142,37 +155,106 @@ fn restore_plan_json(
         .collect()
 }
 
+/// Add to a refusal what this run has already put in place and leaves there. Whoever
+/// reads that one entry was refused would otherwise think that nothing changed.
+fn name_committed(mut message: String, committed: &[String]) -> String {
+    if !committed.is_empty() {
+        if !message.ends_with('.') {
+            message.push('.');
+        }
+        message.push_str(&format!(
+            " Entries already committed by this restore stay committed: {}.",
+            committed.join(", ")
+        ));
+    }
+    message
+}
+
+/// Refuse if a log changed or appeared beside `entry` while it was swapped in. `rest`
+/// holds the files that belong to it and are still to be installed.
+fn refuse_late_log<'a>(
+    run: &engram_core::restore::RestoreRun<'_>,
+    entry: &str,
+    group_targets: impl Iterator<Item = &'a Path> + Clone,
+    mut rest: impl Iterator<
+        Item = (
+            &'a engram_core::commit::Entry,
+            &'a [engram_core::restore::PlannedChange],
+        ),
+    >,
+    labels: &ScopedPaths,
+) -> Result<(), (String, String)> {
+    // A name can start resolving to a selected file during the swap. Only this
+    // group is checked together, so no other group's target can waive a refusal.
+    selection::refuse_mixed_database_among(entry, &run.targets, group_targets, labels)?;
+    let Some((log, _)) = rest.find(|(other, plan)| !run.is_unchanged(&other.entry_id, plan)) else {
+        return Ok(());
+    };
+    Err((
+        "restore_plan_changed".into(),
+        format!(
+            "{} changed during the restore. Close the program that uses the database, and run the \
+             restore again.",
+            run.targets[&log.entry_id].display()
+        ),
+    ))
+}
+
 /// Map one entry's install failure in `restore.run` to its wire error.
-/// `committed` lists the entries of this run that committed before it.
+/// `committed` lists the entries of this run that committed before it. Every
+/// message names them.
 pub(crate) fn restore_install_refusal(
     entry_id: &str,
     error: engram_core::restore::RestoreError,
     committed: &[String],
 ) -> (String, String) {
-    match error {
-        engram_core::restore::RestoreError::PreparedContentChanged { entry_id, path } => (
-            "restore_prepared_content_changed".into(),
+    use engram_core::restore::RestoreError;
+    let (code, message) = match error {
+        // Both messages are JSON and name the entries themselves.
+        RestoreError::TargetInUse { path, .. } => {
+            return target_in_use_refusal(
+                &path,
+                &if committed.is_empty() {
+                    format!("No entry of this restore was committed; {entry_id} and later entries were not installed.")
+                } else {
+                    format!(
+                        "Entries already committed by this restore stay committed: {}; {entry_id} and later entries were not installed.",
+                        committed.join(", ")
+                    )
+                },
+            )
+        }
+        RestoreError::UnsupportedReparsePoint { path, tag } => {
+            return unsupported_reparse_point_refusal(&path, tag, committed)
+        }
+        RestoreError::PreparedContentChanged { entry_id, path } => (
+            "restore_prepared_content_changed",
             format!("verified replacement for {entry_id} changed at {}; original was not parked", path.display()),
         ),
-        engram_core::restore::RestoreError::PreparedExpectationMissing { entry_id } => (
-            "restore_prepared_expectation_missing".into(),
+        RestoreError::PreparedExpectationMissing { entry_id } => (
+            "restore_prepared_expectation_missing",
             format!("{entry_id}: installation requires durable prepared-file expectations; prepare the entry again"),
         ),
-        engram_core::restore::RestoreError::JournalWrite(error) => (
-            "restore_journal_failed".to_string(),
+        RestoreError::JournalWrite(error) => (
+            "restore_journal_failed",
             format!("install {entry_id}: {error}"),
         ),
-        engram_core::restore::RestoreError::PostSwapJournalFailure { write, rollback } => (
-            "restore_journal_failed".into(),
+        RestoreError::PostSwapJournalFailure { write, rollback } => (
+            "restore_journal_failed",
             format!("install {entry_id}: {write:?}; rollback incomplete: {rollback:?}"),
         ),
-        engram_core::restore::RestoreError::PlanChanged {
+        RestoreError::PlanChanged {
             entry_id,
             consequences,
         } => (
-            "restore_plan_changed".to_string(),
+            "restore_plan_changed",
             format!(
-                "restore target changed after consent for {entry_id}; refusing before installation: {}",
+                "restore target changed after consent for {entry_id}; {}: {}",
+                if committed.is_empty() {
+                    "refusing before installation"
+                } else {
+                    "it and later entries were not installed"
+                },
                 consequences
                     .iter()
                     .map(|change| format!("{}:{:?}", change.path, change.action))
@@ -180,24 +262,9 @@ pub(crate) fn restore_install_refusal(
                     .join(", ")
             ),
         ),
-        engram_core::restore::RestoreError::TargetInUse { path, .. } => target_in_use_refusal(
-            &path,
-            &if committed.is_empty() {
-                format!("No entry of this restore was committed; {entry_id} and later entries were not installed.")
-            } else {
-                format!(
-                    "Entries already committed by this restore stay committed: {}; {entry_id} and later entries were not installed.",
-                    committed.join(", ")
-                )
-            },
-        ),
-        engram_core::restore::RestoreError::UnsupportedReparsePoint { path, tag } =>
-            unsupported_reparse_point_refusal(&path, tag),
-        other => (
-            "restore_failed".to_string(),
-            format!("install {entry_id}: {other:?}"),
-        ),
-    }
+        other => ("restore_failed", format!("install {entry_id}: {other:?}")),
+    };
+    (code.into(), name_committed(message, committed))
 }
 
 /// Scratch creation may create a missing target parent. On a dry run or an
@@ -254,6 +321,54 @@ fn restore_row(
     store.generation(rank)
 }
 
+/// Ask the cloud to delete nothing that the restore of this backup reads.
+///
+/// A backup that waits to upload is unknown to the cloud, unless only the reply
+/// to its upload was lost. What this computer doesn't have of it is what it
+/// reuses from the uploaded backup before it, so that one is held instead, or
+/// the newest one if that one is gone. If the cloud can hold none of them,
+/// nothing it still has is safe from deletion, but the restore can work without
+/// it. An object that is missing then stops it before it changes any file.
+fn hold_cloud_data(
+    target: &cloud::CloudTarget,
+    store: &engram_store::EngramStore,
+    account_id: [u8; 16],
+    device: [u8; 16],
+    rank: u64,
+    waiting: bool,
+    number_is_taken: bool,
+) -> Result<Option<cloud::CloudRestorePin>, (String, String)> {
+    // Under a number that belongs to a different backup, the cloud would hold
+    // that one's data instead.
+    let mut ranks = if number_is_taken {
+        Vec::new()
+    } else {
+        vec![rank]
+    };
+    if waiting {
+        let uploaded = [
+            store.publication_head_before(rank).map_err(store_error)?,
+            store.newest_publication_head().map_err(store_error)?,
+        ];
+        for head in uploaded.into_iter().flatten() {
+            if !ranks.contains(&head.device_seq) {
+                ranks.push(head.device_seq);
+            }
+        }
+    }
+    for rank in ranks {
+        match cloud::CloudRestorePin::acquire_generation(target.clone(), account_id, device, rank) {
+            Ok(pin) => return Ok(Some(pin)),
+            Err(cloud::CloudError::Rejected(409, body))
+                if waiting
+                    && cloud::typed_refusal_code(&body).as_deref()
+                        == Some("generation_not_restorable") => {}
+            Err(error) => return Err(("restore_pin_failed".into(), format!("{error:?}"))),
+        }
+    }
+    Ok(None)
+}
+
 fn private_target_requested(params: &serde_json::Value) -> Result<bool, (String, String)> {
     match params.get("privateTarget") {
         None => Ok(false),
@@ -275,13 +390,15 @@ impl EngramState {
     /// Params: { "generation": u64 (optional, default latest),
     /// "device": "<32 hex>" (optional; the device whose generation
     /// `generation` numbers — omitted means THIS device),
+    /// "manifestId": "<32 hex>" (optional, with "generation": refuse if that
+    /// number means another backup now),
     /// "targetRoot": "..." (optional for repo-only selections, whose
     /// exact checkout paths must still be bound roots in Agents and Projects),
     /// "privateTarget": bool (optional; requires an existing empty, private targetRoot),
     /// "allowDamaged": bool (optional, only with privateTarget: take a database
     /// that was already damaged when it was backed up, or can't be checked),
     /// "paths": ["..."] (optional entry IDs or entry ID/child paths),
-    /// "entry": "..." (legacy optional filter) }.
+    /// "entry": "..." (optional: look for the paths in this entry only) }.
     ///
     /// Generation numbers are per device, so the device is fixed before the
     /// number is looked up: the local ledger answers only for this device,
@@ -320,13 +437,28 @@ impl EngramState {
             Ok(generation_allows_offline(store, local.as_ref())?
                 || (own && rank.is_none() && local.is_none()))
         };
-        if let (Some(chain), Some(rank)) = (
-            self.generation_read_chain(ks, Some(&cloud), allow_offline)?,
-            local.as_ref().map(|row| row.device_seq).or(rank),
-        ) {
+        let choice = identity::Choice::of_restore(params)?;
+        // Without the cloud's answer, only the backups here can be checked.
+        let chain = self.generation_read_chain(ks, Some(&cloud), allow_offline)?;
+        let Some(rank) = local.as_ref().map(|row| row.device_seq).or(rank) else {
+            return Ok(());
+        };
+        if let Some(chain) = &chain {
             chain.check_requested(Some(&cloud), ks, device, rank, local.as_ref())?;
+            choice.number_is_taken(&cloud, ks, local.as_ref(), false)?;
         }
-        Ok(())
+        let found = match &local {
+            Some(row) => Some(row.manifest_object_id),
+            None if choice.names_manifest() && chain.is_some() => {
+                cloud_generation_row(&cloud, ks, device, rank, false)?
+                    .as_ref()
+                    .map(generation_manifest_id)
+                    .transpose()?
+            }
+            None => None,
+        };
+        // A backup that isn't there is refused when the restore looks for it.
+        found.map_or(Ok(()), |found| choice.check_manifest(found, rank))
     }
 
     pub(crate) fn restore_run_inner(
@@ -374,6 +506,8 @@ impl EngramState {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
         let requested_paths = parse_restore_paths(params)?;
+        let requested_entry = requested_entry(params)?;
+        let choice = identity::Choice::of_restore(params)?;
         let seq = params["generation"].as_u64();
         let requested_device = requested_generation_device(params)?;
         // The local ledger holds only this device's generations (it has no
@@ -442,6 +576,10 @@ impl EngramState {
         if let (Some(chain), Some(row)) = (&read_chain, &local) {
             chain.check(device, row.device_seq, Some(row.manifest_object_id))?;
         }
+        let number_is_taken = match &cloud {
+            Some(target) => choice.number_is_taken(target, &ks, local.as_ref(), job.is_none())?,
+            None => false,
+        };
         let (
             manifest_object_id,
             expected_commit_hash,
@@ -471,7 +609,7 @@ impl EngramState {
                     return Err(missing());
                 };
                 if let Some(rank) = seq {
-                    let row = cloud_generation_row(target, &ks, device, rank, job.is_some())?;
+                    let row = cloud_generation_row(target, &ks, device, rank, job.is_none())?;
                     let oid = row.as_ref().map(generation_manifest_id).transpose()?;
                     if let Some(chain) = &read_chain {
                         chain.check(device, rank, oid)?;
@@ -547,6 +685,7 @@ impl EngramState {
                 }
             }
         };
+        choice.check_manifest(manifest_object_id, generation_label)?;
         let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
         if !staging_dir.exists() && cloud.is_none() {
             return Err((
@@ -557,18 +696,20 @@ impl EngramState {
 
         // V2 restore pins the retained generation row before its first object
         // GET; the server scheduler treats that generation as one closure.
-        let restore_pin = cloud
-            .as_ref()
-            .map(|target| {
-                cloud::CloudRestorePin::acquire_generation(
-                    target.clone(),
-                    ks.account_id,
-                    generation_device,
-                    generation_label,
-                )
-            })
-            .transpose()
-            .map_err(|error| ("restore_pin_failed".to_string(), format!("{error:?}")))?;
+        let restore_pin = match cloud.as_ref() {
+            Some(target) => hold_cloud_data(
+                target,
+                store,
+                ks.account_id,
+                generation_device,
+                generation_label,
+                local
+                    .as_ref()
+                    .is_some_and(|generation| !generation.published),
+                number_is_taken,
+            )?,
+            None => None,
+        };
 
         // Read + open + verify the manifest (decode is parse-only; the
         // verification here is the authority: signature against the
@@ -577,10 +718,15 @@ impl EngramState {
         if let Some(job) = job {
             job.restore_boundary()?;
         }
-        let source = StagingSource {
+        let mut source = StagingSource {
             staging_dir,
             staging_root: kf.data_dir().join("staging").into(),
-            cloud: cloud.clone(),
+            cloud: cloud.clone().map(|target| match job {
+                // Without a limit, because a restore ends with the first object
+                // that can't be read.
+                Some(job) => target.with_read_run(cloud::ReadRun::default().until(job.stop())),
+                None => target,
+            }),
             cloud_holds_objects: ks.is_cloud_enrollment()
                 || local.as_ref().is_none_or(|generation| generation.published),
             restore_pin,
@@ -589,6 +735,7 @@ impl EngramState {
                 std::collections::BTreeSet::new(),
             )),
             job_reads: job.map(|job| Arc::new(job_plan::JobReads::new(Arc::clone(job)))),
+            repeated: None,
         };
         let (authenticated, manifest_wire_len) = source.read_manifest_root(
             manifest_object_id,
@@ -601,13 +748,12 @@ impl EngramState {
         }
         // Resolve selectors against the authenticated table before fetching
         // pieces: an unrelated entry's missing piece must not block restore.
-        let entry_filter = params["entry"].as_str();
-        let requested = (requested_paths.is_some() || entry_filter.is_some())
+        let requested = (requested_paths.is_some() || requested_entry.is_some())
             .then(|| {
                 RestoreSelection::resolve(
                     authenticated.entry_ids().into_iter().map(str::to_owned),
                     requested_paths.as_deref(),
-                    entry_filter,
+                    requested_entry,
                 )
             })
             .transpose()?;
@@ -616,6 +762,19 @@ impl EngramState {
             .map_or(engram_core::commit::Selection::All, |requested| {
                 engram_core::commit::Selection::Subset(requested.entry_ids())
             });
+        // Against the whole table: the entries of this restore alone don't show
+        // when the backup was made.
+        let mut read_earlier = authenticated.entries_read_earlier();
+        if let Some(requested) = &requested {
+            let selected = requested.entry_ids();
+            read_earlier.retain(|entry_id, _| selected.contains(entry_id));
+        }
+        let reply = |mut result: serde_json::Value| {
+            if !read_earlier.is_empty() {
+                result["readAtMs"] = json!(read_earlier);
+            }
+            echo_restore_paths(result, requested_paths.as_deref())
+        };
         let piece_keys = pieced_keys_from_keystore(&ks);
         let loaded = engram_core::commit::load_entries_batched(
             authenticated,
@@ -660,9 +819,8 @@ impl EngramState {
         };
         #[cfg(any(unix, windows))]
         if let Some(private_target) = private_target {
-            if !params["dryRun"].as_bool().unwrap_or(false) {
-                record_restored_author(store, origin, &entries)?;
-            }
+            let dry_run = params["dryRun"].as_bool().unwrap_or(false);
+            let restored_data = RestoredData::of(origin, &entries);
             let result = private_target.restore(private_target::Request {
                 restore_root: &kf.data_dir().join("restore"),
                 restore_id,
@@ -672,10 +830,13 @@ impl EngramState {
                 generation_label,
                 origin,
                 warnings: origin_warnings,
-                dry_run: params["dryRun"].as_bool().unwrap_or(false),
+                dry_run,
                 allow_damaged,
             })?;
-            return Ok(echo_restore_paths(result, requested_paths.as_deref()));
+            if !dry_run {
+                restored_data.remember(store)?;
+            }
+            return Ok(reply(result));
         }
         let mut targets = std::collections::BTreeMap::new();
         let bound_roots = if target_root.is_none() {
@@ -728,6 +889,9 @@ impl EngramState {
             )?,
             None => (entries, ScopedPaths::default()),
         };
+        for entry in &entries {
+            refuse_mixed_database(&entry.entry_id, &targets, &labels)?;
+        }
         if let Some(reads) = &source.job_reads {
             reads.plan(&source, &entries, manifest_object_id, manifest_wire_len)?;
         }
@@ -744,18 +908,15 @@ impl EngramState {
                     "path": path,
                 }));
             }
-            return Ok(echo_restore_paths(
-                json!({
-                    "generation": generation_label,
-                    "dryRun": true,
-                    "origin": origin.json(),
-                    "warnings": warnings,
-                    "plan": restore_plan_json(&preview.plan, &labels),
-                    "report": labels.report(preview.report),
-                    "detail": "dry run: no payload fetched or files written",
-                }),
-                requested_paths.as_deref(),
-            ));
+            return Ok(reply(json!({
+                "generation": generation_label,
+                "dryRun": true,
+                "origin": origin.json(),
+                "warnings": warnings,
+                "plan": restore_plan_json(&preview.plan, &labels),
+                "report": labels.report(preview.report),
+                "detail": "dry run: no payload fetched or files written",
+            })));
         }
         // SAFETY GUARDS (all default-on):
         // - overwrite: false → any Replace or Delete in the plan refuses
@@ -775,14 +936,18 @@ impl EngramState {
         // The backup directory holds the pre-restore copy so an
         // operator can undo a bad restore by hand, most usefully shortly after
         // the restore. Once every entry of this run is Committed, the copy is
-        // kept for PRE_RESTORE_COPY_RETENTION_SECS (7 days) after the commit and
-        // then removed by `sweep_restore_retention` at boot or on a scheduler
-        // pass. A copy whose run rolled back or never resolved is never removed
+        // kept until this computer's clock shows PRE_RESTORE_COPY_RETENTION_SECS
+        // (7 days) after the commit. A look of `sweep_restore_retention`, at boot
+        // or on a scheduler pass, only notes that. A second look at least a day
+        // later removes the copy. If the clock was days behind during the restore,
+        // the copy can therefore go about a day after the clock is right.
+        // A copy whose run rolled back or never resolved is never removed
         // automatically, since it may be the only record of the prior state.
-        // The seven-day expiry requires recorded keepBackup consent. Unconsented safety
+        // This expiry requires recorded keepBackup consent. Unconsented safety
         // copies go to restore-unconsented/<id> and are never removed automatically;
         // backup.status.unconsentedRestoreCopies exposes them for operator cleanup.
-        // backup.status.preRestoreCopies lists opted-in copies and their expiry.
+        // backup.status.preRestoreCopies lists opted-in copies and when
+        // the seven days end.
         let backup_dir = kf.data_dir().join("restore-backups").join(&restore_hex);
 
         let scratch_dirs = targets
@@ -798,6 +963,12 @@ impl EngramState {
                     })
             })
             .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
+        // The files of one pack are restored one after the other, so only
+        // chunks that several files share come up again.
+        source.repeated = repeated_reads::RepeatedReads::of(
+            repeated_reads::object_requests(entries.iter().flat_map(|entry| &entry.items))
+                .filter(|(_, kind)| *kind == engram_core::envelope::ObjectType::Chunk),
+        );
         let run = engram_core::restore::RestoreRun {
             scratch_dirs: scratch_dirs.clone(),
             targets: targets.clone(),
@@ -819,6 +990,7 @@ impl EngramState {
             store,
             restore_id,
             job: job.map(Arc::as_ref),
+            origin: Some(origin),
             detail: RestoreJournalDetail {
                 paths: requested_paths.clone(),
                 target_root: target_root.map(PathBuf::from).unwrap_or_default(),
@@ -859,6 +1031,9 @@ impl EngramState {
         // The overwrite gate uses the verified preparation, including the
         // assembled file digest that is not available in a PageDb preview.
         let mut plan = Vec::new();
+        // Where each entry's changes are in the plan, so that installing an
+        // entry doesn't search the changes of all the others.
+        let mut entry_plans = Vec::with_capacity(entries.len());
         let mut damaged = std::collections::BTreeMap::new();
         for entry in &entries {
             let preparation = journal
@@ -871,10 +1046,12 @@ impl EngramState {
                         format!("{}: missing verified preparation", entry.entry_id),
                     )
                 })?;
+            let start = plan.len();
             plan.extend(
                 run.plan_prepared_entry(&entry.entry_id, preparation)
                     .map_err(restore_plan_error)?,
             );
+            entry_plans.push(start..plan.len());
             let found = damaged::found(&entry.entry_id, preparation, &labels, true);
             if !found.is_empty() {
                 damaged.insert(entry.entry_id.clone(), found);
@@ -946,29 +1123,66 @@ impl EngramState {
             ));
         }
 
-        record_restored_author(store, origin, &entries)?;
-        let mut installed = Vec::new();
+        let mut installed = Vec::<String>::new();
         let mut cleanup_pending = Vec::new();
         let mut retained_unconsented_data = Vec::new();
         let mut kept_copies = std::collections::BTreeMap::new();
-        for entry in &entries {
-            if let Some(job) = job {
-                job.restore_boundary()?;
+        let groups = install_groups(&entries, &run.targets);
+        let order = groups
+            .iter()
+            .flat_map(|group| (0..group.len()).map(move |at| (group, at)));
+        let planned = |place: usize| (&entries[place], &plan[entry_plans[place].clone()]);
+        let install_refusal = |entry_id: &str, mut error, installed: &[String]| {
+            if let engram_core::restore::RestoreError::PlanChanged { consequences, .. } = &mut error
+            {
+                for change in consequences {
+                    let path = labels.display_leaf(&change.entry_id, &change.path);
+                    if path != change.path {
+                        change.path = path.into();
+                    }
+                }
             }
+            restore_install_refusal(entry_id, error, installed)
+        };
+        for (group, at) in order {
+            if at == 0 {
+                if let Some(job) = job {
+                    job.restore_boundary()?;
+                }
+                // Preparing can take hours, and a program can open its database in
+                // the meantime. The whole group is looked at while none of it is
+                // touched: a database must not be replaced if its log then can't be.
+                for (entry, _) in group.iter().map(|&place| planned(place)) {
+                    #[cfg(test)]
+                    RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().as_mut() {
+                            hook(&entry.entry_id, &run.targets[&entry.entry_id]);
+                        }
+                    });
+                    refuse_mixed_database(&entry.entry_id, &run.targets, &labels)
+                        .map_err(|(code, message)| (code, name_committed(message, &installed)))?;
+                }
+                // The install of an entry starts with this check, so one that is
+                // alone doesn't need it here.
+                if group.len() > 1 {
+                    for (entry, entry_plan) in group.iter().map(|&place| planned(place)) {
+                        let entry_id = &entry.entry_id;
+                        run.refuse_drift(entry_id, entry_plan, &journal)
+                            .map_err(|error| install_refusal(entry_id, error, &installed))?;
+                    }
+                }
+            }
+            let (entry, entry_plan) = planned(group[at]);
+            // What a look during the swap has found. The install only takes a text.
+            let late_refusal = std::cell::RefCell::new(None);
             // Final verification leaves the scratch guards armed to reclaim
             // prepared plaintext on refusal. Once verification passes, the
             // handoff preserves scratch: after the Installing record it can
             // hold the only pre-restore copy.
-            #[cfg(test)]
-            RESTORE_BEFORE_ENTRY_INSTALL.with(|hook| {
-                if let Some(hook) = hook.borrow_mut().as_mut() {
-                    hook(&entry.entry_id, &run.targets[&entry.entry_id]);
-                }
-            });
             let outcome = run
                 .install_entry_with_cleanup_handoff(
                     &entry.entry_id,
-                    &plan,
+                    entry_plan,
                     &mut journal,
                     || {
                         work_cleanup.disarm();
@@ -989,7 +1203,17 @@ impl EngramState {
                                 hook(&entry.entry_id, &run.scratch_dirs[&entry.entry_id])
                             })
                         })?;
-                        Ok(())
+                        // Replacing a large database takes long enough for a program
+                        // to write to its log.
+                        let group_targets = group
+                            .iter()
+                            .map(|&place| run.targets[&entries[place].entry_id].as_path());
+                        let rest = group[at + 1..].iter().map(|&place| planned(place));
+                        refuse_late_log(&run, &entry.entry_id, group_targets, rest, &labels)
+                            .map_err(|refusal| {
+                                *late_refusal.borrow_mut() = Some(refusal);
+                                "a log changed during the swap".to_owned()
+                            })
                     },
                 )
                 .map_err(|error| {
@@ -1015,7 +1239,28 @@ impl EngramState {
                                 Some(RestoreState::Prepared | RestoreState::RolledBack)
                             )
                         });
-                    let refusal = restore_install_refusal(&entry.entry_id, error, &installed);
+                    let refusal = match late_refusal.take() {
+                        Some((code, message))
+                            if !unrecovered
+                                && matches!(error, RestoreError::ValidationFailed(_)) =>
+                        {
+                            // The original is back in its place, so the scratch folder
+                            // beside it holds nothing any more.
+                            let scratch = run.scratch_dirs[&entry.entry_id].clone();
+                            drop(ProvisionalDirectory::new(scratch));
+                            let live = run.targets[&entry.entry_id].display();
+                            let neither = if at == 0 && group.len() > 1 {
+                                " Neither the database nor its log was restored."
+                            } else {
+                                ""
+                            };
+                            let message = format!(
+                                "{live} had just been replaced and is back as it was.{neither} {message}"
+                            );
+                            (code, name_committed(message, &installed))
+                        }
+                        _ => install_refusal(&entry.entry_id, error, &installed),
+                    };
                     if unrecovered {
                         // Leave the run's trees for recovery; the live owner must
                         // not restart while the journal and disk can disagree.
@@ -1027,10 +1272,15 @@ impl EngramState {
                     refusal
                 })?;
             if let Some(retained) = outcome.retained_unconsented_data {
+                let paths: Vec<_> = retained
+                    .unconsented_paths
+                    .iter()
+                    .map(|path| labels.display_leaf(&retained.entry_id, path))
+                    .collect();
                 retained_unconsented_data.push(json!({
                     "entry": retained.entry_id,
                     "path": retained.path,
-                    "unconsentedPaths": retained.unconsented_paths,
+                    "unconsentedPaths": paths,
                 }));
             }
             if let Some(error) = outcome.cleanup_error {
@@ -1094,7 +1344,7 @@ impl EngramState {
         }
         let damaged: Vec<_> = journal.detail.damaged.into_values().flatten().collect();
         damaged::add_to(&mut result, &damaged);
-        Ok(echo_restore_paths(result, requested_paths.as_deref()))
+        Ok(reply(result))
     }
 }
 
