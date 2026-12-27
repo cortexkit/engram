@@ -140,6 +140,7 @@ pub(crate) const EGRESS_BUFFER: usize = 64;
     reason = "answers the command line, and tells whoever started the daemon why it stopped"
 )]
 pub(crate) fn main() -> std::process::ExitCode {
+    subc_os::process_name::restore();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some((command, doctor_args)) = args.split_first() {
         if command == "doctor" {
