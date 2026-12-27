@@ -3088,7 +3088,7 @@ fn pagedb_prepared_assembled_bytes_changed_refuses_install() {
     // database, so structural validation alone would accept this mutation.
     bytes[63] ^= 1;
     fs::write(&prepared, &bytes).unwrap();
-    assert_eq!(restored_database_finding(&prepared), None);
+    assert_eq!(restored_database_finding(&prepared, None), None);
     let plan = run.plan_entry("db").unwrap();
     let result = run.install_entry("db", &plan, &mut journal, &|_| Ok(()));
     assert!(
