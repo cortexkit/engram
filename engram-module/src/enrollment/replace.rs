@@ -182,9 +182,13 @@ pub(super) fn remove_local_copies(kf: &KeystoreFile) -> Result<(), Refusal> {
 impl EngramState {
     /// Whether to offer the way back.
     pub(crate) fn fell_out(&self) -> Option<FellOut> {
+        let report = self.keystore.as_ref()?.reporting_enrollment(false).ok()??;
+        self.fell_out_of(&report.state)
+    }
+
+    pub(crate) fn fell_out_of(&self, state: &PersistedState) -> Option<FellOut> {
         let kf = self.keystore.as_ref()?;
-        let state = kf.reporting_enrollment(false).ok()??.state;
-        if self.account_is_gone(&state)
+        if self.account_is_gone(state)
             || !(state.cloud_account || state.cloud_quota_bytes.is_some())
         {
             return None;

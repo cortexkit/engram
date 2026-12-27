@@ -250,6 +250,14 @@ impl Computer {
         wait_overview(&mut self.app.0, self.app.1, &mut self.corr, wanted).await
     }
 
+    async fn overview_until_for(
+        &mut self,
+        phase: impl std::fmt::Display,
+        wanted: impl Fn(&Value) -> bool,
+    ) -> Value {
+        wait_overview_for(&mut self.app.0, self.app.1, &mut self.corr, phase, wanted).await
+    }
+
     pub async fn write_and_back_up(&mut self, text: &str) -> Value {
         std::fs::write(self.files.join("notes.txt"), text).unwrap();
         self.call("backup.run", json!({})).await
@@ -378,11 +386,16 @@ pub(super) async fn join(joiner: &mut Computer, approver: &mut Computer, key: &s
         .await;
     assert_eq!(ty, FrameType::Response, "join refused: {started}");
     joiner
-        .overview_until(|view| view["setup"]["state"] == "waiting_for_person")
+        .overview_until_for("join: waiting for the approval card", |view| {
+            view["setup"]["state"] == "waiting_for_person"
+        })
         .await;
     approver.cards.lock().unwrap().answer("allow");
     joiner
-        .overview_until(|view| view["setup"]["state"] == "on" && view["state"] == "up_to_date")
+        .overview_until_for(
+            "join: waiting for the first backup after approval",
+            |view| view["setup"]["state"] == "on" && view["state"] == "up_to_date",
+        )
         .await;
 }
 
@@ -613,7 +626,9 @@ fn a_computer_that_asked_too_often_waits_and_says_so_on_the_real_local_worker() 
         join(b, a, "laptop").await;
         remove(a, b).await;
         let shown = b
-            .overview_until(|view| view["setup"]["computers"][0]["state"] == "ready")
+            .overview_until_for("after removal: discovering Desk", |view| {
+                view["setup"]["computers"][0]["state"] == "ready"
+            })
             .await;
         // Mini is online but has no backup. It answers the status probe and
         // is omitted, rather than appearing as an unavailable source.
@@ -626,10 +641,13 @@ fn a_computer_that_asked_too_often_waits_and_says_so_on_the_real_local_worker() 
             let press = json!({"requestKey": key});
             let (ty, started) = b.app("engram.backup_join", press).await;
             assert_eq!(ty, FrameType::Response, "{key}: {started}");
-            b.overview_until(|view| view["setup"]["state"] == "waiting_for_person")
-                .await;
+            b.overview_until_for(
+                format_args!("{key}: waiting for the approval card"),
+                |view| view["setup"]["state"] == "waiting_for_person",
+            )
+            .await;
             a.cards.lock().unwrap().answer("deny");
-            b.overview_until(|view| {
+            b.overview_until_for(format_args!("{key}: waiting for the denial"), |view| {
                 view["setup"]["reason"] == "declined" && view["setup"]["requestKey"] == key
             })
             .await;
@@ -642,26 +660,46 @@ fn a_computer_that_asked_too_often_waits_and_says_so_on_the_real_local_worker() 
             FrameType::Response
         );
         let too_often = |view: &Value| view["setup"]["reason"] == "asked_too_often";
-        let waiting = b.overview_until(too_often).await["setup"].clone();
+        let waiting = b
+            .overview_until_for("fourth: waiting for rate limiting", too_often)
+            .await["setup"]
+            .clone();
         assert_eq!(waiting["state"], "setting_up");
         let retry_at = waiting["retryAtMs"].as_u64().unwrap();
         assert!((pressed..=now_ms() + 3_600_000).contains(&retry_at));
         let asked = b.asked.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(12)).await;
         b.restart().await;
-        let after = b.overview_until(too_often).await["setup"].clone();
+        let after = b
+            .overview_until_for("fourth: waiting for rate limiting after restart", too_often)
+            .await["setup"]
+            .clone();
         assert_eq!(after["retryAtMs"], retry_at);
         assert_eq!(b.asked.load(Ordering::SeqCst), asked, "nobody was asked");
 
-        let (ty, _) = b
+        let (ty, cancelled) = b
             .app(
                 "engram.backup_enable_cancel",
                 json!({"requestKey": "fourth"}),
             )
             .await;
-        assert_eq!(ty, FrameType::Response);
+        assert_eq!(
+            ty,
+            FrameType::Response,
+            "fourth: cancel refused: {}",
+            cancelled["code"],
+        );
+        assert_eq!(
+            cancelled["result"]["setup"]["reason"],
+            "cancelled",
+            "fourth: cancel response: {}",
+            overview_status(&cancelled["result"]),
+        );
         let ended = b
-            .overview_until(|view| view["setup"]["reason"] == "cancelled")
+            .overview_until_for(
+                "fourth: waiting for cancellation in overview after restart",
+                |view| view["setup"]["reason"] == "cancelled",
+            )
             .await;
         assert_eq!(ended["setup"]["state"], "removed");
         assert!(ended["setup"].get("retryAtMs").is_none(), "{ended}");

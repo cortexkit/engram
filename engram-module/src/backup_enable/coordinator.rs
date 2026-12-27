@@ -351,7 +351,7 @@ impl SetupCoordinator {
 
     /// Show whether an enrolled computer needs a way back into the backup. The
     /// computers that can help and the end of the last attempt stay.
-    pub(super) fn show_way_back(&self, way_back: Option<Setup>) {
+    pub(super) fn show_way_back(&self, way_back: Option<Setup>, confirmed_active: bool) {
         let mut current = self.current.lock().unwrap();
         if current.active.is_some() || current.recovering || current.blocked {
             return;
@@ -360,9 +360,17 @@ impl SetupCoordinator {
             Some(setup)
                 if setup.state != current.setup.state || setup.alone != current.setup.alone =>
             {
+                current.attempt_result = false;
                 self.broadcast(&mut current, setup);
             }
-            None if current.setup.state.is_way_back() => {
+            // A resumed attempt can return to Removed before the first sign-in.
+            // Not having heard from the cloud does not undo that attempt's result.
+            None if current.setup.state.is_way_back()
+                && (current.setup.state != State::Removed
+                    || !current.attempt_result
+                    || confirmed_active) =>
+            {
+                current.attempt_result = false;
                 self.broadcast(&mut current, Setup::new(State::On));
             }
             _ => {}
@@ -627,6 +635,22 @@ mod tests {
         });
         assert!(coordinator.snapshot().computers.is_none());
         assert!(coordinator.start_computers_read());
+    }
+
+    #[test]
+    fn a_different_way_back_replaces_the_previous_attempt_result() {
+        let coordinator = SetupCoordinator::default();
+        assert!(coordinator.begin_join("key", true).is_ok());
+        coordinator.finished(Setup {
+            request_key: Some("key".into()),
+            reason: Some("cancelled"),
+            ..Setup::new(State::Removed)
+        });
+        coordinator.show_way_back(Some(Setup::new(State::Copied)), false);
+        let shown = coordinator.snapshot();
+        assert!(shown.state == State::Copied);
+        assert!(shown.reason.is_none());
+        assert!(shown.request_key.is_none());
     }
 
     #[tokio::test(start_paused = true)]
