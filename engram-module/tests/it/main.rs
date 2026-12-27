@@ -12,6 +12,8 @@ mod launch_nonce_source_scan;
 mod launch_nonce_windows;
 mod module_log;
 mod operator_confirm_e2e;
+#[cfg(any(target_os = "linux", windows))]
+mod packaged_arm;
 #[cfg(unix)]
 mod project_files;
 mod skeleton_e2e;

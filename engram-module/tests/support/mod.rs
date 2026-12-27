@@ -471,6 +471,13 @@ pub(crate) struct ModuleProcess {
 }
 
 impl ModuleProcess {
+    pub(crate) fn supervised_status(&self) -> subc_daemon::supervise::ModuleStatus {
+        let ModuleChild::Supervised(module) = &self.child else {
+            panic!("expected a supervised module");
+        };
+        module.status().expect("read supervised process status")
+    }
+
     pub(crate) async fn stop(&self) {
         let ModuleChild::Supervised(module) = &self.child else {
             panic!("orderly shutdown needs a supervised module");
@@ -1096,6 +1103,13 @@ async fn start_module_route(daemon: &TestDaemon) -> (ModuleProcess, TcpStream, (
 }
 
 pub(crate) fn spawn_supervised_engram(daemon: &TestDaemon) -> ModuleProcess {
+    spawn_supervised_engram_at(
+        daemon,
+        cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram")),
+    )
+}
+
+pub(crate) fn spawn_supervised_engram_at(daemon: &TestDaemon, program: PathBuf) -> ModuleProcess {
     let logs = daemon.temp_dir.join("module-logs");
     let mut env = vec![
         (
@@ -1108,7 +1122,7 @@ pub(crate) fn spawn_supervised_engram(daemon: &TestDaemon) -> ModuleProcess {
     env.extend(daemon.engram_env.iter().cloned());
     let spec = subc_daemon::ModuleSpec {
         module_id: MODULE_ID.into(),
-        program: cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram")),
+        program,
         args: vec![],
         env,
         reserved: true,

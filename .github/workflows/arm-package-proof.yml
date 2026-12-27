@@ -1,0 +1,55 @@
+name: Native ARM release package proof
+
+on:
+  push:
+    branches: [train/arm-package-proof]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  SOURCE_RUN_ID: '52051715151'
+  SOURCE_SHA: c43a0088934a91957a364e0a20ab2defd3e4dc38
+
+jobs:
+  prove:
+    name: Start ${{ matrix.target }} and probe health
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+            host: aarch64-unknown-linux-gnu
+          - runner: windows-11-arm
+            target: windows-arm64
+            host: aarch64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.host }}
+      RUST_HOST: ${{ matrix.host }}
+      PACKAGE_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download and verify the source run's artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci-arm-package-proof.py fetch "$RUNNER_TEMP/release-assets.zip"
+      - name: Install the native ARM test toolchain
+        run: |
+          test "$RUNNER_ARCH" = ARM64
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc -vV | grep -Fx "host: $RUST_HOST"
+      - name: Prove the packaged process answers with a fresh store
+        run: python scripts/ci-arm-package-proof.py prove "$RUNNER_TEMP/release-assets.zip" "$PACKAGE_TARGET"
