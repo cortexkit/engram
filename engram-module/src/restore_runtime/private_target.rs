@@ -386,6 +386,8 @@ struct Directory(BTreeMap<OsString, Node>);
 struct Node {
     payload: Payload,
     created: Option<Created>,
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+    sha256: Option<[u8; 32]>,
 }
 
 enum Payload {
@@ -400,6 +402,8 @@ impl Directory {
         let node = self.0.entry(name.to_owned()).or_insert_with(|| Node {
             payload: Payload::Directory(Self::default()),
             created: None,
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+            sha256: None,
         });
         match &mut node.payload {
             Payload::Directory(dir) => Ok(dir),
@@ -431,6 +435,8 @@ impl Directory {
                 slot.insert(Node {
                     payload,
                     created: None,
+                    #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+                    sha256: None,
                 });
                 Ok(())
             }
@@ -525,7 +531,13 @@ impl Directory {
                         .map_err(failed)?;
                     let source = File::open(src).map_err(failed)?;
                     let dest = create_output_file(parent, name, &mut node.created)?;
-                    copy_verified(source, &dest, prepared)?;
+                    copy_verified(
+                        source,
+                        &dest,
+                        prepared,
+                        #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+                        node.sha256.as_mut(),
+                    )?;
                 }
                 #[cfg(test)]
                 Payload::Descriptor => return Err(failed("descriptor is written after content")),
@@ -585,12 +597,22 @@ fn copy_verified(
     mut source: File,
     mut dest: &File,
     prepared: &restore::PreparedNode,
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))] sha256: Option<
+        &mut [u8; 32],
+    >,
 ) -> Result<(), Refusal> {
     let copied = io::copy(&mut source, &mut dest).map_err(failed)?;
     #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
     handoff_publication::checkpoint(handoff_publication::Point::FileCopied).map_err(failed)?;
     dest.rewind().map_err(failed)?;
     let mut hasher = blake3::Hasher::new();
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+    if let Some(sha256) = sha256 {
+        handoff_publication::hash_verified_copy(dest, &mut hasher, sha256).map_err(failed)?;
+    } else {
+        hasher.update_reader(&mut dest).map_err(failed)?;
+    }
+    #[cfg(not(all(test, any(target_os = "linux", target_os = "macos", windows))))]
     hasher.update_reader(&mut dest).map_err(failed)?;
     if copied != prepared.bytes
         || dest.metadata().map_err(failed)?.len() != prepared.bytes

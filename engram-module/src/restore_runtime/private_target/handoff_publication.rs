@@ -9,10 +9,14 @@ use super::{
     output_tree, prepare_files, private_destinations, scratch_path, Directory, Node, Payload,
     PrepareFilesError, PrivateTarget,
 };
+use cortexkit_restore::folder::{Destination, DOCUMENT_NAME as DESCRIPTOR};
 use engram_core::commit::Entry;
 use engram_core::restore::{page_map_tip, ChunkSource, RestoreError};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
@@ -25,7 +29,6 @@ mod platform;
 mod tests;
 
 const STAGING_PREFIX: &str = ".engram-handoff-";
-const DESCRIPTOR: &str = "restore.json";
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(in super::super) enum PublicationError<E> {
@@ -78,6 +81,12 @@ pub(in super::super) enum ContentError {
     Materialization,
     #[error("could not write the verified private target")]
     Write,
+    #[error("a file destination requires exactly one file in the handoff entry directory")]
+    FileDestinationShape,
+    #[error("could not digest a verified handoff entry")]
+    EntryDigest,
+    #[error("could not encode the restore descriptor within the size limit")]
+    EncodeDescriptor,
 }
 
 impl From<PrepareFilesError> for ContentError {
@@ -154,11 +163,43 @@ impl StagingTarget {
         }
         let mut output = output_tree(&work, entries, &targets, prepared, |_, _| {})
             .map_err(|_| ContentError::Write)?;
+        request_sha256(&mut output);
         self.root
             .publish(&mut output)
             .map_err(|_| ContentError::Write)?;
         self.receipt = output;
         Ok(())
+    }
+
+    pub(in super::super) fn entry_digest(
+        &self,
+        path: &str,
+        destination: Destination<'_>,
+    ) -> Result<String, ContentError> {
+        let Some(Payload::Directory(dir)) =
+            self.receipt.0.get(OsStr::new(path)).map(|n| &n.payload)
+        else {
+            return Err(ContentError::EntryDigest);
+        };
+        if matches!(destination, Destination::File(_))
+            && !(dir.0.len() == 1
+                && dir
+                    .0
+                    .values()
+                    .all(|node| matches!(node.payload, Payload::File(..))))
+        {
+            return Err(ContentError::FileDestinationShape);
+        }
+        let mut files = BTreeMap::new();
+        digest_files(dir, "", &mut files)?;
+        let mut digest = Sha256::new();
+        for (path, sha256) in files {
+            digest.update(crate::hex32(sha256));
+            digest.update(b"  ");
+            digest.update(path);
+            digest.update(b"\n");
+        }
+        Ok(crate::hex32(&digest.finalize().into()))
     }
 
     fn write_descriptor(
@@ -174,12 +215,74 @@ impl StagingTarget {
         let node = slot.insert(Node {
             payload: Payload::Descriptor,
             created: None,
+            sha256: None,
         });
         let mut file = platform::create_descriptor(&self.root, name, &mut node.created)?;
         after_create()?;
         file.write_all(descriptor)?;
         file.sync_all()
     }
+}
+
+fn request_sha256(dir: &mut Directory) {
+    for node in dir.0.values_mut() {
+        match &mut node.payload {
+            Payload::Directory(child) => request_sha256(child),
+            Payload::File(..) => node.sha256 = Some([0; 32]),
+            Payload::Descriptor => {}
+        }
+    }
+}
+
+fn digest_files<'a>(
+    dir: &'a Directory,
+    prefix: &str,
+    files: &mut BTreeMap<String, &'a [u8; 32]>,
+) -> Result<(), ContentError> {
+    for (name, node) in &dir.0 {
+        let name = name.to_str().ok_or(ContentError::EntryDigest)?;
+        if name.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+            return Err(ContentError::EntryDigest);
+        }
+        let path = format!("{prefix}{name}");
+        match &node.payload {
+            Payload::Directory(child) => digest_files(child, &format!("{path}/"), files)?,
+            Payload::File(_, prepared) if !prepared.symlink => {
+                files.insert(path, node.sha256.as_ref().ok_or(ContentError::EntryDigest)?);
+            }
+            _ => return Err(ContentError::EntryDigest),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn hash_verified_copy(
+    file: &File,
+    verified: &mut blake3::Hasher,
+    sha256: &mut [u8; 32],
+) -> io::Result<()> {
+    struct DigestReader<'a> {
+        file: &'a File,
+        sha256: Sha256,
+    }
+
+    impl Read for DigestReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let len = self.file.read(buf)?;
+            self.sha256.update(&buf[..len]);
+            Ok(len)
+        }
+    }
+
+    // Hash the same bytes BLAKE3 verifies, through the file handle used to write
+    // them. Reopening paths would add an opportunity to hash a different file.
+    let mut reader = DigestReader {
+        file,
+        sha256: Sha256::new(),
+    };
+    verified.update_reader(&mut reader)?;
+    *sha256 = reader.sha256.finalize().into();
+    Ok(())
 }
 
 fn new_stage_name() -> Result<OsString, getrandom::Error> {

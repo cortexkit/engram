@@ -64,11 +64,11 @@ fn payloads() -> Tree {
 
 fn assert_complete(root: &Path, selection: &TrustedSelection<'_>) {
     let mut tree = snapshot(root);
-    let descriptor = tree.remove(Path::new("restore.json")).flatten().unwrap();
-    let descriptor: HandoffMetadata = serde_json::from_slice(&descriptor).unwrap();
-    assert_eq!(descriptor.run, selection.request.run);
-    assert_eq!(descriptor.module, "configs");
-    assert_eq!(descriptor.computer.name, COMPUTER);
+    assert!(tree.remove(Path::new("restore.json")).flatten().is_some());
+    let descriptor = Handoff::open(root, "configs").unwrap();
+    descriptor.verify().unwrap();
+    assert_eq!(descriptor.run.as_deref(), Some(selection.request.run));
+    assert_eq!(descriptor.computer.unwrap().name.as_deref(), Some(COMPUTER));
     assert!(!descriptor.this_computer);
     assert_eq!(
         descriptor
@@ -174,8 +174,13 @@ impl Proof<'_> {
         work: impl FnOnce(&dyn Fn() -> Result<PreparedHandoff, PrepareError>) -> T,
     ) -> T {
         let invoke = || {
-            self.backup
-                .invoke(self.selection, parent, &self.run_pin, &self.target)
+            self.backup.invoke(
+                self.selection,
+                parent,
+                &self.run_pin,
+                &self.target,
+                &installed_destinations(),
+            )
         };
         let mut outcome = None;
         let logs = captured_log(|| outcome = Some(work(&invoke)));
