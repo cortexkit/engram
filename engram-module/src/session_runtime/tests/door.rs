@@ -434,6 +434,6 @@ fn long_takeover(import: bool) {
         door_admit(&state, id, 4, b"cc").unwrap()["durableOffset"],
         6
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    TAKEOVER_VERIFY_WRITE_AUTHORITY.with(|hook| hook.borrow_mut().take());
+    close_state_and_remove_dir(state, &path);
 }

@@ -52,6 +52,7 @@ fn release(state: &EngramState, target: &cloud::CloudTarget, session: [u8; 16]) 
 }
 
 fn install_enrollment(state: &EngramState, keys: &keystore::Keystore) {
+    release_store_device_leases(state);
     state.keystore.as_ref().unwrap().write_legacy_for_test(keys);
     assert_eq!(
         state.enrollment().unwrap().device_pseudonym,
@@ -246,10 +247,8 @@ fn later_enrollment_scheduler_publishes_local_writes_and_a_floor_only_stream() {
         Some((71, 71))
     );
     assert_ne!(ks.device_pseudonym, receiver_keys.device_pseudonym);
-    drop(receiver);
-    drop(source);
-    std::fs::remove_dir_all(path).unwrap();
-    std::fs::remove_dir_all(source_path).unwrap();
+    close_state_and_remove_dir(receiver, &path);
+    close_state_and_remove_dir(source, &source_path);
 }
 
 #[test]
@@ -432,10 +431,8 @@ fn first_copy_in_two_parts(
     )
     .unwrap();
     assert_eq!(at, records);
-    drop(local);
-    drop(state);
-    std::fs::remove_dir_all(local_path).unwrap();
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(local, &local_path);
+    close_state_and_remove_dir(state, &path);
     Some(partial)
 }
 
@@ -466,8 +463,7 @@ fn later_enrollment_first_copy_stops_on_a_missing_stream_prefix() {
             .unwrap()
             .is_none()
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -574,8 +570,7 @@ fn later_enrollment_waits_when_the_reported_cloud_version_cannot_copy_the_floor(
         store.writer_uploaded_through(session).unwrap().unwrap_or(0),
         0
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -750,10 +745,9 @@ fn continuation(case: Overlap) {
         assert!(admit(&receiver, id, B, 4, b"!").is_err());
         assert_eq!(snapshot(), before);
     }
-    drop(receiver);
-    drop(source);
-    std::fs::remove_dir_all(path).unwrap();
-    std::fs::remove_dir_all(source_path).unwrap();
+    drop(db);
+    close_state_and_remove_dir(receiver, &path);
+    close_state_and_remove_dir(source, &source_path);
 }
 
 #[test]
@@ -924,10 +918,8 @@ fn hub_accept_runs_writer(enroll_after_accept: bool) {
         }
     );
     drop(db);
-    drop(receiver);
-    drop(source);
-    std::fs::remove_dir_all(path).unwrap();
-    std::fs::remove_dir_all(source_path).unwrap();
+    close_state_and_remove_dir(receiver, &path);
+    close_state_and_remove_dir(source, &source_path);
 }
 
 #[test]
@@ -1110,9 +1102,8 @@ fn failed_hub_handoff_retries_without_foreign_verification_even_after_cut_releas
         proxy.take_requests().is_empty(),
         "first admit uses the lease acquired by the tick"
     );
-    drop((receiver, source));
-    std::fs::remove_dir_all(path).unwrap();
-    std::fs::remove_dir_all(source_path).unwrap();
+    close_state_and_remove_dir(receiver, &path);
+    close_state_and_remove_dir(source, &source_path);
 }
 
 #[test]
@@ -1206,8 +1197,7 @@ fn writer_passes_skip_a_partly_imported_container_and_its_abort_latch() {
             "writer must make no per-session call: {expected}"
         );
     }
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -1282,8 +1272,7 @@ fn recover_forced_take(restart: bool) {
         LeaseState::Active
     );
     assert_eq!(store.accepted_hub_import_cut(id).unwrap(), Some(cut));
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -1348,8 +1337,7 @@ fn token_read_uses_one_snapshot_for_the_signed_head_and_header_interval() {
             1
         );
     }
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 fn sealed_hub_source(
@@ -1481,9 +1469,9 @@ fn hub_move_back_releases_both_hosts_and_accept_drops_any_earlier_source_reserva
             admit(&first, session, A, 4, b"!").unwrap()["durableOffset"],
             5
         );
-        drop((first_db, second_db, first, second));
-        std::fs::remove_dir_all(first_path).unwrap();
-        std::fs::remove_dir_all(second_path).unwrap();
+        drop((first_db, second_db));
+        close_state_and_remove_dir(first, &first_path);
+        close_state_and_remove_dir(second, &second_path);
     }
 }
 
@@ -1602,10 +1590,8 @@ fn hub_and_unknown_cut_reads_do_not_contact_the_worker() {
         );
     }
     assert!(proxy.take_requests().is_empty());
-    drop(receiver);
-    drop(source);
-    std::fs::remove_dir_all(path).unwrap();
-    std::fs::remove_dir_all(source_path).unwrap();
+    close_state_and_remove_dir(receiver, &path);
+    close_state_and_remove_dir(source, &source_path);
 }
 
 /// A computer that comes back into the backup has conversations that the cloud
@@ -1666,10 +1652,8 @@ fn a_conversation_that_another_device_holds_is_asked_for_after_a_pause() {
     );
     assert!(store.locally_held_containers().unwrap().is_empty());
     receiver.session_background.uploads.wait_until_idle();
-    drop(receiver);
-    drop(source);
-    std::fs::remove_dir_all(path).unwrap();
-    std::fs::remove_dir_all(source_path).unwrap();
+    close_state_and_remove_dir(receiver, &path);
+    close_state_and_remove_dir(source, &source_path);
 }
 
 /// Binding containers held under local authority runs any history
@@ -1748,8 +1732,6 @@ fn binding_held_sessions_verifies_through_the_queue_not_on_the_tick() {
     }
     assert!(store.locally_held_containers().unwrap().is_empty());
     receiver.session_background.uploads.wait_until_idle();
-    drop(receiver);
-    drop(source);
-    std::fs::remove_dir_all(path).unwrap();
-    std::fs::remove_dir_all(source_path).unwrap();
+    close_state_and_remove_dir(receiver, &path);
+    close_state_and_remove_dir(source, &source_path);
 }

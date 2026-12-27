@@ -261,8 +261,7 @@ fn session_trim_sweep_releases_only_superseded_cloud_roots_real_worker() {
             .all(|row| row["protected"] == true && row["present"] == true),
         "retained slabs stay protected: {kept}"
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -431,7 +430,6 @@ fn session_trim_takeover_imports_floor_and_finishes_sweep_real_worker() {
         after, before,
         "returning former holder must not change the cloud head"
     );
-    drop((state, other));
-    std::fs::remove_dir_all(path).unwrap();
-    std::fs::remove_dir_all(other_path).unwrap();
+    close_state_and_remove_dir(state, &path);
+    close_state_and_remove_dir(other, &other_path);
 }

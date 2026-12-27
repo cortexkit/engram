@@ -116,15 +116,14 @@ pub(crate) fn stage_legacy_cloud_enrollment(temp_dir: &Path, jwt: &str, quota: u
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     assert!(!path.exists());
     let staging = path.with_extension("legacy-fixture");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    serde_json::to_writer(options.open(&staging).unwrap(), &state).unwrap();
-    std::fs::rename(staging, path).unwrap();
+    let file = engram_core::private_fs::open_options()
+        .create_new(true)
+        .open(&staging)
+        .unwrap();
+    serde_json::to_writer(file, &state).unwrap();
+    std::fs::rename(staging, &path).unwrap();
+    #[cfg(windows)]
+    engram_core::private_fs::verify_private(&path).unwrap();
     out.recovery_code.to_string()
 }
 
@@ -268,6 +267,7 @@ pub(crate) struct TestDaemon {
     supervisor: subc_daemon::SupervisorHandle,
     forwarding: std::sync::Arc<subc_daemon::ForwardingTable>,
     task: tokio::task::JoinHandle<Result<(), subc_daemon::ServerError>>,
+    _temp_parent: tempfile::TempDir,
 }
 
 impl TestDaemon {
@@ -315,7 +315,6 @@ impl TestDaemon {
 impl Drop for TestDaemon {
     fn drop(&mut self) {
         self.task.abort();
-        let _ = std::fs::remove_dir_all(&self.temp_dir);
     }
 }
 
@@ -378,14 +377,36 @@ pub(crate) async fn start_daemon_with_operator_script(
     script: Option<&str>,
     limits: Option<subc_daemon::operator_confirm::OperatorLimits>,
 ) -> TestDaemon {
-    start_daemon_for_test(with_storage, supervisor, bind_budget, script, limits, None).await
+    start_daemon_for_test(
+        with_storage,
+        supervisor,
+        bind_budget,
+        script,
+        limits,
+        None,
+        &temp_root(),
+    )
+    .await
+}
+
+pub(crate) async fn start_daemon_with_operator_script_in(root: &Path, script: &str) -> TestDaemon {
+    start_daemon_for_test(true, None, None, Some(script), None, None, root).await
 }
 
 pub(crate) async fn start_daemon_for_backup_join(
     supervisor: subc_daemon::SupervisorHandle,
     machine: &str,
 ) -> TestDaemon {
-    start_daemon_for_test(true, Some(supervisor), None, None, None, Some(machine)).await
+    start_daemon_for_test(
+        true,
+        Some(supervisor),
+        None,
+        None,
+        None,
+        Some(machine),
+        &temp_root(),
+    )
+    .await
 }
 
 async fn start_daemon_for_test(
@@ -395,10 +416,19 @@ async fn start_daemon_for_test(
     script: Option<&str>,
     limits: Option<subc_daemon::operator_confirm::OperatorLimits>,
     machine: Option<&str>,
+    root: &Path,
 ) -> TestDaemon {
     assert_scripted_test_process();
-    let temp_dir = unique_temp_dir("engram-e2e-daemon");
-    std::fs::create_dir_all(&temp_dir).unwrap();
+    // Reserve a fresh parent even if an earlier test process left files behind
+    // and its PID was recycled. Keep the path short for Windows.
+    let temp_parent = tempfile::Builder::new()
+        .prefix("eg")
+        .tempdir_in(root)
+        .unwrap();
+    let temp_dir = temp_parent.path().join("d");
+    // The connection file must live in an owner-only directory, even when
+    // this fixture's temporary parent has a broader Windows ACL.
+    cortexkit_lease::create_private_dir(&temp_dir).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let connection_file_path = temp_dir.join("subc-conn.json");
@@ -462,6 +492,7 @@ async fn start_daemon_for_test(
         supervisor,
         forwarding,
         task,
+        _temp_parent: temp_parent,
     }
 }
 
@@ -470,7 +501,6 @@ pub(crate) struct ModuleProcess {
 }
 
 impl ModuleProcess {
-    #[cfg(unix)]
     pub(crate) async fn stop(&self) {
         let ModuleChild::Supervised(module) = &self.child else {
             panic!("orderly shutdown needs a supervised module");
@@ -485,38 +515,68 @@ enum ModuleChild {
 }
 
 impl ModuleChild {
-    fn start_kill(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Direct(child) => child.start_kill(),
-            Self::Supervised(module) => {
-                if let Some(pid) = module.status().unwrap().pid {
-                    #[cfg(unix)]
-                    rustix::process::kill_process(
-                        rustix::process::Pid::from_raw(pid as i32).unwrap(),
-                        rustix::process::Signal::KILL,
-                    )?;
-                    #[cfg(not(unix))]
-                    assert!(std::process::Command::new("taskkill")
-                        .args(["/F", "/T", "/PID", &pid.to_string()])
-                        .status()?
-                        .success());
-                }
+    fn kill_supervised(
+        module: &subc_daemon::SupervisedModule,
+        required: bool,
+    ) -> std::io::Result<()> {
+        use std::io::Error;
+
+        let status = module.status().map_err(Error::other)?;
+        let Some(pid) = status.pid else {
+            return if required {
+                Err(Error::other(
+                    "supervised module has no running process to kill",
+                ))
+            } else {
                 Ok(())
+            };
+        };
+        // Check the supervisor's recorded start time just before stopping the
+        // module, not its descendants. Linux uses a process file descriptor
+        // when available; Windows retains a limited-access process handle.
+        let start = status
+            .process_start_time
+            .ok_or_else(|| Error::other("supervised process has no recorded creation time"))?;
+        let process = subc_os::Process::open(pid)?
+            .ok_or_else(|| Error::other("supervised process is no longer present"))?;
+        if process.observe().map(|observation| observation.start_time) != Some(start) {
+            return Err(Error::other(
+                "supervised process creation time did not match",
+            ));
+        }
+        #[cfg(unix)]
+        if !process.signal(subc_os::Signal::Kill)? {
+            return Err(Error::other("supervised process exited before termination"));
+        }
+        #[cfg(windows)]
+        {
+            if !process.terminate_with_exit_code(1)? {
+                return Err(Error::other("supervised process exited before termination"));
+            }
+            if !process.wait_for_exit(SETUP_TIMEOUT)? {
+                return Err(Error::other("terminated supervised process did not exit"));
             }
         }
+        Ok(())
     }
 
     async fn kill(&mut self) -> std::io::Result<()> {
         match self {
             Self::Direct(child) => child.kill().await,
-            Self::Supervised(_) => self.start_kill(),
+            Self::Supervised(module) => Self::kill_supervised(module, true),
         }
     }
 }
 
 impl Drop for ModuleProcess {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        let result = match &mut self.child {
+            ModuleChild::Direct(child) => child.start_kill(),
+            ModuleChild::Supervised(module) => ModuleChild::kill_supervised(module, false),
+        };
+        if let Err(error) = result {
+            eprintln!("could not terminate test module during cleanup: {error}");
+        }
     }
 }
 
@@ -1026,7 +1086,7 @@ pub(crate) async fn open_route_on(
     (daemon, module, consumer, route)
 }
 
-/// Kill the module with SIGKILL, as a crash would, and start a new module
+/// Force the module to exit, as a crash would, and start a new module
 /// process on the SAME daemon, so it finds the dead process's keystore and
 /// SQLite store exactly as they were left. Returns the new process and a fresh
 /// route to it; the old consumer's route died with the old process.

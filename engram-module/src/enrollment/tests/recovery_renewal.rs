@@ -46,6 +46,7 @@ impl Local {
     fn restart(self) -> Self {
         let Self { path, state } = self;
         drop(state);
+        crate::test_support::wait_for_store_closed(&path);
         let (path, state) = ceremony_test_state_at(path);
         Self { path, state }
     }
@@ -73,6 +74,7 @@ impl Local {
 
     fn clear(self) {
         drop(self.state);
+        crate::test_support::wait_for_store_closed(&self.path);
         std::fs::remove_dir_all(self.path).unwrap();
     }
 }
@@ -461,6 +463,8 @@ fn recovery_renewal_sync_only_caches_the_verified_copy_named_by_rotate_or_renew(
             Some([1; 16]),
             "replay alone is not proof this vault matches the copy"
         );
+        // `target` owns a `SyncCleanup` holding an `EngramStore` clone.
+        drop(target);
         local.clear();
     }
 }

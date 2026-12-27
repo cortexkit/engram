@@ -939,12 +939,19 @@ fn a_publish_regains_its_lanes_after_stray_lost_connections() {
         if number(&put.id) == 0 && attempts <= 3 {
             return PutReply::Drop;
         }
-        // Slow enough at the end that uploads overlap in every lane.
-        std::thread::sleep(Duration::from_millis(if puts.len() > recovered {
-            40
+        // Hold eight requests near the end until all have arrived. A fixed delay
+        // can expire before a slow runner schedules the remaining lanes.
+        let last_data_attempt = recovered + 200 + 3;
+        if puts.len() > last_data_attempt - UPLOAD_LANES {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while edge.seen.puts.lock().unwrap().len() < last_data_attempt
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         } else {
-            1
-        }));
+            std::thread::sleep(Duration::from_millis(1));
+        }
         PutReply::Stored
     });
     let (_directory, publication) = Publication::staged("recovery", &vec![100; recovered + 200]);

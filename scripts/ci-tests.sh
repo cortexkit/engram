@@ -3,12 +3,14 @@
 # Cargo targets in both. Fast smoke tests select individual tests by exact name.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-usage='usage: ci-tests.sh <suite> [fast|full] [PART/TOTAL]'
+usage='usage: ci-tests.sh <suite> [fast|full|windows-full] [PART/TOTAL]'
 suite="${1:?$usage}"
 mode="${2:-fast}"
 part="${3:-}"
+windows_full=no
 case "$mode" in
   fast|full) ;;
+  windows-full) windows_full=yes; mode=full ;;
   */*)
     if [ "$#" -gt 2 ]; then echo "$usage" >&2; exit 2; fi
     part="$mode"
@@ -29,6 +31,43 @@ if [ -n "$part" ]; then
   part_index=$((${part%/*} - 1))
   part_total="${part#*/}"
 fi
+
+# Keep the planner's JSON traffic separate from its logs and command output.
+# The native driver answers Cargo probes; actual tests are only recorded here.
+windows_message() {
+  printf '%s\0' "$@" | node -e '
+    const fields = require("node:fs").readFileSync(0, "utf8").split("\0");
+    fields.pop();
+    console.log(JSON.stringify(fields));
+  ' >&3
+}
+
+start_windows_plan() {
+  exec 3>&1 4<&0 >&2 </dev/null
+  cargo() {
+    local status output
+    case "$1" in
+      test)
+        # Listing always passes --list as the first harness argument.
+        local args=("$@")
+        while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+        if [ "${2:-}" != --list ]; then
+          windows_message test "${CI_TEST_TARGETS:-0}" "${CI_TEST_NAMES:-0}" "${args[@]}"
+          return
+        fi
+        set -- "${args[@]}"
+        ;;
+      build|run|metadata) ;;
+      *) echo "unexpected Cargo command in Windows planner: $1" >&2; return 2 ;;
+    esac
+    windows_message probe "$@" || return
+    IFS=' ' read -r status output <&4 || return
+    printf '%s' "$output" | base64 -d || return
+    return "$status"
+  }
+  # The release version helper uses Cargo metadata from a child Bash.
+  export -f cargo windows_message
+}
 
 # Cargo also succeeds when no test has the given name, so a renamed test would
 # go unnoticed without the check of its result.
@@ -70,9 +109,40 @@ run_test_files() {
   cargo test -p "$package" --locked --no-fail-fast "${selected[@]}" -- --test-threads=1
 }
 
+# Cargo knows about every integration target, including ones whose source
+# isn't a top-level .rs file. The daemon's main test binary is sharded separately.
+run_windows_module_targets() {
+  local targets name features index=0 count=0
+  local selected=()
+  targets="$(cargo metadata --locked --no-deps --format-version 1 | node -e '
+    const metadata = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const daemon = metadata.packages.find(pkg => pkg.name === "engram-module");
+    for (const target of daemon.targets) {
+      if (target.kind.includes("test") && target.name !== "it") {
+        console.log([target.name, ...(target["required-features"] ?? [])].join(" "));
+      }
+    }
+  ' | tr -d '\r' | LC_ALL=C sort)"
+  while read -r name features; do
+    [ -n "$name" ] || continue
+    if [ -z "$part" ] || (( index % part_total == part_index )); then
+      selected+=(--test "$name")
+      if [ -n "$features" ]; then selected+=(--features "$features"); fi
+      count=$((count + 1))
+    fi
+    index=$((index + 1))
+  done <<< "$targets"
+  if (( count == 0 )); then
+    echo "empty test part $part for $suite ($index test binaries)" >&2
+    return 1
+  fi
+  printf '%s part %s: %s of %s test binaries\n' "$suite" "$part" "$count" "$index"
+  CI_TEST_TARGETS="$count" cargo test -p engram-module --locked --no-fail-fast "${selected[@]}" -- --test-threads=1 --color never
+}
+
 test_options=()
 run_module_tests() {
-  local listed sorted entry name previous='' index=0
+  local listed sorted entry name previous='' index=0 listed_count=-1
   local selected=()
   # The +-expansions keep empty arrays legal under set -u on macOS Bash 3.2.
   if [ -z "$part" ]; then
@@ -85,6 +155,10 @@ run_module_tests() {
   # share an expensive fixture, so contiguous ranges cluster the slow cases.
   sorted="$(LC_ALL=C sort <<< "$listed")"
   while IFS= read -r entry; do
+    entry="${entry%$'\r'}"
+    if [[ "$entry" =~ ^([0-9]+)\ tests?,\ ([0-9]+)\ benchmarks?$ ]]; then
+      listed_count=$((${BASH_REMATCH[1]} + ${BASH_REMATCH[2]}))
+    fi
     case "$entry" in
       *': test'|*': benchmark') name="${entry%: *}" ;;
       *) continue ;;
@@ -98,11 +172,20 @@ run_module_tests() {
     index=$((index + 1))
   done <<< "$sorted"
 
+  if [ "$windows_full" = yes ] && (( listed_count != index )); then
+    echo "could not read every test listed for $suite ($index of $listed_count)" >&2
+    return 1
+  fi
   if [ -z "${selected[0]:-}" ]; then
     echo "empty test part $part for $suite ($index tests after filters)" >&2
     return 1
   fi
   printf '%s part %s: %s of %s tests\n' "$suite" "$part" "${#selected[@]}" "$index"
+  if [ "$windows_full" = yes ]; then
+    CI_TEST_TARGETS=1 CI_TEST_NAMES="${#selected[@]}" \
+      cargo "${test_target[@]}" -- ${test_options[@]+"${test_options[@]}"} --color never --exact "${selected[@]}"
+    return
+  fi
   cargo "${test_target[@]}" -- ${test_options[@]+"${test_options[@]}"} --exact "${selected[@]}"
 }
 
@@ -112,13 +195,9 @@ is_windows() {
   [ -n "${WINDIR:-}" ]
 }
 
-# Unit tests that start a local Worker runtime. Each needs the Worker's npm
-# dependencies (`npm ci --prefix engram-worker --ignore-scripts`, which brings
-# wrangler and its bundled workerd) and an account id to start one against.
-# Neither exists on the Windows test runner. Every one of them is named here,
-# rather than matched by module prefix, so an exclusion cannot silently take
-# other tests with it and a new Worker test shows up as a failure until it is
-# listed. They still run on Linux, where the module-unit suite covers every one.
+# Windows callers outside the full native workflow may lack the Worker's npm
+# dependencies and a prebuilt snapshot. Name only the tests that start the
+# runtime so a module-wide exclusion cannot hide other tests.
 worker_runtime_skips() {
   for skip in \
     agent_sync::daemon_tests::real_daemon_records_create_read_cas_batch_and_lost_reply_worker \
@@ -211,7 +290,7 @@ nats_runtime_skips() {
 }
 
 install_ci_nats() {
-  local archive checksum server
+  local archive checksum server version
   if is_windows; then
     archive=nats-server-v2.15.3-windows-amd64.zip
     checksum=b202c46689a56b17e88939b6c53a25294021b000b9c7225209bcb1bbda347bad
@@ -221,8 +300,13 @@ install_ci_nats() {
     checksum=32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797
     server="${archive%.tar.gz}/nats-server"
   fi
-  nats_dir="$(mktemp -d)"
-  trap 'rm -rf "$nats_dir"' EXIT
+  if [ "$windows_full" = yes ]; then
+    # The native tests need the checked binary after the planner exits.
+    nats_dir="$(mktemp -d "$(cygpath -u "$CI_WINDOWS_PLAN_DIR")/nats.XXXXXXXX")"
+  else
+    nats_dir="$(mktemp -d)"
+    trap 'rm -rf "$nats_dir"' EXIT
+  fi
   (
     cd "$nats_dir"
     # GitHub's release downloads fail transiently (HTTP 5xx and odd codes
@@ -231,19 +315,48 @@ install_ci_nats() {
       "https://github.com/nats-io/nats-server/releases/download/v2.15.3/$archive"
     printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c
     if is_windows; then
-      # Not every Windows image has unzip. Windows' own tar reads ZIP files.
-      "$WINDIR/System32/tar.exe" -xf "$archive"
+      # Git Bash also ships a tar that cannot read ZIP files.
+      "$(cygpath -u "$WINDIR")/System32/tar.exe" -xf "$archive"
     else
       tar -xzf "$archive"
     fi
   )
   ENGRAM_NATS_SERVER="$nats_dir/$server"
   if is_windows; then
+    version="$("$ENGRAM_NATS_SERVER" -v)"
+    if [ "${version%$'\r'}" != 'nats-server: v2.15.3' ]; then
+      echo 'installed nats-server did not report v2.15.3' >&2
+      return 1
+    fi
     # The native test binary reads this environment variable as a Windows path.
     ENGRAM_NATS_SERVER="$(cygpath -aw "$ENGRAM_NATS_SERVER")"
   fi
   export ENGRAM_NATS_SERVER
 }
+
+if [ "$windows_full" = yes ]; then
+  if [ -z "${CI_WINDOWS_PLAN_DIR:-}" ]; then
+    echo 'windows-full must be prepared by the native test driver' >&2
+    exit 2
+  fi
+  if ! is_windows || [ "${ENGRAM_ALLOW_WORKER_RUNTIME_SKIP:-}" != 0 ] ||
+     [ -z "${ENGRAM_TEST_WORKER_BUILD_CACHE:-}" ] ||
+     [ ! -f "$(cygpath -u "$ENGRAM_TEST_WORKER_BUILD_CACHE")/ready/worker/shim.mjs" ]; then
+    echo 'windows-full requires native Windows, required Worker runtime mode and a prepared Worker cache' >&2
+    exit 2
+  fi
+  case "$suite" in
+    module-unit|module-it)
+      if [ -z "$part" ]; then echo "windows-full requires a part for $suite" >&2; exit 2; fi
+      ;;
+    core|store|module-targets) ;;
+    *) echo "windows-full does not support $suite" >&2; exit 2 ;;
+  esac
+  # Never fall back to a runner-installed binary or the optional NATS test skips.
+  start_windows_plan
+  install_ci_nats
+  windows_message nats "$ENGRAM_NATS_SERVER"
+fi
 
 case "$suite" in
   core) cargo test -p engram-core --features test-support --locked ;;
@@ -254,21 +367,25 @@ case "$suite" in
     # `cargo test --bin ck-engram` does not build by itself.
     cargo build -p engram-module --locked
     out="$(cargo run -q -p engram-module --locked -- --version)"
+    out="${out%$'\r'}"
     echo "probe: $out"
-    # Expected format: `ck-engram 0.1.0 (<12-hex commit>)`, the bare version
+    # Expected format: `ck-engram VERSION (<12-hex commit>)`, the bare version
     # when the build stamped no commit, with `-dirty` kept when the tree was
     # not clean.
-    if ! printf '%s\n' "$out" | grep -Eq '^ck-engram 0\.1\.0( \([0-9a-f]{12}(-dirty)?\))?$'; then
+    version=$(bash scripts/release/crate-version.sh)
+    shape='^ck-engram ([^[:space:]]+)( \([0-9a-f]{12}(-dirty)?\))?$'
+    if [[ ! $out =~ $shape ]] || [[ ${BASH_REMATCH[1]} != "$version" ]]; then
       echo 'version probe contract violated' >&2; exit 1
     fi
     args=()
     if [ "$mode" = fast ]; then args=(--skip tests::fold_scale_worker::); fi
     skip_args=()
-    if is_windows; then
+    if is_windows && [ "$windows_full" = no ]; then
       # One --skip per name: a single argument would be read as one filter.
       while IFS= read -r skip; do skip_args+=(--skip "$skip"); done < <(worker_runtime_skips)
     fi
-    if [ -z "${ENGRAM_NATS_SERVER:-}" ] && [ "$(nats-server -v 2>/dev/null || true)" != 'nats-server: v2.15.3' ]; then
+    if [ "$windows_full" = no ] && [ -z "${ENGRAM_NATS_SERVER:-}" ] &&
+       [ "$(nats-server -v 2>/dev/null || true)" != 'nats-server: v2.15.3' ]; then
       if is_windows || { [ "${GITHUB_ACTIONS:-}" = true ] && [ "$(uname -sm)" = 'Linux x86_64' ]; }; then
         install_ci_nats
       else
@@ -290,7 +407,21 @@ case "$suite" in
     ;;
   module-targets)
     # The daemon's integration tests outside `it`.
-    run_test_files engram-module
+    if [ "$windows_full" = yes ]; then
+      run_windows_module_targets
+    else
+      run_test_files engram-module
+    fi
+    ;;
+  worker-prep)
+    cache="${ENGRAM_TEST_WORKER_BUILD_CACHE:?worker-prep requires a fresh build cache}"
+    if [ "${ENGRAM_ALLOW_WORKER_RUNTIME_SKIP:-}" != 0 ] || [ ! -d "$cache" ] ||
+       [ -e "$cache/ready" ] || [ -L "$cache/ready" ]; then
+      echo 'worker-prep requires required Worker runtime mode and a fresh build cache' >&2
+      exit 2
+    fi
+    exact_test engram-worker real_worker_e2e destructive_lifecycle_acts_need_a_device_signature
+    if [ ! -d "$cache/ready" ]; then echo 'the real Worker test did not populate the build cache' >&2; exit 1; fi
     ;;
   worker-unit)
     cargo test -p engram-worker --lib --test it --locked

@@ -492,6 +492,10 @@ fn hub_handoff_acquires_device_writer_before_releasing_real_worker() {
     assert!(after.released);
     assert_eq!(after.holder_term, before.holder_term);
     assert_eq!(after.bind_gen, before.bind_gen + 1);
+    // The global lease registry and the local `runtime` handle both keep the
+    // `DeviceLease` alive, whose cached release target holds this store.
+    device_lease::forget_account(ks.account_id, ks.device_pseudonym);
+    drop(runtime);
     drop(source);
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -599,6 +603,8 @@ fn with_an_older_worker_the_scheduler_repairs_a_binding_at_an_older_term_real_wo
     let marked = device_lease::moved::read_with_moved(&target, ks.account_id, SESSION);
     assert_eq!(marked.unwrap().unwrap().moved, Some(false));
     device_lease::worker_features::forget_answers();
+    device_lease::forget_account(ks.account_id, ks.device_pseudonym);
+    drop(runtime);
     drop(source);
     std::fs::remove_dir_all(path).unwrap();
     device_lease::TEST_INSTANCE_ID.set(None);
@@ -710,6 +716,10 @@ impl Moving {
     }
 
     fn close(self) {
+        let ks = self.state.enrollment().unwrap();
+        // Release the global lease registry's hold on the store target before
+        // dropping the state that opened the store.
+        device_lease::forget_account(ks.account_id, ks.device_pseudonym);
         drop(self.state);
         std::fs::remove_dir_all(self.path).unwrap();
     }

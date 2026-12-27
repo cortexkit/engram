@@ -1211,7 +1211,6 @@ mod session_v3_g3b_first_force {
             ks.device_pseudonym,
             id
         ));
-        drop(state);
-        std::fs::remove_dir_all(path).unwrap();
+        crate::test_support::close_state_and_remove_dir(state, &path);
     }
 }

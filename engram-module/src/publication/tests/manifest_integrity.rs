@@ -64,6 +64,8 @@ fn corrupted_manifest_never_advances_publish_head() {
         .unwrap()
         .is_none());
     assert!(!dir.exists());
+    // `target` holds store handles for usage reports and sync cleanup.
+    drop(target);
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }

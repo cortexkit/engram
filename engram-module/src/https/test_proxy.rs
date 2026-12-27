@@ -255,8 +255,8 @@ pub(crate) fn nobody() -> SocketAddr {
     address
 }
 
-/// Run an ignored test of this program in a process of its own. It trusts the server's
-/// certificate, knows the server's address and has no other variables than `variables`.
+/// Run an ignored test in a child that trusts the fixture's server certificate.
+/// Clear the inherited environment so only `variables` can set proxy behavior.
 pub(crate) fn run_child(test: &str, server: SocketAddr, variables: &[(&str, &str)]) {
     let temp = tempfile::tempdir().unwrap();
     let authority = temp.path().join("authority.pem");
@@ -270,11 +270,14 @@ pub(crate) fn run_child(test: &str, server: SocketAddr, variables: &[(&str, &str
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", test])
         .env_clear()
-        // Windows opens no socket without its own folder.
+        // Winsock needs SystemRoot even in the isolated child.
         .envs(std::env::var_os("SystemRoot").map(|folder| ("SystemRoot", folder)))
         .env("SSL_CERT_FILE", &authority)
         .env(SERVER_ADDRESS, server.to_string())
         .envs(variables.iter().copied())
+        // Otherwise Windows may fall back to its unwritable system directory.
+        .env("TEMP", temp.path())
+        .env("TMP", temp.path())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);

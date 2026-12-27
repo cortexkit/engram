@@ -22,6 +22,9 @@ use crate::hub_objects::{nats::NatsHubObjects, HubError};
 #[tokio::test]
 async fn unreachable_hub_dial_returns_without_waiting_for_startup_retries() {
     let root = ScratchDir::new("engram-unreachable-hub");
+    // The connection file must live in an owner-only directory.
+    let run = root.path().join("run");
+    cortexkit_lease::create_private_dir(&run).unwrap();
     let daemon = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broker = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let info = ConnectionInfo {
@@ -36,7 +39,7 @@ async fn unreachable_hub_dial_returns_without_waiting_for_startup_retries() {
         daemon_ver: "1.0.0".into(),
         wire_version: Some(PROTOCOL_VERSION),
     };
-    let path = root.path().join("connection.json");
+    let path = run.join("connection.json");
     write_atomic(&path, &info).unwrap();
     let url = format!("nats://{}", broker.local_addr().unwrap());
 

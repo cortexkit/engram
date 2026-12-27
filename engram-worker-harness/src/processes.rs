@@ -6,6 +6,11 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::Job;
+
 #[cfg(unix)]
 pub(crate) fn safe_pgid(pgid: i32) -> bool {
     pgid > 1 && pgid != unsafe { libc::getpgrp() }
@@ -58,7 +63,7 @@ pub(crate) fn identity(pid: i32) -> Option<String> {
     Some(format!("{start} {args}"))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn identity(_pid: i32) -> Option<String> {
     None
 }
@@ -131,7 +136,7 @@ pub(crate) fn owns_listener(pgid: i32, port: u16) -> bool {
         })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn owns_listener(_pgid: i32, _port: u16) -> bool {
     false
 }

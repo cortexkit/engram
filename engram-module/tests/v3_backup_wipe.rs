@@ -740,6 +740,15 @@ fn backup_source(
 /// account JWT: like a real second Mac, it reaches the cloud with its own
 /// device token only.
 async fn two_devices(proxy_url: &str, jwt: &str, account: [u8; 16]) -> (Device, Device) {
+    two_devices_with_b_default_cloud(proxy_url, proxy_url, jwt, account).await
+}
+
+async fn two_devices_with_b_default_cloud(
+    proxy_url: &str,
+    b_default_url: &str,
+    jwt: &str,
+    account: [u8; 16],
+) -> (Device, Device) {
     let (daemon, module, stream, route) = support::open_engram_route_with_storage().await;
     let (source, descriptor) = backup_source(&daemon, 0x6a);
     let mut a = Device {
@@ -760,7 +769,7 @@ async fn two_devices(proxy_url: &str, jwt: &str, account: [u8; 16]) -> (Device, 
     a.backup().await;
 
     let (daemon, module, stream, route) =
-        support::open_engram_route_with_dev_cloud(&proxy_url.replace("127.0.0.1", "localhost"))
+        support::open_engram_route_with_dev_cloud(&b_default_url.replace("127.0.0.1", "localhost"))
             .await;
     let (source, descriptor) = backup_source(&daemon, 0x7b);
     let mut b = Device {
@@ -986,14 +995,44 @@ fn second_device_keeps_a_generation_it_published_after_the_wipe() {
         .account_jwt()
         .to_string();
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let background = RecordingProxy::start(worker.base_url()).unwrap();
     runtime().block_on(async {
-        let (mut a, mut b) = two_devices(&proxy.url(), &jwt, account).await;
+        let (mut a, mut b) =
+            two_devices_with_b_default_cloud(&proxy.url(), &background.url(), &jwt, account).await;
+        // Let B publish through its explicit Worker URL before its session
+        // writer can finish adopting the wipe through the default URL.
+        let reply_gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let held = std::sync::Arc::clone(&reply_gate).lock_owned().await;
+        background.hold_responses(Box::new(move |_| {
+            let gate = std::sync::Arc::clone(&reply_gate);
+            Some(Box::new(move || drop(gate.blocking_lock())))
+        }));
         wipe_from(&mut a, &worker, account, &proxy.url(), &jwt).await;
         let first = b.backup().await;
         assert_eq!(first["result"]["generation"], 1, "{first}");
         let second = b.backup().await;
         assert_eq!(second["result"]["generation"], 2, "{second}");
         let db = b.store();
+        let completed_wipes = || {
+            store_value(
+                &db,
+                "SELECT COUNT(*) FROM backup_wipe_journal WHERE phase='complete'",
+            )
+        };
+        assert_eq!(completed_wipes(), 0, "B published before adopting the wipe");
+        drop(held);
+        // Publication does not wait for the session writer's journal commit.
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let mut poll = tokio::time::interval(std::time::Duration::from_millis(20));
+            loop {
+                poll.tick().await;
+                if completed_wipes() != 0 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the session writer did not finish adopting the wipe");
         assert_eq!(
             store_value(&db, "SELECT COUNT(*) FROM generations WHERE published=1"),
             2,
@@ -1006,10 +1045,7 @@ fn second_device_keeps_a_generation_it_published_after_the_wipe() {
             "B still knows what it uploaded after the wipe: {second}"
         );
         assert_eq!(
-            store_value(
-                &db,
-                "SELECT COUNT(*) FROM backup_wipe_journal WHERE phase='complete'"
-            ),
+            completed_wipes(),
             1,
             "B notes the wipe as dealt with, although it had nothing to clear"
         );

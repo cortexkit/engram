@@ -167,7 +167,9 @@ fn the_answers_name_the_age_of_what_was_taken_over() {
     // The only entry of this restore is still older than the backup.
     let taken_over = restore(json!({"paths": ["notes/tree/data.bin"]}));
     assert_eq!(taken_over["readAtMs"], older);
+    release_store_device_leases(&state);
     drop(state);
+    wait_for_store_closed(&data_home.join("engram"));
     drop(worker);
     std::fs::remove_dir_all(data_home).unwrap();
 }

@@ -125,8 +125,7 @@ fn lifecycle_clear_waits_for_first_bind_before_any_lease_row_real_worker() {
         door_admit(&state, session, 3, b"d").unwrap()["durableOffset"],
         4
     );
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
 
 #[test]
@@ -228,8 +227,7 @@ fn lifecycle_clears_wait_for_cloud_cas_and_preserve_local_tables_real_worker() {
                 "{operation:?} lost rows from {table}"
             );
         }
-        drop(state);
-        std::fs::remove_dir_all(path).unwrap();
+        close_state_and_remove_dir(state, &path);
     }
 }
 
@@ -434,6 +432,5 @@ fn lifecycle_backup_wipe_reuploads_held_history_with_its_signed_floor_real_worke
         8
     );
     assert_eq!(store.session_wal_watermark(trimmed).unwrap(), 3);
-    drop(state);
-    std::fs::remove_dir_all(path).unwrap();
+    close_state_and_remove_dir(state, &path);
 }
