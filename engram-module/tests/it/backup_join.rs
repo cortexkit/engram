@@ -229,18 +229,56 @@ async fn wait_overview(
     corr: &mut u64,
     wanted: impl Fn(&Value) -> bool,
 ) -> Value {
+    wait_overview_for(stream, route, corr, "backup setup", wanted).await
+}
+
+// Keep state transitions without copying device names, identifiers or other
+// data from the overview into the panic message.
+fn overview_status(view: &Value) -> Value {
+    let setup = &view["setup"];
+    json!({
+        "state": view["state"],
+        "code": view["code"],
+        "setupState": setup["state"],
+        "reason": setup["reason"],
+        "hasRetryAt": setup.get("retryAtMs").is_some(),
+        "waitingBackupsCount": setup["waitingBackups"]["count"],
+    })
+}
+
+async fn wait_overview_for(
+    stream: &mut TcpStream,
+    route: (u16, u32),
+    corr: &mut u64,
+    phase: impl std::fmt::Display,
+    wanted: impl Fn(&Value) -> bool,
+) -> Value {
     let start = Instant::now();
+    let mut recent = std::collections::VecDeque::with_capacity(8);
     loop {
         *corr += 1;
         let (ty, reply) = call(stream, route, *corr, "backup.overview", json!({})).await;
-        assert_eq!(ty, FrameType::Response, "overview refused: {reply}");
-        if wanted(&reply["result"]) {
-            return reply["result"].clone();
+        assert_eq!(
+            ty,
+            FrameType::Response,
+            "{phase}: overview refused: {}",
+            reply["code"],
+        );
+        let view = &reply["result"];
+        if wanted(view) {
+            return view.clone();
+        }
+        let status = overview_status(view);
+        if recent.back() != Some(&status) {
+            if recent.len() == 8 {
+                recent.pop_front();
+            }
+            recent.push_back(status);
         }
         assert!(
             start.elapsed() < WAIT,
-            "unexpected setup: {}",
-            reply["result"]["setup"]
+            "{phase}: timed out after {:?}; recent overview states: {recent:?}",
+            start.elapsed(),
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

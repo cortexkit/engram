@@ -48,9 +48,16 @@ pub(crate) struct Membership(Arc<Inner>);
 
 #[derive(Default)]
 struct Inner {
-    /// The identity that the cloud last refused, and why.
-    out: watch::Sender<Option<(Id, Out)>>,
+    observed: watch::Sender<Observed>,
     looked_at: Mutex<Option<Instant>>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Observed {
+    /// The identity that the cloud last refused, and why.
+    out: Option<(Id, Out)>,
+    /// The last identity whose sign-in succeeded, if it has not since been refused.
+    active: Option<Id>,
 }
 
 impl Membership {
@@ -64,20 +71,41 @@ impl Membership {
             return;
         }
         *self.looked_at() = Some(Instant::now());
-        self.0.out.send_if_modified(|noted| {
-            let next = match out.flatten() {
-                Some(out) => Some((device, out)),
-                None if noted.is_some_and(|(id, _)| id == device) => None,
-                None => return false,
-            };
-            std::mem::replace(noted, next) != next
+        self.0.observed.send_if_modified(|noted| {
+            let before = *noted;
+            if let Some(out) = out.flatten() {
+                noted.out = Some((device, out));
+                if noted.active == Some(device) {
+                    noted.active = None;
+                }
+            } else {
+                noted.active = Some(device);
+                if noted.out.is_some_and(|(id, _)| id == device) {
+                    noted.out = None;
+                }
+            }
+            // A successful sign-in on another identity does not take away the
+            // refusal that the watchers are showing.
+            noted.out != before.out || (noted.out.is_none() && noted.active != before.active)
         });
+    }
+
+    fn account_exists(&self, device: Id) {
+        if self.0.observed.send_if_modified(|noted| {
+            if noted.out != Some((device, Out::AccountGone)) {
+                return false;
+            }
+            noted.out = None;
+            true
+        }) {
+            *self.looked_at() = Some(Instant::now());
+        }
     }
 
     /// Why the cloud last refused `device`, if it did and hasn't let it sign in
     /// since.
     pub(crate) fn out(&self, device: Id) -> Option<Out> {
-        let noted = *self.0.out.borrow();
+        let noted = self.0.observed.borrow().out;
         noted.filter(|(id, _)| *id == device).map(|(_, out)| out)
     }
 
@@ -89,8 +117,13 @@ impl Membership {
         self.out(device) == Some(Out::AccountGone)
     }
 
-    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<(Id, Out)>> {
-        self.0.out.subscribe()
+    /// An actual sign-in, not just the absence of a refusal or a keyless account check.
+    pub(crate) fn is_active(&self, device: Id) -> bool {
+        self.0.observed.borrow().active == Some(device)
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Observed> {
+        self.0.observed.subscribe()
     }
 
     fn looked_at(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
@@ -206,8 +239,7 @@ impl EngramState {
             }
             Err(refusal) if !refusal.is_device_not_enrolled_refusal() => {}
             // The account is there after all.
-            _ if self.membership.account_is_gone(device) => self.membership.observe(device, None),
-            _ => {}
+            _ => self.membership.account_exists(device),
         }
         Ok(Some(asked))
     }
@@ -348,6 +380,7 @@ mod tests {
         ] {
             membership.observe([1; 16], Some(&other));
             assert!(!membership.is_removed([1; 16]), "{other:?}");
+            assert!(!membership.is_active([1; 16]), "{other:?}");
         }
         assert!(!changes.has_changed().unwrap());
 
@@ -358,13 +391,30 @@ mod tests {
         // The same identity on a computer that was set up again is another one.
         assert!(!membership.is_removed([2; 16]));
         membership.observe([2; 16], None);
+        assert!(membership.is_active([2; 16]));
         membership.observe([1; 16], Some(&CloudError::Http("offline".into())));
         assert!(membership.is_removed([1; 16]));
+        assert!(!membership.is_active([1; 16]));
         assert!(!changes.has_changed().unwrap());
 
         membership.observe([1; 16], None);
         assert!(!membership.is_removed([1; 16]));
+        assert!(membership.is_active([1; 16]));
         assert!(changes.has_changed().unwrap());
+        membership.observe([1; 16], Some(&removed()));
+        assert!(!membership.is_active([1; 16]));
+    }
+
+    #[test]
+    fn a_keyless_account_check_cannot_confirm_active_membership() {
+        let device = [1; 16];
+        let membership = Membership::default();
+        let gone = CloudError::Rejected(403, r#"{"code":"account_deleted"}"#.into());
+        membership.observe(device, Some(&gone));
+        assert!(membership.account_is_gone(device));
+        membership.account_exists(device);
+        assert!(!membership.account_is_gone(device));
+        assert!(!membership.is_active(device));
     }
 
     #[tokio::test(start_paused = true)]
