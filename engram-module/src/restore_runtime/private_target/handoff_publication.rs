@@ -196,8 +196,9 @@ fn valid_destination(name: &OsStr) -> bool {
         })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Point {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum Point {
+    FileCopied,
     BeforeContent,
     BeforeDescriptor,
     DescriptorCreated,
@@ -207,12 +208,37 @@ enum Point {
     BeforeParentFlush,
 }
 
+type Fault = Box<dyn FnMut(Point) -> io::Result<()>>;
+
+thread_local! {
+    static FAULT: std::cell::RefCell<Option<Fault>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(in super::super) fn with_fault<T>(fault: Fault, work: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Fault>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FAULT.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _reset = Reset(FAULT.with(|slot| slot.replace(Some(fault))));
+    work()
+}
+
+pub(super) fn checkpoint(point: Point) -> io::Result<()> {
+    FAULT.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .map_or(Ok(()), |fault| fault(point))
+    })
+}
+
 pub(in super::super) fn publish<T, E>(
     parent: &Path,
     name: &OsStr,
     content: impl FnOnce(&mut StagingTarget) -> Result<(T, Vec<u8>), E>,
 ) -> Result<(PathBuf, T), PublicationError<E>> {
-    publish_at(parent, name, content, |_, _| Ok(()))
+    publish_at(parent, name, content, |point, _| checkpoint(point))
 }
 
 fn publish_at<T, E>(

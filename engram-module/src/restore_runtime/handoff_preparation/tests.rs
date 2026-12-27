@@ -14,11 +14,13 @@ use crate::{
     hex16, hex32,
     restore_runtime::tests::damaged::backed_up,
     test_support::{
-        captured_log, fleet_backup_test_fixture, kdf, pieced_root_for_row, upload_retry_fixture,
+        captured_log, fleet_backup_test_fixture, kdf, pieced_root_for_row,
         write_fleet_module_entries,
     },
     EngramState, ProvisionalDirectory,
 };
+
+mod end_to_end;
 
 const COMPUTER: &str = "handoff_computer_canary";
 const FILE: &str = "handoff_item_canary";
@@ -62,7 +64,7 @@ impl Parent {
 
 fn assert_redacted(text: &str) {
     for canary in [COMPUTER, FILE, std::str::from_utf8(CONTENT).unwrap()] {
-        assert!(!text.contains(canary), "diagnostic contained {canary}");
+        assert!(!text.contains(canary), "diagnostic exposed a private value");
     }
 }
 
@@ -279,8 +281,17 @@ impl<'a> Backup<'a> {
 
 fn files() -> (ProvisionalDirectory, EngramState) {
     let (home, state) = fleet_backup_test_fixture();
+    write_backup_files(&home);
+    let reply = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    assert_eq!(reply["skipped"], json!([]));
+    (ProvisionalDirectory::new(home), state)
+}
+
+fn write_backup_files(home: &Path) {
     write_fleet_module_entries(
-        &home,
+        home,
         "configs",
         &[
             ("configs/first", "first", 0x11),
@@ -288,13 +299,8 @@ fn files() -> (ProvisionalDirectory, EngramState) {
             ("configs/unselected", "unselected", 0x33),
         ],
     );
-    write_fleet_module_entries(&home, "other", &[("other/files", "tree", 0x44)]);
+    write_fleet_module_entries(home, "other", &[("other/files", "tree", 0x44)]);
     fs::write(home.join("configs/first").join(FILE), CONTENT).unwrap();
-    let reply = state
-        .backup_run_management(&json!({"captureOnly": true}))
-        .unwrap();
-    assert_eq!(reply["skipped"], json!([]));
-    (ProvisionalDirectory::new(home), state)
 }
 
 fn assert_private(path: &Path) {
@@ -634,74 +640,4 @@ fn verifies_the_signed_page_database_length_and_map_digest() {
         );
     }
     drop(fixture);
-}
-
-#[test]
-fn preparation_with_a_real_worker_leaves_the_run_pin_and_live_data_alone() {
-    let _slot = kdf();
-    let Some((mut worker, home, state, capture)) = upload_retry_fixture([0x97; 16]) else {
-        return;
-    };
-    let _cleanup = ProvisionalDirectory::new(home);
-    assert_eq!(
-        state.backup_run_management(&capture).unwrap()["published"],
-        true
-    );
-    let backup = Backup::captured(&state);
-    let selection = backup.selection("configs", &["configs/tree"]);
-    let target = CloudTarget::new(worker.base_url(), String::new(), None);
-    crate::ensure_worker_token_resyncing(&target, &backup.keystore, state.keystore.as_ref())
-        .unwrap();
-    let run_pin = CloudRestorePin::acquire_generation(
-        target.clone(),
-        selection.account_id,
-        selection.device,
-        selection.rank,
-    )
-    .unwrap();
-    let pins = |worker: &mut engram_worker_harness::WorkerHarness| {
-        worker
-            .account_rows(
-                selection.account_id,
-                "SELECT pin_id, device, rank, expires_at, scope FROM v2_pins ORDER BY pin_id",
-            )
-            .unwrap()
-    };
-    let before = pins(&mut worker);
-    assert_eq!(before.len(), 1);
-    assert_eq!(before[0][0], Some(hex16(&run_pin.id_for_test())));
-
-    let parent = Parent::new();
-    let prepared = backup
-        .invoke(&selection, &parent, &run_pin, &target)
-        .unwrap_or_else(|error| panic!("handoff should succeed: {error:?}"));
-    let file = prepared.destination.join("configs_tree/data.bin");
-    assert_eq!(fs::read(file).unwrap(), vec![0x5a; 96_000]);
-    assert!(pins(&mut worker).contains(&before[0]));
-
-    // A retry must refuse the completed folder without changing its bytes.
-    let refused = backup
-        .invoke(&selection, &parent, &run_pin, &target)
-        .err()
-        .unwrap();
-    assert_eq!(refused, PublicationError::Occupied.into());
-    assert_eq!(
-        fs::read(prepared.destination.join("configs_tree/data.bin")).unwrap(),
-        vec![0x5a; 96_000]
-    );
-    assert!(pins(&mut worker).contains(&before[0]));
-    assert!(state
-        .store
-        .as_ref()
-        .unwrap()
-        .restored_authors("configs")
-        .unwrap()
-        .is_empty());
-    let source = Path::new(capture["sourceRoot"].as_str().unwrap());
-    assert_eq!(
-        fs::read(source.join("tree/data.bin")).unwrap(),
-        vec![0x5a; 96_000]
-    );
-    drop(run_pin);
-    drop(state);
 }

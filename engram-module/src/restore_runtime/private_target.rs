@@ -587,6 +587,8 @@ fn copy_verified(
     prepared: &restore::PreparedNode,
 ) -> Result<(), Refusal> {
     let copied = io::copy(&mut source, &mut dest).map_err(failed)?;
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+    handoff_publication::checkpoint(handoff_publication::Point::FileCopied).map_err(failed)?;
     dest.rewind().map_err(failed)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(&mut dest).map_err(failed)?;
