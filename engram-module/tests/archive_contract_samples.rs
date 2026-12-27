@@ -209,7 +209,6 @@ struct SampleDaemon {
 impl SampleDaemon {
     async fn start(worker_url: Option<&str>) -> Self {
         let temp_dir = support::unique_temp_dir("engram-desktop-samples");
-        cortexkit_lease::create_private_dir(&temp_dir).unwrap();
         let connection_file = temp_dir.join("subc-conn.json");
         let config_home = temp_dir.join("config");
         if let Some(worker_url) = worker_url {
