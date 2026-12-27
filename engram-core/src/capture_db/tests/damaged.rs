@@ -3,13 +3,18 @@
 
 use super::*;
 use crate::commit::{DataRef, Entry, Item, ItemKind};
-use crate::restore::{ChunkSource, RestoreError, RestoreRun, RestoreState};
+use crate::restore::{ChunkSource, RestoreCheckProgress, RestoreError, RestoreRun, RestoreState};
 use std::collections::HashMap;
+
+fn database(path: &Path, index: &str) -> Vec<u8> {
+    let connection = make_page_db(path, 50);
+    define_index(&connection, index);
+    fs::read(path).unwrap()
+}
 
 /// Rewrites the definition of an index without rebuilding it, as a crashed or
 /// faulty writer could leave it. The file itself stays well-formed.
-fn database(path: &Path, index: &str) -> Vec<u8> {
-    let connection = make_page_db(path, 50);
+fn define_index(connection: &Connection, index: &str) {
     connection
         .execute_batch(&format!(
             "ALTER TABLE t ADD COLUMN a INTEGER;
@@ -22,7 +27,6 @@ fn database(path: &Path, index: &str) -> Vec<u8> {
              PRAGMA wal_checkpoint(TRUNCATE);"
         ))
         .unwrap();
-    fs::read(path).unwrap()
 }
 
 struct Objects(HashMap<[u8; 16], Vec<u8>>);
@@ -163,6 +167,59 @@ fn a_file_that_is_no_database_any_more_counts_as_damaged() {
     let (entries, objects) = whole_db(&bytes);
     comes_back_as_it_was(&dir, &entries, &objects, &bytes, true, "not a database");
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restore_check_progress_counts_sqlite_work_without_changing_findings() {
+    let unrelated = RestoreCheckProgress::default();
+    for (index, damaged) in [("a", false), ("b", true)] {
+        let dir = tempdir("restore-check-progress");
+        let live = dir.join("live.db");
+        // A healthy index check must visit enough rows to call the progress
+        // handler repeatedly; a damaged index can fail on the first row.
+        let connection = make_page_db(&live, 2_048);
+        define_index(&connection, index);
+        let (whole, objects) = whole_db(&fs::read(&live).unwrap());
+        let staging = staging(&[0x64; 32], &dir.join("stage"));
+        let capture = staging
+            .capture_page_db("db", &live, &mut seq_ids(), None)
+            .unwrap();
+        let pages = publication_split(&capture).entries;
+        let page_source = StagedPageSource(&staging);
+
+        for (format, entries, source) in [
+            ("whole", &whole, &objects as &dyn ChunkSource),
+            ("paged", &pages, &page_source as &dyn ChunkSource),
+        ] {
+            let mut plain = RecordingJournal(BTreeMap::new(), BTreeMap::new());
+            run(&dir.join(format).join("plain"), source)
+                .prepare(entries, &mut plain)
+                .unwrap();
+            let mut observed = RecordingJournal(BTreeMap::new(), BTreeMap::new());
+            let progress = RestoreCheckProgress::default();
+            let observer = progress.clone();
+            assert_eq!(observer.ticks(), 0);
+            run(&dir.join(format).join("observed"), source)
+                .prepare_with_progress(entries, &mut observed, &progress)
+                .unwrap();
+
+            assert_eq!(observed.1, plain.1, "{format}");
+            let findings = &observed.1["db"].database_findings;
+            if damaged {
+                assert!(findings["db"].checked, "{format}: {findings:?}");
+                assert!(findings["db"].detail.contains("missing from index by_a"));
+            } else {
+                assert!(findings.is_empty(), "{format}: {findings:?}");
+                assert!(
+                    observer.ticks() > 1,
+                    "{format}: SQLite did not report progress"
+                );
+            }
+            assert_eq!(unrelated.ticks(), 0);
+        }
+        drop(connection);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]
