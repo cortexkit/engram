@@ -14,7 +14,7 @@ fn peer_keys_decodes_vendored_bare_reply() {
         reply: &'a serde_json::value::RawValue,
     }
 
-    let bytes = crate::hub_test_vectors::bytes("callosum-peer-keys-v3.1", "cases.json");
+    let bytes = crate::hub_test_vectors::bytes("callosum-peer-keys-v4", "cases.json");
     let pack: Pack<'_> = serde_json::from_slice(&bytes).unwrap();
     for name in [
         "engram_sees_bus_and_verification_keys",
@@ -32,7 +32,7 @@ fn peer_keys_decodes_vendored_bare_reply() {
 
 #[test]
 fn peer_keys_vectors_select_machine_id_and_bus_kind() {
-    let pack = crate::hub_test_vectors::json("callosum-peer-keys-v3.1", "cases.json");
+    let pack = crate::hub_test_vectors::json("callosum-peer-keys-v4", "cases.json");
     let cases = pack["cases"].as_array().unwrap();
     for name in [
         "engram_sees_bus_and_verification_keys",
@@ -42,13 +42,13 @@ fn peer_keys_vectors_select_machine_id_and_bus_kind() {
         assert_eq!(case["caller"], "reserved:engram");
         assert_eq!(peer_request(), case["request"]);
         let mut reply = case["reply"].clone();
-        let receiver = wire_hex::decode("853ecdb6e1681c3dc8c1c578d14c23a2").unwrap();
+        let receiver = wire_hex::decode("fedcba9876543210fedcba9876543210").unwrap();
         // Another peer's fingerprint can be the requested machine ID; only
         // machine_id selects a peer, regardless of array order.
         reply["peers"].as_array_mut().unwrap().insert(
             0,
             json!({
-                "fingerprint": "853ecdb6e1681c3dc8c1c578d14c23a2",
+                "fingerprint": "fedcba9876543210fedcba9876543210",
                 "machine_id": "34343434343434343434343434343434",
                 "key_record": {"keys": {"bus_seal_x25519": {"pub": "cafe", "version": "17"}}}
             }),
