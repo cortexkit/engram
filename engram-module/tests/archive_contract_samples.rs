@@ -27,6 +27,7 @@ use tokio::{net::TcpStream, time::Instant};
 const WAIT: Duration = Duration::from_secs(30);
 const DESKTOP_HARNESS: &str = "engram-archive-samples-desktop";
 const UNSTAMPED_HARNESS: &str = "engram-archive-samples";
+const DELETE_CONFIRM_SAMPLE_PREFIX: &str = "delete-confirm-";
 const MODULE_LOGS_DIR: &str = "archive-sample-participants";
 const PASSWORD: &str = "ckagent-v1-fixture-password";
 const ACCOUNT_VECTOR: &[u8] =
@@ -110,7 +111,7 @@ impl Samples {
         }
     }
 
-    fn check(self) {
+    fn check(self, delete_confirm_only: bool) {
         // Write the observed set elsewhere when updating. The test never
         // overwrites a checked-in sample or accepts one as input to a request.
         if let Some(path) = std::env::var_os("ENGRAM_ARCHIVE_SAMPLE_OUTPUT") {
@@ -125,6 +126,13 @@ impl Samples {
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
             // The disk-admission sample uses a Unix sparse file fixture.
             .filter(|entry| cfg!(unix) || entry.file_name() != "takeover-disk-full.json")
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(DELETE_CONFIRM_SAMPLE_PREFIX)
+                    == delete_confirm_only
+            })
             .map(|entry| {
                 (
                     entry.file_name().into_string().unwrap(),
@@ -208,6 +216,10 @@ struct SampleDaemon {
 
 impl SampleDaemon {
     async fn start(worker_url: Option<&str>) -> Self {
+        Self::start_with_operator_script(worker_url, &"approve\n".repeat(32)).await
+    }
+
+    async fn start_with_operator_script(worker_url: Option<&str>, operator_script: &str) -> Self {
         let temp_dir = support::unique_temp_dir("engram-desktop-samples");
         let connection_file = temp_dir.join("subc-conn.json");
         let config_home = temp_dir.join("config");
@@ -255,7 +267,7 @@ impl SampleDaemon {
             )));
         }
         let script = temp_dir.join("operator.script");
-        fs::write(&script, "approve\n".repeat(32)).unwrap();
+        fs::write(&script, operator_script).unwrap();
         config.operator_script = Some(script);
         config.operator_events = Some(temp_dir.join("operator.events"));
         let mut task = tokio::spawn(subc_daemon::bootstrap::run_with_config(config));
@@ -372,7 +384,10 @@ struct Device {
 
 impl Device {
     async fn start(worker_url: Option<&str>) -> Self {
-        let daemon = SampleDaemon::start(worker_url).await;
+        Self::from_daemon(SampleDaemon::start(worker_url).await).await
+    }
+
+    async fn from_daemon(daemon: SampleDaemon) -> Self {
         let identity = await_participant(&daemon.temp_dir, "entorhinal").await;
         let (mgmt, door) = daemon.routes(&identity).await;
         Self {
@@ -2148,6 +2163,118 @@ async fn sample_takeover_disk_full(device: &mut Device, samples: &mut Samples, k
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_delete_requires_operator_confirmation() {
+    if support::run_as_ckdev_test_with_env([("SUBC_TEST_OPERATOR_APP_HARNESS", DESKTOP_HARNESS)]) {
+        return;
+    }
+    let mut samples = Samples::default();
+    for (script, refusal, spent) in [
+        ("decline\n", Some(("declined", "operator_declined")), true),
+        (
+            "unavailable\n",
+            Some(("presence-unavailable", "operator_presence_unavailable")),
+            false,
+        ),
+        ("approve\n", None, false),
+    ] {
+        let daemon = SampleDaemon::start_with_operator_script(None, script).await;
+        let mut device = Device::from_daemon(daemon).await;
+        let events = device.daemon.temp_dir.join("operator.events");
+        let upload = import(&mut device.mgmt, "delete-confirm", PASSWORD_VECTOR).await;
+        let committed = device
+            .mgmt
+            .call("archive.import_commit", upload, None)
+            .await;
+        let archive = committed["result"]["archiveId"].as_str().unwrap();
+        let path = device
+            .home()
+            .join("archives")
+            .join(format!("{archive}.ckagent"));
+        if spent {
+            let raw = wire_hex::decode::<16>(archive).unwrap();
+            assert_eq!(
+                device
+                    .db()
+                    .execute(
+                        "UPDATE session_archive_records SET spent=1 WHERE archive_id=?1",
+                        [raw],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        let params = json!({"archiveId":archive});
+        let before = device.mgmt.call("archive.list", json!({}), None).await;
+        assert_eq!(before["result"]["archives"][0]["archiveId"], archive);
+        assert_eq!(before["result"]["archives"][0]["spent"], spent);
+
+        let mut untrusted = open_route(
+            &device.daemon.connection_file,
+            None,
+            "management",
+            UNSTAMPED_HARNESS,
+        )
+        .await;
+        untrusted
+            .call(
+                "archive.delete",
+                params.clone(),
+                Some("operator_carrier_required"),
+            )
+            .await;
+        device
+            .mgmt
+            .call(
+                "archive.delete",
+                json!({"archiveId":"AB".repeat(16)}),
+                Some("invalid_request"),
+            )
+            .await;
+        assert!(support::prompt_events(&events).is_empty());
+        assert_eq!(fs::read(&path).unwrap(), PASSWORD_VECTOR);
+        assert_eq!(
+            device.mgmt.call("archive.list", json!({}), None).await,
+            before
+        );
+
+        let reply = device
+            .mgmt
+            .call("archive.delete", params, refusal.map(|(_, code)| code))
+            .await;
+        let after = device.mgmt.call("archive.list", json!({}), None).await;
+        if let Some((name, code)) = refusal {
+            assert_eq!(reply["detail"]["daemonCode"], code);
+            assert_eq!(fs::read(&path).unwrap(), PASSWORD_VECTOR);
+            assert_eq!(after, before);
+            samples.save(
+                &format!("{DELETE_CONFIRM_SAMPLE_PREFIX}{name}"),
+                "archive.delete",
+                reply,
+            );
+        } else {
+            assert_eq!(reply["result"], json!({}));
+            assert_eq!(
+                fs::metadata(&path).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert_eq!(after["result"]["archives"], json!([]));
+        }
+        let prompts = support::prompt_events(&events);
+        assert_eq!(prompts.len(), 1, "{script:?} must show exactly one prompt");
+        let text = prompts[0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!(
+                "permanently delete Fonso archive {archive}; this may be the only copy"
+            )),
+            "{text}"
+        );
+        drop(untrusted);
+        device.stop().await;
+    }
+    samples.check(true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_contract_samples_match_production_replies() {
     if support::run_as_ckdev_test_with_env([("SUBC_TEST_OPERATOR_APP_HARNESS", DESKTOP_HARNESS)]) {
         return;
@@ -2248,5 +2375,5 @@ async fn archive_contract_samples_match_production_replies() {
     probe.abort();
     source.stop().await;
     account_samples(receiver, &mut samples).await;
-    samples.check();
+    samples.check(false);
 }
