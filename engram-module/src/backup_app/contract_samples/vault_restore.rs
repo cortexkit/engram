@@ -56,11 +56,13 @@ fn vault_restore_contract_samples_match_production_replies() {
 
     let (fresh_home, fresh) = test_support::ceremony_test_state();
     fresh.settings.test_cloud_url(&url);
-    // Keep the paths short enough to include both entries in the prompt.
-    let mut nonce = [0; 8];
-    getrandom::getrandom(&mut nonce).unwrap();
-    let targets = std::env::temp_dir().join(format!("vr-{:016x}", u64::from_le_bytes(nonce)));
-    fs::create_dir(&targets).unwrap();
+    // With a long TMPDIR, the approval prompt can show only a count instead of
+    // naming both vault entries. Use a short temporary root to keep both names.
+    let temp = tempfile::Builder::new()
+        .prefix("vr-")
+        .tempdir_in(fs::canonicalize("/tmp").unwrap())
+        .unwrap();
+    let targets = temp.path().to_path_buf();
     let preview_root = make_target(&targets, "p", 0o700);
     let unsafe_root = make_target(&targets, "u", 0o755);
     let mut route = Route::new(fresh);
@@ -151,7 +153,7 @@ fn vault_restore_contract_samples_match_production_replies() {
     drop(source);
     fs::remove_dir_all(&home).unwrap();
     fs::remove_dir_all(&fresh_home).unwrap();
-    fs::remove_dir_all(&targets).unwrap();
+    temp.close().unwrap();
 
     let mut fixture = json!({"contract":CONTRACT, "samples":samples});
     normalize(&mut fixture, targets.to_str().unwrap(), &source_device);
