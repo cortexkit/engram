@@ -192,7 +192,6 @@ async fn health_after_readiness_reply(
     reply: ReadinessReply,
 ) -> (HealthStatus, String, Option<Value>) {
     let temp_dir = support::unique_temp_dir("engram-readiness-reply");
-    cortexkit_lease::create_private_dir(&temp_dir).unwrap();
     let conn = ConnectionInfo {
         schema: SCHEMA_VERSION,
         endpoints: vec![Endpoint {
