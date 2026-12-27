@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, fs};
 use engram_core::{
     commit::{CommitHeader, DataRef, Entry, Item, ObjRef, SignedCommit},
     envelope::{seal, Encoding, ObjectContext, ObjectType},
-    restore_handoff::{HandoffMetadata, HandoffRequest},
+    restore_handoff::HandoffRequest,
 };
 use serde_json::{json, Value};
 
@@ -21,24 +21,43 @@ use crate::{
 };
 
 mod end_to_end;
+mod managed;
 
 const COMPUTER: &str = "handoff_computer_canary";
 const FILE: &str = "handoff_item_canary";
 const CONTENT: &[u8] = b"handoff_content_canary";
 const DEST: &str = "module-handoff";
+const BACKUP_RUN: &str = "0123456789abcdef0123456789abcdef";
+const RESTORE_RUN: &str = "rr_managed_handoff_test";
+
+fn installed_destinations() -> BTreeMap<&'static str, Destination<'static>> {
+    BTreeMap::from([
+        ("configs/first", Destination::Folder("installed/first")),
+        ("configs/second", Destination::Folder("installed/second")),
+        ("cingulate/approvals", Destination::File("approvals.db")),
+    ])
+}
 
 struct Parent {
     _temp: tempfile::TempDir,
     path: PathBuf,
+    undo: PathBuf,
 }
 
 impl Parent {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().canonicalize().unwrap().join("handoffs");
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("handoffs");
+        let undo = root.join("undo");
         engram_core::private_fs::create_dir(&path).unwrap();
+        engram_core::private_fs::create_dir(&undo).unwrap();
         fs::write(path.join("sibling"), b"already here").unwrap();
-        Self { _temp: temp, path }
+        Self {
+            _temp: temp,
+            path,
+            undo,
+        }
     }
 
     fn assert_children(&self, names: &[&str]) {
@@ -121,7 +140,7 @@ impl<'a> Backup<'a> {
             commit_hash: self.row.commit_hash,
             request: HandoffRequest {
                 module,
-                run: "approved-run",
+                run: BACKUP_RUN,
                 computer_name: COMPUTER,
                 machine_id: Some("verified-machine-id"),
                 this_computer: false,
@@ -182,6 +201,16 @@ impl<'a> Backup<'a> {
         parent: &Parent,
         reads: Vec<Step>,
     ) -> Result<PreparedHandoff, PrepareError> {
+        self.prepare_to(selection, parent, reads, &installed_destinations())
+    }
+
+    fn prepare_to(
+        &self,
+        selection: &TrustedSelection<'_>,
+        parent: &Parent,
+        reads: Vec<Step>,
+        destinations: &BTreeMap<&str, Destination<'_>>,
+    ) -> Result<PreparedHandoff, PrepareError> {
         let ks = &self.keystore;
         let store = self.state.store.as_ref().unwrap();
         let module = selection.request.module;
@@ -217,8 +246,9 @@ impl<'a> Backup<'a> {
         )
         .unwrap();
         let mut outcome = None;
-        let logs =
-            captured_log(|| outcome = Some(self.invoke(selection, parent, &run_pin, &target)));
+        let logs = captured_log(|| {
+            outcome = Some(self.invoke(selection, parent, &run_pin, &target, destinations));
+        });
         assert_redacted(&logs.join("\n"));
         assert_eq!(
             store.restored_authors(module).unwrap(),
@@ -265,9 +295,15 @@ impl<'a> Backup<'a> {
         parent: &Parent,
         run_pin: &CloudRestorePin,
         target: &CloudTarget,
+        destinations: &BTreeMap<&str, Destination<'_>>,
     ) -> Result<PreparedHandoff, PrepareError> {
         prepare(Request {
             selection,
+            managed: Managed {
+                restore_run: RESTORE_RUN,
+                undo: &parent.undo,
+                destinations,
+            },
             run_pin: Some(run_pin),
             target: Some(target),
             keystore: self.keystore.clone(),
@@ -405,10 +441,16 @@ fn prepares_exact_entries_from_current_and_legacy_backups_beside_an_unreadable_p
         assert_redacted(&format!("{:?}", prepared.warnings));
 
         let descriptor_path = destination.join("restore.json");
-        let descriptor: HandoffMetadata =
-            serde_json::from_slice(&fs::read(&descriptor_path).unwrap()).unwrap();
-        assert_eq!(descriptor.run, "approved-run");
-        assert_eq!(descriptor.computer.name, COMPUTER);
+        let descriptor = Handoff::open(&destination, "configs").unwrap();
+        descriptor.verify().unwrap();
+        assert_eq!(
+            descriptor.document_sha256().unwrap(),
+            prepared.document_sha256
+        );
+        assert_eq!(descriptor.run.as_deref(), Some(BACKUP_RUN));
+        assert_eq!(descriptor.restore_run.as_deref(), Some(RESTORE_RUN));
+        assert_eq!(descriptor.undo.as_deref(), parent.undo.to_str());
+        assert_eq!(descriptor.computer.unwrap().name.as_deref(), Some(COMPUTER));
         assert!(!descriptor.this_computer);
         assert_eq!(
             descriptor
