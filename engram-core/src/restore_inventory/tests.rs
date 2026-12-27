@@ -256,6 +256,22 @@ fn shared_objects_count_once_for_a_union_and_partial_selections_only_count_selec
 }
 
 #[test]
+fn item_bytes_needs_no_objects_and_refuses_overflow_across_entries() {
+    let mut entries = [
+        entry(
+            "alpha/a",
+            vec![item("gone", ItemKind::Tombstone, u64::MAX, vec![])],
+        ),
+        entry("alpha/b", vec![item("here", ItemKind::File, 42, vec![])]),
+    ];
+    assert_eq!(item_bytes(&entries), Ok(42));
+    entries[0]
+        .items
+        .push(item("big", ItemKind::File, u64::MAX, vec![]));
+    assert_eq!(item_bytes(&entries), Err(ItemBytesOverflow));
+}
+
+#[test]
 fn refuses_item_and_transfer_overflow() {
     for (first_item, first_wire, expected_item_overflow) in
         [(u64::MAX, 41, true), (11, u64::MAX, false)]

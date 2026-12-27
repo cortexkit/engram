@@ -1,6 +1,6 @@
 //! Byte totals for selections from an authenticated backup.
 
-use crate::commit::{DataRef, Entry, ItemKind, LoadedManifest, ManifestResolveError};
+use crate::commit::{DataRef, Entry, Item, ItemKind, LoadedManifest, ManifestResolveError};
 use crate::restore::{page_map_tip, ChunkSource, RestoreError};
 use std::{collections::BTreeMap, convert::Infallible};
 
@@ -79,6 +79,26 @@ impl<'a> From<&'a LoadedManifest> for InventorySelection<'a> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("selected item bytes overflow")]
+pub struct ItemBytesOverflow;
+
+fn add_item_bytes(total: u64, item: &Item) -> Result<u64, ItemBytesOverflow> {
+    if item.kind == ItemKind::Tombstone {
+        return Ok(total);
+    }
+    total.checked_add(item.raw_len).ok_or(ItemBytesOverflow)
+}
+
+/// Sum the lengths recorded in the manifest for the selected items, excluding tombstones.
+/// Unlike transfer inventory, this does not read page maps or payloads.
+pub fn item_bytes(entries: &[Entry]) -> Result<u64, ItemBytesOverflow> {
+    entries
+        .iter()
+        .flat_map(|entry| &entry.items)
+        .try_fold(0, add_item_bytes)
+}
+
 /// Measure a selection from the existing authenticated manifest loader.
 /// For multiple selections of the same backup, load the union of the entry IDs
 /// once: neither total should be added across selections. `root` is the ID and
@@ -123,12 +143,8 @@ pub fn inventory<E>(
         if map_failure.is_none() {
             boundary().map_err(InventoryError::Interrupted)?;
         }
-        if item.kind != ItemKind::Tombstone {
-            total.item_bytes = total
-                .item_bytes
-                .checked_add(item.raw_len)
-                .ok_or(InventoryError::ItemBytesOverflow)?;
-        }
+        total.item_bytes = add_item_bytes(total.item_bytes, item)
+            .map_err(|ItemBytesOverflow| InventoryError::ItemBytesOverflow)?;
         // After a read failure we still know the item lengths, but further
         // object references cannot contribute to an exact transfer total.
         if map_failure.is_some() {

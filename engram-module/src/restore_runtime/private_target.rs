@@ -113,13 +113,6 @@ impl PrivateTarget {
     }
 
     pub(super) fn restore(self, request: Request<'_>) -> Result<Value, Refusal> {
-        Self::restore_using(request, |output| self.publish(output))
-    }
-
-    fn restore_using(
-        request: Request<'_>,
-        publish: impl FnOnce(&mut Directory) -> Result<(), Refusal>,
-    ) -> Result<Value, Refusal> {
         let Request {
             restore_root,
             restore_id,
@@ -132,18 +125,11 @@ impl PrivateTarget {
             dry_run,
             allow_damaged,
         } = request;
-        let work = restore_root.join(format!("{SCRATCH_PREFIX}{}", hex16(&restore_id)));
+        let work = scratch_path(restore_root, &restore_id);
         // Scope selectors against an absent path in Engram's scratch area, not
         // the caller's pathname, which may no longer name the opened directory.
         let absent = work.join("preview-target");
-        let mut targets = entries
-            .iter()
-            .map(|entry| {
-                let key =
-                    restore::restore_entry_key(&entry.entry_id).map_err(restore_plan_error)?;
-                Ok((entry.entry_id.clone(), absent.join(key)))
-            })
-            .collect::<Result<BTreeMap<_, _>, Refusal>>()?;
+        let mut targets = private_destinations(&entries, &absent).map_err(restore_plan_error)?;
         // Vault recovery can run before the modules are installed. Use the
         // names in the backup rather than depending on a local catalog.
         let (entries, labels) = match requested.filter(RestoreSelection::has_children) {
@@ -173,58 +159,29 @@ impl PrivateTarget {
             }));
         }
 
-        let _scratch = create_scratch(restore_root, &work).map_err(failed)?;
-        let run = RestoreRun {
-            scratch_dirs: BTreeMap::new(),
-            targets: BTreeMap::new(),
-            work_dir: work.clone(),
-            source,
-            retain_backup_dir: None,
-            unconsented_backup_dir: None,
-        };
-        let mut prepared = Preparations::default();
-        let report = run
-            .prepare(&entries, &mut prepared)
+        let (_scratch, prepared, report) = prepare_files(restore_root, &work, &entries, source)
             .map_err(|error| match error {
-                RestoreError::ObjectReadUnavailable(error) => {
+                PrepareFilesError::Scratch(error) => failed(error),
+                PrepareFilesError::Restore(RestoreError::ObjectReadUnavailable(error)) => {
                     object_read_refusal(&error, "prepare")
                 }
-                error => failed(format!("prepare: {error:?}")),
+                PrepareFilesError::Restore(error) => failed(format!("prepare: {error:?}")),
             })?;
 
-        let mut output = Directory::default();
         let mut plan = Vec::new();
         let mut damaged = Vec::new();
-        for entry in &entries {
-            let id = &entry.entry_id;
-            let dest = targets[id].strip_prefix(&absent).map_err(failed)?;
-            let key = restore::restore_entry_key(id).map_err(restore_plan_error)?;
-            let temp = work.join("tmp").join(key);
-            let prep = prepared
-                .0
-                .remove(id)
-                .ok_or_else(|| failed("missing verified preparation"))?;
-            damaged.extend(super::damaged::found(id, &prep, &labels, allow_damaged));
-            let file_root = engram_core::repo_backup::file_basename(id).is_some();
-            if !file_root {
-                output.directory(dest)?;
-            }
-            for (path, node) in prep.nodes {
+        let mut output = output_tree(&work, &entries, &targets, prepared, |id, prep| {
+            damaged.extend(super::damaged::found(id, prep, &labels, allow_damaged));
+            for (path, node) in &prep.nodes {
                 plan.push(PlannedChange {
-                    entry_id: id.clone(),
+                    entry_id: id.to_owned(),
                     path: path.clone(),
                     action: PlannedAction::Add,
                     bytes: node.bytes,
                     target_fingerprint: None,
                 });
-                let (src, dest) = if file_root {
-                    (temp.clone(), dest.to_path_buf())
-                } else {
-                    (temp.join(&path), dest.join(&path))
-                };
-                output.insert(&dest, Payload::File(src, node))?;
             }
-        }
+        })?;
 
         if !allow_damaged && !damaged.is_empty() {
             return Err(super::damaged::refusal(&damaged));
@@ -236,7 +193,7 @@ impl PrivateTarget {
                 hook();
             }
         });
-        publish(&mut output)?;
+        self.publish(&mut output)?;
         let mut result = json!({
             "generation": generation_label,
             "origin": origin.json(),
@@ -294,6 +251,85 @@ fn create_scratch(restore_root: &Path, work: &Path) -> io::Result<ProvisionalDir
         drop(cortexkit_lease::create_private_dir_at(&parent, name)?);
     }
     Ok(ProvisionalDirectory::new(work.to_path_buf()))
+}
+
+fn scratch_path(restore_root: &Path, restore_id: &[u8; 16]) -> PathBuf {
+    restore_root.join(format!("{SCRATCH_PREFIX}{}", hex16(restore_id)))
+}
+
+fn private_destinations(
+    entries: &[Entry],
+    absent: &Path,
+) -> Result<BTreeMap<String, PathBuf>, RestoreError> {
+    entries
+        .iter()
+        .map(|entry| {
+            let key = restore::restore_entry_key(&entry.entry_id)?;
+            Ok((entry.entry_id.clone(), absent.join(key)))
+        })
+        .collect()
+}
+
+enum PrepareFilesError {
+    Scratch(io::Error),
+    Restore(RestoreError),
+}
+
+fn prepare_files(
+    restore_root: &Path,
+    work: &Path,
+    entries: &[Entry],
+    source: &dyn ChunkSource,
+) -> Result<(ProvisionalDirectory, Preparations, Vec<String>), PrepareFilesError> {
+    let scratch = create_scratch(restore_root, work).map_err(PrepareFilesError::Scratch)?;
+    let run = RestoreRun {
+        scratch_dirs: BTreeMap::new(),
+        targets: BTreeMap::new(),
+        work_dir: work.to_path_buf(),
+        source,
+        retain_backup_dir: None,
+        unconsented_backup_dir: None,
+    };
+    let mut prepared = Preparations::default();
+    let report = run
+        .prepare(entries, &mut prepared)
+        .map_err(PrepareFilesError::Restore)?;
+    Ok((scratch, prepared, report))
+}
+
+fn output_tree(
+    work: &Path,
+    entries: &[Entry],
+    targets: &BTreeMap<String, PathBuf>,
+    mut prepared: Preparations,
+    mut observe: impl FnMut(&str, &PreparedEntry),
+) -> Result<Directory, Refusal> {
+    let absent = work.join("preview-target");
+    let mut output = Directory::default();
+    for entry in entries {
+        let id = &entry.entry_id;
+        let dest = targets[id].strip_prefix(&absent).map_err(failed)?;
+        let key = restore::restore_entry_key(id).map_err(restore_plan_error)?;
+        let temp = work.join("tmp").join(key);
+        let prep = prepared
+            .0
+            .remove(id)
+            .ok_or_else(|| failed("missing verified preparation"))?;
+        observe(id, &prep);
+        let file_root = engram_core::repo_backup::file_basename(id).is_some();
+        if !file_root {
+            output.directory(dest)?;
+        }
+        for (path, node) in prep.nodes {
+            let (src, dest) = if file_root {
+                (temp.clone(), dest.to_path_buf())
+            } else {
+                (temp.join(&path), dest.join(&path))
+            };
+            output.insert(&dest, Payload::File(src, node))?;
+        }
+    }
+    Ok(output)
 }
 
 #[cfg(unix)]

@@ -5,7 +5,12 @@
 //! operation. Check the source immediately before renaming and check the
 //! destination after it. Destination creation itself is atomic and exclusive.
 
-use super::{Directory, Node, Payload, PrivateTarget, Refusal, Request};
+use super::{
+    output_tree, prepare_files, private_destinations, scratch_path, Directory, Node, Payload,
+    PrepareFilesError, PrivateTarget,
+};
+use engram_core::commit::Entry;
+use engram_core::restore::{page_map_tip, ChunkSource, RestoreError};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -48,6 +53,49 @@ pub(in super::super) enum PublicationError<E> {
     PublishedDurabilityUnconfirmed,
 }
 
+pub(in super::super) struct ContentRequest<'a> {
+    pub restore_root: &'a Path,
+    pub restore_id: [u8; 16],
+    pub entries: &'a [Entry],
+    pub source: &'a dyn ChunkSource,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(in super::super) enum ContentError {
+    #[error("could not create private restore scratch")]
+    Scratch,
+    #[error("could not read a selected object")]
+    ObjectUnavailable,
+    #[error("a selected object or item failed verification")]
+    CorruptObject,
+    #[error("selected object needs a key that is unavailable")]
+    KeyUnavailable,
+    #[error("a selected database is damaged")]
+    DatabaseDamaged,
+    #[error("a selected database could not be checked")]
+    DatabaseUnchecked,
+    #[error("could not materialize selected content")]
+    Materialization,
+    #[error("could not write the verified private target")]
+    Write,
+}
+
+impl From<PrepareFilesError> for ContentError {
+    fn from(error: PrepareFilesError) -> Self {
+        match error {
+            PrepareFilesError::Scratch(_) => Self::Scratch,
+            PrepareFilesError::Restore(error) => match error {
+                RestoreError::ObjectReadUnavailable(_) => Self::ObjectUnavailable,
+                RestoreError::KeyUnavailable(_) => Self::KeyUnavailable,
+                RestoreError::ObjectCorrupt(_)
+                | RestoreError::ValidationFailed(_)
+                | RestoreError::PageMap(_) => Self::CorruptObject,
+                _ => Self::Materialization,
+            },
+        }
+    }
+}
+
 pub(in super::super) struct StagingTarget {
     root: PrivateTarget,
     written: bool,
@@ -59,17 +107,58 @@ impl StagingTarget {
     // committed. The caller never receives a staging pathname for writing.
     pub(in super::super) fn restore(
         &mut self,
-        request: Request<'_>,
-    ) -> Result<serde_json::Value, Refusal> {
-        if self.written || request.dry_run || request.allow_damaged {
-            return Err(super::failed("invalid private handoff restore request"));
+        request: ContentRequest<'_>,
+    ) -> Result<(), ContentError> {
+        let ContentRequest {
+            restore_root,
+            restore_id,
+            entries,
+            source,
+        } = request;
+        if self.written {
+            return Err(ContentError::Write);
         }
         self.written = true;
-        PrivateTarget::restore_using(request, |output| {
-            self.root.publish(output)?;
-            self.receipt = std::mem::take(output);
-            Ok(())
-        })
+        let work = scratch_path(restore_root, &restore_id);
+        let targets = private_destinations(entries, &work.join("preview-target"))
+            .map_err(|_| ContentError::Materialization)?;
+        let (_scratch, prepared, _) = prepare_files(restore_root, &work, entries, source)?;
+        for entry in entries {
+            let prep = prepared
+                .0
+                .get(&entry.entry_id)
+                .ok_or(ContentError::Materialization)?;
+            for item in &entry.items {
+                if let Some(tip) = page_map_tip(item) {
+                    // Page verification checks each page against the authenticated
+                    // map. The item itself records the map digest and total length.
+                    if item.digest != tip.digest
+                        || prep
+                            .nodes
+                            .get(&item.path)
+                            .is_none_or(|node| node.bytes != item.raw_len)
+                    {
+                        return Err(ContentError::CorruptObject);
+                    }
+                }
+            }
+            if let Some(finding) = prep.database_findings.values().next() {
+                // Ordinary restore formats and logs the SQLite detail. Handoff
+                // needs only the typed verdict, never diagnostics from SQLite.
+                return Err(if finding.checked {
+                    ContentError::DatabaseDamaged
+                } else {
+                    ContentError::DatabaseUnchecked
+                });
+            }
+        }
+        let mut output = output_tree(&work, entries, &targets, prepared, |_, _| {})
+            .map_err(|_| ContentError::Write)?;
+        self.root
+            .publish(&mut output)
+            .map_err(|_| ContentError::Write)?;
+        self.receipt = output;
+        Ok(())
     }
 
     fn write_descriptor(

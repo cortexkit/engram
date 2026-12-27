@@ -1,5 +1,4 @@
 use super::*;
-use crate::restore_runtime::RestoreOrigin;
 use engram_core::commit::{DataRef, ObjRef};
 use engram_core::envelope::ObjectType;
 use engram_core::restore::{restore_entry_key, ChunkSource, RestoreError};
@@ -61,20 +60,11 @@ impl Fixture {
         };
         obj.digest = digest;
         stage
-            .restore(Request {
+            .restore(ContentRequest {
                 restore_root: &self.home.join("scratch"),
                 restore_id: [0; 16],
-                entries: vec![entry],
-                requested: None,
+                entries: &[entry],
                 source: &Source,
-                generation_label: 1,
-                origin: RestoreOrigin {
-                    author: [0; 16],
-                    this_machine: Some(false),
-                },
-                warnings: vec![],
-                dry_run: false,
-                allow_damaged: false,
             })
             .map_err(|_| "verified content restore failed")?;
         Ok((1, JSON.to_vec()))
