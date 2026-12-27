@@ -440,6 +440,7 @@ fn macos_refuses_acl_grants_even_when_the_mode_is_private() {
     let f = Fixture::new();
     let add_acl = |path: &Path| {
         assert!(std::process::Command::new("/bin/chmod")
+            .env_clear()
             .args(["+a", "everyone allow list,search"])
             .arg(path)
             .status()
