@@ -289,12 +289,29 @@ nats_runtime_skips() {
   done
 }
 
+can_install_ci_nats() {
+  is_windows && return 0
+  [ "${GITHUB_ACTIONS:-}" = true ] || return 1
+  case "$(uname -sm)" in
+    'Linux x86_64'|'Darwin arm64'|'Darwin x86_64') return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 install_ci_nats() {
   local archive checksum server version
   if is_windows; then
     archive=nats-server-v2.15.3-windows-amd64.zip
     checksum=b202c46689a56b17e88939b6c53a25294021b000b9c7225209bcb1bbda347bad
     server="${archive%.zip}/nats-server.exe"
+  elif [ "$(uname -sm)" = 'Darwin arm64' ]; then
+    archive=nats-server-v2.15.3-darwin-arm64.tar.gz
+    checksum=a7e25e32247024449e32dcb7129ff416dca3a2cd569fe3c205603ecf8fe5f810
+    server="${archive%.tar.gz}/nats-server"
+  elif [ "$(uname -sm)" = 'Darwin x86_64' ]; then
+    archive=nats-server-v2.15.3-darwin-amd64.tar.gz
+    checksum=d274cfb9d6e26ffbb04007bfe744d46a8b4f4e5d218741f8ee89aa687c658bc1
+    server="${archive%.tar.gz}/nats-server"
   else
     archive=nats-server-v2.15.3-linux-amd64.tar.gz
     checksum=32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797
@@ -313,7 +330,11 @@ install_ci_nats() {
     # such as 618); the checksum below still guards what lands.
     curl -fsSLO --retry 5 --retry-delay 3 --retry-all-errors \
       "https://github.com/nats-io/nats-server/releases/download/v2.15.3/$archive"
-    printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c
+    if [ "$(uname -s)" = Darwin ]; then
+      printf '%s  %s\n' "$checksum" "$archive" | shasum -a 256 -c
+    else
+      printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c
+    fi
     if is_windows; then
       # Git Bash also ships a tar that cannot read ZIP files.
       "$(cygpath -u "$WINDIR")/System32/tar.exe" -xf "$archive"
@@ -386,7 +407,7 @@ case "$suite" in
     fi
     if [ "$windows_full" = no ] && [ -z "${ENGRAM_NATS_SERVER:-}" ] &&
        [ "$(nats-server -v 2>/dev/null || true)" != 'nats-server: v2.15.3' ]; then
-      if is_windows || { [ "${GITHUB_ACTIONS:-}" = true ] && [ "$(uname -sm)" = 'Linux x86_64' ]; }; then
+      if can_install_ci_nats; then
         install_ci_nats
       else
         while IFS= read -r skip; do
