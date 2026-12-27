@@ -196,6 +196,18 @@ fn project_files_bring_reads_an_offline_computer_and_refuses_a_lost_pin() {
     if support::run_as_ckdev_test_with_env([("SUBC_TEST_OPERATOR_APP_HARNESS", HARNESS)]) {
         return;
     }
+    bring_files_from_offline_computer(true);
+}
+
+#[test]
+fn project_files_bring_restores_a_plain_folders_list() {
+    if support::run_as_ckdev_test_with_env([("SUBC_TEST_OPERATOR_APP_HARNESS", HARNESS)]) {
+        return;
+    }
+    bring_files_from_offline_computer(false);
+}
+
+fn bring_files_from_offline_computer(in_git: bool) {
     let _serial = serial();
     let _kdf = support::kdf();
     let runtime = required_runtime().expect("file bring needs a real Worker");
@@ -217,9 +229,12 @@ fn project_files_bring_reads_an_offline_computer_and_refuses_a_lost_pin() {
             fs::File::options().write(true).open(path).unwrap().set_modified(changed).unwrap();
         }
         fs::write(source.join("one.txt"), b"single included file").unwrap();
+        fs::write(source.join("private"), b"unlisted file").unwrap();
         fs::write(source.join(".engram"), "docs\none.txt\n").unwrap();
-        git(&source, &["init", "--quiet"]);
-        git(&source, &["add", "--", ".engram"]);
+        if in_git {
+            git(&source, &["init", "--quiet"]);
+            git(&source, &["add", "--", ".engram"]);
+        }
         let _owner_a = start_stub_entorhinal(&a.connection, enumeration(&source)).await;
         let (mut sa, ra) = a.desktop().await;
         let enrolled = rpc(&mut sa, ra, 1, "engram.enroll", json!({
@@ -265,7 +280,11 @@ fn project_files_bring_reads_an_offline_computer_and_refuses_a_lost_pin() {
         proxy.take_requests();
         let preview = rpc(&mut sb, rb, 8, "project_files.preview", query.clone()).await;
         assert_eq!(preview["result"]["generation"], generation);
-        assert_eq!(preview["result"]["newFiles"], json!(["docs/a","docs/b","docs/c","docs/note.txt","one.txt"]));
+        let mut new_files = vec!["docs/a", "docs/b", "docs/c", "docs/note.txt", "one.txt"];
+        if !in_git {
+            new_files.insert(0, ".engram");
+        }
+        assert_eq!(preview["result"]["newFiles"], json!(new_files));
         assert!(fs::read_dir(&target).unwrap().next().is_none());
         assert!(!proxy.take_requests().iter().any(|request| request.path.ends_with("/restore")));
 
@@ -286,7 +305,7 @@ fn project_files_bring_reads_an_offline_computer_and_refuses_a_lost_pin() {
         proxy.take_requests();
         let out = rpc(&mut sb, rb, 10, "project_files.bring", bring.clone()).await;
         assert_eq!(prompts(), before + 1);
-        assert_eq!(out["result"]["newFilesCount"], 5);
+        assert_eq!(out["result"]["newFilesCount"], new_files.len());
         let mut objects: Vec<_> = proxy.take_requests().into_iter()
             .filter(|request| request.method == "GET" && request.path.starts_with("/o/"))
             .map(|request| request.path)
@@ -300,6 +319,12 @@ fn project_files_bring_reads_an_offline_computer_and_refuses_a_lost_pin() {
         assert_eq!(fs::read(target.join("docs/c")).unwrap(), b"c");
         assert_eq!(fs::read(target.join("docs/note.txt")).unwrap(), b"from the offline computer");
         assert_eq!(fs::read(target.join("one.txt")).unwrap(), b"single included file");
+        if in_git {
+            assert!(!target.join(".engram").exists());
+        } else {
+            assert_eq!(fs::read(target.join(".engram")).unwrap(), b"docs\none.txt\n");
+        }
+        assert!(!target.join("private").exists());
         fs::remove_file(target.join("one.txt")).unwrap();
         assert_eq!(rpc(&mut sb, rb, 11, "project_files.bring", bring.clone()).await, out);
         assert_eq!(prompts(), before + 1, "replaying a completed key does not prompt again");
@@ -311,7 +336,7 @@ fn project_files_bring_reads_an_offline_computer_and_refuses_a_lost_pin() {
         let last = &sources["result"][0];
         assert_eq!(last["from"]["computer"], computer["computer"]);
         assert_eq!(last["from"]["machine"], machine);
-        assert_eq!(last["lastBring"]["newFiles"], 5);
+        assert_eq!(last["lastBring"]["newFiles"], new_files.len());
         b.stop().await;
     });
 }

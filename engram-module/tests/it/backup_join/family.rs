@@ -315,14 +315,18 @@ impl Computer {
             json!({"device": hex(&device), "generation": generation, "targetRoot": target, "confirm": true}),
         )
         .await;
-        // The notes are the only file in a backup here. A single project file
-        // is restored under the name of its entry.
-        let files: Vec<_> = std::fs::read_dir(&target)
+        // The notes and the list that selected them are restored separately.
+        let mut files: Vec<_> = std::fs::read_dir(&target)
             .unwrap()
-            .map(|entry| entry.unwrap().path())
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
             .collect();
-        assert_eq!(files.len(), 1, "{files:?}");
-        std::fs::read_to_string(&files[0]).unwrap()
+        assert_eq!(files.len(), 2, "{files:?}");
+        let list = files
+            .iter()
+            .position(|file| file == "notes.txt\n")
+            .expect("restored project list");
+        files.swap_remove(list);
+        files.pop().unwrap()
     }
 }
 

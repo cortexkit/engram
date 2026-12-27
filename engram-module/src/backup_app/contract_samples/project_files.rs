@@ -346,7 +346,7 @@ async fn capture_first(desktop: &mut Route, samples: &mut Samples<'_>) -> Value 
         json!({"id":samples.computer,"name":NAME})
     );
     let folder = &first["result"]["folders"][0];
-    assert_eq!(folder["files"], 6);
+    assert_eq!(folder["files"], 7);
     assert_eq!(
         folder["skipped"][0]["path"],
         json!(samples.root.join("source/docs"))
@@ -438,7 +438,7 @@ async fn preview(desktop: &mut Route, samples: &mut Samples<'_>, query: &Value) 
         ("updated", json!(["docs/updated"])),
         (
             "unchanged",
-            json!(["docs/deleted-locally", "docs/unchanged"]),
+            json!([".engram", "docs/deleted-locally", "docs/unchanged"]),
         ),
         ("keptLocal", json!(["docs/kept"])),
         ("removedOnSource", json!(["docs/removed"])),
@@ -711,7 +711,8 @@ fn project_files_contract_samples_match_production_replies() {
         baseline["requestKey"] = json!("bring-baseline");
         desktop.confirmation = Confirmation::Approve;
         let (_, seeded) = desktop.call(BRING, baseline, None).await;
-        assert_eq!(seeded["result"]["newFilesCount"], 6);
+        assert_eq!(seeded["result"]["newFilesCount"], 7);
+        assert_eq!(fs::read(files.target.join(".engram")).unwrap(), b"docs\n");
 
         files.edit();
         let generation = capture_second(&mut desktop, &mut samples, &first).await;

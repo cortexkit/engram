@@ -333,8 +333,9 @@ fn can_arrive(path: &str, item: &Item) -> bool {
     item.kind == ItemKind::File && fits_here(path)
 }
 
-fn project_items(entries: Vec<Entry>) -> Result<BTreeMap<String, Item>, Error> {
+fn project_items(entries: Vec<Entry>) -> Result<(BTreeMap<String, Item>, bool), Error> {
     let mut files = BTreeMap::new();
+    let mut has_implicit_list = false;
     for entry in entries {
         let (_, encoded) = entry
             .entry_id
@@ -351,6 +352,10 @@ fn project_items(entries: Vec<Entry>) -> Result<BTreeMap<String, Item>, Error> {
         // entry-id marker, never a component of a restore destination.
         let whole_tree = kind == "tree" && matches!(prefix.as_str(), "" | ".");
         if (!whole_tree && !safe(&prefix)) || !matches!(kind, "tree" | "file") {
+            return Err(invalid_entry(entry.entry_id));
+        }
+        let implicit_list = crate::repos::is_implicit_list(kind, &prefix);
+        if implicit_list && crate::decode_repo_entry_id(&entry.entry_id).is_none() {
             return Err(invalid_entry(entry.entry_id));
         }
         for item in entry.items {
@@ -370,6 +375,7 @@ fn project_items(entries: Vec<Entry>) -> Result<BTreeMap<String, Item>, Error> {
             } else {
                 format!("{prefix}/{}", item.path)
             };
+            has_implicit_list |= implicit_list;
             match files.entry(path) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     slot.insert(item);
@@ -389,7 +395,7 @@ fn project_items(entries: Vec<Entry>) -> Result<BTreeMap<String, Item>, Error> {
     }
     restore::validate_restore_item_paths("repo", files.keys().map(String::as_str))
         .map_err(|error| invalid_entry(format!("{error:?}")))?;
-    Ok(files)
+    Ok((files, has_implicit_list))
 }
 
 fn source_label(record: &ProjectFileSource) -> String {
@@ -483,9 +489,14 @@ struct Conflict<'a> {
     label: &'a str,
     parent: &'a Path,
     name: &'a str,
+    implicit_list: bool,
 }
 
 impl Conflict<'_> {
+    fn list_refused(&self, root: &Root) -> bool {
+        self.implicit_list && crate::repos::in_checkout(root.path())
+    }
+
     fn candidates(&self) -> impl Iterator<Item = (String, String)> + '_ {
         (1..)
             .map(|index| {
@@ -658,7 +669,7 @@ pub(super) fn run(
     bring: bool,
     report: &mut Report,
 ) -> Result<(), Error> {
-    let files = project_items(entries)?;
+    let (files, has_implicit_list) = project_items(entries)?;
     let mut reserved = BTreeSet::new();
     for path in files.keys() {
         reserved.insert(path_key(path));
@@ -714,7 +725,8 @@ pub(super) fn run(
         if bring {
             source.check_pin(record.generation)?;
         }
-        if !can_arrive(path, item) {
+        let implicit_list = has_implicit_list && path == ".engram";
+        if !can_arrive(path, item) || (implicit_list && crate::repos::in_checkout(root.path())) {
             report.push("skipped", path, None);
             continue;
         }
@@ -771,6 +783,7 @@ pub(super) fn run(
             label: &label,
             parent,
             name,
+            implicit_list,
         };
 
         let mut logs = Vec::new();
@@ -822,7 +835,7 @@ pub(super) fn run(
         if let Some(copy) = &copy {
             reserved.insert(path_key(copy));
         }
-        if bring && list != "keptLocal" {
+        if bring && !matches!(list, "keptLocal" | "skipped") {
             if let Some(copy) = &copy {
                 record_copy(&mut baseline, copy, item.digest, record.computer);
             } else {
@@ -910,6 +923,9 @@ fn install(
                 .map_err(io_error)?
                 == logs
         {
+            if conflict.list_refused(root) {
+                return Ok(("skipped", None));
+            }
             temp.install(conflict.name).map_err(io_error)?;
             for (name, temp) in log_temps {
                 temp.install(name).map_err(io_error)?;
@@ -923,6 +939,9 @@ fn install(
         None
     };
     for (name, copy) in conflict.candidates() {
+        if conflict.list_refused(root) {
+            return Ok(("skipped", None));
+        }
         let preimage = dir.read(&name).map_err(io_error)?;
         let has_room = || {
             conflict
@@ -949,6 +968,9 @@ fn install(
         }
         if dir.read(&name).map_err(io_error)? != preimage || !has_room()? {
             continue;
+        }
+        if conflict.list_refused(root) {
+            return Ok(("skipped", None));
         }
         temp.expect("prepared conflict file")
             .install(&name)
@@ -1018,6 +1040,17 @@ mod tests {
             fail: Option<&str>,
             params: Value,
         ) -> Result<Value, Error> {
+            self.merge_with_list(files, bring, fail, params, false)
+        }
+
+        fn merge_with_list(
+            &self,
+            files: &[(&str, &str)],
+            bring: bool,
+            fail: Option<&str>,
+            params: Value,
+            implicit_list: bool,
+        ) -> Result<Value, Error> {
             let mut chunks = Chunks {
                 objects: BTreeMap::new(),
                 fail: fail.map(|bytes| *blake3::hash(bytes.as_bytes()).as_bytes()),
@@ -1049,11 +1082,21 @@ mod tests {
                         symlink_target: String::new(),
                     }
                 })
-                .collect();
-            let entry = Entry {
+                .collect::<Vec<_>>();
+            let (lists, items) = items
+                .into_iter()
+                .partition(|item| implicit_list && item.path == ".engram");
+            let mut entries = vec![Entry {
                 items,
                 ..crate::test_support::restore_test_entry("repo/2f6f74686572/tree/2e", [0; 16])
-            };
+            }];
+            if implicit_list {
+                let id = crate::repos::file_entry_id(&self.home.join("source"), ".engram");
+                entries.push(Entry {
+                    items: lists,
+                    ..crate::test_support::restore_test_entry(&id, [0; 16])
+                });
+            }
             let record = self.record();
             let root = Root::open(&self.target).unwrap();
             let mut report = Report::with_page(Page::parse(&params).unwrap());
@@ -1072,7 +1115,7 @@ mod tests {
                 &self.store,
                 &record,
                 &listed,
-                vec![entry],
+                entries,
                 &chunks,
                 bring,
                 &mut report,
@@ -1096,6 +1139,76 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.home);
         }
+    }
+
+    #[test]
+    fn implicit_project_list_preserves_local_edits_and_is_skipped_in_git() {
+        let project = Fixture::new();
+        let merge = |bring| {
+            project
+                .merge_with_list(
+                    &[(".engram", "note\n"), ("sub/.engram", "nested")],
+                    bring,
+                    None,
+                    json!({}),
+                    true,
+                )
+                .unwrap()
+        };
+        project.put(".engram", "my-note\n");
+        let preview = merge(false);
+        assert_eq!(preview["conflicts"][0]["path"], ".engram");
+        let brought = merge(true);
+        assert_eq!(brought["conflicts"], preview["conflicts"]);
+        assert_eq!(project.get(".engram"), "my-note\n");
+        assert_eq!(
+            project.get(brought["conflicts"][0]["copy"].as_str().unwrap()),
+            "note\n"
+        );
+        assert_eq!(project.get("sub/.engram"), "nested");
+
+        fs::remove_file(project.target.join(".engram")).unwrap();
+        fs::create_dir(project.home.join(".git")).unwrap();
+        for bring in [false, true] {
+            let report = merge(bring);
+            assert_eq!(report["skipped"], json!([".engram"]));
+            assert!(!project.target.join(".engram").exists());
+        }
+        // A newly arriving nested list is not the root's implicit opt-in list.
+        let nested = project
+            .merge_with_list(
+                &[(".engram", "note\n"), ("new/.engram", "nested")],
+                true,
+                None,
+                json!({}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(nested["newFiles"], json!(["new/.engram"]));
+        assert_eq!(project.get("new/.engram"), "nested");
+    }
+
+    #[test]
+    fn implicit_project_list_rechecks_git_before_install() {
+        let project = Fixture::new();
+        let target = project.target.clone();
+        BEFORE_INSTALL.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                fs::create_dir(target.join(".git")).unwrap();
+            }))
+        });
+        let report = project
+            .merge_with_list(
+                &[(".engram", "note\n"), ("note", "normal file")],
+                true,
+                None,
+                json!({}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(report["skipped"], json!([".engram"]));
+        assert_eq!(report["newFiles"], json!(["note"]));
+        assert_eq!(fs::read_dir(&project.target).unwrap().count(), 2);
     }
 
     struct Chunks {

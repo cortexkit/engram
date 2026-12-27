@@ -30,10 +30,11 @@
           "skipped": [],
           "skippedCount": 0,
           "unchanged": [
+            ".engram",
             "docs/deleted-locally",
             "docs/unchanged"
           ],
-          "unchangedCount": 2,
+          "unchangedCount": 3,
           "updated": [
             "docs/updated"
           ],
@@ -91,12 +92,13 @@
           "skipped": [],
           "skippedCount": 0,
           "unchanged": [
+            ".engram",
             "docs/new-a",
             "docs/new-b",
             "docs/unchanged",
             "docs/updated"
           ],
-          "unchangedCount": 4,
+          "unchangedCount": 5,
           "updated": [],
           "updatedCount": 0
         }
@@ -154,10 +156,11 @@
           "skipped": [],
           "skippedCount": 0,
           "unchanged": [
+            ".engram",
             "docs/deleted-locally",
             "docs/unchanged"
           ],
-          "unchangedCount": 2,
+          "unchangedCount": 3,
           "updated": [
             "docs/updated"
           ],
@@ -224,10 +227,11 @@
           "skipped": [],
           "skippedCount": 0,
           "unchanged": [
+            ".engram",
             "docs/deleted-locally",
             "docs/unchanged"
           ],
-          "unchangedCount": 2,
+          "unchangedCount": 3,
           "updated": [
             "docs/updated"
           ],
@@ -288,8 +292,8 @@
           },
           "folders": [
             {
-              "bytes": 48,
-              "files": 6,
+              "bytes": 53,
+              "files": 7,
               "path": "/example/source",
               "skipped": [
                 {
@@ -364,8 +368,8 @@
           },
           "folders": [
             {
-              "bytes": 56,
-              "files": 7,
+              "bytes": 61,
+              "files": 8,
               "path": "/example/source",
               "skipped": [
                 {
@@ -401,8 +405,8 @@
           },
           "folders": [
             {
-              "bytes": 48,
-              "files": 6,
+              "bytes": 53,
+              "files": 7,
               "path": "/example/source",
               "skipped": [
                 {

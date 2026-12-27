@@ -7,7 +7,7 @@ use crate::*;
 /// directory include, `repo/<hex checkout>/file/<hex relative>` for a file
 /// include). Decoding the hex here lets status show the paths a module owner
 /// recognizes instead of the encoded ids. The decoded pair is validated by
-/// parsing the relative path with the `.engram` include grammar and by
+/// checking the implicit list or parsing the `.engram` include grammar, then
 /// rebuilding the entry id from the decoded parts: only a canonical id
 /// produced by repo discovery passes, so a malformed ledger row cannot
 /// produce a misleading checkout listing.
@@ -27,9 +27,11 @@ pub(crate) fn decode_repo_entry_id(entry_id: &str) -> Option<(String, String, St
     if !std::path::Path::new(&checkout).is_absolute() {
         return None;
     }
-    let includes = engram_core::repo_backup::parse(&relative).ok()?;
-    if includes.len() != 1 || includes[0].path != relative {
-        return None;
+    if !repos::is_implicit_list(kind, &relative) {
+        let includes = engram_core::repo_backup::parse(&relative).ok()?;
+        if includes.len() != 1 || includes[0].path != relative {
+            return None;
+        }
     }
     let rebuilt = if kind == "file" {
         repos::file_entry_id(std::path::Path::new(&checkout), &relative)

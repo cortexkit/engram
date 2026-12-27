@@ -1435,8 +1435,11 @@ outside those folders forward from this computer's newest published generation.
 Git checkouts still require a tracked `.engram` list. A folder outside Git uses
 its `.engram` list if present and otherwise backs up the whole folder. Only this
 on-request backup captures an unlisted folder outside Git; the nightly backup
-takes a folder, Git or not, only through its `.engram` list. Once the backup
-account is gone, the request is refused with `account_gone` and says the same as
+takes a folder, Git or not, only through its `.engram` list. Both capture the
+valid list itself in a plain folder, even when it selects no paths. The list is
+skipped if the captured bytes differ from the list that selected the paths.
+Once the backup account is gone, the request is refused with `account_gone`
+and says the same as
 `backup.overview` with that code.
 
 If this computer's last full backup is still waiting to upload, it uploads
@@ -1501,8 +1504,10 @@ ordinary files with such names. A database is replaced only once its logs are
 downloaded, too, and they then follow it at once. If this computer stops in between,
 the new database lies beside the old log until the next bring. No program should open
 it before that. `removedOnSource` lists only files
-last brought from this same computer. `skipped` lists links, and on Windows
-also files whose name or folder name Windows can't hold; the rest is brought.
+last brought from this same computer. `skipped` lists links, the root
+`.engram` captured with a plain folder when the destination is inside Git, and
+on Windows also files whose name or folder name Windows can't hold; the rest is
+brought.
 An existing copy is replaced only if an earlier bring recorded it, its bytes
 are unchanged, no log lies beside it, and it came from this same computer. A copy from another computer
 with the same name, or from one that wasn't recorded, stays, and the new one
