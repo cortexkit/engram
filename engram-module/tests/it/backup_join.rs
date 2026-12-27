@@ -191,7 +191,16 @@ impl Cards {
                 self.acked = params["cursor"].as_u64().unwrap() as usize;
                 provider::answer(json!({"ok":true}))
             }
-            "consent.get" => provider::answer(self.pending.as_ref().unwrap().clone()),
+            "consent.get" => {
+                // The person can answer between the feed read and this lookup.
+                let card = self
+                    .pending
+                    .iter()
+                    .chain(&self.answers)
+                    .find(|card| card["elicitation_id"] == params["elicitation_id"])
+                    .expect("lookup must name a filed card");
+                provider::answer(card.clone())
+            }
             "consent.withdraw" => {
                 let mut card = self.pending.take().unwrap();
                 card["state"] = json!("withdrawn");
@@ -200,6 +209,18 @@ impl Cards {
             _ => panic!("unknown Approvals operation"),
         }
     }
+}
+
+#[test]
+fn card_lookup_finds_an_answer_even_with_another_card_pending() {
+    let mut cards = Cards {
+        pending: Some(json!({"elicitation_id":"el_1"})),
+        ..Default::default()
+    };
+    cards.answer("allow");
+    cards.pending = Some(json!({"elicitation_id":"el_2","state":"pending"}));
+    let reply = cards.handle(json!({"method":"consent.get","params":{"elicitation_id":"el_1"}}));
+    assert_eq!(reply, provider::answer(cards.answers[0].clone()));
 }
 
 async fn wait_overview(
