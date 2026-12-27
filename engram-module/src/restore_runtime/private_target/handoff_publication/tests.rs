@@ -61,6 +61,7 @@ impl Fixture {
         obj.digest = digest;
         stage
             .restore(ContentRequest {
+                progress: &Default::default(),
                 restore_root: &self.home.join("scratch"),
                 restore_id: [0; 16],
                 entries: &[entry],

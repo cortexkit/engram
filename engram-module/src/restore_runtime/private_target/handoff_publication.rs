@@ -57,6 +57,7 @@ pub(in super::super) enum PublicationError<E> {
 }
 
 pub(in super::super) struct ContentRequest<'a> {
+    pub progress: &'a engram_core::restore::RestoreCheckProgress,
     pub restore_root: &'a Path,
     pub restore_id: [u8; 16],
     pub entries: &'a [Entry],
@@ -119,6 +120,7 @@ impl StagingTarget {
         request: ContentRequest<'_>,
     ) -> Result<(), ContentError> {
         let ContentRequest {
+            progress,
             restore_root,
             restore_id,
             entries,
@@ -131,7 +133,8 @@ impl StagingTarget {
         let work = scratch_path(restore_root, &restore_id);
         let targets = private_destinations(entries, &work.join("preview-target"))
             .map_err(|_| ContentError::Materialization)?;
-        let (_scratch, prepared, _) = prepare_files(restore_root, &work, entries, source)?;
+        let (_scratch, prepared, _) =
+            prepare_files(restore_root, &work, entries, source, Some(progress))?;
         for entry in entries {
             let prep = prepared
                 .0

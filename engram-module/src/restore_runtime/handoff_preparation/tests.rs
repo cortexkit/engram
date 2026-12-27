@@ -300,6 +300,7 @@ impl<'a> Backup<'a> {
         prepare(Request {
             selection,
             managed: Managed {
+                progress: &Default::default(),
                 restore_run: RESTORE_RUN,
                 undo: &parent.undo,
                 destinations,

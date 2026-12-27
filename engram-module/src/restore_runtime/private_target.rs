@@ -159,14 +159,16 @@ impl PrivateTarget {
             }));
         }
 
-        let (_scratch, prepared, report) = prepare_files(restore_root, &work, &entries, source)
-            .map_err(|error| match error {
-                PrepareFilesError::Scratch(error) => failed(error),
-                PrepareFilesError::Restore(RestoreError::ObjectReadUnavailable(error)) => {
-                    object_read_refusal(&error, "prepare")
-                }
-                PrepareFilesError::Restore(error) => failed(format!("prepare: {error:?}")),
-            })?;
+        let (_scratch, prepared, report) =
+            prepare_files(restore_root, &work, &entries, source, None).map_err(
+                |error| match error {
+                    PrepareFilesError::Scratch(error) => failed(error),
+                    PrepareFilesError::Restore(RestoreError::ObjectReadUnavailable(error)) => {
+                        object_read_refusal(&error, "prepare")
+                    }
+                    PrepareFilesError::Restore(error) => failed(format!("prepare: {error:?}")),
+                },
+            )?;
 
         let mut plan = Vec::new();
         let mut damaged = Vec::new();
@@ -280,6 +282,7 @@ fn prepare_files(
     work: &Path,
     entries: &[Entry],
     source: &dyn ChunkSource,
+    progress: Option<&engram_core::restore::RestoreCheckProgress>,
 ) -> Result<(ProvisionalDirectory, Preparations, Vec<String>), PrepareFilesError> {
     let scratch = create_scratch(restore_root, work).map_err(PrepareFilesError::Scratch)?;
     let run = RestoreRun {
@@ -291,9 +294,11 @@ fn prepare_files(
         unconsented_backup_dir: None,
     };
     let mut prepared = Preparations::default();
-    let report = run
-        .prepare(entries, &mut prepared)
-        .map_err(PrepareFilesError::Restore)?;
+    let report = match progress {
+        Some(counter) => run.prepare_with_progress(entries, &mut prepared, counter),
+        None => run.prepare(entries, &mut prepared),
+    }
+    .map_err(PrepareFilesError::Restore)?;
     Ok((scratch, prepared, report))
 }
 

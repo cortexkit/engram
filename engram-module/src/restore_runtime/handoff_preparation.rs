@@ -31,6 +31,7 @@ use crate::{
 mod tests;
 
 pub(super) struct Managed<'a> {
+    pub progress: &'a engram_core::restore::RestoreCheckProgress,
     pub restore_run: &'a str,
     /// An empty, private directory already made by the coordinator on the module's volume.
     pub undo: &'a Path,
@@ -190,6 +191,7 @@ pub(super) fn prepare(request: Request<'_>) -> Result<PreparedHandoff, PrepareEr
         store,
         &data_dir.join("staging"),
     )?;
+    let progress = managed.progress;
     let mut document = managed_document(metadata, managed)?;
     let selected = load_entries_batched(
         manifest,
@@ -228,6 +230,7 @@ pub(super) fn prepare(request: Request<'_>) -> Result<PreparedHandoff, PrepareEr
     getrandom::getrandom(&mut restore_id).map_err(|_| PrepareError::ScratchId)?;
     let (destination, document_sha256) = publish(parent, name, |stage| {
         stage.restore(ContentRequest {
+            progress,
             restore_root: &data_dir.join("restore"),
             restore_id,
             entries: &selected.entries,
