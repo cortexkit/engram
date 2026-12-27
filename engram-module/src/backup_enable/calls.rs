@@ -140,8 +140,13 @@ pub(super) fn enrolled_id(state: &EngramState) -> Option<String> {
 
 /// How this computer got out of the backup, as the setup page shows it.
 pub(super) fn way_back(state: &EngramState) -> Option<Setup> {
+    let enrolled = enrolled_state(state)?;
+    way_back_from(state, &enrolled.state)
+}
+
+fn way_back_from(state: &EngramState, enrolled: &crate::keystore::PersistedState) -> Option<Setup> {
     use crate::enrollment::replace::FellOut;
-    let setup = match state.fell_out()? {
+    let setup = match state.fell_out_of(enrolled)? {
         FellOut::Removed => Setup::new(State::Removed),
         FellOut::KeysLost { alone } => Setup {
             alone,
@@ -168,7 +173,13 @@ pub(super) fn waiting_backups(state: &EngramState) -> Option<Box<WaitingBackups>
 
 /// The setup of a computer that is enrolled for cloud backup.
 pub(super) fn enrolled_setup(state: &EngramState) -> Setup {
-    state.backup_setup.show_way_back(way_back(state));
+    let enrolled = enrolled_state(state);
+    let way_back = enrolled
+        .as_ref()
+        .and_then(|enrolled| way_back_from(state, &enrolled.state));
+    let confirmed_active = enrolled
+        .is_some_and(|enrolled| state.membership.is_active(enrolled.state.device_pseudonym));
+    state.backup_setup.show_way_back(way_back, confirmed_active);
     let setup = state.backup_setup.snapshot();
     if setup.state.is_way_back() {
         setup

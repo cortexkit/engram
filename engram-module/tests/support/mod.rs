@@ -21,7 +21,14 @@ pub(crate) mod secret_scan;
 #[allow(unused_imports)]
 pub(crate) use stub_vault::{keystore_bytes, write_keystore};
 
-use std::{net::Ipv4Addr, path::Path, path::PathBuf, process, time::Duration};
+use std::{
+    io,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use serde_json::Value;
 use subc_daemon::{serve_listeners, ControlHandler, Registry, Router, ServerAuth};
@@ -238,10 +245,48 @@ pub(crate) fn dev_cloud_env(config_home: &Path) -> (String, String) {
     (DEV_CLOUD_URL_ENV.into(), url)
 }
 
+/// Acquire a fresh owner-only directory; its caller owns cleanup.
 pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    temp_root().join(format!("{label}-{}-{n}", process::id()))
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let root = temp_root();
+    unique_temp_dir_in(&root, label, process::id(), &COUNTER).unwrap_or_else(|error| {
+        panic!(
+            "create private {label} fixture in {}: {error}",
+            root.display()
+        )
+    })
+}
+
+pub(crate) fn unique_temp_dir_in(
+    root: &Path,
+    label: &str,
+    pid: u32,
+    counter: &AtomicU64,
+) -> io::Result<PathBuf> {
+    // Drop the temp root's trailing separator on Windows without
+    // canonicalizing the path passed to child tools.
+    #[cfg(windows)]
+    let parent = {
+        let path = root.components().as_path();
+        engram_core::windows_file::open_directory_no_follow(path)?
+    };
+    loop {
+        let n = counter.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{label}-{pid}-{n}");
+        let path = root.join(&name);
+        // A killed process or a failed cleanup can leave this name behind for
+        // a future process with the same PID. Only use a name we created.
+        #[cfg(not(windows))]
+        let created = engram_core::private_fs::create_dir(&path);
+        #[cfg(windows)]
+        let created =
+            cortexkit_lease::create_private_dir_at(&parent, std::ffi::OsStr::new(&name)).map(drop);
+        match created {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// The computer's temporary folder. On macOS its usual path goes through a link,

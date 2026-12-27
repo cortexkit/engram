@@ -458,6 +458,32 @@ async fn backup_join_that_ends_without_success_goes_back_to_where_it_came_from()
     assert_eq!(setup_of(&overview), &expected);
 }
 
+#[tokio::test]
+async fn backup_join_cancel_after_restart_keeps_its_reason_until_membership_is_restored() {
+    let (_directory, mut app) = enrolled().await;
+    let mut attempt = tests::attempt();
+    attempt.fell_out = Some(State::Removed);
+    attempt.retry_at_ms = Some(now_ms() + HOUR_MS);
+    // Resume from the journal before the restarted process learns its membership.
+    assert!(step_after_restart(&app.state, &mut attempt).await.is_none());
+    let waiting = app.send(OVERVIEW, json!({})).await;
+    assert_eq!(setup_of(&waiting)["reason"], ASKED_TOO_OFTEN);
+    let cancelled = app
+        .send(calls::CANCEL, json!({"requestKey": attempt.key}))
+        .await;
+    let expected = json!({"state":"removed", "reason":"cancelled", "requestKey":"attempt"});
+    assert_eq!(setup_of(&cancelled), &expected);
+
+    let overview = app.send(OVERVIEW, json!({})).await;
+    assert_eq!(setup_of(&overview), &expected, "membership still unknown");
+    cloud_says(&app.state, true);
+    let overview = app.send(OVERVIEW, json!({})).await;
+    assert_eq!(setup_of(&overview), &expected, "removal confirmed");
+    cloud_says(&app.state, false);
+    let overview = app.send(OVERVIEW, json!({})).await;
+    assert_eq!(setup_of(&overview), &json!({"state":"on"}));
+}
+
 /// Take one step of an attempt that is recorded, as after a restart.
 pub(super) async fn step_after_restart(
     state: &Arc<EngramState>,

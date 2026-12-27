@@ -6,7 +6,7 @@
 use super::*;
 use crate::support::{ModuleProcess, TestDaemon};
 use engram_core::enrollment::refresh;
-use std::sync::atomic::AtomicUsize;
+use std::{ops::AsyncFnOnce, sync::atomic::AtomicUsize};
 
 const C: &str = "55555555555555555555555555555555";
 pub(super) const ACCOUNT: [u8; 16] = [0x6b; 16];
@@ -250,6 +250,14 @@ impl Computer {
         wait_overview(&mut self.app.0, self.app.1, &mut self.corr, wanted).await
     }
 
+    async fn overview_until_for(
+        &mut self,
+        phase: impl std::fmt::Display,
+        wanted: impl Fn(&Value) -> bool,
+    ) -> Value {
+        wait_overview_for(&mut self.app.0, self.app.1, &mut self.corr, phase, wanted).await
+    }
+
     pub async fn write_and_back_up(&mut self, text: &str) -> Value {
         std::fs::write(self.files.join("notes.txt"), text).unwrap();
         self.call("backup.run", json!({})).await
@@ -378,16 +386,21 @@ pub(super) async fn join(joiner: &mut Computer, approver: &mut Computer, key: &s
         .await;
     assert_eq!(ty, FrameType::Response, "join refused: {started}");
     joiner
-        .overview_until(|view| view["setup"]["state"] == "waiting_for_person")
+        .overview_until_for("join: waiting for the approval card", |view| {
+            view["setup"]["state"] == "waiting_for_person"
+        })
         .await;
     approver.cards.lock().unwrap().answer("allow");
     joiner
-        .overview_until(|view| view["setup"]["state"] == "on" && view["state"] == "up_to_date")
+        .overview_until_for(
+            "join: waiting for the first backup after approval",
+            |view| view["setup"]["state"] == "on" && view["state"] == "up_to_date",
+        )
         .await;
 }
 
 /// Run `test` with the three computers and the sign-in token of their account.
-fn with_family<F: std::future::Future<Output = ()>>(test: impl FnOnce([Computer; 3], String) -> F) {
+fn with_family(test: impl AsyncFnOnce(&mut [Computer; 3], String)) {
     let _kdf = support::kdf();
     let _worker = cloud_v2::serial();
     let Some(wrangler) = cloud_v2::required_runtime() else {
@@ -407,8 +420,10 @@ fn with_family<F: std::future::Future<Output = ()>>(test: impl FnOnce([Computer;
         .build()
         .unwrap()
         .block_on(async {
-            let computers = start(&url, &jwt).await;
-            test(computers, jwt).await;
+            // A computer that the callback does not use can still receive peer
+            // probes. Keep all of their daemons alive until the callback ends.
+            let mut computers = start(&url, &jwt).await;
+            test(&mut computers, jwt).await;
         });
 }
 
@@ -417,11 +432,11 @@ fn a_computer_that_stayed_gets_the_changed_keys_by_itself_on_the_real_local_work
     if support::run_as_ckdev_test() {
         return;
     }
-    with_family(|[mut a, mut b, mut c], _| async move {
-        join(&mut b, &mut a, "laptop").await;
+    with_family(async |[a, b, c], _| {
+        join(b, a, "laptop").await;
         let ordinary = a.cards.lock().unwrap().facts.take();
         assert_eq!(ordinary[1]["label"], "What it can read");
-        join(&mut c, &mut a, "mini").await;
+        join(c, a, "mini").await;
         assert_eq!(
             a.cards.lock().unwrap().facts[1],
             json!({"label": "Paired through", "value": "Laptop"})
@@ -521,12 +536,12 @@ fn a_removed_computer_gets_back_with_the_button_on_the_real_local_worker() {
     if support::run_as_ckdev_test() {
         return;
     }
-    with_family(|[mut a, mut b, _c], _| async move {
-        join(&mut b, &mut a, "laptop").await;
+    with_family(async |[a, b, _], _| {
+        join(b, a, "laptop").await;
         let second = b.write_and_back_up("Laptop, second").await;
         let old = b.pseudonym();
         let old_state = b.keystore();
-        remove(&mut a, &mut b).await;
+        remove(a, b).await;
         let shown = b
             .overview_until(|view| view["setup"]["computers"][0]["state"] == "ready")
             .await;
@@ -578,7 +593,7 @@ fn a_removed_computer_gets_back_with_the_button_on_the_real_local_worker() {
         assert_eq!(b.keystore(), old_state);
         assert_eq!(b.epochs(), [0]);
 
-        join(&mut b, &mut a, "back").await;
+        join(b, a, "back").await;
         let new = b.pseudonym();
         assert_ne!(new, old);
         assert_eq!(b.epochs(), [0, 1], "the keys that changed with the removal");
@@ -606,22 +621,33 @@ fn a_computer_that_asked_too_often_waits_and_says_so_on_the_real_local_worker() 
     if support::run_as_ckdev_test() {
         return;
     }
-    with_family(|[mut a, mut b, _c], _| async move {
+    with_family(async |[a, b, _], _| {
         // This one is allowed, so it doesn't count.
-        join(&mut b, &mut a, "laptop").await;
-        remove(&mut a, &mut b).await;
-        b.overview_until(|view| view["setup"]["computers"][0]["state"] == "ready")
+        join(b, a, "laptop").await;
+        remove(a, b).await;
+        let shown = b
+            .overview_until_for("after removal: discovering Desk", |view| {
+                view["setup"]["computers"][0]["state"] == "ready"
+            })
             .await;
+        // Mini is online but has no backup. It answers the status probe and
+        // is omitted, rather than appearing as an unavailable source.
+        let computers = shown["setup"]["computers"].as_array().unwrap();
+        assert_eq!(computers.len(), 1, "{computers:?}");
+        assert_eq!(computers[0]["name"], "Desk");
         for key in ["first", "second", "third"] {
             // The app names no computer. Right after a no, the call has to find
             // Desk by itself.
             let press = json!({"requestKey": key});
             let (ty, started) = b.app("engram.backup_join", press).await;
             assert_eq!(ty, FrameType::Response, "{key}: {started}");
-            b.overview_until(|view| view["setup"]["state"] == "waiting_for_person")
-                .await;
+            b.overview_until_for(
+                format_args!("{key}: waiting for the approval card"),
+                |view| view["setup"]["state"] == "waiting_for_person",
+            )
+            .await;
             a.cards.lock().unwrap().answer("deny");
-            b.overview_until(|view| {
+            b.overview_until_for(format_args!("{key}: waiting for the denial"), |view| {
                 view["setup"]["reason"] == "declined" && view["setup"]["requestKey"] == key
             })
             .await;
@@ -634,26 +660,46 @@ fn a_computer_that_asked_too_often_waits_and_says_so_on_the_real_local_worker() 
             FrameType::Response
         );
         let too_often = |view: &Value| view["setup"]["reason"] == "asked_too_often";
-        let waiting = b.overview_until(too_often).await["setup"].clone();
+        let waiting = b
+            .overview_until_for("fourth: waiting for rate limiting", too_often)
+            .await["setup"]
+            .clone();
         assert_eq!(waiting["state"], "setting_up");
         let retry_at = waiting["retryAtMs"].as_u64().unwrap();
         assert!((pressed..=now_ms() + 3_600_000).contains(&retry_at));
         let asked = b.asked.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(12)).await;
         b.restart().await;
-        let after = b.overview_until(too_often).await["setup"].clone();
+        let after = b
+            .overview_until_for("fourth: waiting for rate limiting after restart", too_often)
+            .await["setup"]
+            .clone();
         assert_eq!(after["retryAtMs"], retry_at);
         assert_eq!(b.asked.load(Ordering::SeqCst), asked, "nobody was asked");
 
-        let (ty, _) = b
+        let (ty, cancelled) = b
             .app(
                 "engram.backup_enable_cancel",
                 json!({"requestKey": "fourth"}),
             )
             .await;
-        assert_eq!(ty, FrameType::Response);
+        assert_eq!(
+            ty,
+            FrameType::Response,
+            "fourth: cancel refused: {}",
+            cancelled["code"],
+        );
+        assert_eq!(
+            cancelled["result"]["setup"]["reason"],
+            "cancelled",
+            "fourth: cancel response: {}",
+            overview_status(&cancelled["result"]),
+        );
         let ended = b
-            .overview_until(|view| view["setup"]["reason"] == "cancelled")
+            .overview_until_for(
+                "fourth: waiting for cancellation in overview after restart",
+                |view| view["setup"]["reason"] == "cancelled",
+            )
             .await;
         assert_eq!(ended["setup"]["state"], "removed");
         assert!(ended["setup"].get("retryAtMs").is_none(), "{ended}");
@@ -665,8 +711,8 @@ fn a_computer_that_lost_its_keys_gets_back_with_the_button_on_the_real_local_wor
     if support::run_as_ckdev_test() {
         return;
     }
-    with_family(|[mut a, mut b, _c], _| async move {
-        join(&mut b, &mut a, "laptop").await;
+    with_family(async |[a, b, _], _| {
+        join(b, a, "laptop").await;
         b.write_and_back_up("Laptop, second").await;
         let old = b.pseudonym();
 
@@ -694,7 +740,7 @@ fn a_computer_that_lost_its_keys_gets_back_with_the_button_on_the_real_local_wor
         assert!(shown["setup"].get("alone").is_none(), "{shown}");
         assert_eq!(b.pseudonym(), old, "nothing has changed yet");
 
-        join(&mut b, &mut a, "back").await;
+        join(b, a, "back").await;
         let new = b.pseudonym();
         assert_ne!(new, old);
         assert_eq!(b.epochs(), [0]);
@@ -746,12 +792,12 @@ fn a_project_backup_replaces_a_waiting_backup_with_old_keys_on_the_real_local_wo
     if support::run_as_ckdev_test() {
         return;
     }
-    with_family(|[mut a, mut b, _c], _| async move {
-        join(&mut b, &mut a, "laptop").await;
+    with_family(async |[a, b, _], _| {
+        join(b, a, "laptop").await;
         let waiting = a.call("backup.run", json!({"captureOnly": true})).await;
         a.call("backup.pause", json!({"requestKey":"holiday"}))
             .await;
-        remove(&mut a, &mut b).await;
+        remove(a, b).await;
 
         let request = json!({"projectId":"workspace", "requestKey":"one"});
         let (ty, reply) = a.app("backup.project_run", request).await;
@@ -789,8 +835,8 @@ fn a_computer_that_gets_back_in_keeps_its_pause_and_expiring_copies_on_the_real_
     if support::run_as_ckdev_test() {
         return;
     }
-    with_family(|[mut a, mut b, _c], _| async move {
-        join(&mut b, &mut a, "laptop").await;
+    with_family(async |[a, b, _], _| {
+        join(b, a, "laptop").await;
         let second = b.write_and_back_up("Laptop, second").await;
         let restore = json!({
             "device": hex(&b.pseudonym()), "generation": second["generation"], "confirm": true,
@@ -806,7 +852,7 @@ fn a_computer_that_gets_back_in_keeps_its_pause_and_expiring_copies_on_the_real_
         let kept = b.call("backup.status", json!({})).await["preRestoreCopies"].take();
         assert!(kept[0]["expiresUnix"].is_u64(), "{kept}");
 
-        remove(&mut a, &mut b).await;
+        remove(a, b).await;
         b.overview_until(|view| view["setup"]["computers"][0]["state"] == "ready")
             .await;
         a.cards.lock().unwrap().asker = Some((b.id.into(), b.name.into()));

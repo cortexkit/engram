@@ -5,6 +5,7 @@ mod backup_enable;
 mod backup_join;
 mod ckdev_names;
 mod cloud_v2;
+mod fixture_temp_dir;
 #[cfg(unix)]
 mod launch_nonce_e2e;
 mod launch_nonce_source_scan;

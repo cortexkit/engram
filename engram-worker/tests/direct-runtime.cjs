@@ -93,9 +93,10 @@ async function main() {
       CLEANUP_CONTROL: { name: worker.name, entrypoint: "CleanupControl" },
     };
     stub.r2Buckets = worker.r2Buckets;
-    if (fs.existsSync(path.join(persistence, "account-erase-enabled"))) {
-      worker.bindings.ENGRAM_ACCOUNT_ERASE = "1";
-    }
+    // The test starts with an empty erase list, then enables all accounts on restart.
+    worker.bindings.ENGRAM_ACCOUNT_ERASE = fs.existsSync(path.join(persistence, "account-erase-enabled"))
+      ? "1"
+      : "listed";
   }
   const runtime = new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1",

@@ -191,7 +191,16 @@ impl Cards {
                 self.acked = params["cursor"].as_u64().unwrap() as usize;
                 provider::answer(json!({"ok":true}))
             }
-            "consent.get" => provider::answer(self.pending.as_ref().unwrap().clone()),
+            "consent.get" => {
+                // The person can answer between the feed read and this lookup.
+                let card = self
+                    .pending
+                    .iter()
+                    .chain(&self.answers)
+                    .find(|card| card["elicitation_id"] == params["elicitation_id"])
+                    .expect("lookup must name a filed card");
+                provider::answer(card.clone())
+            }
             "consent.withdraw" => {
                 let mut card = self.pending.take().unwrap();
                 card["state"] = json!("withdrawn");
@@ -202,24 +211,74 @@ impl Cards {
     }
 }
 
+#[test]
+fn card_lookup_finds_an_answer_even_with_another_card_pending() {
+    let mut cards = Cards {
+        pending: Some(json!({"elicitation_id":"el_1"})),
+        ..Default::default()
+    };
+    cards.answer("allow");
+    cards.pending = Some(json!({"elicitation_id":"el_2","state":"pending"}));
+    let reply = cards.handle(json!({"method":"consent.get","params":{"elicitation_id":"el_1"}}));
+    assert_eq!(reply, provider::answer(cards.answers[0].clone()));
+}
+
 async fn wait_overview(
     stream: &mut TcpStream,
     route: (u16, u32),
     corr: &mut u64,
     wanted: impl Fn(&Value) -> bool,
 ) -> Value {
+    wait_overview_for(stream, route, corr, "backup setup", wanted).await
+}
+
+// Keep state transitions without copying device names, identifiers or other
+// data from the overview into the panic message.
+fn overview_status(view: &Value) -> Value {
+    let setup = &view["setup"];
+    json!({
+        "state": view["state"],
+        "code": view["code"],
+        "setupState": setup["state"],
+        "reason": setup["reason"],
+        "hasRetryAt": setup.get("retryAtMs").is_some(),
+        "waitingBackupsCount": setup["waitingBackups"]["count"],
+    })
+}
+
+async fn wait_overview_for(
+    stream: &mut TcpStream,
+    route: (u16, u32),
+    corr: &mut u64,
+    phase: impl std::fmt::Display,
+    wanted: impl Fn(&Value) -> bool,
+) -> Value {
     let start = Instant::now();
+    let mut recent = std::collections::VecDeque::with_capacity(8);
     loop {
         *corr += 1;
         let (ty, reply) = call(stream, route, *corr, "backup.overview", json!({})).await;
-        assert_eq!(ty, FrameType::Response, "overview refused: {reply}");
-        if wanted(&reply["result"]) {
-            return reply["result"].clone();
+        assert_eq!(
+            ty,
+            FrameType::Response,
+            "{phase}: overview refused: {}",
+            reply["code"],
+        );
+        let view = &reply["result"];
+        if wanted(view) {
+            return view.clone();
+        }
+        let status = overview_status(view);
+        if recent.back() != Some(&status) {
+            if recent.len() == 8 {
+                recent.pop_front();
+            }
+            recent.push_back(status);
         }
         assert!(
             start.elapsed() < WAIT,
-            "unexpected setup: {}",
-            reply["result"]["setup"]
+            "{phase}: timed out after {:?}; recent overview states: {recent:?}",
+            start.elapsed(),
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
