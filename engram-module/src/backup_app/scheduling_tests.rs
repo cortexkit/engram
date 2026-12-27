@@ -404,9 +404,10 @@ fn paused_scheduler_and_overview_watch_follow_a_real_capture() {
         if request.method != "PUT" || !request.path.starts_with("/o/") {
             return None;
         }
-        let (entered, hold) = (upload_tx.clone(), Arc::clone(&hold));
+        // Observe the PUT as soon as the proxy receives it, not when the reply is ready.
+        let _ = upload_tx.send(());
+        let hold = Arc::clone(&hold);
         Some(Box::new(move || {
-            let _ = entered.send(());
             let (released, changed) = &*hold;
             let (_released, wait) = changed
                 .wait_timeout_while(
@@ -448,7 +449,20 @@ fn paused_scheduler_and_overview_watch_follow_a_real_capture() {
     );
     release_reading.send(()).unwrap();
 
-    upload_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+    if let Err(error) = upload_rx.recv_timeout(Duration::from_secs(8)) {
+        let requests: Vec<_> = proxy
+            .take_requests()
+            .into_iter()
+            .map(|r| (r.method, r.path, r.response_body_bytes))
+            .collect();
+        let progress = state.backup_activity.snapshot(Some(account));
+        let finished = capture.is_finished().then(|| capture.join());
+        panic!(
+            "waiting for the first object PUT at the proxy: {error}; \
+             capture result (None if still running): {finished:?}; progress: {progress:?}; \
+             proxy requests (method, path, buffered response bytes): {requests:?}"
+        );
+    }
     let uploading = state.status(&json!({}))["progress"].clone();
     assert_eq!(uploading["phase"], "uploading");
     assert_eq!(uploading["bytesUploaded"], 0);
