@@ -378,8 +378,9 @@ fn dispatcher_retention_checks_sources_admitted_between_pages() {
 
 #[test]
 fn dispatcher_legacy_open_reservation_overflow_fails_safe_until_expiry() {
-    let (_h, t) = setup();
-    let now = t.now();
+    let (_h, t) = setup_with_alarm_control(true);
+    // Cross the daily 11:00 UTC sweep on every run, not just on morning builds.
+    let now = t.now() / DAY * DAY + 10 * HOUR + HOUR / 2;
     t.pause_at(now);
     t.seed(DEVICE, 1, 0, None, 0, false, false);
     t.seed(DEVICE, 2, 0, None, 0, false, false);
@@ -403,8 +404,8 @@ fn dispatcher_legacy_open_reservation_overflow_fails_safe_until_expiry() {
         t.query("SELECT COUNT(*) AS n FROM v3_reservations WHERE state=0")[0]["n"],
         0
     );
-    t.pause_at(now + HOUR);
-    expect(&t.alarm(), 200);
+    // Each alarm handles one due task. The sweep can precede retention.
+    t.run_maintenance_through(now + HOUR);
     assert_eq!(t.state(DEVICE, 2), Some(1));
 }
 

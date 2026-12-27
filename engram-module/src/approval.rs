@@ -1710,7 +1710,11 @@ mod tests {
         let asked: Vec<_> = valid_requests()
             .iter()
             .map(|(method, _)| *method)
-            .chain([ENROLL_COMPLETE_OP, RELEASE_ENTRY_FLOORS_OP])
+            .chain([
+                ENROLL_COMPLETE_OP,
+                RELEASE_ENTRY_FLOORS_OP,
+                archive::ops::DELETE_OP,
+            ])
             .collect();
         let manifest = crate::test_support::manifest_operations();
         for method in &manifest {
