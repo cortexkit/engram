@@ -41,6 +41,7 @@ fn descriptor_launch_restores_process_name() {
     let stdout: std::os::fd::OwnedFd = writer.into();
     let mut child = ChildGuard(
         Command::new(&descriptor_path)
+            .env_clear()
             .arg0(&executable)
             .arg("--version")
             .stdout(Stdio::from(stdout))
