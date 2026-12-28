@@ -8,6 +8,8 @@ use engram_core::{
     envelope::{self, Encoding, ObjectContext, ObjectType},
 };
 
+mod worker;
+
 const OLD_BMK: [u8; 32] = [0x6A; 32];
 const NEW_BMK: [u8; 32] = [0x7B; 32];
 const WRITER: [u8; 16] = [0x51; 16];
