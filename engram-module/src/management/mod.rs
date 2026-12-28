@@ -4,7 +4,7 @@ pub(crate) mod started;
 use crate::capture::project;
 use crate::*;
 use app_causes::AppContext;
-use started::OperationRefusal;
+use started::{OperationRefusal, OperationReply};
 use subc_protocol::peer::RouteBindPeer;
 use subc_protocol::scope::{FederatedPeerClass, ScopeKind, ScopeStamp};
 
@@ -950,7 +950,9 @@ async fn handle_management_request_with_policy(
     let _in_flight = InFlightOp::track(state, corr, &request.method);
 
     let result = if archive_ticket {
-        archive::tickets::handle(Arc::clone(state), request.params, secrets.take("password")).await
+        archive::tickets::handle(Arc::clone(state), request.params, secrets.take("password"))
+            .await
+            .map(OperationReply::from)
     } else if MANAGEMENT_OPS.contains(&request.method.as_str()) {
         // Validation reads the keystore, SQLite and credential files. Keep it
         // off the async workers just like execution, so slow local I/O cannot
@@ -1031,6 +1033,7 @@ async fn handle_management_request_with_policy(
             app.with_stage(Some(refusal.stage))
                 .classify(code)
                 .with_local_fault(refusal.local_fault)
+                .with_backup_observation(refusal.backup_observation)
         });
         let waiting_backup = code == crate::publication::waiting::WAITING_BACKUP_CODE;
         if code == backup_app::credit::REFUSAL || waiting_backup || backup_app_read {
@@ -1047,15 +1050,11 @@ async fn handle_management_request_with_policy(
         }
         return app_causes::send_shaped_refusal(writer, &frame.header, code, message, cause).await;
     }
-    send_route_result(
-        writer,
-        ver,
-        channel,
-        epoch,
-        corr,
-        result.map_err(|error| error.legacy),
-    )
-    .await
+    let reply = result.expect("the refusal has already been sent");
+    let enriched = app
+        .zip(reply.upload_stop)
+        .and_then(|(app, reason)| app.stopped_upload(&reply.value, reason));
+    send_route_response(writer, ver, channel, epoch, corr, reply.value, enriched).await
 }
 
 /// Members of a request that only development builds take, with the reason a
@@ -1259,7 +1258,7 @@ pub(crate) async fn run_management_op(
     params: serde_json::Value,
     approval: approval::PreparedApproval,
     mut secrets: RequestSecrets,
-) -> Result<serde_json::Value, OperationRefusal> {
+) -> Result<OperationReply, OperationRefusal> {
     let op = method.clone();
     let mut params = params;
     match tokio::task::spawn_blocking(move || {
@@ -1270,18 +1269,25 @@ pub(crate) async fn run_management_op(
             if let Some(effect) = approval.recovery {
                 return state
                     .recover_prepared(params, Some(effect))
+                    .map(OperationReply::from)
                     .map_err(OperationRefusal::uncertain);
             }
             match (approval.release, approval.revoke, approval.unenroll) {
-                (Some(plan), _, _) => plan.apply(&state).map_err(OperationRefusal::uncertain),
+                (Some(plan), _, _) => plan
+                    .apply(&state)
+                    .map(OperationReply::from)
+                    .map_err(OperationRefusal::uncertain),
                 (_, Some(plan), _) => state
                     .revoke_prepared(params, Some(&plan))
+                    .map(OperationReply::from)
                     .map_err(OperationRefusal::uncertain),
                 (_, _, Some(plan)) => state
                     .unenroll_prepared(params, Some(&plan))
+                    .map(OperationReply::from)
                     .map_err(OperationRefusal::uncertain),
                 _ if op == QUOTA_SET_OP && approval.quota_raise_only => state
                     .quota_set(params, true)
+                    .map(OperationReply::from)
                     .map_err(OperationRefusal::uncertain),
                 _ => dispatch_management_op_staged(&state, &op, params),
             }
@@ -1321,21 +1327,26 @@ pub(crate) fn dispatch_management_op(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, (String, String)> {
-    dispatch_management_op_staged(state, method, params).map_err(|error| error.legacy)
+    dispatch_management_op_staged(state, method, params)
+        .map(|reply| reply.value)
+        .map_err(|error| error.legacy)
 }
 
 fn dispatch_management_op_staged(
     state: &EngramState,
     method: &str,
     params: &serde_json::Value,
-) -> Result<serde_json::Value, OperationRefusal> {
+) -> Result<OperationReply, OperationRefusal> {
     archive::require_cleanup(state, method).map_err(OperationRefusal::before)?;
     if method == BACKUP_RUN_OP {
         // A requested capture is not subject to the failure limit on scheduled captures.
         return backup_thread::run(|| state.backup_run_management_staged(params));
     }
+    if method == BACKUP_PUBLISH_OP {
+        return backup_thread::run(|| state.backup_publish_staged(params));
+    }
     if method == VERIFY_OP {
-        return state.backup_verify_staged(params);
+        return state.backup_verify_staged(params).map(OperationReply::from);
     }
     let result = match method {
         archive::ops::LIST_OP => archive::ops::list(state),
@@ -1354,7 +1365,6 @@ fn dispatch_management_op_staged(
         BACKUP_COMPUTERS_OP => state.backup_computers(params),
         project_files::PREVIEW => project_files::preview(state, params),
         project_files::SOURCES => project_files::sources(state, params),
-        BACKUP_PUBLISH_OP => backup_thread::run(|| state.backup_publish(params)),
         EXPORT_GENERATION_OP => state.export_generation(params),
         GENERATION_RETIREMENT_BACKFILL_OP => state.generation_retirement_backfill(params),
         RESTORE_RUN_OP => state.restore_run(params),
@@ -1389,7 +1399,9 @@ fn dispatch_management_op_staged(
             format!("no handler for '{other}'"),
         )),
     };
-    result.map_err(OperationRefusal::uncertain)
+    result
+        .map(OperationReply::from)
+        .map_err(OperationRefusal::uncertain)
 }
 
 #[cfg(test)]

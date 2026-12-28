@@ -1141,14 +1141,31 @@ pub(crate) async fn send_route_result(
             return send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
         }
     };
+    send_route_response(writer, ver, channel, epoch, corr, value, None).await
+}
+
+async fn send_route_response(
+    writer: &mpsc::Sender<Frame>,
+    ver: u8,
+    channel: u16,
+    epoch: u32,
+    corr: u64,
+    value: serde_json::Value,
+    enriched: Option<serde_json::Value>,
+) -> Result<(), ModuleError> {
     let mut reply =
         serde_json::Value::Object(serde_json::Map::from_iter([("result".into(), value)]));
-    let serialized = reply::body(FrameType::Response, &reply);
+    let mut enriched = enriched.map(|value| json!({"result": value}));
+    let serialized = reply::body_with_causes(FrameType::Response, &reply, enriched.as_ref());
     // Recovery codes and the blobs returned by operator enrollment and paired
     // joins must not linger in freed memory. Wipe the value now and have the
     // writer wipe the framed body after sending it.
     let secret =
         scrub_recovery_code(&mut reply["result"]) | backup_join::scrub_reply(&mut reply["result"]);
+    if let Some(enriched) = &mut enriched {
+        scrub_recovery_code(&mut enriched["result"]);
+        backup_join::scrub_reply(&mut enriched["result"]);
+    }
     let (ty, body) = serialized?;
     match Frame::build_with_version(
         ver,

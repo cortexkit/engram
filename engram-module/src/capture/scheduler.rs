@@ -671,7 +671,7 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     let run_state = Arc::clone(&state);
     let outcome = backup_thread::spawn(move || {
         run_state
-            .backup_run_selected(&params, run, environment, None)
+            .backup_run_selected(&params, &mut run, environment, None)
             .map_err(|error| error.legacy)
     })
     .await;

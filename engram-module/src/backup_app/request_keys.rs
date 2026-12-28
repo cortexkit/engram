@@ -20,6 +20,8 @@ pub(crate) struct Refusal {
     // The stage describes this call, not the persisted answer or a replay.
     #[serde(skip)]
     pub(crate) stage: Option<Stage>,
+    #[serde(skip)]
+    pub(crate) waiting_upload_stop: Option<crate::state::UploadStopReason>,
 }
 
 impl Refusal {
@@ -32,6 +34,7 @@ impl Refusal {
             code: code.into(),
             detail,
             stage: None,
+            waiting_upload_stop: None,
         }
     }
 

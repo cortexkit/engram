@@ -1,5 +1,5 @@
 use super::{blocking, job_id, unknown_job, Refusal, Scope};
-use crate::management::app_causes::AppContext;
+use crate::management::app_causes::{AppContext, BackupObservation};
 use crate::{send_route_error_body, session_offsets_watch::emit, EngramState, ModuleError};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -25,7 +25,15 @@ pub(crate) async fn refuse(
         header.epoch,
         header.corr,
         error,
-        app.map(|app| app.with_stage(refusal.stage).classify(&refusal.code)),
+        app.map(|app| {
+            app.with_stage(refusal.stage)
+                .classify(&refusal.code)
+                .with_backup_observation(
+                    refusal
+                        .waiting_upload_stop
+                        .map(BackupObservation::UploadStopped),
+                )
+        }),
     )
     .await
 }

@@ -1,5 +1,19 @@
-use super::*;
+use super::{app_causes::BackupObservation, *};
 use backup_app::{delete_restore_points, jobs, pause};
+
+pub(crate) struct OperationReply {
+    pub(crate) value: serde_json::Value,
+    pub(crate) upload_stop: Option<crate::state::UploadStopReason>,
+}
+
+impl From<serde_json::Value> for OperationReply {
+    fn from(value: serde_json::Value) -> Self {
+        Self {
+            value,
+            upload_stop: None,
+        }
+    }
+}
 
 /// What the replying operation can prove about its own effects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +40,7 @@ pub(crate) struct OperationRefusal {
     pub(crate) legacy: (String, String),
     pub(crate) stage: Stage,
     pub(crate) local_fault: Option<crate::https::LocalFault>,
+    pub(crate) backup_observation: Option<BackupObservation>,
 }
 
 impl OperationRefusal {
@@ -34,6 +49,7 @@ impl OperationRefusal {
             legacy,
             stage: Stage::Before,
             local_fault: None,
+            backup_observation: None,
         }
     }
 
@@ -42,6 +58,7 @@ impl OperationRefusal {
             legacy,
             stage: Stage::Uncertain,
             local_fault: None,
+            backup_observation: None,
         }
     }
 }

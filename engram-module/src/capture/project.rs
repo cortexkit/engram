@@ -82,7 +82,7 @@ fn run(state: &EngramState, params: &Value, account: [u8; 16]) -> Answer {
     state
         .backup_run_selected(
             &capture_params,
-            RunContext::new(CaptureCaller::Management),
+            &mut RunContext::new(CaptureCaller::Management),
             environment,
             Some(ProjectCapture { id, account }),
         )
@@ -93,7 +93,16 @@ fn run(state: &EngramState, params: &Value, account: [u8; 16]) -> Answer {
                 .remove("published");
             reply
         })
-        .map_err(|error| refusal(error.legacy).at(error.stage))
+        .map_err(|error| {
+            let mut answer = refusal(error.legacy).at(error.stage);
+            if answer.code == WAITING_BACKUP_CODE {
+                answer.waiting_upload_stop =
+                    crate::management::app_causes::BackupObservation::upload_stop(
+                        error.backup_observation,
+                    );
+            }
+            answer
+        })
 }
 
 fn refusal(failure: (String, String)) -> Refusal {

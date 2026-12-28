@@ -1,6 +1,7 @@
 use crate::{management::*, test_support::*};
 use serde_json::Value;
 
+mod backup;
 mod tls;
 
 fn request(epoch: u32, body: Vec<u8>) -> Frame {
@@ -477,24 +478,41 @@ async fn restore_export_archive_and_watch_refusals_are_enriched_at_egress() {
         .unwrap();
     assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
     let job = json!({"jobId":"00000000000000000000000000000000"});
-    for (method, params, code, group) in [
+    for (method, params, code, group, stage) in [
         (
             backup_app::jobs::RESTORE_STATUS,
             job.clone(),
             "unknown_job",
             "not_found",
+            None,
         ),
         (
             backup_app::jobs::EXPORT_STATUS,
             job.clone(),
             "unknown_job",
             "not_found",
+            None,
         ),
         (
             archive::ops::READ_OP,
             json!({"archiveId":"00000000000000000000000000000000","offset":0,"length":0}),
             "archive_not_found",
             "not_found",
+            None,
+        ),
+        (
+            RESTORE_RUN_OP,
+            json!({"paths":[]}),
+            "restore_paths_unmatched",
+            "not_found",
+            Some("no"),
+        ),
+        (
+            EXPORT_GENERATION_OP,
+            json!({"generationSeq":1,"dir":path.join("export")}),
+            "export_cloud_not_configured",
+            "settings",
+            Some("no"),
         ),
     ] {
         handle_frame(call(3, method, params), &tx, &state)
@@ -502,11 +520,11 @@ async fn restore_export_archive_and_watch_refusals_are_enriched_at_egress() {
             .unwrap();
         let error = decode_error(&rx.recv().await.unwrap());
         assert_eq!(error["code"], code, "{method}");
-        assert_eq!(
-            error["detail"]["causes"],
-            json!([{"code":code,"group":group}]),
-            "{method}"
-        );
+        let mut cause = json!({"code":code,"group":group});
+        if let Some(stage) = stage {
+            cause["started"] = json!(stage);
+        }
+        assert_eq!(error["detail"]["causes"], json!([cause]), "{method}");
     }
     let watch = || {
         Frame::build(

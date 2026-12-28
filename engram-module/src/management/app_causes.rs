@@ -1,5 +1,6 @@
 use super::started::{Operation, Stage};
 use crate::https::LocalFault;
+use crate::state::UploadStopReason;
 use crate::{session_offsets_watch::Binding, EngramState, ModuleError};
 use cortexkit_causes::{Cause, Causes, MAX_CAUSES};
 use engram_module::causes::{self, Observations, OuterCode};
@@ -7,6 +8,40 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use subc_protocol::{EnvelopeHeader, Frame, Principal};
 use tokio::sync::mpsc;
+
+/// Facts from the current backup attempt, kept separately from its legacy answer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BackupObservation {
+    DiskSpace { free: u64, needed: u64 },
+    StorageCeiling,
+    UploadStopped(UploadStopReason),
+}
+
+impl BackupObservation {
+    pub(crate) fn upload_stop(observation: Option<Self>) -> Option<UploadStopReason> {
+        match observation {
+            Some(Self::UploadStopped(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+impl UploadStopReason {
+    fn cause(self, stage: Option<Stage>) -> Option<Cause> {
+        let code = match self {
+            Self::Paused => "upload_paused_by_person",
+            Self::Metered => "network_metered",
+            Self::WaitingRequest => "upload_yielded",
+            Self::Unknown => "upload_stepped_aside",
+        };
+        causes::entry(
+            Some(code),
+            None,
+            Observations::default(),
+            stage.map(Stage::wire),
+        )
+    }
+}
 
 /// Proof that the management route and method may send app-facing causes.
 /// A subscription retains the proof from its opening request.
@@ -75,8 +110,18 @@ impl AppContext {
             app: self,
             code: OuterCode::Classified(code),
             observed_fault: None,
+            backup_observation: None,
             detail_origin: None,
         }
+    }
+
+    pub(super) fn stopped_upload(self, value: &Value, reason: UploadStopReason) -> Option<Value> {
+        let cause = reason.cause(None)?;
+        let mut enriched = value.clone();
+        enriched
+            .as_object_mut()?
+            .insert("causes".into(), json!([cause]));
+        Some(enriched)
     }
 }
 
@@ -85,6 +130,7 @@ pub(crate) struct RefusalContext<'a> {
     app: AppContext,
     code: OuterCode<'a>,
     observed_fault: Option<LocalFault>,
+    backup_observation: Option<BackupObservation>,
     /// The producer of the existing detail, when known independently of its JSON.
     pub(super) detail_origin: Option<&'a str>,
 }
@@ -95,12 +141,20 @@ impl RefusalContext<'_> {
         self
     }
 
+    pub(crate) fn with_backup_observation(
+        mut self,
+        observation: Option<BackupObservation>,
+    ) -> Self {
+        self.backup_observation = observation;
+        self
+    }
+
     pub(crate) fn enrich(self, error: &Value, legacy_fault: Option<LocalFault>) -> Option<Value> {
-        // Legacy fault naming searches diagnostic text. The storage ceiling
-        // classifier also accepts a token anywhere in a legacy Worker reply.
-        // Keep the old replies, but neither a surfaced code nor a replay can
-        // prove which evidence established the condition.
-        if self.observed_fault.is_none() && legacy_fault.is_some() {
+        // Legacy fault naming searches diagnostic text, which does not prove a fault.
+        if self.observed_fault.is_none()
+            && legacy_fault.is_some()
+            && self.backup_observation.is_none()
+        {
             return None;
         }
         let tls = self
@@ -112,16 +166,39 @@ impl RefusalContext<'_> {
             });
         let code = match (self.observed_fault, self.code) {
             (Some(LocalFault::Clock), _) => Some(OuterCode::Classified("clock_wrong")),
+            // The old outer code can also come from a token in legacy Worker text.
             (_, OuterCode::Classified("clock_wrong" | "publish_storage_ceiling_exceeded")) => None,
             (_, code) => Some(code),
         };
+        let (specific, observations, related) = match self.backup_observation {
+            Some(BackupObservation::DiskSpace { free, needed }) => (
+                Some("not_enough_disk_space"),
+                Observations {
+                    free: Some(free),
+                    needed: Some(needed),
+                    ..Observations::default()
+                },
+                None,
+            ),
+            Some(BackupObservation::StorageCeiling) => (
+                Some("publish_storage_ceiling_exceeded"),
+                Observations::default(),
+                None,
+            ),
+            Some(BackupObservation::UploadStopped(reason)) => (
+                None,
+                Observations::default(),
+                reason.cause(self.app.started),
+            ),
+            None => (None, Observations::default(), None),
+        };
         let own = causes::entry(
-            None,
+            specific,
             code,
-            Observations::default(),
+            observations,
             self.app.started.map(Stage::wire),
         );
-        merge_refusal_causes(error, tls, own, self.detail_origin)
+        merge_refusal_causes(error, tls, own, related, self.detail_origin)
     }
 }
 
@@ -129,9 +206,10 @@ fn merge_refusal_causes(
     error: &Value,
     tls: Option<Cause>,
     own: Option<Cause>,
+    related: Option<Cause>,
     origin: Option<&str>,
 ) -> Option<Value> {
-    if tls.is_none() && own.is_none() {
+    if tls.is_none() && own.is_none() && related.is_none() {
         return None;
     }
     let existing = match error.get("detail") {
@@ -214,6 +292,7 @@ fn merge_refusal_causes(
         .into_iter()
         .map(|cause| cause.to_json_value())
         .chain(own)
+        .chain(related.map(|cause| cause.to_json_value()))
         .chain(rest)
         .take(MAX_CAUSES)
         .collect();

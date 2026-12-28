@@ -6,7 +6,6 @@
 
 use crate::*;
 use engram_core::catalog::CapturePlan;
-use engram_store::NOT_ENOUGH_DISK_SPACE_CODE;
 
 /// Stays free for everything else on the computer while a backup waits here to
 /// upload, which can take days: the modules' databases and their logs grow, and
@@ -24,6 +23,11 @@ const ESTIMATE_LASTS_SECS: u64 = 48 * 60 * 60;
 /// The history merges equal skips into one row, so this carries no numbers:
 /// free space changes with every look at it.
 pub(crate) const SKIP_REASON: &str = "There wasn't enough free disk space for this backup.";
+
+pub(super) struct Shortfall {
+    pub(super) free: u64,
+    pub(super) needed: u64,
+}
 
 fn gigabytes(bytes: u64, round: fn(f64) -> f64) -> f64 {
     round(bytes as f64 / 100_000_000.0) / 10.0
@@ -99,7 +103,7 @@ pub(super) fn check(
     filled: &std::collections::BTreeSet<&str>,
     data_dir: &Path,
     params: &serde_json::Value,
-) -> Result<(), (String, String)> {
+) -> Result<Option<Shortfall>, (String, String)> {
     let free = match free_space(data_dir, params) {
         Ok(free) => free,
         Err(error) => {
@@ -107,7 +111,7 @@ pub(super) fn check(
                 error = %error,
                 "could not read the free disk space; the backup is made anyway"
             );
-            return Ok(());
+            return Ok(None);
         }
     };
     let roots = |source_root| {
@@ -133,10 +137,7 @@ pub(super) fn check(
     let needed = expected
         .saturating_add(largest_copy)
         .saturating_add(RESERVE);
-    if free >= needed {
-        return Ok(());
-    }
-    Err((NOT_ENOUGH_DISK_SPACE_CODE.into(), sentence(needed, free)))
+    Ok((free < needed).then_some(Shortfall { free, needed }))
 }
 
 #[cfg(test)]

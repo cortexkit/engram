@@ -114,10 +114,15 @@
     "sent_at": "restore.run, Error detail.causes",
     "evidence": "engram-module/src/restore_runtime/source.rs: find_staged; engram-module/src/restore_runtime/mod.rs: object_read_refusal and restore_run_inner"
   },
+  "network_metered": {
+    "condition": "A scheduled upload's gate actually stopped it on a metered network. Foreground operations are not stopped by metering under this gate.",
+    "sent_at": "Stopped upload result.causes or a waiting backup refusal detail.causes only when this stop is available to an eligible management reply; scheduler replies are not sent",
+    "evidence": "engram-module/src/state.rs: upload_must_step_aside; state::tests::a_metered_network_stops_only_an_upload_that_nobody_asked_for; management::tests::refusal_causes::backup::upload_egress_uses_the_proven_stop_or_generic_fallback"
+  },
   "not_enough_disk_space": {
     "condition": "The free bytes are below the capture estimate.",
     "sent_at": "backup.run, Error detail.causes",
-    "evidence": "engram-module/src/capture/space.rs: check; capture/run.rs: backup_run_management"
+    "evidence": "engram-module/src/capture/space.rs: check; management::tests::refusal_causes::backup::capture_space_values_come_from_the_live_estimate_not_the_saved_refusal"
   },
   "not_enrolled": {
     "condition": "The request needs an enrollment and none is present.",
@@ -163,6 +168,11 @@
     "condition": "Capture for publication finds that the cloud backup was purged.",
     "sent_at": "backup.run, Error detail.causes",
     "evidence": "engram-module/src/capture/run.rs: backup_run_management; enrollment/tests/account_gone.rs"
+  },
+  "publish_storage_ceiling_exceeded": {
+    "condition": "The current publication was refused by a structured Worker reply that proves the storage ceiling, not just legacy text naming that ceiling.",
+    "sent_at": "backup.publish or backup.run, Error detail.causes",
+    "evidence": "engram-module/src/publication/mod.rs: has_structured_storage_ceiling; management::tests::refusal_causes::backup::live_worker_storage_ceiling_has_a_cause_on_capture_and_publish"
   },
   "quota_below_used": {
     "condition": "The cloud refuses to lower the quota below the stored usage.",
@@ -269,10 +279,20 @@
     "sent_at": "restore.status, export.status or job.watch error, Error detail.causes",
     "evidence": "engram-module/src/backup_app/jobs.rs: unknown_job; management::tests::refusal_causes::restore_export_archive_and_watch_refusals_are_enriched_at_egress"
   },
+  "upload_paused_by_person": {
+    "condition": "A pause actually asked this upload to stop, rather than merely holding at reply time.",
+    "sent_at": "backup.publish or backup.run stopped upload result.causes; or waiting backup refusal Error detail.causes after waiting_backup_not_uploaded",
+    "evidence": "engram-module/src/state.rs: pause_running_upload and begin_upload; management::tests::refusal_causes::backup::a_live_pause_is_reported_on_a_stopped_publish_and_on_a_waiting_backup_refusal"
+  },
   "upload_stepped_aside": {
-    "condition": "The publication upload stops when the upload gate asks it to step aside.",
-    "sent_at": "backup.publish, Error detail.causes",
-    "evidence": "engram-module/src/publication/mod.rs: backup_publish"
+    "condition": "A publication upload has stopped but its stop reason cannot be proven for this reply.",
+    "sent_at": "Stopped upload result.causes or a waiting backup refusal detail.causes with no specific stop reason; classified legacy outer code in a management Error detail.causes",
+    "evidence": "engram-module/src/publication/mod.rs: publish_generation_inner; management::tests::refusal_causes::backup::upload_egress_uses_the_proven_stop_or_generic_fallback"
+  },
+  "upload_yielded": {
+    "condition": "A known request for the run slot made this upload step aside.",
+    "sent_at": "backup.publish or backup.run stopped upload result.causes; or waiting backup refusal Error detail.causes after waiting_backup_not_uploaded",
+    "evidence": "engram-module/src/state.rs: InLine::ask; publication::tests::step_aside::a_restore_during_an_upload_works_and_the_upload_goes_on_where_it_stopped"
   },
   "waiting_backup_not_uploaded": {
     "condition": "A waiting backup cannot be uploaded for the project request.",
