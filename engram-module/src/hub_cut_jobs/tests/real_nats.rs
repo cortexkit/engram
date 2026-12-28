@@ -9,6 +9,8 @@ use crate::hub_objects::tests::{
     object, write, SENDER,
 };
 
+mod frozen_upload;
+
 const B: &str = "reserved:b";
 
 fn box_key(id: [u8; 16]) -> [u8; 32] {

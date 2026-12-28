@@ -1,42 +1,9 @@
+use super::frozen_source::{
+    floor_key, payloads, populate, save_row, seed_frozen_floor, B, FLOOR, MAIN, SIBLING, SIZE,
+};
 use super::*;
 use engram_core::session_index::{encode_record_frame, RunningSha256};
 use rusqlite::{params, Connection};
-
-const B: &str = "reserved:b";
-const SIZE: usize = 67;
-const FLOOR: usize = 2 * SIZE;
-const MAIN: [u8; 5] = [1, 4, 6, 8, 9];
-const SIBLING: [u8; 4] = [2, 3, 5, 7];
-
-fn payloads(seqs: &[u8]) -> Vec<u8> {
-    seqs.iter().flat_map(|&seq| [seq; SIZE]).collect()
-}
-
-fn populate(store: &EngramStore) -> [CutItem; 2] {
-    let (mut main, mut sibling) = (0, 0);
-    for seq in 1..=9 {
-        let (stream, offset) = if MAIN.contains(&seq) {
-            (A, &mut main)
-        } else {
-            (B, &mut sibling)
-        };
-        store
-            .append_session_record(SESSION, stream, Some(*offset), SIZE as u64, |at| {
-                encode_record_frame(stream, at, &[seq; SIZE]).map_err(|error| error.to_string())
-            })
-            .unwrap();
-        *offset += SIZE as u64;
-    }
-    [(A, MAIN.as_slice()), (B, SIBLING.as_slice())].map(|(stream, seqs)| {
-        let bytes = payloads(seqs);
-        CutItem {
-            session_ref: SESSION,
-            stream: stream.into(),
-            end_offset: bytes.len() as u64,
-            digest: Sha256::digest(&bytes).into(),
-        }
-    })
-}
 
 async fn publish_unshortened(state: &EngramState, items: &[CutItem]) {
     let store = state.store.as_ref().unwrap();
@@ -46,32 +13,6 @@ async fn publish_unshortened(state: &EngramState, items: &[CutItem]) {
         .await
         .unwrap();
     assert_eq!(source_status(store, ID).unwrap()["state"], "sealed");
-}
-
-fn save_row(db: &Connection, row: &Value) {
-    assert_eq!(
-        db.execute(
-            "UPDATE session_cuts SET data=?2 WHERE cut_id=?1",
-            params![ID, serde_json::to_vec(row).unwrap()],
-        )
-        .unwrap(),
-        1
-    );
-}
-
-fn floor_key() -> String {
-    format!("{}/{A}", crate::hex16(&SESSION))
-}
-
-fn seed_frozen_floor(db: &Connection, state: &EngramState) -> Value {
-    let store = state.store.as_ref().unwrap();
-    let mut row = serde_json::to_value(store.session_cut(ID).unwrap().unwrap()).unwrap();
-    let floor = &mut row["hub_floors"][floor_key()];
-    assert_eq!(*floor, 0);
-    // Replace only the stored floor of an already sealed synthetic cut.
-    *floor = json!(FLOOR);
-    save_row(db, &row);
-    row
 }
 
 fn cut_read(state: &EngramState) -> Value {
