@@ -158,6 +158,9 @@ fn merge_refusal_causes(error: &Value, own: Cause, origin: Option<&str>) -> Opti
                 && cause.module.as_deref() == Some(crate::DEFAULT_MODULE_ID)
                 && cause.code == own.code
             {
+                let Value::Object(wire) = wire else {
+                    return None;
+                };
                 first = Some(wire);
             } else {
                 rest.push(wire);
@@ -165,7 +168,20 @@ fn merge_refusal_causes(error: &Value, own: Cause, origin: Option<&str>) -> Opti
         }
     }
 
-    let merged: Vec<_> = std::iter::once(first.unwrap_or_else(|| own.to_json_value()))
+    let own = own.to_json_value();
+    let first = if let Some(mut promoted) = first {
+        // A promoted entry retains its other fields, but only the current
+        // operation can establish whether it started.
+        if let Some(started) = own.get("started") {
+            promoted.insert("started".into(), started.clone());
+        } else {
+            promoted.remove("started");
+        }
+        Value::Object(promoted)
+    } else {
+        own
+    };
+    let merged: Vec<_> = std::iter::once(first)
         .chain(rest)
         .take(MAX_CAUSES)
         .collect();

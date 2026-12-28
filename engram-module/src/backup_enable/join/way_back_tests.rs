@@ -118,10 +118,12 @@ async fn own_entry_with_an_unfinished_key_cannot_claim_no_start() {
     assert_eq!(refusal.code, "busy");
     assert_eq!(refusal.stage, None);
 
-    // A subordinate's no does not describe the keyed join, even when it uses
-    // the same code. Preserve its entry without putting its stage on our own.
+    // Neither an attributed duplicate nor a subordinate can prove the stage
+    // of the keyed join. Only the duplicate moves to the first position.
+    let mut duplicate =
+        json!({"module":"engram", "code":"busy", "group":"other", "started":"no", "extension":42});
     let subordinate = json!({"module":"notes", "code":"busy", "group":"other", "started":"no"});
-    refusal.detail["causes"] = json!([subordinate]);
+    refusal.detail["causes"] = json!([subordinate, duplicate]);
     let header = subc_protocol::Frame::build(
         subc_protocol::FrameType::Request,
         crate::control_flags(),
@@ -142,10 +144,8 @@ async fn own_entry_with_an_unfinished_key_cannot_claim_no_start() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     jobs::refuse(&tx, &header, refusal, app).await.unwrap();
     let reply: Value = serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
-    assert_eq!(
-        reply["detail"]["causes"],
-        json!([{"code":"busy", "group":"other"}, subordinate])
-    );
+    duplicate.as_object_mut().unwrap().remove("started");
+    assert_eq!(reply["detail"]["causes"], json!([duplicate, subordinate]));
 }
 
 pub(super) async fn start_join(app: &mut Route, key: &str) -> Value {

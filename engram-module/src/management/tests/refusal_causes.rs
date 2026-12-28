@@ -625,8 +625,10 @@ async fn full_refusal_cause_list_moves_an_engram_entry_from_the_end_without_loss
         "module":"engram", "code":"invalid_request", "group":"input", "started":"no",
         "values":{}, "extension":{"keep":true}
     });
+    let mut promoted = existing_engram.clone();
+    promoted.as_object_mut().unwrap().remove("started");
     for (last, first) in [
-        (existing_engram.clone(), existing_engram),
+        (existing_engram, promoted),
         (
             json!({"module":"peer", "code":"last", "group":"other"}),
             invalid_cause()[0].clone(),
@@ -654,6 +656,108 @@ async fn full_refusal_cause_list_moves_an_engram_entry_from_the_end_without_loss
         actual["detail"]["causes"] = json!(existing);
         assert_eq!(actual, original);
     }
+}
+
+#[tokio::test]
+async fn promoted_engram_entry_uses_only_the_current_operation_stage() {
+    use crate::management::started::Stage;
+
+    let state = EngramState::default();
+    bind_operator(&state, 9, 3);
+    let header = request(3, vec![]).header;
+    let app = AppContext::for_request(
+        &header,
+        Some(archive::ops::DELETE_OP),
+        state.management_routes.lock().unwrap().get(&9),
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    let attributed = json!({"module":"engram", "code":"invalid_request", "group":"input",
+        "values":{}, "extension":{"keep":true}});
+    let rest = [
+        json!({"module":"peer", "code":"invalid_request", "group":"input", "started":"no"}),
+        json!({"module":"engram", "code":"other", "group":"other", "started":"yes"}),
+    ];
+    for (incoming, proof, outgoing) in [
+        (Some("no"), Some(Stage::Uncertain), Some("unknown")),
+        (Some("no"), Some(Stage::Begun), Some("yes")),
+        (Some("no"), None, None),
+        (None, Some(Stage::Before), Some("no")),
+    ] {
+        let mut duplicate = attributed.clone();
+        if let Some(incoming) = incoming {
+            duplicate["started"] = json!(incoming);
+        }
+        let existing = json!([rest[0], duplicate, rest[1]]);
+        let original = json!({"code":"invalid_request", "message":"bad archive request",
+            "detail":{"field":"size", "causes":existing}});
+        send_route_error_body(
+            &tx,
+            1,
+            9,
+            3,
+            43,
+            original.clone(),
+            Some(app.with_stage(proof).classify("invalid_request")),
+        )
+        .await
+        .unwrap();
+        let mut actual = decode_error(&rx.recv().await.unwrap());
+        let mut first = attributed.clone();
+        if let Some(outgoing) = outgoing {
+            first["started"] = json!(outgoing);
+        }
+        assert_eq!(
+            actual["detail"]["causes"],
+            json!([first, rest[0], rest[1]]),
+            "{incoming:?} / {proof:?}"
+        );
+        actual["detail"]["causes"] = existing;
+        assert_eq!(actual, original);
+    }
+}
+
+#[tokio::test]
+async fn replay_promotes_an_engram_entry_without_reusing_its_stage() {
+    use backup_app::{
+        jobs,
+        request_keys::{Refusal, RequestKey, Scope},
+    };
+
+    let (path, state, _) = enrolled_local_state();
+    let state = Arc::new(state);
+    bind_operator(&state, 9, 3);
+    let mut params = json!({"requestKey":"recorded-cause"});
+    let method = jobs::RESTORE_START;
+    let frame = call(3, method, params.clone());
+    let scope = Scope::read(&state).unwrap();
+    let key = RequestKey::parse(method, &mut params).unwrap();
+    let mut promoted = json!({"module":"engram", "code":"invalid_request", "group":"input", "started":"no", "extension":42});
+    let peer = json!({"module":"peer", "code":"invalid_request", "group":"input", "started":"yes"});
+    let detail = json!({"message":"Refused", "causes":[peer, promoted]});
+    let _recorded = key
+        .commit(&scope, |_, _| {
+            Ok(Err(Refusal::with_detail("invalid_request", detail.clone())))
+        })
+        .unwrap_err();
+
+    let (tx, mut rx) = mpsc::channel(1);
+    handle_frame(frame, &tx, &state).await.unwrap();
+    let mut replay = decode_error(&rx.recv().await.unwrap());
+    promoted.as_object_mut().unwrap().remove("started");
+    assert_eq!(replay["detail"]["causes"], json!([promoted, peer]));
+    replay["detail"]["causes"] = detail["causes"].clone();
+    assert_eq!(
+        replay,
+        json!({"code":"invalid_request", "message":"Refused", "detail":detail})
+    );
+    assert_eq!(
+        key.replay(&scope).unwrap().unwrap().unwrap_err().detail,
+        detail
+    );
+    drop(scope);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[tokio::test]
