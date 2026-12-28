@@ -466,6 +466,105 @@ async fn error_frames_drop_only_additive_causes_at_the_size_limit() {
 }
 
 #[tokio::test]
+async fn full_refusal_cause_list_moves_an_engram_entry_from_the_end_without_loss() {
+    use crate::management::app_causes::AppContext;
+    let state = EngramState::default();
+    bind_operator(&state, 9, 3);
+    let header = request(3, vec![]).header;
+    let app = AppContext::for_request(
+        &header,
+        Some(archive::ops::READ_OP),
+        state.management_routes.lock().unwrap().get(&9),
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut list = vec![json!({
+        "module":"peer", "code":"invalid_request", "group":"input", "started":"yes"
+    })];
+    for i in 1..7 {
+        list.push(json!({"module":"peer", "code":format!("other_{i}"), "group":"other"}));
+    }
+    let existing_engram = json!({
+        "module":"engram", "code":"invalid_request", "group":"input", "started":"no",
+        "values":{}, "extension":{"keep":true}
+    });
+    for (last, first) in [
+        (existing_engram.clone(), existing_engram),
+        (
+            json!({"module":"peer", "code":"last", "group":"other"}),
+            invalid_cause()[0].clone(),
+        ),
+    ] {
+        let mut existing = list.clone();
+        existing.push(last);
+        let original = json!({"code":"invalid_request", "message":"bad archive request",
+            "detail":{"field":"size", "causes":existing}});
+        send_route_error_body(
+            &tx,
+            1,
+            9,
+            3,
+            43,
+            original.clone(),
+            Some(app.classify("invalid_request")),
+        )
+        .await
+        .unwrap();
+        let mut actual = decode_error(&rx.recv().await.unwrap());
+        let mut expected = vec![first];
+        expected.extend(list.iter().cloned());
+        assert_eq!(actual["detail"]["causes"], json!(expected));
+        actual["detail"]["causes"] = json!(existing);
+        assert_eq!(actual, original);
+    }
+}
+
+#[tokio::test]
+async fn origin_attribution_requires_proof_for_the_same_refusal() {
+    use crate::management::app_causes::AppContext;
+    let state = EngramState::default();
+    bind_operator(&state, 9, 3);
+    let header = request(3, vec![]).header;
+    let app = AppContext::for_request(
+        &header,
+        Some(archive::ops::READ_OP),
+        state.management_routes.lock().unwrap().get(&9),
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    let foreign = json!({"code":"invalid_request", "group":"input", "started":"yes"});
+    let original = json!({"code":"invalid_request", "message":"bad archive request",
+        "detail":{"module":"not-the-producer", "causes":[foreign]}});
+    for origin in [None, Some("peer"), Some("not/a/module")] {
+        let mut context = app.classify("invalid_request");
+        context.detail_origin = origin;
+        send_route_error_body(&tx, 1, 9, 3, 43, original.clone(), Some(context))
+            .await
+            .unwrap();
+        let reply = rx.recv().await.unwrap();
+        if origin == Some("peer") {
+            let mut actual = decode_error(&reply);
+            let mut attributed = foreign.clone();
+            attributed["module"] = json!("peer");
+            assert_eq!(
+                actual["detail"]["causes"],
+                json!([invalid_cause()[0], attributed])
+            );
+            actual["detail"]["causes"] = original["detail"]["causes"].clone();
+            assert_eq!(actual, original);
+        } else {
+            assert_eq!(reply.body, serde_json::to_vec(&original).unwrap());
+        }
+    }
+
+    crate::management::app_causes::refuse(&tx, &header, Some(app), "invalid_request", "bad offset")
+        .await
+        .unwrap();
+    let next = decode_error(&rx.recv().await.unwrap());
+    assert_eq!(next["detail"]["causes"], invalid_cause());
+}
+
+#[tokio::test]
 async fn refusal_shaping_preserves_the_original_detail_and_unmapped_errors() {
     use crate::management::app_causes::AppContext;
     let state = EngramState::default();
@@ -486,7 +585,15 @@ async fn refusal_shaping_preserves_the_original_detail_and_unmapped_errors() {
         Some(json!([3])),
         Some(json!("text")),
         Some(json!({"causes":null})),
-        Some(json!({"causes":[{"module":"peer","code":"other","group":"input"}]})),
+        Some(json!({"causes":[]})),
+        Some(json!({"causes":vec![json!({"module":"peer", "code":"other", "group":"input"}); 9]})),
+        Some(
+            json!({"causes":[{"module":"peer", "code":"other", "group":"input"},
+            {"module":"peer", "code":"Not Valid", "group":"input"}]}),
+        ),
+        Some(json!({"causes":[{"module":"peer", "code":"other", "group":"input", "started":5}]})),
+        Some(json!({"causes":[{"module":"peer", "code":"other", "group":"input", "values":true}]})),
+        Some(json!({"causes":[{"module":"bad/module", "code":"other", "group":"input"}]})),
     ] {
         let mut original = json!({"code":"invalid_request","message":"bad archive request"});
         if let Some(detail) = &detail {

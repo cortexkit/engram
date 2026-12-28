@@ -1,5 +1,7 @@
 use crate::{backup_join, session_door, session_offsets_watch::Binding, EngramState, ModuleError};
+use cortexkit_causes::{Cause, Causes, MAX_CAUSES};
 use engram_module::causes::{self, Observations, OuterCode};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use subc_protocol::{EnvelopeHeader, Frame, Principal};
 use tokio::sync::mpsc;
@@ -50,6 +52,7 @@ impl AppContext {
         RefusalContext {
             _app: self,
             code: OuterCode::Classified(code),
+            detail_origin: None,
         }
     }
 }
@@ -58,6 +61,8 @@ impl AppContext {
 pub(crate) struct RefusalContext<'a> {
     _app: AppContext,
     code: OuterCode<'a>,
+    /// The producer of the existing detail, when known independently of its JSON.
+    pub(super) detail_origin: Option<&'a str>,
 }
 
 impl RefusalContext<'_> {
@@ -79,16 +84,63 @@ impl RefusalContext<'_> {
             return None;
         }
         let cause = causes::entry(None, Some(self.code), Observations::default(), None)?;
-        match error.get("detail") {
-            // Leave an existing list (including an invalid one) untouched.
-            Some(Value::Object(detail)) if !detail.contains_key("causes") => (),
-            None | Some(Value::Null) => (),
-            _ => return None,
-        }
-        let mut enriched = error.clone();
-        enriched["detail"]["causes"] = json!([cause]);
-        Some(enriched)
+        merge_refusal_causes(error, cause, self.detail_origin)
     }
+}
+
+fn merge_refusal_causes(error: &Value, own: Cause, origin: Option<&str>) -> Option<Value> {
+    let existing = match error.get("detail") {
+        Some(Value::Object(detail)) => detail.get("causes"),
+        None | Some(Value::Null) => None,
+        _ => return None,
+    };
+
+    let mut first = None;
+    let mut rest = Vec::new();
+    if let Some(existing) = existing {
+        let wire = existing.as_array()?;
+        if wire.len() > MAX_CAUSES {
+            return None;
+        }
+        let checked = Causes::deserialize(existing).ok()?;
+        checked.check().ok()?;
+        for (mut cause, wire) in checked.into_iter().zip(wire) {
+            // The shared deserializer ignores optional members of the wrong type.
+            // They are malformed here, not missing fields we can fill in.
+            if wire.get("module").is_some_and(|v| !v.is_string())
+                || wire.get("started").is_some_and(|v| !v.is_string())
+                || wire.get("values").is_some_and(|v| !v.is_object())
+            {
+                return None;
+            }
+
+            // Use the checked entry for identity, but keep the original JSON
+            // so optional fields and extensions are not lost on reserialization.
+            let mut wire = wire.clone();
+            if cause.module.is_none() {
+                let origin = origin?;
+                cause = cause.with_module(origin);
+                cause.check().ok()?;
+                wire["module"] = json!(origin);
+            }
+            if first.is_none()
+                && cause.module.as_deref() == Some(crate::DEFAULT_MODULE_ID)
+                && cause.code == own.code
+            {
+                first = Some(wire);
+            } else {
+                rest.push(wire);
+            }
+        }
+    }
+
+    let merged: Vec<_> = std::iter::once(first.unwrap_or_else(|| own.to_json_value()))
+        .chain(rest)
+        .take(MAX_CAUSES)
+        .collect();
+    let mut enriched = error.clone();
+    enriched["detail"]["causes"] = Value::Array(merged);
+    Some(enriched)
 }
 
 pub(super) async fn refuse(
