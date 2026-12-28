@@ -1,4 +1,5 @@
 use super::now_ms;
+use crate::management::started::Stage;
 use crate::EngramState;
 use engram_store::{
     BackupAppWrite, BackupRequestAnswer, BackupRequestPending, BackupRequestUpdate, EngramStore,
@@ -16,14 +17,35 @@ pub(crate) type Answer = Result<Value, Refusal>;
 pub(crate) struct Refusal {
     pub(crate) code: String,
     pub(crate) detail: Value,
+    // The stage describes this call, not the persisted answer or a replay.
+    #[serde(skip)]
+    pub(crate) stage: Option<Stage>,
 }
 
 impl Refusal {
     pub(crate) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::with_detail(code, json!({"message": message.into()}))
+    }
+
+    pub(crate) fn with_detail(code: impl Into<String>, detail: Value) -> Self {
         Self {
             code: code.into(),
-            detail: json!({"message": message.into()}),
+            detail,
+            stage: None,
         }
+    }
+
+    pub(crate) fn at(mut self, stage: Stage) -> Self {
+        self.stage = Some(stage);
+        self
+    }
+
+    pub(crate) fn before(self) -> Self {
+        self.at(Stage::Before)
+    }
+
+    pub(crate) fn uncertain(self) -> Self {
+        self.at(Stage::Uncertain)
     }
 
     pub(crate) fn redact_params(mut self, params: &Value) -> Self {
@@ -197,7 +219,7 @@ impl RequestKey {
             .with_backup_app_write(scope.account, |write| {
                 write.record_request_pending(self.operation, &self.key, &pending, now_ms())
             })
-            .map_err(storage)?;
+            .map_err(|error| storage(error).uncertain())?;
         Ok(pending)
     }
 
@@ -212,11 +234,13 @@ impl RequestKey {
             .with_backup_app_write(scope.account, |write| {
                 write.advance_request_pending(self.operation, &self.key, expected, update, now_ms())
             })
-            .map_err(storage)
+            .map_err(|error| storage(error).uncertain())
     }
 
     /// Keep a mutation and its reply in the same commit, so a lost reply
     /// (even across restart) does not cause the mutation to be repeated.
+    /// The transaction failure is distinct from a refusal the caller committed
+    /// as the answer. Only the latter keeps the stage the caller proved.
     pub(crate) fn commit(
         &self,
         scope: &Scope,
@@ -238,6 +262,57 @@ impl RequestKey {
                 )?;
                 Ok(answer)
             })
-            .map_err(storage)?
+            .map_err(|error| storage(error).uncertain())?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_errors_have_no_stage_but_commit_errors_are_uncertain() {
+        let (path, state, _) = crate::test_support::enrolled_local_state();
+        let scope = Scope::read(&state).unwrap();
+        let operation = super::super::jobs::RESTORE_START;
+        let key = RequestKey::parse(operation, &mut json!({"requestKey":"stored"})).unwrap();
+        assert!(key.replay(&scope).unwrap().is_none());
+        let failed = key
+            .commit(&scope, |_, _| {
+                Err(EngramStoreError::InvalidData("test commit refusal".into()))
+            })
+            .unwrap_err();
+        assert_eq!(failed.code, "store_failed");
+        assert_eq!(failed.stage, Some(Stage::Uncertain));
+        assert!(key.replay(&scope).unwrap().is_none());
+
+        scope
+            .store
+            .with_backup_app_write(scope.account, |write| {
+                write.record_request_answer(
+                    operation,
+                    "stored",
+                    &BackupRequestAnswer {
+                        params_hash: key.hash,
+                        answer: b"invalid stored JSON".to_vec(),
+                    },
+                    now_ms(),
+                )
+            })
+            .unwrap();
+        let unreadable = key.replay(&scope).unwrap_err();
+        assert_eq!(unreadable.code, "store_failed");
+        assert_eq!(unreadable.stage, None);
+        let different = RequestKey::parse(
+            operation,
+            &mut json!({"requestKey":"stored", "dryRun":true}),
+        )
+        .unwrap();
+        let reused = different.replay(&scope).unwrap_err();
+        assert_eq!(reused.code, "request_key_reused");
+        assert_eq!(reused.stage, None);
+        drop(scope);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

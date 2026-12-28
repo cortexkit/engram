@@ -283,10 +283,10 @@ impl RunGuard {
             })
         })
         .map_err(|error| match in_use {
-            Some(generation) => crate::backup_app::request_keys::Refusal {
-                code: "restore_point_in_use".into(),
-                detail: json!({"ranks":[{"generation": generation, "reason":"in_use"}]}),
-            },
+            Some(generation) => crate::backup_app::request_keys::Refusal::with_detail(
+                "restore_point_in_use",
+                json!({"ranks":[{"generation": generation, "reason":"in_use"}]}),
+            ),
             None => error.into(),
         })
     }

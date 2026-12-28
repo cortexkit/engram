@@ -66,10 +66,7 @@ pub(super) fn reply(setup: Setup) -> Value {
 }
 
 pub(super) fn with_setup(code: &str, message: &str, setup: Setup) -> Refusal {
-    Refusal {
-        code: code.into(),
-        detail: json!({"message": message, "setup": setup}),
-    }
+    Refusal::with_detail(code, json!({"message": message, "setup": setup}))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -284,11 +281,16 @@ fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
             }
             return Ok(reply(current));
         }
-        return Err(with_setup(
+        let refusal = with_setup(
             "already_running",
             "Backup setup is already running",
             current,
-        ));
+        );
+        return Err(if recorded.is_some() {
+            refusal.uncertain()
+        } else {
+            refusal.before()
+        });
     }
     if let Some(recorded) = recorded {
         let setup = Setup::stopped("interrupted").request(&key, quota);
@@ -299,20 +301,20 @@ fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
         return answer;
     }
     let _guard = crate::keystore::ceremony::try_lock().ok_or_else(|| {
-        Refusal::new("busy", "Recovery or enrollment is running on this computer")
+        Refusal::new("busy", "Recovery or enrollment is running on this computer").before()
     })?;
     let gone = state.setup_of_a_gone_account().map(|old| old.account_id);
-    if ceremony_pending(&scope.store, gone, None).map_err(crate::store_error)? {
-        return Err(Refusal::new(
-            "busy",
-            "Recovery or enrollment is pending on this computer",
-        ));
+    if ceremony_pending(&scope.store, gone, None)
+        .map_err(|error| Refusal::from(crate::store_error(error)).before())?
+    {
+        return Err(
+            Refusal::new("busy", "Recovery or enrollment is pending on this computer").before(),
+        );
     }
     binding.record_pending(&scope, Vec::new())?;
-    let cancel = state
-        .backup_setup
-        .begin(&key, quota)
-        .map_err(|setup| with_setup("already_running", "Backup setup is already running", setup))?;
+    let cancel = state.backup_setup.begin(&key, quota).map_err(|setup| {
+        with_setup("already_running", "Backup setup is already running", setup).uncertain()
+    })?;
     let initial = state.backup_setup.snapshot();
     let task_state = Arc::clone(state);
     let task = tokio::spawn(async move {

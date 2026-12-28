@@ -308,6 +308,7 @@ async fn paired_management_admission_refusal_does_not_enrich_excluded_methods() 
     let (tx, mut rx) = mpsc::channel(1);
     for (epoch, method, eligible) in [
         (3, SESSION_READ_OP, true),
+        (3, SESSION_ADMIT_OP, true),
         (3, backup_join::REQUEST, false),
         (3, backup_join::STATUS, false),
         (4, SESSION_READ_OP, false),
@@ -321,9 +322,145 @@ async fn paired_management_admission_refusal_does_not_enrich_excluded_methods() 
         if eligible {
             expected["detail"] =
                 json!({"causes":[{"code":"caller_forbidden","group":"permission"}]});
+            if method == SESSION_ADMIT_OP {
+                expected["detail"]["causes"][0]["started"] = json!("no");
+            }
         }
         assert_eq!(error, expected, "{method} epoch {epoch}");
     }
+}
+
+#[tokio::test]
+async fn pre_execution_and_uncertain_errors_have_different_started() {
+    let _kdf = kdf();
+    let (path, mut state, ..) = backup_verification_fixture();
+    state.operator = crate::operator_confirm::Connection::new(&["operator.confirm".into()]);
+    let state = Arc::new(state);
+    let (tx, mut rx) = mpsc::channel(2);
+    handle_frame(desktop_management_bind_frame(), &tx, &state)
+        .await
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+
+    for (method, stage) in [
+        (RESTORE_RUN_OP, None),
+        (backup_app::delete_restore_points::OPERATION, None),
+        (backup_app::jobs::RESTORE_START, None),
+        (BACKUP_PUBLISH_OP, Some("no")),
+    ] {
+        handle_management_request_with_policy(
+            call(
+                3,
+                method,
+                json!({"workerUrl":"https://not-used.example", "dryRun":true}),
+            ),
+            &tx,
+            &state,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let error = decode_error(&rx.recv().await.unwrap());
+        let mut expected = invalid_cause();
+        if let Some(stage) = stage {
+            expected[0]["started"] = json!(stage);
+        }
+        assert_eq!(error["detail"]["causes"], expected, "{method}");
+    }
+
+    let archive_id = "00000000000000000000000000000000";
+    handle_frame(
+        call(3, archive::ops::DELETE_OP, json!({"archiveId":archive_id})),
+        &tx,
+        &state,
+    )
+    .await
+    .unwrap();
+    let prompt = rx.recv().await.unwrap();
+    assert_eq!(prompt.header.ty, FrameType::Request);
+    let refusal = Frame::build(
+        FrameType::Error,
+        control_flags(),
+        0,
+        0,
+        prompt.header.corr,
+        serde_json::to_vec(&ErrorBody::new("operator_declined", "Declined")).unwrap(),
+    )
+    .unwrap();
+    assert!(state.operator.reply(&refusal));
+    let error = decode_error(&rx.recv().await.unwrap());
+    assert_eq!(error["code"], "operator_declined");
+    assert_eq!(
+        error["detail"]["causes"],
+        json!([{"code":"operator_declined", "group":"permission", "started":"no"}])
+    );
+
+    handle_frame(call(3, BACKUP_PUBLISH_OP, json!({})), &tx, &state)
+        .await
+        .unwrap();
+    let error = decode_error(&rx.recv().await.unwrap());
+    assert_eq!(error["code"], "publish_cloud_not_configured");
+    assert_eq!(
+        error["detail"]["causes"],
+        json!([{"code":"publish_cloud_not_configured", "group":"settings", "started":"unknown"}])
+    );
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn started_on_first_keyed_refusal_can_push_only_that_frame_over_the_limit() {
+    use backup_app::{
+        jobs,
+        request_keys::{Refusal, RequestKey, Scope},
+    };
+
+    let (path, state, _) = enrolled_local_state();
+    let state = Arc::new(state);
+    bind_operator(&state, 9, 3);
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut params = json!({"requestKey":"large-refusal"});
+    let method = jobs::RESTORE_START;
+    let frame = call(3, method, params.clone());
+    let app = AppContext::for_request(
+        &frame.header,
+        Some(method),
+        state.management_routes.lock().unwrap().get(&9),
+    );
+    assert!(app.is_some());
+    let scope = Scope::read(&state).unwrap();
+    let key = RequestKey::parse(method, &mut params).unwrap();
+
+    let mut enriched = json!({"code":"invalid_request", "message":"Refused",
+        "detail":{"message":"Refused", "padding":"", "causes":invalid_cause()}});
+    let padding =
+        "x".repeat(crate::reply::MAX_BODY_BYTES - serde_json::to_vec(&enriched).unwrap().len());
+    enriched["detail"]["padding"] = json!(padding);
+    let mut legacy = enriched.clone();
+    legacy["detail"].as_object_mut().unwrap().remove("causes");
+    let refusal = Refusal::with_detail("invalid_request", legacy["detail"].clone());
+    let expected_stored = json!({"Err":{"code":"invalid_request", "detail":legacy["detail"]}});
+    let first = key
+        .commit(&scope, |_, _| Ok(Err(refusal.before())))
+        .unwrap_err();
+    jobs::refuse(&tx, &frame.header, first, app).await.unwrap();
+    let first = rx.recv().await.unwrap();
+    assert_eq!(first.body, serde_json::to_vec(&legacy).unwrap());
+
+    let stored = scope
+        .store
+        .backup_request_answer(scope.account, method, "large-refusal", backup_app::now_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.answer, serde_json::to_vec(&expected_stored).unwrap());
+    handle_frame(frame, &tx, &state).await.unwrap();
+    let replay = rx.recv().await.unwrap();
+    assert_eq!(replay.body.len(), crate::reply::MAX_BODY_BYTES);
+    assert_eq!(decode_error(&replay), enriched);
+    drop(scope);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[tokio::test]

@@ -93,6 +93,61 @@ fn note_a_replacement(data: &std::path::Path) {
     .unwrap();
 }
 
+#[tokio::test]
+async fn own_entry_with_an_unfinished_key_cannot_claim_no_start() {
+    use crate::management::app_causes::AppContext;
+    use crate::test_support::bind_operator;
+
+    let _kdf = kdf();
+    let (directory, app) = enrolled().await;
+    let state = app.state;
+    let params = json!({"requestKey":"unfinished-own-entry"});
+    let key = RequestKey::parse(JOIN, &mut params.clone()).unwrap();
+    let scope = calls::ledger(&state).unwrap();
+    let attempt = Attempt::own_entry(&state, "unfinished-own-entry".into(), Vec::new());
+    key.record_pending(&scope, serde_json::to_vec(&attempt).unwrap())
+        .unwrap();
+    assert!(key.replay(&scope).unwrap().is_none());
+    assert!(!state.backup_setup.busy());
+    note_a_replacement(directory.path());
+    let mut refusal = own_entry::start(&state, params, |_| async {
+        panic!("a computer with a pending replacement cannot ask for another entry")
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code, "busy");
+    assert_eq!(refusal.stage, None);
+
+    // A subordinate's no does not describe the keyed join, even when it uses
+    // the same code. Preserve its entry without putting its stage on our own.
+    let subordinate = json!({"module":"notes", "code":"busy", "group":"other", "started":"no"});
+    refusal.detail["causes"] = json!([subordinate]);
+    let header = subc_protocol::Frame::build(
+        subc_protocol::FrameType::Request,
+        crate::control_flags(),
+        9,
+        3,
+        73,
+        vec![],
+    )
+    .unwrap()
+    .header;
+    bind_operator(&state, 9, 3);
+    let app = AppContext::for_request(
+        &header,
+        Some(JOIN),
+        state.management_routes.lock().unwrap().get(&9),
+    );
+    assert!(app.is_some());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    jobs::refuse(&tx, &header, refusal, app).await.unwrap();
+    let reply: Value = serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
+    assert_eq!(
+        reply["detail"]["causes"],
+        json!([{"code":"busy", "group":"other"}, subordinate])
+    );
+}
+
 pub(super) async fn start_join(app: &mut Route, key: &str) -> Value {
     // Other unit fixtures may briefly hold the process-wide ceremony lock.
     let frame = tokio::time::timeout(Duration::from_secs(60), async {

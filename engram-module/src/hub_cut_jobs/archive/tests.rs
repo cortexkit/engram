@@ -1575,7 +1575,9 @@ async fn archives_wait_for_a_cleanup_that_is_retried_by_itself() {
     }
     for method in crate::archive::WAIT_FOR_CLEANUP {
         let refusal = if method == crate::archive::tickets::TICKET_OP {
-            crate::archive::tickets::handle(Arc::clone(&state), json!({}), None).await
+            crate::archive::tickets::handle(Arc::clone(&state), json!({}), None)
+                .await
+                .map_err(|error| error.legacy)
         } else {
             crate::dispatch_management_op(&state, method, &json!({}))
         };

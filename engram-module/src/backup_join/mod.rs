@@ -81,6 +81,7 @@ pub(crate) fn record_samples(file: &str, mut replies: std::collections::BTreeMap
                 &mut replies.get_mut(sample).unwrap()["reply"],
                 &legacy[sample]["reply"],
                 code,
+                None,
             );
         }
     }

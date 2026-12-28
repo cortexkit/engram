@@ -103,17 +103,23 @@ impl Samples<'_> {
     fn check(mut self) {
         let fixture = fs::read_to_string(sample_dir(CONTRACT).join("replies.json")).unwrap();
         let legacy: Value = serde_json::from_str(&fixture).unwrap();
-        for (sample, code) in [
-            ("bring-busy", "busy"),
-            ("bring-no-operator-key", "operator_presence_unavailable"),
-            ("bring-operator-declined", "operator_declined"),
-            ("project-run-busy", "busy"),
-            ("project-run-not-enrolled", "not_enrolled"),
+        use crate::management::started::Stage::Before;
+        for (sample, code, stage) in [
+            ("bring-busy", "busy", Some(Before)),
+            (
+                "bring-no-operator-key",
+                "operator_presence_unavailable",
+                Some(Before),
+            ),
+            ("bring-operator-declined", "operator_declined", Some(Before)),
+            ("project-run-busy", "busy", Some(Before)),
+            ("project-run-not-enrolled", "not_enrolled", None),
         ] {
             crate::management::app_causes::undo_refusal_cause(
                 &mut self.replies.get_mut(sample).unwrap()["reply"],
                 &legacy["samples"][sample]["reply"],
                 code,
+                stage,
             );
         }
         let mut bytes =

@@ -103,6 +103,17 @@ pub(crate) fn manifest_seal_refusal(
 }
 
 impl EngramState {
+    #[cfg(test)]
+    pub(crate) fn backup_run(
+        &self,
+        params: &serde_json::Value,
+        caller: CaptureCaller,
+        environment: [u8; 32],
+    ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_run_selected(params, RunContext::new(caller), environment, None)
+            .map_err(|error| error.legacy)
+    }
+
     /// `backup.run` captures and durably stages one generation before it
     /// considers cloud publication. `captureOnly:true` stops at that barrier;
     /// otherwise a configured cloud target is read fresh and the shared
@@ -125,22 +136,15 @@ impl EngramState {
     /// released full-cost captures back into the environment that was failing
     /// them. Every entry point now MEASURES the environment its attempt runs in,
     /// so no caller can arrive without one and none can state an arbitrary one.
-    pub(crate) fn backup_run(
-        &self,
-        params: &serde_json::Value,
-        caller: CaptureCaller,
-        environment: [u8; 32],
-    ) -> Result<serde_json::Value, (String, String)> {
-        self.backup_run_selected(params, RunContext::new(caller), environment, None)
-    }
-
     pub(super) fn backup_run_selected(
         &self,
         params: &serde_json::Value,
         mut run: RunContext,
         environment: [u8; 32],
         project: Option<ProjectCapture<'_>>,
-    ) -> Result<serde_json::Value, (String, String)> {
+    ) -> Result<serde_json::Value, crate::management::started::OperationRefusal> {
+        use crate::management::started::OperationRefusal;
+
         let caller = run.caller;
         // Keep acquisition and execution converged on the terminal funnel below.
         // Only the guard holder has a capture outcome to report: a `busy` caller
@@ -153,7 +157,7 @@ impl EngramState {
         // latch write and health refresh must happen before a successful claim is
         // released. A match arm would drop the guard at its own end and leave both
         // unguarded.
-        let guard = RunGuard::acquire(self, RunKind::Backup)?;
+        let guard = RunGuard::acquire(self, RunKind::Backup).map_err(OperationRefusal::before)?;
         if project.is_some() {
             // Its answer is the finished upload, and a person waits for it.
             guard.keep_slot();
@@ -169,12 +173,15 @@ impl EngramState {
         );
         if caller == CaptureCaller::Scheduler {
             if let Some((store, account)) = scope {
-                backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())?;
+                backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())
+                    .map_err(OperationRefusal::before)?;
             }
         }
-        if let (Some((store, account)), Some(waiting)) =
-            (scope, self.full_backup_to_upload_first(params, project)?)
-        {
+        if let (Some((store, account)), Some(waiting)) = (
+            scope,
+            self.full_backup_to_upload_first(params, project)
+                .map_err(OperationRefusal::before)?,
+        ) {
             if let Err((code, sentence)) =
                 self.upload_waiting_full_backup(store, account, params, &waiting, caller)
             {
@@ -187,7 +194,7 @@ impl EngramState {
                     &code,
                     &sentence,
                 );
-                return Err((code, sentence));
+                return Err(OperationRefusal::uncertain((code, sentence)));
             }
         }
         let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
@@ -272,7 +279,7 @@ impl EngramState {
         self.refresh_health_cache();
         drop(activity);
         drop(guard);
-        result
+        result.map_err(OperationRefusal::uncertain)
     }
 
     /// The full backup that must upload before this run, if the run publishes
@@ -320,8 +327,21 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_run_management_staged(params)
+            .map_err(|error| error.legacy)
+    }
+
+    pub(crate) fn backup_run_management_staged(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, crate::management::started::OperationRefusal> {
         let environment = capture_environment_token(self, params);
-        self.backup_run(params, CaptureCaller::Management, environment)
+        self.backup_run_selected(
+            params,
+            RunContext::new(CaptureCaller::Management),
+            environment,
+            None,
+        )
     }
 
     pub(crate) fn backup_run_inner(

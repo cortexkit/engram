@@ -146,10 +146,7 @@ where
             ))
             .await
             .unwrap_or_else(|_| {
-                Err(Refusal::new(
-                    "internal",
-                    "The new entry could not be started",
-                ))
+                Err(Refusal::new("internal", "The new entry could not be started").uncertain())
             });
         }
     });
@@ -181,7 +178,7 @@ async fn agreed(
             }
             record(state, &binding, key, token, asked_about)
         });
-        question.ended = (!recorded.await??).then_some(BACKUP_ADDED);
+        question.ended = (!recorded.await.map_err(Refusal::uncertain)??).then_some(BACKUP_ADDED);
     }
     drop(question);
     Ok(calls::reply(state.backup_setup.snapshot()))

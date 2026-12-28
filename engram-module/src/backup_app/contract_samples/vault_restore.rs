@@ -164,6 +164,11 @@ fn vault_restore_contract_samples_match_production_replies() {
             &mut fixture["samples"][code]["reply"],
             &legacy["samples"][code]["reply"],
             code,
+            Some(if code == "restore_recovery_pending" {
+                crate::management::started::Stage::Before
+            } else {
+                crate::management::started::Stage::Uncertain
+            }),
         );
     }
     let bytes = serde_json::to_string_pretty(&fixture).unwrap() + "\n";

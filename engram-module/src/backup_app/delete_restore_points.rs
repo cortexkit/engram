@@ -2,6 +2,7 @@ use super::jobs::blocking;
 use super::request_keys::{storage, Answer, Refusal, RequestKey, Scope};
 use crate::enrollment::chain::{landed_but_unreconciled, sync_chain};
 use crate::enrollment::device_name;
+use crate::management::started::Stage;
 use crate::{cloud, hex16, keystore, EngramState, RunGuard};
 use engram_core::control::LifecycleAct;
 use engram_store::{BackupRequestPending, BackupRequestUpdate};
@@ -128,20 +129,24 @@ pub(crate) async fn handle(
         } => {
             // This permanently removes data, so even a trusted app gets a
             // presence check rather than a routine-operation auto-approval.
-            state.operator.confirm(writer, frame, summary, None).await?;
+            state
+                .operator
+                .confirm(writer, frame, summary, None)
+                .await
+                .map_err(|refusal| Refusal::from(refusal).before())?;
             blocking(state, move |state| {
                 let _locked = locked;
                 start(state, &request, &scope, &params, plan, signer)
             })
-            .await?
+            .await
+            .map_err(Refusal::uncertain)?
         }
-        Prepared::Resume(pending) => {
-            blocking(state, move |state| {
-                let _locked = locked;
-                resume(state, &request, &scope, &params, pending)
-            })
-            .await?
-        }
+        Prepared::Resume(pending) => blocking(state, move |state| {
+            let _locked = locked;
+            resume(state, &request, &scope, &params, pending)
+        })
+        .await
+        .map_err(Refusal::uncertain)?,
     }
 }
 
@@ -158,22 +163,29 @@ fn prepare(
     let pending = request.pending(scope)?;
     if !query.dry_run {
         if let Some(refusal) = state.recovery_request_refusal() {
-            return Err(refusal.into());
+            return Err(Refusal::from(refusal).at(if pending.is_some() {
+                Stage::Uncertain
+            } else {
+                Stage::Before
+            }));
         }
     }
     if let Some(pending) = pending {
         return Ok(Prepared::Resume(pending));
     }
-    let cloud = Cloud::connect(state, scope, params)?;
-    let plan = query.plan(&cloud).map_err(|refusal| {
-        let wipe = (refusal.code == "cloud_read_error")
-            .then(|| crate::backup_wipe::why_unreadable(state, &cloud.ks))
-            .flatten();
-        match wipe {
-            Some(sentence) => Refusal::new(crate::backup_wipe::DELETING_CODE, sentence),
-            None => refusal,
-        }
-    })?;
+    let cloud = Cloud::connect(state, scope, params).map_err(Refusal::before)?;
+    let plan = query
+        .plan(&cloud)
+        .map_err(|refusal| {
+            let wipe = (refusal.code == "cloud_read_error")
+                .then(|| crate::backup_wipe::why_unreadable(state, &cloud.ks))
+                .flatten();
+            match wipe {
+                Some(sentence) => Refusal::new(crate::backup_wipe::DELETING_CODE, sentence),
+                None => refusal,
+            }
+        })
+        .map_err(Refusal::before)?;
     let digest = plan.digest(scope.account);
     let answer = if query.dry_run {
         let mut reply = plan.reply(None);
@@ -198,7 +210,9 @@ fn prepare(
             None => Err(invalid("viewDigest from the dry run is required")),
         }
     };
-    Ok(Prepared::Reply(request.commit(scope, |_, _| Ok(answer))))
+    Ok(Prepared::Reply(
+        request.commit(scope, |_, _| Ok(answer.map_err(Refusal::before))),
+    ))
 }
 
 /// The question says whose backups go. After a restart nothing may have read the
@@ -213,7 +227,7 @@ fn learn_name(cloud: &Cloud, device: [u8; 16]) {
 }
 
 fn confirm(plan: Plan, signer: [u8; 16]) -> Result<Prepared, Refusal> {
-    let summary = plan.summary(signer)?;
+    let summary = plan.summary(signer).map_err(Refusal::before)?;
     Ok(Prepared::Confirm {
         plan,
         signer,
@@ -232,12 +246,12 @@ fn start(
     let guard =
         match RunGuard::acquire_for_deletion(state, scope.account, plan.device, &plan.ranks()) {
             Ok(guard) => guard,
-            Err(refusal) => return request.commit(scope, |_, _| Ok(Err(refusal))),
+            Err(refusal) => return request.commit(scope, |_, _| Ok(Err(refusal.before()))),
         };
-    let cloud = Cloud::connect(state, scope, params)?;
+    let cloud = Cloud::connect(state, scope, params).map_err(Refusal::before)?;
     let wire = match cloud.sign(&plan, signer) {
         Ok(wire) => wire,
-        Err(refusal) => return request.commit(scope, |_, _| Ok(Err(refusal))),
+        Err(refusal) => return request.commit(scope, |_, _| Ok(Err(refusal.before()))),
     };
     let journal = Journal { plan, signer, wire };
     let pending = request.record_pending(scope, journal.encode())?;
@@ -251,14 +265,16 @@ fn resume(
     params: &Value,
     pending: BackupRequestPending,
 ) -> Answer {
-    let journal: Journal = serde_json::from_slice(&pending.journal).map_err(storage)?;
+    let journal: Journal =
+        serde_json::from_slice(&pending.journal).map_err(|error| storage(error).uncertain())?;
     let guard = RunGuard::acquire_for_deletion(
         state,
         scope.account,
         journal.plan.device,
         &journal.plan.ranks(),
-    )?;
-    let cloud = Cloud::connect(state, scope, params)?;
+    )
+    .map_err(Refusal::uncertain)?;
+    let cloud = Cloud::connect(state, scope, params).map_err(Refusal::uncertain)?;
     // The points may already be Removing: replay the exact bytes before doing
     // any freshness check. Only a stale-parent verdict permits a replacement.
     post(state, request, scope, guard, cloud, pending, journal)
@@ -276,7 +292,7 @@ fn post(
     let kf = state
         .keystore
         .as_ref()
-        .ok_or_else(|| Refusal::new("no_storage", "no keystore home"))?;
+        .ok_or_else(|| Refusal::new("no_storage", "no keystore home").uncertain())?;
     // Keep an unconfirmed attempt pending so a retry can replay the signed
     // record, even if the Worker already committed it before the reply was lost.
     let attempt = (|| {
@@ -333,9 +349,17 @@ fn post(
     // records. Release the posting guard so that cleanup can claim the run slot.
     drop(guard);
     let synced = sync_chain(&cloud.target, &cloud.ks, kf);
-    let answer = attempt?;
+    let answer = attempt
+        .map_err(Refusal::uncertain)?
+        .map_err(Refusal::uncertain);
     if answer.is_ok() {
-        synced.map_err(|failure| landed_but_unreconciled("the restore point deletion", failure))?;
+        synced.map_err(|failure| {
+            Refusal::from(landed_but_unreconciled(
+                "the restore point deletion",
+                failure,
+            ))
+            .at(Stage::Begun)
+        })?;
     }
     let encoded = serde_json::to_vec(&answer).expect("JSON answer is serializable");
     request.advance_pending(scope, &pending, BackupRequestUpdate::Answer(&encoded))?;
@@ -366,10 +390,7 @@ fn worker_refusal(error: &cloud::CloudError) -> Option<Refusal> {
         }
         _ => return None,
     };
-    Some(Refusal {
-        code: code.into(),
-        detail,
-    })
+    Some(Refusal::with_detail(code, detail))
 }
 
 impl EngramState {

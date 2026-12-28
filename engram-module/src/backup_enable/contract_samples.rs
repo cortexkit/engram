@@ -375,6 +375,7 @@ pub(super) fn record(file: &str, replies: &BTreeMap<&str, Value>) {
             &mut replies.get_mut(sample).unwrap()["reply"],
             &legacy["replies"][sample]["reply"],
             code,
+            (sample == "enable_busy").then_some(crate::management::started::Stage::Before),
         );
     }
     let output = serde_json::to_string_pretty(

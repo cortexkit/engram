@@ -1,4 +1,5 @@
-use crate::{backup_join, session_door, session_offsets_watch::Binding, EngramState, ModuleError};
+use super::started::{Operation, Stage};
+use crate::{session_offsets_watch::Binding, EngramState, ModuleError};
 use cortexkit_causes::{Cause, Causes, MAX_CAUSES};
 use engram_module::causes::{self, Observations, OuterCode};
 use serde::Deserialize;
@@ -9,7 +10,10 @@ use tokio::sync::mpsc;
 /// Proof that the management route and method may send app-facing causes.
 /// A subscription retains the proof from its opening request.
 #[derive(Clone, Copy)]
-pub(crate) struct AppContext(());
+pub(crate) struct AppContext {
+    operation: Option<Operation>,
+    started: Option<Stage>,
+}
 
 impl AppContext {
     pub(crate) fn for_request(
@@ -18,19 +22,20 @@ impl AppContext {
         binding: Option<&Binding>,
     ) -> Option<Self> {
         let binding = binding?;
+        let operation = method.and_then(Operation::classify);
         if header.channel == 0
             || binding.epoch != header.epoch
-            || matches!(
-                method,
-                Some(session_door::OFFSETS_WATCH | backup_join::REQUEST | backup_join::STATUS)
-            )
+            || operation == Some(Operation::Excluded)
         {
             return None;
         }
         let operator = !binding.scoped
             && !binding.local_module
             && !matches!(binding.principal, Some(Principal::Reserved { .. }));
-        (operator || binding.paired_desktop).then_some(Self(()))
+        (operator || binding.paired_desktop).then_some(Self {
+            operation,
+            started: None,
+        })
     }
 
     pub(super) fn before_caller_check(
@@ -48,9 +53,25 @@ impl AppContext {
         Self::for_request(header, method, routes.get(&header.channel))
     }
 
+    pub(super) fn before_operation(mut self, method: &str, dry_run: bool) -> Self {
+        self.operation = self.operation.map(|op| op.for_params(method, dry_run));
+        self.started = (self.operation == Some(Operation::Mutation)).then_some(Stage::Before);
+        self
+    }
+
+    pub(crate) fn with_stage(mut self, stage: Option<Stage>) -> Self {
+        if matches!(
+            self.operation,
+            Some(Operation::Mutation | Operation::KeyedMutation)
+        ) {
+            self.started = stage.or(self.started);
+        }
+        self
+    }
+
     pub(crate) fn classify(self, code: &str) -> RefusalContext<'_> {
         RefusalContext {
-            _app: self,
+            app: self,
             code: OuterCode::Classified(code),
             detail_origin: None,
         }
@@ -59,7 +80,7 @@ impl AppContext {
 
 /// The caller's eligibility and the provenance of the code are separate facts.
 pub(crate) struct RefusalContext<'a> {
-    _app: AppContext,
+    app: AppContext,
     code: OuterCode<'a>,
     /// The producer of the existing detail, when known independently of its JSON.
     pub(super) detail_origin: Option<&'a str>,
@@ -83,7 +104,12 @@ impl RefusalContext<'_> {
         {
             return None;
         }
-        let cause = causes::entry(None, Some(self.code), Observations::default(), None)?;
+        let cause = causes::entry(
+            None,
+            Some(self.code),
+            Observations::default(),
+            self.app.started.map(Stage::wire),
+        )?;
         merge_refusal_causes(error, cause, self.detail_origin)
     }
 }
@@ -169,12 +195,17 @@ pub(super) async fn refuse(
 
 /// Verify `detail.causes` before comparing the remaining fields to the checked-in reply.
 #[cfg(test)]
-pub(crate) fn undo_refusal_cause(actual: &mut Value, legacy: &Value, code: &str) {
+pub(crate) fn undo_refusal_cause(
+    actual: &mut Value,
+    legacy: &Value,
+    code: &str,
+    stage: Option<Stage>,
+) {
     let expected = causes::entry(
         None,
         Some(OuterCode::Classified(code)),
         Observations::default(),
-        None,
+        stage.map(Stage::wire),
     )
     .expect("a recorded refusal cause is active");
     assert_eq!(actual["detail"]["causes"], json!([expected]), "{code}");

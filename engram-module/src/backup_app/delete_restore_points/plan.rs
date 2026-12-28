@@ -354,10 +354,10 @@ impl Plan {
     }
 
     pub fn changed(&self) -> Refusal {
-        Refusal {
-            code: Blocker::Changed.code().into(),
-            detail: json!({"ranks": self.points.iter().map(|p| Kept { generation: p.rank, reason: Blocker::Changed }).collect::<Vec<_>>() }),
-        }
+        Refusal::with_detail(
+            Blocker::Changed.code(),
+            json!({"ranks": self.points.iter().map(|p| Kept { generation: p.rank, reason: Blocker::Changed }).collect::<Vec<_>>() }),
+        )
     }
 }
 
@@ -371,11 +371,8 @@ fn blocked(row: &Generation) -> Result<Option<Blocker>, Refusal> {
 }
 
 pub(super) fn rank_refusal(keep: &[Kept]) -> Option<Refusal> {
-    let code = keep.iter().map(|k| k.reason).min()?.code().into();
-    Some(Refusal {
-        code,
-        detail: json!({"ranks": keep}),
-    })
+    let code = keep.iter().map(|k| k.reason).min()?.code();
+    Some(Refusal::with_detail(code, json!({"ranks": keep})))
 }
 
 #[cfg(test)]

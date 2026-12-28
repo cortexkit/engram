@@ -289,25 +289,40 @@ impl Samples<'_> {
         }
         let fixture = fs::read_to_string(sample_dir(CONTRACT).join("replies.json")).unwrap();
         let legacy: Value = serde_json::from_str(&fixture).unwrap();
-        for (sample, code) in [
-            ("delete-already-removing", "restore_point_deleted"),
-            ("delete-changed", "restore_point_changed"),
-            ("delete-in-use", "restore_point_in_use"),
-            ("delete-last-copy", "restore_point_holds_last_copy"),
-            ("delete-newest", "restore_point_is_newest"),
-            ("job-watch-unknown", "unknown_job"),
-            ("quota-below-used", "quota_below_used"),
-            ("restore-busy", "busy"),
+        use crate::management::started::Stage::{Before, Uncertain};
+        for (sample, code, stage) in [
+            (
+                "delete-already-removing",
+                "restore_point_deleted",
+                Some(Before),
+            ),
+            ("delete-changed", "restore_point_changed", Some(Before)),
+            ("delete-in-use", "restore_point_in_use", Some(Before)),
+            (
+                "delete-last-copy",
+                "restore_point_holds_last_copy",
+                Some(Before),
+            ),
+            ("delete-newest", "restore_point_is_newest", Some(Before)),
+            ("job-watch-unknown", "unknown_job", None),
+            ("quota-below-used", "quota_below_used", Some(Uncertain)),
+            ("restore-busy", "busy", Some(Before)),
             (
                 "restore-private-damaged-database",
                 "restore_database_check_problem",
+                Some(Uncertain),
             ),
-            ("restore-start-deleted-point", "restore_point_deleted"),
+            (
+                "restore-start-deleted-point",
+                "restore_point_deleted",
+                Some(Before),
+            ),
         ] {
             crate::management::app_causes::undo_refusal_cause(
                 &mut self.replies.get_mut(sample).unwrap()["reply"],
                 &legacy["samples"][sample]["reply"],
                 code,
+                stage,
             );
         }
         let mut bytes =

@@ -25,7 +25,7 @@ pub(crate) async fn refuse(
         header.epoch,
         header.corr,
         error,
-        app.map(|app| app.classify(&refusal.code)),
+        app.map(|app| app.with_stage(refusal.stage).classify(&refusal.code)),
     )
     .await
 }

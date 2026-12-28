@@ -96,9 +96,11 @@ async fn validation_and_synchronous_guard_refuse_without_a_job_and_replay() {
     let state = Arc::new(state);
     let (tx, mut rx) = mpsc::channel(10);
     request(&state, &tx, 1, RESTORE_START, json!({"dryRun":true})).await;
+    let missing_key = next(&mut rx, FrameType::Error).await.1;
+    assert_eq!(missing_key["code"], "invalid_request");
     assert_eq!(
-        next(&mut rx, FrameType::Error).await.1["code"],
-        "invalid_request"
+        missing_key["detail"]["causes"],
+        json!([{"code":"invalid_request", "group":"input"}])
     );
     request(
         &state,
@@ -108,8 +110,16 @@ async fn validation_and_synchronous_guard_refuse_without_a_job_and_replay() {
         json!({"dryRun":true, "requestKey":"dry"}),
     )
     .await;
-    let first = next(&mut rx, FrameType::Error).await.1;
+    let mut first = next(&mut rx, FrameType::Error).await.1;
     assert_eq!(first["code"], "invalid_request");
+    assert_eq!(
+        first["detail"]["causes"],
+        json!([{"code":"invalid_request", "group":"input", "started":"no"}])
+    );
+    first["detail"]["causes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("started");
     request(
         &state,
         &tx,
@@ -142,6 +152,32 @@ async fn validation_and_synchronous_guard_refuse_without_a_job_and_replay() {
     assert_eq!(response["message"], busy.1);
     assert!(response["detail"].get("jobId").is_none());
     drop(guard);
+    let export = json!({"requestKey":"bad-export", "generationSeq":"not-an-integer"});
+    request(&state, &tx, 8, EXPORT_START, export.clone()).await;
+    let mut first = next(&mut rx, FrameType::Error).await.1;
+    assert_eq!(first["code"], "invalid_request");
+    assert_eq!(
+        first["detail"]["causes"],
+        json!([{"code":"invalid_request", "group":"input", "started":"no"}])
+    );
+    first["detail"]["causes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("started");
+    request(&state, &tx, 9, EXPORT_START, export).await;
+    assert_eq!(next(&mut rx, FrameType::Error).await.1, first);
+    for (index, method) in [RESTORE_CANCEL, EXPORT_CANCEL].into_iter().enumerate() {
+        let params = json!({"requestKey":"cancel-missing", "jobId":hex16(&[91; 16])});
+        request(&state, &tx, 10 + index as u64 * 2, method, params.clone()).await;
+        let first = next(&mut rx, FrameType::Error).await.1;
+        assert_eq!(first["code"], "unknown_job");
+        assert_eq!(
+            first["detail"]["causes"],
+            json!([{"code":"unknown_job", "group":"not_found"}])
+        );
+        request(&state, &tx, 11 + index as u64 * 2, method, params).await;
+        assert_eq!(next(&mut rx, FrameType::Error).await.1, first);
+    }
     assert!(state
         .store
         .as_ref()
@@ -180,6 +216,19 @@ async fn simultaneous_starts_share_one_prompt_and_cancel_before_install_keeps_ta
     assert_eq!([a.min(b), a.max(b)], [1, 2]);
     assert_eq!(first, duplicate);
     let id = first["jobId"].clone();
+    // The recovery gate runs before looking up the key of the recorded job.
+    use std::sync::atomic::Ordering;
+    state.unrecovered_restore_runs.store(1, Ordering::Release);
+    request(&state, &tx, 11, RESTORE_START, params.clone()).await;
+    let gated = next(&mut rx, FrameType::Error).await.1;
+    assert_eq!(gated["code"], "restore_recovery_pending");
+    assert_eq!(
+        gated["detail"]["causes"],
+        json!([{"code":"restore_recovery_pending", "group":"other"}])
+    );
+    state.unrecovered_restore_runs.store(0, Ordering::Release);
+    request(&state, &tx, 12, RESTORE_START, params.clone()).await;
+    assert_eq!(next(&mut rx, FrameType::Response).await.1, first);
     params["requestKey"] = "second".into();
     request(&state, &tx, 3, RESTORE_START, params).await;
     let busy = next(&mut rx, FrameType::Error).await.1;
@@ -311,10 +360,21 @@ async fn cancel_after_journal_intent_refuses_and_restore_finishes() {
         json!({"jobId":id, "requestKey":"cancel"}),
     )
     .await;
+    let refusal = next(&mut rx, FrameType::Error).await.1;
+    assert_eq!(refusal["code"], "restore_installing");
     assert_eq!(
-        next(&mut rx, FrameType::Error).await.1["code"],
-        "restore_installing"
+        refusal["detail"]["causes"],
+        json!([{"code":"restore_installing", "group":"wait"}])
     );
+    request(
+        &state,
+        &tx,
+        5,
+        RESTORE_CANCEL,
+        json!({"jobId":id, "requestKey":"cancel"}),
+    )
+    .await;
+    assert_eq!(next(&mut rx, FrameType::Error).await.1, refusal);
     request(&state, &tx, 4, WATCH, json!({"jobId":id})).await;
     assert_eq!(
         next(&mut rx, FrameType::StreamData).await.1["phase"],
