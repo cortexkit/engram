@@ -275,7 +275,7 @@ pub(crate) async fn handle_control_request(
             return send(writer, refusal).await;
         }
     };
-    let response_body = match request {
+    let body = match request {
         ModuleControlRequest::RouteBind {
             route_channel,
             epoch,
@@ -396,19 +396,36 @@ pub(crate) async fn handle_control_request(
                     join_computer,
                 },
             );
-            ModuleControlResponse::RouteBindAck {}
+            serde_json::to_vec(&ModuleControlResponse::RouteBindAck {})
+                .map_err(ModuleError::Json)?
         }
         ModuleControlRequest::HealthCheck {} => {
-            let (status, detail, metrics, summary) = state.health_report_with_summary();
-            ModuleControlResponse::HealthCheck {
+            use cortexkit_causes::Causes;
+            use subc_protocol::session::HealthAnswer;
+
+            let crate::health::HealthReport {
+                status,
+                detail,
+                metrics,
+                summary,
+                causes,
+            } = state.current_health_report();
+            let enrich = status != HealthStatus::Ok && !causes.is_empty();
+            let original = ModuleControlResponse::HealthCheck {
                 status,
                 detail: Some(detail),
                 metrics: Some(metrics),
                 summary,
-            }
+            };
+            let enriched = enrich
+                .then(|| {
+                    let causes = Causes::new(causes).ok()?;
+                    Some(HealthAnswer::new(original.health_report()?).with_causes(Some(causes)))
+                })
+                .flatten();
+            crate::reply::body_bytes_with_causes(&original, enriched.as_ref())?
         }
     };
-    let body = serde_json::to_vec(&response_body).map_err(ModuleError::Json)?;
     let response = Frame::build_with_version(
         frame.header.ver,
         FrameType::Response,

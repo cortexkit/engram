@@ -268,6 +268,15 @@ fn another_recovery_key_needs_the_person_and_the_page_says_so() {
         "removed": true, "keyChangeOwed": true,
     });
     assert_eq!(marked_rows(&home.a, later), std::slice::from_ref(&row));
+    let health_cause = || {
+        let report = with_test_clock(later, || home.a.state.current_health_report());
+        assert_eq!(report.metrics["backupProblem"]["code"], "key_change_owed");
+        report.causes[0].to_json_value()
+    };
+    assert_eq!(
+        health_cause(),
+        json!({"code":"key_change_needs_person", "group":"permission"})
+    );
 
     // Its name is known if this process read it before.
     crate::device_name::roster_names(&ks, &json!({"names": [name.unwrap()]}));
@@ -282,6 +291,12 @@ fn another_recovery_key_needs_the_person_and_the_page_says_so() {
     home.a.state.refresh_health_cache();
     let summary = with_test_clock(later, || home.a.state.health_report_with_summary()).3;
     assert!(summary.unwrap().starts_with(sentence.trim_end_matches('.')));
+    assert_eq!(
+        health_cause(),
+        json!({
+            "code":"key_change_needs_person", "group":"permission", "values":{"computer_name":"\"Loft laptop\""}
+        })
+    );
 
     with_another_key(|| {
         let approval = prepare_call(&home.a.state, REVOKE_OP, &revoke_params(&d)).unwrap();
@@ -312,6 +327,12 @@ fn another_computer_changes_the_keys_after_a_day_and_not_earlier() {
     let cost = requests(&home) - asked;
     assert!((23..=25).contains(&cost), "a sign-in every hour: {cost}");
     assert_eq!(page(&home.b, due - 1).1, ITSELF);
+    let report = with_test_clock(due - 1, || home.b.state.current_health_report());
+    assert_eq!(report.metrics["backupProblem"]["code"], "key_change_owed");
+    assert_eq!(
+        report.causes[0].to_json_value(),
+        json!({"code":"key_change_owed", "group":"wait"})
+    );
 
     look(&home.b, due);
 

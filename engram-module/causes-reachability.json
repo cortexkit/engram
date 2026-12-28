@@ -1,8 +1,13 @@
 {
   "account_gone": {
-    "condition": "The project backup account has been removed.",
-    "sent_at": "backup.project_run, Error detail.causes",
-    "evidence": "engram-module/src/capture/project.rs: handle"
+    "condition": "The project backup account has been removed, or the health snapshot records the account as gone.",
+    "sent_at": "backup.project_run Error detail.causes; degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/capture/project.rs: handle; health/mod.rs: health_report_at"
+  },
+  "archive_cleanup_pending": {
+    "condition": "Cleanup after an interrupted archive operation has not finished.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/hub_cut_jobs/archive.rs: clean_up_at_startup and cleanup_pending; health/mod.rs: health_report_at"
   },
   "archive_in_use": {
     "condition": "An in-progress archive operation prevents deletion.",
@@ -24,6 +29,76 @@
     "sent_at": "archive.ticket or archive.read, Error detail.causes",
     "evidence": "engram-module/src/archive/tickets.rs: handle; archive/ops.rs: read_error"
   },
+  "backup_cleanup_halted": {
+    "condition": "The cached cloud cleanup health records a sweep halt.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/cloud/sweep_health.rs: cached_sweep_health; health/mod.rs: health_report_at"
+  },
+  "backup_exclusion_refused": {
+    "condition": "The last capture could not exclude requested tables from a database snapshot.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/health/mod.rs: refresh_health and health_report_at"
+  },
+  "backup_files_left_out": {
+    "condition": "The last capture's omissions meet the threshold for degrading health.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/health/left_out.rs: LeftOut::degrades_health; health/mod.rs: health_report_at"
+  },
+  "backup_journal_large": {
+    "condition": "The measured journal size is above the health warning threshold.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/health/mod.rs: journal_size_warning and health_report_at"
+  },
+  "backup_list_rejected": {
+    "condition": "A module's backup descriptor rejection is active in the health snapshot.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/health/mod.rs: refresh_health and health_report_at; health/tests/report_causes.rs: degraded_health_wire_preserves_the_problem_and_deduplicates_causes"
+  },
+  "backup_list_write_failed": {
+    "condition": "The module could not save its backup list.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/startup/tests/catalog.rs; health/mod.rs: health_report_at"
+  },
+  "backup_not_ready": {
+    "condition": "A module refused readiness for backup capture.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/main.rs: readiness_refusal; health/mod.rs: health_report_at"
+  },
+  "backup_project_over_limit": {
+    "condition": "Capture skipped a project that exceeded the backup object budget.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/health/mod.rs: refresh_health and health_report_at"
+  },
+  "backup_project_skipped": {
+    "condition": "Capture recorded a project folder that could not be included for a reason other than the object budget.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/health/mod.rs: refresh_health and health_report_at"
+  },
+  "backup_retired_cache_kept": {
+    "condition": "An unused backup cache directory could not be removed at startup.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/startup/mod.rs: retired_cache_warnings; health/tests/report_causes.rs: degraded_health_wire_preserves_the_problem_and_deduplicates_causes"
+  },
+  "backup_source_missing": {
+    "condition": "A portable source that was previously captured is now missing.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/health/mod.rs: absent_sources_degrade_health and health_report_at"
+  },
+  "backup_verification_failed": {
+    "condition": "The last scheduled verification that ran recorded Failed.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/health/mod.rs: scheduled_verify_cause and health_report_at"
+  },
+  "backup_verification_inconclusive": {
+    "condition": "The last scheduled verification that ran recorded Inconclusive.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/health/mod.rs: scheduled_verify_cause and health_report_at"
+  },
+  "backup_verification_unknown": {
+    "condition": "The last scheduled verification that ran recorded Unknown.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/health/mod.rs: scheduled_verify_cause and health_report_at"
+  },
   "busy": {
     "condition": "A setup cannot start because recovery or enrollment is running.",
     "sent_at": "engram.backup_enable, Error detail.causes",
@@ -33,6 +108,16 @@
     "condition": "The management admission gate denies a method outside a paired desktop's allowed set.",
     "sent_at": "Paired desktop management admission, Error detail.causes (except excluded methods)",
     "evidence": "engram-module/src/management/mod.rs: refuse_restricted_caller; management::tests::refusal_causes::paired_management_admission_refusal_does_not_enrich_excluded_methods"
+  },
+  "capture_repeated_failures": {
+    "condition": "The scheduled failure gate is closed; the refresh already knows the streak count and, if recorded, its start time.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/health/tests/report_causes.rs: refreshed_capture_cause_uses_the_durable_streak_start_after_reopening"
+  },
+  "capture_waiting_for_uploads": {
+    "condition": "The staged backup backlog is blocking scheduled captures.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/capture/scheduler.rs: backlog_holds_captures; health/tests/report_causes.rs: capture_gates_and_classified_outcomes_keep_their_order"
   },
   "clock_wrong": {
     "condition": "The cloud refuses the lifetime of a signed worker-token mint and the clock check proves a disagreement.",
@@ -89,30 +174,40 @@
     "sent_at": "management early refusal Error detail.causes; failed restore.status result.causes and job.watch causes",
     "evidence": "engram-module/src/management/mod.rs: handle_management_request_with_policy; management::tests::refusal_causes::both_early_refusals_keep_captured_eligibility_after_close_and_rebind; backup_app/contract_samples.rs: job_replies"
   },
+  "key_change_needs_person": {
+    "condition": "An owed key change is overdue and needs someone to perform the removal again.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/enrollment/key_change.rs: OwedKeyChange::report; health/mod.rs: health_report_at"
+  },
+  "key_change_owed": {
+    "condition": "The backup still owes a key change that can finish without a person.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/enrollment/key_change.rs: OwedKeyChange::report; health/mod.rs: health_report_at"
+  },
   "keys_missing": {
     "condition": "Enrollment exists but its keys are absent from the vault.",
-    "sent_at": "restore.status or export.status, Error detail.causes",
-    "evidence": "engram-module/src/keystore.rs: vault_failure; backup_app/request_keys.rs: Scope::read"
+    "sent_at": "restore.status or export.status Error detail.causes; degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/keystore.rs: vault_failure; backup_app/request_keys.rs: Scope::read; health/mod.rs: health_report_at"
   },
   "keys_out_of_date": {
     "condition": "The observed cloud chain requires newer keys than this computer holds.",
-    "sent_at": "backup.publish, Error detail.causes",
-    "evidence": "engram-module/src/publication/recovery.rs; publication/mod.rs: backup_publish"
+    "sent_at": "backup.publish Error detail.causes; degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/publication/recovery.rs; publication/mod.rs: backup_publish; health/tests/report_causes.rs: degraded_health_wire_preserves_the_problem_and_deduplicates_causes"
   },
   "keys_unavailable": {
     "condition": "The enrollment keys cannot currently be read from the vault.",
-    "sent_at": "restore.status or export.status, Error detail.causes",
-    "evidence": "engram-module/src/keystore.rs: vault_failure; backup_app/request_keys.rs: Scope::read"
+    "sent_at": "restore.status or export.status Error detail.causes; degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/keystore.rs: vault_failure; backup_app/request_keys.rs: Scope::read; health/mod.rs: health_report_at"
   },
   "keystore_unreadable": {
     "condition": "The enrollment cannot be read from the keystore.",
-    "sent_at": "restore.status or export.status, Error detail.causes",
-    "evidence": "engram-module/src/state.rs: enrollment_load_failure; backup_app/request_keys.rs: Scope::read"
+    "sent_at": "restore.status or export.status Error detail.causes; degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/state.rs: enrollment_load_failure; backup_app/request_keys.rs: Scope::read; health/mod.rs: health_report_at"
   },
   "keystore_vault_conflict": {
     "condition": "The vault keys disagree with the enrollment.",
-    "sent_at": "restore.status or export.status, Error detail.causes",
-    "evidence": "engram-module/src/keystore.rs: vault_failure; backup_app/request_keys.rs: Scope::read"
+    "sent_at": "restore.status or export.status Error detail.causes; degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/keystore.rs: vault_failure; backup_app/request_keys.rs: Scope::read; health/mod.rs: health_report_at"
   },
   "local_read_error": {
     "condition": "A required staged object produces a local I/O error instead of a missing-object result.",
@@ -120,14 +215,14 @@
     "evidence": "engram-module/src/restore_runtime/source.rs: find_staged; engram-module/src/restore_runtime/mod.rs: object_read_refusal and restore_run_inner"
   },
   "network_metered": {
-    "condition": "A scheduled upload's gate actually stopped it on a metered network. Foreground operations are not stopped by metering under this gate.",
-    "sent_at": "Stopped upload result.causes or a waiting backup refusal detail.causes only when this stop is available to an eligible management reply; scheduler replies are not sent",
-    "evidence": "engram-module/src/state.rs: upload_must_step_aside; state::tests::a_metered_network_stops_only_an_upload_that_nobody_asked_for; management::tests::refusal_causes::backup::upload_egress_uses_the_proven_stop_or_generic_fallback"
+    "condition": "An actual metered-network stop reaches an eligible reply, or health knows metering is holding waiting uploads and has selected a mapped problem.",
+    "sent_at": "Stopped upload result.causes or waiting backup refusal detail.causes on eligible management replies; degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/state.rs: upload_must_step_aside; management::tests::refusal_causes::backup::upload_egress_uses_the_proven_stop_or_generic_fallback; health/tests/report_causes.rs: metered_hold_follows_the_branch_that_can_explain_it"
   },
   "not_enough_disk_space": {
     "condition": "The free bytes are below the capture estimate.",
-    "sent_at": "backup.run, Error detail.causes",
-    "evidence": "engram-module/src/capture/space.rs: check; management::tests::refusal_causes::backup::capture_space_values_come_from_the_live_estimate_not_the_saved_refusal"
+    "sent_at": "backup.run Error detail.causes; degraded control HealthAnswer causes without byte values",
+    "evidence": "engram-module/src/capture/space.rs: check; management::tests::refusal_causes::backup::capture_space_values_come_from_the_live_estimate_not_the_saved_refusal; health/mod.rs: health_report_at"
   },
   "not_enrolled": {
     "condition": "The request needs an enrollment and none is present.",
@@ -166,13 +261,23 @@
   },
   "publish_cloud_not_configured": {
     "condition": "Backup publishing has no configured cloud service.",
-    "sent_at": "backup.publish, Error detail.causes",
-    "evidence": "engram-module/src/publication/mod.rs: backup_publish; backup_app.rs: NO_CLOUD_CODE"
+    "sent_at": "backup.publish Error detail.causes; degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/publication/mod.rs: backup_publish; backup_app.rs: NO_CLOUD_CODE; health/mod.rs: health_report_at"
   },
   "publish_cloud_purged": {
     "condition": "Capture for publication finds that the cloud backup was purged.",
-    "sent_at": "backup.run, Error detail.causes",
-    "evidence": "engram-module/src/capture/run.rs: backup_run_management; enrollment/tests/account_gone.rs"
+    "sent_at": "backup.run Error detail.causes; degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/capture/run.rs: backup_run_management; enrollment/tests/account_gone.rs; health/mod.rs: health_report_at"
+  },
+  "publish_device_not_enrolled": {
+    "condition": "Health knows the device is no longer in the backup membership or a classified publish refusal reports its removal.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/enrollment/chain.rs: CloudFailure::sync; health/mod.rs: health_report_at"
+  },
+  "publish_stale": {
+    "condition": "The last full cloud publication is stale and health treats the staleness as actionable.",
+    "sent_at": "degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/health/tests/report_causes.rs: metered_hold_follows_the_branch_that_can_explain_it"
   },
   "publish_storage_ceiling_exceeded": {
     "condition": "The current publication was refused by a structured Worker reply that proves the storage ceiling, not just legacy text naming that ceiling.",
@@ -286,8 +391,8 @@
   },
   "restore_recovery_pending": {
     "condition": "An unfinished restore blocks management work before its operation can run, or a recorded job still needs journal recovery after a restart.",
-    "sent_at": "restore.run or project operations Error detail.causes; failed restore.status result.causes and job.watch causes",
-    "evidence": "engram-module/src/restore_runtime/recovery.rs: recovery_request_refusal; management/mod.rs: recovery gate; backup_app/jobs/recovery.rs: recover_scoped"
+    "sent_at": "restore.run or project operations Error detail.causes; failed restore.status result.causes and job.watch causes; degraded control HealthAnswer causes",
+    "evidence": "engram-module/src/restore_runtime/recovery.rs: recovery_request_refusal; management/mod.rs: recovery gate; backup_app/jobs/recovery.rs: recover_scoped; health/mod.rs: health_report_at"
   },
   "restore_target_unsafe": {
     "condition": "A private restore target does not meet the safety checks.",

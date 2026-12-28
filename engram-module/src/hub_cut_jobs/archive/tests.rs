@@ -1558,6 +1558,15 @@ async fn archives_wait_for_a_cleanup_that_is_retried_by_itself() {
     let (_, state) = test_support::ceremony_test_state_at(dir.0.clone());
     let state = Arc::new(state);
     clean_up_at_startup(&state, state.store.as_ref().unwrap(), &dir.0);
+    let health = state.current_health_report();
+    assert_eq!(
+        health.metrics["backupProblem"]["code"],
+        "backup_health_degraded"
+    );
+    assert_eq!(
+        json!(health.causes),
+        json!([{"code":"archive_cleanup_pending", "group":"wait"}])
+    );
     let writer = {
         let (state, path) = (Arc::clone(&state), dir.0.clone());
         tokio::spawn(async move { run(&state, &path).await })
