@@ -14,6 +14,9 @@ use engram_worker_harness::{self as runtime, V2Credential, WorkerClient, WorkerH
 use reqwest::blocking::Response;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "v3_publish/backup_source.rs"]
+mod backup_source;
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -171,6 +174,14 @@ impl Account {
         }
     }
     fn put(&self, claim: &PublishClaim, bytes: &[u8], header: &ClaimHeader) -> Response {
+        self.put_request(claim, bytes, header).send().unwrap()
+    }
+    fn put_request(
+        &self,
+        claim: &PublishClaim,
+        bytes: &[u8],
+        header: &ClaimHeader,
+    ) -> reqwest::blocking::RequestBuilder {
         self.http()
             .put(format!(
                 "{}/o/{}",
@@ -180,8 +191,6 @@ impl Account {
             .bearer_auth(self.client.worker_token().unwrap())
             .header(CLAIM_HEADER, header.encode())
             .body(bytes.to_vec())
-            .send()
-            .unwrap()
     }
     fn upload(&self, p: u8, seq: u64, objects: &[(PublishClaim, Vec<u8>)]) -> Vec<Upload> {
         let (batch_id, expires_at, receipts) =
