@@ -790,6 +790,12 @@ pub(crate) fn with_restore_origin_causes(result: &serde_json::Value) -> Option<s
     enriched
 }
 
+pub(crate) fn with_restore_result_causes(result: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut enriched = with_restore_origin_causes(result);
+    super::damaged::add_restored_causes(result, &mut enriched);
+    enriched
+}
+
 pub(crate) fn log_restore_origin(
     origin: RestoreOrigin,
     operation: &str,

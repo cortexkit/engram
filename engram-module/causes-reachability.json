@@ -192,7 +192,22 @@
   "restore_database_check_problem": {
     "condition": "A private-target restore refuses a database check finding, with the aggregate fallback when no per-database evidence is attached.",
     "sent_at": "restore.run, Error detail.causes",
-    "evidence": "engram-module/src/restore_runtime/private_target.rs; causes.rs: entry; backup_app/contract_samples.rs: restore-private-damaged-database"
+    "evidence": "engram-module/src/causes.rs: entry; management/tests/refusal_causes/restore_damage.rs: restore_damage_refusal_keeps_row_order_caps_the_aggregate_and_ignores_unsafe_owners"
+  },
+  "restore_database_damaged_as_is": {
+    "condition": "A database that was restored had a check that found damage; after restart, only committed journal entries count.",
+    "sent_at": "restore.run result.damaged[].causes; restore.status result.damaged[].causes and result.result.damaged[].causes; job.watch damaged[].causes and result.damaged[].causes",
+    "evidence": "engram-module/src/restore_runtime/damaged.rs: reply_cause; backup_app/contract_samples.rs: restore_run_sends_database_causes_for_findings_but_not_for_a_preview; backup_app/jobs/tests.rs: a_crash_after_the_restore_doesnt_lose_that_a_database_was_damaged"
+  },
+  "restore_database_unchecked": {
+    "condition": "A private-target restore refused a database whose check could not run.",
+    "sent_at": "restore.run Error detail.damaged[].causes and detail.causes",
+    "evidence": "engram-module/src/restore_runtime/private_target.rs: PrivateTarget::restore; backup_app/contract_samples.rs: restore_run_sends_database_causes_for_findings_but_not_for_a_preview"
+  },
+  "restore_database_unchecked_as_is": {
+    "condition": "A database was restored as backed up, but its check could not run; after restart, only committed journal entries count.",
+    "sent_at": "restore.run result.damaged[].causes; restore.status result.damaged[].causes and result.result.damaged[].causes; job.watch damaged[].causes and result.damaged[].causes",
+    "evidence": "engram-module/src/restore_runtime/damaged.rs: reply_cause; backup_app/contract_samples.rs: restore_run_sends_database_causes_for_findings_but_not_for_a_preview"
   },
   "restore_failed": {
     "condition": "A restore installation fails without a more specific classified error.",
@@ -278,6 +293,11 @@
     "condition": "A private restore target does not meet the safety checks.",
     "sent_at": "restore.run, Error detail.causes",
     "evidence": "engram-module/src/restore_runtime/private_target.rs; backup_app/contract_samples/vault_restore.rs: restore_target_unsafe"
+  },
+  "restored_database_damaged": {
+    "condition": "A private-target restore refused a database because its check found damage.",
+    "sent_at": "restore.run Error detail.damaged[].causes and detail.causes",
+    "evidence": "engram-module/src/restore_runtime/private_target.rs: PrivateTarget::restore; backup_app/contract_samples.rs: restore_run_sends_database_causes_for_findings_but_not_for_a_preview"
   },
   "target_in_use": {
     "condition": "The restore target is held open during installation.",

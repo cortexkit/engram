@@ -19,7 +19,11 @@ fn record(state: &EngramState, id: [u8; 16], kind: BackupJobKind, status: &Statu
         .unwrap();
 }
 
-async fn observe_status_and_watch(state: &Arc<EngramState>, id: [u8; 16], method: &str) -> Value {
+pub(super) async fn observe_status_and_watch(
+    state: &Arc<EngramState>,
+    id: [u8; 16],
+    method: &str,
+) -> Value {
     let (writer, mut reader) = mpsc::channel(4);
     let params = json!({"jobId":hex16(&id)});
     request(state, &writer, 1, method, params.clone()).await;
@@ -147,6 +151,24 @@ async fn successful_cancel_never_enriches_a_finished_result_or_its_replay() {
             .unwrap()
             .remove("causes"),
         Some(json!([{"code":"restore_origin_unknown","group":"other"}]))
+    );
+    assert_eq!(
+        observed["damaged"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("causes"),
+        Some(
+            json!([{"code":"restore_database_damaged_as_is","group":"other","values":{"module":{"id":"configs"}}}])
+        )
+    );
+    assert_eq!(
+        observed["result"]["damaged"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("causes"),
+        Some(
+            json!([{"code":"restore_database_damaged_as_is","group":"other","values":{"module":{"id":"configs"}}}])
+        )
     );
     assert_eq!(observed, status.json());
 

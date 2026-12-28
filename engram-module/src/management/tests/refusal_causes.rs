@@ -2,6 +2,7 @@ use crate::{management::*, test_support::*};
 use serde_json::Value;
 
 mod backup;
+mod restore_damage;
 mod tls;
 
 fn request(epoch: u32, body: Vec<u8>) -> Frame {

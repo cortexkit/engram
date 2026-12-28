@@ -41,6 +41,7 @@ pub(crate) struct OperationRefusal {
     pub(crate) stage: Stage,
     pub(crate) local_fault: Option<crate::https::LocalFault>,
     pub(crate) backup_observation: Option<BackupObservation>,
+    pub(crate) restore_damage: Vec<crate::restore_runtime::damaged::DamagedDatabase>,
 }
 
 impl OperationRefusal {
@@ -50,6 +51,7 @@ impl OperationRefusal {
             stage: Stage::Before,
             local_fault: None,
             backup_observation: None,
+            restore_damage: Vec::new(),
         }
     }
 
@@ -59,6 +61,7 @@ impl OperationRefusal {
             stage: Stage::Uncertain,
             local_fault: None,
             backup_observation: None,
+            restore_damage: Vec::new(),
         }
     }
 }

@@ -1040,6 +1040,7 @@ async fn handle_management_request_with_policy(
                 .classify(code)
                 .with_local_fault(refusal.local_fault)
                 .with_backup_observation(refusal.backup_observation)
+                .with_restore_damage(&refusal.restore_damage)
         });
         let waiting_backup = code == crate::publication::waiting::WAITING_BACKUP_CODE;
         if code == backup_app::credit::REFUSAL || waiting_backup || backup_app_read {
@@ -1058,7 +1059,7 @@ async fn handle_management_request_with_policy(
     }
     let reply = result.expect("the refusal has already been sent");
     let enriched = if restore_run && app.is_some() {
-        crate::restore_runtime::with_restore_origin_causes(&reply.value)
+        crate::restore_runtime::with_restore_result_causes(&reply.value)
     } else {
         app.zip(reply.upload_stop)
             .and_then(|(app, reason)| app.stopped_upload(&reply.value, reason))
@@ -1357,6 +1358,9 @@ fn dispatch_management_op_staged(
     if method == VERIFY_OP {
         return state.backup_verify_staged(params).map(OperationReply::from);
     }
+    if method == RESTORE_RUN_OP {
+        return state.restore_run_staged(params).map(OperationReply::from);
+    }
     let result = match method {
         archive::ops::LIST_OP => archive::ops::list(state),
         archive::ops::READ_OP => archive::ops::read(state, params),
@@ -1376,7 +1380,6 @@ fn dispatch_management_op_staged(
         project_files::SOURCES => project_files::sources(state, params),
         EXPORT_GENERATION_OP => state.export_generation(params),
         GENERATION_RETIREMENT_BACKFILL_OP => state.generation_retirement_backfill(params),
-        RESTORE_RUN_OP => state.restore_run(params),
         RETENTION_SET_OP => state.retention_set(params),
         RETAINED_ENTRIES_OP => entry_floors::list(state, params),
         ENROLL_OP => state.enroll(params),

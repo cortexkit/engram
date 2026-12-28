@@ -1,5 +1,5 @@
 use crate::management::started::Stage;
-use crate::restore_runtime::with_restore_origin_causes;
+use crate::restore_runtime::{damaged, with_restore_result_causes};
 use cortexkit_causes::Cause;
 use engram_module::causes::{entry, Observations, OuterCode};
 use serde_json::{json, Value};
@@ -12,7 +12,8 @@ pub(crate) fn with_status_causes(status: &Value) -> Option<Value> {
         reply["causes"] = json!([cause]);
         reply
     });
-    if let Some(result) = status.get("result").and_then(with_restore_origin_causes) {
+    damaged::add_restored_causes(status, &mut enriched);
+    if let Some(result) = status.get("result").and_then(with_restore_result_causes) {
         enriched.get_or_insert_with(|| status.clone())["result"] = result;
     }
     enriched

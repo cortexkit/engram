@@ -535,8 +535,8 @@ fn boot_recovers_restore_and_export_jobs_even_after_more_than_a_week() {
 }
 
 /// The daemon can stop between the check of a restored database and the reply.
-#[test]
-fn a_crash_after_the_restore_doesnt_lose_that_a_database_was_damaged() {
+#[tokio::test]
+async fn a_crash_after_the_restore_doesnt_lose_that_a_database_was_damaged() {
     use crate::restore_runtime::tests::damaged::{backed_up, Damaged};
     let _kdf_slot = crate::test_support::kdf();
     // A partial-move remainder (`..`) keeps its source database connection open
@@ -587,6 +587,7 @@ fn a_crash_after_the_restore_doesnt_lose_that_a_database_was_damaged() {
     assert!(stored(&state, [95; 16]).get("damaged").is_none());
     drop((job, state));
     let (_, state) = crate::test_support::ceremony_test_state_at(home.join("engram"));
+    let state = Arc::new(state);
     state.recover_pending_restore_runs().unwrap();
     recover_jobs(&state).unwrap();
     let recovered = stored(&state, [95; 16]);
@@ -601,6 +602,27 @@ fn a_crash_after_the_restore_doesnt_lose_that_a_database_was_damaged() {
     assert_eq!(finished["phase"], "done");
     assert_eq!(finished["damaged"], result["damaged"]);
     assert_eq!(finished["result"], result);
+
+    let expected_cause = json!([{
+        "code":"restore_database_damaged_as_is", "group":"other",
+        "values":{"module":{"id":"cingulate"}}
+    }]);
+    for (id, legacy, has_result) in [([95; 16], recovered, false), ([96; 16], finished, true)] {
+        let mut observed = reply_causes::observe_status_and_watch(&state, id, RESTORE_STATUS).await;
+        assert_eq!(observed["damaged"][0].get("causes"), Some(&expected_cause));
+        observed["damaged"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("causes");
+        if has_result {
+            let result_row = observed["result"]["damaged"][0].as_object_mut().unwrap();
+            assert_eq!(result_row.get("causes"), Some(&expected_cause));
+            result_row.remove("causes");
+        } else {
+            assert!(observed.get("result").is_none());
+        }
+        assert_eq!(observed, legacy);
+    }
     drop((job, state));
     std::fs::remove_dir_all(home).unwrap();
 }

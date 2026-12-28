@@ -308,11 +308,6 @@ impl Samples<'_> {
             ("quota-below-used", "quota_below_used", Some(Uncertain)),
             ("restore-busy", "busy", Some(Before)),
             (
-                "restore-private-damaged-database",
-                "restore_database_check_problem",
-                Some(Uncertain),
-            ),
-            (
                 "restore-start-deleted-point",
                 "restore_point_deleted",
                 Some(Before),
@@ -348,6 +343,33 @@ impl Samples<'_> {
                 "{sample}"
             );
         }
+        let detail = self
+            .replies
+            .get_mut("restore-private-damaged-database")
+            .unwrap()["reply"]["detail"]
+            .as_object_mut()
+            .unwrap();
+        assert_eq!(
+            detail.get("causes"),
+            Some(&json!([{
+                "code":"restored_database_damaged", "group":"other", "started":"unknown",
+                "values":{"module":{"id":"cingulate"}}
+            }]))
+        );
+        remove_database_cause(
+            &mut detail.get_mut("damaged").unwrap()[0],
+            "restored_database_damaged",
+        );
+        detail.remove("causes");
+        let status = &mut self
+            .replies
+            .get_mut("restore-status-damaged-database")
+            .unwrap()["reply"]["result"];
+        remove_database_cause(&mut status["damaged"][0], "restore_database_damaged_as_is");
+        remove_database_cause(
+            &mut status["result"]["damaged"][0],
+            "restore_database_damaged_as_is",
+        );
         let mut bytes =
             serde_json::to_vec_pretty(&json!({"contract":CONTRACT, "samples":self.replies}))
                 .unwrap();
@@ -365,6 +387,12 @@ impl Samples<'_> {
             assert_eq!(String::from_utf8(bytes).unwrap(), fixture);
         }
     }
+}
+
+fn remove_database_cause(row: &mut Value, code: &str) {
+    let expected = json!([{"code":code,"group":"other","values":{"module":{"id":"cingulate"}}}]);
+    assert_eq!(row.get("causes"), Some(&expected));
+    row.as_object_mut().unwrap().remove("causes");
 }
 
 async fn backup_replies(route: &mut Route, samples: &mut Samples<'_>, generation: u64) {
@@ -1882,6 +1910,62 @@ fn damaged_database_replies(runtime: &tokio::runtime::Runtime, samples: &mut Sam
     samples.replies.append(&mut own.replies);
     drop(route);
     fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn restore_run_sends_database_causes_for_findings_but_not_for_a_preview() {
+    let _kdf_slot = crate::test_support::kdf();
+    for (index, restored, refused) in [
+        (
+            "b",
+            "restore_database_damaged_as_is",
+            "restored_database_damaged",
+        ),
+        (
+            "a COLLATE only_there",
+            "restore_database_unchecked_as_is",
+            "restore_database_unchecked",
+        ),
+    ] {
+        let fixture = crate::restore_runtime::tests::damaged::backed_up(index);
+        let home = fixture.home.clone();
+        let private = home.join("private");
+        engram_core::private_fs::create_dir(&private).unwrap();
+        let mut request = fixture.request(&private);
+        request["privateTarget"] = json!(true);
+        let mut route = Route::new(fixture.into_state());
+
+        request["dryRun"] = json!(true);
+        let corr = route.request("restore.run", request.clone()).await;
+        let preview = route.next(corr, FrameType::Response).await;
+        assert!(preview["result"].get("damaged").is_none());
+
+        request.as_object_mut().unwrap().remove("dryRun");
+        let corr = route.request("restore.run", request.clone()).await;
+        let refusal = route.next(corr, FrameType::Error).await;
+        assert_eq!(refusal["code"], "restored_database_damaged");
+        let row_cause =
+            json!({"code":refused,"group":"other","values":{"module":{"id":"cingulate"}}});
+        assert_eq!(
+            refusal["detail"]["damaged"][0]["causes"],
+            json!([row_cause])
+        );
+        let mut aggregate = row_cause;
+        aggregate["started"] = json!("unknown");
+        assert_eq!(refusal["detail"]["causes"], json!([aggregate]));
+        assert!(fs::read_dir(&private).unwrap().next().is_none());
+
+        request["allowDamaged"] = json!(true);
+        let corr = route.request("restore.run", request).await;
+        let mut reply = route.next(corr, FrameType::Response).await;
+        assert!(reply["result"].get("causes").is_none());
+        remove_database_cause(&mut reply["result"]["damaged"][0], restored);
+        assert!(private
+            .join("cingulate_approvals/cingulate/approvals")
+            .is_file());
+        drop(route);
+        fs::remove_dir_all(home).unwrap();
+    }
 }
 
 fn activity_totals(state: &EngramState) {

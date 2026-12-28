@@ -1,5 +1,6 @@
 use super::started::{Operation, Stage};
 use crate::https::LocalFault;
+use crate::restore_runtime::damaged::{DamagedDatabase, REFUSED as RESTORE_DAMAGE};
 use crate::state::UploadStopReason;
 use crate::{session_offsets_watch::Binding, EngramState, ModuleError};
 use cortexkit_causes::{Cause, Causes, MAX_CAUSES};
@@ -111,6 +112,7 @@ impl AppContext {
             code: OuterCode::Classified(code),
             observed_fault: None,
             backup_observation: None,
+            restore_damage: &[],
             detail_origin: None,
         }
     }
@@ -131,11 +133,12 @@ pub(crate) struct RefusalContext<'a> {
     code: OuterCode<'a>,
     observed_fault: Option<LocalFault>,
     backup_observation: Option<BackupObservation>,
+    restore_damage: &'a [DamagedDatabase],
     /// The producer of the existing detail, when known independently of its JSON.
     pub(super) detail_origin: Option<&'a str>,
 }
 
-impl RefusalContext<'_> {
+impl<'a> RefusalContext<'a> {
     pub(crate) fn with_local_fault(mut self, fault: Option<LocalFault>) -> Self {
         self.observed_fault = fault;
         self
@@ -146,6 +149,11 @@ impl RefusalContext<'_> {
         observation: Option<BackupObservation>,
     ) -> Self {
         self.backup_observation = observation;
+        self
+    }
+
+    pub(crate) fn with_restore_damage(mut self, damage: &'a [DamagedDatabase]) -> Self {
+        self.restore_damage = damage;
         self
     }
 
@@ -164,6 +172,13 @@ impl RefusalContext<'_> {
                 Some(started) => cause.with_started(started.wire()),
                 None => cause,
             });
+        if matches!(self.code, OuterCode::Classified(RESTORE_DAMAGE))
+            && !self.restore_damage.is_empty()
+        {
+            if let Some(enriched) = self.enrich_restore_damage(error, tls.clone()) {
+                return Some(enriched);
+            }
+        }
         let code = match (self.observed_fault, self.code) {
             (Some(LocalFault::Clock), _) => Some(OuterCode::Classified("clock_wrong")),
             // The old outer code can also come from a token in legacy Worker text.
@@ -200,16 +215,49 @@ impl RefusalContext<'_> {
         );
         merge_refusal_causes(error, tls, own, related, self.detail_origin)
     }
+
+    fn enrich_restore_damage(&self, error: &Value, tls: Option<Cause>) -> Option<Value> {
+        let rows = error["detail"]["damaged"].as_array()?;
+        if rows.len() != self.restore_damage.len() || !rows.iter().all(Value::is_object) {
+            return None;
+        }
+        let row_causes = self
+            .restore_damage
+            .iter()
+            .map(|database| database.reply_cause(false))
+            .collect::<Option<Vec<_>>>()?;
+        let aggregate =
+            row_causes
+                .iter()
+                .take(MAX_CAUSES)
+                .cloned()
+                .map(|cause| match self.app.started {
+                    Some(started) => cause.with_started(started.wire()),
+                    None => cause,
+                });
+        // A database is a row, not a (module, code) identity. Identical
+        // entries still each represent a separate finding in the aggregate.
+        let mut enriched = merge_refusal_causes(error, tls, None, aggregate, self.detail_origin)?;
+        for (row, cause) in enriched["detail"]["damaged"]
+            .as_array_mut()?
+            .iter_mut()
+            .zip(row_causes)
+        {
+            row["causes"] = json!([cause]);
+        }
+        Some(enriched)
+    }
 }
 
 fn merge_refusal_causes(
     error: &Value,
     tls: Option<Cause>,
     own: Option<Cause>,
-    related: Option<Cause>,
+    related: impl IntoIterator<Item = Cause>,
     origin: Option<&str>,
 ) -> Option<Value> {
-    if tls.is_none() && own.is_none() && related.is_none() {
+    let mut related = related.into_iter().peekable();
+    if tls.is_none() && own.is_none() && related.peek().is_none() {
         return None;
     }
     let existing = match error.get("detail") {
