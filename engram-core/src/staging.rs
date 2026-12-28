@@ -16,6 +16,9 @@ use crate::dedup::DedupMap;
 use crate::envelope::{open, seal, Encoding, EnvelopeError, ObjectContext, ObjectType};
 use crate::private_fs::hex;
 
+#[path = "staging_backup_source.rs"]
+mod backup_source;
+pub use backup_source::BACKUP_SOURCE_FILE;
 #[cfg(test)]
 #[path = "staging_config_home_tests.rs"]
 mod config_home_tests;
@@ -2343,7 +2346,7 @@ impl Staging<'_> {
             .collect();
         object_ids.extend(additional_object_ids.iter().copied());
         for object_id in object_ids {
-            crate::durability::flush_writer(&open_staged_object_for_sync(
+            crate::durability::flush_writer(&open_staged_file_for_sync(
                 &self.dir.join(hex(&object_id)),
             )?)?;
         }
@@ -2539,7 +2542,13 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         additional_object_ids: &[[u8; 16]],
     ) -> Result<u64, StageError> {
-        self.write_journal_with_handoff(journal, mint_object_id, additional_object_ids, || Ok(()))
+        self.write_journal_with_handoff(
+            journal,
+            mint_object_id,
+            additional_object_ids,
+            false,
+            || Ok(()),
+        )
     }
 
     fn write_journal_with_handoff(
@@ -2547,9 +2556,13 @@ impl Staging<'_> {
         journal: &Journal,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         additional_object_ids: &[[u8; 16]],
+        backup_source_expected: bool,
         before_publish: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<u64, StageError> {
         self.sync_staged_objects(journal, additional_object_ids)?;
+        if backup_source_expected {
+            backup_source::sync(&self.dir)?;
+        }
         let body = journal_codec::encode(journal)?;
         let object_id = mint_object_id();
         let wire = seal(
@@ -2852,7 +2865,7 @@ mod resume_tests {
     }
 }
 
-fn open_staged_object_for_sync(path: &Path) -> std::io::Result<fs::File> {
+fn open_staged_file_for_sync(path: &Path) -> std::io::Result<fs::File> {
     // FlushFileBuffers requires a writable handle on Windows, even when the
     // caller only needs to make bytes written by a previous handle durable.
     fs::OpenOptions::new().write(true).open(path)
@@ -5565,9 +5578,9 @@ mod regression_walk {
         };
         // Process loss after syncing the new bytes but before publishing their id.
         assert!(st
-            .write_journal_with_handoff(&new, &mut || [2; 16], &[], || Err(std::io::Error::other(
-                "crash before publication"
-            )))
+            .write_journal_with_handoff(&new, &mut || [2; 16], &[], false, || Err(
+                std::io::Error::other("crash before publication")
+            ))
             .is_err());
         assert_eq!(st.resume().unwrap(), old);
         fs::remove_dir_all(root).unwrap();
@@ -5660,7 +5673,7 @@ mod regression_walk {
         let root = tempdir("sync-access");
         let path = root.join("object");
         fs::write(&path, b"sealed").unwrap();
-        let file = open_staged_object_for_sync(&path).unwrap();
+        let file = open_staged_file_for_sync(&path).unwrap();
         // Keeping the same length tests write access on Unix too, without
         // changing the sealed bytes or depending on Windows to run this test.
         file.set_len(6).unwrap();
