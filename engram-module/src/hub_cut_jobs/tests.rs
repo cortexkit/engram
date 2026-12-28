@@ -961,6 +961,7 @@ mod real_nats;
 pub(super) mod refused_sign_in;
 mod releases;
 mod removed_computer;
+mod source_reads;
 
 pub(super) struct FoldedSource {
     pub worker: engram_worker_harness::WorkerHarness,

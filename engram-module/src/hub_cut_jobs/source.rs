@@ -42,6 +42,13 @@ struct Cloud {
 #[derive(Default)]
 pub(super) struct Reader(Option<Cloud>);
 
+#[cfg(test)]
+thread_local! {
+    // A slab download alone cannot show which records the reader requested.
+    pub(super) static FRAME_FETCHES: std::cell::RefCell<Option<Vec<Vec<u64>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl Reader {
     pub(super) fn frame(
         &mut self,
@@ -53,6 +60,12 @@ impl Reader {
         take: Range<u64>,
     ) -> Result<Vec<u8>, Error> {
         let frame = store.read_hub_source_frame(session, stream, indexed, take, |missing| {
+            #[cfg(test)]
+            FRAME_FETCHES.with_borrow_mut(|calls| {
+                if let Some(calls) = calls {
+                    calls.push(missing.to_vec());
+                }
+            });
             self.fetch(state.ok_or(Error::Gone)?, session, stream, missing)
         });
         // The cloud backup can end after the seal, and with it the only copy of
