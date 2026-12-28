@@ -157,6 +157,15 @@ fn vault_restore_contract_samples_match_production_replies() {
 
     let mut fixture = json!({"contract":CONTRACT, "samples":samples});
     normalize(&mut fixture, targets.to_str().unwrap(), &source_device);
+    let frozen = fs::read_to_string(super::sample_dir(CONTRACT).join("restore-run.json")).unwrap();
+    let legacy: Value = serde_json::from_str(&frozen).unwrap();
+    for code in ["restore_recovery_pending", "restore_target_unsafe"] {
+        crate::management::app_causes::undo_refusal_cause(
+            &mut fixture["samples"][code]["reply"],
+            &legacy["samples"][code]["reply"],
+            code,
+        );
+    }
     let bytes = serde_json::to_string_pretty(&fixture).unwrap() + "\n";
     if let Some(output) = std::env::var_os(OUTPUT) {
         assert!(
@@ -165,10 +174,7 @@ fn vault_restore_contract_samples_match_production_replies() {
         );
         fs::write(output, bytes).unwrap();
     } else {
-        assert_eq!(
-            bytes,
-            fs::read_to_string(super::sample_dir(CONTRACT).join("restore-run.json")).unwrap()
-        );
+        assert_eq!(bytes, frozen);
     }
 }
 

@@ -27,6 +27,7 @@ pub(crate) async fn start(
                 "invalid_request",
                 "project_files.watch requires a subscription frame",
             ),
+            None,
         )
         .await;
     }
@@ -42,6 +43,7 @@ pub(crate) async fn start(
                         "invalid_request",
                         "afterSeq must be a nonnegative sequence number",
                     ),
+                    None,
                 )
                 .await
             }
@@ -57,6 +59,7 @@ pub(crate) async fn start(
             writer,
             &header,
             Refusal::new("invalid_request", "correlation already has a watch"),
+            None,
         )
         .await;
     }
@@ -71,7 +74,7 @@ pub(crate) async fn start(
         };
         let result = match result {
             Ok(()) => emit(&writer, &header, FrameType::StreamEnd, json!({})).await,
-            Err(error) => jobs::refuse(&writer, &header, error).await,
+            Err(error) => jobs::refuse(&writer, &header, error, None).await,
         };
         state.offsets_watches.finish(key, &cancel);
         if let Err(error) = result {

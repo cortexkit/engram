@@ -144,8 +144,60 @@ impl Samples {
             self.0.keys().collect::<Vec<_>>(),
             checked_in.keys().collect::<Vec<_>>()
         );
-        for (name, reply) in self.0 {
-            assert_eq!(reply, checked_in[&name], "contract sample {name}");
+        for (name, mut reply) in self.0 {
+            let legacy = &checked_in[&name];
+            // These archive methods are management calls from the app or the
+            // unrestricted operator, unlike the participant's session methods.
+            let cause = match name.as_str() {
+                "ticket-wrong-password.json"
+                | "read-damaged.json"
+                | "import-commit-damaged.json" => Some(("archive_unreadable", "other")),
+                "ticket-untrusted-app.json"
+                | "list-untrusted-app.json"
+                | "delete-untrusted-app.json" => Some(("operator_carrier_required", "permission")),
+                "ticket-not-found.json" | "read-not-found.json" | "delete-not-found.json" => {
+                    Some(("archive_not_found", "not_found"))
+                }
+                "ticket-archive-with-backup.json" | "ticket-account-without-backup.json" => {
+                    Some(("archive_protection_unavailable", "other"))
+                }
+                "ticket-account-with-backup.json"
+                | "read-too-large.json"
+                | "read-past-eof.json"
+                | "import-commit-incomplete.json"
+                | "import-commit-digest.json"
+                | "import-append-too-large.json"
+                | "import-append-past-size.json"
+                | "import-append-gap.json"
+                | "import-append-conflict.json"
+                | "import-append-committed.json" => Some(("invalid_request", "input")),
+                "delete-in-use.json" => Some(("archive_in_use", "wait")),
+                "delete-confirm-presence-unavailable.json" => {
+                    Some(("operator_presence_unavailable", "permission"))
+                }
+                "delete-confirm-declined.json" => Some(("operator_declined", "permission")),
+                _ => None,
+            };
+            if let Some((code, group)) = cause {
+                let body = &mut reply["reply"];
+                assert_eq!(
+                    body["detail"]["causes"],
+                    json!([{"code":code,"group":group}]),
+                    "{name}"
+                );
+                let detail = body["detail"].as_object_mut().unwrap();
+                detail.remove("causes");
+                if detail.is_empty() {
+                    match legacy["reply"].get("detail") {
+                        None => {
+                            body.as_object_mut().unwrap().remove("detail");
+                        }
+                        Some(Value::Null) => body["detail"] = Value::Null,
+                        _ => (),
+                    }
+                }
+            }
+            assert_eq!(reply, *legacy, "contract sample {name}");
         }
     }
 }

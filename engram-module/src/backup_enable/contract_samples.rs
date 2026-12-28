@@ -352,14 +352,36 @@ async fn backup_enable_samples_match_management_frames() {
 
 /// Compare the replies with the recorded ones, or record them.
 pub(super) fn record(file: &str, replies: &BTreeMap<&str, Value>) {
+    let dest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("contract-samples/engram-backup-enable-v1")
+        .join(file);
+    let expected = std::fs::read_to_string(&dest).unwrap();
+    let legacy: Value = serde_json::from_str(&expected).unwrap();
+    let mut replies = replies.clone();
+    let enriched: &[(&str, &str)] = match file {
+        "replies.json" => &[
+            ("cancel_invalid_request", "invalid_request"),
+            ("cancel_untrusted", "operator_carrier_required"),
+            ("enable_busy", "busy"),
+            ("enable_invalid_limit", "invalid_request"),
+            ("enable_reused_key_different_limit", "invalid_request"),
+            ("enable_untrusted", "operator_carrier_required"),
+        ],
+        "way-back.json" => &[("enable_replacing", "busy")],
+        _ => &[],
+    };
+    for &(sample, code) in enriched {
+        crate::management::app_causes::undo_refusal_cause(
+            &mut replies.get_mut(sample).unwrap()["reply"],
+            &legacy["replies"][sample]["reply"],
+            code,
+        );
+    }
     let output = serde_json::to_string_pretty(
         &json!({"contract":"engram-backup-enable-v1","replies":replies}),
     )
     .unwrap()
         + "\n";
-    let dest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("contract-samples/engram-backup-enable-v1")
-        .join(file);
     if std::env::var_os("UPDATE_ENGRAM_BACKUP_ENABLE_SAMPLES").is_some() {
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::write(&dest, output.as_bytes()).unwrap();

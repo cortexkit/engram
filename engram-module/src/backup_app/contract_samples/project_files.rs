@@ -100,7 +100,22 @@ impl Samples<'_> {
         }
     }
 
-    fn check(self) {
+    fn check(mut self) {
+        let fixture = fs::read_to_string(sample_dir(CONTRACT).join("replies.json")).unwrap();
+        let legacy: Value = serde_json::from_str(&fixture).unwrap();
+        for (sample, code) in [
+            ("bring-busy", "busy"),
+            ("bring-no-operator-key", "operator_presence_unavailable"),
+            ("bring-operator-declined", "operator_declined"),
+            ("project-run-busy", "busy"),
+            ("project-run-not-enrolled", "not_enrolled"),
+        ] {
+            crate::management::app_causes::undo_refusal_cause(
+                &mut self.replies.get_mut(sample).unwrap()["reply"],
+                &legacy["samples"][sample]["reply"],
+                code,
+            );
+        }
         let mut bytes =
             serde_json::to_vec_pretty(&json!({"contract":CONTRACT,"samples":self.replies}))
                 .unwrap();
@@ -111,12 +126,11 @@ impl Samples<'_> {
             fs::write(path, bytes).unwrap();
         } else {
             let dir = sample_dir(CONTRACT);
-            let expected = fs::read_to_string(dir.join("replies.json")).unwrap();
             assert_eq!(
                 fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
-                format!("{:x}  replies.json\n", Sha256::digest(expected.as_bytes()))
+                format!("{:x}  replies.json\n", Sha256::digest(fixture.as_bytes()))
             );
-            assert_eq!(String::from_utf8(bytes).unwrap(), expected);
+            assert_eq!(String::from_utf8(bytes).unwrap(), fixture);
         }
     }
 }

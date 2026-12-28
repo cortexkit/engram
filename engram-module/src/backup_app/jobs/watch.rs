@@ -1,4 +1,5 @@
 use super::{blocking, job_id, unknown_job, Refusal, Scope};
+use crate::management::app_causes::AppContext;
 use crate::{send_route_error_body, session_offsets_watch::emit, EngramState, ModuleError};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -11,6 +12,7 @@ pub(crate) async fn refuse(
     writer: &mpsc::Sender<Frame>,
     header: &EnvelopeHeader,
     refusal: Refusal,
+    app: Option<AppContext>,
 ) -> Result<(), ModuleError> {
     let message = refusal.detail["message"].as_str().unwrap_or(&refusal.code);
     let mut error =
@@ -23,6 +25,7 @@ pub(crate) async fn refuse(
         header.epoch,
         header.corr,
         error,
+        app.map(|app| app.classify(&refusal.code)),
     )
     .await
 }
@@ -32,6 +35,7 @@ pub(crate) async fn start(
     writer: &mpsc::Sender<Frame>,
     state: &Arc<EngramState>,
     params: Value,
+    app: Option<AppContext>,
 ) -> Result<(), ModuleError> {
     let Frame { header, body } = frame;
     drop(body);
@@ -40,12 +44,13 @@ pub(crate) async fn start(
             writer,
             &header,
             Refusal::new("invalid_request", "job.watch requires a subscription frame"),
+            app,
         )
         .await;
     }
     let id = match job_id(&params) {
         Ok(id) => id,
-        Err(error) => return refuse(writer, &header, error).await,
+        Err(error) => return refuse(writer, &header, error, app).await,
     };
     let key = (header.channel, header.epoch, header.corr);
     let cancel = Arc::new(CancellationToken::new());
@@ -59,6 +64,7 @@ pub(crate) async fn start(
             writer,
             &header,
             Refusal::new("invalid_request", "correlation already has a watch"),
+            app,
         )
         .await;
     }
@@ -73,7 +79,7 @@ pub(crate) async fn start(
         };
         let result = match result {
             Ok(()) => emit(&writer, &header, FrameType::StreamEnd, json!({})).await,
-            Err(error) => refuse(&writer, &header, error).await,
+            Err(error) => refuse(&writer, &header, error, app).await,
         };
         state.backup_jobs.watches.finish(key, &cancel);
         if let Err(error) = result {

@@ -1,5 +1,8 @@
+pub(crate) mod app_causes;
+
 use crate::capture::project;
 use crate::*;
+use app_causes::AppContext;
 use subc_protocol::peer::RouteBindPeer;
 use subc_protocol::scope::{FederatedPeerClass, ScopeKind, ScopeStamp};
 
@@ -149,14 +152,42 @@ fn local_project_method(method: &str) -> bool {
     matches!(method, project_files::SOURCES | project_files::WATCH)
 }
 
-fn request_matches(frame: &Frame, allowed: impl FnOnce(&str) -> bool) -> bool {
+fn request_method(frame: &Frame) -> Option<std::borrow::Cow<'_, str>> {
     #[derive(Deserialize)]
     struct MethodOnly<'a> {
         #[serde(borrow)]
         method: std::borrow::Cow<'a, str>,
     }
     serde_json::from_slice::<MethodOnly<'_>>(&frame.body)
-        .is_ok_and(|request| allowed(&request.method))
+        .ok()
+        .map(|request| request.method)
+}
+
+fn request_matches(frame: &Frame, allowed: impl FnOnce(&str) -> bool) -> bool {
+    request_method(frame).is_some_and(|method| allowed(&method))
+}
+
+pub(crate) async fn refuse_restricted_caller(
+    writer: &mpsc::Sender<Frame>,
+    frame: &Frame,
+    management_binding: Option<&session_offsets_watch::Binding>,
+) -> Result<(), ModuleError> {
+    // Paired apps can receive a cause explaining why the admission gate
+    // refused a method, without letting that method run.
+    let app = management_binding
+        .filter(|binding| binding.paired_desktop && binding.epoch == frame.header.epoch)
+        .and_then(|binding| {
+            let method = request_method(frame);
+            AppContext::for_request(&frame.header, method.as_deref(), Some(binding))
+        });
+    app_causes::refuse(
+        writer,
+        &frame.header,
+        app,
+        "caller_forbidden",
+        "management operation requires an operator connection",
+    )
+    .await
 }
 
 pub(crate) fn paired_project_request(
@@ -228,6 +259,7 @@ pub(crate) async fn handle_control_request(
             ..
         } => {
             state.offsets_watches.close_route(route_channel, None);
+            state.backup_jobs.watches.close_route(route_channel, None);
             state
                 .management_routes
                 .lock()
@@ -507,10 +539,27 @@ pub(crate) async fn handle_management_request(
 }
 
 pub(crate) async fn handle_management_request_from(
+    frame: Frame,
+    writer: &mpsc::Sender<Frame>,
+    state: &Arc<EngramState>,
+    admitted_binding: Option<session_offsets_watch::Binding>,
+) -> Result<(), ModuleError> {
+    handle_management_request_with_policy(
+        frame,
+        writer,
+        state,
+        admitted_binding,
+        cloud_address::REQUEST_OVERRIDE_ALLOWED,
+    )
+    .await
+}
+
+async fn handle_management_request_with_policy(
     mut frame: Frame,
     writer: &mpsc::Sender<Frame>,
     state: &Arc<EngramState>,
     admitted_binding: Option<session_offsets_watch::Binding>,
+    allow_development_members: bool,
 ) -> Result<(), ModuleError> {
     let channel = frame.header.channel;
     let corr = frame.header.corr;
@@ -522,12 +571,16 @@ pub(crate) async fn handle_management_request_from(
     let (mut request, mut secrets) = match decode_request(&mut frame.body) {
         Ok(decoded) => decoded,
         Err(e) => {
-            return send_route_error(
+            let app = AppContext::before_caller_check(
+                &frame.header,
+                None,
+                admitted_binding.as_ref(),
+                state,
+            );
+            return app_causes::refuse(
                 writer,
-                ver,
-                channel,
-                epoch,
-                corr,
+                &frame.header,
+                app,
                 "invalid_request",
                 &format!("management request body not decodable: {e}"),
             )
@@ -535,10 +588,23 @@ pub(crate) async fn handle_management_request_from(
         }
     };
 
-    if let Some(error) =
-        development_member_refusal(&request.params, cloud_address::REQUEST_OVERRIDE_ALLOWED)
-    {
-        return send_route_error_body(writer, ver, channel, epoch, corr, error).await;
+    if let Some(error) = development_member_refusal(&request.params, allow_development_members) {
+        let app = AppContext::before_caller_check(
+            &frame.header,
+            Some(&request.method),
+            admitted_binding.as_ref(),
+            state,
+        );
+        return send_route_error_body(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            error,
+            app.map(|app| app.classify("invalid_request")),
+        )
+        .await;
     }
 
     // A request keeps the caller that it came from if a route close removes the
@@ -554,6 +620,7 @@ pub(crate) async fn handle_management_request_from(
             found
         }
     };
+    let app = AppContext::for_request(&frame.header, Some(&request.method), binding.as_ref());
     let archive_ticket = request.method == archive::tickets::TICKET_OP;
     if request.method == session_door::OFFSETS_WATCH {
         return session_offsets_watch::start(frame, writer, state, request.params).await;
@@ -584,7 +651,7 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => crate::backup_app::jobs::refuse(writer, &frame.header, error).await,
+            Err(error) => crate::backup_app::jobs::refuse(writer, &frame.header, error, None).await,
         };
     }
     let (forbidden, trusted_desktop, project_desktop, paired, peer, local_module) = {
@@ -625,12 +692,10 @@ pub(crate) async fn handle_management_request_from(
         crate::backup_enable::ENABLE | crate::backup_enable::CANCEL | crate::backup_enable::JOIN
     );
     let caller_forbidden = || {
-        send_route_error(
+        app_causes::refuse(
             writer,
-            ver,
-            channel,
-            epoch,
-            corr,
+            &frame.header,
+            app,
             "caller_forbidden",
             "management operation requires an operator connection",
         )
@@ -641,12 +706,10 @@ pub(crate) async fn handle_management_request_from(
         return caller_forbidden().await;
     }
     if (protected && !project_desktop && !local_module) || (setup_op && !project_desktop) {
-        return send_route_error(
+        return app_causes::refuse(
             writer,
-            ver,
-            channel,
-            epoch,
-            corr,
+            &frame.header,
+            app,
             "operator_carrier_required",
             "This operation requires a trusted local or paired desktop app.",
         )
@@ -658,24 +721,20 @@ pub(crate) async fn handle_management_request_from(
         && request.method.starts_with("archive.")
         && MANAGEMENT_OPS.contains(&request.method.as_str())
     {
-        return send_route_error(
+        return app_causes::refuse(
             writer,
-            ver,
-            channel,
-            epoch,
-            corr,
+            &frame.header,
+            app,
             "operator_carrier_required",
             "This app build is not trusted on this computer; trust it with `ck app trust`.",
         )
         .await;
     }
     if paired && !project_run && project_files::has_cloud_overrides(&request.params) {
-        return send_route_error(
+        return app_causes::refuse(
             writer,
-            ver,
-            channel,
-            epoch,
-            corr,
+            &frame.header,
+            app,
             "invalid_request",
             "a paired desktop must use this computer's backup settings",
         )
@@ -689,12 +748,10 @@ pub(crate) async fn handle_management_request_from(
         return caller_forbidden().await;
     }
     if method == ENROLL_OP && !crate::enrollment::CALLER_ENROLLMENT_ALLOWED {
-        return send_route_error(
+        return app_causes::refuse(
             writer,
-            ver,
-            channel,
-            epoch,
-            corr,
+            &frame.header,
+            app,
             "backup_enable_required",
             "Use engram.backup_enable to enroll this computer.",
         )
@@ -731,12 +788,12 @@ pub(crate) async fn handle_management_request_from(
                 } else {
                     code
                 };
-                return jobs::refuse(writer, &frame.header, (code, reason).into()).await;
+                return jobs::refuse(writer, &frame.header, (code, reason).into(), app).await;
             }
             if backup_app_read || job || pause || method == backup_app::watch::WATCH {
-                return jobs::refuse(writer, &frame.header, (code, reason).into()).await;
+                return jobs::refuse(writer, &frame.header, (code, reason).into(), app).await;
             }
-            return send_route_error(writer, ver, channel, epoch, corr, &code, &reason).await;
+            return app_causes::refuse(writer, &frame.header, app, &code, &reason).await;
         }
     }
 
@@ -744,7 +801,7 @@ pub(crate) async fn handle_management_request_from(
         let _in_flight = InFlightOp::track(state, corr, &request.method);
         return match project::handle(state, request.params).await {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame.header, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error, app).await,
         };
     }
     if setup_op {
@@ -769,7 +826,7 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame.header, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error, app).await,
         };
     }
     if method == BACKUP_OVERVIEW_OP {
@@ -777,7 +834,7 @@ pub(crate) async fn handle_management_request_from(
         crate::enrollment::membership::look(state);
     }
     if request.method == backup_app::watch::WATCH {
-        return backup_app::watch::start(frame, writer, state).await;
+        return backup_app::watch::start(frame, writer, state, app).await;
     }
     if project_watch {
         if !local_module {
@@ -792,7 +849,7 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame.header, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error, app).await,
         };
     }
     if request.method == delete_restore_points::OPERATION {
@@ -801,7 +858,7 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame.header, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error, app).await,
         };
     }
     if pause {
@@ -811,17 +868,17 @@ pub(crate) async fn handle_management_request_from(
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame.header, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error, app).await,
         };
     }
     if request.method == jobs::WATCH {
-        return jobs::watch(frame, writer, state, request.params).await;
+        return jobs::watch(frame, writer, state, request.params, app).await;
     }
     if job {
         let _in_flight = InFlightOp::track(state, corr, &request.method);
         return match jobs::handle(state, writer, &frame, &request.method, request.params).await {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(error) => jobs::refuse(writer, &frame.header, error).await,
+            Err(error) => jobs::refuse(writer, &frame.header, error, app).await,
         };
     }
     if request.method == RECOVERY_MOVE_OP {
@@ -850,11 +907,11 @@ pub(crate) async fn handle_management_request_from(
         );
         return match result {
             Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
-            Err(crate::enrollment::recovery_move::MoveRefusal::Operation(error)) => {
-                send_route_result(writer, ver, channel, epoch, corr, Err(error)).await
+            Err(crate::enrollment::recovery_move::MoveRefusal::Operation((code, message))) => {
+                app_causes::refuse(writer, &frame.header, app, &code, &message).await
             }
             Err(crate::enrollment::recovery_move::MoveRefusal::Confirmation(refusal)) => {
-                refusal.send(writer, &frame).await
+                refusal.send(writer, &frame, app).await
             }
         };
     }
@@ -901,7 +958,7 @@ pub(crate) async fn handle_management_request_from(
                 match permission {
                     Err(refusal) => {
                         log_operation(operation, started, Some(refusal.code));
-                        return refusal.send(writer, &frame).await;
+                        return refusal.send(writer, &frame, app).await;
                     }
                     Ok(()) => {
                         run_management_op(
@@ -950,8 +1007,18 @@ pub(crate) async fn handle_management_request_from(
             } else {
                 json!({})
             };
-            return send_route_error_body(writer, ver, channel, epoch, corr, error).await;
+            return send_route_error_body(
+                writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                error,
+                app.map(|app| app.classify(code)),
+            )
+            .await;
         }
+        return app_causes::refuse(writer, &frame.header, app, code, message).await;
     }
     send_route_result(writer, ver, channel, epoch, corr, result).await
 }

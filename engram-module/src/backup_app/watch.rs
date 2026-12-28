@@ -1,4 +1,5 @@
 use super::{jobs, progress::Transition, request_keys::Refusal, EngramState};
+use crate::management::app_causes::AppContext;
 use crate::{session_offsets_watch::emit, ModuleError};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -12,6 +13,7 @@ pub(crate) async fn start(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
     state: &Arc<EngramState>,
+    app: Option<AppContext>,
 ) -> Result<(), ModuleError> {
     let Frame { header, body } = frame;
     drop(body);
@@ -23,6 +25,7 @@ pub(crate) async fn start(
                 "invalid_request",
                 "backup.overview_watch requires a subscription frame",
             ),
+            app,
         )
         .await;
     }
@@ -37,6 +40,7 @@ pub(crate) async fn start(
             writer,
             &header,
             Refusal::new("invalid_request", "correlation already has a watch"),
+            app,
         )
         .await;
     }
@@ -51,7 +55,7 @@ pub(crate) async fn start(
         };
         let result = match result {
             Ok(()) => emit(&writer, &header, FrameType::StreamEnd, json!({})).await,
-            Err(error) => jobs::refuse(&writer, &header, error).await,
+            Err(error) => jobs::refuse(&writer, &header, error, app).await,
         };
         state.backup_jobs.watches.finish(key, &cancel);
         if let Err(error) = result {
