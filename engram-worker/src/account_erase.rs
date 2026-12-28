@@ -76,6 +76,38 @@ impl EngramAccountDo {
         let storage = crate::do_rows::storage(&self.state);
         if let Some(record) = record(&rows).map_err(failed)? {
             if record.finished == 0 {
+                // Observe the saved checkpoint before the retry replaces its alarm.
+                // Never log the account, object names or listing cursor.
+                let checkpoint = storage.get::<Followup>("purge_followup").await;
+                let (phase, deadline) = match checkpoint {
+                    Ok(Some(step)) => {
+                        let phase = if step.ready {
+                            if step.wrappers_only {
+                                "wrappers"
+                            } else {
+                                "late_uploads"
+                            }
+                        } else if step.erase_objects {
+                            "objects"
+                        } else if step.wipe.is_some() {
+                            "rows"
+                        } else {
+                            "usage"
+                        };
+                        (phase, Some(step.deadline))
+                    }
+                    Ok(None) => ("missing", None),
+                    Err(_) => ("unreadable", None),
+                };
+                crate::do_rows::log_line(
+                    &serde_json::json!({
+                        "engram_erase_wait": 1,
+                        "phase": phase,
+                        "deadline_ms": deadline,
+                        "alarm_ms": storage.get_alarm().await.ok().flatten(),
+                    })
+                    .to_string(),
+                );
                 // Retry a failed or lost alarm without resetting purge progress.
                 storage.set_alarm(1i64).await?;
             }
