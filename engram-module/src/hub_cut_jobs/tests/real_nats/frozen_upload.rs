@@ -184,10 +184,6 @@ async fn frozen_upload_round_trips_after_restart_and_re_exports() {
     assert_eq!(object_messages(&stream, &interrupted).await, [0, 0]);
 
     let lookup = json!({"cutId":crate::hex16(&ID)});
-    assert_eq!(
-        command(&source, AUTHOR, "cut.handoff", &lookup)["state"],
-        "released"
-    );
     let (receiver_dir, receiver_descriptor, receiver) = setup();
     let received = receiver.store.as_ref().unwrap();
     assert_eq!(received.session_wal_held_range(SESSION).unwrap(), None);
@@ -208,6 +204,10 @@ async fn frozen_upload_round_trips_after_restart_and_re_exports() {
         assert_eq!(page["bytes"], crate::hex_bytes(&all[floor..]));
     }
     command(&receiver, RECEIVER, "cut.accept", &lookup);
+    assert_eq!(
+        command(&source, AUTHOR, "cut.handoff", &lookup)["state"],
+        "released"
+    );
     assert_eq!(
         command(&receiver, RECEIVER, "cut.release", &lookup)["outcome"],
         "published"
