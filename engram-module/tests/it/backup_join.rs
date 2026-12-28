@@ -3,6 +3,7 @@
 //! app is calling Engram.
 
 mod account_gone;
+mod capture_source;
 mod family;
 mod provider;
 // Uses the stand-in for Agents and Projects, which needs Unix.

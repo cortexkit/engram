@@ -24,7 +24,7 @@ pub(super) fn unavailable() -> Refusal {
 #[derive(Deserialize)]
 pub(crate) struct ComputerList {
     #[serde(rename = "self")]
-    pub(super) here: ListedComputer,
+    pub(crate) here: ListedComputer,
     pub(crate) computers: Vec<ListedComputer>,
 }
 

@@ -465,7 +465,10 @@ where
         .and_then(|keystore| initialize_catalog(&keystore.data_dir()));
     let mut keystore = keystore;
     if let Some(keystore) = keystore.as_mut() {
-        keystore.machine = ack.machine_id.as_deref().and_then(|id| id.parse().ok());
+        keystore.machine = ack
+            .machine_id
+            .as_deref()
+            .and_then(|id| subc_protocol::machine_id::MachineId::parse(id).ok());
         repair_private_data(store.as_ref(), keystore);
     }
     let state = Arc::new(EngramState {
