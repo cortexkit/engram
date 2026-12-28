@@ -104,6 +104,11 @@ fn merge_refusal_causes(error: &Value, own: Cause, origin: Option<&str>) -> Opti
         }
         let checked = Causes::deserialize(existing).ok()?;
         checked.check().ok()?;
+        // Pair each checked identity with its original entry only if decoding
+        // kept every element. A skipped element would shift the pairing.
+        if checked.len() != wire.len() {
+            return None;
+        }
         for (mut cause, wire) in checked.into_iter().zip(wire) {
             // The shared deserializer ignores optional members of the wrong type.
             // They are malformed here, not missing fields we can fill in.

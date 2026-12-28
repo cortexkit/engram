@@ -591,6 +591,16 @@ async fn refusal_shaping_preserves_the_original_detail_and_unmapped_errors() {
             json!({"causes":[{"module":"peer", "code":"other", "group":"input"},
             {"module":"peer", "code":"Not Valid", "group":"input"}]}),
         ),
+        Some(json!({"causes":[
+            {"module":"peer", "code":"first", "group":"input"},
+            4,
+            {"module":"engram", "code":"invalid_request", "group":"input"},
+        ]})),
+        Some(json!({"causes":[
+            {"module":"peer", "code":"first", "group":"input"},
+            {"module":"peer", "code":"missing_group"},
+            {"module":"engram", "code":"invalid_request", "group":"input"},
+        ]})),
         Some(json!({"causes":[{"module":"peer", "code":"other", "group":"input", "started":5}]})),
         Some(json!({"causes":[{"module":"peer", "code":"other", "group":"input", "values":true}]})),
         Some(json!({"causes":[{"module":"bad/module", "code":"other", "group":"input"}]})),
