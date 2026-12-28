@@ -49,15 +49,14 @@ mod restore_origin_tests {
 
         assert_eq!(origin.author, claimed_author);
         assert_eq!(origin.this_machine, None);
-        let original = json!({"dryRun":true,"warnings":restore_origin_warnings(origin)});
-        let mut enriched = with_restore_origin_causes(&original).unwrap();
+        let warnings = restore_origin_warnings(origin);
         assert_eq!(
-            enriched["warnings"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove("causes"),
-            Some(json!([{"code":"restore_origin_unknown","group":"other"}]))
+            warnings,
+            vec![json!({
+                "code":"restore_origin_unknown", "author":"a5".repeat(16)
+            })]
         );
-        assert_eq!(enriched, original);
+        let original = json!({"dryRun":true,"warnings":warnings});
+        assert!(with_restore_origin_causes(&original).is_none());
     }
 }

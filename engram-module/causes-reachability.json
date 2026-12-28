@@ -125,9 +125,9 @@
     "evidence": "engram-module/src/cloud/device_auth.rs: mint_and_cache; management::tests::refusal_causes::tls::signed_mint_clock_check_is_not_the_same_as_a_worker_marker"
   },
   "cloud_purged": {
-    "condition": "A publication is refused because the cloud account is gone.",
-    "sent_at": "backup.publish, Error detail.causes",
-    "evidence": "engram-module/src/publication/recovery.rs: classify_publish_recovery; publication/mod.rs: backup_publish"
+    "condition": "A cloud restore read is refused after the account's backup was deleted; the read refusal is reclassified against the gone account for the original device.",
+    "sent_at": "restore.run, Error detail.causes",
+    "evidence": "engram-module/src/restore_runtime/mod.rs: restore_run_staged calls explain_read; enrollment/membership.rs: explain_read_refusal calls backup_app::backups_deleted; enrollment/tests/account_gone.rs: a_gone_account_is_asked_about_only_by_a_look; management/mod.rs: send_shaped_refusal. Publication uses the distinct publish_cloud_purged code."
   },
   "cloud_read_error": {
     "condition": "A cloud manifest or browse object read fails.",
@@ -294,11 +294,6 @@
     "sent_at": "engram.recover, Error detail.causes",
     "evidence": "engram-module/src/enrollment/lifecycle.rs: RecoverError::WrongKey"
   },
-  "restore_database_check_problem": {
-    "condition": "A private-target restore refuses a database check finding, with the aggregate fallback when no per-database evidence is attached.",
-    "sent_at": "restore.run, Error detail.causes",
-    "evidence": "engram-module/src/causes.rs: entry; management/tests/refusal_causes/restore_damage.rs: restore_damage_refusal_keeps_row_order_caps_the_aggregate_and_ignores_unsafe_owners"
-  },
   "restore_database_damaged_as_is": {
     "condition": "A database that was restored had a check that found damage; after restart, only committed journal entries count.",
     "sent_at": "restore.run result.damaged[].causes; restore.status result.damaged[].causes and result.result.damaged[].causes; job.watch damaged[].causes and result.damaged[].causes",
@@ -333,11 +328,6 @@
     "condition": "The journal write fails before or during a database install.",
     "sent_at": "restore.run Error detail.causes; failed restore.status result.causes and job.watch causes",
     "evidence": "engram-module/src/restore_runtime/mod.rs: restore_install_refusal"
-  },
-  "restore_origin_unknown": {
-    "condition": "The restore result contains the existing unresolved-origin warning. No fresh restore is known to reach this warning: authentication and origin resolution check the same digest, signature and roster keys.",
-    "sent_at": "restore.run result.warnings[].causes; restore.status result.result.warnings[].causes; job.watch result.warnings[].causes",
-    "evidence": "engram-module/src/restore_runtime/source.rs: restore_origin and RestoreOrigin::warning; fallback covered by restore_runtime/tests/origin.rs and a recorded-status fixture in backup_app/jobs/tests/reply_causes.rs; neither establishes a production emitter"
   },
   "restore_paths_unmatched": {
     "condition": "The selection contains a path that matches no restorable files.",
@@ -381,11 +371,6 @@
   },
   "restore_prepared_content_changed": {
     "condition": "The verified replacement changed before installation.",
-    "sent_at": "restore.run, Error detail.causes",
-    "evidence": "engram-module/src/restore_runtime/mod.rs: restore_install_refusal"
-  },
-  "restore_prepared_expectation_missing": {
-    "condition": "There is no durable expectation for the prepared replacement.",
     "sent_at": "restore.run, Error detail.causes",
     "evidence": "engram-module/src/restore_runtime/mod.rs: restore_install_refusal"
   },

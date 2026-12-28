@@ -2,8 +2,17 @@ use cortexkit_causes::{Cause, CauseList, Started, Value};
 use engram_module::causes::{entry, registry_bytes, Observations, OuterCode};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 
-const RETIRED: &str = "backup_retired_list_unavailable";
+const RETIRED: [&str; 7] = [
+    "archive_ticket_unknown",
+    "backup_retired_list_unavailable",
+    "capture_halted",
+    "job_cancelled",
+    "restore_database_check_problem",
+    "restore_origin_unknown",
+    "restore_prepared_expectation_missing",
+];
 const TLS_ALIASES: &[&str] = &[
     "cloud_proxy_unreachable",
     "cloud_proxy_refused",
@@ -17,14 +26,14 @@ fn registry_has_the_pinned_bytes_and_a_sorted_unique_shared_schema() {
     let bytes = registry_bytes().unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "0ee0f2f8917557d5e192a250ffb9b093ec2b5e1eb9be9706dd880af4225c7337"
+        "3a7ce641306ae02e4d999b62a7919e9c65541ca901a2fbdeba7992a798e72afb"
     );
     let list = CauseList::parse(bytes).unwrap();
     assert_eq!(list.schema, "cortexkit.causes/v1");
     assert_eq!(list.owner, "engram");
     assert!(list.phrases.is_empty());
     assert_eq!(list.causes.len(), 93);
-    assert_eq!(list.causes.iter().filter(|def| !def.retired).count(), 92);
+    assert_eq!(list.causes.iter().filter(|def| !def.retired).count(), 86);
     assert!(list
         .causes
         .windows(2)
@@ -35,7 +44,7 @@ fn registry_has_the_pinned_bytes_and_a_sorted_unique_shared_schema() {
             .filter(|def| def.retired)
             .map(|def| def.code.as_str())
             .collect::<Vec<_>>(),
-        [RETIRED]
+        RETIRED
     );
     assert!(list
         .causes
@@ -45,8 +54,9 @@ fn registry_has_the_pinned_bytes_and_a_sorted_unique_shared_schema() {
 
 #[test]
 fn registry_only_constructs_active_engram_codes() {
-    for code in [RETIRED, "unlisted_code"]
+    for code in RETIRED
         .into_iter()
+        .chain(["unlisted_code"])
         .chain(TLS_ALIASES.iter().copied())
     {
         assert!(entry(Some(code), None, Observations::default(), None).is_none());
@@ -62,19 +72,50 @@ fn registry_only_constructs_active_engram_codes() {
     let list = CauseList::parse(registry_bytes().unwrap()).unwrap();
     for def in list.causes.iter().filter(|def| !def.retired) {
         let code = def.code.as_str();
-        let cause = entry(
-            None,
-            Some(OuterCode::Classified(code)),
-            Observations::default(),
-            None,
-        )
-        .unwrap_or_else(|| panic!("no entry for active definition {code}"));
+        let (specific, outer) = if code == "restored_database_damaged" {
+            (Some("restored_database_damaged"), None)
+        } else {
+            (None, Some(OuterCode::Classified(code)))
+        };
+        let cause = entry(specific, outer, Observations::default(), None)
+            .unwrap_or_else(|| panic!("no entry for active definition {code}"));
         cause.check().unwrap();
         list.allows(&cause).unwrap();
         assert!(cause.module.is_none());
-        if code != "restored_database_damaged" {
-            assert_eq!(cause.code, code);
-            assert_eq!(cause.group, def.group);
+        assert_eq!(cause.code, code);
+        assert_eq!(cause.group, def.group);
+    }
+}
+
+#[test]
+fn reachability_account_has_exactly_the_active_codes() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reachability {
+        condition: String,
+        sent_at: String,
+        evidence: String,
+    }
+
+    let account: BTreeMap<String, Reachability> =
+        serde_json::from_str(include_str!("../causes-reachability.json")).unwrap();
+    let registry = CauseList::parse(registry_bytes().unwrap()).unwrap();
+    let active: BTreeSet<_> = registry
+        .causes
+        .iter()
+        .filter(|definition| !definition.retired)
+        .map(|definition| definition.code.as_str())
+        .collect();
+    assert_eq!(
+        account.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        active
+    );
+    for (code, row) in account {
+        for field in [row.condition, row.sent_at, row.evidence] {
+            assert!(
+                !field.trim().is_empty(),
+                "incomplete reachability row: {code}"
+            );
         }
     }
 }
@@ -134,12 +175,7 @@ fn registry_prefers_the_specific_condition_over_the_outer_code() {
     );
 
     let damaged = Some(OuterCode::Classified("restored_database_damaged"));
-    assert_eq!(
-        entry(None, damaged, Observations::default(), None)
-            .unwrap()
-            .code,
-        "restore_database_check_problem"
-    );
+    assert!(entry(None, damaged, Observations::default(), None).is_none());
     assert_eq!(
         entry(
             Some("restored_database_damaged"),

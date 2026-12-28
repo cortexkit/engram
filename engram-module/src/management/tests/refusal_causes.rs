@@ -37,6 +37,45 @@ fn invalid_cause() -> Value {
     json!([{"code":"invalid_request", "group":"input"}])
 }
 
+// Model a reader that knows the old members but not the new cause list.
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+struct LegacyDetail {
+    field: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+struct LegacyError {
+    code: String,
+    message: String,
+    detail: Option<LegacyDetail>,
+}
+
+impl LegacyError {
+    fn needs_corrected_input(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "invalid_request" | "restore_paths_unmatched"
+        )
+    }
+}
+
+fn assert_legacy_error(original: &Value, frame: &Frame) {
+    let before: LegacyError = serde_json::from_value(original.clone()).unwrap();
+    let after: LegacyError = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(
+        before.needs_corrected_input(),
+        after.needs_corrected_input()
+    );
+    assert_eq!((after.code, after.message), (before.code, before.message));
+    if let Some(detail) = before.detail {
+        assert_eq!(after.detail, Some(detail));
+    } else {
+        // For absent and null detail, the new object may hold just the causes.
+        assert_eq!(after.detail.unwrap_or_default(), LegacyDetail::default());
+    }
+}
+
 #[tokio::test]
 async fn worker_text_cannot_supply_a_clock_cause_live_or_on_replay() {
     use crate::backup_app::request_keys::{Refusal, RequestKey, Scope};
@@ -479,8 +518,10 @@ async fn restore_export_archive_and_watch_refusals_are_enriched_at_egress() {
         .unwrap();
     assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
     let job = json!({"jobId":"00000000000000000000000000000000"});
-    for (method, params, code, group, stage) in [
+    let mut recordings = serde_json::Map::new();
+    for (sample, method, params, code, group, stage) in [
         (
+            Some("restore-status-unknown"),
             backup_app::jobs::RESTORE_STATUS,
             job.clone(),
             "unknown_job",
@@ -488,6 +529,7 @@ async fn restore_export_archive_and_watch_refusals_are_enriched_at_egress() {
             None,
         ),
         (
+            Some("export-status-unknown"),
             backup_app::jobs::EXPORT_STATUS,
             job.clone(),
             "unknown_job",
@@ -495,6 +537,7 @@ async fn restore_export_archive_and_watch_refusals_are_enriched_at_egress() {
             None,
         ),
         (
+            Some("archive-read-missing"),
             archive::ops::READ_OP,
             json!({"archiveId":"00000000000000000000000000000000","offset":0,"length":0}),
             "archive_not_found",
@@ -502,6 +545,7 @@ async fn restore_export_archive_and_watch_refusals_are_enriched_at_egress() {
             None,
         ),
         (
+            Some("restore-run-unmatched"),
             RESTORE_RUN_OP,
             json!({"paths":[]}),
             "restore_paths_unmatched",
@@ -509,6 +553,7 @@ async fn restore_export_archive_and_watch_refusals_are_enriched_at_egress() {
             Some("no"),
         ),
         (
+            None,
             EXPORT_GENERATION_OP,
             json!({"generationSeq":1,"dir":path.join("export")}),
             "export_cloud_not_configured",
@@ -516,7 +561,7 @@ async fn restore_export_archive_and_watch_refusals_are_enriched_at_egress() {
             Some("no"),
         ),
     ] {
-        handle_frame(call(3, method, params), &tx, &state)
+        handle_frame(call(3, method, params.clone()), &tx, &state)
             .await
             .unwrap();
         let error = decode_error(&rx.recv().await.unwrap());
@@ -526,6 +571,12 @@ async fn restore_export_archive_and_watch_refusals_are_enriched_at_egress() {
             cause["started"] = json!(stage);
         }
         assert_eq!(error["detail"]["causes"], json!([cause]), "{method}");
+        if let Some(sample) = sample {
+            recordings.insert(
+                sample.into(),
+                json!({"method":method,"params":params,"frame":"error","reply":error}),
+            );
+        }
     }
     let watch = || {
         Frame::build(
@@ -547,6 +598,11 @@ async fn restore_export_archive_and_watch_refusals_are_enriched_at_egress() {
         error["detail"]["causes"],
         json!([{"code":"unknown_job","group":"not_found"}])
     );
+    recordings.insert(
+        "job-watch-unknown".into(),
+        json!({"method":backup_app::jobs::WATCH,"params":job,"frame":"error","reply":error}),
+    );
+    assert_error_recordings(Value::Object(recordings));
 
     bind_operator(&state, 9, 3);
     handle_frame(watch(), &tx, &state).await.unwrap();
@@ -560,6 +616,23 @@ async fn restore_export_archive_and_watch_refusals_are_enriched_at_egress() {
     assert_eq!(ended.header.epoch, 3);
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+fn assert_error_recordings(actual: Value) {
+    if let Some(path) = std::env::var_os("ENGRAM_CAUSE_ERROR_RECORDING_OUTPUT") {
+        use std::{fs::OpenOptions, io::Write};
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap();
+        serde_json::to_writer_pretty(&file, &actual).unwrap();
+        file.write_all(b"\n").unwrap();
+    } else {
+        let expected = include_str!("../../../contract-samples/engram-causes-v1/errors.json");
+        assert_eq!(actual, serde_json::from_str::<Value>(expected).unwrap());
+    }
 }
 
 #[tokio::test]
@@ -670,10 +743,12 @@ async fn full_refusal_cause_list_moves_an_engram_entry_from_the_end_without_loss
         )
         .await
         .unwrap();
-        let mut actual = decode_error(&rx.recv().await.unwrap());
+        let frame = rx.recv().await.unwrap();
+        let mut actual = decode_error(&frame);
         let mut expected = vec![first];
         expected.extend(list.iter().cloned());
         assert_eq!(actual["detail"]["causes"], json!(expected));
+        assert_legacy_error(&original, &frame);
         actual["detail"]["causes"] = json!(existing);
         assert_eq!(actual, original);
     }
@@ -891,6 +966,7 @@ async fn refusal_shaping_preserves_the_original_detail_and_unmapped_errors() {
         }) {
             let mut observed = decode_error(&reply);
             assert_eq!(observed["detail"]["causes"], invalid_cause());
+            assert_legacy_error(&original, &reply);
             observed["detail"].as_object_mut().unwrap().remove("causes");
             match detail {
                 None => {
@@ -916,11 +992,13 @@ async fn refusal_shaping_preserves_the_original_detail_and_unmapped_errors() {
     )
     .await
     .unwrap();
-    let mut observed = decode_error(&rx.recv().await.unwrap());
+    let frame = rx.recv().await.unwrap();
+    let mut observed = decode_error(&frame);
     assert_eq!(
         observed["detail"]["causes"],
         json!([{"code":"archive_unreadable","group":"other"}])
     );
+    assert_legacy_error(&original, &frame);
     observed["detail"].as_object_mut().unwrap().remove("causes");
     assert_eq!(observed, original);
 

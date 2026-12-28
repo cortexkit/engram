@@ -146,11 +146,8 @@ async fn successful_cancel_never_enriches_a_finished_result_or_its_replay() {
     let mut observed = observe_status_and_watch(&state, id, RESTORE_STATUS).await;
     assert!(observed.get("causes").is_none());
     assert_eq!(
-        observed["result"]["warnings"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("causes"),
-        Some(json!([{"code":"restore_origin_unknown","group":"other"}]))
+        observed["result"]["warnings"],
+        json!([{"code":"restore_origin_unknown","author":"03".repeat(16)}])
     );
     assert_eq!(
         observed["damaged"][0]

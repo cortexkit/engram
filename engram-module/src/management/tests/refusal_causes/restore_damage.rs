@@ -86,15 +86,29 @@ async fn restore_damage_refusal_keeps_row_order_caps_the_aggregate_and_ignores_u
         )
         .await
         .unwrap();
-        let reply = decode_error(&reader.recv().await.unwrap());
+        let reply = reader.recv().await.unwrap();
+        assert_eq!(reply.header.ty, FrameType::Error);
         assert_eq!(
-            reply["detail"]["causes"],
-            json!([{
-                "code":"restore_database_check_problem", "group":"other", "started":"unknown"
-            }])
+            reply.body,
+            serde_json::to_vec(&route_error_body(REFUSED, message).unwrap()).unwrap()
         );
-        if let Some(rows) = reply["detail"]["damaged"].as_array() {
-            assert!(rows.iter().all(|row| row.get("causes").is_none()));
-        }
     }
+
+    let (code, message) = crate::restore_runtime::restore_install_refusal(
+        "notes/database",
+        engram_core::restore::RestoreError::PreparedExpectationMissing {
+            entry_id: "notes/database".into(),
+        },
+        &[],
+    );
+    assert_eq!(code, "restore_prepared_expectation_missing");
+    app_causes::send_shaped_refusal(&writer, &header, &code, &message, Some(app.classify(&code)))
+        .await
+        .unwrap();
+    let reply = reader.recv().await.unwrap();
+    assert_eq!(reply.header.ty, FrameType::Error);
+    assert_eq!(
+        reply.body,
+        serde_json::to_vec(&route_error_body(&code, &message).unwrap()).unwrap()
+    );
 }

@@ -45,6 +45,11 @@ impl Route {
     }
 
     pub(super) async fn send(&mut self, method: &str, params: Value) -> Value {
+        let reply = self.exchange(method, params).await;
+        Self::recorded_body(method, &reply)
+    }
+
+    async fn exchange(&mut self, method: &str, params: Value) -> Frame {
         self.corr += 1;
         let mut flags = crate::control_flags();
         if method == WATCH {
@@ -60,15 +65,24 @@ impl Route {
         )
         .unwrap();
         handle_frame(frame, &self.tx, &self.state).await.unwrap();
-        self.next(method).await
+        self.next_frame().await
     }
 
     async fn next(&mut self, method: &str) -> Value {
+        let reply = self.next_frame().await;
+        Self::recorded_body(method, &reply)
+    }
+
+    async fn next_frame(&mut self) -> Frame {
         let reply = tokio::time::timeout(Duration::from_secs(5), self.rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(reply.header.corr, self.corr);
+        reply
+    }
+
+    fn recorded_body(method: &str, reply: &Frame) -> Value {
         let frame = match reply.header.ty {
             FrameType::Response => "response",
             FrameType::Error => "error",
@@ -96,6 +110,27 @@ fn vault_refused(code: &str, reason: Option<&str>) -> Setup {
 
 #[tokio::test]
 async fn overview_causes_record_setup_update_on_reply_and_watch() {
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacySetup {
+        reason: String,
+        quota_bytes: u64,
+        request_key: String,
+        state: String,
+    }
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct LegacyOverview {
+        sentence: String,
+        setup: LegacySetup,
+        state: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct LegacyResponse {
+        result: LegacyOverview,
+    }
+
     let (path, state) = ceremony_test_state();
     let mut app = Route::new(state, desktop_management_bind_frame()).await;
     assert!(app.state.backup_setup.begin("example-setup", QUOTA).is_ok());
@@ -106,8 +141,10 @@ async fn overview_causes_record_setup_update_on_reply_and_watch() {
             code: "auth_failed".into(),
             retry_after_s: None,
         }));
-    let reply = app.send(OVERVIEW, json!({})).await;
-    let event = app.send(WATCH, json!({})).await;
+    let response_frame = app.exchange(OVERVIEW, json!({})).await;
+    let watch_frame = app.exchange(WATCH, json!({})).await;
+    let reply = Route::recorded_body(OVERVIEW, &response_frame);
+    let event = Route::recorded_body(WATCH, &watch_frame);
     let expected = json!([{"code":"update_required", "group":"update"}]);
     assert_eq!(reply["reply"]["result"]["setup"]["causes"], expected);
     assert_eq!(event["reply"]["setup"]["causes"], expected);
@@ -122,6 +159,16 @@ async fn overview_causes_record_setup_update_on_reply_and_watch() {
     let setup = serde_json::to_value(calls::overview_setup(&app.state)).unwrap();
     assert_eq!(setup["reason"], "update_required");
     assert!(setup.get("causes").is_none());
+
+    let expected = LegacyOverview {
+        sentence: "Backup is off on this computer.".into(),
+        setup: serde_json::from_value(setup).unwrap(),
+        state: "off".into(),
+    };
+    let legacy_reply: LegacyResponse = serde_json::from_slice(&response_frame.body).unwrap();
+    let legacy_event: LegacyOverview = serde_json::from_slice(&watch_frame.body).unwrap();
+    assert_eq!(legacy_reply.result, expected);
+    assert_eq!(legacy_event, expected);
     app.state.backup_setup.stop();
     drop(app);
     std::fs::remove_dir_all(path).unwrap();

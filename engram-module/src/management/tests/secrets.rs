@@ -73,34 +73,39 @@ fn a_recovery_request_keeps_its_derived_key_and_jwt_out_of_params_and_debug() {
     assert!(request.params["accountJwt"].is_null());
 }
 
-/// A reply that returns a recovery code is written straight to the
-/// connection and its framed body is wiped once written; other replies are
-/// written as before.
+/// Recovery codes and sealed join answers keep their original response bytes
+/// on the wire, then the framed body is wiped. Plain replies are not wiped.
 #[tokio::test]
 async fn a_reply_with_a_recovery_code_is_wiped_after_it_is_written() {
     let code = "qrst-uvwx-yz23-4567";
+    let blob = "fixture-sealed-join-answer";
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    for (corr, result) in [
-        (41, json!({"recoveryCode": code, "keyEpoch": 2})),
-        (42, json!({"keyEpoch": 2})),
+    let mut writer = tokio::io::BufWriter::new(Vec::new());
+    for (corr, result, wipe) in [
+        (41, json!({"recoveryCode": code, "keyEpoch": 2}), true),
+        (42, json!({"approveBlob": blob, "approved": true}), true),
+        (43, json!({"keyEpoch": 2}), false),
     ] {
+        let expected = serde_json::to_vec(&json!({"result":result})).unwrap();
         send_route_result(&tx, PROTOCOL_VERSION, 9, 1, corr, Ok(result))
             .await
             .unwrap();
+        let mut frame = rx.recv().await.unwrap();
+        assert_eq!(
+            (frame.header.ty, frame.header.corr),
+            (FrameType::Response, corr)
+        );
+        assert_eq!(frame.body, expected);
+        crate::write_one(&mut writer, &mut frame).await.unwrap();
+        assert_eq!(frame.body.is_empty(), wipe, "reply {corr}");
     }
-    let mut secret = rx.recv().await.unwrap();
-    let mut plain = rx.recv().await.unwrap();
-    let mut writer = tokio::io::BufWriter::new(Vec::new());
-    crate::write_one(&mut writer, &mut secret).await.unwrap();
-    crate::write_one(&mut writer, &mut plain).await.unwrap();
     tokio::io::AsyncWriteExt::flush(&mut writer).await.unwrap();
-    let written = String::from_utf8_lossy(writer.get_ref()).into_owned();
-    assert!(written.contains(code), "the reply was not sent");
+    let written = String::from_utf8_lossy(writer.get_ref());
+    assert!(written.contains(code), "the recovery code was not sent");
     assert!(
-        secret.body.is_empty(),
-        "the code reply's body was not wiped"
+        written.contains(blob),
+        "the sealed join answer was not sent"
     );
-    assert!(!plain.body.is_empty(), "an ordinary reply was wiped");
 }
 
 /// The code taken out of a decoded `recovery_confirm` is lent back to the

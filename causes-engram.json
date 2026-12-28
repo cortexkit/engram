@@ -30,7 +30,8 @@
     {
       "code": "archive_ticket_unknown",
       "group": "input",
-      "about": "The password confirmation for this archive is no longer valid. Enter the password again."
+      "about": "The password confirmation for this archive is no longer valid. Enter the password again.",
+      "retired": true
     },
     {
       "code": "archive_unreadable",
@@ -126,7 +127,8 @@
     {
       "code": "capture_halted",
       "group": "other",
-      "about": "This computer has stopped making new backups. Check for waiting uploads and failed backups. Fix the problem before starting another backup."
+      "about": "This computer has stopped making new backups. Check for waiting uploads and failed backups. Fix the problem before starting another backup.",
+      "retired": true
     },
     {
       "code": "capture_repeated_failures",
@@ -215,7 +217,8 @@
     {
       "code": "job_cancelled",
       "group": "other",
-      "about": "The operation was cancelled."
+      "about": "The operation was cancelled.",
+      "retired": true
     },
     {
       "code": "key_change_needs_person",
@@ -366,7 +369,8 @@
     {
       "code": "restore_database_check_problem",
       "group": "other",
-      "about": "A database was damaged or couldn’t be checked. Keep the original and check the restore result."
+      "about": "A database was damaged or couldn’t be checked. Keep the original and check the restore result.",
+      "retired": true
     },
     {
       "code": "restore_database_damaged_as_is",
@@ -430,7 +434,8 @@
     {
       "code": "restore_origin_unknown",
       "group": "other",
-      "about": "The computer that made this backup couldn’t be identified."
+      "about": "The computer that made this backup couldn’t be identified.",
+      "retired": true
     },
     {
       "code": "restore_paths_unmatched",
@@ -480,7 +485,8 @@
     {
       "code": "restore_prepared_expectation_missing",
       "group": "defect",
-      "about": "The computer lacks the information needed to check the files it prepared. Keep the originals and choose the restore point again."
+      "about": "The computer lacks the information needed to check the files it prepared. Keep the originals and choose the restore point again.",
+      "retired": true
     },
     {
       "code": "restore_recovery_pending",

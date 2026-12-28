@@ -101,11 +101,9 @@ pub fn entry(
     let definition = specific
         .and_then(|code| registry.definition(code))
         .or_else(|| match outer {
-            // Without a specific row finding, the old aggregate code proves
-            // neither which database was checked nor what the check found.
-            Some(OuterCode::Classified("restored_database_damaged")) => {
-                registry.definition("restore_database_check_problem")
-            }
+            // Only a typed row finding distinguishes damage from a check
+            // that couldn't run. The old aggregate code covers both.
+            Some(OuterCode::Classified("restored_database_damaged")) => None,
             Some(OuterCode::Classified(code)) => registry.definition(code),
             Some(OuterCode::UnvalidatedInbound(_)) | None => None,
         })?;
