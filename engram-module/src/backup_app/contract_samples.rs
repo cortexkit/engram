@@ -159,12 +159,29 @@ impl Samples<'_> {
         // The backup-app tags predate setup; its additive member has its own
         // contract set. Keep recording the frames those tags describe.
         let overview = match (method, ty) {
-            ("backup.overview", FrameType::Response) => reply["result"].as_object_mut(),
-            ("backup.overview_watch", FrameType::StreamData) => reply.as_object_mut(),
+            ("backup.overview", FrameType::Response) => reply.get_mut("result"),
+            ("backup.overview_watch", FrameType::StreamData) => Some(&mut reply),
             _ => None,
         };
         if let Some(overview) = overview {
-            overview.remove("setup");
+            let expected = match name {
+                "overview-key-change-needs-person" => {
+                    Some(("key_change_needs_person", "permission"))
+                }
+                "overview-key-change-owed" => Some(("key_change_owed", "wait")),
+                "overview-local-only" => Some(("publish_cloud_not_configured", "settings")),
+                "overview-module-left-out" | "overview-module-never-backed-up" => {
+                    Some(("backup_files_left_out", "other"))
+                }
+                "overview-project-git-refused"
+                | "overview-project-git-unavailable"
+                | "overview-project-untracked-list"
+                | "overview-projects-not-listed" => Some(("backup_project_skipped", "other")),
+                "overview-not-enough-disk-space" => Some(("not_enough_disk_space", "disk")),
+                _ => None,
+            };
+            super::overview_tests::undo_causes(overview, expected);
+            overview.as_object_mut().unwrap().remove("setup");
         }
         if method == "backup.computers" {
             for row in reply["result"]["items"].as_array_mut().unwrap() {

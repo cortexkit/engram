@@ -105,6 +105,18 @@ pub(crate) struct Setup {
 }
 
 impl Setup {
+    pub(crate) fn overview_cause(&self) -> Option<cortexkit_causes::Cause> {
+        use engram_module::causes::{self, Observations};
+
+        // Setup also has legacy proxy and clock reasons derived from diagnostic
+        // text. Only these setup classifications establish a registered cause.
+        let code = match self.reason {
+            Some(code @ ("update_required" | "cloud_unavailable")) => code,
+            _ => return None,
+        };
+        causes::entry(Some(code), None, Observations::default(), None)
+    }
+
     pub(super) fn new(state: State) -> Self {
         Self {
             state,

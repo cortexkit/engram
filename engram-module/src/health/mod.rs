@@ -1438,6 +1438,7 @@ impl EngramState {
             .is_ok_and(|snapshot| snapshot.stopped_as_a_copy())
     }
 
+    #[cfg(test)]
     pub(crate) fn backup_health_problem_at(
         &self,
         account: [u8; 16],

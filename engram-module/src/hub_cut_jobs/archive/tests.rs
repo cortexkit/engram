@@ -1567,6 +1567,14 @@ async fn archives_wait_for_a_cleanup_that_is_retried_by_itself() {
         json!(health.causes),
         json!([{"code":"archive_cleanup_pending", "group":"wait"}])
     );
+    let overview = crate::backup_app::overview_tests::render_health_problem(
+        Some(health.metrics["backupProblem"].clone()),
+        health.causes,
+    );
+    assert_eq!(
+        overview["causes"],
+        json!([{"code":"archive_cleanup_pending", "group":"wait"}])
+    );
     let writer = {
         let (state, path) = (Arc::clone(&state), dir.0.clone());
         tokio::spawn(async move { run(&state, &path).await })

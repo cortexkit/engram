@@ -95,6 +95,39 @@ fn vault_refused(code: &str, reason: Option<&str>) -> Setup {
 }
 
 #[tokio::test]
+async fn overview_causes_record_setup_update_on_reply_and_watch() {
+    let (path, state) = ceremony_test_state();
+    let mut app = Route::new(state, desktop_management_bind_frame()).await;
+    assert!(app.state.backup_setup.begin("example-setup", QUOTA).is_ok());
+    app.state
+        .backup_setup
+        .transition(flow::account_failure(super::account::Error::Refused {
+            status: 401,
+            code: "auth_failed".into(),
+            retry_after_s: None,
+        }));
+    let reply = app.send(OVERVIEW, json!({})).await;
+    let event = app.send(WATCH, json!({})).await;
+    let expected = json!([{"code":"update_required", "group":"update"}]);
+    assert_eq!(reply["reply"]["result"]["setup"]["causes"], expected);
+    assert_eq!(event["reply"]["setup"]["causes"], expected);
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../contract-samples/engram-causes-v1/overview.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        json!({"setup-update-reply":reply, "setup-update-watch":event}),
+        recording
+    );
+    let setup = serde_json::to_value(calls::overview_setup(&app.state)).unwrap();
+    assert_eq!(setup["reason"], "update_required");
+    assert!(setup.get("causes").is_none());
+    app.state.backup_setup.stop();
+    drop(app);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
 async fn backup_enable_samples_match_management_frames() {
     let mut replies = BTreeMap::new();
     let mut untrusted = Route::new(
@@ -376,6 +409,12 @@ pub(super) fn record(file: &str, replies: &BTreeMap<&str, Value>) {
             &legacy["replies"][sample]["reply"],
             code,
             (sample == "enable_busy").then_some(crate::management::started::Stage::Before),
+        );
+    }
+    for (sample, reply) in &mut replies {
+        crate::backup_app::overview_tests::undo_setup_overview_causes(
+            reply,
+            &legacy["replies"][*sample],
         );
     }
     let output = serde_json::to_string_pretty(

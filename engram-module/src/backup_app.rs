@@ -9,6 +9,8 @@ pub(crate) mod history;
 pub(crate) mod jobs;
 mod list;
 mod overview;
+#[cfg(test)]
+pub(crate) mod overview_tests;
 pub(crate) mod pause;
 pub(crate) mod progress;
 pub(crate) mod project_files;
@@ -17,6 +19,7 @@ pub(crate) mod schedule;
 mod usage;
 pub(crate) mod watch;
 pub(crate) use browse::BrowseCache;
+pub(crate) use overview::{OverviewCauses, OverviewReply};
 pub(crate) use usage::UsageReading;
 pub(crate) use usage::{UsageCache, UsageObserver};
 

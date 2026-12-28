@@ -271,11 +271,11 @@ fn another_recovery_key_needs_the_person_and_the_page_says_so() {
     let health_cause = || {
         let report = with_test_clock(later, || home.a.state.current_health_report());
         assert_eq!(report.metrics["backupProblem"]["code"], "key_change_owed");
-        report.causes[0].to_json_value()
+        compare_overview_causes(report)
     };
     assert_eq!(
         health_cause(),
-        json!({"code":"key_change_needs_person", "group":"permission"})
+        json!([{"code":"key_change_needs_person", "group":"permission"}])
     );
 
     // Its name is known if this process read it before.
@@ -293,9 +293,9 @@ fn another_recovery_key_needs_the_person_and_the_page_says_so() {
     assert!(summary.unwrap().starts_with(sentence.trim_end_matches('.')));
     assert_eq!(
         health_cause(),
-        json!({
+        json!([{
             "code":"key_change_needs_person", "group":"permission", "values":{"computer_name":"\"Loft laptop\""}
-        })
+        }])
     );
 
     with_another_key(|| {
@@ -309,6 +309,16 @@ fn another_recovery_key_needs_the_person_and_the_page_says_so() {
     });
     assert!(marked_rows(&home.a, later).is_empty());
     assert_settled(&home, "the person repeated it");
+}
+
+fn compare_overview_causes(report: crate::health::HealthReport) -> serde_json::Value {
+    let expected = json!(report.causes);
+    let overview = crate::backup_app::overview_tests::render_health_problem(
+        Some(report.metrics["backupProblem"].clone()),
+        report.causes,
+    );
+    assert_eq!(overview["causes"], expected);
+    expected
 }
 
 #[test]
@@ -330,8 +340,8 @@ fn another_computer_changes_the_keys_after_a_day_and_not_earlier() {
     let report = with_test_clock(due - 1, || home.b.state.current_health_report());
     assert_eq!(report.metrics["backupProblem"]["code"], "key_change_owed");
     assert_eq!(
-        report.causes[0].to_json_value(),
-        json!({"code":"key_change_owed", "group":"wait"})
+        compare_overview_causes(report),
+        json!([{"code":"key_change_owed", "group":"wait"}])
     );
 
     look(&home.b, due);

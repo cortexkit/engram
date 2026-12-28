@@ -21,7 +21,21 @@ fn cause_wire(causes: Vec<cortexkit_causes::Cause>) -> Value {
 fn selected(state: &EngramState) -> (Value, Value) {
     let (problem, causes) =
         state.backup_health_problem_with_causes_at(ACCOUNT, true, NOW_S * 1000, None);
+    check_overview(problem.clone(), &causes);
     (problem.unwrap_or(Value::Null), cause_wire(causes))
+}
+
+fn check_overview(problem: Option<Value>, causes: &[cortexkit_causes::Cause]) {
+    let reply =
+        crate::backup_app::overview_tests::render_health_problem(problem.clone(), causes.to_vec());
+    if let Some(problem) = problem {
+        assert_eq!(reply["code"], problem["code"]);
+        assert_eq!(reply["sentence"], problem["sentence"]);
+    }
+    assert_eq!(
+        reply.get("causes").cloned(),
+        (!causes.is_empty()).then(|| json!(causes))
+    );
 }
 
 async fn health_frame(state: &Arc<EngramState>) -> Frame {
@@ -326,6 +340,10 @@ fn refreshed_capture_cause_uses_the_durable_streak_start_after_reopening() {
         state.refresh_startup_health_cache();
         let report = state.current_health_report();
         assert_eq!(report.metrics["backupProblem"]["code"], "catalog_invalid");
+        check_overview(
+            Some(report.metrics["backupProblem"].clone()),
+            &report.causes,
+        );
         assert_eq!(
             cause_wire(report.causes),
             json!([
@@ -466,6 +484,10 @@ fn composite_health_causes_keep_predicate_order_and_stop_at_eight() {
         assert_eq!(
             report.metrics["backupProblem"]["code"],
             "backup_health_degraded"
+        );
+        check_overview(
+            Some(report.metrics["backupProblem"].clone()),
+            &report.causes,
         );
         let expected = cases
             .iter()

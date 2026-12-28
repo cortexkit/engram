@@ -1077,6 +1077,8 @@ async fn handle_management_request_with_policy(
     let reply = result.expect("the refusal has already been sent");
     let enriched = if restore_run && app.is_some() {
         crate::restore_runtime::with_restore_result_causes(&reply.value)
+    } else if let Some((_, causes)) = app.zip(reply.overview_causes) {
+        causes.enrich(&reply.value)
     } else {
         app.zip(reply.upload_stop)
             .and_then(|(app, reason)| app.stopped_upload(&reply.value, reason))
@@ -1378,6 +1380,12 @@ fn dispatch_management_op_staged(
     if method == RESTORE_RUN_OP {
         return state.restore_run_staged(params).map(OperationReply::from);
     }
+    if method == BACKUP_OVERVIEW_OP {
+        return state
+            .backup_overview_reply(params)
+            .map(OperationReply::from)
+            .map_err(OperationRefusal::uncertain);
+    }
     let result = match method {
         archive::ops::LIST_OP => archive::ops::list(state),
         archive::ops::READ_OP => archive::ops::read(state, params),
@@ -1388,7 +1396,6 @@ fn dispatch_management_op_staged(
         archive::import::COMMIT_OP => archive::import::commit(state, params),
         BACKUP_STATUS_OP => Ok(state.status(params)),
         BACKUP_USAGE_OP => state.backup_usage(params),
-        BACKUP_OVERVIEW_OP => state.backup_overview(params),
         backup_app::history::HISTORY => state.backup_history(params),
         BACKUP_LIST_OP => state.backup_list(params),
         BACKUP_BROWSE_OP => state.backup_browse(params),

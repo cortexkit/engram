@@ -442,6 +442,7 @@ impl EngramState {
             Ok(value) => Ok(OperationReply {
                 value,
                 upload_stop: BackupObservation::upload_stop(observation),
+                overview_causes: None,
             }),
             Err(legacy) => {
                 let mut refusal = OperationRefusal::uncertain(legacy);

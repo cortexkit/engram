@@ -4,6 +4,7 @@ use backup_app::{delete_restore_points, jobs, pause};
 pub(crate) struct OperationReply {
     pub(crate) value: serde_json::Value,
     pub(crate) upload_stop: Option<crate::state::UploadStopReason>,
+    pub(crate) overview_causes: Option<backup_app::OverviewCauses>,
 }
 
 impl From<serde_json::Value> for OperationReply {
@@ -11,6 +12,17 @@ impl From<serde_json::Value> for OperationReply {
         Self {
             value,
             upload_stop: None,
+            overview_causes: None,
+        }
+    }
+}
+
+impl From<backup_app::OverviewReply> for OperationReply {
+    fn from(overview: backup_app::OverviewReply) -> Self {
+        Self {
+            value: overview.value,
+            upload_stop: None,
+            overview_causes: Some(overview.causes),
         }
     }
 }

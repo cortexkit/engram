@@ -1,7 +1,10 @@
 use super::{jobs, progress::Transition, request_keys::Refusal, EngramState};
 use crate::management::app_causes::AppContext;
-use crate::{session_offsets_watch::emit, ModuleError};
-use serde_json::{json, Value};
+use crate::{
+    session_offsets_watch::{emit, emit_with_causes},
+    ModuleError,
+};
+use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use subc_protocol::{EnvelopeHeader, Frame, FrameType};
 use tokio::{sync::mpsc, time::Instant};
@@ -51,7 +54,7 @@ pub(crate) async fn start(
             biased;
             _ = cancel.cancelled() => Ok(()),
             _ = writer.closed() => { state.backup_jobs.watches.finish(key, &cancel); return; },
-            result = stream(&state, &writer, &header) => result,
+            result = stream(&state, &writer, &header, app) => result,
         };
         let result = match result {
             Ok(()) => emit(&writer, &header, FrameType::StreamEnd, json!({})).await,
@@ -69,6 +72,7 @@ async fn stream(
     state: &Arc<EngramState>,
     writer: &mpsc::Sender<Frame>,
     header: &EnvelopeHeader,
+    app: Option<AppContext>,
 ) -> Result<(), Refusal> {
     let mut changes = state.backup_activity.subscribe();
     let mut transitions = state.backup_activity.transitions();
@@ -93,9 +97,9 @@ async fn stream(
     // the whole next interval.
     let mut setup_reads = tokio::time::interval(Duration::from_secs(1));
     setup_reads.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let first = snapshot(state, None, None).await?;
-    deliver(writer, header, &first.1).await?;
-    let mut previous = Some(first);
+    let (account, first) = snapshot(state, None, None).await?;
+    deliver(writer, header, &first, app).await?;
+    let mut previous = Some((account, first.value));
     let mut next_progress = Instant::now() + Duration::from_secs(1);
     loop {
         let (event, setup_change) = tokio::select! {
@@ -133,7 +137,7 @@ async fn stream(
             },
         };
         let boundary = event.is_some() || setup_change.is_some();
-        let value = match snapshot(state, event, setup_change).await {
+        let (account, reply) = match snapshot(state, event, setup_change).await {
             Ok(value) => value,
             // An open watch can survive switching accounts. Never replay the
             // previous account's value while no enrollment is available.
@@ -143,15 +147,18 @@ async fn stream(
             }
             Err(error) => return Err(error),
         };
-        if previous.as_ref() != Some(&value) {
-            if !boundary && value.1["progress"].is_object() && Instant::now() < next_progress {
+        if previous
+            .as_ref()
+            .is_none_or(|(old_account, old)| *old_account != account || *old != reply.value)
+        {
+            if !boundary && reply.value["progress"].is_object() && Instant::now() < next_progress {
                 // A clock or enrollment tick can arrive before the progress
                 // deadline. Leave a change pending for the rate-limited arm.
                 state.backup_activity.notify();
                 continue;
             }
-            deliver(writer, header, &value.1).await?;
-            previous = Some(value);
+            deliver(writer, header, &reply, app).await?;
+            previous = Some((account, reply.value));
             next_progress = Instant::now() + Duration::from_secs(1);
         }
     }
@@ -166,13 +173,13 @@ async fn snapshot(
     state: &Arc<EngramState>,
     transition: Option<Transition>,
     setup: Option<crate::backup_enable::Setup>,
-) -> Result<(Option<[u8; 16]>, Value), Refusal> {
+) -> Result<(Option<[u8; 16]>, super::OverviewReply), Refusal> {
     jobs::blocking(state, move |state| {
         let (account, mut reply) = state
             .overview(&json!({}), None, transition)
             .map_err(Refusal::from)?;
         if let Some(setup) = setup {
-            reply["setup"] = json!(setup);
+            reply.set_setup(Some(setup));
         }
         Ok((account, reply))
     })
@@ -182,9 +189,11 @@ async fn snapshot(
 async fn deliver(
     writer: &mpsc::Sender<Frame>,
     header: &EnvelopeHeader,
-    value: &Value,
+    reply: &super::OverviewReply,
+    app: Option<AppContext>,
 ) -> Result<(), Refusal> {
-    emit(writer, header, FrameType::StreamData, value.clone())
+    let enriched = app.and_then(|_| reply.causes.enrich(&reply.value));
+    emit_with_causes(writer, header, &reply.value, enriched.as_ref())
         .await
         .map_err(|_| {
             Refusal::new(

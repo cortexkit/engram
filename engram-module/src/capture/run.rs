@@ -353,6 +353,7 @@ impl EngramState {
         Ok(OperationReply {
             value,
             upload_stop: BackupObservation::upload_stop(run.observation),
+            overview_causes: None,
         })
     }
 
