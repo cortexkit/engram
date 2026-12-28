@@ -81,9 +81,9 @@ pub struct UsageOrigin {
     pub reseat: Option<String>,
 }
 
-/// The ledger's last acknowledgement of `meteredSince` and of
-/// `watermarkThroughHour`. `None` outcomes mean no batch carried the field
-/// yet; `"absent"` means a reply came without the acknowledgement.
+/// The last meaningful acknowledgement of `meteredSince`, and the last
+/// acknowledgement of `watermarkThroughHour`. Before a meaningful start
+/// acknowledgement, the last attempted outcome is kept for diagnostics.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LedgerAck {
     pub since_outcome: Option<String>,
@@ -93,6 +93,78 @@ pub struct LedgerAck {
     pub wm_stored: Option<String>,
     pub wm_incident: bool,
     pub wm_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartOutcome {
+    Success,
+    Refused,
+    Other,
+}
+
+#[derive(Clone, Copy, Default)]
+struct StartAck<'a> {
+    outcome: Option<&'a str>,
+    stored: Option<&'a str>,
+    no_resource_origin: bool,
+}
+
+impl StartAck<'_> {
+    fn kind(self) -> StartOutcome {
+        match self.outcome {
+            Some("recorded" | "unchanged") => StartOutcome::Success,
+            Some("refused") => StartOutcome::Refused,
+            _ => StartOutcome::Other,
+        }
+    }
+
+    fn recorded(self, sent: &str) -> bool {
+        self.kind() == StartOutcome::Success && self.stored == Some(sent)
+    }
+
+    fn incident(self, sent: &str) -> bool {
+        match self.kind() {
+            StartOutcome::Success => !self.recorded(sent),
+            StartOutcome::Refused => true,
+            StartOutcome::Other => false,
+        }
+    }
+
+    fn new_incident(self, previous: Self, sent: &str) -> bool {
+        self.incident(sent)
+            && (self.kind(), self.stored, self.no_resource_origin)
+                != (
+                    previous.kind(),
+                    previous.stored,
+                    previous.no_resource_origin,
+                )
+    }
+
+    fn keep_previous(self, previous: Self) -> bool {
+        self.kind() == StartOutcome::Other && previous.kind() != StartOutcome::Other
+    }
+}
+
+impl LedgerAck {
+    fn start(&self) -> StartAck<'_> {
+        StartAck {
+            outcome: self.since_outcome.as_deref(),
+            stored: self.since_stored.as_deref(),
+            no_resource_origin: false,
+        }
+    }
+
+    fn start_settled(&self, since: i64) -> bool {
+        let ack = self.start();
+        let sent = metering::iso_timestamp(since);
+        ack.recorded(&sent)
+            || (ack.kind() == StartOutcome::Refused
+                && ack
+                    .stored
+                    .and_then(metering::parse_iso_instant)
+                    .zip(metering::parse_iso_instant(&sent))
+                    .is_some_and(|(stored, sent)| stored < sent))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -198,11 +270,25 @@ pub struct OutcomeReport {
     /// the reply had none), and the value it holds.
     pub metered_since_outcome: Option<String>,
     pub metered_since_stored: Option<String>,
+    #[serde(skip)]
+    pub new_service_start_incident: bool,
+    #[serde(skip)]
+    pub new_resource_start_incidents: Vec<ProductStartIncident>,
+    #[serde(skip)]
+    pub retry_starts: bool,
     /// The ledger's `watermark` outcome, likewise, and whether the hour it
     /// holds is ahead of this producer's own watermark (an incident).
     pub watermark_outcome: Option<String>,
     pub watermark_stored: Option<String>,
     pub watermark_incident: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductStartIncident {
+    pub resource: String,
+    pub outcome: String,
+    pub stored: Option<String>,
+    pub no_origin: bool,
 }
 
 /// The batch-level fields one batch carried, for reading their
@@ -1051,18 +1137,19 @@ pub fn pending_batch<B: SqlBackend>(rows: &SqlRows<B>, limit: usize) -> R<Vec<Pe
         .collect())
 }
 
+pub type DeliveryBatch = (metering::IngestBatch, Vec<(String, String)>);
+
 /// The ingest batch for `facts`, plus the (factId, fact_key) pairs that map
 /// the ingest's outcome vector back to buffer rows. `account_hex` is the
-/// account id as it appears in request paths. Every batch carries
-/// `meteredSince` once it is recorded; the ledger keeps the first value and
-/// acknowledges the rest, so re-sending it is idempotent.
+/// account id as it appears in request paths. Use the original local start
+/// to compute the watermark even when that start is omitted from the wire.
 pub fn build_batch(
     account_hex: &str,
     facts: &[PendingFact],
     watermark: i64,
     metered_since: Option<i64>,
     now: u64,
-) -> R<(metering::IngestBatch, Vec<(String, String)>)> {
+) -> R<DeliveryBatch> {
     let account = cursor_blob::<16>(Some(account_hex.to_owned()))?
         .ok_or_else(|| RowsError::InvalidInput("empty account identity".into()))?;
     let account = metering::account_ulid(account);
@@ -1110,6 +1197,41 @@ pub fn build_batch(
         },
         sent,
     ))
+}
+
+pub enum DrainBatch {
+    Idle,
+    NeedsIdentity,
+    Ready(DeliveryBatch),
+}
+
+pub fn prepare_drain_batch<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    meta: &UsageMeta,
+    account: Option<&str>,
+    facts: &[PendingFact],
+    now: u64,
+) -> R<DrainBatch> {
+    let since = meta.origin.as_ref().map(|origin| origin.metered_since);
+    let send_since = since.is_some_and(|since| !meta.ack.start_settled(since));
+    let resources = product::starts_to_send(rows)?;
+    // An inactive ledger can be probed with the current watermark, but not
+    // with a batch that claims neither facts nor coverage.
+    let send_watermark = watermark_needs_ack(meta)
+        || (meta.refused.is_some()
+            && metering::watermark_through_hour(meta.watermark, since).is_some());
+    if facts.is_empty() && !send_since && resources.is_empty() && !send_watermark {
+        return Ok(DrainBatch::Idle);
+    }
+    let Some(account) = account else {
+        return Ok(DrainBatch::NeedsIdentity);
+    };
+    let (mut batch, sent) = build_batch(account, facts, meta.watermark, since, now)?;
+    if !send_since {
+        batch.metered_since = None;
+    }
+    batch.metered_since_by_resource = resources;
+    Ok(DrainBatch::Ready((batch, sent)))
 }
 
 /// Remember an older ledger's explicit refusal of a batch without facts.
@@ -1173,17 +1295,32 @@ fn record_acknowledgements<B: SqlBackend>(
     fields: BatchFields,
     now: u64,
 ) -> R<()> {
-    product::acknowledge(rows, &fields.resources, response, now)?;
+    product::acknowledge(rows, report, &fields.resources, response, now)?;
     let read = |ack: &Option<metering::BatchAck>| match ack {
         Some(ack) => (ack.outcome.clone(), ack.stored.clone()),
         None => ("absent".to_owned(), None),
     };
     let mut ack = meta.ack.clone();
+    let mut store_ack = fields.through_hour.is_some();
     if fields.metered_since {
         let (outcome, stored) = read(&response.metered_since);
-        ack.since_outcome = Some(outcome);
-        ack.since_stored = stored;
-        ack.since_at = Some(now as i64);
+        let reply = StartAck {
+            outcome: Some(&outcome),
+            stored: stored.as_deref(),
+            no_resource_origin: false,
+        };
+        let since = meta.origin.as_ref().map(|origin| origin.metered_since);
+        report.new_service_start_incident = since
+            .is_some_and(|since| reply.new_incident(ack.start(), &metering::iso_timestamp(since)));
+        if !reply.keep_previous(ack.start()) {
+            ack.since_outcome = Some(outcome.clone());
+            ack.since_stored = stored.clone();
+            ack.since_at = Some(now as i64);
+            store_ack = true;
+        }
+        report.retry_starts |= since.is_some_and(|since| !ack.start_settled(since));
+        report.metered_since_outcome = Some(outcome);
+        report.metered_since_stored = stored;
     }
     if fields.through_hour.is_some() {
         let (outcome, stored) = read(&response.watermark);
@@ -1199,17 +1336,9 @@ fn record_acknowledgements<B: SqlBackend>(
         ack.wm_stored = stored;
         ack.wm_at = Some(now as i64);
     }
-    if !fields.metered_since && fields.through_hour.is_none() {
+    if !store_ack {
         return Ok(());
     }
-    report.metered_since_outcome = fields
-        .metered_since
-        .then(|| ack.since_outcome.clone())
-        .flatten();
-    report.metered_since_stored = fields
-        .metered_since
-        .then(|| ack.since_stored.clone())
-        .flatten();
     report.watermark_outcome = fields.through_hour.and(ack.wm_outcome.clone());
     report.watermark_stored = fields.through_hour.and(ack.wm_stored.clone());
     report.watermark_incident = fields.through_hour.is_some() && ack.wm_incident;
@@ -1272,7 +1401,7 @@ pub fn next_drain_deadline<B: SqlBackend>(
     made_progress: bool,
 ) -> R<Option<u64>> {
     let meta = rows.usage_meta()?;
-    if let Some(deadline) = held_recheck_deadline(&meta) {
+    if let Some(deadline) = held_recheck_deadline(&meta).filter(|deadline| *deadline > now) {
         return Ok(Some(deadline));
     }
     let pending = rows
@@ -1318,13 +1447,12 @@ pub fn usage_summary<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
         "metered_since_iso": meta.origin.as_ref().map(|origin| metering::iso_timestamp(origin.metered_since)),
         "metered_since_source": meta.origin.as_ref().map(|origin| origin.source.clone()),
         "fold_reseat": meta.origin.as_ref().and_then(|origin| origin.reseat.clone()),
-        // The ledger's last acknowledgement of each batch-level field: null
-        // before any batch carried it, "absent" when a reply lacked it.
+        // A missing start acknowledgement does not clear a known mismatch.
         "ledger_metered_since": {
             "outcome": meta.ack.since_outcome,
             "stored": meta.ack.since_stored,
             "at": meta.ack.since_at,
-            "incident": meta.ack.since_outcome.as_deref() == Some("refused"),
+            "incident": meta.origin.as_ref().is_some_and(|origin| meta.ack.start().incident(&metering::iso_timestamp(origin.metered_since))),
         },
         "ledger_watermark": {
             "outcome": meta.ack.wm_outcome,

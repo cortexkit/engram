@@ -2181,15 +2181,7 @@ impl EngramAccountDo {
             .in_row_transaction(rows, move |page| usage::seal_and_fold(page, seal_at))
             .await
             .map_err(failed)?;
-        let Some(account) = rows.account_identity().map_err(failed)? else {
-            // The factId embeds the account id, which no request has named
-            // yet. Wait for one rather than guess.
-            usage::set_drain_deadline(rows, Some(now + usage::DRAIN_RETRY_MS)).map_err(failed)?;
-            crate::do_rows::outcome("retry");
-            return Ok(
-                serde_json::json!({"sealed": sealed.facts_added, "sent": 0, "waiting": "account identity"}),
-            );
-        };
+        let account = rows.account_identity().map_err(failed)?;
         let facts = usage::pending_batch(rows, MAX_INGEST_BATCH).map_err(failed)?;
         let meta = rows.usage_meta().map_err(failed)?;
         if let Some(deadline) = usage::held_recheck_deadline(&meta) {
@@ -2201,26 +2193,37 @@ impl EngramAccountDo {
                     serde_json::json!({"sealed":sealed.facts_added,"sent":0,"next":deadline,"held":meta.refused}),
                 );
             }
+        }
+        let (batch, sent) = match usage::prepare_drain_batch(
+            rows,
+            &meta,
+            account.as_deref(),
+            &facts,
+            now,
+        )
+        .map_err(failed)?
+        {
+            usage::DrainBatch::Idle => {
+                let deadline = usage::next_drain_deadline(rows, now, true).map_err(failed)?;
+                usage::set_drain_deadline(rows, deadline).map_err(failed)?;
+                return Ok(
+                    serde_json::json!({"sealed": sealed.facts_added, "sent": 0, "next": deadline}),
+                );
+            }
+            usage::DrainBatch::NeedsIdentity => {
+                usage::set_drain_deadline(rows, Some(now + usage::DRAIN_RETRY_MS))
+                    .map_err(failed)?;
+                crate::do_rows::outcome("retry");
+                return Ok(
+                    serde_json::json!({"sealed": sealed.facts_added, "sent": 0, "waiting": "account identity"}),
+                );
+            }
+            usage::DrainBatch::Ready(prepared) => prepared,
+        };
+        if meta.refused.is_some() {
             // Commit the check time before the network await so another drain cannot duplicate it.
             usage::record_held_recheck(rows, now).map_err(failed)?;
         }
-        let product_starts = usage::product::starts_to_send(rows).map_err(failed)?;
-        if facts.is_empty()
-            && product_starts.is_empty()
-            && !usage::watermark_needs_ack(&meta)
-            && meta.refused.is_none()
-        {
-            let deadline = usage::next_drain_deadline(rows, now, true).map_err(failed)?;
-            usage::set_drain_deadline(rows, deadline).map_err(failed)?;
-            return Ok(
-                serde_json::json!({"sealed": sealed.facts_added, "sent": 0, "next": deadline}),
-            );
-        }
-        let metered_since = meta.origin.as_ref().map(|origin| origin.metered_since);
-        let (mut batch, sent) =
-            usage::build_batch(&account, &facts, meta.watermark, metered_since, now)
-                .map_err(failed)?;
-        batch.metered_since_by_resource = product_starts;
         let fields = usage::BatchFields::of(&batch);
         let result = match self.send_usage_batch(&batch).await {
             Ok(UsageBatchReply::Accepted(response)) => {
@@ -2257,7 +2260,13 @@ impl EngramAccountDo {
                             crate::credit::observe(page, credit, 0)?;
                         }
                         let progressed = report.settled + report.flagged > 0;
-                        let next = usage::next_drain_deadline(page, now, progressed)?;
+                        let start_retry = report
+                            .retry_starts
+                            .then(|| now.saturating_add(usage::DRAIN_RETRY_MS));
+                        let next = usage::next_drain_deadline(page, now, progressed)?
+                            .into_iter()
+                            .chain(start_retry)
+                            .min();
                         usage::set_drain_deadline(page, next)?;
                         crate::do_rows::page(
                             next.is_none_or(|deadline| deadline > now.saturating_add(1)),
@@ -2274,12 +2283,27 @@ impl EngramAccountDo {
                 }
                 // Incidents, not failures: the facts above were applied.
                 // engram never changes its metered_since to match the ledger.
-                if report.metered_since_outcome.as_deref() == Some("refused") {
+                if report.new_service_start_incident {
                     console_error!(
-                        "USAGE INCIDENT: the ledger refused meteredSince {}; it holds {}. engram keeps its value and keeps sending facts",
+                        "USAGE INCIDENT: the ledger answered {} for meteredSince {}; it reports {}. engram keeps its value and keeps sending facts",
+                        report.metered_since_outcome.as_deref().unwrap_or("?"),
                         batch.metered_since.as_deref().unwrap_or("?"),
-                        report.metered_since_stored.as_deref().unwrap_or("?")
+                        report.metered_since_stored.as_deref().unwrap_or("no stored instant")
                     );
+                }
+                for incident in &report.new_resource_start_incidents {
+                    let sent = &batch.metered_since_by_resource[&incident.resource];
+                    if incident.no_origin {
+                        console_error!(
+                            "USAGE INCIDENT: the ledger refused meteredSinceByResource {} {}; no resource origin was recorded. engram keeps its value",
+                            incident.resource, sent
+                        );
+                    } else {
+                        console_error!(
+                            "USAGE INCIDENT: the ledger answered {} for meteredSinceByResource {} {}; it reports {}. engram keeps its value",
+                            incident.outcome, incident.resource, sent, incident.stored.as_deref().unwrap_or("no stored instant")
+                        );
+                    }
                 }
                 if report.watermark_outcome.as_deref() == Some("not_applied") {
                     console_error!(
