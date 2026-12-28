@@ -737,7 +737,7 @@ impl EngramState {
             job_reads: job.map(|job| Arc::new(job_plan::JobReads::new(Arc::clone(job)))),
             repeated: None,
         };
-        let (authenticated, manifest_wire_len) = source.read_manifest_root(
+        let (authenticated, manifest_wire_len, _) = source.read_manifest_root(
             manifest_object_id,
             expected_commit_hash,
             local.as_ref().map(|generation| generation.key_epoch),

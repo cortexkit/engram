@@ -1,5 +1,6 @@
 use crate::*;
 use engram_core::{
+    backup_source::BackupSource,
     commit::{AuthenticatedManifest, CommitRef, ManifestResolveError, ObjRef, PieceReadResult},
     envelope::ObjectType,
     restore::{ObjectReadError, ObjectReadSource, RestoreError},
@@ -169,31 +170,27 @@ impl SiblingDirs {
     }
 }
 
-/// A generation manifest's sealed bytes: the staged copy, else the cloud's.
+/// A generation manifest's sealed bytes: the staged copy, else the cloud's
+/// copy with its optional source header.
 /// Both failures are named, so a cloud that refused or could not be reached
 /// does not read as a manifest that simply does not exist.
-pub(crate) fn read_manifest_wire_pinned(
+fn read_manifest_wire_pinned(
     staged: &std::path::Path,
     cloud: Option<&cloud::CloudTarget>,
     manifest_object_id: &[u8; 16],
     pin: Option<&cloud::CloudRestorePin>,
-) -> Result<Vec<u8>, (String, String)> {
+) -> Result<(Vec<u8>, Option<String>), (String, String)> {
     let local_problem = match std::fs::read(staged) {
-        Ok(wire) => return Ok(wire),
+        Ok(wire) => return Ok((wire, None)),
         Err(error) => format!("staged copy {}: {error}", staged.display()),
     };
-    let cloud_problem = match cloud.map(|cloud| {
-        cloud.get_object_with_restore_pin(
-            manifest_object_id,
-            pin,
-            cloud::object_read_metrics::ObjectReadCaller::Restore,
-        )
-    }) {
-        Some(Ok(Some(wire))) => return Ok(wire),
-        Some(Ok(None)) => "the cloud has no such object".to_string(),
-        Some(Err(error)) => format!("cloud read failed: {error:?}"),
-        None => "no cloud target is configured".to_string(),
-    };
+    let cloud_problem =
+        match cloud.map(|cloud| cloud.get_manifest_with_restore_pin(manifest_object_id, pin)) {
+            Some(Ok(Some(manifest))) => return Ok(manifest),
+            Some(Ok(None)) => "the cloud has no such object".to_string(),
+            Some(Err(error)) => format!("cloud read failed: {error:?}"),
+            None => "no cloud target is configured".to_string(),
+        };
     Err((
         "objects_unavailable".to_string(),
         format!(
@@ -237,9 +234,9 @@ impl StagingSource {
         commit_hash: [u8; 32],
         expected_key_epoch: Option<u32>,
         verifier: Option<&ManifestVerifier>,
-    ) -> Result<(AuthenticatedManifest, u64), (String, String)> {
+    ) -> Result<(AuthenticatedManifest, u64, Option<BackupSource>), (String, String)> {
         use engram_core::envelope::{self, Encoding, ObjectContext};
-        let wire = read_manifest_wire_pinned(
+        let (wire, source_header) = read_manifest_wire_pinned(
             &self.staging_dir.join(hex16(&object_id)),
             self.cloud.as_ref(),
             &object_id,
@@ -282,7 +279,16 @@ impl StagingSource {
         };
         let root =
             verify_root_with_available_chain(object_id, &plaintext, &expected, verifier, ks)?;
-        Ok((root, wire.len() as u64))
+        let source = verifier.and_then(|_| {
+            engram_core::backup_source::open(
+                bmk,
+                ctx.account_id,
+                ctx.keyset_id,
+                &root,
+                source_header.as_deref(),
+            )
+        });
+        Ok((root, wire.len() as u64, source))
     }
 
     pub(crate) fn find_manifest_pieces(&self, ids: &[[u8; 16]]) -> Vec<PieceReadResult> {
