@@ -896,6 +896,7 @@ fn read_receiver_range(
 /// A stream's floor, with the SHA-256 state of its bytes `[0, floor)`.
 struct FloorStart {
     floor: u64,
+    boundary_seq: u64,
     chaining: [u8; 32],
     tail: Vec<u8>,
     at_floor: RunningSha256,
@@ -917,23 +918,39 @@ fn floor_start(
     let Some(at_floor) = RunningSha256::from_parts(chaining, &tail, floor) else {
         return Ok(None);
     };
-    if frozen_floor.is_some_and(|expected| floor != expected)
-        || floor > item.end_offset
+    let frozen = frozen_floor.unwrap_or(floor);
+    if frozen < floor
+        || frozen > item.end_offset
         || seq_head >= i64::MAX as u64
         || (floor == 0 && chaining != RunningSha256::new().chaining_value())
     {
         return Ok(None);
     }
-    Ok(Some(FloorStart {
+    let live = FloorStart {
         floor,
+        boundary_seq: 0,
         chaining,
         tail,
+        at_floor,
+    };
+    if frozen == floor {
+        return Ok(Some(live));
+    }
+    let Some((boundary_seq, at_floor)) = index_checkpoint(conn, item, seq_head, &live, frozen)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(FloorStart {
+        floor: frozen,
+        boundary_seq,
+        chaining: at_floor.chaining_value(),
+        tail: at_floor.tail().to_vec(),
         at_floor,
     }))
 }
 
 /// The indexed SHA-256 state after the stream's bytes `[0, offset)`, with the
-/// sequence of the record ending there (0 at the floor).
+/// sequence of the record ending there (0 at the live floor).
 fn index_checkpoint(
     conn: &rusqlite::Connection,
     item: &CutItem,
@@ -942,7 +959,7 @@ fn index_checkpoint(
     offset: u64,
 ) -> rusqlite::Result<Option<(u64, RunningSha256)>> {
     if offset == start.floor {
-        return Ok(Some((0, start.at_floor.clone())));
+        return Ok(Some((start.boundary_seq, start.at_floor.clone())));
     }
     let Some((seq, state, tail)): Option<(u64, Vec<u8>, Vec<u8>)> = conn
         .query_row(
@@ -957,7 +974,7 @@ fn index_checkpoint(
     };
     Ok(
         RunningSha256::from_parts(fixed_bytes(state, "bad record chaining")?, &tail, offset)
-            .filter(|_| seq > 0 && seq <= seq_head)
+            .filter(|_| seq > start.boundary_seq && seq <= seq_head)
             .map(|state| (seq, state)),
     )
 }
@@ -992,7 +1009,7 @@ fn index_source_range(
         sql_u64(item.end_offset)?
     ])?;
     let mut records = Vec::new();
-    let (mut at, mut previous) = (start.floor, 0);
+    let (mut at, mut previous) = (start.floor, start.boundary_seq);
     while let Some(row) = rows.next()? {
         let (seq, from, end) = (
             get_unsigned::<u64>(row, 0)?,
@@ -1062,6 +1079,33 @@ fn payloads_available(
     )
 }
 
+// A page can skip the first retained record, but not the proof that it
+// starts at the frozen floor and follows the record that ended there.
+fn index_starts_at_floor(
+    conn: &rusqlite::Connection,
+    item: &CutItem,
+    seq_head: u64,
+    origin: &FloorStart,
+) -> rusqlite::Result<bool> {
+    let first = conn
+        .query_row(
+            "SELECT seq,start_offset FROM session_record_index INDEXED BY session_record_index_stream
+             WHERE session_ref=?1 AND stream=?2 AND end_offset>?3 AND end_offset<=?4
+             ORDER BY end_offset,seq LIMIT 1",
+            params![
+                item.session_ref,
+                item.stream,
+                sql_u64(origin.floor)?,
+                sql_u64(item.end_offset)?
+            ],
+            |r| Ok((get_unsigned::<u64>(r, 0)?, get_unsigned::<u64>(r, 1)?)),
+        )
+        .optional()?;
+    Ok(first.is_some_and(|(seq, start)| {
+        start == origin.floor && seq > origin.boundary_seq && seq <= seq_head
+    }))
+}
+
 fn walk_source_range(
     conn: &rusqlite::Connection,
     item: &CutItem,
@@ -1074,7 +1118,6 @@ fn walk_source_range(
     };
     let checkpoint = |offset| index_checkpoint(conn, item, seq_head, &origin, offset);
     let floor = origin.floor;
-    let at_floor = origin.at_floor.clone();
     let mut range = HubSourceRange {
         floor,
         chaining: origin.chaining,
@@ -1088,6 +1131,12 @@ fn walk_source_range(
         if page.start > page.end
             || page.end > item.end_offset
             || !checkpoint(item.end_offset)?.is_some_and(|(_, state)| state.finish() == item.digest)
+        {
+            return Ok(None);
+        }
+        if origin.boundary_seq != 0
+            && floor < item.end_offset
+            && !index_starts_at_floor(conn, item, seq_head, &origin)?
         {
             return Ok(None);
         }
@@ -1129,9 +1178,9 @@ fn walk_source_range(
         sql_u64(from)?,
         sql_u64(through)?
     ])?;
-    let mut previous = 0;
+    let mut previous = origin.boundary_seq;
     let mut started = page.is_none();
-    let mut hash = at_floor.clone();
+    let mut hash = origin.at_floor.clone();
     while let Some(row) = rows.next()? {
         let (seq, start, end) = (
             get_unsigned::<u64>(row, 0)?,
@@ -1511,8 +1560,10 @@ impl EngramStore {
 
     /// The upload's check of a sealed item: its boundaries and midstate from
     /// the record index, anchored to the digest at its end. Reads no payload,
-    /// so it holds the store connection only briefly; the frame reads that
-    /// follow check each record's bytes against the same index states.
+    /// so it holds the store connection only briefly. A recovered floor's
+    /// midstate is checked against the first retained record's indexed state
+    /// when that record's payload is read. An empty range checks the recovered
+    /// midstate directly against the item digest.
     pub fn verify_hub_source_range(
         &self,
         row: &CutRow,
@@ -3206,6 +3257,8 @@ fn io_import_error(error: std::io::Error) -> rusqlite::Error {
 mod abort_tests;
 #[cfg(test)]
 mod chunk_tests;
+#[cfg(test)]
+mod frozen_floor_tests;
 #[cfg(test)]
 mod source_read_tests;
 
