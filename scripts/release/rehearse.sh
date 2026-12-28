@@ -8,6 +8,7 @@
 # Windows, for targets of that system. It runs the same scripts, in the same
 # order, as .github/workflows/release.yml. macOS archives get an ad hoc
 # signature, because the Developer ID certificate exists only on GitHub.
+# The list of causes Engram can report and its checksum go beside the verified archives.
 #
 # --programs packages <dir>/<target>/ck-engram[.exe] instead of building it. Use
 # it when release-build.sh ran on a computer without network access, where the
@@ -26,6 +27,11 @@ programs=''
 while [[ "${1:-}" == --* ]]; do
     case "$1" in
         --programs) programs=${2:?--programs needs a folder}; shift ;;
+        --help)
+            printf '%s\n' "usage: $0 [--programs <dir>] <output-dir> <target>..." \
+                'Verify release archives without publishing; --programs packages existing binaries.' \
+                'The output includes causes-engram.json and its .sha256 beside the archives.'
+            exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 1 ;;
     esac
     shift
@@ -40,6 +46,7 @@ system=$(uname -s)
 case "$system" in
     MINGW*|MSYS*|CYGWIN*) python=python system=Windows ;;
 esac
+"$python" scripts/release/assets.py causes-pair "$output" --check-only
 tools=$PWD/target/release-tools
 version=$(bash scripts/release/crate-version.sh)
 if [[ -n "${RELEASE_REVISION:-}" ]]; then
@@ -125,5 +132,6 @@ for target in "$@"; do
     )
 done
 
+"$python" scripts/release/assets.py causes-pair "$output"
 printf '\nREHEARSAL of %s at %s: not published.\n' "$version" "$revision"
 cat "$output"/*.sha256

@@ -41,8 +41,10 @@ STORE = "store.db"
 # The documentation site needs the page that matches the installed version.
 PAGE = "module-engram.md"
 MANIFEST = "release-manifest.json"
+CAUSES = "causes-engram.json"
+CAUSES_CHECKSUM = f"{CAUSES}.sha256"
 # What a release carries beside the archives.
-PUBLISHED_BESIDE = {PAGE, f"{PAGE}.sha256", MANIFEST}
+PUBLISHED_BESIDE = {PAGE, f"{PAGE}.sha256", MANIFEST, CAUSES, CAUSES_CHECKSUM}
 WORKFLOW = ".github/workflows/release.yml"
 
 
@@ -71,6 +73,31 @@ def checksum(path):
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return f"{digest.hexdigest()}  {path.name}\n".encode("ascii")
+
+
+def causes_pair():
+    source = ROOT / CAUSES
+    return {CAUSES: source.read_bytes(), CAUSES_CHECKSUM: checksum(source)}
+
+
+def check_causes_pair(directory, pair, *, optional=False):
+    present = {name for name in pair if os.path.lexists(directory / name)}
+    if optional and not present:
+        return False
+    if missing := pair.keys() - present:
+        raise ValueError(f"{directory}: causes pair is incomplete; missing {sorted(missing)}")
+    for name, expected in pair.items():
+        path = directory / name
+        if path.is_symlink() or not path.is_file() or path.read_bytes() != expected:
+            raise ValueError(f"{path}: differs from the causes pair for this checkout")
+    return True
+
+
+def attach_causes(directory, pair):
+    if not check_causes_pair(directory, pair, optional=True):
+        for name, content in pair.items():
+            with (directory / name).open("xb") as destination:
+                destination.write(content)
 
 
 def archive_member(archive, target):
@@ -150,9 +177,24 @@ def reported_commit(revision):
 CANNOT_RUN = "cannot-run"
 
 
+def program_command(executable, argument):
+    return [*shlex.split(os.environ.get("RELEASE_RUNNER", "")), str(executable), argument]
+
+
 def run_program(executable, argument):
-    command = [*shlex.split(os.environ.get("RELEASE_RUNNER", "")), str(executable), argument]
-    return subprocess.check_output(command, text=True, timeout=60).strip()
+    return subprocess.check_output(program_command(executable, argument), text=True, timeout=60).strip()
+
+
+def check_program_causes(executable):
+    expected = (ROOT / CAUSES).read_bytes()
+    if os.environ.get("RELEASE_RUNNER") == CANNOT_RUN:
+        if expected not in executable.read_bytes():
+            raise ValueError(f"the program does not contain the exact {CAUSES} bytes")
+        return f"--causes NOT RUN; the program contains the exact {CAUSES} bytes"
+    actual = subprocess.check_output(program_command(executable, "--causes"), timeout=60)
+    if actual != expected:
+        raise ValueError(f"--causes stdout differs from {CAUSES}")
+    return f"--causes stdout matches {CAUSES} byte for byte"
 
 
 def check_identity(executable, version, revision):
@@ -268,7 +310,9 @@ def verify_target(args):
             subprocess.run(["bash", str(ROOT / "scripts/check-release-binaries.sh"), str(executable)], check=True)
         elif args.target.startswith("windows-"):
             subprocess.run([sys.executable, str(ROOT / "scripts/check-windows-imports.py"), str(executable)], check=True)
-        print(f"{path.name}: {check_identity(executable, args.version, args.revision)}, full commit {args.revision}")
+        identity = check_identity(executable, args.version, args.revision)
+        causes = check_program_causes(executable)
+        print(f"{path.name}: {identity}, full commit {args.revision}; {causes}")
     sidecar = path.with_suffix(".zip.sha256")
     expected = checksum(path)
     if args.target == MAC_TARGET:
@@ -366,13 +410,18 @@ def assemble(args):
     if args.without and not args.dry_run:
         raise ValueError("--without is only for a rehearsal: a release needs every archive")
     targets = [target for target in TARGETS if target not in args.without]
-    check_inventory(args.directory, archive_files(targets))
+    pair = causes_pair()
+    expected = archive_files(targets)
+    if check_causes_pair(args.directory, pair, optional=True):
+        expected.update(pair)
+    check_inventory(args.directory, expected)
     checked = check_archives(args.directory, targets)
     manifest = release_manifest(args.directory, targets, args.revision, floor)
     args.output.mkdir(parents=True)
     for path in checked:
         shutil.copyfile(path, args.output / path.name)
     attach_page(args.page, args.output)
+    attach_causes(args.output, pair)
     (args.output / MANIFEST).write_text(manifest, encoding="utf-8")
     check_inventory(args.output, archive_files(targets) | PUBLISHED_BESIDE)
     print(f"Verified {len(targets)} ZIPs and sidecars; prepared the release in {args.output}")
@@ -390,6 +439,7 @@ def check_release(args):
         raise ValueError(f"{PAGE}: differs from {args.page} at {args.revision}")
     if (args.directory / f"{PAGE}.sha256").read_bytes() != checksum(page):
         raise ValueError(f"{PAGE}.sha256: checksum does not match the page")
+    check_causes_pair(args.directory, causes_pair())
     manifest = args.directory / MANIFEST
     expected = release_manifest(args.directory, TARGETS, args.revision, core_floor(dry_run=False))
     if manifest.read_text(encoding="utf-8") != expected:
@@ -453,21 +503,27 @@ def main():
     packaging.add_argument("directory", type=Path)
     packaging.add_argument("target", choices=PLAIN_TARGETS)
     packaging.add_argument("--notices", type=Path, required=True, help="license texts to add as " + NOTICES)
-    verification = commands.add_parser("verify-target")
+    verification = commands.add_parser(
+        "verify-target", help="verify an archive, including its program's --causes bytes",
+        description=f"Verify an archive and compare its program's raw --causes output with {CAUSES}.",
+    )
     verification.add_argument("directory", type=Path)
     verification.add_argument("target", choices=TARGETS)
     verification.add_argument("version")
     verification.add_argument("revision")
-    assembly = commands.add_parser("assemble")
-    assembly.add_argument("directory", type=Path)
-    assembly.add_argument("output", type=Path)
+    assembly = commands.add_parser("assemble", help="assemble a release folder with the module page and causes pair")
+    assembly.add_argument("directory", type=Path, help="archives and checksums, optionally with the exact causes pair")
+    assembly.add_argument("output", type=Path, help="new release folder (must not already exist)")
     assembly.add_argument("revision")
     assembly.add_argument("--page", type=Path, required=True, help="Markdown module page to attach as " + PAGE)
     assembly.add_argument("--dry-run", action="store_true")
     assembly.add_argument("--without", action="append", default=[], choices=TARGETS,
                           help="rehearse without this target's archive (needs --dry-run)")
     commands.add_parser("check-floor")
-    finished = commands.add_parser("check-release", help="check a finished release folder against a commit")
+    pair = commands.add_parser("causes-pair", help="attach the exact causes registry and checksum beside the archives")
+    pair.add_argument("directory", type=Path)
+    pair.add_argument("--check-only", action="store_true", help="accept either no pair or the exact pair, without writing")
+    finished = commands.add_parser("check-release", help="check a finished release folder, including its causes pair")
     finished.add_argument("directory", type=Path)
     finished.add_argument("revision")
     finished.add_argument("--page", type=Path, required=True)
@@ -489,6 +545,12 @@ def main():
             assemble(args)
         elif args.command == "check-floor":
             print(f"requires_core: {core_floor(dry_run=False)}")
+        elif args.command == "causes-pair":
+            pair = causes_pair()
+            if args.check_only:
+                check_causes_pair(args.directory, pair, optional=True)
+            else:
+                attach_causes(args.directory, pair)
         elif args.command == "check-release":
             check_release(args)
         elif args.command == "tested-run":
