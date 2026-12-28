@@ -2,17 +2,17 @@ use super::*;
 use engram_core::session_index::encode_record_frame;
 use rusqlite::{params, Connection};
 
-pub(super) const B: &str = "reserved:b";
-pub(super) const SIZE: usize = 67;
-pub(super) const FLOOR: usize = 2 * SIZE;
-pub(super) const MAIN: [u8; 5] = [1, 4, 6, 8, 9];
-pub(super) const SIBLING: [u8; 4] = [2, 3, 5, 7];
+pub(in crate::hub_cut_jobs) const B: &str = "reserved:b";
+pub(in crate::hub_cut_jobs) const SIZE: usize = 67;
+pub(in crate::hub_cut_jobs) const FLOOR: usize = 2 * SIZE;
+pub(in crate::hub_cut_jobs) const MAIN: [u8; 5] = [1, 4, 6, 8, 9];
+pub(in crate::hub_cut_jobs) const SIBLING: [u8; 4] = [2, 3, 5, 7];
 
-pub(super) fn payloads(seqs: &[u8]) -> Vec<u8> {
+pub(in crate::hub_cut_jobs) fn payloads(seqs: &[u8]) -> Vec<u8> {
     seqs.iter().flat_map(|&seq| [seq; SIZE]).collect()
 }
 
-pub(super) fn populate(store: &EngramStore) -> [CutItem; 2] {
+pub(in crate::hub_cut_jobs) fn populate(store: &EngramStore) -> [CutItem; 2] {
     let (mut main, mut sibling) = (0, 0);
     for seq in 1..=9 {
         let (stream, offset) = if MAIN.contains(&seq) {
@@ -38,7 +38,7 @@ pub(super) fn populate(store: &EngramStore) -> [CutItem; 2] {
     })
 }
 
-pub(super) fn save_row(db: &Connection, row: &Value) {
+pub(in crate::hub_cut_jobs) fn save_row(db: &Connection, row: &Value) {
     assert_eq!(
         db.execute(
             "UPDATE session_cuts SET data=?2 WHERE cut_id=?1",
@@ -49,11 +49,11 @@ pub(super) fn save_row(db: &Connection, row: &Value) {
     );
 }
 
-pub(super) fn floor_key() -> String {
+pub(in crate::hub_cut_jobs) fn floor_key() -> String {
     format!("{}/{A}", crate::hex16(&SESSION))
 }
 
-pub(super) fn seed_frozen_floor(db: &Connection, state: &EngramState) -> Value {
+pub(in crate::hub_cut_jobs) fn seed_frozen_floor(db: &Connection, state: &EngramState) -> Value {
     let store = state.store.as_ref().unwrap();
     let mut row = serde_json::to_value(store.session_cut(ID).unwrap().unwrap()).unwrap();
     let floor = &mut row["hub_floors"][floor_key()];

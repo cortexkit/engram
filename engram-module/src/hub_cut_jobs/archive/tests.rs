@@ -5,6 +5,8 @@ use engram_store::archives::{ArchiveIdOwner, ArchiveRestoreLink};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::io::{Read, SeekFrom, Write};
 
+mod frozen_floor;
+
 const ID: Id = [0x73; 16];
 const OTHER: Id = [0x74; 16];
 const BYTES: &[u8] = b"frozen conversation records";
