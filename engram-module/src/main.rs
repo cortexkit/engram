@@ -181,6 +181,15 @@ pub(crate) fn main() -> std::process::ExitCode {
             }
         }
     }
+    if cli::wants_causes(&args) {
+        return match cli::write_causes() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("ck-engram: causes: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
 
     if let Err(error) = real_main() {
         // Print through `Display`, never `Debug`, so a missing `--subc`
