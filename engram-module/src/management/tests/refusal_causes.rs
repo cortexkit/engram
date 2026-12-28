@@ -34,6 +34,142 @@ fn invalid_cause() -> Value {
 }
 
 #[tokio::test]
+async fn worker_text_cannot_supply_a_clock_cause_live_or_on_replay() {
+    use crate::backup_app::request_keys::{Refusal, RequestKey, Scope};
+    use crate::management::app_causes::AppContext;
+
+    let _kdf = kdf();
+    let (path, state) = ceremony_test_state();
+    state.enroll(&json!({"localOnly":true})).unwrap();
+    let state = Arc::new(state);
+    bind_operator(&state, 9, 3);
+    let method = backup_app::jobs::EXPORT_START;
+    let params = json!({"requestKey":"stored-refusal"});
+    let header = call(3, method, params.clone()).header;
+    let app = AppContext::for_request(
+        &header,
+        Some(method),
+        state.management_routes.lock().unwrap().get(&9),
+    );
+    assert!(app.is_some());
+    let (tx, mut rx) = mpsc::channel(1);
+
+    // The rejection is ordinary Worker data, not a result of the signed
+    // sign-in clock check. Legacy naming still finds its marker in the text.
+    let failure = crate::cloud_route_error(cloud::CloudError::Rejected(
+        409,
+        json!({"code":"clock_wrong", "detail":"diagnostic: [clock_wrong]"}).to_string(),
+    ));
+    assert_eq!(failure.0, "gateway_refused");
+    crate::send_route_error(&tx, 1, 9, 3, 43, &failure.0, &failure.1)
+        .await
+        .unwrap();
+    let legacy_raw = rx.recv().await.unwrap();
+    assert_eq!(decode_error(&legacy_raw)["code"], "clock_wrong");
+    crate::management::app_causes::refuse(&tx, &header, app, &failure.0, &failure.1)
+        .await
+        .unwrap();
+    let raw = rx.recv().await.unwrap();
+
+    let refusal = Refusal::from(failure);
+    assert_eq!(refusal.code, "clock_wrong");
+    backup_app::jobs::refuse(&tx, &header, refusal.clone(), None)
+        .await
+        .unwrap();
+    let legacy_named = rx.recv().await.unwrap();
+    backup_app::jobs::refuse(&tx, &header, refusal.clone(), app)
+        .await
+        .unwrap();
+    let named = rx.recv().await.unwrap();
+
+    // Older answers store only the code and detail, so replay cannot recover
+    // proof that the clock was checked.
+    let key = RequestKey::parse(method, &mut params.clone()).unwrap();
+    let scope = Scope::read(&state).unwrap();
+    assert_eq!(
+        key.commit(&scope, |_, _| Ok(Err(refusal)))
+            .unwrap_err()
+            .code,
+        "clock_wrong"
+    );
+    handle_frame(call(3, method, params), &tx, &state)
+        .await
+        .unwrap();
+    let replayed = rx.recv().await.unwrap();
+    for (name, actual, legacy) in [
+        ("live raw", &raw, &legacy_raw),
+        ("live named", &named, &legacy_named),
+        ("keyed replay", &replayed, &legacy_named),
+    ] {
+        assert_eq!(decode_error(actual), decode_error(legacy), "{name}");
+        assert_eq!(actual.body, legacy.body, "{name}");
+    }
+    drop(scope);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn worker_publication_code_does_not_pass_for_a_local_code() {
+    publication_refusal_without_cause(
+        json!({"code":"publish_cloud_not_configured"}),
+        "publish_cloud_publish_terminal",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn worker_diagnostic_cannot_supply_a_storage_ceiling_cause() {
+    publication_refusal_without_cause(
+        json!({"code":"other", "detail":"This error is unrelated to storage_ceiling_exceeded."}),
+        "publish_storage_ceiling_exceeded",
+    )
+    .await;
+}
+
+async fn publication_refusal_without_cause(body: Value, legacy_code: &str) {
+    use crate::management::app_causes::AppContext;
+    use crate::publication::recovery::{
+        classify_publish_recovery, publish_phase_error, PublishRecoveryAction,
+    };
+
+    let body = body.to_string();
+    let refusal = cloud::classify_publish_refusal(409, body.clone());
+    let PublishRecoveryAction::Terminal { code, detail } =
+        classify_publish_recovery(&cloud::CloudError::PublishRefusal(refusal), 0)
+    else {
+        panic!("the Worker refusal must be terminal");
+    };
+    let (code, message) = publish_phase_error((code, detail));
+    assert_eq!(code, legacy_code);
+    assert!(message.contains(&body));
+
+    let state = EngramState::default();
+    bind_operator(&state, 9, 3);
+    let header = call(3, BACKUP_PUBLISH_OP, json!({})).header;
+    let app = AppContext::for_request(
+        &header,
+        Some(BACKUP_PUBLISH_OP),
+        state.management_routes.lock().unwrap().get(&9),
+    );
+    assert!(app.is_some());
+    let (tx, mut rx) = mpsc::channel(1);
+    send_route_error(&tx, 1, 9, 3, 43, &code, &message)
+        .await
+        .unwrap();
+    let legacy = rx.recv().await.unwrap();
+    crate::management::app_causes::refuse(&tx, &header, app, &code, &message)
+        .await
+        .unwrap();
+    let response = rx.recv().await.unwrap();
+    assert_eq!(
+        decode_error(&response),
+        json!({"code":code,"message":message})
+    );
+    assert_eq!(response.body, legacy.body);
+}
+
+#[tokio::test]
 async fn both_early_refusals_keep_captured_eligibility_after_close_and_rebind() {
     for development_member in [false, true] {
         let run = |admitted, replacement, expected| async move {
@@ -389,41 +525,25 @@ async fn refusal_shaping_preserves_the_original_detail_and_unmapped_errors() {
             assert_eq!(reply.body, serde_json::to_vec(&original).unwrap());
         }
     }
-    for (code, message, expected_code, group) in [
-        (
-            "archive_unreadable",
-            "password".into(),
-            "archive_unreadable",
-            "other",
-        ),
-        (
-            "cloud_unreachable",
-            https::LocalFault::Clock.mark("signed-in cloud rejected the time"),
-            "clock_wrong",
-            "settings",
-        ),
-    ] {
-        let original = route_error_body(code, &message).unwrap();
-        send_route_error_body(&tx, 1, 9, 3, 43, original.clone(), None)
-            .await
-            .unwrap();
-        let legacy = decode_error(&rx.recv().await.unwrap());
-        send_route_error_body(&tx, 1, 9, 3, 43, original, Some(app.classify(code)))
-            .await
-            .unwrap();
-        let mut observed = decode_error(&rx.recv().await.unwrap());
-        assert_eq!(observed["code"], expected_code);
-        assert_eq!(
-            observed["detail"]["causes"],
-            json!([{"code":expected_code,"group":group}])
-        );
-        if legacy.get("detail").is_some() {
-            observed["detail"].as_object_mut().unwrap().remove("causes");
-        } else {
-            observed.as_object_mut().unwrap().remove("detail");
-        }
-        assert_eq!(observed, legacy);
-    }
+    let original = route_error_body("archive_unreadable", "password").unwrap();
+    send_route_error_body(
+        &tx,
+        1,
+        9,
+        3,
+        43,
+        original.clone(),
+        Some(app.classify("archive_unreadable")),
+    )
+    .await
+    .unwrap();
+    let mut observed = decode_error(&rx.recv().await.unwrap());
+    assert_eq!(
+        observed["detail"]["causes"],
+        json!([{"code":"archive_unreadable","group":"other"}])
+    );
+    observed["detail"].as_object_mut().unwrap().remove("causes");
+    assert_eq!(observed, original);
 
     let original = route_error_body("unavailable", "try later").unwrap();
     send_route_error_body(

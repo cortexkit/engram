@@ -34,11 +34,6 @@
     "sent_at": "Paired desktop management admission, Error detail.causes (except excluded methods)",
     "evidence": "engram-module/src/management/mod.rs: refuse_restricted_caller; management::tests::refusal_causes::paired_management_admission_refusal_does_not_enrich_excluded_methods"
   },
-  "clock_wrong": {
-    "condition": "Engram names the signed request clock refusal as its local clock fault.",
-    "sent_at": "management cloud operation after local fault naming, Error detail.causes",
-    "evidence": "engram-module/src/https.rs: LocalFault::Clock; enrollment/chain.rs: cloud_route_error; management::tests::refusal_causes::refusal_shaping_preserves_the_original_detail_and_unmapped_errors"
-  },
   "cloud_purged": {
     "condition": "A publication is refused because the cloud account is gone.",
     "sent_at": "backup.publish, Error detail.causes",
@@ -163,11 +158,6 @@
     "condition": "Capture for publication finds that the cloud backup was purged.",
     "sent_at": "backup.run, Error detail.causes",
     "evidence": "engram-module/src/capture/run.rs: backup_run_management; enrollment/tests/account_gone.rs"
-  },
-  "publish_storage_ceiling_exceeded": {
-    "condition": "Engram classifies the cloud refusal as exceeding the storage ceiling.",
-    "sent_at": "backup.publish, Error detail.causes",
-    "evidence": "engram-module/src/cloud.rs: classify_publish_refusal; publication/recovery.rs: classify_publish_recovery"
   },
   "quota_below_used": {
     "condition": "The cloud refuses to lower the quota below the stored usage.",

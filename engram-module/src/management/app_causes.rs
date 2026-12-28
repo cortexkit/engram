@@ -64,13 +64,21 @@ impl RefusalContext<'_> {
     pub(crate) fn enrich(
         self,
         error: &Value,
-        local_fault: Option<crate::https::LocalFault>,
+        legacy_fault: Option<crate::https::LocalFault>,
     ) -> Option<Value> {
-        let code = match (self.code, local_fault) {
-            (OuterCode::Classified(_), Some(fault)) => OuterCode::Classified(fault.code()),
-            (code, _) => code,
-        };
-        let cause = causes::entry(None, Some(code), Observations::default(), None)?;
+        // Legacy fault naming searches diagnostic text. The storage ceiling
+        // classifier also accepts a token anywhere in a legacy Worker reply.
+        // Keep the old replies, but neither a surfaced code nor a replay can
+        // prove which evidence established the condition.
+        if legacy_fault.is_some()
+            || matches!(
+                self.code,
+                OuterCode::Classified("clock_wrong" | "publish_storage_ceiling_exceeded")
+            )
+        {
+            return None;
+        }
+        let cause = causes::entry(None, Some(self.code), Observations::default(), None)?;
         match error.get("detail") {
             // Leave an existing list (including an invalid one) untouched.
             Some(Value::Object(detail)) if !detail.contains_key("causes") => (),
