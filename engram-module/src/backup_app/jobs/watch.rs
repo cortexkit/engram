@@ -1,6 +1,7 @@
-use super::{blocking, job_id, unknown_job, Refusal, Scope};
+use super::{blocking, job_id, unknown_job, with_status_causes, Refusal, Scope};
 use crate::management::app_causes::{AppContext, BackupObservation};
-use crate::{send_route_error_body, session_offsets_watch::emit, EngramState, ModuleError};
+use crate::session_offsets_watch::{emit, emit_with_causes};
+use crate::{send_route_error_body, EngramState, ModuleError};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use subc_protocol::{EnvelopeHeader, ErrorBody, Frame, FrameType};
@@ -83,7 +84,7 @@ pub(crate) async fn start(
             biased;
             _ = cancel.cancelled() => Ok(()),
             _ = writer.closed() => { state.backup_jobs.watches.finish(key, &cancel); return; },
-            result = stream(&state, &writer, &header, id) => result,
+            result = stream(&state, &writer, &header, id, app) => result,
         };
         let result = match result {
             Ok(()) => emit(&writer, &header, FrameType::StreamEnd, json!({})).await,
@@ -102,6 +103,7 @@ async fn stream(
     writer: &mpsc::Sender<Frame>,
     header: &EnvelopeHeader,
     id: [u8; 16],
+    app: Option<AppContext>,
 ) -> Result<(), Refusal> {
     let mut enrollment = state
         .keystore
@@ -127,7 +129,9 @@ async fn stream(
         if (status.phase.terminal() || Instant::now() >= next_progress)
             && previous.as_ref() != Some(&value)
         {
-            emit(writer, header, FrameType::StreamData, value.clone())
+            // Only a change in the legacy status should trigger an event.
+            let enriched = app.and_then(|_| with_status_causes(&value));
+            emit_with_causes(writer, header, &value, enriched.as_ref())
                 .await
                 .map_err(|_| {
                     Refusal::new("internal_error", "The job status could not be delivered.")

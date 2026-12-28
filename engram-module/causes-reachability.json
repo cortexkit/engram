@@ -66,23 +66,28 @@
   },
   "export_failed": {
     "condition": "Writing the output of an export fails.",
-    "sent_at": "engram.export_generation, Error detail.causes",
-    "evidence": "engram-module/src/publication/mod.rs: export_generation and export_generation_inner"
+    "sent_at": "engram.export_generation Error detail.causes; failed export.status result.causes and job.watch causes",
+    "evidence": "engram-module/src/publication/mod.rs: export_generation and export_generation_inner; backup_app/contract_samples.rs: job_replies"
   },
   "export_incomplete": {
     "condition": "One or more selected objects could not be exported completely.",
-    "sent_at": "engram.export_generation, Error detail.causes",
+    "sent_at": "engram.export_generation Error detail.causes; failed export.status result.causes and job.watch causes",
     "evidence": "engram-module/src/publication/mod.rs: export_generation; engram-module/src/export.rs: assert_management_export_incomplete"
   },
   "internal_error": {
-    "condition": "A blocking management operation panics or cannot complete its task.",
-    "sent_at": "management operation, Error detail.causes",
-    "evidence": "engram-module/src/management/mod.rs: run_management_op; management/tests/routes.rs: a_panicking_management_op_still_answers_its_caller"
+    "condition": "A blocking management operation panics or cannot complete its task, or a recorded restore or export job panics.",
+    "sent_at": "management operation Error detail.causes; failed restore.status or export.status result.causes and job.watch causes",
+    "evidence": "engram-module/src/management/mod.rs: run_management_op; management/tests/routes.rs: a_panicking_management_op_still_answers_its_caller; backup_app/jobs.rs: Jobs::start"
+  },
+  "interrupted_by_restart": {
+    "condition": "A recorded job stopped during restart without a more specific recovery outcome.",
+    "sent_at": "failed restore.status or export.status result.causes and job.watch causes",
+    "evidence": "engram-module/src/backup_app/jobs/recovery.rs: recover_scoped; backup_app/jobs/tests.rs: boot_reconciles_job_states_and_replays_an_unanswered_start"
   },
   "invalid_request": {
-    "condition": "The management request is undecodable or contains a member the build does not accept.",
-    "sent_at": "management early refusal, Error detail.causes",
-    "evidence": "engram-module/src/management/mod.rs: handle_management_request_with_policy; management::tests::refusal_causes::both_early_refusals_keep_captured_eligibility_after_close_and_rebind"
+    "condition": "The management request is undecodable or contains a member the build does not accept, or a recorded restore rejects a traversal in a selected path.",
+    "sent_at": "management early refusal Error detail.causes; failed restore.status result.causes and job.watch causes",
+    "evidence": "engram-module/src/management/mod.rs: handle_management_request_with_policy; management::tests::refusal_causes::both_early_refusals_keep_captured_eligibility_after_close_and_rebind; backup_app/contract_samples.rs: job_replies"
   },
   "keys_missing": {
     "condition": "Enrollment exists but its keys are absent from the vault.",
@@ -191,8 +196,13 @@
   },
   "restore_failed": {
     "condition": "A restore installation fails without a more specific classified error.",
-    "sent_at": "restore.run, Error detail.causes",
-    "evidence": "engram-module/src/restore_runtime/mod.rs: restore_install_refusal"
+    "sent_at": "restore.run Error detail.causes; failed restore.status result.causes and job.watch causes",
+    "evidence": "engram-module/src/restore_runtime/mod.rs: restore_install_refusal; backup_app/jobs/recovery.rs: recover_scoped; backup_app/jobs/tests.rs: boot_reconciles_job_states_and_replays_an_unanswered_start"
+  },
+  "restore_from_another_machine": {
+    "condition": "The authenticated restore source is known to have been written by another computer.",
+    "sent_at": "restore.run result.warnings[].causes; restore.status result.result.warnings[].causes; job.watch result.warnings[].causes",
+    "evidence": "engram-module/src/restore_runtime/source.rs: RestoreOrigin::warning; backup_app/contract_samples/vault_restore.rs: vault_restore_contract_samples_match_production_replies"
   },
   "restore_installing": {
     "condition": "A running job refuses cancellation during installation.",
@@ -201,13 +211,18 @@
   },
   "restore_journal_failed": {
     "condition": "The journal write fails before or during a database install.",
-    "sent_at": "restore.run, Error detail.causes",
+    "sent_at": "restore.run Error detail.causes; failed restore.status result.causes and job.watch causes",
     "evidence": "engram-module/src/restore_runtime/mod.rs: restore_install_refusal"
+  },
+  "restore_origin_unknown": {
+    "condition": "The restore result contains the existing unresolved-origin warning. No fresh restore is known to reach this warning: authentication and origin resolution check the same digest, signature and roster keys.",
+    "sent_at": "restore.run result.warnings[].causes; restore.status result.result.warnings[].causes; job.watch result.warnings[].causes",
+    "evidence": "engram-module/src/restore_runtime/source.rs: restore_origin and RestoreOrigin::warning; fallback covered by restore_runtime/tests/origin.rs and a recorded-status fixture in backup_app/jobs/tests/reply_causes.rs; neither establishes a production emitter"
   },
   "restore_paths_unmatched": {
     "condition": "The selection contains a path that matches no restorable files.",
-    "sent_at": "restore.run, Error detail.causes",
-    "evidence": "engram-module/src/approval.rs: prepare_call"
+    "sent_at": "restore.run Error detail.causes; failed restore.status result.causes and job.watch causes",
+    "evidence": "engram-module/src/approval.rs: prepare_call; backup_app/contract_samples.rs: job_replies"
   },
   "restore_pin_failed": {
     "condition": "A cloud read pin cannot be acquired for the source.",
@@ -255,9 +270,9 @@
     "evidence": "engram-module/src/restore_runtime/mod.rs: restore_install_refusal"
   },
   "restore_recovery_pending": {
-    "condition": "An unfinished restore blocks management work before its operation can run.",
-    "sent_at": "restore.run or project operations, Error detail.causes",
-    "evidence": "engram-module/src/restore_runtime/recovery.rs: recovery_request_refusal; management/mod.rs: recovery gate"
+    "condition": "An unfinished restore blocks management work before its operation can run, or a recorded job still needs journal recovery after a restart.",
+    "sent_at": "restore.run or project operations Error detail.causes; failed restore.status result.causes and job.watch causes",
+    "evidence": "engram-module/src/restore_runtime/recovery.rs: recovery_request_refusal; management/mod.rs: recovery gate; backup_app/jobs/recovery.rs: recover_scoped"
   },
   "restore_target_unsafe": {
     "condition": "A private restore target does not meet the safety checks.",
@@ -276,8 +291,8 @@
   },
   "unknown_job": {
     "condition": "No unexpired job of the requested kind has this ID.",
-    "sent_at": "restore.status, export.status or job.watch error, Error detail.causes",
-    "evidence": "engram-module/src/backup_app/jobs.rs: unknown_job; management::tests::refusal_causes::restore_export_archive_and_watch_refusals_are_enriched_at_egress"
+    "sent_at": "restore.status, export.status, restore.cancel, export.cancel or job.watch Error detail.causes",
+    "evidence": "engram-module/src/backup_app/jobs.rs: unknown_job; backup_app/jobs/tests.rs: validation_and_synchronous_guard_refuse_without_a_job_and_replay"
   },
   "upload_paused_by_person": {
     "condition": "A pause actually asked this upload to stop, rather than merely holding at reply time.",

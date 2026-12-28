@@ -149,6 +149,33 @@ fn vault_restore_contract_samples_match_production_replies() {
         rt.block_on(observe(&mut route, &params, Some("restore_target_unsafe"))),
     );
     assert!(fs::read_dir(&unsafe_root).unwrap().next().is_none());
+
+    rt.block_on(async {
+        let target = make_target(&targets, "job", 0o700);
+        let corr = route
+            .request(
+                "restore.start",
+                json!({
+                    "device":source_device, "generation":generation, "targetRoot":target,
+                    "paths":PATHS, "requestKey":"another-computer"
+                }),
+            )
+            .await;
+        let started = route.next(corr, FrameType::Response).await;
+        let id = &started["result"]["jobId"];
+        let watched = super::finished_job(&mut route, id, "done").await;
+        let corr = route.request("restore.status", json!({"jobId":id})).await;
+        let polled = route.next(corr, FrameType::Response).await;
+        assert_eq!(polled["result"], watched);
+        assert!(watched.get("causes").is_none());
+        assert_eq!(
+            watched["result"]["warnings"],
+            json!([{
+                "code":"restore_from_another_machine", "author":source_device,
+                "causes":[{"code":"restore_from_another_machine","group":"other"}]
+            }])
+        );
+    });
     drop(route);
     drop(source);
     fs::remove_dir_all(&home).unwrap();
@@ -157,6 +184,16 @@ fn vault_restore_contract_samples_match_production_replies() {
 
     let mut fixture = json!({"contract":CONTRACT, "samples":samples});
     normalize(&mut fixture, targets.to_str().unwrap(), &source_device);
+    for sample in ["dry-run", "success"] {
+        assert_eq!(
+            fixture["samples"][sample]["reply"]["result"]["warnings"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("causes"),
+            Some(json!([{"code":"restore_from_another_machine","group":"other"}])),
+            "{sample}"
+        );
+    }
     let frozen = fs::read_to_string(super::sample_dir(CONTRACT).join("restore-run.json")).unwrap();
     let legacy: Value = serde_json::from_str(&frozen).unwrap();
     for code in ["restore_recovery_pending", "restore_target_unsafe"] {

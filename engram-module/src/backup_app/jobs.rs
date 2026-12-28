@@ -1,5 +1,6 @@
 mod progress;
 mod recovery;
+mod reply_causes;
 mod watch;
 
 #[cfg(test)]
@@ -9,6 +10,7 @@ mod worker_tests;
 
 pub(crate) use progress::Job;
 pub(crate) use recovery::recover as recover_jobs;
+pub(crate) use reply_causes::with_status_causes;
 pub(crate) use watch::{refuse, start as watch};
 
 use super::now_ms;
@@ -52,6 +54,10 @@ fn action(method: &str) -> Option<(&'static str, Action)> {
 
 pub(crate) fn handles(method: &str) -> bool {
     action(method).is_some()
+}
+
+pub(crate) fn is_status(method: &str) -> bool {
+    matches!(action(method), Some((_, Action::Status(_))))
 }
 
 #[derive(Default)]

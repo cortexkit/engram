@@ -325,6 +325,29 @@ impl Samples<'_> {
                 stage,
             );
         }
+        for (sample, code, group) in [
+            (
+                "restore-child-missing-status",
+                "restore_paths_unmatched",
+                "not_found",
+            ),
+            ("restore-child-hostile-status", "invalid_request", "input"),
+            ("export-status-failed", "export_failed", "other"),
+            (
+                "export-status-interrupted-after-absence",
+                "interrupted_by_restart",
+                "other",
+            ),
+        ] {
+            let status = self.replies.get_mut(sample).unwrap()["reply"]["result"]
+                .as_object_mut()
+                .unwrap();
+            assert_eq!(
+                status.remove("causes"),
+                Some(json!([{"code":code,"group":group,"started":"yes"}])),
+                "{sample}"
+            );
+        }
         let mut bytes =
             serde_json::to_vec_pretty(&json!({"contract":CONTRACT, "samples":self.replies}))
                 .unwrap();

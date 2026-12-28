@@ -4,6 +4,8 @@ use crate::test_support::{enrolled_local_state, restore_safety_fixture};
 use std::time::Duration;
 use subc_protocol::{session::OperatorConfirmReply, Flags, FrameType, FLAG_SUBSCRIPTION};
 
+mod reply_causes;
+
 pub(super) struct InstallHooks;
 
 impl InstallHooks {
@@ -383,6 +385,11 @@ async fn cancel_after_journal_intent_refuses_and_restore_finishes() {
     resume.send(()).unwrap();
     let terminal = next(&mut rx, FrameType::StreamData).await.1;
     assert_eq!(terminal["phase"], "done");
+    assert!(terminal.get("causes").is_none());
+    assert!(terminal["result"]["warnings"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     assert_eq!(terminal["result"]["restored"], json!(["configs/tree"]));
     assert!(!entry.join("extra").exists());
     assert_eq!(next(&mut rx, FrameType::StreamEnd).await.0, 4);
@@ -457,6 +464,14 @@ async fn boot_reconciles_job_states_and_replays_an_unanswered_start() {
         let status = next(&mut rx, FrameType::Response).await.1;
         assert_eq!(status["phase"], phase);
         assert_eq!(status["refusal"]["code"].as_str(), code);
+        if let Some(code) = code {
+            assert_eq!(
+                status["causes"],
+                json!([{"code":code,"group":"other","started":"yes"}])
+            );
+        } else {
+            assert!(status.get("causes").is_none());
+        }
         assert!(status.get("result").is_none());
         if parked {
             assert_eq!(

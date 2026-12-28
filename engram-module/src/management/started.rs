@@ -24,7 +24,7 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
-    pub(super) fn wire(self) -> cortexkit_causes::Started {
+    pub(crate) fn wire(self) -> cortexkit_causes::Started {
         match self {
             Self::Before => "no",
             Self::Uncertain => "unknown",

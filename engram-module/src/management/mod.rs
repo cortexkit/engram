@@ -905,7 +905,12 @@ async fn handle_management_request_with_policy(
     if job {
         let _in_flight = InFlightOp::track(state, corr, &request.method);
         return match jobs::handle(state, writer, &frame, &request.method, request.params).await {
-            Ok(reply) => send_route_result(writer, ver, channel, epoch, corr, Ok(reply)).await,
+            Ok(reply) => {
+                let enriched = app
+                    .filter(|_| jobs::is_status(method))
+                    .and_then(|_| jobs::with_status_causes(&reply));
+                send_route_response(writer, ver, channel, epoch, corr, reply, enriched).await
+            }
             Err(error) => jobs::refuse(writer, &frame.header, error, app).await,
         };
     }
@@ -949,6 +954,7 @@ async fn handle_management_request_with_policy(
     // guard drops on every return path (including early errors).
     let _in_flight = InFlightOp::track(state, corr, &request.method);
 
+    let restore_run = method == RESTORE_RUN_OP;
     let result = if archive_ticket {
         archive::tickets::handle(Arc::clone(state), request.params, secrets.take("password"))
             .await
@@ -1051,9 +1057,12 @@ async fn handle_management_request_with_policy(
         return app_causes::send_shaped_refusal(writer, &frame.header, code, message, cause).await;
     }
     let reply = result.expect("the refusal has already been sent");
-    let enriched = app
-        .zip(reply.upload_stop)
-        .and_then(|(app, reason)| app.stopped_upload(&reply.value, reason));
+    let enriched = if restore_run && app.is_some() {
+        crate::restore_runtime::with_restore_origin_causes(&reply.value)
+    } else {
+        app.zip(reply.upload_stop)
+            .and_then(|(app, reason)| app.stopped_upload(&reply.value, reason))
+    };
     send_route_response(writer, ver, channel, epoch, corr, reply.value, enriched).await
 }
 
