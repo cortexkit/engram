@@ -14,6 +14,25 @@ pub(crate) fn body(ty: FrameType, value: &Value) -> Result<(FrameType, Vec<u8>),
     body_with_refusal(ty, value).map(|encoded| (encoded.ty, encoded.bytes))
 }
 
+/// Enrichment is optional; exceeding the budget must not change the original
+/// frame or the existing oversize behavior.
+pub(crate) fn body_with_causes(
+    ty: FrameType,
+    original: &Value,
+    enriched: Option<&Value>,
+) -> Result<(FrameType, Vec<u8>), ModuleError> {
+    let original = serde_json::to_vec(original).map_err(ModuleError::Json)?;
+    if original.len() <= MAX_BODY_BYTES {
+        if let Some(enriched) = enriched {
+            let enriched = serde_json::to_vec(enriched).map_err(ModuleError::Json)?;
+            if enriched.len() <= MAX_BODY_BYTES {
+                return Ok((ty, enriched));
+            }
+        }
+    }
+    bound_body(ty, original)
+}
+
 pub(crate) struct EncodedReply {
     pub ty: FrameType,
     pub bytes: Vec<u8>,

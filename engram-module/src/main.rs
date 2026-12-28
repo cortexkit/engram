@@ -1038,6 +1038,7 @@ pub(crate) async fn handle_frame(
                             "detail": {"retryable": true},
                         })
                     }),
+                    None,
                 )
                 .await?;
                 return Ok(true);
@@ -1086,14 +1087,14 @@ pub(crate) async fn handle_frame(
                 restricted && !admitted_pair && !management::local_project_request(binding, &frame)
             });
             if module_management {
-                send_route_error(
+                management::refuse_restricted_caller(
                     writer,
-                    frame.header.ver,
-                    frame.header.channel,
-                    frame.header.epoch,
-                    frame.header.corr,
-                    "caller_forbidden",
-                    "management operation requires an operator connection",
+                    &frame,
+                    if session_route {
+                        None
+                    } else {
+                        management_binding.as_ref()
+                    },
                 )
                 .await?;
                 return Ok(true);
@@ -1200,6 +1201,11 @@ pub(crate) async fn send_route_error(
     code: &str,
     message: &str,
 ) -> Result<(), ModuleError> {
+    let error = route_error_body(code, message)?;
+    send_route_error_body(writer, ver, channel, epoch, corr, error, None).await
+}
+
+fn route_error_body(code: &str, message: &str) -> Result<serde_json::Value, ModuleError> {
     let mut error =
         serde_json::to_value(ErrorBody::new(code, message)).map_err(ModuleError::Json)?;
     if code == "archive_unreadable" && matches!(message, "password" | "account" | "damaged") {
@@ -1263,13 +1269,13 @@ pub(crate) async fn send_route_error(
             error["detail"] = refusal["detail"].clone();
         }
     }
-    send_route_error_body(writer, ver, channel, epoch, corr, error).await
+    Ok(error)
 }
 
 /// Every refusal leaves through here, so this is where a fault of this computer's
 /// proxy or clock gets its code and words. Inside the module it keeps the code of an
 /// unreachable cloud, which the retries and offline readings go by.
-fn name_local_fault_in(error: &mut serde_json::Value) {
+fn name_local_fault_in(error: &mut serde_json::Value) -> Option<https::LocalFault> {
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
     let fault = https::local_fault_behind(&text(&error["code"]), &text(&error["message"]));
     if let Some(fault) = fault {
@@ -1280,6 +1286,7 @@ fn name_local_fault_in(error: &mut serde_json::Value) {
             *message = json!(fault.message());
         }
     }
+    fault
 }
 
 async fn send_route_error_body(
@@ -1289,9 +1296,11 @@ async fn send_route_error_body(
     epoch: u32,
     corr: u64,
     mut error: serde_json::Value,
+    cause: Option<management::app_causes::RefusalContext<'_>>,
 ) -> Result<(), ModuleError> {
-    name_local_fault_in(&mut error);
-    let (ty, body) = reply::body(FrameType::Error, &error)?;
+    let fault = name_local_fault_in(&mut error);
+    let enriched = cause.and_then(|cause| cause.enrich(&error, fault));
+    let (ty, body) = reply::body_with_causes(FrameType::Error, &error, enriched.as_ref())?;
     let frame = Frame::build_with_version(
         ver,
         ty,

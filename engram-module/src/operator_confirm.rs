@@ -9,7 +9,7 @@ use subc_protocol::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{control_flags, ModuleError};
+use crate::{control_flags, management::app_causes::AppContext, ModuleError};
 
 /// The daemon didn't answer at all.
 pub(crate) const TIMED_OUT: &str = "confirmation_timeout";
@@ -74,6 +74,7 @@ impl Refusal {
         &self,
         writer: &mpsc::Sender<Frame>,
         request: &Frame,
+        app: Option<AppContext>,
     ) -> Result<(), ModuleError> {
         let mut body = serde_json::to_value(ErrorBody::new(self.code, REFUSAL_MESSAGE))
             .map_err(ModuleError::Json)?;
@@ -86,6 +87,7 @@ impl Refusal {
             header.epoch,
             header.corr,
             body,
+            app.map(|app| app.classify(self.code)),
         )
         .await
     }
@@ -765,7 +767,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            refusal.send(&writer, &request()).await.unwrap();
+            refusal.send(&writer, &request(), None).await.unwrap();
             let frame = outgoing.recv().await.unwrap();
             let body: Value = serde_json::from_slice(&frame.body).unwrap();
             assert_eq!(
