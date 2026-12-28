@@ -1027,7 +1027,11 @@ async fn handle_management_request_with_policy(
     );
     if let Err(refusal) = &result {
         let (code, message) = &refusal.legacy;
-        let app = app.map(|app| app.with_stage(Some(refusal.stage)));
+        let cause = app.map(|app| {
+            app.with_stage(Some(refusal.stage))
+                .classify(code)
+                .with_local_fault(refusal.local_fault)
+        });
         let waiting_backup = code == crate::publication::waiting::WAITING_BACKUP_CODE;
         if code == backup_app::credit::REFUSAL || waiting_backup || backup_app_read {
             let mut error =
@@ -1039,18 +1043,9 @@ async fn handle_management_request_with_policy(
             } else {
                 json!({})
             };
-            return send_route_error_body(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                error,
-                app.map(|app| app.classify(code)),
-            )
-            .await;
+            return send_route_error_body(writer, ver, channel, epoch, corr, error, cause).await;
         }
-        return app_causes::refuse(writer, &frame.header, app, code, message).await;
+        return app_causes::send_shaped_refusal(writer, &frame.header, code, message, cause).await;
     }
     send_route_result(
         writer,
@@ -1339,6 +1334,9 @@ fn dispatch_management_op_staged(
         // A requested capture is not subject to the failure limit on scheduled captures.
         return backup_thread::run(|| state.backup_run_management_staged(params));
     }
+    if method == VERIFY_OP {
+        return state.backup_verify_staged(params);
+    }
     let result = match method {
         archive::ops::LIST_OP => archive::ops::list(state),
         archive::ops::READ_OP => archive::ops::read(state, params),
@@ -1375,7 +1373,6 @@ fn dispatch_management_op_staged(
         BACKUP_WIPE_OP => backup_wipe::handle(state, params),
         UNENROLL_OP => state.unenroll(params),
         QUOTA_SET_OP => state.quota_set(params, false),
-        VERIFY_OP => state.backup_verify(params),
         SESSION_STATUS_OP => state.session_status(params),
         ROOTS_OP => state.roots(params),
         SESSION_ADMIT_OP

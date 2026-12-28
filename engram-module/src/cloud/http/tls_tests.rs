@@ -181,7 +181,16 @@ fn cloud_https_child() {
         // the schedule, and the sentence names the clock.
         "expired" => {
             let upload = upload.map(|reply| reply.status).unwrap_err();
-            for failure in [upload, super::classify_send_error(reply.unwrap_err())] {
+            let mut observed = None;
+            let failure = super::classify_send_error_with_fault(reply.unwrap_err(), &mut observed);
+            assert_eq!(observed, Some(LocalFault::CertificateDate));
+            assert_eq!(
+                observed.unwrap().tls_cause().unwrap().to_json_value(),
+                serde_json::json!({
+                    "code":"certificate_expired", "group":"connection", "module":"cortexkit-tls"
+                })
+            );
+            for failure in [upload, failure] {
                 let error = failure.into_cloud_error();
                 assert!(error.is_outage(), "{error:?}");
                 let refusal = ("cloud_unreachable".into(), format!("{error:?}"));
@@ -193,6 +202,7 @@ fn cloud_https_child() {
             assert!(!cortexkit_tls::used_computer_list());
         }
         "wrong-name" => {
+            let mut observed = None;
             assert!(matches!(
                 upload.map(|reply| reply.status),
                 Err(super::AttemptError::Answered(
@@ -200,9 +210,10 @@ fn cloud_https_child() {
                 ))
             ));
             assert!(matches!(
-                super::classify_send_error(reply.unwrap_err()),
+                super::classify_send_error_with_fault(reply.unwrap_err(), &mut observed),
                 super::AttemptError::Answered(super::CloudError::CertificateUnverified)
             ));
+            assert_eq!(observed, None);
             assert_eq!(alpn, None);
             assert!(!cortexkit_tls::used_computer_list());
         }

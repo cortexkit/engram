@@ -34,6 +34,11 @@
     "sent_at": "Paired desktop management admission, Error detail.causes (except excluded methods)",
     "evidence": "engram-module/src/management/mod.rs: refuse_restricted_caller; management::tests::refusal_causes::paired_management_admission_refusal_does_not_enrich_excluded_methods"
   },
+  "clock_wrong": {
+    "condition": "The cloud refuses the lifetime of a signed worker-token mint and the clock check proves a disagreement.",
+    "sent_at": "backup.verify with source cloud, Error detail.causes",
+    "evidence": "engram-module/src/cloud/device_auth.rs: mint_and_cache; management::tests::refusal_causes::tls::signed_mint_clock_check_is_not_the_same_as_a_worker_marker"
+  },
   "cloud_purged": {
     "condition": "A publication is refused because the cloud account is gone.",
     "sent_at": "backup.publish, Error detail.causes",
@@ -50,9 +55,9 @@
     "evidence": "engram-module/src/verification/mod.rs: verify_cloud"
   },
   "cloud_unreachable": {
-    "condition": "Verification from the cloud fails to mint the worker token, with no more specific local fault.",
+    "condition": "Verification from the cloud fails to mint the worker token; a proven proxy or certificate date fault precedes this cause.",
     "sent_at": "backup.verify, Error detail.causes",
-    "evidence": "engram-module/src/verification/mod.rs: verify_cloud"
+    "evidence": "engram-module/src/verification/mod.rs: verify_cloud; management::tests::refusal_causes::tls::verify_mint_routes_typed_proxy_failures"
   },
   "export_cloud_not_configured": {
     "condition": "Export was asked to use the cloud without a cloud target.",

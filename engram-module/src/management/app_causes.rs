@@ -1,4 +1,5 @@
 use super::started::{Operation, Stage};
+use crate::https::LocalFault;
 use crate::{session_offsets_watch::Binding, EngramState, ModuleError};
 use cortexkit_causes::{Cause, Causes, MAX_CAUSES};
 use engram_module::causes::{self, Observations, OuterCode};
@@ -73,6 +74,7 @@ impl AppContext {
         RefusalContext {
             app: self,
             code: OuterCode::Classified(code),
+            observed_fault: None,
             detail_origin: None,
         }
     }
@@ -82,39 +84,56 @@ impl AppContext {
 pub(crate) struct RefusalContext<'a> {
     app: AppContext,
     code: OuterCode<'a>,
+    observed_fault: Option<LocalFault>,
     /// The producer of the existing detail, when known independently of its JSON.
     pub(super) detail_origin: Option<&'a str>,
 }
 
 impl RefusalContext<'_> {
-    pub(crate) fn enrich(
-        self,
-        error: &Value,
-        legacy_fault: Option<crate::https::LocalFault>,
-    ) -> Option<Value> {
+    pub(crate) fn with_local_fault(mut self, fault: Option<LocalFault>) -> Self {
+        self.observed_fault = fault;
+        self
+    }
+
+    pub(crate) fn enrich(self, error: &Value, legacy_fault: Option<LocalFault>) -> Option<Value> {
         // Legacy fault naming searches diagnostic text. The storage ceiling
         // classifier also accepts a token anywhere in a legacy Worker reply.
         // Keep the old replies, but neither a surfaced code nor a replay can
         // prove which evidence established the condition.
-        if legacy_fault.is_some()
-            || matches!(
-                self.code,
-                OuterCode::Classified("clock_wrong" | "publish_storage_ceiling_exceeded")
-            )
-        {
+        if self.observed_fault.is_none() && legacy_fault.is_some() {
             return None;
         }
-        let cause = causes::entry(
+        let tls = self
+            .observed_fault
+            .and_then(LocalFault::tls_cause)
+            .map(|cause| match self.app.started {
+                Some(started) => cause.with_started(started.wire()),
+                None => cause,
+            });
+        let code = match (self.observed_fault, self.code) {
+            (Some(LocalFault::Clock), _) => Some(OuterCode::Classified("clock_wrong")),
+            (_, OuterCode::Classified("clock_wrong" | "publish_storage_ceiling_exceeded")) => None,
+            (_, code) => Some(code),
+        };
+        let own = causes::entry(
             None,
-            Some(self.code),
+            code,
             Observations::default(),
             self.app.started.map(Stage::wire),
-        )?;
-        merge_refusal_causes(error, cause, self.detail_origin)
+        );
+        merge_refusal_causes(error, tls, own, self.detail_origin)
     }
 }
 
-fn merge_refusal_causes(error: &Value, own: Cause, origin: Option<&str>) -> Option<Value> {
+fn merge_refusal_causes(
+    error: &Value,
+    tls: Option<Cause>,
+    own: Option<Cause>,
+    origin: Option<&str>,
+) -> Option<Value> {
+    if tls.is_none() && own.is_none() {
+        return None;
+    }
     let existing = match error.get("detail") {
         Some(Value::Object(detail)) => detail.get("causes"),
         None | Some(Value::Null) => None,
@@ -154,9 +173,15 @@ fn merge_refusal_causes(error: &Value, own: Cause, origin: Option<&str>) -> Opti
                 cause.check().ok()?;
                 wire["module"] = json!(origin);
             }
+            if tls
+                .as_ref()
+                .is_some_and(|tls| tls.module == cause.module && tls.code == cause.code)
+            {
+                continue;
+            }
             if first.is_none()
                 && cause.module.as_deref() == Some(crate::DEFAULT_MODULE_ID)
-                && cause.code == own.code
+                && own.as_ref().is_some_and(|own| cause.code == own.code)
             {
                 let Value::Object(wire) = wire else {
                     return None;
@@ -168,20 +193,27 @@ fn merge_refusal_causes(error: &Value, own: Cause, origin: Option<&str>) -> Opti
         }
     }
 
-    let own = own.to_json_value();
-    let first = if let Some(mut promoted) = first {
-        // A promoted entry retains its other fields, but only the current
-        // operation can establish whether it started.
-        if let Some(started) = own.get("started") {
-            promoted.insert("started".into(), started.clone());
+    let own = own.map(|own| {
+        let own = own.to_json_value();
+        if let Some(mut promoted) = first {
+            // Only the first entry speaks for this operation. When TLS goes
+            // first, the following origin entry retains its recorded stage.
+            if tls.is_none() {
+                if let Some(started) = own.get("started") {
+                    promoted.insert("started".into(), started.clone());
+                } else {
+                    promoted.remove("started");
+                }
+            }
+            Value::Object(promoted)
         } else {
-            promoted.remove("started");
+            own
         }
-        Value::Object(promoted)
-    } else {
-        own
-    };
-    let merged: Vec<_> = std::iter::once(first)
+    });
+    let merged: Vec<_> = tls
+        .into_iter()
+        .map(|cause| cause.to_json_value())
+        .chain(own)
         .chain(rest)
         .take(MAX_CAUSES)
         .collect();
@@ -197,6 +229,17 @@ pub(super) async fn refuse(
     code: &str,
     message: &str,
 ) -> Result<(), ModuleError> {
+    let cause = app.map(|app| app.classify(code));
+    send_shaped_refusal(writer, header, code, message, cause).await
+}
+
+pub(super) async fn send_shaped_refusal(
+    writer: &mpsc::Sender<Frame>,
+    header: &EnvelopeHeader,
+    code: &str,
+    message: &str,
+    cause: Option<RefusalContext<'_>>,
+) -> Result<(), ModuleError> {
     crate::send_route_error_body(
         writer,
         header.ver,
@@ -204,7 +247,7 @@ pub(super) async fn refuse(
         header.epoch,
         header.corr,
         crate::route_error_body(code, message)?,
-        app.map(|app| app.classify(code)),
+        cause,
     )
     .await
 }

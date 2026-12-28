@@ -25,6 +25,7 @@ impl Stage {
 pub(crate) struct OperationRefusal {
     pub(crate) legacy: (String, String),
     pub(crate) stage: Stage,
+    pub(crate) local_fault: Option<crate::https::LocalFault>,
 }
 
 impl OperationRefusal {
@@ -32,6 +33,7 @@ impl OperationRefusal {
         Self {
             legacy,
             stage: Stage::Before,
+            local_fault: None,
         }
     }
 
@@ -39,7 +41,14 @@ impl OperationRefusal {
         Self {
             legacy,
             stage: Stage::Uncertain,
+            local_fault: None,
         }
+    }
+}
+
+impl From<(String, String)> for OperationRefusal {
+    fn from(legacy: (String, String)) -> Self {
+        Self::uncertain(legacy)
     }
 }
 

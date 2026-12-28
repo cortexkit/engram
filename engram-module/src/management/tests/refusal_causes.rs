@@ -1,6 +1,8 @@
 use crate::{management::*, test_support::*};
 use serde_json::Value;
 
+mod tls;
+
 fn request(epoch: u32, body: Vec<u8>) -> Frame {
     Frame::build_with_version(1, FrameType::Request, control_flags(), 9, epoch, 43, body).unwrap()
 }
