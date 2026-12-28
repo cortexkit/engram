@@ -1289,11 +1289,19 @@ fn loader_all_rebuilds_every_entry_and_checks_state_root() {
         header: bad_header,
         sig,
     };
-    let bad_authenticated = AuthenticatedManifest::Pieced(AuthenticatedRoot {
-        commit: bad_commit,
-        root: pieced.root.clone(),
-        references: pieced.references.clone(),
-    });
+    let bad_plaintext = bad_commit.to_pieced_root_plaintext(&pieced.root).unwrap();
+    let bad_authenticated = verify_manifest_root_plaintext(
+        &bad_plaintext,
+        &CommitRef {
+            object_id: [0x99; 16],
+            commit_hash: bad_commit.commit_hash(),
+            key_epoch: bad_commit.header.key_epoch,
+            encoding_id: 1,
+        },
+        Some([0xC0; 32]),
+        &[key().verifying_key()],
+    )
+    .expect("root authenticates before the loader checks state_root");
     assert_eq!(
         load_entries(
             &bad_authenticated,
