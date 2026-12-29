@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -211,6 +212,18 @@ class ArchiveTest(ScratchRepository):
     def setUp(self):
         super().setUp()
         executable(self.tools / "readelf", "echo '  0x0010: Name: GLIBC_2.17  Flags: none  Version: 2'\n")
+        runner = self.tools / "run-fixture"
+        # Skip the fixture's Mach-O header and run its body inside the extracted app.
+        executable(runner, """case "$1" in
+  */CortexKit.app/Contents/MacOS/ck-engram)
+    script="$1.fixture"
+    tail -c +33 "$1" > "$script"
+    shift
+    exec sh "$script" "$@" ;;
+  *) exec "$@" ;;
+esac
+""")
+        self.env["RELEASE_RUNNER"] = str(runner)
         self.source = self.base / "build"
         self.program = self.source / "ck-engram"
         program(self.program, self.revision)
@@ -228,12 +241,15 @@ class ArchiveTest(ScratchRepository):
     def pack(self, target="linux-x64"):
         return self.assets("pack", self.source, self.built, target, "--notices", self.notices)
 
-    def pack_mac_app(self, *, notarized=True):
+    def pack_mac_app(self, target="darwin-arm64", *, notarized=True):
         # A signed executable that was detached from its app would not start on macOS.
         program = self.source / "app-program"
         _, _, script = self.program.read_text(encoding="utf-8").partition("\n")
         executable(program, 'test -f "$(dirname "$0")/../Info.plist" || exit 91\n' + script)
-        path = self.archive("darwin-arm64")
+        cpu_type = {"darwin-arm64": 0x0100000C, "darwin-x64": 0x01000007}[target]
+        header = struct.pack("<8I", 0xFEEDFACF, cpu_type, 0, 2, 0, 0, 0, 0)
+        program.write_bytes(header + program.read_bytes())
+        path = self.archive(target)
         path.parent.mkdir(exist_ok=True)
         with ZipFile(path, "x") as archive:
             archive.writestr("CortexKit.app/", "")
@@ -250,7 +266,8 @@ class ArchiveTest(ScratchRepository):
         return self.assets("verify-target", self.built, target, VERSION, self.revision, **env)
 
     def pack_all(self):
-        self.pack_mac_app()
+        for target in ("darwin-arm64", "darwin-x64"):
+            self.pack_mac_app(target)
         # The plain archives get their checksum the way verify-target writes it.
         for target in assets.PLAIN_TARGETS:
             result = self.pack(target)
@@ -272,14 +289,41 @@ class ArchiveTest(ScratchRepository):
         self.assertEqual(self.archive().with_suffix(".zip.sha256").read_bytes(), assets.checksum(self.archive()))
 
     def test_macos_program_is_verified_inside_its_app(self):
-        target = "darwin-arm64"
-        for notarized in (True, False):
-            with self.subTest(notarized=notarized):
-                self.pack_mac_app(notarized=notarized)
-                result = self.verify(target)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(f"full commit {self.revision}", result.stdout)
-                self.archive(target).unlink()
+        for target in ("darwin-arm64", "darwin-x64"):
+            for notarized in (True, False):
+                with self.subTest(target=target, notarized=notarized):
+                    self.pack_mac_app(target, notarized=notarized)
+                    result = self.verify(target)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"full commit {self.revision}", result.stdout)
+                    self.archive(target).unlink()
+
+    def test_a_renamed_macos_zip_is_rejected_even_with_a_matching_checksum(self):
+        self.pack_all()
+        target = "darwin-x64"
+        path = self.archive(target)
+        shutil.copyfile(self.archive("darwin-arm64"), path)
+        path.with_suffix(".zip.sha256").write_bytes(assets.checksum(path))
+        self.assertRefused(self.verify(target), "not a Mach-O executable for darwin-x64")
+        self.assertRefused(self.assemble("--dry-run"), "not a Mach-O executable for darwin-x64")
+
+    def test_release_requires_the_intel_archive_and_checksum(self):
+        self.pack_all()
+        env = {"ENGRAM_REQUIRES_CORE": "0.25.0"}
+        self.assertEqual(self.assemble(**env).returncode, 0)
+        for name in ("ck-engram-darwin-x64.zip", "ck-engram-darwin-x64.zip.sha256"):
+            with self.subTest(name=name):
+                path = self.output / name
+                data = path.read_bytes()
+                path.unlink()
+                self.assertRefused(self.assets("check-release", self.output, self.revision, "--page", self.page, **env),
+                                   f"missing ['{name}']")
+                path.write_bytes(data)
+                built = self.built / name
+                built.unlink()
+                self.assertRefused(self.assets("assemble", self.built, self.base / "missing", self.revision,
+                                               "--page", self.page, **env), f"missing ['{name}']")
+                built.write_bytes(data)
 
     def test_macos_zip_cannot_hold_a_plain_program(self):
         self.pack_all()
@@ -769,6 +813,88 @@ class WorkflowTest(ScratchRepository):
     def test_release_targets_match_the_packaging_script(self):
         rows = self.workflow["jobs"]["build"]["strategy"]["matrix"]["include"]
         self.assertEqual([row["target"] for row in rows], list(assets.TARGETS))
+        intel = next(row for row in rows if row["target"] == "darwin-x64")
+        self.assertEqual(intel, {"target": "darwin-x64", "runner": "macos-latest",
+                                 "host": "aarch64-apple-darwin", "rust-target": "x86_64-apple-darwin"})
+
+    def test_native_macos_host_check_refuses_wrong_or_translated_workers(self):
+        executable(self.tools / "uname", 'test "$*" = -sm && printf "%s\\n" "$MACHINE"\n')
+        executable(self.tools / "sysctl", '''test "$*" = '-in sysctl.proc_translated' || exit 92
+printf '%s' "$TRANSLATED"
+''')
+
+        def verify(arch, machine, runner, translated=""):
+            return self.run_script("bash", "scripts/check-macos-host.sh", arch, MACHINE=machine,
+                                   RUNNER_ARCH=runner, TRANSLATED=translated, GITHUB_ACTIONS="true")
+
+        for arch, machine, runner, translated in (("x86_64", "Darwin x86_64", "X64", ""),
+                                                     ("arm64", "Darwin arm64", "ARM64", "0")):
+            result = verify(arch, machine, runner, translated)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRefused(verify("x86_64", "Darwin arm64", "X64"), "expected native Darwin x86_64")
+        self.assertRefused(verify("x86_64", "Darwin x86_64", "ARM64"), "expected native Darwin x86_64")
+        self.assertRefused(verify("x86_64", "Darwin x86_64", "X64", "1"), "running under Rosetta")
+
+    def test_both_macos_packages_must_start_on_native_macos_before_assembly(self):
+        jobs = self.workflow["jobs"]
+        self.assertIn("oldest-macos", jobs["assemble"]["needs"])
+        startup = jobs["oldest-macos"]
+        self.assertEqual(startup["runs-on"], "${{ matrix.runner }}")
+        self.assertEqual(startup["strategy"]["matrix"]["include"], [
+            {"target": "darwin-arm64", "runner": "macos-15", "arch": "arm64"},
+            {"target": "darwin-x64", "runner": "macos-15-intel", "arch": "x86_64"},
+        ])
+        _, native, download, start = startup["steps"]
+        self.assertEqual(native["run"], 'bash scripts/check-macos-host.sh "$MAC_ARCH"')
+        self.assertEqual(native["env"]["MAC_ARCH"], "${{ matrix.arch }}")
+        self.assertEqual(download["with"]["name"], "build-${{ matrix.target }}")
+        self.assertEqual(start["working-directory"], download["with"]["path"])
+        self.assertEqual(start["env"]["RELEASE_TARGET"], "${{ matrix.target }}")
+        self.assertEqual(start["env"]["MAC_ARCH"], "${{ matrix.arch }}")
+
+    def test_startup_checks_the_named_zip_and_native_executable_before_launching(self):
+        start = self.workflow["jobs"]["oldest-macos"]["steps"][-1]["run"]
+        path = self.root / "ck-engram-darwin-x64.zip"
+        path.write_bytes(b"mock package")
+        sidecar = path.with_suffix(".zip.sha256")
+        sidecar.write_bytes(assets.checksum(path))
+        executable(self.tools / "shasum", f'''test "$1:$2" = '-a:256' || exit 90
+exec {shlex.quote(sys.executable)} -c 'import hashlib, pathlib, sys; p = pathlib.Path(sys.argv[1]); print(hashlib.sha256(p.read_bytes()).hexdigest(), "", p.name)' "$3"
+''')
+        executable(self.tools / "sw_vers", "exit 0\n")
+        executable(self.tools / "ditto", '''test "$*" = '-x -k ck-engram-darwin-x64.zip .' || exit 90
+mkdir -p CortexKit.app/Contents/MacOS
+cp "$FIXTURE" CortexKit.app/Contents/MacOS/ck-engram
+''')
+        executable(self.tools / "lipo", '''test "$*" = '-archs CortexKit.app/Contents/MacOS/ck-engram' || exit 90
+printf '%s\\n' "$MOCK_ARCH"
+''')
+        calls = self.base / "calls"
+        for tool in ("xattr", "xcrun", "spctl"):
+            executable(self.tools / tool, f'printf "%s\\n" "{tool} $*" >> "$CALLS"\n')
+        fixture = self.base / "program"
+        program(fixture, self.revision)
+
+        def run(arch):
+            return self.run_script("bash", "-c", start, MAC_ARCH="x86_64", MOCK_ARCH=arch, CALLS=str(calls),
+                                   RELEASE_TARGET="darwin-x64", RELEASE_VERSION=VERSION,
+                                   RELEASE_REVISION=self.revision, FIXTURE=str(fixture))
+
+        self.assertRefused(run("arm64"), "expected only x86_64")
+        self.assertFalse(calls.exists())
+        sidecar.write_bytes(assets.checksum(path).replace(b"darwin-x64", b"darwin-arm64"))
+        self.assertNotEqual(run("x86_64").returncode, 0)
+        self.assertFalse(calls.exists())
+        sidecar.write_bytes(assets.checksum(path))
+        result = run("x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actions = calls.read_text().splitlines()
+        self.assertTrue(actions[0].startswith("xattr -r -w com.apple.quarantine "))
+        self.assertEqual(actions[1:], ["xcrun stapler validate CortexKit.app",
+                                       "spctl --assess --type execute --verbose=2 CortexKit.app"])
+        other_commit = self.revision[:-1] + ("1" if self.revision[-1] == "0" else "0")
+        program(fixture, self.revision, manifest_revision=other_commit)
+        self.assertRefused(run("x86_64"), "expected commit")
 
     def test_a_run_by_hand_builds_and_a_tag_publishes_without_building(self):
         jobs = self.workflow["jobs"]

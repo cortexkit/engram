@@ -3,7 +3,7 @@
 #
 #   scripts/release/rehearse.sh [--programs <dir>] <output-dir> <target>...
 #
-# Targets: darwin-arm64 linux-x64 linux-arm64 windows-x64 windows-arm64. Run it
+# Targets: darwin-arm64 darwin-x64 linux-x64 linux-arm64 windows-x64 windows-arm64. Run it
 # from a clean commit on macOS, on Linux x64 or arm64, or in Git Bash on
 # Windows, for targets of that system. It runs the same scripts, in the same
 # order, as .github/workflows/release.yml. macOS archives get an ad hoc
@@ -59,6 +59,7 @@ for target in "$@"; do
     printf '\n== %s ==\n' "$target"
     case "$target" in
         darwin-arm64) rust_target=aarch64-apple-darwin ;;
+        darwin-x64) rust_target=x86_64-apple-darwin ;;
         linux-x64) rust_target=x86_64-unknown-linux-gnu ;;
         linux-arm64) rust_target=aarch64-unknown-linux-gnu ;;
         windows-x64) rust_target=x86_64-pc-windows-msvc ;;

@@ -120,6 +120,10 @@ jobs:
           - target: darwin-arm64
             runner: macos-latest
             host: aarch64-apple-darwin
+          - target: darwin-x64
+            runner: macos-latest
+            host: aarch64-apple-darwin
+            rust-target: x86_64-apple-darwin
           - target: linux-x64
             runner: ubuntu-latest
             host: x86_64-unknown-linux-gnu
@@ -136,8 +140,8 @@ jobs:
       RELEASE_TARGET: ${{ matrix.target }}
       RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-      RUST_TARGET: ${{ matrix.host }}
-      RELEASE_DIR: target/${{ matrix.host }}/release
+      RUST_TARGET: ${{ matrix.rust-target || matrix.host }}
+      RELEASE_DIR: target/${{ matrix.rust-target || matrix.host }}/release
       RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.host }}
     defaults:
       run:
@@ -148,10 +152,32 @@ jobs:
           ref: ${{ needs.verify.outputs.revision }}
           persist-credentials: false
 
+      - name: Verify the build host architecture
+        env:
+          RUST_HOST: ${{ matrix.host }}
+        run: |
+          case "$RUST_HOST:$RUNNER_ARCH" in
+            aarch64-*:ARM64|x86_64-*:X64) ;;
+            *) echo "::error::$RUST_HOST toolchain cannot run natively on $RUNNER_ARCH"; exit 1 ;;
+          esac
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            bash scripts/check-macos-host.sh arm64
+          fi
+
       - name: Install native Rust
         # The license step reads the versions of the standard library's own crates
         # from its sources.
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src
+      - name: Prepare the Intel macOS cross-build
+        if: matrix.target == 'darwin-x64'
+        run: |
+          rustup target add "$RUST_TARGET" --toolchain "$RUSTUP_TOOLCHAIN"
+          # Keep the executable checks on the build runner. The downloaded ZIP
+          # must also start on an Intel Mac with no translation.
+          if ! arch -x86_64 /usr/bin/true; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -163,12 +189,7 @@ jobs:
           echo "$RUNNER_TEMP/release-tools/bin" >> "$GITHUB_PATH"
 
       - name: Build and verify the ck-engram commit stamp
-        run: |
-          case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
-            arm64:ARM64|x64:X64) ;;
-            *) echo "::error::$RELEASE_TARGET cannot be built natively on $RUNNER_ARCH"; exit 1 ;;
-          esac
-          bash scripts/release-build.sh
+        run: bash scripts/release-build.sh
 
       - name: Collect the license texts of everything in the archive
         run: |
@@ -241,7 +262,14 @@ jobs:
             --archive "target/release-assets/ck-engram-$RELEASE_TARGET.zip"
 
       - name: Verify the packaged binary and the final ZIP checksum
-        run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
+        env:
+          APP_ARCHIVE: ${{ steps.app.outputs.archive }}
+        run: |
+          if [[ "$RUNNER_OS" == macOS && ! "$APP_ARCHIVE" -ef "target/release-assets/ck-engram-$RELEASE_TARGET.zip" ]]; then
+            echo "::error::the app action did not produce the expected $RELEASE_TARGET ZIP"
+            exit 1
+          fi
+          python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
 
       - name: Check the finished macOS app ZIP
         if: runner.os == 'macOS'
@@ -264,33 +292,64 @@ jobs:
           if-no-files-found: error
 
   oldest-macos:
-    name: Start the program on macOS 15
+    name: Start the ${{ matrix.target }} program on macOS 15
     needs: [verify, build]
-    runs-on: macos-15
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: darwin-arm64, runner: macos-15, arch: arm64}
+          - {target: darwin-x64, runner: macos-15-intel, arch: x86_64}
     steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+      - name: Verify native macOS host
+        env:
+          MAC_ARCH: ${{ matrix.arch }}
+        run: bash scripts/check-macos-host.sh "$MAC_ARCH"
       - uses: actions/download-artifact@v4
         with:
-          name: build-darwin-arm64
+          name: build-${{ matrix.target }}
           path: package
       - name: Start it like a fresh download
         working-directory: package
         env:
           RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          RELEASE_TARGET: ${{ matrix.target }}
+          MAC_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           sw_vers
-          shasum -a 256 --check ck-engram-darwin-arm64.zip.sha256
-          ditto -x -k ck-engram-darwin-arm64.zip .
+          archive="ck-engram-$RELEASE_TARGET.zip"
+          actual=$(shasum -a 256 "$archive")
+          printf '%s\n' "$actual" | cmp - "$archive.sha256"
+          ditto -x -k "$archive" .
           app=CortexKit.app
           program=$app/Contents/MacOS/ck-engram
+          archs=$(lipo -archs "$program")
+          if [[ "$archs" != "$MAC_ARCH" ]]; then
+            echo "::error::$program has architecture '$archs'; expected only $MAC_ARCH"
+            exit 1
+          fi
           # A browser marks what it downloads, and macOS then judges the app
           # before its first start.
           xattr -r -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$app"
           xcrun stapler validate "$app"
           spctl --assess --type execute --verbose=2 "$app"
-          "$program" --version | grep -F "${RELEASE_REVISION:0:8}"
-          "$program" --manifest | python3 -c 'import json, sys; json.load(sys.stdin)'
+          version=$("$program" --version)
+          test "$version" = "ck-engram $RELEASE_VERSION (${RELEASE_REVISION:0:12})"
+          "$program" --manifest | python3 -c '
+          import json, sys
+
+          actual = json.load(sys.stdin)["provenance"]["build_git_sha"]
+          if actual != sys.argv[1]:
+              sys.exit(f"expected commit {sys.argv[1]}, got {actual}")
+          ' "$RELEASE_REVISION"
 
   assemble:
     name: Verify all assets and generate the release manifest

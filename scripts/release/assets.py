@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BINARY = "ck-engram"
 # License texts of everything in the ZIP, written by the shared release step.
 NOTICES = "THIRD-PARTY-NOTICES.md"
-MAC_TARGET = "darwin-arm64"
+MAC_CPU_TYPES = {"darwin-arm64": 0x0100000C, "darwin-x64": 0x01000007}
 MAC_CONTENTS = "CortexKit.app/Contents"
 MAC_PROGRAM = f"{MAC_CONTENTS}/MacOS/{BINARY}"
 MAC_TICKET = f"{MAC_CONTENTS}/CodeResources"
@@ -32,7 +33,7 @@ MAC_FILES = {
     f"{MAC_CONTENTS}/_CodeSignature/CodeResources",
 }
 PLAIN_TARGETS = ("linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
-TARGETS = (MAC_TARGET, *PLAIN_TARGETS)
+TARGETS = (*MAC_CPU_TYPES, *PLAIN_TARGETS)
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 # The database below the module's data folder that nothing can rebuild. If its
 # declared format differs from the installed release's, the installer copies it
@@ -102,8 +103,11 @@ def attach_causes(directory, pair):
 
 def archive_member(archive, target):
     """Check the target's ZIP inventory before returning its program entry."""
-    if target == MAC_TARGET:
-        return app_member(archive)
+    if target in MAC_CPU_TYPES:
+        member = app_member(archive)
+        with archive.open(member) as program:
+            check_mac_program(program, target)
+        return member
     expected = member_name(target)
     entries = archive.infolist()
     names = [entry.filename for entry in entries]
@@ -141,6 +145,17 @@ def app_member(archive):
     if (program.external_attr >> 16) & 0o111 != 0o111:
         raise ValueError(f"{path}: {MAC_PROGRAM} must be executable")
     return program
+
+
+def check_mac_program(program, target):
+    # Read the thin Mach-O header even on Linux, so a ZIP and matching checksum
+    # cannot be retargeted just by renaming the files. Universal binaries are not release assets.
+    header = program.read(32)
+    if len(header) != 32 or header[:4] != b"\xcf\xfa\xed\xfe":  # little-endian MH_MAGIC_64
+        raise ValueError(f"{target}: {MAC_PROGRAM} is not a thin 64-bit Mach-O")
+    cpu_type, _, file_type = struct.unpack_from("<III", header, 4)
+    if cpu_type != MAC_CPU_TYPES[target] or file_type != 2:  # MH_EXECUTE
+        raise ValueError(f"{target}: {MAC_PROGRAM} is not a Mach-O executable for {target}")
 
 
 def program_scratch():
@@ -315,7 +330,7 @@ def verify_target(args):
         print(f"{path.name}: {identity}, full commit {args.revision}; {causes}")
     sidecar = path.with_suffix(".zip.sha256")
     expected = checksum(path)
-    if args.target == MAC_TARGET:
+    if args.target in MAC_CPU_TYPES:
         # The app action writes this sidecar. Don't hide a bad one by rewriting it.
         if sidecar.read_bytes() != expected:
             raise ValueError(f"{sidecar.name}: checksum does not match the ZIP")
@@ -498,6 +513,7 @@ def main():
     identity.add_argument("binary", type=Path)
     identity.add_argument("version")
     identity.add_argument("revision")
+    identity.add_argument("--mac-target", choices=MAC_CPU_TYPES)
     packaging = commands.add_parser("pack")
     packaging.add_argument("source", type=Path)
     packaging.add_argument("directory", type=Path)
@@ -533,6 +549,9 @@ def main():
     try:
         if args.command == "check-binary":
             validate_revision(args.revision)
+            if args.mac_target:
+                with args.binary.open("rb") as program:
+                    check_mac_program(program, args.mac_target)
             # The exact folder names are known only on the machine that built it.
             check_no_build_paths(args.binary.name, args.binary.read_bytes())
             check_no_home_folder(args.binary.name, args.binary.read_bytes())
