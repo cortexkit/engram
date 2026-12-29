@@ -475,7 +475,10 @@ async fn read_distinguishes_wrong_size_from_missing_file() {
         "archive_unreadable",
     )
     .await;
-    assert_eq!(reply["detail"], json!({"reason": "damaged"}));
+    assert_eq!(
+        reply["detail"],
+        json!({"reason": "damaged", "causes":[{"code":"archive_unreadable","group":"other"}]})
+    );
     fs::remove_file(path).unwrap();
     refusal(
         &state,

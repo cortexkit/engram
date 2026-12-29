@@ -672,11 +672,11 @@ impl RestoreOrigin {
         match self.this_machine {
             Some(true) => None,
             Some(false) => Some(json!({
-                "code": "restore_from_another_machine",
+                "code": RESTORE_FROM_ANOTHER_MACHINE,
                 "author": hex16(&self.author),
             })),
             None => Some(json!({
-                "code": "restore_origin_unknown",
+                "code": RESTORE_ORIGIN_UNKNOWN,
                 "author": hex16(&self.author),
             })),
         }
@@ -765,6 +765,38 @@ impl RestoredData {
 
 pub(crate) fn restore_origin_warnings(origin: RestoreOrigin) -> Vec<serde_json::Value> {
     origin.warning().into_iter().collect()
+}
+
+const RESTORE_FROM_ANOTHER_MACHINE: &str = "restore_from_another_machine";
+const RESTORE_ORIGIN_UNKNOWN: &str = "restore_origin_unknown";
+
+/// Enrich the known-other-machine warning only, without changing the result
+/// that jobs save or return from cancel.
+pub(crate) fn with_restore_origin_causes(result: &serde_json::Value) -> Option<serde_json::Value> {
+    use engram_module::causes::{entry, Observations};
+
+    let mut enriched = None;
+    for (index, warning) in result.get("warnings")?.as_array()?.iter().enumerate() {
+        if warning.get("code").and_then(serde_json::Value::as_str)
+            == Some(RESTORE_FROM_ANOTHER_MACHINE)
+        {
+            let cause = entry(
+                Some(RESTORE_FROM_ANOTHER_MACHINE),
+                None,
+                Observations::default(),
+                None,
+            )?;
+            let reply = enriched.get_or_insert_with(|| result.clone());
+            reply["warnings"][index]["causes"] = json!([cause]);
+        }
+    }
+    enriched
+}
+
+pub(crate) fn with_restore_result_causes(result: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut enriched = with_restore_origin_causes(result);
+    super::damaged::add_restored_causes(result, &mut enriched);
+    enriched
 }
 
 pub(crate) fn log_restore_origin(

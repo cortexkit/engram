@@ -1,4 +1,8 @@
 use super::project::ProjectCapture;
+use crate::management::{
+    app_causes::BackupObservation,
+    started::{OperationRefusal, OperationReply},
+};
 use crate::*;
 use engram_store::{BackupRunTrigger, CaptureCaller, GenerationScope, GenerationTrigger};
 
@@ -68,6 +72,7 @@ pub(crate) struct RunContext {
     /// The log already says that this run only knows roughly how old the entries
     /// are that it takes over. Once per run.
     carried_times_estimated: std::cell::Cell<bool>,
+    pub(crate) observation: Option<BackupObservation>,
 }
 
 impl RunContext {
@@ -79,6 +84,7 @@ impl RunContext {
             recaptured_for_lost_objects: false,
             rejection_recorded: false,
             carried_times_estimated: Default::default(),
+            observation: None,
         }
     }
 }
@@ -103,6 +109,17 @@ pub(crate) fn manifest_seal_refusal(
 }
 
 impl EngramState {
+    #[cfg(test)]
+    pub(crate) fn backup_run(
+        &self,
+        params: &serde_json::Value,
+        caller: CaptureCaller,
+        environment: [u8; 32],
+    ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_run_selected(params, &mut RunContext::new(caller), environment, None)
+            .map_err(|error| error.legacy)
+    }
+
     /// `backup.run` captures and durably stages one generation before it
     /// considers cloud publication. `captureOnly:true` stops at that barrier;
     /// otherwise a configured cloud target is read fresh and the shared
@@ -125,22 +142,13 @@ impl EngramState {
     /// released full-cost captures back into the environment that was failing
     /// them. Every entry point now MEASURES the environment its attempt runs in,
     /// so no caller can arrive without one and none can state an arbitrary one.
-    pub(crate) fn backup_run(
-        &self,
-        params: &serde_json::Value,
-        caller: CaptureCaller,
-        environment: [u8; 32],
-    ) -> Result<serde_json::Value, (String, String)> {
-        self.backup_run_selected(params, RunContext::new(caller), environment, None)
-    }
-
     pub(super) fn backup_run_selected(
         &self,
         params: &serde_json::Value,
-        mut run: RunContext,
+        run: &mut RunContext,
         environment: [u8; 32],
         project: Option<ProjectCapture<'_>>,
-    ) -> Result<serde_json::Value, (String, String)> {
+    ) -> Result<serde_json::Value, OperationRefusal> {
         let caller = run.caller;
         // Keep acquisition and execution converged on the terminal funnel below.
         // Only the guard holder has a capture outcome to report: a `busy` caller
@@ -153,7 +161,7 @@ impl EngramState {
         // latch write and health refresh must happen before a successful claim is
         // released. A match arm would drop the guard at its own end and leave both
         // unguarded.
-        let guard = RunGuard::acquire(self, RunKind::Backup)?;
+        let guard = RunGuard::acquire(self, RunKind::Backup).map_err(OperationRefusal::before)?;
         if project.is_some() {
             // Its answer is the finished upload, and a person waits for it.
             guard.keep_slot();
@@ -169,14 +177,18 @@ impl EngramState {
         );
         if caller == CaptureCaller::Scheduler {
             if let Some((store, account)) = scope {
-                backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())?;
+                backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())
+                    .map_err(OperationRefusal::before)?;
             }
         }
-        if let (Some((store, account)), Some(waiting)) =
-            (scope, self.full_backup_to_upload_first(params, project)?)
-        {
+        if let (Some((store, account)), Some(waiting)) = (
+            scope,
+            self.full_backup_to_upload_first(params, project)
+                .map_err(OperationRefusal::before)?,
+        ) {
+            let mut stop = None;
             if let Err((code, sentence)) =
-                self.upload_waiting_full_backup(store, account, params, &waiting, caller)
+                self.upload_waiting_full_backup(store, account, params, &waiting, caller, &mut stop)
             {
                 // Nothing was captured, so neither the capture latch nor the
                 // nightly clock moves.
@@ -187,7 +199,9 @@ impl EngramState {
                     &code,
                     &sentence,
                 );
-                return Err((code, sentence));
+                let mut refusal = OperationRefusal::uncertain((code, sentence));
+                refusal.backup_observation = stop.map(BackupObservation::UploadStopped);
+                return Err(refusal);
             }
         }
         let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
@@ -205,7 +219,7 @@ impl EngramState {
             params,
             &mut capture_cost,
             capture_manifest::UPLOAD_LIMIT,
-            &mut run,
+            run,
             project,
         );
         log_backup_result(kind, started.elapsed(), &result);
@@ -243,7 +257,7 @@ impl EngramState {
                 tracing::warn!(error = %error, "could not clear the phase of a finished backup");
             }
         } else if let Some(store) = self.store.as_ref() {
-            let outcome = self.outcome_for_the_count(&run, &result);
+            let outcome = self.outcome_for_the_count(run, &result);
             let cost = capture_cost.map(|cost: engram_core::staging::CaptureCost| {
                 engram_store::CaptureAttemptCost {
                     bytes_read: cost.source_bytes_read,
@@ -272,7 +286,11 @@ impl EngramState {
         self.refresh_health_cache();
         drop(activity);
         drop(guard);
-        result
+        result.map_err(|legacy| {
+            let mut refusal = OperationRefusal::uncertain(legacy);
+            refusal.backup_observation = run.observation;
+            refusal
+        })
     }
 
     /// The full backup that must upload before this run, if the run publishes
@@ -320,10 +338,26 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let environment = capture_environment_token(self, params);
-        self.backup_run(params, CaptureCaller::Management, environment)
+        self.backup_run_management_staged(params)
+            .map(|reply| reply.value)
+            .map_err(|error| error.legacy)
     }
 
+    pub(crate) fn backup_run_management_staged(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<OperationReply, OperationRefusal> {
+        let environment = capture_environment_token(self, params);
+        let mut run = RunContext::new(CaptureCaller::Management);
+        let value = self.backup_run_selected(params, &mut run, environment, None)?;
+        Ok(OperationReply {
+            value,
+            upload_stop: BackupObservation::upload_stop(run.observation),
+            overview_causes: None,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn backup_run_inner(
         &self,
         params: &serde_json::Value,
@@ -375,6 +409,7 @@ impl EngramState {
         run: &mut RunContext,
         project: Option<ProjectCapture<'_>>,
     ) -> Result<serde_json::Value, (String, String)> {
+        run.observation = None;
         self.backup_activity.reading();
         self.forget_upload_outage();
         repo_budget::run(&mut repo_budget::DaemonLog, |repo_budget| {
@@ -876,7 +911,7 @@ impl EngramState {
                         .map(|source| source.entry_id.as_str()),
                 )
                 .collect();
-            super::space::check(
+            if let Some(shortfall) = super::space::check(
                 store,
                 &capture_set,
                 config_home.as_deref(),
@@ -884,7 +919,14 @@ impl EngramState {
                 &filled,
                 &kf.data_dir(),
                 params,
-            )?;
+            )? {
+                let super::space::Shortfall { free, needed } = shortfall;
+                run.observation = Some(BackupObservation::DiskSpace { free, needed });
+                return Err((
+                    engram_store::NOT_ENOUGH_DISK_SPACE_CODE.into(),
+                    super::space::sentence(needed, free),
+                ));
+            }
         }
 
         // This legacy generation column records the stream-chunk boundary policy:
@@ -2439,7 +2481,11 @@ impl EngramState {
         note_capture_phase(store, "publishing");
         let mut credit_pause = None;
         let mut stepped_aside = None;
-        let cloud_result = match self.publish_generation(params, &generation) {
+        let cloud_result = match self.publish_generation_observed(
+            params,
+            &generation,
+            &mut run.observation,
+        ) {
             Ok(result) => result,
             Err((code, sentence)) if code == crate::backup_app::credit::PAUSED => {
                 credit_pause = Some(sentence);

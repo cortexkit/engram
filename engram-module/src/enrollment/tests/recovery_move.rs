@@ -267,10 +267,10 @@ async fn recovery_move_stops_if_the_account_is_another_one_after_the_yes() {
         std::future::ready(Ok(()))
     };
     let refused = handle(&local.state, params(&server), key_one, left).await;
-    let Err(MoveRefusal::Operation((code, _))) = refused else {
+    let Err(MoveRefusal::Operation(error)) = refused else {
         panic!("it must not go on")
     };
-    assert_eq!(code, "account_changed");
+    assert_eq!(error.legacy.0, "account_changed");
     assert_eq!(sent_renewals(&server), 0);
 }
 
@@ -537,10 +537,10 @@ async fn recovery_move_real_worker_two_computers_move_once_and_the_peer_keeps_ba
     )
     .await
     .unwrap_err();
-    let MoveRefusal::Operation((code, _)) = refusal else {
+    let MoveRefusal::Operation(error) = refusal else {
         panic!("expected a readiness refusal")
     };
-    assert_eq!(code, "readers_not_ready");
+    assert_eq!(error.legacy.0, "readers_not_ready");
 
     // The second computer's new build reports reader 2 when it mints a token.
     tokio::task::block_in_place(|| {

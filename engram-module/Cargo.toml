@@ -31,12 +31,13 @@ required-features = ["doctor-conformance"]
 chrono = { workspace = true, features = ["clock"] }
 engram-core = { workspace = true, features = ["client", "capture-db"] }
 engram-store = { path = "../engram-store" }
+cortexkit-causes = "=0.1.3"
 cortexkit-doctor = "=0.6.1"
 cortexkit-lease = "=0.1.16"
 cortexkit-log = "=0.3.8"
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
-cortexkit-tls = "=0.1.2"
+cortexkit-tls = { version = "=0.1.5", features = ["causes"] }
 blake3 = { workspace = true }
 sha2 = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -69,7 +70,7 @@ zeroize = { workspace = true, features = ["serde"] }
 rustix = { version = "1", features = ["fs", "process"] }
 
 [build-dependencies]
-cortexkit-windows-program-info = "=0.1.0"
+cortexkit-windows-program-info = "=0.1.2"
 
 [target.'cfg(windows)'.dev-dependencies]
 cortexkit-lease = { version = "=0.1.16", features = ["test-support"] }

@@ -159,12 +159,30 @@ impl Samples<'_> {
         // The backup-app tags predate setup; its additive member has its own
         // contract set. Keep recording the frames those tags describe.
         let overview = match (method, ty) {
-            ("backup.overview", FrameType::Response) => reply["result"].as_object_mut(),
-            ("backup.overview_watch", FrameType::StreamData) => reply.as_object_mut(),
+            ("backup.overview", FrameType::Response) => reply.get_mut("result"),
+            ("backup.overview_watch", FrameType::StreamData) => Some(&mut reply),
             _ => None,
         };
         if let Some(overview) = overview {
-            overview.remove("setup");
+            let expected = match name {
+                "overview-key-change-needs-person" => {
+                    Some(("key_change_needs_person", "permission"))
+                }
+                "overview-key-change-owed" => Some(("key_change_owed", "wait")),
+                "overview-local-only" => Some(("publish_cloud_not_configured", "settings")),
+                "overview-module-left-out" | "overview-module-never-backed-up" => {
+                    Some(("backup_files_left_out", "other"))
+                }
+                "overview-project-git-refused"
+                | "overview-project-git-unavailable"
+                | "overview-project-untracked-list"
+                | "overview-projects-not-listed" => Some(("backup_project_skipped", "other")),
+                "overview-not-enough-disk-space" => Some(("not_enough_disk_space", "disk")),
+                _ => None,
+            };
+            super::overview_tests::undo_causes(overview, expected);
+            assert!(overview["setup"].get("invitation").is_none(), "{name}");
+            overview.as_object_mut().unwrap().remove("setup");
         }
         if method == "backup.computers" {
             for row in reply["result"]["items"].as_array_mut().unwrap() {
@@ -280,13 +298,96 @@ impl Samples<'_> {
         }
     }
 
-    fn check(self, previous: &Value) {
+    fn check(mut self, previous: &Value) {
         for scenario in previous["samples"].as_object().unwrap().keys() {
             assert!(
                 self.replies.contains_key(scenario),
                 "missing {scenario} in {CONTRACT}"
             );
         }
+        let fixture = fs::read_to_string(sample_dir(CONTRACT).join("replies.json")).unwrap();
+        let legacy: Value = serde_json::from_str(&fixture).unwrap();
+        use crate::management::started::Stage::{Before, Uncertain};
+        for (sample, code, stage) in [
+            (
+                "delete-already-removing",
+                "restore_point_deleted",
+                Some(Before),
+            ),
+            ("delete-changed", "restore_point_changed", Some(Before)),
+            ("delete-in-use", "restore_point_in_use", Some(Before)),
+            (
+                "delete-last-copy",
+                "restore_point_holds_last_copy",
+                Some(Before),
+            ),
+            ("delete-newest", "restore_point_is_newest", Some(Before)),
+            ("job-watch-unknown", "unknown_job", None),
+            ("quota-below-used", "quota_below_used", Some(Uncertain)),
+            ("restore-busy", "busy", Some(Before)),
+            (
+                "restore-start-deleted-point",
+                "restore_point_deleted",
+                Some(Before),
+            ),
+        ] {
+            crate::management::app_causes::undo_refusal_cause(
+                &mut self.replies.get_mut(sample).unwrap()["reply"],
+                &legacy["samples"][sample]["reply"],
+                code,
+                stage,
+            );
+        }
+        for (sample, code, group) in [
+            (
+                "restore-child-missing-status",
+                "restore_paths_unmatched",
+                "not_found",
+            ),
+            ("restore-child-hostile-status", "invalid_request", "input"),
+            ("export-status-failed", "export_failed", "other"),
+            (
+                "export-status-interrupted-after-absence",
+                "interrupted_by_restart",
+                "other",
+            ),
+        ] {
+            let status = self.replies.get_mut(sample).unwrap()["reply"]["result"]
+                .as_object_mut()
+                .unwrap();
+            assert_eq!(
+                status.remove("causes"),
+                Some(json!([{"code":code,"group":group,"started":"yes"}])),
+                "{sample}"
+            );
+        }
+        let detail = self
+            .replies
+            .get_mut("restore-private-damaged-database")
+            .unwrap()["reply"]["detail"]
+            .as_object_mut()
+            .unwrap();
+        assert_eq!(
+            detail.get("causes"),
+            Some(&json!([{
+                "code":"restored_database_damaged", "group":"other", "started":"unknown",
+                "values":{"module":{"id":"cingulate"}}
+            }]))
+        );
+        remove_database_cause(
+            &mut detail.get_mut("damaged").unwrap()[0],
+            "restored_database_damaged",
+        );
+        detail.remove("causes");
+        let status = &mut self
+            .replies
+            .get_mut("restore-status-damaged-database")
+            .unwrap()["reply"]["result"];
+        remove_database_cause(&mut status["damaged"][0], "restore_database_damaged_as_is");
+        remove_database_cause(
+            &mut status["result"]["damaged"][0],
+            "restore_database_damaged_as_is",
+        );
         let mut bytes =
             serde_json::to_vec_pretty(&json!({"contract":CONTRACT, "samples":self.replies}))
                 .unwrap();
@@ -297,14 +398,19 @@ impl Samples<'_> {
             fs::write(path, bytes).unwrap();
         } else {
             let dir = sample_dir(CONTRACT);
-            let expected = fs::read_to_string(dir.join("replies.json")).unwrap();
             assert_eq!(
                 fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
-                format!("{:x}  replies.json\n", Sha256::digest(expected.as_bytes())),
+                format!("{:x}  replies.json\n", Sha256::digest(fixture.as_bytes())),
             );
-            assert_eq!(String::from_utf8(bytes).unwrap(), expected);
+            assert_eq!(String::from_utf8(bytes).unwrap(), fixture);
         }
     }
+}
+
+fn remove_database_cause(row: &mut Value, code: &str) {
+    let expected = json!([{"code":code,"group":"other","values":{"module":{"id":"cingulate"}}}]);
+    assert_eq!(row.get("causes"), Some(&expected));
+    row.as_object_mut().unwrap().remove("causes");
 }
 
 async fn backup_replies(route: &mut Route, samples: &mut Samples<'_>, generation: u64) {
@@ -1822,6 +1928,62 @@ fn damaged_database_replies(runtime: &tokio::runtime::Runtime, samples: &mut Sam
     samples.replies.append(&mut own.replies);
     drop(route);
     fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn restore_run_sends_database_causes_for_findings_but_not_for_a_preview() {
+    let _kdf_slot = crate::test_support::kdf();
+    for (index, restored, refused) in [
+        (
+            "b",
+            "restore_database_damaged_as_is",
+            "restored_database_damaged",
+        ),
+        (
+            "a COLLATE only_there",
+            "restore_database_unchecked_as_is",
+            "restore_database_unchecked",
+        ),
+    ] {
+        let fixture = crate::restore_runtime::tests::damaged::backed_up(index);
+        let home = fixture.home.clone();
+        let private = home.join("private");
+        engram_core::private_fs::create_dir(&private).unwrap();
+        let mut request = fixture.request(&private);
+        request["privateTarget"] = json!(true);
+        let mut route = Route::new(fixture.into_state());
+
+        request["dryRun"] = json!(true);
+        let corr = route.request("restore.run", request.clone()).await;
+        let preview = route.next(corr, FrameType::Response).await;
+        assert!(preview["result"].get("damaged").is_none());
+
+        request.as_object_mut().unwrap().remove("dryRun");
+        let corr = route.request("restore.run", request.clone()).await;
+        let refusal = route.next(corr, FrameType::Error).await;
+        assert_eq!(refusal["code"], "restored_database_damaged");
+        let row_cause =
+            json!({"code":refused,"group":"other","values":{"module":{"id":"cingulate"}}});
+        assert_eq!(
+            refusal["detail"]["damaged"][0]["causes"],
+            json!([row_cause])
+        );
+        let mut aggregate = row_cause;
+        aggregate["started"] = json!("unknown");
+        assert_eq!(refusal["detail"]["causes"], json!([aggregate]));
+        assert!(fs::read_dir(&private).unwrap().next().is_none());
+
+        request["allowDamaged"] = json!(true);
+        let corr = route.request("restore.run", request).await;
+        let mut reply = route.next(corr, FrameType::Response).await;
+        assert!(reply["result"].get("causes").is_none());
+        remove_database_cause(&mut reply["result"]["damaged"][0], restored);
+        assert!(private
+            .join("cingulate_approvals/cingulate/approvals")
+            .is_file());
+        drop(route);
+        fs::remove_dir_all(home).unwrap();
+    }
 }
 
 fn activity_totals(state: &EngramState) {

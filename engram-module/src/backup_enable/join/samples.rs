@@ -63,7 +63,7 @@ async fn backup_join_app_samples_match_management_frames() {
     let mut app = Route::new(state, desktop_management_bind_frame()).await;
     // The sample supplies the account checks and setup transitions itself.
     // Do not race them with a vault read from the real overview handler.
-    assert!(app.state.backup_setup.start_read());
+    assert!(app.state.backup_setup.start_read().is_some());
     replies.insert(
         "join_invalid",
         app.send(JOIN, json!({"requestKey":"request","computer":"invalid"}))

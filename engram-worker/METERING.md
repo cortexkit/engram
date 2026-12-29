@@ -145,16 +145,21 @@ Sealing moves product counters and integrated hours into the existing fact
 buffer, so pending or flagged product facts hold the same account watermark.
 Every query is keyed or paged and every statement uses at most 90 binds.
 
-Batches carry `meteredSinceByResource: {resource: instant}` for each start not
-yet acknowledged with matching `recorded` or `unchanged`. Absent, refused or
-mismatching acknowledgements remain visible and are resent. Cost meters still
-use only service-level `meteredSince`. Replies mirror the map with the existing
-`{outcome, stored}` acknowledgement shape. A resource's optional
+Batches carry `meteredSinceByResource: {resource: instant}` only for unsettled
+resource starts. A matching `recorded` or `unchanged` settles the start, as
+does `refused` with a valid stored instant or an explicit `stored: null`.
+The latter means the ledger refused the proposed start but had no origin for
+the resource. An omitted `stored` is not an explicit null; a missing or invalid
+acknowledgement, or a success with a mismatched value, leaves the start pending.
+Cost meters still use only service-level `meteredSince`. Replies mirror the
+map with `{outcome, stored}`. A resource's optional
 `relabeledCompleteHours` count is logged once at info level on acknowledgement,
 naming that resource. A refused or mismatched start is treated as a usage
-incident, like the service-level start: the worker logs a `USAGE INCIDENT:`
-error line naming the resource, and sets `incident: true` in that resource's
-`ledger_metered_since` (shown on `backup.status` under `metering.product`).
+incident, like the service-level start: the Worker logs each new mismatch as a
+`USAGE INCIDENT:` naming the resource, with a distinct message when no origin
+was recorded. The local start and the last meaningful reply stay visible in
+`ledger_metered_since` with `incident: true` (also shown on `backup.status`
+under `metering.product`), even when later batches omit the start.
 Per-fact accepted/duplicate settlement is independent of coverage acknowledgement.
 The ledger refuses a start earlier than the service start or more than five
 minutes in its future. Starts never overwrite each other.
@@ -199,8 +204,12 @@ All reads are keyed or paged, like every other v2 table.
 - `v2_usage_origin`: one row holding `metered_since` (UTC ms), how it was
   chosen (`source`), and the outcome of an operator fold re-seat. Written
   once with INSERT OR IGNORE; triggers abort any UPDATE or DELETE of it.
-- `v2_usage_ledger_ack`: the ledger's last acknowledgement of each
-  batch-level field (see "The drain").
+- `v2_usage_ledger_ack`: the last meaningful service start acknowledgement
+  and the last watermark acknowledgement (see "The drain").
+- `v2_usage_product_ack`: the equivalent start acknowledgement per product
+  resource. Explicit null refusals have a separate marker keyed to the
+  acknowledgement time. Older readers still see a refused start with no
+  stored value; a legacy null without the marker is retried.
 - `v2_usage_operator`: operator input staged from Worker vars (see
   "Accounts metered before `metered_since`").
 - The drain task: a `v2_tasks` row of kind 20, outside the shared `TaskKind`
@@ -306,13 +315,13 @@ Each drain run:
    storage to now.
 2. Sends at most 500 pending facts, oldest hour first, as one batch to the
    `USAGE_INGEST` service binding (`wrangler.toml`: service
-   `cortexkit-account`, entrypoint `EngramUsageIngest`). The batch carries
-   `watermarkThroughHour`, the last hour known complete before this batch,
-   and `meteredSince` (`YYYY-MM-DDTHH:MM:SSZ`, milliseconds truncated; any
-   other form makes the ledger refuse the whole batch). `meteredSince` is
-   sent on every batch: the ledger keeps the first value, so re-sending it
-   is idempotent, and a reply without its acknowledgement means the ledger
-   ignored it.
+   `cortexkit-account`, entrypoint `EngramUsageIngest`). The optional
+   `watermarkThroughHour` names the last hour known complete before this batch.
+   The optional `meteredSince` names the pending service start
+   (`YYYY-MM-DDTHH:MM:SSZ`, milliseconds truncated), and
+   `meteredSinceByResource` names pending resource starts. The ledger keeps
+   its first value for each start. A factless batch must carry a watermark
+   or at least one pending start; there is no ingest call with neither.
 3. Applies the per-fact outcome vector:
    - `accepted` or `duplicate`: the ledger holds the event, so the fact is
      deleted;
@@ -320,20 +329,28 @@ Each drain run:
      rejection reason), kept for inspection, and never sent again;
    - no outcome for a fact, or one this producer does not know: it stays
      pending and is sent again.
-   And records the ledger's acknowledgement of each batch-level field the
-   batch carried, or `absent` when the reply has none:
-   - `meteredSince`: `recorded` and `unchanged` are normal. `refused` means
-     the ledger holds a different value: an incident, logged with
-     `console_error` and shown on `/state` with the ledger's value. The facts
-     still settle, and engram keeps and keeps sending its own value.
+   It also processes acknowledgements only for batch-level fields sent:
+   - `meteredSince`: stop sending the start after a matching `recorded` or
+     `unchanged`, or `refused` with a valid stored instant earlier than the
+     start sent. Other replies leave the start pending. A refusal or a
+     mismatched success is an incident; repeated replies with the same
+     mismatch do not log again, even across a restart or an intervening
+     missing reply. The Worker keeps the original local start, independently
+     settles the facts, and shows the stored value and incident on `/state`.
    - `watermark`: `applied`, or `behind` when the ledger holds a later hour.
      If the ledger's hour is ahead of engram's own watermark (it believes
      hours complete that engram has not settled), that is an incident,
      logged and shown the same way.
 4. Recomputes the watermark and sets the next deadline: immediately if
-   pending facts remain and the run made progress, after 15 minutes if it
-   made none or the ingest failed as a whole (any non-200 status), at the
-   next hour close if only open counters remain, or not at all.
+   pending facts remain and the run made progress; after 15 minutes if
+   facts made no progress, a sent start is still pending, or ingest failed;
+   at the next hour close if metering still needs to seal an hour; or not
+   at all. The older-ledger refusal of factless batches backs off until
+   the next hour, and an inactive account uses a daily recheck.
+
+Start acknowledgements remain stored when the account Durable Object is
+evicted and restarted. Full account purge erases them with the usage rows,
+so a newly initialized store sends its own starts again.
 
 The drain's own alarm wake and its SQL rows are not recorded: recording them
 would open a counter row for the new hour and keep an idle account waking

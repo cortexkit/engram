@@ -216,6 +216,7 @@ fn a_slow_cloud_does_not_hold_up_the_overview_and_its_answer_reaches_the_watches
         with_test_clock(NOW + HOUR, || state.overview(&params, wait, None))
             .unwrap()
             .1
+            .value
     };
 
     let watch = state.backup_activity.subscribe();

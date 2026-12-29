@@ -329,24 +329,46 @@ struct OriginAck {
     stored: Option<String>,
     at: Option<i64>,
     relabeled_logged: Option<i64>,
+    explicit_null: i64,
 }
+
+impl OriginAck {
+    fn start(&self) -> StartAck<'_> {
+        StartAck {
+            outcome: self.outcome.as_deref(),
+            stored: self.stored.as_deref(),
+            no_resource_origin: self.outcome.as_deref() == Some("refused")
+                && self.stored.is_none()
+                && self.explicit_null == 1,
+        }
+    }
+}
+
+fn settled(ack: StartAck<'_>, sent: &str) -> bool {
+    ack.recorded(sent)
+        || (ack.kind() == StartOutcome::Refused
+            && (ack.no_resource_origin
+                || ack.stored.and_then(metering::parse_iso_instant).is_some()))
+}
+
+// Store explicit null separately so an older reader still sees `refused`
+// with SQL NULL. The timestamp ties the marker to the ack that wrote it;
+// unmarked refusals may instead have omitted `stored` entirely.
+const EXPLICIT_NULL_PREFIX: &str = "@explicit-null:";
 
 fn origins<B: SqlBackend>(rows: &SqlRows<B>) -> R<Vec<Tracked<OriginAck>>> {
     if live(rows)?.is_none() {
         return Ok(Vec::new());
     }
-    rows.usage_query("SELECT o.resource,o.metered_since,a.outcome,a.stored,a.at,a.relabeled_logged FROM v2_usage_product_origin o LEFT JOIN v2_usage_product_ack a ON a.resource=o.resource WHERE o.resource IN (?,?,?,?) LIMIT 4",
-        &RESOURCES.map(|resource| resource.as_str().into()))
+    let [live, uploaded, restore, restored] = RESOURCES.map(|r| r.as_str().into());
+    rows.usage_query("SELECT o.resource,o.metered_since,a.outcome,a.stored,a.at,a.relabeled_logged,m.at IS NOT NULL AS explicit_null FROM v2_usage_product_origin o LEFT JOIN v2_usage_product_ack a ON a.resource=o.resource LEFT JOIN v2_usage_product_ack m ON m.resource=? || o.resource AND m.at=a.at WHERE o.resource IN (?,?,?,?) LIMIT 4",
+        &[EXPLICIT_NULL_PREFIX.into(), live, uploaded, restore, restored])
 }
 
 pub fn starts_to_send<B: SqlBackend>(rows: &SqlRows<B>) -> R<BTreeMap<String, String>> {
     Ok(origins(rows)?
         .iter()
-        .filter(|row| {
-            !matches!(row.outcome.as_deref(), Some("recorded" | "unchanged"))
-                || row.stored.as_deref()
-                    != Some(metering::iso_timestamp(row.metered_since).as_str())
-        })
+        .filter(|row| !settled(row.start(), &metering::iso_timestamp(row.metered_since)))
         .map(|row| {
             (
                 row.resource.clone(),
@@ -358,6 +380,7 @@ pub fn starts_to_send<B: SqlBackend>(rows: &SqlRows<B>) -> R<BTreeMap<String, St
 
 pub fn acknowledge<B: SqlBackend>(
     rows: &SqlRows<B>,
+    report: &mut OutcomeReport,
     sent: &BTreeMap<String, String>,
     response: &metering::IngestResponse,
     now: u64,
@@ -367,17 +390,24 @@ pub fn acknowledge<B: SqlBackend>(
     }
     let origins = origins(rows)?;
     for (resource, since) in sent {
-        let ack = response.metered_since_by_resource.get(resource);
-        let outcome = ack.map_or("absent", |ack| ack.outcome.as_str());
-        let stored = ack.and_then(|ack| ack.stored.clone());
-        let already_logged = origins
-            .iter()
-            .find(|row| row.resource == *resource)
-            .is_some_and(|row| row.relabeled_logged == Some(1));
-        let relabeled = ack.and_then(|ack| ack.relabeled_complete_hours);
-        let accepted =
-            matches!(outcome, "recorded" | "unchanged") && stored.as_deref() == Some(since);
-        let log_relabel = accepted && relabeled.is_some() && !already_logged;
+        let reply = response.metered_since_by_resource.get(resource);
+        let outcome = reply.map_or("absent", |ack| ack.outcome.as_str());
+        let stored = reply.and_then(|ack| ack.stored.as_ref());
+        let ack = StartAck {
+            outcome: Some(outcome),
+            stored: stored.and_then(|stored| stored.as_deref()),
+            no_resource_origin: outcome == "refused" && stored == Some(&None),
+        };
+        let origin = origins.iter().find(|row| row.resource == *resource);
+        let previous = origin.map_or_else(StartAck::default, |row| row.start());
+        if ack.keep_previous(previous) {
+            report.retry_starts |= !settled(previous, since);
+            continue;
+        }
+        report.retry_starts |= !settled(ack, since);
+        let already_logged = origin.is_some_and(|row| row.relabeled_logged == Some(1));
+        let relabeled = reply.and_then(|ack| ack.relabeled_complete_hours);
+        let log_relabel = ack.recorded(since) && relabeled.is_some() && !already_logged;
         if log_relabel {
             #[cfg(target_arch = "wasm32")]
             worker::console_log!(
@@ -386,12 +416,27 @@ pub fn acknowledge<B: SqlBackend>(
                 relabeled.unwrap()
             );
         }
-        if outcome == "refused" || (matches!(outcome, "recorded" | "unchanged") && !accepted) {
-            #[cfg(target_arch = "wasm32")]
-            worker::console_error!("USAGE INCIDENT: the ledger refused meteredSinceByResource {} {}; it holds {:?}. engram keeps its value", resource, since, stored);
+        if ack.new_incident(previous, since) {
+            report
+                .new_resource_start_incidents
+                .push(ProductStartIncident {
+                    resource: resource.clone(),
+                    outcome: outcome.to_owned(),
+                    stored: ack.stored.map(str::to_owned),
+                    no_origin: ack.no_resource_origin,
+                });
         }
         rows.usage_exec("INSERT INTO v2_usage_product_ack(resource,outcome,stored,at,relabeled_logged) VALUES(?,?,?,?,?) ON CONFLICT(resource) DO UPDATE SET outcome=excluded.outcome,stored=excluded.stored,at=excluded.at,relabeled_logged=MAX(relabeled_logged,excluded.relabeled_logged)",
-            &[resource.clone().into(), outcome.into(), stored.map_or(SqlParam::Null, SqlParam::Text), int(now), i64::from(log_relabel).into()])?;
+            &[resource.clone().into(), outcome.into(), ack.stored.map_or(SqlParam::Null, Into::into), int(now), i64::from(log_relabel).into()])?;
+        if ack.no_resource_origin {
+            rows.usage_exec("INSERT OR REPLACE INTO v2_usage_product_ack(resource,outcome,at) VALUES(?,'refused',?)",
+                &[format!("{EXPLICIT_NULL_PREFIX}{resource}").into(), int(now)])?;
+        } else if previous.no_resource_origin {
+            rows.usage_exec(
+                "DELETE FROM v2_usage_product_ack WHERE resource=?",
+                &[format!("{EXPLICIT_NULL_PREFIX}{resource}").into()],
+            )?;
+        }
     }
     Ok(())
 }
@@ -435,7 +480,7 @@ pub fn summary<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
                 "outcome": origin.and_then(|row| row.outcome.clone()),
                 "stored": origin.and_then(|row| row.stored.clone()),
                 "at": origin.and_then(|row| row.at),
-                "incident": origin.is_some_and(|row| row.outcome.as_deref() == Some("refused") || (matches!(row.outcome.as_deref(), Some("recorded" | "unchanged")) && row.stored.as_deref() != Some(metering::iso_timestamp(row.metered_since).as_str()))),
+                "incident": origin.is_some_and(|row| row.start().incident(&metering::iso_timestamp(row.metered_since))),
             }
         }));
     }

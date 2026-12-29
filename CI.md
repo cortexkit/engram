@@ -65,32 +65,46 @@ The full-test workflow uses a different concurrency group from CI and cannot
 cancel CI. A failed full-test run stays red and observable but is not a
 train/deploy prerequisite.
 
-`macos-15.yml` runs the tests of the program itself (core, store, module) every
-night on macOS 15, the oldest macOS we support. It doesn't gate anything either.
-Before a release, look at its last run.
+`macos-15.yml` runs the same core, store, module unit and module integration
+suites every night on native Apple silicon (`macos-15`) and Intel
+(`macos-15-intel`), the oldest macOS version we support. This workflow does not
+block changes from landing.
+Before a release, look at both sets of results. Runtime jobs cache the native
+wasm-bindgen and Binaryen tools by architecture after verifying their pinned
+SHA-256 digests, and module unit jobs can download a checksum-verified native
+NATS server when needed.
 
 ## macOS release archives
 
-`ck-engram-darwin-arm64.zip` contains `CortexKit.app` (`io.cortexkit.projects`),
-with `ck-engram` in `Contents/MacOS` and the third-party notices in
+`ck-engram-darwin-arm64.zip` and `ck-engram-darwin-x64.zip` each contain
+`CortexKit.app` (`io.cortexkit.projects`), with the target's `ck-engram` in
+`Contents/MacOS` and the third-party notices in
 `Contents/Resources`. macOS permission prompts show **CortexKit** and explain why
 it needs access. The CortexKit installer must support installing the whole app,
-not just the program. Linux and Windows keep their existing ZIP layout.
+not just the program. Intel availability in Setup and the release list also
+requires every component in the installed set to support Intel. Linux and
+Windows keep their existing ZIP layout.
 
 The release workflow pins the shared `macos-module-app` action. It signs the
 app with Developer ID and the hardened runtime, notarizes it and staples the
 ticket to the app. Before artifact upload, the action's check mode verifies the
 finished ZIP and `.sha256` against our Apple team, whose id stands in the
-workflow. The release scripts still verify the version,
-full commit, build paths and notice texts, and assemble the same release manifest.
+workflow. Both packages build and are signed on Apple silicon. The Intel build
+uses the `x86_64-apple-darwin` Rust target and uses Rosetta only for checks on
+the build runner. Before assembly, each ZIP is checked on a native macOS 15
+runner for its architecture: verify the checksum and executable architecture,
+apply quarantine, validate the stapled ticket, assess with Gatekeeper, and run
+`--version` and `--manifest`. Assembly checks the complete six-target inventory.
 
 Use the Release workflow's manual dispatch on the branch to build and check all
 targets without publishing. It still uses the Developer ID and App Store
 Connect credentials to notarize the macOS app. For a local macOS rehearsal,
-`scripts/release/rehearse.sh <output-dir> darwin-arm64` uses the same pinned
-packager with an ad hoc signature and no notarization. Run it on an Apple
-Silicon Mac with Python 3.11 or newer. Its archive is for testing only, not for
-distribution.
+`scripts/release/rehearse.sh <output-dir> darwin-arm64` (or `darwin-x64`) uses the
+same pinned packager with an ad hoc signature and no notarization. You need
+Python 3.11 or newer and the selected Rust target. Rehearsing `darwin-x64` on
+Apple silicon also needs Rosetta to run the executable checks; that is not a
+substitute for the native startup gate. Rehearsal archives are for testing only,
+not for distribution.
 
 ## The Windows runner
 
@@ -108,8 +122,7 @@ asserts there or it is listed as an exclusion.
 
 ## Module unit tests on macOS
 
-No CI runner is macOS, so these run on developer machines. The unit tests that
-supervise a module need the test-only privacy trampoline in Cargo's
+The unit tests that supervise a module need the test-only privacy trampoline in Cargo's
 build-output directory, next to the `deps` directory that holds the test
 executable, and a filtered `cargo test -p engram-module --bin ck-engram` does
 not build it. Build it first on a fresh target directory:

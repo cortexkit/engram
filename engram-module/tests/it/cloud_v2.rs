@@ -3802,6 +3802,7 @@ fn restore_run_resolves_the_generation_number_against_the_named_device() {
                         json!({
                             "code": "restore_from_another_machine",
                             "author": hex(&a_pseudonym),
+                            "causes": [{"code":"restore_from_another_machine","group":"other"}],
                         }),
                         "{planned}"
                     );

@@ -33,9 +33,11 @@ built_revision=$revision
 rust_target=${RUST_TARGET:-$(rustc -vV | awk '/^host: / { print $2 }')}
 binary=ck-engram
 build=(build)
+binary_checks=()
 cargo_target=$rust_target
 case "$rust_target" in
-    aarch64-apple-darwin) ;;
+    aarch64-apple-darwin) binary_checks=(--mac-target darwin-arm64) ;;
+    x86_64-apple-darwin) binary_checks=(--mac-target darwin-x64) ;;
     x86_64-pc-windows-msvc|aarch64-pc-windows-msvc) binary+=.exe ;;
     x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu)
         # Pin the linker sysroot so AWS-LC and SQLite cannot pick up the build host's glibc.
@@ -107,7 +109,8 @@ if [[ "$binary" == *.exe ]]; then
     "$python" scripts/check-windows-imports.py "$artifact_dir/$binary"
 fi
 version=${RELEASE_VERSION:-$(bash scripts/release/crate-version.sh)}
-"$python" scripts/release/assets.py check-binary "$artifact_dir/$binary" "$version" "$built_revision"
+"$python" scripts/release/assets.py check-binary "$artifact_dir/$binary" "$version" "$built_revision" \
+    ${binary_checks[@]+"${binary_checks[@]}"}
 
 # macOS ships shasum; Linux and Git Bash can use sha256sum.
 printf '\nsha256:\n'

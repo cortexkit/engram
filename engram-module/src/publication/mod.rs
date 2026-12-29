@@ -9,6 +9,10 @@ pub(crate) use recovery::*;
 
 use crate::*;
 use engram_store::BackupRunTrigger;
+use management::{
+    app_causes::BackupObservation,
+    started::{OperationRefusal, OperationReply},
+};
 
 fn can_publish_local_genesis(ks: &keystore::Keystore) -> bool {
     use engram_core::control::{record_from_bytes, record_hash, RecordBody};
@@ -414,17 +418,53 @@ impl EngramState {
 
     /// Resume a staged publication, or recapture once when its source head has
     /// been superseded and its immutable reuse inventory is no longer safe.
+    #[cfg(test)]
     pub(crate) fn backup_publish(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.backup_publish_for_caller(params, engram_store::CaptureCaller::Management)
+        self.backup_publish_staged(params)
+            .map(|reply| reply.value)
+            .map_err(|refusal| refusal.legacy)
+    }
+
+    pub(crate) fn backup_publish_staged(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<OperationReply, OperationRefusal> {
+        let mut observation = None;
+        let result = self.backup_publish_for_caller_observed(
+            params,
+            engram_store::CaptureCaller::Management,
+            &mut observation,
+        );
+        match result {
+            Ok(value) => Ok(OperationReply {
+                value,
+                upload_stop: BackupObservation::upload_stop(observation),
+                overview_causes: None,
+            }),
+            Err(legacy) => {
+                let mut refusal = OperationRefusal::uncertain(legacy);
+                refusal.backup_observation = observation;
+                Err(refusal)
+            }
+        }
     }
 
     pub(crate) fn backup_publish_for_caller(
         &self,
         params: &serde_json::Value,
         caller: engram_store::CaptureCaller,
+    ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_publish_for_caller_observed(params, caller, &mut None)
+    }
+
+    fn backup_publish_for_caller_observed(
+        &self,
+        params: &serde_json::Value,
+        caller: engram_store::CaptureCaller,
+        observation: &mut Option<BackupObservation>,
     ) -> Result<serde_json::Value, (String, String)> {
         let guard = RunGuard::acquire(self, RunKind::Publish)?;
         if caller == engram_store::CaptureCaller::Scheduler {
@@ -442,7 +482,7 @@ impl EngramState {
             }
         }
         let activity = scope.map(|(_, account)| self.backup_activity.start(account, false));
-        let mut result = self.backup_publish_inner(params);
+        let mut result = self.backup_publish_inner_observed(params, observation);
         if let (Some((store, account)), Some(activity)) = (scope, &activity) {
             if activity.history().1.is_some() {
                 backup_app::history::completed(
@@ -457,6 +497,7 @@ impl EngramState {
             }
         }
         if matches!(&result, Err((code, _)) if code == "stale_publication_base") {
+            *observation = None;
             drop(activity);
             // A replan is a new capture, not the successful end of the old
             // upload. Admit it separately in case a pause arrived mid-upload.
@@ -508,15 +549,25 @@ impl EngramState {
                     .map_err(store_error)?;
             }
             self.refresh_health_cache();
+            *observation = run.observation;
             return result;
         }
         self.refresh_health_cache();
         result
     }
 
+    #[cfg(test)]
     pub(crate) fn backup_publish_inner(
         &self,
         params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_publish_inner_observed(params, &mut None)
+    }
+
+    fn backup_publish_inner_observed(
+        &self,
+        params: &serde_json::Value,
+        observation: &mut Option<BackupObservation>,
     ) -> Result<serde_json::Value, (String, String)> {
         if self.enrollment_checked()?.is_none() {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
@@ -543,7 +594,7 @@ impl EngramState {
             "no staged unpublished generation is available".into(),
         ))?;
         self.backup_activity.generation(generation.device_seq);
-        let cloud = match self.publish_generation(params, &generation) {
+        let cloud = match self.publish_generation_observed(params, &generation, observation) {
             Ok(cloud) => cloud.ok_or((
                 "publish_cloud_not_configured".into(),
                 "this computer is not set up for cloud backup".into(),
@@ -582,18 +633,29 @@ impl EngramState {
         params: &serde_json::Value,
         generation: &engram_store::GenerationRow,
     ) -> Result<Option<serde_json::Value>, (String, String)> {
+        self.publish_generation_observed(params, generation, &mut None)
+    }
+
+    pub(crate) fn publish_generation_observed(
+        &self,
+        params: &serde_json::Value,
+        generation: &engram_store::GenerationRow,
+        observation: &mut Option<BackupObservation>,
+    ) -> Result<Option<serde_json::Value>, (String, String)> {
+        *observation = None;
         let mut quota = None;
         self.forget_upload_outage();
-        let result = self.publish_generation_inner(params, generation, &mut quota);
+        let result = self.publish_generation_inner(params, generation, &mut quota, observation);
         self.record_publish_outcome(generation.device_seq, &result, quota);
         result
     }
 
-    pub(crate) fn publish_generation_inner(
+    fn publish_generation_inner(
         &self,
         params: &serde_json::Value,
         generation: &engram_store::GenerationRow,
         failure_quota: &mut Option<(u64, u64)>,
+        observation: &mut Option<BackupObservation>,
     ) -> Result<Option<serde_json::Value>, (String, String)> {
         let store = self
             .store
@@ -1107,6 +1169,7 @@ impl EngramState {
                 },
             );
             if matches!(result, Err(cloud::CloudError::SteppedAside)) {
+                *observation = Some(BackupObservation::UploadStopped(self.upload_stop_reason()));
                 let held = self.upload_stopped_by();
                 match held {
                     Some(UploadHold::Paused) => {
@@ -1274,6 +1337,9 @@ impl EngramState {
                     return Err(("stale_dedup_plan".into(), detail));
                 }
                 PublishRecoveryAction::Terminal { code, detail } => {
+                    if has_structured_storage_ceiling(&error) {
+                        *observation = Some(BackupObservation::StorageCeiling);
+                    }
                     return Err((code, detail));
                 }
                 PublishRecoveryAction::TransientUpload { detail } => {
@@ -1486,6 +1552,16 @@ impl EngramState {
             (Some(planned), Some(pub_row)) => planned.object_id != pub_row.object_id,
         }
     }
+}
+
+fn has_structured_storage_ceiling(error: &cloud::CloudError) -> bool {
+    use engram_core::cloud::v3::refusal::{Refusal, RefusalReply};
+    // The classified refusal still owns the original HTTP answer. Its legacy
+    // kind can also come from a token in text, so require a decoded v3 reply.
+    matches!(error, cloud::CloudError::PublishRefusal(refusal)
+        if refusal.kind == cloud::PublishRefusalKind::StorageCeiling
+            && RefusalReply::decode(refusal.status, refusal.detail.as_bytes())
+                .is_some_and(|reply| reply.code == Refusal::PublishStorageCeilingExceeded))
 }
 
 fn export_params(params: &serde_json::Value) -> Result<(u64, &str), (String, String)> {

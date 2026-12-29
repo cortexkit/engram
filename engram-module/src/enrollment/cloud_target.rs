@@ -93,7 +93,15 @@ pub(crate) fn ensure_worker_token_resyncing(
     keystore: &keystore::Keystore,
     kf: Option<&keystore::KeystoreFile>,
 ) -> Result<String, cloud::CloudError> {
-    let token = mint_worker_token_resyncing(target, keystore, kf)?;
+    ensure_worker_token_resyncing_with_fault(target, keystore, kf).map_err(|failure| failure.error)
+}
+
+pub(crate) fn ensure_worker_token_resyncing_with_fault(
+    target: &cloud::CloudTarget,
+    keystore: &keystore::Keystore,
+    kf: Option<&keystore::KeystoreFile>,
+) -> Result<String, cloud::MintFailure> {
+    let token = mint_worker_token_resyncing_with_fault(target, keystore, kf)?;
     // A minted token is the cloud vouching that it holds this account and
     // that this device is on its roster. Keystores written before
     // `cloud_account` existed learn it here, so a device that joined an
@@ -118,16 +126,16 @@ pub(crate) fn ensure_worker_token_resyncing(
     Ok(token)
 }
 
-pub(crate) fn mint_worker_token_resyncing(
+fn mint_worker_token_resyncing_with_fault(
     target: &cloud::CloudTarget,
     keystore: &keystore::Keystore,
     kf: Option<&keystore::KeystoreFile>,
-) -> Result<String, cloud::CloudError> {
+) -> Result<String, cloud::MintFailure> {
     if let Some(kf) = kf {
         install_stale_head_resync(target, kf);
     }
-    let refusal = match target.ensure_worker_token(keystore) {
-        Err(error) if error.is_stale_head_mint_refusal() => error,
+    let refusal = match target.ensure_worker_token_with_fault(keystore) {
+        Err(failure) if failure.error.is_stale_head_mint_refusal() => failure,
         other => return other,
     };
     let Some(kf) = kf else {
@@ -142,24 +150,26 @@ pub(crate) fn mint_worker_token_resyncing(
         let outage = failure.is_outage();
         if let Some(error) = failure.cloud {
             if error.is_device_not_enrolled_refusal() || error.is_account_gone_refusal() {
-                return Err(*error);
+                return Err((*error).into());
             }
         }
         let (code, detail) = failure.reason;
+        let refusal = refusal.error;
         return Err(cloud::CloudError::lost_if(
             outage,
             format!(
                 "worker token mint was refused at a stale control head ({refusal:?}), \
                  and the sync that recovers from it failed [{code}]: {detail}"
             ),
-        ));
+        )
+        .into());
     }
     let synced = kf
         .load()
         .ok()
         .flatten()
         .ok_or_else(|| cloud::CloudError::Http("keystore unreadable after sync".into()))?;
-    target.ensure_worker_token(&synced)
+    target.ensure_worker_token_with_fault(&synced)
 }
 
 /// Let `bearer()` recover when its mid-run token re-mint is refused because the

@@ -1558,6 +1558,23 @@ async fn archives_wait_for_a_cleanup_that_is_retried_by_itself() {
     let (_, state) = test_support::ceremony_test_state_at(dir.0.clone());
     let state = Arc::new(state);
     clean_up_at_startup(&state, state.store.as_ref().unwrap(), &dir.0);
+    let health = state.current_health_report();
+    assert_eq!(
+        health.metrics["backupProblem"]["code"],
+        "backup_health_degraded"
+    );
+    assert_eq!(
+        json!(health.causes),
+        json!([{"code":"archive_cleanup_pending", "group":"wait"}])
+    );
+    let overview = crate::backup_app::overview_tests::render_health_problem(
+        Some(health.metrics["backupProblem"].clone()),
+        health.causes,
+    );
+    assert_eq!(
+        overview["causes"],
+        json!([{"code":"archive_cleanup_pending", "group":"wait"}])
+    );
     let writer = {
         let (state, path) = (Arc::clone(&state), dir.0.clone());
         tokio::spawn(async move { run(&state, &path).await })
@@ -1575,7 +1592,9 @@ async fn archives_wait_for_a_cleanup_that_is_retried_by_itself() {
     }
     for method in crate::archive::WAIT_FOR_CLEANUP {
         let refusal = if method == crate::archive::tickets::TICKET_OP {
-            crate::archive::tickets::handle(Arc::clone(&state), json!({}), None).await
+            crate::archive::tickets::handle(Arc::clone(&state), json!({}), None)
+                .await
+                .map_err(|error| error.legacy)
         } else {
             crate::dispatch_management_op(&state, method, &json!({}))
         };

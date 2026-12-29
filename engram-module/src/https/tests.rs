@@ -47,7 +47,7 @@ fn a_proxys_fault_is_named_wherever_a_refusal_says_its_message() {
         let mut error = json!({
             "code": "cloud_read_error", "message": text, "detail": {"message": text, "size": 3},
         });
-        crate::name_local_fault_in(&mut error);
+        assert_eq!(crate::name_local_fault_in(&mut error), Some(fault));
         let expected = json!({"message": fault.message(), "size": 3});
         assert_eq!(error["detail"], expected);
     }

@@ -670,7 +670,9 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     run.sign_in_unanswered = sign_in_outage;
     let run_state = Arc::clone(&state);
     let outcome = backup_thread::spawn(move || {
-        run_state.backup_run_selected(&params, run, environment, None)
+        run_state
+            .backup_run_selected(&params, &mut run, environment, None)
+            .map_err(|error| error.legacy)
     })
     .await;
     match outcome {

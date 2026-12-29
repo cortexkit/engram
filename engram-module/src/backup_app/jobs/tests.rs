@@ -4,6 +4,8 @@ use crate::test_support::{enrolled_local_state, restore_safety_fixture};
 use std::time::Duration;
 use subc_protocol::{session::OperatorConfirmReply, Flags, FrameType, FLAG_SUBSCRIPTION};
 
+mod reply_causes;
+
 pub(super) struct InstallHooks;
 
 impl InstallHooks {
@@ -96,9 +98,11 @@ async fn validation_and_synchronous_guard_refuse_without_a_job_and_replay() {
     let state = Arc::new(state);
     let (tx, mut rx) = mpsc::channel(10);
     request(&state, &tx, 1, RESTORE_START, json!({"dryRun":true})).await;
+    let missing_key = next(&mut rx, FrameType::Error).await.1;
+    assert_eq!(missing_key["code"], "invalid_request");
     assert_eq!(
-        next(&mut rx, FrameType::Error).await.1["code"],
-        "invalid_request"
+        missing_key["detail"]["causes"],
+        json!([{"code":"invalid_request", "group":"input"}])
     );
     request(
         &state,
@@ -108,8 +112,16 @@ async fn validation_and_synchronous_guard_refuse_without_a_job_and_replay() {
         json!({"dryRun":true, "requestKey":"dry"}),
     )
     .await;
-    let first = next(&mut rx, FrameType::Error).await.1;
+    let mut first = next(&mut rx, FrameType::Error).await.1;
     assert_eq!(first["code"], "invalid_request");
+    assert_eq!(
+        first["detail"]["causes"],
+        json!([{"code":"invalid_request", "group":"input", "started":"no"}])
+    );
+    first["detail"]["causes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("started");
     request(
         &state,
         &tx,
@@ -142,6 +154,32 @@ async fn validation_and_synchronous_guard_refuse_without_a_job_and_replay() {
     assert_eq!(response["message"], busy.1);
     assert!(response["detail"].get("jobId").is_none());
     drop(guard);
+    let export = json!({"requestKey":"bad-export", "generationSeq":"not-an-integer"});
+    request(&state, &tx, 8, EXPORT_START, export.clone()).await;
+    let mut first = next(&mut rx, FrameType::Error).await.1;
+    assert_eq!(first["code"], "invalid_request");
+    assert_eq!(
+        first["detail"]["causes"],
+        json!([{"code":"invalid_request", "group":"input", "started":"no"}])
+    );
+    first["detail"]["causes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("started");
+    request(&state, &tx, 9, EXPORT_START, export).await;
+    assert_eq!(next(&mut rx, FrameType::Error).await.1, first);
+    for (index, method) in [RESTORE_CANCEL, EXPORT_CANCEL].into_iter().enumerate() {
+        let params = json!({"requestKey":"cancel-missing", "jobId":hex16(&[91; 16])});
+        request(&state, &tx, 10 + index as u64 * 2, method, params.clone()).await;
+        let first = next(&mut rx, FrameType::Error).await.1;
+        assert_eq!(first["code"], "unknown_job");
+        assert_eq!(
+            first["detail"]["causes"],
+            json!([{"code":"unknown_job", "group":"not_found"}])
+        );
+        request(&state, &tx, 11 + index as u64 * 2, method, params).await;
+        assert_eq!(next(&mut rx, FrameType::Error).await.1, first);
+    }
     assert!(state
         .store
         .as_ref()
@@ -180,6 +218,19 @@ async fn simultaneous_starts_share_one_prompt_and_cancel_before_install_keeps_ta
     assert_eq!([a.min(b), a.max(b)], [1, 2]);
     assert_eq!(first, duplicate);
     let id = first["jobId"].clone();
+    // The recovery gate runs before looking up the key of the recorded job.
+    use std::sync::atomic::Ordering;
+    state.unrecovered_restore_runs.store(1, Ordering::Release);
+    request(&state, &tx, 11, RESTORE_START, params.clone()).await;
+    let gated = next(&mut rx, FrameType::Error).await.1;
+    assert_eq!(gated["code"], "restore_recovery_pending");
+    assert_eq!(
+        gated["detail"]["causes"],
+        json!([{"code":"restore_recovery_pending", "group":"other"}])
+    );
+    state.unrecovered_restore_runs.store(0, Ordering::Release);
+    request(&state, &tx, 12, RESTORE_START, params.clone()).await;
+    assert_eq!(next(&mut rx, FrameType::Response).await.1, first);
     params["requestKey"] = "second".into();
     request(&state, &tx, 3, RESTORE_START, params).await;
     let busy = next(&mut rx, FrameType::Error).await.1;
@@ -311,10 +362,21 @@ async fn cancel_after_journal_intent_refuses_and_restore_finishes() {
         json!({"jobId":id, "requestKey":"cancel"}),
     )
     .await;
+    let refusal = next(&mut rx, FrameType::Error).await.1;
+    assert_eq!(refusal["code"], "restore_installing");
     assert_eq!(
-        next(&mut rx, FrameType::Error).await.1["code"],
-        "restore_installing"
+        refusal["detail"]["causes"],
+        json!([{"code":"restore_installing", "group":"wait"}])
     );
+    request(
+        &state,
+        &tx,
+        5,
+        RESTORE_CANCEL,
+        json!({"jobId":id, "requestKey":"cancel"}),
+    )
+    .await;
+    assert_eq!(next(&mut rx, FrameType::Error).await.1, refusal);
     request(&state, &tx, 4, WATCH, json!({"jobId":id})).await;
     assert_eq!(
         next(&mut rx, FrameType::StreamData).await.1["phase"],
@@ -323,6 +385,11 @@ async fn cancel_after_journal_intent_refuses_and_restore_finishes() {
     resume.send(()).unwrap();
     let terminal = next(&mut rx, FrameType::StreamData).await.1;
     assert_eq!(terminal["phase"], "done");
+    assert!(terminal.get("causes").is_none());
+    assert!(terminal["result"]["warnings"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     assert_eq!(terminal["result"]["restored"], json!(["configs/tree"]));
     assert!(!entry.join("extra").exists());
     assert_eq!(next(&mut rx, FrameType::StreamEnd).await.0, 4);
@@ -397,6 +464,14 @@ async fn boot_reconciles_job_states_and_replays_an_unanswered_start() {
         let status = next(&mut rx, FrameType::Response).await.1;
         assert_eq!(status["phase"], phase);
         assert_eq!(status["refusal"]["code"].as_str(), code);
+        if let Some(code) = code {
+            assert_eq!(
+                status["causes"],
+                json!([{"code":code,"group":"other","started":"yes"}])
+            );
+        } else {
+            assert!(status.get("causes").is_none());
+        }
         assert!(status.get("result").is_none());
         if parked {
             assert_eq!(
@@ -460,8 +535,8 @@ fn boot_recovers_restore_and_export_jobs_even_after_more_than_a_week() {
 }
 
 /// The daemon can stop between the check of a restored database and the reply.
-#[test]
-fn a_crash_after_the_restore_doesnt_lose_that_a_database_was_damaged() {
+#[tokio::test]
+async fn a_crash_after_the_restore_doesnt_lose_that_a_database_was_damaged() {
     use crate::restore_runtime::tests::damaged::{backed_up, Damaged};
     let _kdf_slot = crate::test_support::kdf();
     // A partial-move remainder (`..`) keeps its source database connection open
@@ -512,6 +587,7 @@ fn a_crash_after_the_restore_doesnt_lose_that_a_database_was_damaged() {
     assert!(stored(&state, [95; 16]).get("damaged").is_none());
     drop((job, state));
     let (_, state) = crate::test_support::ceremony_test_state_at(home.join("engram"));
+    let state = Arc::new(state);
     state.recover_pending_restore_runs().unwrap();
     recover_jobs(&state).unwrap();
     let recovered = stored(&state, [95; 16]);
@@ -526,6 +602,27 @@ fn a_crash_after_the_restore_doesnt_lose_that_a_database_was_damaged() {
     assert_eq!(finished["phase"], "done");
     assert_eq!(finished["damaged"], result["damaged"]);
     assert_eq!(finished["result"], result);
+
+    let expected_cause = json!([{
+        "code":"restore_database_damaged_as_is", "group":"other",
+        "values":{"module":{"id":"cingulate"}}
+    }]);
+    for (id, legacy, has_result) in [([95; 16], recovered, false), ([96; 16], finished, true)] {
+        let mut observed = reply_causes::observe_status_and_watch(&state, id, RESTORE_STATUS).await;
+        assert_eq!(observed["damaged"][0].get("causes"), Some(&expected_cause));
+        observed["damaged"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("causes");
+        if has_result {
+            let result_row = observed["result"]["damaged"][0].as_object_mut().unwrap();
+            assert_eq!(result_row.get("causes"), Some(&expected_cause));
+            result_row.remove("causes");
+        } else {
+            assert!(observed.get("result").is_none());
+        }
+        assert_eq!(observed, legacy);
+    }
     drop((job, state));
     std::fs::remove_dir_all(home).unwrap();
 }

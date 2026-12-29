@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use reqwest::blocking::{Client, ClientBuilder};
 
-use super::{AttemptError, CloudError, CloudTarget, CLOUD_REQUEST_TIMEOUT_MS};
+use super::{
+    read_reply, AttemptError, CloudError, CloudTarget, HttpReply, CLOUD_REQUEST_TIMEOUT_MS,
+};
 use crate::https::LocalFault;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -21,6 +23,13 @@ pub(super) fn client_builder() -> ClientBuilder {
 /// server can't have received anything: the network may be another one soon, and
 /// somebody may set the clock.
 pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
+    classify_send_error_with_fault(error, &mut None)
+}
+
+pub(super) fn classify_send_error_with_fault(
+    error: reqwest::Error,
+    observed_fault: &mut Option<LocalFault>,
+) -> AttemptError {
     let mut chain = error.to_string();
     let mut source = std::error::Error::source(&error);
     while let Some(cause) = source {
@@ -30,6 +39,7 @@ pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
     }
     // First, because the certificate of an `https://` proxy isn't the server's.
     if let Some(fault) = LocalFault::of(&error) {
+        *observed_fault = Some(fault);
         fault.log(error.url());
         AttemptError::Transport(fault.mark(&chain))
     } else if chain.contains("invalid peer certificate")
@@ -41,6 +51,20 @@ pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
     } else {
         AttemptError::Transport(chain)
     }
+}
+
+pub(super) fn send_and_read_with_fault(
+    request: reqwest::blocking::RequestBuilder,
+    observed_fault: &mut Option<LocalFault>,
+) -> Result<HttpReply, AttemptError> {
+    *observed_fault = None;
+    let response = request
+        .send()
+        .map_err(|error| classify_send_error_with_fault(error, observed_fault))?;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = response.bytes().map(|body| body.to_vec());
+    read_reply(status, headers, body)
 }
 
 /// The same client for requests that can be cut off (see `cut_off`).

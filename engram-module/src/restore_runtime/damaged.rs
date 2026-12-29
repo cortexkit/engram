@@ -3,7 +3,9 @@
 
 use super::ScopedPaths;
 use crate::health::module_names::module_name;
+use cortexkit_causes::Cause;
 use engram_core::restore::{DatabaseFinding, PreparedEntry};
+use engram_module::causes::{entry, Observations};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -32,9 +34,12 @@ fn checked() -> bool {
 }
 
 impl DamagedDatabase {
+    fn owner(entry_id: &str) -> &str {
+        entry_id.split('/').next().unwrap_or_default()
+    }
+
     fn new(entry_id: String, path: String, finding: &DatabaseFinding, restored: bool) -> Self {
-        // An entry belongs to the module that its ID starts with.
-        let owner = module_name(entry_id.split('/').next().unwrap_or_default());
+        let owner = module_name(Self::owner(&entry_id));
         let sentence = match (finding.checked, restored) {
             (true, true) => format!(
                 "The database of {owner} was already damaged when it was backed up. It was \
@@ -59,6 +64,24 @@ impl DamagedDatabase {
             detail: finding.detail.clone(),
             checked: finding.checked,
         }
+    }
+
+    pub(crate) fn reply_cause(&self, restored: bool) -> Option<Cause> {
+        let code = match (self.checked, restored) {
+            (true, true) => "restore_database_damaged_as_is",
+            (false, true) => "restore_database_unchecked_as_is",
+            (true, false) => REFUSED,
+            (false, false) => "restore_database_unchecked",
+        };
+        entry(
+            Some(code),
+            None,
+            Observations {
+                module: Some(Self::owner(&self.entry_id)),
+                ..Observations::default()
+            },
+            None,
+        )
     }
 
     fn log(&self) {
@@ -99,6 +122,22 @@ pub(super) fn found(
 pub(super) fn add_to(result: &mut Value, damaged: &[DamagedDatabase]) {
     if !damaged.is_empty() {
         result["damaged"] = json!(damaged);
+    }
+}
+
+/// Render rows from a finished restore result or the committed entries of a
+/// recovered job. Leave the original unchanged for storage and cancel replies.
+pub(crate) fn add_restored_causes(original: &Value, enriched: &mut Option<Value>) {
+    if let Some(rows) = original.get("damaged").and_then(Value::as_array) {
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(cause) = DamagedDatabase::deserialize(row)
+                .ok()
+                .and_then(|database| database.reply_cause(true))
+            {
+                enriched.get_or_insert_with(|| original.clone())["damaged"][index]["causes"] =
+                    json!([cause]);
+            }
+        }
     }
 }
 

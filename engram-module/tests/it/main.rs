@@ -15,6 +15,8 @@ mod module_log;
 mod operator_confirm_e2e;
 #[cfg(any(target_os = "linux", windows))]
 mod packaged_arm;
+#[cfg(target_os = "linux")]
+mod process_name;
 #[cfg(unix)]
 mod project_files;
 mod skeleton_e2e;

@@ -113,7 +113,15 @@ enum Upload {
     Sending,
     /// Somebody waits, backups were paused or the network became metered, at
     /// this time. The upload stops soon; the run ends a moment later.
-    SteppingAside(std::time::Instant),
+    SteppingAside(std::time::Instant, UploadStopReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadStopReason {
+    Paused,
+    Metered,
+    WaitingRequest,
+    Unknown,
 }
 
 /// A request's place in line for the slot.
@@ -135,9 +143,12 @@ impl InLine<'_> {
             Some(run) => match run.upload {
                 Upload::Sending if run.keeps_slot => return false,
                 Upload::Sending => {
-                    run.upload = Upload::SteppingAside(std::time::Instant::now());
+                    run.upload = Upload::SteppingAside(
+                        std::time::Instant::now(),
+                        UploadStopReason::WaitingRequest,
+                    );
                 }
-                Upload::SteppingAside(_) => {}
+                Upload::SteppingAside(..) => {}
                 Upload::No => return false,
             },
         }
@@ -205,7 +216,7 @@ impl RunGuard {
         Self::check(run.filter(|run| match run.upload {
             Upload::No => true,
             Upload::Sending => run.keeps_slot,
-            Upload::SteppingAside(_) => false,
+            Upload::SteppingAside(..) => false,
         }))
     }
 
@@ -283,10 +294,10 @@ impl RunGuard {
             })
         })
         .map_err(|error| match in_use {
-            Some(generation) => crate::backup_app::request_keys::Refusal {
-                code: "restore_point_in_use".into(),
-                detail: json!({"ranks":[{"generation": generation, "reason":"in_use"}]}),
-            },
+            Some(generation) => crate::backup_app::request_keys::Refusal::with_detail(
+                "restore_point_in_use",
+                json!({"ranks":[{"generation": generation, "reason":"in_use"}]}),
+            ),
             None => error.into(),
         })
     }
@@ -731,7 +742,7 @@ impl EngramState {
                     let paused = run.stopped_by == Some(UploadHold::Paused) && !pause_is_over;
                     run.stopped_by = paused.then_some(UploadHold::Paused);
                     run.upload = if paused {
-                        Upload::SteppingAside(std::time::Instant::now())
+                        Upload::SteppingAside(std::time::Instant::now(), UploadStopReason::Paused)
                     } else {
                         Upload::Sending
                     };
@@ -748,7 +759,8 @@ impl EngramState {
             if let Some(run) = slot.run.as_mut() {
                 run.stopped_by = Some(UploadHold::Paused);
                 if run.upload == Upload::Sending {
-                    run.upload = Upload::SteppingAside(std::time::Instant::now());
+                    run.upload =
+                        Upload::SteppingAside(std::time::Instant::now(), UploadStopReason::Paused);
                 }
             }
         }
@@ -762,6 +774,18 @@ impl EngramState {
     /// Why the upload of the run in the slot stopped, if it isn't for a request.
     pub(crate) fn upload_stopped_by(&self) -> Option<UploadHold> {
         self.run_slot.lock().ok()?.run?.stopped_by
+    }
+
+    /// Once the gate asked the upload to stop, a later pause must not change
+    /// which event actually caused it to stop.
+    pub(crate) fn upload_stop_reason(&self) -> UploadStopReason {
+        match self.run_slot.lock().ok().and_then(|slot| slot.run) {
+            Some(ActiveRun {
+                upload: Upload::SteppingAside(_, reason),
+                ..
+            }) => reason,
+            _ => UploadStopReason::Unknown,
+        }
     }
 
     fn pause_is_on(&self) -> bool {
@@ -781,7 +805,7 @@ impl EngramState {
     pub(crate) fn upload_must_step_aside(&self) -> Option<std::time::Instant> {
         let run = self.run_slot.lock().ok()?.run?;
         match run.upload {
-            Upload::SteppingAside(since) => return Some(since),
+            Upload::SteppingAside(since, _) => return Some(since),
             Upload::Sending if run.scheduled => {}
             Upload::No | Upload::Sending => return None,
         }
@@ -793,10 +817,13 @@ impl EngramState {
         let run = slot.run.as_mut()?;
         if run.upload == Upload::Sending && run.scheduled {
             run.stopped_by = Some(UploadHold::MeteredNetwork);
-            run.upload = Upload::SteppingAside(crate::upload_gate::metered_since());
+            run.upload = Upload::SteppingAside(
+                crate::upload_gate::metered_since(),
+                UploadStopReason::Metered,
+            );
         }
         match run.upload {
-            Upload::SteppingAside(since) => Some(since),
+            Upload::SteppingAside(since, _) => Some(since),
             Upload::No | Upload::Sending => None,
         }
     }

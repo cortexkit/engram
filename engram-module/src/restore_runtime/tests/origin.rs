@@ -49,6 +49,14 @@ mod restore_origin_tests {
 
         assert_eq!(origin.author, claimed_author);
         assert_eq!(origin.this_machine, None);
-        assert_eq!(origin.warning().unwrap()["code"], "restore_origin_unknown");
+        let warnings = restore_origin_warnings(origin);
+        assert_eq!(
+            warnings,
+            vec![json!({
+                "code":"restore_origin_unknown", "author":"a5".repeat(16)
+            })]
+        );
+        let original = json!({"dryRun":true,"warnings":warnings});
+        assert!(with_restore_origin_causes(&original).is_none());
     }
 }

@@ -1,4 +1,6 @@
 use crate::cloud::object_read_metrics::ObjectReadCaller;
+use crate::enrollment::cloud_target::ensure_worker_token_resyncing_with_fault;
+use crate::management::started::OperationRefusal;
 use crate::restore_runtime::source::{ordered_cloud_reads, ObjectRead, CLOUD_OBJECT_READS};
 use crate::*;
 use engram_core::{
@@ -302,35 +304,54 @@ impl EngramState {
     ///
     /// `manifestId` names the backup for good, together with `generation`. The
     /// cloud can have another backup with the number of one that waits here.
+    #[cfg(test)]
     pub(crate) fn backup_verify(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_verify_staged(params)
+            .map_err(|error| error.legacy)
+    }
+
+    pub(crate) fn backup_verify_staged(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, OperationRefusal> {
         // Verification reads staging that a publish's cleanup and the stale-
         // generation sweep delete, so it holds the run guard like they do: a
         // directory removed mid-read reports objects as failed that are not.
         let _guard = RunGuard::acquire(self, RunKind::Verify)?;
-        self.explain_read(self.verify_generation(params, ObjectReadCaller::ManualVerify, None))
+        self.verify_generation(params, ObjectReadCaller::ManualVerify, None)
+            .map_err(|mut refusal| {
+                let code = refusal.legacy.0.clone();
+                refusal.legacy = self.explain_read(Err::<(), _>(refusal.legacy)).unwrap_err();
+                // Keep the observed fault only if the reply still describes
+                // the same refusal, not, for example, a deleted backup.
+                if refusal.legacy.0 != code {
+                    refusal.local_fault = None;
+                }
+                refusal
+            })
     }
 
     /// The body of `backup.verify`; the caller holds the run guard. If the index
     /// of the generation is damaged, the check fails as a whole, and then
     /// `damaged_pieces` receives every index piece that is missing or damaged.
-    pub(crate) fn verify_generation(
+    fn verify_generation(
         &self,
         params: &serde_json::Value,
         caller: ObjectReadCaller,
         damaged_pieces: Option<&mut Vec<[u8; 16]>>,
-    ) -> Result<serde_json::Value, (String, String)> {
+    ) -> Result<serde_json::Value, OperationRefusal> {
         let Some(ks) = self.enrollment_checked()? else {
-            return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+            return Err(("not_enrolled".into(), "run engram.enroll first".into()).into());
         };
         let ks = Arc::new(ks);
         let Some(store) = self.store.as_ref() else {
-            return Err(("no_storage".into(), "no managed storage".into()));
+            return Err(("no_storage".into(), "no managed storage".into()).into());
         };
         let Some(kf) = self.keystore.as_ref() else {
-            return Err(("no_storage".into(), "no keystore home".into()));
+            return Err(("no_storage".into(), "no keystore home".into()).into());
         };
         let seq = params["generation"].as_u64();
         let sample_per_entry = match params.get("sample") {
@@ -351,9 +372,12 @@ impl EngramState {
             .verify_cloud(params, &ks, read_source, caller)
             .map_err(|error| {
                 if local.is_none()
-                    && matches!(error.0.as_str(), "cloud_unavailable" | "cloud_unreachable")
+                    && matches!(
+                        error.legacy.0.as_str(),
+                        "cloud_unavailable" | "cloud_unreachable"
+                    )
                 {
-                    not_found()
+                    not_found().into()
                 } else {
                     error
                 }
@@ -654,7 +678,7 @@ impl EngramState {
     /// and the object reader. A cloud-source verify refuses to start without
     /// one, because reading staging instead would answer a different question.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn verify_cloud(
+    fn verify_cloud(
         &self,
         params: &serde_json::Value,
         ks: &keystore::Keystore,
@@ -665,7 +689,7 @@ impl EngramState {
             Option<cloud::CloudTarget>,
             Option<Arc<dyn CloudObjectReader>>,
         ),
-        (String, String),
+        OperationRefusal,
     > {
         #[cfg(test)]
         if let Some(reader) = self
@@ -683,14 +707,18 @@ impl EngramState {
                     "cloud_unavailable".into(),
                     "source \"cloud\" needs a configured cloud target".into(),
                 ))?;
-                ensure_worker_token_resyncing(&target, ks, self.keystore.as_ref()).map_err(
-                    |error| {
-                        (
+                ensure_worker_token_resyncing_with_fault(&target, ks, self.keystore.as_ref())
+                    .map_err(|failure| {
+                        let mut refusal = OperationRefusal::uncertain((
                             "cloud_unreachable".into(),
-                            format!("source \"cloud\": the worker token mint failed: {error:?}"),
-                        )
-                    },
-                )?;
+                            format!(
+                                "source \"cloud\": the worker token mint failed: {:?}",
+                                failure.error
+                            ),
+                        ));
+                        refusal.local_fault = failure.fault;
+                        refusal
+                    })?;
                 Some(target)
             }
         };
@@ -857,11 +885,13 @@ impl EngramState {
         params["sample"] = json!(SCHEDULED_VERIFY_SAMPLE_PER_ENTRY);
         params["source"] = json!(VerifyReadSource::Cloud.as_str());
         let mut damaged_pieces = Vec::new();
-        let result = self.verify_generation(
-            &params,
-            ObjectReadCaller::ScheduledVerify,
-            Some(&mut damaged_pieces),
-        );
+        let result = self
+            .verify_generation(
+                &params,
+                ObjectReadCaller::ScheduledVerify,
+                Some(&mut damaged_pieces),
+            )
+            .map_err(|error| error.legacy);
         let found_damage = match &result {
             Err((code, _)) => matches!(code.as_str(), "objects_unavailable" | "object_corrupt"),
             Ok(report) => report["failures"]

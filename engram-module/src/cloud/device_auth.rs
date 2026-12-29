@@ -1,7 +1,7 @@
 use super::{
-    base64url_decode, client_builder, exchange, hex, now_ms, typed_refusal_code, AttemptError,
-    CloudError, CloudTarget, HttpReply, MintCreds, StaleHeadResync, TokenState,
-    TOKEN_REFRESH_MARGIN_SECS,
+    base64url_decode, client_builder, hex, now_ms, refuse_edge_loss, retrying,
+    send_and_read_with_fault, typed_refusal_code, AttemptError, CloudError, CloudTarget, HttpReply,
+    MintCreds, StaleHeadResync, TokenState, TOKEN_REFRESH_MARGIN_SECS,
 };
 use crate::https::LocalFault;
 use engram_core::cloud::gateway::{GatewayError, EXPIRY_TOO_FAR};
@@ -14,6 +14,19 @@ use std::time::Duration;
 const RECOVERY_RENEW_CONTROL_READER: u32 = 2;
 const CONTROL_READER_RESOURCE_TAG: &[u8; 13] = b"controlReader";
 const LEGACY_RESOURCE_ID: [u8; 32] = [0; 32];
+
+/// A live worker-token mint failure. Keep the existing retry and refusal error
+/// intact; the observed fault is for the immediate caller and is not stored.
+pub(crate) struct MintFailure {
+    pub(crate) error: CloudError,
+    pub(crate) fault: Option<LocalFault>,
+}
+
+impl From<CloudError> for MintFailure {
+    fn from(error: CloudError) -> Self {
+        Self { error, fault: None }
+    }
+}
 
 /// How long a signed sign-in request stays valid.
 pub(super) const SIGNED_LIFETIME_MS: u64 = 120_000;
@@ -253,11 +266,80 @@ impl CloudTarget {
         }
     }
 
+    /// Return a cached worker token while it has at least
+    /// `TOKEN_REFRESH_MARGIN_SECS` left; otherwise mint one with the enrolled
+    /// roster device key.
+    pub fn ensure_worker_token(
+        &self,
+        keystore: &crate::keystore::Keystore,
+    ) -> Result<String, CloudError> {
+        self.ensure_worker_token_with_fault(keystore)
+            .map_err(|failure| failure.error)
+    }
+
+    pub(crate) fn ensure_worker_token_with_fault(
+        &self,
+        keystore: &crate::keystore::Keystore,
+    ) -> Result<String, MintFailure> {
+        let creds = Self::mint_credentials(keystore);
+        *self.mint_creds.lock().expect("mint creds mutex") = Some(creds.clone());
+        if let Some(cached) = self.worker_tokens.fresh_for(&creds) {
+            return Ok(cached);
+        }
+        let _mint = self.lock_worker_token_mint()?;
+        let mut fault = None;
+        self.worker_tokens
+            .fresh_for(&creds)
+            .map_or_else(|| self.mint_worker_token_reporting(&creds, &mut fault), Ok)
+            .map_err(|error| MintFailure { error, fault })
+    }
+
+    /// Mint and cache a worker token by signing with the roster device key,
+    /// without presenting a bearer token.
+    pub(super) fn mint_worker_token(&self, creds: &MintCreds) -> Result<String, CloudError> {
+        self.mint_worker_token_reporting(creds, &mut None)
+    }
+
+    fn mint_worker_token_reporting(
+        &self,
+        creds: &MintCreds,
+        fault: &mut Option<LocalFault>,
+    ) -> Result<String, CloudError> {
+        self.mint_worker_token_with(creds, fault, |attempt| {
+            retrying("worker token mint", attempt)
+        })
+    }
+
+    /// One mint, keeping a transport loss distinguishable from a refusal so
+    /// the caller decides whether to retry.
+    pub(super) fn mint_worker_token_once(&self, creds: &MintCreds) -> Result<String, AttemptError> {
+        // A request can reuse a token refreshed while it waited for the lock.
+        let _mint = self.lock_worker_token_mint()?;
+        if let Some(token) = self.worker_tokens.fresh_for(creds) {
+            return Ok(token);
+        }
+        let mut transport = None;
+        let minted = self.mint_worker_token_with(creds, &mut None, |attempt| {
+            attempt().map_err(|error| match error {
+                AttemptError::Transport(detail) => {
+                    transport = Some(detail.clone());
+                    CloudError::Unanswered(detail)
+                }
+                AttemptError::Answered(error) | AttemptError::UploadReply(error) => error,
+            })
+        });
+        match (minted, transport) {
+            (Err(_), Some(detail)) => Err(AttemptError::Transport(detail)),
+            (minted, _) => minted.map_err(AttemptError::Answered),
+        }
+    }
+
     /// Mint a worker token, sending through `send`, which runs the signed
     /// request once or within a retry bound, and cache the token.
     pub(super) fn mint_worker_token_with(
         &self,
         creds: &MintCreds,
+        observed_fault: &mut Option<LocalFault>,
         send: impl FnOnce(
             &mut dyn FnMut() -> Result<HttpReply, AttemptError>,
         ) -> Result<HttpReply, CloudError>,
@@ -265,7 +347,7 @@ impl CloudTarget {
         if let Some(refusal) = self.known_refusal() {
             return Err(refusal);
         }
-        let minted = self.mint_and_cache(creds, send);
+        let minted = self.mint_and_cache(creds, observed_fault, send);
         self.membership
             .observe(creds.device_pseudonym, minted.as_ref().err());
         minted
@@ -274,6 +356,7 @@ impl CloudTarget {
     fn mint_and_cache(
         &self,
         creds: &MintCreds,
+        observed_fault: &mut Option<LocalFault>,
         send: impl FnOnce(
             &mut dyn FnMut() -> Result<HttpReply, AttemptError>,
         ) -> Result<HttpReply, CloudError>,
@@ -290,7 +373,10 @@ impl CloudTarget {
         // Sign every send afresh, including the fallback. The Worker records
         // each successful mint's nonce, so a resend after a lost reply must
         // use a new nonce to succeed.
-        let send_auth = |resource_id, expires_at| -> Result<HttpReply, AttemptError> {
+        let send_auth = |resource_id,
+                         expires_at,
+                         observed_fault: &mut Option<LocalFault>|
+         -> Result<HttpReply, AttemptError> {
             let mut idempotency = [0u8; 16];
             getrandom::getrandom(&mut idempotency)
                 .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -309,13 +395,18 @@ impl CloudTarget {
             let mut wire = (signed.len() as u32).to_le_bytes().to_vec();
             wire.extend_from_slice(&signed);
             wire.extend_from_slice(&op_body);
-            exchange(self.client().post(&url).body(wire))
+            refuse_edge_loss(send_and_read_with_fault(
+                self.client().post(&url).body(wire),
+                observed_fault,
+            )?)
         };
 
         let mut resource_id = control_reader_resource_id();
         let mut attempt = || -> Result<HttpReply, AttemptError> {
+            // Only the terminal attempt can explain the returned refusal.
+            *observed_fault = None;
             let mut expires_at = sign_in_clock_ms().saturating_add(SIGNED_LIFETIME_MS);
-            let mut reply = send_auth(resource_id, expires_at)?;
+            let mut reply = send_auth(resource_id, expires_at, observed_fault)?;
             if resource_id != LEGACY_RESOURCE_ID
                 && reply.status == 409
                 && typed_refusal_code(&reply.error_text()).as_deref()
@@ -326,11 +417,12 @@ impl CloudTarget {
                 // mint so the compatibility handshake itself is not repeated.
                 resource_id = LEGACY_RESOURCE_ID;
                 expires_at = sign_in_clock_ms().saturating_add(SIGNED_LIFETIME_MS);
-                reply = send_auth(resource_id, expires_at)?;
+                reply = send_auth(resource_id, expires_at, observed_fault)?;
             }
             if reply.status != 200 {
                 let mut text = reply.error_text();
                 if refused_for_the_clock(&text, expires_at) {
+                    *observed_fault = Some(LocalFault::Clock);
                     text = LocalFault::Clock.mark(&text);
                 }
                 return Err(CloudError::Rejected(reply.status, text).into());
