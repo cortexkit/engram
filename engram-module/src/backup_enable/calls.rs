@@ -372,7 +372,7 @@ pub(crate) fn show_invitation(state: &EngramState, overview: &mut Value) {
     };
     if matches!(
         setup.get("state").and_then(Value::as_str),
-        Some("on" | "removed" | "keys_lost" | "copied" | "needs_credit" | "needs_approval")
+        Some("on" | "removed" | "keys_lost" | "copied" | "needs_approval")
     ) || setup.get("reason").and_then(Value::as_str) == Some("old_backup_cleanup")
     {
         return;
@@ -381,6 +381,11 @@ pub(crate) fn show_invitation(state: &EngramState, overview: &mut Value) {
         state.backup_setup.forget_invitation();
     }
     if let Some(invitation) = state.backup_setup.invitation() {
+        if setup.get("state").and_then(Value::as_str) == Some("needs_credit")
+            && invitation != "invited"
+        {
+            return;
+        }
         setup.insert("invitation".into(), json!(invitation));
     }
 }

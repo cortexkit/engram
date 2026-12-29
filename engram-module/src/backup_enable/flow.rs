@@ -132,11 +132,9 @@ fn preflight_answer(
 ) -> Preflight {
     let invitation = eligibility.as_ref().ok().map(|eligibility| {
         let invitation = match eligibility.refusal {
-            None => Invitation::Invited,
+            None | Some(account::EarlyRefusal::OutOfCredit) => Invitation::Invited,
             Some(account::EarlyRefusal::NotInvited) => Invitation::NotInvited,
-            Some(account::EarlyRefusal::BackupExists | account::EarlyRefusal::OutOfCredit) => {
-                Invitation::Inapplicable
-            }
+            Some(account::EarlyRefusal::BackupExists) => Invitation::Inapplicable,
         };
         (account, invitation)
     });

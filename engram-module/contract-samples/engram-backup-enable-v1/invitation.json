@@ -91,6 +91,7 @@
         "result": {
           "sentence": "Backup is off on this computer.",
           "setup": {
+            "invitation": "invited",
             "state": "needs_credit"
           },
           "state": "off"

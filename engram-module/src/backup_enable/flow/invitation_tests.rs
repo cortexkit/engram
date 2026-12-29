@@ -137,7 +137,7 @@ async fn invitation_evidence_matches_management_recording() {
             "200 OK",
             r#"{"refusal":"out_of_credit","first_computer":null}"#,
             "needs_credit",
-            None,
+            Some("invited"),
         ),
     ] {
         let mut desktop = Route::new(EngramState::default(), desktop_management_bind_frame()).await;
