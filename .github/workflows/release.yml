@@ -174,9 +174,6 @@ jobs:
           rustup target add "$RUST_TARGET" --toolchain "$RUSTUP_TOOLCHAIN"
           # Keep the executable checks on the build runner. The downloaded ZIP
           # must also start on an Intel Mac with no translation.
-          if ! arch -x86_64 /usr/bin/true; then
-            sudo softwareupdate --install-rosetta --agree-to-license
-          fi
           arch -x86_64 /usr/bin/true
       - uses: actions/setup-python@v5
         with:
