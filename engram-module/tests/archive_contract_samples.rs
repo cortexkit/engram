@@ -180,11 +180,20 @@ impl Samples {
             };
             if let Some((code, group)) = cause {
                 let body = &mut reply["reply"];
-                assert_eq!(
-                    body["detail"]["causes"],
-                    json!([{"code":code,"group":group}]),
-                    "{name}"
-                );
+                let mut expected = json!({"code":code,"group":group});
+                // Reads have no start status. Ticket validation and approval
+                // refusals prove nothing started. Other handler errors do not.
+                if !name.starts_with("read-") && !name.starts_with("list-") {
+                    expected["started"] = if name.starts_with("ticket-")
+                        || name.starts_with("delete-confirm-")
+                        || name.ends_with("-untrusted-app.json")
+                    {
+                        json!("no")
+                    } else {
+                        json!("unknown")
+                    };
+                }
+                assert_eq!(body["detail"]["causes"], json!([expected]), "{name}");
                 let detail = body["detail"].as_object_mut().unwrap();
                 detail.remove("causes");
                 if detail.is_empty() {
