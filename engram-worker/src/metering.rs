@@ -506,7 +506,7 @@ pub struct IngestBatch {
     )]
     pub watermark_through_hour: Option<String>,
     /// When this account's metering began (`iso_timestamp`, second
-    /// precision). Sent on every batch; the ledger records it once.
+    /// precision). Omitted once the ledger has settled the start.
     #[serde(
         rename = "meteredSince",
         skip_serializing_if = "Option::is_none",
@@ -537,6 +537,31 @@ pub struct BatchAck {
     pub relabeled_complete_hours: Option<u64>,
 }
 
+/// Resource refusals can explicitly report that the ledger has no origin.
+/// An omitted `stored` field is not evidence that there is no origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceStartAck {
+    pub outcome: String,
+    #[serde(
+        default,
+        deserialize_with = "present_stored",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stored: Option<Option<String>>,
+    #[serde(
+        rename = "relabeledCompleteHours",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub relabeled_complete_hours: Option<u64>,
+}
+
+fn present_stored<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngestOutcome {
     #[serde(rename = "factId")]
@@ -554,7 +579,7 @@ pub struct IngestResponse {
     #[serde(rename = "meteredSince", default)]
     pub metered_since: Option<BatchAck>,
     #[serde(rename = "meteredSinceByResource", default)]
-    pub metered_since_by_resource: std::collections::BTreeMap<String, BatchAck>,
+    pub metered_since_by_resource: std::collections::BTreeMap<String, ResourceStartAck>,
     /// Absent when the batch carried no watermark or the ledger predates
     /// the acknowledgement.
     #[serde(default)]

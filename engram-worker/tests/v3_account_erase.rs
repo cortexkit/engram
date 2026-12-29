@@ -450,6 +450,13 @@ fn account_service_erases_rows_and_late_uploads_through_named_rpc() {
     );
     account.alarm(expires_at + UPLOAD_WINDOW - 1);
     assert_eq!(fixture(&harness, "erase", erase.clone(), 200), erasing);
+    let deadline = format!("\"deadline_ms\":{}", expires_at + UPLOAD_WINDOW);
+    assert!(harness
+        .logs()
+        .lines()
+        .any(|line| line.contains("engram_erase_wait")
+            && line.contains("late_uploads")
+            && line.contains(&deadline)));
     assert_eq!(
         fixture(&harness, "bucket", prefix.clone(), 200)["keys"]
             .as_array()

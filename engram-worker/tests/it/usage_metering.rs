@@ -714,12 +714,14 @@ fn a_refused_metered_since_is_recorded_and_the_facts_still_settle() {
     assert_eq!(state["ledger_metered_since"]["incident"], true);
     assert_eq!(since(&rows), start);
     assert_eq!(state["metered_since_iso"], "2026-01-01T00:20:00Z");
-    // A ledger that predates the field answers without it: "absent".
-    let (_, state) = reply(&mut rows, T0 + 4 * H + 1, None, None);
-    assert_eq!(state["ledger_metered_since"]["outcome"], "absent");
+    // A reply without the field still reports "absent" for the attempt,
+    // but does not erase the last meaningful acknowledgement from state.
+    let (report, state) = reply(&mut rows, T0 + 4 * H + 1, None, None);
+    assert_eq!(report.metered_since_outcome.as_deref(), Some("absent"));
+    assert_eq!(state["ledger_metered_since"]["outcome"], "refused");
     assert_eq!(
         state["ledger_metered_since"]["stored"],
-        serde_json::Value::Null
+        "2025-12-31T23:00:00Z"
     );
 }
 
@@ -1306,7 +1308,7 @@ fn product_gate_off_has_no_rows_state_facts_or_coverage_map() {
 }
 
 #[test]
-fn product_coverage_is_immutable_resends_until_matching_ack_and_flags_refusals() {
+fn product_coverage_is_immutable_and_settles_explicit_null_refusal() {
     let mut rows = account_rows(T0).with_product_meters(true, true);
     rows.atomic(|| usage::product::activate(&rows, T0)).unwrap();
     let starts = usage::product::starts_to_send(&rows).unwrap();
@@ -1337,9 +1339,17 @@ fn product_coverage_is_immutable_resends_until_matching_ack_and_flags_refusals()
     )
     .unwrap();
     let resend = usage::product::starts_to_send(&rows).unwrap();
-    assert_eq!(resend.len(), 3);
     assert!(!resend.contains_key("uploaded_bytes"));
-    assert_eq!(resend["restored_bytes"], starts["restored_bytes"]);
+    assert!(
+        !resend.contains_key("restored_bytes"),
+        "an explicit null refusal settles the resource start"
+    );
+    assert_eq!(resend.len(), 2);
+    assert_eq!(resend["restore_ops"], starts["restore_ops"]);
+    assert_eq!(
+        resend["stored_live_byte_hours"],
+        starts["stored_live_byte_hours"]
+    );
     let summary = usage::product::summary(&rows).unwrap();
     assert_eq!(
         summary["restored_bytes"]["ledger_metered_since"]["outcome"],
@@ -1353,4 +1363,252 @@ fn product_coverage_is_immutable_resends_until_matching_ack_and_flags_refusals()
         summary["stored_live_byte_hours"]["ledger_metered_since"]["outcome"],
         "absent"
     );
+}
+
+fn start_only_reply(
+    rows: &mut SqlRows<Sqlite>,
+    now: u64,
+    reply: serde_json::Value,
+) -> (metering::IngestBatch, usage::OutcomeReport) {
+    let meta = rows.usage_meta().unwrap();
+    let usage::DrainBatch::Ready((batch, sent)) =
+        usage::prepare_drain_batch(rows, &meta, Some(ACCOUNT), &[], now).unwrap()
+    else {
+        panic!("a pending start must be sent even without facts or a watermark");
+    };
+    assert!(sent.is_empty());
+    assert!(batch.events.is_empty());
+    assert!(batch.watermark_through_hour.is_none());
+    let report = usage::apply_outcomes(
+        rows,
+        &sent,
+        &serde_json::from_value(reply).unwrap(),
+        usage::BatchFields::of(&batch),
+        now,
+    )
+    .unwrap();
+    (batch, report)
+}
+
+#[test]
+fn inconclusive_start_replies_retry_without_repeating_the_same_incident() {
+    use serde_json::json;
+
+    let mut rows = unmetered_account(0).with_product_meters(true, true);
+    request(&rows, T0);
+    rows.atomic(|| usage::product::activate(&rows, T0)).unwrap();
+    let local = "2026-01-01T00:00:00Z";
+    let earlier = "2025-12-31T23:00:00Z";
+
+    let reply = |outcome, stored| {
+        json!({
+            "outcomes": [],
+            "meteredSince": {"outcome":outcome,"stored":stored},
+            "meteredSinceByResource": {"uploaded_bytes":{"outcome":outcome,"stored":stored}}
+        })
+    };
+    let (_, first) = start_only_reply(&mut rows, T0 + 1, reply("recorded", earlier));
+    assert!(first.retry_starts && first.new_service_start_incident);
+    assert_eq!(first.new_resource_start_incidents.len(), 1);
+
+    let (_, absent) = start_only_reply(&mut rows, T0 + 2, json!({"outcomes":[]}));
+    assert!(absent.retry_starts);
+    assert!(!absent.new_service_start_incident && absent.new_resource_start_incidents.is_empty());
+    let (_, invalid) = start_only_reply(&mut rows, T0 + 3, reply("unknown", local));
+    assert!(invalid.retry_starts);
+    let state = usage::usage_summary(&rows).unwrap();
+    for ack in [
+        &state["ledger_metered_since"],
+        &state["product"]["uploaded_bytes"]["ledger_metered_since"],
+    ] {
+        assert_eq!(
+            ack,
+            &json!({"outcome":"recorded","stored":earlier,"at":T0 + 1,"incident":true})
+        );
+    }
+
+    for (offset, outcome, stored, new) in [
+        (4, "unchanged", earlier, false),
+        (5, "refused", "2026-02-31T00:00:00Z", true),
+        (6, "recorded", earlier, true),
+    ] {
+        let (batch, report) = start_only_reply(&mut rows, T0 + offset, reply(outcome, stored));
+        assert_eq!(batch.metered_since.as_deref(), Some(local));
+        assert_eq!(batch.metered_since_by_resource["uploaded_bytes"], local);
+        assert!(report.retry_starts);
+        assert_eq!(report.new_service_start_incident, new);
+        assert_eq!(report.new_resource_start_incidents.len(), usize::from(new));
+    }
+
+    // A valid but later service value is not a conclusive refusal. For a
+    // resource the ledger can settle the dispute with any valid stored value.
+    let later = "2026-01-01T00:01:00Z";
+    let (_, report) = start_only_reply(&mut rows, T0 + 7, reply("refused", later));
+    assert!(report.retry_starts && report.new_service_start_incident);
+    assert_eq!(report.new_resource_start_incidents.len(), 1);
+    let (batch, _) = start_only_reply(&mut rows, T0 + 8, reply("refused", earlier));
+    assert_eq!(batch.metered_since.as_deref(), Some(local));
+    assert!(!batch
+        .metered_since_by_resource
+        .contains_key("uploaded_bytes"));
+    let (batch, _) = start_only_reply(&mut rows, T0 + 9, json!({"outcomes":[]}));
+    assert!(batch.metered_since.is_none());
+    let state = usage::usage_summary(&rows).unwrap();
+    assert_eq!(state["metered_since_iso"], local);
+    assert_eq!(state["ledger_metered_since"]["stored"], earlier);
+    assert_eq!(
+        state["product"]["uploaded_bytes"]["metered_since_iso"],
+        local
+    );
+    assert_eq!(
+        state["product"]["uploaded_bytes"]["ledger_metered_since"]["stored"],
+        later
+    );
+}
+
+#[test]
+fn legacy_start_acks_and_explicit_null_survive_eviction_but_not_purge() {
+    use serde_json::json;
+
+    let backend = Arc::new(Sqlite::new());
+    let reopen = || {
+        SqlRows::new(CountingSql::new(
+            Arc::clone(&backend),
+            RequestCounters::new(Arc::new(InstanceGauge::new("usage".into()))),
+        ))
+        .with_product_meters(true, true)
+    };
+    let mut rows = reopen();
+    rows.prepare_publish_schema().unwrap();
+    rows.record_account_identity(ACCOUNT).unwrap();
+    request(&rows, T0);
+    rows.atomic(|| usage::product::activate(&rows, T0)).unwrap();
+    rows.counting().exec_usage(
+        "INSERT INTO v2_usage_ledger_ack(id,since_outcome,since_stored,since_at) VALUES (1,'refused','2025-12-31T23:00:00Z',?)",
+        &[((T0 + 1) as i64).into()],
+    ).unwrap();
+    for (resource, outcome, stored) in [
+        ("uploaded_bytes", "refused", SqlParam::Null),
+        ("restored_bytes", "refused", "2025-12-31T23:30:00Z".into()),
+        (
+            "stored_live_byte_hours",
+            "recorded",
+            "2026-01-01T00:00:00Z".into(),
+        ),
+        ("restore_ops", "unchanged", "2026-01-01T00:00:00Z".into()),
+    ] {
+        rows.counting()
+            .exec_usage(
+                "INSERT INTO v2_usage_product_ack(resource,outcome,stored,at) VALUES (?,?,?,?)",
+                &[
+                    resource.into(),
+                    outcome.into(),
+                    stored,
+                    ((T0 + 1) as i64).into(),
+                ],
+            )
+            .unwrap();
+    }
+    let (batch, report) = start_only_reply(
+        &mut rows,
+        T0 + 2,
+        json!({
+            "outcomes": [], "meteredSinceByResource":{"uploaded_bytes":{"outcome":"refused"}}
+        }),
+    );
+    assert!(
+        batch.metered_since.is_none(),
+        "legacy service refusal settles"
+    );
+    assert_eq!(
+        batch.metered_since_by_resource.keys().collect::<Vec<_>>(),
+        vec!["uploaded_bytes"]
+    );
+    assert!(
+        report.retry_starts,
+        "omitted stored is not an explicit null"
+    );
+    assert!(
+        report.new_resource_start_incidents.is_empty(),
+        "the legacy mismatch was already observed"
+    );
+
+    let explicit_null = json!({
+        "outcomes": [], "meteredSinceByResource":{"uploaded_bytes":{"outcome":"refused","stored":null}}
+    });
+    let (_, report) = start_only_reply(&mut rows, T0 + 3, explicit_null.clone());
+    assert!(!report.retry_starts);
+    assert!(
+        report.new_resource_start_incidents[0].no_origin,
+        "explicit null is a distinct incident"
+    );
+
+    drop(rows);
+    let mut rows = reopen();
+    let meta = rows.usage_meta().unwrap();
+    assert!(matches!(
+        usage::prepare_drain_batch(&rows, &meta, Some(ACCOUNT), &[], T0 + 4).unwrap(),
+        usage::DrainBatch::Idle
+    ));
+    let state = usage::usage_summary(&rows).unwrap();
+    assert_eq!(state["product"].as_object().unwrap().len(), 4);
+    assert_eq!(
+        state["product"]["uploaded_bytes"]["ledger_metered_since"],
+        json!({"outcome":"refused","stored":null,"at":T0 + 3,"incident":true})
+    );
+
+    // The old reader joins the original ack row and does not see or need the
+    // explicit-null marker. If an old worker subsequently rewrites that row,
+    // an old marker cannot turn an ambiguous null back into a settled start.
+    let old = rows
+        .counting()
+        .query_typed::<serde_json::Value>(
+            "SELECT outcome,stored,at FROM v2_usage_product_ack WHERE resource='uploaded_bytes'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        *old[0],
+        json!({"outcome":"refused","stored":null,"at":T0 + 3})
+    );
+    rows.counting()
+        .exec_usage(
+            "UPDATE v2_usage_product_ack SET at=? WHERE resource='uploaded_bytes'",
+            &[((T0 + 4) as i64).into()],
+        )
+        .unwrap();
+    let (_, report) = start_only_reply(&mut rows, T0 + 5, explicit_null);
+    assert!(!report.retry_starts);
+
+    let mut progress = purge_rows::WipeProgress::default();
+    while !progress.sql_done {
+        purge_rows::wipe_sql_page(&rows, &mut progress).unwrap();
+    }
+    let acks = rows
+        .counting()
+        .query_typed::<serde_json::Value>("SELECT * FROM v2_usage_product_ack", &[])
+        .unwrap();
+    assert!(
+        acks.is_empty(),
+        "full purge erases acknowledgements and explicit-null metadata"
+    );
+
+    let rows = reopen();
+    rows.prepare_publish_schema().unwrap();
+    rows.record_account_identity(ACCOUNT).unwrap();
+    request(&rows, T0 + H);
+    rows.atomic(|| usage::product::activate(&rows, T0 + H))
+        .unwrap();
+    let meta = rows.usage_meta().unwrap();
+    let usage::DrainBatch::Ready((batch, _)) =
+        usage::prepare_drain_batch(&rows, &meta, Some(ACCOUNT), &[], T0 + H).unwrap()
+    else {
+        panic!("a new store needs to send its own starts");
+    };
+    assert_eq!(batch.metered_since.as_deref(), Some("2026-01-01T01:00:00Z"));
+    assert_eq!(batch.metered_since_by_resource.len(), 4);
+    assert!(batch
+        .metered_since_by_resource
+        .values()
+        .all(|since| since == "2026-01-01T01:00:00Z"));
 }
