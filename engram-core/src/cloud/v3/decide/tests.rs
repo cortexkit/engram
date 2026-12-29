@@ -689,6 +689,88 @@ fn full_publish_batch_bounds_claim_lookup_and_state_steps() {
 }
 
 #[test]
+fn largest_generation_fills_one_reservation_and_one_more_object_is_refused() {
+    let batches = OPEN_CLAIM_RESERVATION_CAP as u64;
+    assert_eq!(batches, 32);
+    assert_eq!(batches * CLAIM_BATCH_OBJECT_CAP as u64, MAX_CLOSURE);
+    let mut store = store();
+    let pub_id = id(60);
+    let reservation = Reservation {
+        pub_id,
+        device: id(1),
+        expires_at: 100,
+        unspent: MAX_CLOSURE + 1,
+        sources: vec![],
+        state: ReservationState::Open,
+    };
+    store
+        .apply(&reserve(&store, reservation, 0).unwrap())
+        .unwrap();
+    let mut ids: Vec<Id> = (1..=u128::from(MAX_CLOSURE) + 1)
+        .map(u128::to_be_bytes)
+        .collect();
+    let extra = ids.pop().unwrap();
+    let request = |seq: u64, claims| ClaimRequest {
+        key: BatchKey {
+            domain: Domain::Publish,
+            owner: pub_id,
+            seq_key: SeqKey::BatchSeq(seq),
+        },
+        batch_id: (1_000 + u128::from(seq)).to_be_bytes(),
+        device: id(1),
+        claims,
+        writer: None,
+    };
+    let keys = keys();
+    let mut uploads = vec![];
+    for (seq, ids) in ids.chunks(CLAIM_BATCH_OBJECT_CAP).enumerate() {
+        let mut claims: Vec<_> = ids.iter().copied().map(claim).collect();
+        if seq == 0 {
+            claims[0].object_type = ObjectType::Manifest as u8;
+        }
+        let request = request(seq as u64, claims);
+        for c in &request.claims {
+            uploads.push(UploadProof {
+                key: request.key,
+                batch_id: request.batch_id,
+                object_id: c.object_id,
+                receipt: claim::mac(
+                    &keys.upload,
+                    &claim::upload_mac_input(id(99), request.batch_id, c),
+                ),
+            });
+        }
+        let effects = claim_admission(&store, request, 0).unwrap();
+        store.apply(&effects).unwrap();
+    }
+    assert_eq!(
+        claim_admission(&store, request(batches, vec![claim(extra)]), 0),
+        Err(Refusal::TooManyOpenClaims)
+    );
+
+    let commit_of = |ids: Vec<Id>| Commit {
+        pub_id,
+        expected_manifest: None,
+        generation: generation(1, 1, ids),
+        uploads: uploads.clone(),
+    };
+    let mut over = ids.clone();
+    over.push(extra);
+    // Without the cap this object would be refused as unproven reuse instead.
+    assert_eq!(
+        commit(&store, commit_of(over), auth(&keys), 0),
+        Err(Refusal::InvalidInput)
+    );
+    let effects = commit(&store, commit_of(ids), auth(&keys), 0).unwrap();
+    store.apply(&effects).unwrap();
+    assert!(store
+        .batches
+        .values()
+        .all(|batch| batch.state == BatchState::Committed));
+    assert_eq!(store.registers.pending_claim_objects, 0);
+}
+
+#[test]
 fn commit_rechecks_source_retention_receipts_and_delete_fence() {
     let mut s = store();
     let source = generation(1, 1, vec![id(20)]);

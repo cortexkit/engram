@@ -16,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 /// Ask for more time once this much of a reservation is used. The request costs
 /// next to nothing, and what is left when a computer is switched off is the time
 /// it may stay off without losing its upload.
-const EXTEND_AFTER_MS: u64 = 6 * 60 * 60 * 1_000;
+pub(super) const EXTEND_AFTER_MS: u64 = 6 * 60 * 60 * 1_000;
 
 /// When to ask again after a request that got no answer.
 const RETRY_AFTER_MS: u64 = 10 * 60 * 1_000;

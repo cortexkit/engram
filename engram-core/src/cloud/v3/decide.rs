@@ -5,13 +5,13 @@ use super::{
     claim::{self, ReceiptKeys},
     closure::{self, Index, IndexKind},
     idset,
-    publish_wire::MAX_SOURCES,
+    publish_wire::{MAX_CLOSURE, MAX_SOURCES},
     refusal::Refusal,
     session::Head,
     store::*,
     Digest, Id,
 };
-use crate::client_ops::PublishClaim;
+use crate::client_ops::{PublishClaim, CLAIM_BATCH_OBJECT_CAP};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_RESERVATION_MS: u64 = 48 * 60 * 60 * 1000;
@@ -374,7 +374,7 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
         };
     }
     if claims.is_empty()
-        || claims.len() > 4096
+        || claims.len() > CLAIM_BATCH_OBJECT_CAP
         || !claims.windows(2).all(|w| w[0].object_id < w[1].object_id)
         || claims.iter().any(|claim| {
             crate::envelope::check_upload_wire_length(claim.object_type, claim.wire_len).is_err()
@@ -567,7 +567,7 @@ pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Re
         return Err(Refusal::HeadConflict);
     }
     ids_valid(&g.full)?;
-    if g.full.len() > 65_536 || g.full.binary_search(&g.manifest).is_err() {
+    if g.full.len() as u64 > MAX_CLOSURE || g.full.binary_search(&g.manifest).is_err() {
         return invalid();
     }
     let mut sources = vec![];

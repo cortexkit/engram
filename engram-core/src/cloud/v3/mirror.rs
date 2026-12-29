@@ -145,8 +145,54 @@ impl GenerationMirror {
 
 #[cfg(test)]
 mod tests {
-    use super::super::genset::Section;
+    use super::super::{genset::Section, publish_wire::MAX_CLOSURE};
     use super::*;
+
+    #[test]
+    fn largest_generation_mirror_roundtrips_in_four_full_id_chunks() {
+        let full: Vec<Id> = (0..u128::from(MAX_CLOSURE))
+            .map(u128::to_be_bytes)
+            .collect();
+        let mirror = GenerationMirror {
+            device: [1; 16],
+            rank: 1,
+            pub_id: [2; 16],
+            manifest_id: full[0],
+            commit_hash: [4; 32],
+            head_hash: [5; 32],
+            published_at: 6,
+            state: 0,
+            quarantined_at: None,
+            set_version: 0,
+            object_count: MAX_CLOSURE,
+            mirror_written: true,
+            set: GenSet {
+                manifest: full[0],
+                full,
+                sections: vec![
+                    Section {
+                        entry_pseudonym: [0; 16],
+                        disposition: 0,
+                        positions: vec![0],
+                    },
+                    Section {
+                        entry_pseudonym: [1; 16],
+                        disposition: 0,
+                        positions: (1..MAX_CLOSURE as u32).collect(),
+                    },
+                ],
+            },
+        };
+        let owner = OwnerKey::generation(mirror.device, mirror.rank, mirror.set_version);
+        let chunks = mirror.set.full_chunks(owner).unwrap();
+        assert_eq!(chunks.len(), 4);
+        assert!(chunks
+            .iter()
+            .all(|chunk| chunk.len() == idset::HEADER_LEN + idset::IDSET_CHUNK_IDS * 16));
+        let bytes = mirror.encode().unwrap();
+        assert_eq!(GenerationMirror::decode(&bytes).unwrap(), mirror);
+    }
+
     #[test]
     fn generation_mirror_versioned_vector() {
         let set = GenSet {

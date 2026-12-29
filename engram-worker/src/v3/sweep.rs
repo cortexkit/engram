@@ -2071,6 +2071,8 @@ enum Fixture {
         limit: u32,
     },
     Objects {
+        #[serde(default)]
+        start: u32,
         count: u32,
     },
     Candidates {
@@ -2320,10 +2322,10 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                 store.apply(&[Effect::Deletion(Deletion{batch_id:[90;16],members,state:DeleteState::Deleted,decremented:true,deleted_at:Some(0)})]).map_err(core)?;
             }
             Fixture::ListLimit{limit}=>{account.v3_hooks.borrow_mut().sweep_list_limit=Some(limit);}
-            Fixture::Objects{count}=>{
+            Fixture::Objects{start,count}=>{
                 let bucket=account.env.bucket("ENGRAM_OBJECTS").map_err(error)?;
                 let prefix=prefix(rows)?;
-                for i in 0..count {
+                for i in start..start+count {
                     let mut id=[0;16];id[12..].copy_from_slice(&i.to_be_bytes());
                     bucket.put(format!("{prefix}{}",crate::hex(&id)),vec![0;7]).execute().await.map_err(error)?;
                 }

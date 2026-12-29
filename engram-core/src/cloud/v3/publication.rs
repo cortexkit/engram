@@ -89,8 +89,8 @@ impl Declaration {
         let mut r = Reader(b);
         let n = r.count(21)?;
         let m = r.count(89)?;
-        let mut entries = Vec::new();
-        let mut sizes = Vec::new();
+        let mut entries = Vec::with_capacity(n);
+        let mut sizes = Vec::with_capacity(n);
         for _ in 0..n {
             entries.push(Entry {
                 pseudonym: r.array()?,
@@ -103,11 +103,14 @@ impl Declaration {
             if n as usize > r.0.len() / 16 {
                 return Err(Invalid);
             }
+            // The Worker decodes the largest declarations close to its memory
+            // limit, and a growing vector holds up to twice what it needs.
+            e.members.reserve_exact(n as usize);
             for _ in 0..n {
                 e.members.push(r.array()?);
             }
         }
-        let mut uploads = Vec::new();
+        let mut uploads = Vec::with_capacity(m);
         for _ in 0..m {
             uploads.push(Upload {
                 claim: PublishClaim {

@@ -296,7 +296,7 @@ fn unknown_page_map_format_version_is_refused_by_name() {
 
 #[test]
 fn test_generation_closure_over_cap_planning_boundary_refusal() {
-    // The limit is the declaration's 65,536-object cap; the boundary is
+    // The limit is the declaration's object cap; the boundary is
     // expressed relative to the constant so the test follows it if it moves.
     let limit = GENERATION_CLOSURE_LIMIT;
     assert_eq!(
@@ -304,11 +304,11 @@ fn test_generation_closure_over_cap_planning_boundary_refusal() {
         engram_core::client_ops::PUBLICATION_OBJECT_CAP as u64,
         "paged declarations leave the object cap as the whole limit"
     );
-    let tree2_under = limit - 1 - 55_000;
+    let tree2_under = limit - 1 - 95_000;
 
     // Under the cap: one object below the limit
     let mut under_cap = BTreeMap::new();
-    under_cap.insert("db1".to_string(), 35_000);
+    under_cap.insert("db1".to_string(), 75_000);
     under_cap.insert("tree1".to_string(), 20_000);
     under_cap.insert("tree2".to_string(), tree2_under);
     let proj = generation_closure_over_cap(&under_cap)
@@ -317,11 +317,11 @@ fn test_generation_closure_over_cap_planning_boundary_refusal() {
     assert_eq!(proj.limit, GENERATION_CLOSURE_LIMIT);
     assert_eq!(proj.top_consumers.len(), 3);
     assert_eq!(proj.top_consumers[0].entry_id, "db1");
-    assert_eq!(proj.top_consumers[0].objects, 35_000);
+    assert_eq!(proj.top_consumers[0].objects, 75_000);
 
     // Exactly at the cap
     let mut at_cap = BTreeMap::new();
-    at_cap.insert("db1".to_string(), 35_000);
+    at_cap.insert("db1".to_string(), 75_000);
     at_cap.insert("tree1".to_string(), 20_000);
     at_cap.insert("tree2".to_string(), tree2_under + 1);
     let proj = generation_closure_over_cap(&at_cap).expect("the limit itself must be accepted");
@@ -330,7 +330,7 @@ fn test_generation_closure_over_cap_planning_boundary_refusal() {
 
     // One object over the cap -> must refuse typed!
     let mut over_cap = BTreeMap::new();
-    over_cap.insert("db1".to_string(), 35_000);
+    over_cap.insert("db1".to_string(), 75_000);
     over_cap.insert("tree1".to_string(), 20_000);
     over_cap.insert("tree2".to_string(), tree2_under + 2);
     let err = generation_closure_over_cap(&over_cap)
@@ -338,7 +338,7 @@ fn test_generation_closure_over_cap_planning_boundary_refusal() {
     assert_eq!(err.used, limit + 1);
     assert_eq!(err.limit, GENERATION_CLOSURE_LIMIT);
     assert!(err.to_string().contains("generation_closure_over_cap"));
-    assert!(err.detail.contains("db1: 35000 objects"));
+    assert!(err.detail.contains("db1: 75000 objects"));
 }
 
 // ---------------------------------------------------------------------------

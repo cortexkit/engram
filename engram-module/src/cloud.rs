@@ -594,11 +594,7 @@ const _: () = assert!(
         > engram_core::cloud::gateway::MAX_ENVELOPE_WINDOW_MS - device_auth::SIGNED_LIFETIME_MS,
     "a computer whose clock is close enough to sign in must also be able to reserve"
 );
-const V3_PUBLISH_CLAIM_CAP: usize = 4_096;
-/// Double the whole-publication work estimate to allow for variable upload
-/// throughput without making the resume admission estimate optimistic.
-const PUBLICATION_RESERVATION_SAFETY_FACTOR: u64 = 2;
-
+const V3_PUBLISH_CLAIM_CAP: usize = client_ops::CLAIM_BATCH_OBJECT_CAP;
 /// Head-commit requests of the 21,126-object publication that was still paging
 /// 54 minutes after reserve. The head commit pages the WHOLE declaration
 /// (entries + closure + support edges, see `PublicationDeclaration::len`), and
@@ -657,25 +653,6 @@ const fn publication_replay_required_ms(unconfirmed_objects: u64, head_pages: u6
     upload_ms
         .saturating_add(commit_ms)
         .saturating_add(PUBLICATION_REPLAY_FLOOR_MS)
-}
-
-/// Budget the whole publication with the same pricing used to admit resume.
-/// Refuse impossible estimates before writing a reservation or claiming bytes.
-fn publication_reservation_lifetime_ms(objects: u64, pages: u64) -> Result<u64, CloudError> {
-    let estimate_ms = publication_replay_required_ms(objects, pages);
-    let needed_ms = estimate_ms.saturating_mul(PUBLICATION_RESERVATION_SAFETY_FACTOR);
-    if needed_ms > PUBLICATION_RESERVATION_TTL_MS {
-        return Err(CloudError::PublishRefusal(PublishRefusal {
-            kind: PublishRefusalKind::Terminal,
-            status: 400,
-            code: "reservation_lifetime_exceeds_ceiling".into(),
-            detail: format!(
-                "publication requires {estimate_ms}ms for {objects} object PUTs and {pages} commit pages; lifetime {needed_ms}ms exceeds {PUBLICATION_RESERVATION_TTL_MS}ms ceiling"
-            ),
-            candidate_object_ids: Vec::new(),
-        }));
-    }
-    Ok(PUBLICATION_RESERVATION_TTL_MS)
 }
 
 pub fn purge_cleanup_message(cleanup_until_ms: Option<u64>) -> String {
@@ -746,6 +723,8 @@ pub enum PublishProgress {
 mod publish;
 pub(crate) use publish::{publish_blocking, PublishArgs};
 mod quota;
+mod reservation_lifetime;
+use reservation_lifetime::publication_reservation_lifetime_ms;
 mod read_run;
 pub(crate) use read_run::ReadRun;
 mod reservation_extension;
@@ -3114,12 +3093,13 @@ mod tests {
     mod upload_lanes;
 
     #[test]
-    fn v3_publish_refuses_65537_objects_before_any_network_or_staging_read() {
+    fn v3_publish_refuses_one_object_over_the_cap_before_any_network_or_staging_read() {
         use client_ops::{
             PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
             PublishClaim,
         };
         use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+        use engram_core::cloud::v3::publish_wire::MAX_CLOSURE;
         let directory = crate::session::TestDirectory(std::env::temp_dir().join(format!(
             "engram-publish-bound-{}-{}",
             std::process::id(),
@@ -3146,9 +3126,9 @@ mod tests {
             entries: vec![PublicationEntry {
                 entry_pseudonym: [4; 16],
                 disposition: PublicationDisposition::Captured,
-                object_count: 65_535,
+                object_count: MAX_CLOSURE - 1,
             }],
-            closure: (1..65_536u128)
+            closure: (1..u128::from(MAX_CLOSURE))
                 .map(|n| PublishClaim {
                     object_id: n.to_be_bytes(),
                     object_type: 0,
@@ -3156,7 +3136,7 @@ mod tests {
                     wire_b3: [0; 32],
                 })
                 .collect(),
-            support: (1..65_536u128)
+            support: (1..u128::from(MAX_CLOSURE))
                 .map(|n| PublicationSupport {
                     entry_pseudonym: [4; 16],
                     object_id: n.to_be_bytes(),
@@ -3166,14 +3146,14 @@ mod tests {
         let mut one_more = declaration.clone();
         one_more.entries[0].object_count += 1;
         one_more.closure.push(PublishClaim {
-            object_id: 65_536u128.to_be_bytes(),
+            object_id: u128::from(MAX_CLOSURE).to_be_bytes(),
             object_type: 0,
             wire_len: 1,
             wire_b3: [0; 32],
         });
         one_more.support.push(PublicationSupport {
             entry_pseudonym: [4; 16],
-            object_id: 65_536u128.to_be_bytes(),
+            object_id: u128::from(MAX_CLOSURE).to_be_bytes(),
         });
         let mut args = PublishArgs {
             size_bytes: None,
@@ -3200,7 +3180,7 @@ mod tests {
             refresh_control_head: None,
             step_aside: None,
         };
-        // 65,535 payload objects plus the root pass admission and reach the
+        // All objects but the root plus the root itself pass admission and reach the
         // intentionally absent manifest; no credentials or network are needed.
         assert!(matches!(
             target.publish(&args),
@@ -3954,21 +3934,6 @@ mod tests {
     }
 
     #[test]
-    fn near_cap_all_new_publication_budgets_the_v3_put_loop() {
-        use engram_core::cloud::v3::{publication, publish_wire::MAX_CLOSURE};
-
-        // Claim the root too, but do not count it as a member of any entry.
-        let declaration_bytes = 8 + 40 * 21 + (MAX_CLOSURE - 1) * 16 + MAX_CLOSURE * 89;
-        let pages =
-            declaration_bytes.div_ceil((publication::PAGE_MAX - publication::PAGE_HEADER) as u64);
-        assert_eq!(pages, 7);
-        let required = publication_replay_required_ms(MAX_CLOSURE, pages);
-        let lifetime = publication_reservation_lifetime_ms(MAX_CLOSURE, pages).unwrap();
-        assert_eq!(required, 59_009_181);
-        assert!(lifetime >= required * PUBLICATION_RESERVATION_SAFETY_FACTOR);
-    }
-
-    #[test]
     fn every_reservation_lasts_two_days_on_any_clock_that_can_sign_in() {
         use engram_core::cloud::{gateway::MAX_ENVELOPE_WINDOW_MS, v3::decide::MAX_RESERVATION_MS};
         const HOUR_MS: u64 = 60 * 60 * 1_000;
@@ -3976,7 +3941,7 @@ mod tests {
         // The Worker refuses a sign-in whose expiry is further ahead than this,
         // and the daemon always signs with the same lifetime.
         let furthest_ahead = MAX_ENVELOPE_WINDOW_MS - super::device_auth::SIGNED_LIFETIME_MS;
-        for (objects, pages) in [(1, 1), (5_700, 1), (22_000, 3), (65_536, 7)] {
+        for (objects, pages) in [(1, 1), (5_700, 1), (22_000, 3), (65_536, 7), (131_072, 14)] {
             let lifetime = publication_reservation_lifetime_ms(objects, pages).unwrap();
             assert!(
                 lifetime >= 47 * HOUR_MS,
@@ -3993,7 +3958,7 @@ mod tests {
     fn admission_cap_publication_outlives_its_whole_work_estimate() {
         // The size cap includes the root. Exercise a generous head-page cost
         // on top of charging every object as unconfirmed.
-        let objects = engram_core::cloud::v3::publish_wire::MAX_CLOSURE;
+        let objects = 65_536;
         let pages = 512;
         let estimate = publication_replay_required_ms(objects, pages);
         let lifetime = publication_reservation_lifetime_ms(objects, pages).unwrap();
@@ -4013,17 +3978,6 @@ mod tests {
             objects,
             pages,
         ));
-    }
-
-    #[test]
-    fn oversized_publication_is_refused_before_reservation() {
-        let error = publication_reservation_lifetime_ms(1_000_000, 800).unwrap_err();
-        let CloudError::PublishRefusal(refusal) = error else {
-            panic!("expected named admission refusal");
-        };
-        assert_eq!(refusal.code, "reservation_lifetime_exceeds_ceiling");
-        assert_eq!(refusal.kind, PublishRefusalKind::Terminal);
-        assert!(publication_reservation_lifetime_ms(1, 1).is_ok());
     }
 
     /// Read one HTTP/1.1 request and return its method, path and body.

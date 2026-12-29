@@ -34,7 +34,12 @@ pub struct PublishClaim {
 }
 
 pub const PUBLICATION_ENTRY_CAP: usize = 4_096;
-pub const PUBLICATION_OBJECT_CAP: usize = 65_536;
+/// Most objects one generation may reference, counting its manifest. Capture
+/// planning, the declaration format, commit admission and the number of claim
+/// batches a reservation may hold all take their limit from here.
+pub const PUBLICATION_OBJECT_CAP: usize = 131_072;
+/// Most objects one claim batch may name.
+pub const CLAIM_BATCH_OBJECT_CAP: usize = 4_096;
 pub const PUBLICATION_SUPPORT_CAP: usize = 1 << 20;
 /// Longest skip or exclusion reason a declaration entry may carry.
 pub const PUBLICATION_REASON_CAP: usize = 32 * 1024;

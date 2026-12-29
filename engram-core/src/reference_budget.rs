@@ -212,7 +212,7 @@ pub fn classify_generation_closure(
     }
 }
 /// The fleet-wide admission limit on total closure objects per generation
-/// (65,536 objects; see `ARCHITECTURE.md` "Capture" — Object cap): the limit
+/// (131,072 objects; see `ARCHITECTURE.md` "Capture" — Object cap): the limit
 /// a generation can actually publish (`client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT`).
 /// The capture gate and `backup.status.generationClosure` both read it,
 /// so a generation the gate admits is one the Worker accepts.

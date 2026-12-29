@@ -252,7 +252,11 @@ pub struct Mark {
 pub const CLEANUP_WINDOW: usize = 32_768;
 pub type DeletionFacts = BTreeMap<Id, DeletionFact>;
 
-pub const OPEN_CLAIM_RESERVATION_CAP: usize = 16;
+/// Open or resolving claim batches one publication may hold: exactly enough
+/// full batches to upload every object of the largest generation.
+pub const OPEN_CLAIM_RESERVATION_CAP: usize =
+    crate::client_ops::PUBLICATION_OBJECT_CAP.div_ceil(crate::client_ops::CLAIM_BATCH_OBJECT_CAP);
+/// Open or resolving claim batches of all publications and sessions together.
 pub const OPEN_CLAIM_ACCOUNT_CAP: usize = 64;
 
 pub(super) fn check_open_claim_capacity(key: BatchKey, active: &BTreeSet<BatchKey>) -> Result<()> {
