@@ -1125,19 +1125,14 @@ fn respond_commit_error<B: SqlBackend>(
         (|| -> Decision<Option<Id>> {
             let p = prepare(rows, store, pub_id, device, now)?;
             let reservation = store.reservation(pub_id)?.ok_or(Refusal::ClaimExpired)?;
-            let sources = reservation
-                .sources
-                .into_iter()
-                .filter_map(|key| match store.generation(key) {
-                    Ok(Some(g)) if g.state == GenerationState::Retained => Some(Ok(g)),
-                    Ok(_) => None,
-                    Err(e) => Some(Err(e)),
-                })
-                .collect::<Decision<Vec<_>>>()?;
+            let full = p.generation.full;
+            let in_source = decide::held_by_sources(store, &reservation.sources, &full)?;
             let uploaded: BTreeSet<Id> = p.uploads.iter().map(|u| u.object_id).collect();
-            Ok(p.generation.full.into_iter().find(|id| {
-                !uploaded.contains(id) && !sources.iter().any(|g| g.full.binary_search(id).is_ok())
-            }))
+            Ok(full
+                .into_iter()
+                .zip(in_source)
+                .find(|(id, in_source)| !in_source && !uploaded.contains(id))
+                .map(|(id, _)| id))
         })()
         .ok()
         .flatten()

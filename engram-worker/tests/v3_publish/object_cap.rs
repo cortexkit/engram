@@ -6,7 +6,7 @@
 //! Reservations, claims, declarations, commits, pins, retention and cleanup run
 //! the production code in a local Worker.
 use super::*;
-use engram_core::cloud::v3::publish_wire::{MAX_CLOSURE, MAX_MEMBERSHIPS};
+use engram_core::cloud::v3::publish_wire::{MAX_CLOSURE, MAX_MEMBERSHIPS, MAX_SOURCES};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -198,6 +198,145 @@ fn commits_at_the_object_and_membership_caps_fit_the_isolate() {
     };
     let begin = a.stage_pages(2, 2, id, Some(numbered(1)), &declaration);
     a.commit_within_memory("reused", &begin);
+}
+
+/// Reuse from as many sources as a reservation may name, each at the object cap.
+/// The sources are seeded generations whose objects were never uploaded. They
+/// share no object, and the new generation takes 4,096 from each, so it can't be
+/// proved without the last one.
+fn commit_from_32_full_sources(entries: u32) {
+    let first_id = |source: u64| (source + 1) * 1_000_000;
+    let mut a = Account::with_quota(1024 * 1024 * 1024);
+    a.hook(json!({"operation":"manual_alarms","paused":true}));
+    let sources: Vec<_> = (0..MAX_SOURCES as u64)
+        .map(|n| {
+            a.sweep_data(
+                json!({"action":"seed_retained","device":hex(&a.device),"rank":n + 1,
+                "start":first_id(n),"count":MAX_CLOSURE,"entries":entries}),
+            );
+            Source {
+                device: Hex(a.device),
+                rank: n + 1,
+            }
+        })
+        .collect();
+    let mut members: Vec<_> = (0..MAX_SOURCES as u64)
+        .flat_map(|source| (0..BATCH).map(move |n| numbered(first_id(source) + 1 + n * 31)))
+        .collect();
+    // The new manifest takes the place of one object of the first source.
+    members.remove(0);
+    let publish = |a: &mut Account, p: u8, rank: u64, members: &[[u8; 16]], label: &str| {
+        let manifest = numbered_object(a, rank, ObjectType::Manifest);
+        a.reserve_for_an_hour(p, manifest.0.wire_len, sources.clone());
+        let id = manifest.0.object_id;
+        let uploads = a.upload(p, 0, &[manifest]);
+        let entries = (1..=u64::from(entries))
+            .map(|entry| Entry {
+                pseudonym: numbered(entry),
+                disposition: 0,
+                members: members.to_vec(),
+            })
+            .collect();
+        let begin = a.stage_pages(p, rank, id, None, &Declaration { entries, uploads });
+        (a.measured_commit(label, &begin), begin)
+    };
+
+    // One object that no source holds, sorted after all others. The refusal
+    // names it, for which the Worker reads all sources once more.
+    let unknown = numbered(first_id(MAX_SOURCES as u64));
+    let mut unproven = members.clone();
+    *unproven.last_mut().unwrap() = unknown;
+    let (refused, _) = publish(&mut a, 1, 100, &unproven, "32-sources-unproven");
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    let body: Value = serde_json::from_str(&refused.body).unwrap();
+    assert_eq!(body["code"], "reuse_not_in_source");
+    assert_eq!(body["object_id"], hex(&unknown));
+
+    let (reused, begin) = publish(&mut a, 2, 101, &members, "32-sources");
+    assert_eq!(reused.status, 200, "{}", reused.body);
+    a.ok(Account::commit_request(&begin));
+    for (label, commit) in [("refused", refused), ("reused", reused)] {
+        assert!(
+            commit.wasm_bytes < 96 * 1024 * 1024,
+            "the {label} commit used {} WASM bytes",
+            commit.wasm_bytes
+        );
+    }
+}
+
+#[test]
+fn commit_reads_32_full_sources_within_memory() {
+    commit_from_32_full_sources(1);
+}
+
+#[test]
+fn commit_reads_32_full_sources_at_the_membership_cap_within_memory() {
+    commit_from_32_full_sources(8);
+}
+
+#[test]
+fn a_commit_frees_its_claim_batches_for_publications_that_were_refused() {
+    let mut a = Account::with_quota(10_000_000);
+    a.hook(json!({"operation":"manual_alarms","paused":true}));
+    // Two publications hold 32 batches each, one object per batch.
+    let uploads: Vec<Vec<Upload>> = [1u8, 2]
+        .into_iter()
+        .map(|p| {
+            a.reserve_for_an_hour(p, 1_000_000, vec![]);
+            (0..32)
+                .flat_map(|seq| {
+                    let kind = if seq == 0 {
+                        ObjectType::Manifest
+                    } else {
+                        ObjectType::Chunk
+                    };
+                    let object = numbered_object(&a, u64::from(p) * 100 + seq, kind);
+                    a.upload(p, seq, &[object])
+                })
+                .collect()
+        })
+        .collect();
+    let waiting = |a: &Account, seq: u64| Request::ClaimBatch {
+        pub_id: Hex([3; 16]),
+        batch_seq: seq,
+        claims: vec![numbered_object(a, 300 + seq, ObjectType::Chunk).0],
+    };
+    a.reserve_for_an_hour(3, 1_000_000, vec![]);
+    refusal(a.post(waiting(&a, 0)), "too_many_open_claims");
+
+    let commit = |a: &Account, p: u8, expected: Option<[u8; 16]>, uploads: Vec<Upload>| {
+        let members = uploads[1..].iter().map(|u| u.claim.object_id).collect();
+        let manifest = uploads[0].claim.object_id;
+        let (begin, _) = a.staged(
+            p,
+            p.into(),
+            manifest,
+            expected,
+            vec![entry(members)],
+            uploads,
+        );
+        a.ok(Account::commit_request(&begin));
+        manifest
+    };
+    let mut uploads = uploads.into_iter();
+    let first = commit(&a, 1, None, uploads.next().unwrap());
+
+    // The same request now succeeds, and all 32 places are free. They last
+    // through a restart, and the account is full again after them.
+    a.reopen();
+    for seq in 0..32 {
+        a.ok(waiting(&a, seq));
+    }
+    a.reserve_for_an_hour(4, 1_000_000, vec![]);
+    let other = |a: &Account| Request::ClaimBatch {
+        pub_id: Hex([4; 16]),
+        batch_seq: 0,
+        claims: vec![numbered_object(a, 400, ObjectType::Chunk).0],
+    };
+    refusal(a.post(other(&a)), "too_many_open_claims");
+    // The publication that held its batches throughout can still commit.
+    commit(&a, 2, Some(first), uploads.next().unwrap());
+    a.ok(other(&a));
 }
 
 #[test]

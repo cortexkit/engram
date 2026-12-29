@@ -550,6 +550,34 @@ pub struct Commit {
     pub generation: Generation,
     pub uploads: Vec<UploadProof>,
 }
+/// For each id in the sorted list `full`, whether a Retained source holds it.
+///
+/// A reservation may name 32 sources of the largest size, too many to hold in
+/// the Worker's memory together, so each is dropped before the next is read. All
+/// are read even once every id is found: a damaged source must stop the commit.
+pub fn held_by_sources(
+    s: &impl Store,
+    sources: &[GenerationKey],
+    full: &[Id],
+) -> Result<Vec<bool>> {
+    let mut held = vec![false; full.len()];
+    for &key in sources {
+        let Some(source) = s.generation_for_commit(key)? else {
+            continue;
+        };
+        if source.state != GenerationState::Retained {
+            continue;
+        }
+        ids_valid(&source.full)?;
+        let mut ids = source.full.iter().peekable();
+        for (id, held) in full.iter().zip(&mut held) {
+            while ids.next_if(|other| *other < id).is_some() {}
+            *held |= ids.peek() == Some(&id);
+        }
+    }
+    Ok(held)
+}
+
 /// Page framing, counts and commitment are validated by the publication codec
 /// before this admission. Receipts and source retention are rechecked here in
 /// the transaction that installs the generation and names its claims.
@@ -570,15 +598,7 @@ pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Re
     if g.full.len() as u64 > MAX_CLOSURE || g.full.binary_search(&g.manifest).is_err() {
         return invalid();
     }
-    let mut sources = vec![];
-    for key in &p.sources {
-        if let Some(source) = s.generation_for_commit(*key)? {
-            if source.state == GenerationState::Retained {
-                ids_valid(&source.full)?;
-                sources.push(source);
-            }
-        }
-    }
+    let in_source = held_by_sources(s, &p.sources, &g.full)?;
     let sections =
         union(std::iter::once(g.generation_section.clone()).chain(g.sections.values().cloned()))?;
     if sections != g.full {
@@ -612,15 +632,11 @@ pub fn commit(s: &impl Store, c: Commit, receipts: Receipts<'_>, now: u64) -> Re
     {
         return invalid();
     }
-    for id in &g.full {
+    for (id, in_source) in g.full.iter().zip(in_source) {
         if active_deletion(s, *id)? {
             return Err(Refusal::ReuseBeingDeleted);
         }
-        if !uploads.contains(id)
-            && !sources
-                .iter()
-                .any(|source| source.full.binary_search(id).is_ok())
-        {
+        if !uploads.contains(id) && !in_source {
             return Err(Refusal::ReuseNotInSource);
         }
     }

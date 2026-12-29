@@ -771,6 +771,79 @@ fn largest_generation_fills_one_reservation_and_one_more_object_is_refused() {
 }
 
 #[test]
+fn commit_reads_every_source_before_it_accepts_reuse() {
+    let manifest = id(200);
+    let mut store = store();
+    // Each source holds one object that no other holds, among ids that the new
+    // generation doesn't name.
+    let sources: Vec<_> = (1..=MAX_SOURCES as u8)
+        .map(|n| generation(1, n.into(), vec![[0; 16], id(n), id(n + 100)]))
+        .collect();
+    for source in &sources {
+        store.generations.insert(source.key, source.clone());
+    }
+    let reservation = Reservation {
+        pub_id: id(60),
+        device: id(1),
+        expires_at: 100,
+        unspent: 1,
+        sources: sources.iter().map(|source| source.key).collect(),
+        state: ReservationState::Open,
+    };
+    store
+        .apply(&reserve(&store, reservation, 0).unwrap())
+        .unwrap();
+    let key = BatchKey {
+        domain: Domain::Publish,
+        owner: id(60),
+        seq_key: SeqKey::BatchSeq(0),
+    };
+    let mut claims = vec![claim(manifest)];
+    claims[0].object_type = ObjectType::Manifest as u8;
+    let request = ClaimRequest {
+        key,
+        batch_id: id(70),
+        device: id(1),
+        claims,
+        writer: None,
+    };
+    store
+        .apply(&claim_admission(&store, request, 0).unwrap())
+        .unwrap();
+    let commit_of = |store: &MemStore, members: std::ops::RangeInclusive<u8>| {
+        let mut g = generation(1, 90, members.map(id).chain([manifest]).collect());
+        g.manifest = manifest;
+        let request = Commit {
+            pub_id: id(60),
+            expected_manifest: None,
+            generation: g,
+            uploads: vec![proof(store, key, manifest)],
+        };
+        commit(store, request, auth(&keys()), 0)
+    };
+    let last = MAX_SOURCES as u8;
+    assert!(commit_of(&store, 1..=last).is_ok());
+    assert_eq!(
+        commit_of(&store, 1..=last + 1),
+        Err(Refusal::ReuseNotInSource)
+    );
+
+    let last_key = sources[MAX_SOURCES - 1].key;
+    store.generations.get_mut(&last_key).unwrap().state = GenerationState::Quarantined(0);
+    assert_eq!(commit_of(&store, 1..=last), Err(Refusal::ReuseNotInSource));
+    // The other sources prove all of these.
+    assert!(commit_of(&store, 1..=last - 1).is_ok());
+
+    // A damaged source is an error even when nothing depends on it, and before
+    // the generation's own contents are judged.
+    let damaged = store.generations.get_mut(&last_key).unwrap();
+    damaged.state = GenerationState::Retained;
+    damaged.full.reverse();
+    assert_eq!(commit_of(&store, 1..=last - 1), Err(Refusal::SetCorrupt));
+    assert_eq!(commit_of(&store, 1..=last + 1), Err(Refusal::SetCorrupt));
+}
+
+#[test]
 fn commit_rechecks_source_retention_receipts_and_delete_fence() {
     let mut s = store();
     let source = generation(1, 1, vec![id(20)]);

@@ -127,6 +127,9 @@ impl Account {
         runtime::local_http_client().build().unwrap()
     }
     fn post(&self, request: Request) -> Response {
+        self.request(request).send().unwrap()
+    }
+    fn request(&self, request: Request) -> reqwest::blocking::RequestBuilder {
         self.http()
             .post(self.url("publish"))
             .bearer_auth(self.client.worker_token().unwrap())
@@ -138,8 +141,6 @@ impl Account {
                 })
                 .unwrap(),
             )
-            .send()
-            .unwrap()
     }
     fn ok(&self, request: Request) -> Reply {
         let r = self.post(request);
@@ -943,7 +944,12 @@ impl Account {
     fn measured_commit(&mut self, label: &str, begin: &Begin) -> MeasuredCommit {
         self.reopen();
         let started = std::time::Instant::now();
-        let response = self.post(Account::commit_request(begin));
+        // Only the measurement decides whether a commit is too slow.
+        let response = self
+            .request(Account::commit_request(begin))
+            .timeout(std::time::Duration::from_secs(600))
+            .send()
+            .unwrap();
         let wall_ms = started.elapsed().as_millis();
         let wasm_bytes = response
             .headers()

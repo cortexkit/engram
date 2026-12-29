@@ -2132,6 +2132,9 @@ enum Fixture {
         rank: u64,
         start: u32,
         count: u32,
+        /// Entries that each hold every object but the manifest.
+        #[serde(default)]
+        entries: u32,
     },
     Ownership {
         ids: Vec<Id>,
@@ -2450,20 +2453,21 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                 let owners = query::<_,serde_json::Value>(rows, "SELECT SUM(length(bytes)) AS bytes, COUNT(*) AS pages FROM v3_set_chunks WHERE owner_key IN (?,?) GROUP BY owner_key", &[blob(owner.encode()),blob(record.encode())])?;
                 return Ok(serde_json::json!({"chunk_bytes":super::store::BLOB_CHUNK,"owners":owners}));
             }
-            Fixture::SeedRetained { device, rank, start, count } => {
+            Fixture::SeedRetained { device, rank, start, count, entries } => {
                 let device = crate::decode_hex::<16>(&device).ok_or_else(|| error("invalid device"))?;
                 if count == 0 || start.checked_add(count).is_none() {
                     return Err(error("invalid seed"));
                 }
                 let manifest = seed_id(start);
-                let full = (start..start + count).map(seed_id).collect();
+                let full: Vec<Id> = (start..start + count).map(seed_id).collect();
+                let sections = (1..=entries).map(|entry| (seed_id(entry), full[1..].to_vec())).collect();
                 store.apply(&[Effect::Generation(Generation {
                     key: GenerationKey { device, rank },
                     state: GenerationState::Retained,
                     manifest,
                     full,
                     generation_section: vec![manifest],
-                    sections: Default::default(),
+                    sections,
                     floors: Default::default(),
                 })]).map_err(core)?;
             }
