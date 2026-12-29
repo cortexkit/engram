@@ -879,9 +879,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-windows-program-info"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18a5d44ed91a5fe8bfbc1f879af600488ae4149d3f3461e0dd0eea0d7526c8c5"
+checksum = "3bec8a3528ce09d58f93c6de26eaf13ffe54beed88e5b8604e3eadb2eddbdfbd"
 
 [[package]]
 name = "cpufeatures"

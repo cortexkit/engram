@@ -70,7 +70,7 @@ zeroize = { workspace = true, features = ["serde"] }
 rustix = { version = "1", features = ["fs", "process"] }
 
 [build-dependencies]
-cortexkit-windows-program-info = "=0.1.0"
+cortexkit-windows-program-info = "=0.1.2"
 
 [target.'cfg(windows)'.dev-dependencies]
 cortexkit-lease = { version = "=0.1.16", features = ["test-support"] }
