@@ -109,7 +109,7 @@ for target in "$@"; do
             # Keep the loose .app out of the rehearsal's release asset inventory.
             scratch=$(mktemp -d "$output/.macos-app.XXXXXXXX")
             trap 'rm -rf "$scratch"' EXIT
-            pin=5a820206fed9f3e3822a08bcc8823418b3e9558b
+            pin=7496e7d39c2d47b0b9532eefeb94333fb994ec15
             step=.github/actions/macos-module-app
             git -C "$scratch" init --quiet
             GIT_ALLOW_PROTOCOL=file:https git -C "$scratch" fetch --quiet --depth 1 \

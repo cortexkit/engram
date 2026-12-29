@@ -862,6 +862,9 @@ printf '%s' "$TRANSLATED"
 exec {shlex.quote(sys.executable)} -c 'import hashlib, pathlib, sys; p = pathlib.Path(sys.argv[1]); print(hashlib.sha256(p.read_bytes()).hexdigest(), "", p.name)' "$3"
 ''')
         executable(self.tools / "sw_vers", "exit 0\n")
+        executable(self.tools / "otool", '''test "$*" = '-L CortexKit.app/Contents/MacOS/ck-engram' || exit 90
+printf '%s:\\n\\t%s\\n' "$2" /usr/lib/libSystem.B.dylib
+''')
         executable(self.tools / "ditto", '''test "$*" = '-x -k ck-engram-darwin-x64.zip .' || exit 90
 mkdir -p CortexKit.app/Contents/MacOS
 cp "$FIXTURE" CortexKit.app/Contents/MacOS/ck-engram
@@ -882,6 +885,12 @@ printf '%s\\n' "$MOCK_ARCH"
 
         self.assertRefused(run("arm64"), "expected only x86_64")
         self.assertFalse(calls.exists())
+        otool = self.tools / "otool"
+        original = otool.read_text()
+        otool.write_text(original.replace("/usr/lib/", "/opt/homebrew/lib/"))
+        self.assertRefused(run("x86_64"), "Unexpected dependency")
+        self.assertFalse(calls.exists())
+        otool.write_text(original)
         sidecar.write_bytes(assets.checksum(path).replace(b"darwin-x64", b"darwin-arm64"))
         self.assertNotEqual(run("x86_64").returncode, 0)
         self.assertFalse(calls.exists())
