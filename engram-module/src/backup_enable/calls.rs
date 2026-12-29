@@ -359,15 +359,43 @@ pub(crate) fn overview_setup(state: &EngramState) -> Option<Setup> {
     }
 }
 
+pub(crate) fn show_invitation(state: &EngramState, overview: &mut Value) {
+    if !matches!(enrollment(state), Ok(Mode::Off)) {
+        state.backup_setup.forget_invitation();
+        return;
+    }
+    if state.backup_setup.joining() {
+        return;
+    }
+    let Some(setup) = overview.get_mut("setup").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if matches!(
+        setup.get("state").and_then(Value::as_str),
+        Some("on" | "removed" | "keys_lost" | "copied" | "needs_credit" | "needs_approval")
+    ) || setup.get("reason").and_then(Value::as_str) == Some("old_backup_cleanup")
+    {
+        return;
+    }
+    if state.recovery_request_refusal().is_some() {
+        state.backup_setup.forget_invitation();
+    }
+    if let Some(invitation) = state.backup_setup.invitation() {
+        setup.insert("invitation".into(), json!(invitation));
+    }
+}
+
 pub(crate) fn observe(state: &Arc<EngramState>) {
     // This also finds out whether the computer needs a way back.
     let _ = overview_setup(state);
-    if state.recovery_request_refusal().is_none()
-        && matches!(enrollment(state), Ok(Mode::Off))
-        && state.backup_setup.start_read()
-    {
-        let task = tokio::spawn(flow::early_read(Arc::clone(state)));
-        state.backup_setup.track(task.abort_handle());
+    if state.recovery_request_refusal().is_none() && matches!(enrollment(state), Ok(Mode::Off)) {
+        if let Some(read_id) = state.backup_setup.start_read() {
+            state.backup_activity.notify();
+            let task = tokio::spawn(flow::early_read(Arc::clone(state), read_id));
+            state.backup_setup.track(task.abort_handle());
+        }
+    } else {
+        state.backup_setup.forget_invitation();
     }
     super::join::observe_computers(state);
 }

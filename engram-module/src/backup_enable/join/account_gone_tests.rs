@@ -60,12 +60,12 @@ pub(super) async fn gone() -> (tempfile::TempDir, Route) {
     let refusal = CloudError::Rejected(403, r#"{"code":"account_deleted"}"#.into());
     app.state.membership.observe(device(&app), Some(&refusal));
     let _ = calls::overview_setup(&app.state);
-    assert!(app.state.backup_setup.start_read());
+    assert!(app.state.backup_setup.start_read().is_some());
     (directory, app)
 }
 
 fn read_ends(app: &Route, setup: Setup) {
-    app.state.backup_setup.finish_read(Setup {
+    app.state.backup_setup.finish_read_sample(Setup {
         offer: Some(Box::new(recorded_offer())),
         ..setup
     });
@@ -282,7 +282,9 @@ async fn backup_join_and_enable_start_afresh_when_the_account_is_gone() {
     // The cloud takes its word back: this computer is in the backup.
     let (_directory, mut app) = gone().await;
     app.state.membership.observe(device(&app), None);
-    app.state.backup_setup.finish_read(Setup::new(State::Off));
+    app.state
+        .backup_setup
+        .finish_read_sample(Setup::new(State::Off));
     let answered = enable(&mut app).await;
     assert_eq!(setup_of(&answered), &json!({"state":"on"}));
 }

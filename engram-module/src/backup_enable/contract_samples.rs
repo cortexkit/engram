@@ -68,7 +68,7 @@ impl Route {
         self.next_frame().await
     }
 
-    async fn next(&mut self, method: &str) -> Value {
+    pub(super) async fn next(&mut self, method: &str) -> Value {
         let reply = self.next_frame().await;
         Self::recorded_body(method, &reply)
     }
@@ -143,8 +143,8 @@ async fn overview_causes_record_setup_update_on_reply_and_watch() {
         }));
     let response_frame = app.exchange(OVERVIEW, json!({})).await;
     let watch_frame = app.exchange(WATCH, json!({})).await;
-    let reply = Route::recorded_body(OVERVIEW, &response_frame);
-    let event = Route::recorded_body(WATCH, &watch_frame);
+    let mut reply = Route::recorded_body(OVERVIEW, &response_frame);
+    let mut event = Route::recorded_body(WATCH, &watch_frame);
     let expected = json!([{"code":"update_required", "group":"update"}]);
     assert_eq!(reply["reply"]["result"]["setup"]["causes"], expected);
     assert_eq!(event["reply"]["setup"]["causes"], expected);
@@ -152,6 +152,8 @@ async fn overview_causes_record_setup_update_on_reply_and_watch() {
         "../../contract-samples/engram-causes-v1/overview.json"
     ))
     .unwrap();
+    undo_invitation(&mut reply, Some("unknown"));
+    undo_invitation(&mut event, Some("unknown"));
     assert_eq!(
         json!({"setup-update-reply":reply, "setup-update-watch":event}),
         recording
@@ -199,9 +201,11 @@ async fn backup_enable_samples_match_management_frames() {
     );
 
     let mut off = Route::new(EngramState::default(), desktop_management_bind_frame()).await;
-    assert!(off.state.backup_setup.start_read());
+    let read = off.state.backup_setup.start_read().unwrap();
     replies.insert("overview_checking", off.send(OVERVIEW, json!({})).await);
-    off.state.backup_setup.finish_read(Setup::new(State::Off));
+    off.state
+        .backup_setup
+        .finish_read(read, Setup::new(State::Off), None);
     replies.insert("overview_off", off.send(OVERVIEW, json!({})).await);
     replies.insert("watch_off", off.send(WATCH, json!({})).await);
     assert!(off.state.backup_setup.begin("watch-setup", QUOTA).is_ok());
@@ -459,6 +463,47 @@ pub(super) fn record(file: &str, replies: &BTreeMap<&str, Value>) {
         );
     }
     for (sample, reply) in &mut replies {
+        let adds_unknown = match file {
+            "replies.json" => matches!(
+                *sample,
+                "overview_checking"
+                    | "overview_off"
+                    | "overview_offer"
+                    | "watch_off"
+                    | "watch_setting_up"
+                    | "watch_needs_recovery_key"
+                    | "needs_account"
+                    | "needs_recovery_key"
+                    | "off_declined"
+                    | "off_timed_out"
+                    | "off_nobody_can_confirm"
+                    | "off_cancelled"
+                    | "off_interrupted"
+                    | "failed_update_required"
+                    | "failed_account_not_active"
+                    | "failed_vault_unavailable"
+                    | "failed_cloud_unavailable"
+                    | "failed_cloud_proxy_unreachable"
+                    | "failed_cloud_proxy_refused"
+                    | "failed_cloud_proxy_sign_in"
+                    | "failed_internal"
+            ),
+            "account-gone.json" => matches!(
+                *sample,
+                "overview_checking"
+                    | "overview_off"
+                    | "overview_needs_account"
+                    | "overview_needs_recovery_key"
+                    | "overview_setting_up"
+                    | "overview_waiting_for_person"
+                    | "overview_declined"
+                    | "overview_cloud_unavailable"
+                    | "overview_setting_up_after_yes"
+                    | "overview_interrupted_after_yes"
+            ),
+            _ => false,
+        };
+        undo_invitation(reply, adds_unknown.then_some("unknown"));
         crate::backup_app::overview_tests::undo_setup_overview_causes(
             reply,
             &legacy["replies"][*sample],
@@ -474,4 +519,17 @@ pub(super) fn record(file: &str, replies: &BTreeMap<&str, Value>) {
         std::fs::write(&dest, output.as_bytes()).unwrap();
     }
     assert_eq!(std::fs::read_to_string(dest).unwrap(), output);
+}
+
+fn undo_invitation(frame: &mut Value, expected: Option<&str>) {
+    let path = if frame["frame"] == "stream_data" {
+        "/reply/setup"
+    } else {
+        "/reply/result/setup"
+    };
+    let invitation = frame
+        .pointer_mut(path)
+        .and_then(Value::as_object_mut)
+        .and_then(|setup| setup.remove("invitation"));
+    assert_eq!(invitation, expected.map(|value| json!(value)), "{frame}");
 }

@@ -181,6 +181,7 @@ impl Samples<'_> {
                 _ => None,
             };
             super::overview_tests::undo_causes(overview, expected);
+            assert!(overview["setup"].get("invitation").is_none(), "{name}");
             overview.as_object_mut().unwrap().remove("setup");
         }
         if method == "backup.computers" {

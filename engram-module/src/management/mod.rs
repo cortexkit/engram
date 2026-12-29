@@ -879,7 +879,7 @@ async fn handle_management_request_with_policy(
         crate::enrollment::membership::look(state);
     }
     if request.method == backup_app::watch::WATCH {
-        return backup_app::watch::start(frame, writer, state, app).await;
+        return backup_app::watch::start(frame, writer, state, app, project_desktop).await;
     }
     if project_watch {
         if !local_module {
@@ -1022,6 +1022,7 @@ async fn handle_management_request_with_policy(
                             request.params,
                             approval,
                             secrets,
+                            project_desktop,
                         )
                         .await
                     }
@@ -1287,6 +1288,7 @@ pub(crate) async fn run_management_op(
     params: serde_json::Value,
     approval: approval::PreparedApproval,
     mut secrets: RequestSecrets,
+    desktop: bool,
 ) -> Result<OperationReply, OperationRefusal> {
     let op = method.clone();
     let mut params = params;
@@ -1318,7 +1320,7 @@ pub(crate) async fn run_management_op(
                     .quota_set(params, true)
                     .map(OperationReply::from)
                     .map_err(OperationRefusal::uncertain),
-                _ => dispatch_management_op_staged(&state, &op, params),
+                _ => dispatch_management_op_staged(&state, &op, params, desktop),
             }
         })
     })
@@ -1356,7 +1358,7 @@ pub(crate) fn dispatch_management_op(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, (String, String)> {
-    dispatch_management_op_staged(state, method, params)
+    dispatch_management_op_staged(state, method, params, false)
         .map(|reply| reply.value)
         .map_err(|error| error.legacy)
 }
@@ -1365,6 +1367,7 @@ fn dispatch_management_op_staged(
     state: &EngramState,
     method: &str,
     params: &serde_json::Value,
+    desktop: bool,
 ) -> Result<OperationReply, OperationRefusal> {
     archive::require_cleanup(state, method).map_err(OperationRefusal::before)?;
     if method == BACKUP_RUN_OP {
@@ -1383,6 +1386,12 @@ fn dispatch_management_op_staged(
     if method == BACKUP_OVERVIEW_OP {
         return state
             .backup_overview_reply(params)
+            .map(|mut reply| {
+                if desktop {
+                    crate::backup_enable::show_invitation(state, &mut reply.value);
+                }
+                reply
+            })
             .map(OperationReply::from)
             .map_err(OperationRefusal::uncertain);
     }

@@ -17,6 +17,7 @@ pub(crate) async fn start(
     writer: &mpsc::Sender<Frame>,
     state: &Arc<EngramState>,
     app: Option<AppContext>,
+    desktop: bool,
 ) -> Result<(), ModuleError> {
     let Frame { header, body } = frame;
     drop(body);
@@ -54,7 +55,7 @@ pub(crate) async fn start(
             biased;
             _ = cancel.cancelled() => Ok(()),
             _ = writer.closed() => { state.backup_jobs.watches.finish(key, &cancel); return; },
-            result = stream(&state, &writer, &header, app) => result,
+            result = stream(&state, &writer, &header, app, desktop) => result,
         };
         let result = match result {
             Ok(()) => emit(&writer, &header, FrameType::StreamEnd, json!({})).await,
@@ -73,6 +74,7 @@ async fn stream(
     writer: &mpsc::Sender<Frame>,
     header: &EnvelopeHeader,
     app: Option<AppContext>,
+    desktop: bool,
 ) -> Result<(), Refusal> {
     let mut changes = state.backup_activity.subscribe();
     let mut transitions = state.backup_activity.transitions();
@@ -97,7 +99,7 @@ async fn stream(
     // the whole next interval.
     let mut setup_reads = tokio::time::interval(Duration::from_secs(1));
     setup_reads.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (account, first) = snapshot(state, None, None).await?;
+    let (account, first) = snapshot(state, None, None, desktop).await?;
     deliver(writer, header, &first, app).await?;
     let mut previous = Some((account, first.value));
     let mut next_progress = Instant::now() + Duration::from_secs(1);
@@ -137,7 +139,7 @@ async fn stream(
             },
         };
         let boundary = event.is_some() || setup_change.is_some();
-        let (account, reply) = match snapshot(state, event, setup_change).await {
+        let (account, reply) = match snapshot(state, event, setup_change, desktop).await {
             Ok(value) => value,
             // An open watch can survive switching accounts. Never replay the
             // previous account's value while no enrollment is available.
@@ -173,6 +175,7 @@ async fn snapshot(
     state: &Arc<EngramState>,
     transition: Option<Transition>,
     setup: Option<crate::backup_enable::Setup>,
+    desktop: bool,
 ) -> Result<(Option<[u8; 16]>, super::OverviewReply), Refusal> {
     jobs::blocking(state, move |state| {
         let (account, mut reply) = state
@@ -180,6 +183,9 @@ async fn snapshot(
             .map_err(Refusal::from)?;
         if let Some(setup) = setup {
             reply.set_setup(Some(setup));
+        }
+        if desktop {
+            crate::backup_enable::show_invitation(state, &mut reply.value);
         }
         Ok((account, reply))
     })

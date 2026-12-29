@@ -132,6 +132,7 @@ async fn a_decoded_recovery_confirmation_still_reaches_its_handler() {
         request.params,
         approval,
         secrets,
+        false,
     )
     .await
     .unwrap();

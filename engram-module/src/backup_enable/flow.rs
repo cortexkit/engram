@@ -20,7 +20,7 @@ use crate::{
 
 use super::{
     account,
-    coordinator::{Setup, State},
+    coordinator::{Invitation, Setup, State},
     vault,
 };
 
@@ -40,6 +40,7 @@ struct Preflight {
     account: Option<[u8; 16]>,
     key: Option<RecoverySealKey>,
     registering: bool,
+    invitation: Option<([u8; 16], Invitation)>,
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -89,6 +90,7 @@ async fn preflight(
     state: &Arc<EngramState>,
     client: &account::Client,
     cancel: &CancellationToken,
+    read_id: Option<u64>,
 ) -> Preflight {
     let key = recovery_key(state).await;
     let read = vault::account_token(
@@ -98,35 +100,61 @@ async fn preflight(
         cancel,
     )
     .await;
-    let mut result = Preflight {
-        setup: Setup::new(State::Off),
-        account: None,
-        key: None,
-        registering: false,
-    };
     let token = match read {
         Ok(token) => token,
         Err(error) => {
-            result.registering = error == vault::Error::Registering;
-            result.setup = vault_failure(error);
-            return result;
+            return Preflight {
+                registering: error == vault::Error::Registering,
+                setup: vault_failure(error),
+                account: None,
+                key: None,
+                invitation: None,
+            };
         }
     };
+    if let Some(read_id) = read_id {
+        state.backup_setup.scope_read(read_id, token.account_id);
+    }
     let (eligibility, credit) = tokio::join!(client.eligibility(&token), client.credit(&token));
-    let mut setup = match eligibility {
+    let mut check = preflight_answer(state, token.account_id, key, eligibility);
+    check.setup.offer = credit
+        .ok()
+        .and_then(|credit| credit.offer(now_ms()))
+        .map(Box::new);
+    check
+}
+
+fn preflight_answer(
+    state: &EngramState,
+    account: [u8; 16],
+    key: Result<RecoverySealKey, Setup>,
+    eligibility: Result<account::Eligibility, account::Error>,
+) -> Preflight {
+    let invitation = eligibility.as_ref().ok().map(|eligibility| {
+        let invitation = match eligibility.refusal {
+            None => Invitation::Invited,
+            Some(account::EarlyRefusal::NotInvited) => Invitation::NotInvited,
+            Some(account::EarlyRefusal::BackupExists | account::EarlyRefusal::OutOfCredit) => {
+                Invitation::Inapplicable
+            }
+        };
+        (account, invitation)
+    });
+    let mut key_for_attempt = None;
+    let setup = match eligibility {
         Ok(eligibility) => match eligibility.refusal {
             Some(account::EarlyRefusal::OutOfCredit) => Setup::new(State::NeedsCredit),
+            Some(account::EarlyRefusal::NotInvited) => Setup::failure("not_invited"),
             Some(account::EarlyRefusal::BackupExists) => state
                 .backup_setup
-                .purged_backup(token.account_id)
+                .purged_backup(account)
                 .unwrap_or_else(|| Setup {
                     first_computer: eligibility.first_computer.map(Box::new),
                     ..Setup::new(State::NeedsApproval)
                 }),
             None => match key {
                 Ok(key) => {
-                    result.key = Some(key);
-                    result.account = Some(token.account_id);
+                    key_for_attempt = Some(key);
                     Setup::new(State::Off)
                 }
                 Err(setup) => setup,
@@ -134,35 +162,50 @@ async fn preflight(
         },
         Err(error) => account_failure(error),
     };
-    setup.offer = credit
-        .ok()
-        .and_then(|credit| credit.offer(now_ms()))
-        .map(Box::new);
-    result.setup = setup;
-    result
+    Preflight {
+        setup,
+        account: key_for_attempt.as_ref().map(|_| account),
+        key: key_for_attempt,
+        registering: false,
+        invitation,
+    }
 }
 
-pub(super) async fn early_read(state: Arc<EngramState>) {
-    let setup = match account::Client::new(account::process_address()) {
+pub(super) async fn early_read(state: Arc<EngramState>, read_id: u64) {
+    let answer = match account::Client::new(account::process_address()) {
         Ok(client) => {
             let cancel = CancellationToken::new();
             loop {
-                let check = preflight(&state, &client, &cancel).await;
+                let check = preflight(&state, &client, &cancel, Some(read_id)).await;
                 if check.registering {
                     tokio::time::sleep(SHORT_RETRY).await;
-                } else if retryable(&check.setup) {
-                    break Setup {
-                        offer: check.setup.offer,
-                        ..Setup::new(State::Off)
-                    };
                 } else {
-                    break check.setup;
+                    break Some(check);
                 }
             }
         }
-        Err(_) => Setup::new(State::Off),
+        Err(_) => None,
     };
-    state.backup_setup.finish_read(setup);
+    finish_early_read(&state, read_id, answer);
+}
+
+fn finish_early_read(state: &EngramState, read_id: u64, answer: Option<Preflight>) {
+    let (setup, invitation) = answer.map_or_else(
+        || (Setup::new(State::Off), None),
+        |check| {
+            let setup = if retryable(&check.setup) || check.setup.reason == Some("not_invited") {
+                Setup {
+                    offer: check.setup.offer,
+                    ..Setup::new(State::Off)
+                }
+            } else {
+                check.setup
+            };
+            (setup, check.invitation)
+        },
+    );
+    state.backup_setup.finish_read(read_id, setup, invitation);
+    state.backup_activity.notify();
 }
 
 pub(super) async fn attempt(
@@ -224,7 +267,7 @@ async fn run_attempt(
             if cancel.is_cancelled() {
                 return Err(Setup::stopped("cancelled"));
             }
-            let check = preflight(state, &client, cancel).await;
+            let check = preflight(state, &client, cancel, None).await;
             if check.registering || (retryable(&check.setup) && retries < 3) {
                 if !check.registering {
                     retries += 1;
@@ -364,36 +407,7 @@ async fn confirmed_write(
             wrapper_ct_hash: b64url_encode(blake3::hash(&pending.keys.wrapper_wire).as_bytes()),
             genesis_hash: b64url_encode(&pending.keys.control_head),
         };
-        let mut retries = 0;
-        let attestation = loop {
-            let answer = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(Setup::stopped("cancelled")),
-                answer = client.enable(&token, &binding) => answer,
-            };
-            match answer {
-                Ok(attestation) => break attestation,
-                Err(account::Error::Refused { ref code, .. }) if code == "backup_exists" => {
-                    let account = pending.keys.account_id;
-                    return Err(match state.backup_setup.purged_backup(account) {
-                        Some(setup) => setup,
-                        None => first_computer(client, state, account).await,
-                    });
-                }
-                Err(error) => {
-                    let setup = account_failure(error);
-                    if retryable(&setup)
-                        && retries < 3
-                        && token.received_at.elapsed() < TOKEN_LIFETIME
-                    {
-                        retries += 1;
-                        pause(cancel, SHORT_RETRY).await?;
-                    } else {
-                        return Err(setup);
-                    }
-                }
-            }
-        };
+        let attestation = request_enable(state, client, &token, &binding, cancel).await?;
         drop(token);
         make_room(state, cancel).await?;
         Ok(attestation)
@@ -452,6 +466,44 @@ async fn confirmed_write(
     match setup {
         Ok(setup) => Confirmation::Finished(setup, Box::new(Arc::into_inner(pending).unwrap())),
         Err(()) => Confirmation::Blocked,
+    }
+}
+
+async fn request_enable(
+    state: &Arc<EngramState>,
+    client: &account::Client,
+    token: &vault::AccountToken,
+    binding: &account::FirstWrite,
+    cancel: &CancellationToken,
+) -> Result<account::Attestation, Setup> {
+    let mut retries = 0;
+    loop {
+        let answer = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Setup::stopped("cancelled")),
+            answer = client.enable(token, binding) => answer,
+        };
+        match answer {
+            Ok(attestation) => return Ok(attestation),
+            Err(account::Error::Refused { ref code, .. }) if code == "backup_exists" => {
+                let account = token.account_id;
+                return Err(match state.backup_setup.purged_backup(account) {
+                    Some(setup) => setup,
+                    None => first_computer(client, state, account).await,
+                });
+            }
+            Err(error) => {
+                let setup = account_failure(error);
+                if !retryable(&setup)
+                    || retries >= 3
+                    || token.received_at.elapsed() >= TOKEN_LIFETIME
+                {
+                    return Err(setup);
+                }
+                retries += 1;
+                pause(cancel, SHORT_RETRY).await?;
+            }
+        }
     }
 }
 
@@ -909,6 +961,7 @@ pub(super) fn account_failure(error: account::Error) -> Setup {
         account::Error::Refused { code, .. } => match code.as_str() {
             "out_of_credit" => Setup::new(State::NeedsCredit),
             "backup_exists" => Setup::new(State::NeedsApproval),
+            "not_invited" => Setup::failure("not_invited"),
             // A deleted account never comes back. Only another sign-in helps.
             "machine_revoked" | "account_deleted" => Setup::new(State::NeedsAccount),
             "account_not_active" => Setup::failure("account_not_active"),
@@ -959,5 +1012,7 @@ pub(super) fn vault_failure(error: vault::Error) -> Setup {
     }
 }
 
+#[cfg(test)]
+mod invitation_tests;
 #[cfg(test)]
 mod tests;

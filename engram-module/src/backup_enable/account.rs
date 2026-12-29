@@ -64,6 +64,7 @@ fn required_option<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 pub(super) enum EarlyRefusal {
     OutOfCredit,
     BackupExists,
+    NotInvited,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

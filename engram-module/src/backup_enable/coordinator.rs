@@ -180,12 +180,38 @@ struct Current {
     uploading: bool,
     read_at: Option<Instant>,
     reading: bool,
+    read_id: u64,
+    read_account: Option<[u8; 16]>,
+    invitation: Option<(Invitation, Instant)>,
     recovering: bool,
     blocked: bool,
     attempt_result: bool,
     joining: bool,
     join_read_at: Option<Instant>,
     join_reading: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Invitation {
+    Invited,
+    NotInvited,
+    Inapplicable,
+}
+
+impl Current {
+    fn read_interval(&self) -> Duration {
+        Duration::from_secs(if self.setup.state == State::Off {
+            300
+        } else {
+            15
+        })
+    }
+
+    fn forget_invitation(&mut self) {
+        self.reading = false;
+        self.read_account = None;
+        self.invitation = None;
+    }
 }
 
 pub(crate) struct SetupCoordinator {
@@ -206,6 +232,9 @@ impl Default for SetupCoordinator {
                 uploading: false,
                 read_at: None,
                 reading: false,
+                read_id: 0,
+                read_account: None,
+                invitation: None,
                 recovering: false,
                 blocked: false,
                 attempt_result: false,
@@ -274,6 +303,7 @@ impl SetupCoordinator {
         current.recovering = false;
         current.joining = true;
         current.attempt_result = false;
+        current.forget_invitation();
         let token = CancellationToken::new();
         current.active = Some(token.clone());
         let mut setup = Setup::new(State::SettingUp);
@@ -353,6 +383,7 @@ impl SetupCoordinator {
 
     pub(super) fn block(&self) {
         let mut current = self.current.lock().unwrap();
+        current.forget_invitation();
         current.active = None;
         current.uploading = false;
         current.recovering = false;
@@ -427,6 +458,7 @@ impl SetupCoordinator {
                 ..Setup::new(State::Off)
             };
             current.read_at = None;
+            current.forget_invitation();
             self.broadcast(&mut current, setup);
         }
     }
@@ -476,6 +508,7 @@ impl SetupCoordinator {
         }
         let token = CancellationToken::new();
         current.attempt_result = false;
+        current.forget_invitation();
         current.active = Some(token.clone());
         let mut setup = Setup::new(State::SettingUp).request(key, quota);
         setup.offer.clone_from(&current.setup.offer);
@@ -485,6 +518,7 @@ impl SetupCoordinator {
 
     pub(super) fn recover(&self, found: Option<(&str, u64)>) {
         let mut current = self.current.lock().unwrap();
+        current.forget_invitation();
         current.recovering = true;
         if let Some((key, quota)) = found {
             current.uploading = true;
@@ -560,35 +594,85 @@ impl SetupCoordinator {
         self.broadcast(&mut current, setup);
     }
 
-    pub(super) fn start_read(&self) -> bool {
+    pub(super) fn start_read(&self) -> Option<u64> {
         let mut current = self.current.lock().unwrap();
-        let interval = if current.setup.state == State::Off {
-            300
-        } else {
-            15
-        };
         if current.active.is_some()
             || current.recovering
             || current.blocked
             || current.reading
             || current
                 .read_at
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(interval))
+                .is_some_and(|at| at.elapsed() < current.read_interval())
         {
-            return false;
+            return None;
         }
         self.check_first(&mut current);
         current.read_at = Some(Instant::now());
+        current.forget_invitation();
         current.reading = true;
-        true
+        current.read_id += 1;
+        Some(current.read_id)
     }
 
-    pub(super) fn finish_read(&self, mut setup: Setup) {
+    pub(super) fn scope_read(&self, read_id: u64, account: [u8; 16]) {
         let mut current = self.current.lock().unwrap();
+        if current.reading && current.read_id == read_id {
+            current.read_account = Some(account);
+        }
+    }
+
+    pub(super) fn forget_invitation(&self) {
+        self.current.lock().unwrap().forget_invitation();
+    }
+
+    pub(super) fn invitation(&self) -> Option<&'static str> {
+        let current = self.current.lock().unwrap();
+        let fresh = current
+            .invitation
+            .filter(|&(_, until)| Instant::now() < until)
+            .map(|(invitation, _)| invitation);
+        match fresh {
+            Some(Invitation::Invited) => Some("invited"),
+            Some(Invitation::NotInvited) => Some("not_invited"),
+            Some(Invitation::Inapplicable) => None,
+            None => Some("unknown"),
+        }
+    }
+
+    pub(super) fn finish_read(
+        &self,
+        read_id: u64,
+        setup: Setup,
+        invitation: Option<([u8; 16], Invitation)>,
+    ) {
+        let mut current = self.current.lock().unwrap();
+        if !current.reading || current.read_id != read_id {
+            return;
+        }
         current.reading = false;
         if current.active.is_some() || current.recovering || current.blocked {
             return;
         }
+        self.apply_read(&mut current, setup);
+        // A later setup transition must not extend an old GET's lifetime.
+        current.invitation = invitation.and_then(|(account, invitation)| {
+            if Some(account) != current.read_account {
+                return None;
+            }
+            current
+                .read_at
+                .map(|at| (invitation, at + current.read_interval()))
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish_read_sample(&self, setup: Setup) {
+        let mut current = self.current.lock().unwrap();
+        current.forget_invitation();
+        self.apply_read(&mut current, setup);
+    }
+
+    fn apply_read(&self, current: &mut Current, mut setup: Setup) {
         if current.attempt_result
             && (matches!(setup.state, State::Off | State::Failed)
                 || current.setup.state == State::NeedsApproval)
@@ -606,7 +690,7 @@ impl SetupCoordinator {
         if setup.state == State::NeedsApproval && current.setup.computers.is_some() {
             setup.computers.clone_from(&current.setup.computers);
         }
-        self.broadcast(&mut current, setup);
+        self.broadcast(current, setup);
     }
 }
 
@@ -617,8 +701,8 @@ mod tests {
     #[test]
     fn early_read_keeps_an_attempt_failure_but_can_replace_its_own_or_find_a_prerequisite() {
         let state = SetupCoordinator::default();
-        state.finish_read(Setup::failure("update_required"));
-        state.finish_read(Setup::new(State::Off));
+        state.finish_read_sample(Setup::failure("update_required"));
+        state.finish_read_sample(Setup::new(State::Off));
         assert!(state.snapshot().state == State::Off);
         for terminal in [
             Setup::failure("cloud_unavailable"),
@@ -626,14 +710,14 @@ mod tests {
         ] {
             assert!(state.begin("first", 1_000_000_000).is_ok());
             state.finished(terminal.clone().request("first", 1_000_000_000));
-            state.finish_read(Setup {
+            state.finish_read_sample(Setup {
                 offer: Some(Box::new(super::super::account::recorded_offer())),
                 ..Setup::new(State::Off)
             });
             assert!(state.snapshot().state == terminal.state);
             assert_eq!(state.snapshot().reason, terminal.reason);
             assert!(state.snapshot().offer.is_some());
-            state.finish_read(Setup::new(State::NeedsCredit));
+            state.finish_read_sample(Setup::new(State::NeedsCredit));
             assert!(state.snapshot().state == State::NeedsCredit);
         }
     }
@@ -646,14 +730,14 @@ mod tests {
         // Startup found no unfinished setup, and nothing has asked yet.
         coordinator.finished(coordinator.off_snapshot());
         assert!(coordinator.snapshot().checking);
-        assert!(coordinator.start_read());
+        let read = coordinator.start_read().unwrap();
         assert!(coordinator.snapshot().checking);
         let mut updates = coordinator.subscribe();
-        coordinator.finish_read(Setup::new(State::Off));
+        coordinator.finish_read(read, Setup::new(State::Off), None);
         assert!(!updates.try_recv().unwrap().checking);
         // A later look must not take the offer away again.
         tokio::time::advance(Duration::from_secs(300)).await;
-        assert!(coordinator.start_read());
+        assert!(coordinator.start_read().is_some());
         assert!(!coordinator.snapshot().checking);
     }
 
@@ -694,13 +778,13 @@ mod tests {
         for before in [State::On, State::Removed] {
             let coordinator = SetupCoordinator::default();
             coordinator.finished(Setup::new(State::Off));
-            assert!(coordinator.start_read());
-            coordinator.finish_read(Setup::new(before));
+            let read = coordinator.start_read().unwrap();
+            coordinator.finish_read(read, Setup::new(before), None);
             coordinator.leave_enrollment();
             let shown = coordinator.snapshot();
             assert!(shown.state == State::Off && shown.checking);
-            assert!(coordinator.start_read(), "it is asked about at once");
-            coordinator.finish_read(Setup::new(State::NeedsApproval));
+            let read = coordinator.start_read().expect("it is asked about at once");
+            coordinator.finish_read(read, Setup::new(State::NeedsApproval), None);
             coordinator.leave_enrollment();
             assert!(coordinator.snapshot().state == State::NeedsApproval);
         }
@@ -715,19 +799,19 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_needs_recovery_key_overview_rechecks_when_the_vault_gets_a_key() {
         let coordinator = SetupCoordinator::default();
-        assert!(coordinator.start_read());
+        let read = coordinator.start_read().unwrap();
         let mut updates = coordinator.subscribe();
-        coordinator.finish_read(Setup::new(State::NeedsRecoveryKey));
+        coordinator.finish_read(read, Setup::new(State::NeedsRecoveryKey), None);
         assert!(updates.try_recv().unwrap().state == State::NeedsRecoveryKey);
         tokio::time::advance(Duration::from_secs(14)).await;
-        assert!(!coordinator.start_read());
+        assert!(coordinator.start_read().is_none());
         tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(coordinator.start_read());
-        coordinator.finish_read(Setup::new(State::Off));
+        let read = coordinator.start_read().unwrap();
+        coordinator.finish_read(read, Setup::new(State::Off), None);
         assert!(updates.try_recv().unwrap().state == State::Off);
         tokio::time::advance(Duration::from_secs(299)).await;
-        assert!(!coordinator.start_read());
+        assert!(coordinator.start_read().is_none());
         tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(coordinator.start_read());
+        assert!(coordinator.start_read().is_some());
     }
 }
