@@ -1,7 +1,8 @@
+use engram_core::cloud::v3::refusal::{Refusal as WorkerRefusal, RefusalReply};
 use engram_store::{EngramStore, GenerationRow};
 
 use crate::{
-    cloud::CloudTarget,
+    cloud::{CloudTarget, PublishRefusal},
     keystore::{Keystore, KeystoreFile},
     restore_runtime::confirmed::reuse::{self, ReadError, RestoreReuse, SavedSource},
     store_error, EngramState,
@@ -14,6 +15,16 @@ type Refusal = (String, String);
 pub(super) struct CapturedSources {
     pub bytes: Vec<u8>,
     restored: RestoreReuse,
+}
+
+pub(super) fn is_source_refusal(refusal: &PublishRefusal) -> bool {
+    refusal.code == "reuse_not_in_source"
+        || RefusalReply::decode(refusal.status, refusal.detail.as_bytes()).is_some_and(|reply| {
+            matches!(
+                reply.code,
+                WorkerRefusal::SourceNotRetained | WorkerRefusal::ReuseNotInSource
+            )
+        })
 }
 
 impl CapturedSources {

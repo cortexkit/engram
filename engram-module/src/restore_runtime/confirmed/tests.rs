@@ -14,6 +14,7 @@ use super::*;
 use crate::{control_flags, keystore::KeystoreFile, test_support::bind_operator, PROTOCOL_VERSION};
 
 mod half_placed;
+mod restored_reuse;
 
 const RUN: &str = "rr_confirmed_fixture";
 const ACCOUNT: &str = "01JTESTACCT00000000000000Q";

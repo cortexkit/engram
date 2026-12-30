@@ -1305,10 +1305,8 @@ impl EngramState {
         if let (Some(note), Err(cloud::CloudError::PublishRefusal(refusal))) =
             (&restore_note, &result)
         {
-            if matches!(
-                refusal.code.as_str(),
-                "source_not_retained" | "reuse_not_in_source"
-            ) && restored_base::source_lost(self, &target, &ks, note)?
+            if restored_base::is_source_refusal(refusal)
+                && restored_base::source_lost(self, &target, &ks, note)?
             {
                 return Err(restored_base::retire(store, kf, generation)?);
             }
