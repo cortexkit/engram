@@ -8,6 +8,8 @@ use engram_store::{EngramStore, LeasePubOk, LeaseRow, LeaseState, SessionConfirm
 
 const CHECK_ASIDE_MS: u64 = 6 * 60 * 60 * 1_000;
 const RETRY_MS: u64 = 30_000;
+const MAX_RETRY_MS: u64 = 60 * 60 * 1_000;
+const LEASE_EXPIRY_MARGIN_MS: u64 = 3_000;
 
 struct Agrees {
     binding: ComparedContainerBinding,
@@ -179,27 +181,127 @@ fn compare_head(
 }
 
 type Session = [u8; 16];
-type RetryKey = (Session, [u8; 16], [u8; 16]);
 
-#[derive(Clone, Copy)]
-enum Retry {
-    Soon,
-    SetAside,
-    Empty,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EnrollmentIdentity {
+    account: [u8; 16],
+    device: [u8; 16],
+    control_head: [u8; 32],
+    account_generation: u32,
 }
 
-impl Retry {
-    fn delay(self) -> u64 {
-        match self {
-            Self::Soon => RETRY_MS,
-            Self::SetAside | Self::Empty => CHECK_ASIDE_MS,
+impl From<&keystore::Keystore> for EnrollmentIdentity {
+    fn from(ks: &keystore::Keystore) -> Self {
+        Self {
+            account: ks.account_id,
+            device: ks.device_pseudonym,
+            control_head: ks.control_head,
+            account_generation: ks.account_generation,
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RetryKey {
+    cut: [u8; 16],
+    enrollment_generation: i64,
+    enrollment: EnrollmentIdentity,
+}
+
+pub(super) struct ReadyComparison {
+    session: Session,
+    key: RetryKey,
+    attempt: ContainerComparison,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    Unavailable,
+    BindFailed,
+    Holder(Option<u64>),
+    Handoff,
+    SetAside,
+    Empty,
+}
+
+struct RetryState {
+    key: RetryKey,
+    reason: Retry,
+    at: u64,
+    delay: u64,
+}
+
+impl RetryState {
+    fn after(previous: Option<&Self>, key: RetryKey, reason: Retry, now: u64) -> Self {
+        let delay = match reason {
+            Retry::SetAside | Retry::Empty => CHECK_ASIDE_MS,
+            Retry::Holder(Some(wait)) => wait,
+            _ => previous
+                .filter(|last| last.key == key && last.reason == reason)
+                .map_or(RETRY_MS, |last| (last.delay * 2).min(MAX_RETRY_MS)),
+        };
+        Self {
+            key,
+            reason,
+            at: now.saturating_add(delay),
+            delay,
+        }
+    }
+
+    fn is_due(
+        &self,
+        key: RetryKey,
+        now: u64,
+        was_set_aside: bool,
+        has_records: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.key != key || now >= self.at {
+            return true;
+        }
+        match self.reason {
+            Retry::Empty => has_records(),
+            Retry::SetAside => !was_set_aside,
+            _ => false,
+        }
+    }
+}
+
+fn holder_wait(
+    container: &Container,
+    device: [u8; 16],
+    instance: [u8; 16],
+    now_do_ms: u64,
+) -> Option<Retry> {
+    // Mirror Worker `v3::leases::take_binding` and core `v3::decide::container_bind`:
+    // a live foreign holder blocks an unreleased take unless it named us;
+    // an own bind rejects any open handoff. The Worker also refuses a device
+    // grant while another instance of this device holds it. Neither bind rule
+    // tests the compatibility fields `parked` and `forked`.
+    let owns = container.holder_device.0 == device;
+    if owns && container.handoff_to.is_some() {
+        return Some(Retry::Handoff);
+    }
+    let blocks = if owns {
+        container.holder_instance_id.0 != instance
+    } else {
+        !container.released && container.handoff_to.is_none_or(|to| to.0 != device)
+    };
+    if !blocks || !container.holder_lease_unexpired {
+        return None;
+    }
+    let until = (container.holder_lease_expires_at > now_do_ms).then(|| {
+        container
+            .holder_lease_expires_at
+            .saturating_sub(now_do_ms)
+            .saturating_add(LEASE_EXPIRY_MARGIN_MS)
+            .max(RETRY_MS)
+    });
+    Some(Retry::Holder(until))
+}
+
 #[derive(Default)]
 pub(super) struct Comparisons {
-    due: Arc<std::sync::Mutex<std::collections::HashMap<RetryKey, (u64, Retry)>>>,
+    due: Arc<std::sync::Mutex<std::collections::HashMap<Session, RetryState>>>,
 }
 
 impl Comparisons {
@@ -208,7 +310,7 @@ impl Comparisons {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .filter_map(|&(at, _)| (at > now).then_some(at))
+            .filter_map(|retry| (retry.at > now).then_some(retry.at))
             .min()
     }
 
@@ -216,7 +318,7 @@ impl Comparisons {
         &self,
         store: &EngramStore,
         ks: &keystore::Keystore,
-    ) -> Vec<(RetryKey, ContainerComparison)> {
+    ) -> Vec<ReadyComparison> {
         let now = super::scheduler::session_wait_now_ms();
         let Ok(status) = store.session_old_container_statuses() else {
             return Vec::new();
@@ -225,23 +327,32 @@ impl Comparisons {
             .due
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        due.retain(|(session, _, device), (deadline, _)| {
-            *deadline > now && *device == ks.device_pseudonym && status.contains_key(session)
+        let enrollment = EnrollmentIdentity::from(ks);
+        due.retain(|session, retry| {
+            retry.key.enrollment == enrollment && status.contains_key(session)
         });
         status
             .into_keys()
             .filter_map(|session| {
                 let attempt = store.container_comparison(session, ks.account_id).ok()??;
-                let key = (session, attempt.cut(), ks.device_pseudonym);
-                let ready = due.get(&key).is_none_or(|(_, reason)| match reason {
-                    Retry::Empty => matches!(
-                        store.isolated_container_has_live_records(&attempt),
-                        Ok(true)
-                    ),
-                    Retry::SetAside => !attempt.set_aside(),
-                    Retry::Soon => false,
+                let key = RetryKey {
+                    cut: attempt.cut(),
+                    enrollment_generation: attempt.enrollment_generation(),
+                    enrollment,
+                };
+                let ready = due.get(&session).is_none_or(|retry| {
+                    retry.is_due(key, now, attempt.set_aside(), || {
+                        matches!(
+                            store.isolated_container_has_live_records(&attempt),
+                            Ok(true)
+                        )
+                    })
                 });
-                ready.then_some((key, attempt))
+                ready.then_some(ReadyComparison {
+                    session,
+                    key,
+                    attempt,
+                })
             })
             .collect()
     }
@@ -250,34 +361,37 @@ impl Comparisons {
         &self,
         target: &cloud::CloudTarget,
         ks: &keystore::Keystore,
-        ready: Vec<(RetryKey, ContainerComparison)>,
+        ready: Vec<ReadyComparison>,
         spawner: &dyn background::JobSpawner,
     ) {
-        for (key, attempt) in ready {
-            let (session, _, device) = key;
-            if attempt.account() != ks.account_id || device != ks.device_pseudonym {
+        for ReadyComparison {
+            session,
+            key,
+            attempt,
+        } in ready
+        {
+            if key.enrollment != EnrollmentIdentity::from(ks) {
                 continue;
             }
             let (target, due) = (target.clone(), Arc::clone(&self.due));
-            let identity = (ks.account_id, ks.device_pseudonym, ks.control_head);
             spawner.schedule(
                 session,
                 Box::new(move |state| {
-                    let retry = state.compare_old_container(&target, identity, session, attempt);
+                    let retry =
+                        state.compare_old_container(&target, key.enrollment, session, attempt);
                     let mut due = due
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(reason) = retry {
-                        due.insert(
+                        let next = RetryState::after(
+                            due.get(&session),
                             key,
-                            (
-                                super::scheduler::session_wait_now_ms()
-                                    .saturating_add(reason.delay()),
-                                reason,
-                            ),
+                            reason,
+                            super::scheduler::session_wait_now_ms(),
                         );
+                        due.insert(session, next);
                     } else {
-                        due.remove(&key);
+                        due.remove(&session);
                     }
                     RecoveryAttempt::Ready
                 }),
@@ -290,11 +404,11 @@ impl EngramState {
     fn compare_old_container(
         &self,
         target: &cloud::CloudTarget,
-        identity: ([u8; 16], [u8; 16], [u8; 32]),
+        identity: EnrollmentIdentity,
         session: Session,
         attempt: ContainerComparison,
     ) -> Option<Retry> {
-        let retry = Some(Retry::Soon);
+        let mut retry = Some(Retry::Unavailable);
         let (Some(store), Some(kf)) = (self.store.as_ref(), self.keystore.as_ref()) else {
             return retry;
         };
@@ -303,12 +417,7 @@ impl EngramState {
         };
         let epoch = kf.subscribe_enrollment_changes();
         let Some(ks) = self.enrollment().filter(|current| {
-            !current.cloud_purged
-                && (
-                    current.account_id,
-                    current.device_pseudonym,
-                    current.control_head,
-                ) == identity
+            !current.cloud_purged && EnrollmentIdentity::from(current) == identity
         }) else {
             return retry;
         };
@@ -331,7 +440,7 @@ impl EngramState {
             .for_container_comparison(still_current.clone());
         let res = (|| -> Result<Option<Retry>, ()> {
             use session::device_lease;
-            let (_, container) =
+            let (now_do_ms, container) =
                 device_lease::read(&target, ks.account_id, session).map_err(|_| ())?;
             let gone = container.as_ref().is_none_or(|container| {
                 container.head.seq == 0
@@ -341,6 +450,17 @@ impl EngramState {
             });
             if attempt.set_aside() && !gone {
                 return Ok(Some(Retry::SetAside));
+            }
+            let holder = container.as_ref().and_then(|container| {
+                holder_wait(
+                    container,
+                    ks.device_pseudonym,
+                    device_lease::instance_id(),
+                    now_do_ms,
+                )
+            });
+            if holder.is_some() && !gone {
+                return Ok(holder);
             }
             let (attempt, agreed) = if gone {
                 let _enrollment = kf.hold_enrollment();
@@ -383,6 +503,10 @@ impl EngramState {
                     Verdict::Agrees(agreed) => (attempt, Some(agreed)),
                 }
             };
+            if holder.is_some() {
+                return Ok(holder);
+            }
+            retry = Some(Retry::BindFailed);
             let through = agreed.as_ref().map_or(0, |agreed| agreed.binding.last_seq);
             *proof.lock().map_err(|_| ())? = (attempt.clone(), Some(through));
             let quota = target.get_state(&ks.account_id).map_err(|_| ())?;
@@ -462,4 +586,42 @@ impl EngramState {
 #[cfg(test)]
 thread_local! {
     pub(super) static AFTER_COMPARED_CONTAINER_GRANT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_container_retry_grows_to_an_hour_and_resets_on_verdict_or_enrollment() {
+        let key = RetryKey {
+            cut: [1; 16],
+            enrollment_generation: 1,
+            enrollment: EnrollmentIdentity {
+                account: [2; 16],
+                device: [3; 16],
+                control_head: [4; 32],
+                account_generation: 1,
+            },
+        };
+        let mut now = 12_345;
+        let mut previous = None;
+        for seconds in [30, 60, 120, 240, 480, 960, 1920, 3600, 3600] {
+            let retry = RetryState::after(previous.as_ref(), key, Retry::Unavailable, now);
+            assert_eq!(retry.at, now + seconds * 1_000);
+            assert!(!retry.is_due(key, retry.at - 1, false, || true));
+            assert!(retry.is_due(key, retry.at, false, || false));
+            now = retry.at;
+            previous = Some(retry);
+        }
+        let changed = RetryState::after(previous.as_ref(), key, Retry::BindFailed, now);
+        assert_eq!(changed.at, now + 30_000);
+        let reenrolled = RetryKey {
+            enrollment_generation: 2,
+            ..key
+        };
+        assert!(changed.is_due(reenrolled, now, false, || false));
+        let reset = RetryState::after(previous.as_ref(), reenrolled, Retry::Unavailable, now);
+        assert_eq!(reset.at, now + 30_000);
+    }
 }

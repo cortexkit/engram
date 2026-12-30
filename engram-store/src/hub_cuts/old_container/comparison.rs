@@ -26,12 +26,12 @@ pub struct ContainerComparison {
 }
 
 impl ContainerComparison {
-    pub fn account(&self) -> [u8; 16] {
-        self.account
-    }
-
     pub fn cut(&self) -> [u8; 16] {
         self.cut
+    }
+
+    pub fn enrollment_generation(&self) -> i64 {
+        self.enrollment
     }
 
     pub fn set_aside(&self) -> bool {
