@@ -26,7 +26,7 @@ use super::{
 
 const BACKUP_READY: &str = "restore.backup_ready";
 
-fn keys_missing() -> Refusal {
+pub(super) fn keys_missing() -> Refusal {
     refusal(
         "restore_keys_missing",
         "This computer does not have the keys for the selected backup.",
@@ -40,7 +40,7 @@ pub(super) fn pin_lost() -> Refusal {
     )
 }
 
-fn cloud_unavailable() -> Refusal {
+pub(super) fn cloud_unavailable() -> Refusal {
     refusal(
         "restore_cloud_unavailable",
         "Cloud backup storage could not verify the selected backup or its hold.",

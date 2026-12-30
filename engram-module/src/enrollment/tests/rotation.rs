@@ -264,18 +264,18 @@ fn lost_recovery_reset_response_retries_with_all_identity_material_and_wire_equa
         1,
     )
     .unwrap();
-    let second = engram_core::account::recover_account(
+    let second = engram_core::account::recover_account_with_nonce(
         &chain,
         &keystore.wrapper_wire,
         code,
         keystore.account_id,
-        None,
+        Some((&first.reset_record, first.reset_nonce.as_ref())),
         1,
     )
     .unwrap();
-    assert_eq!(first.device_key.to_bytes(), second.device_key.to_bytes());
+    assert!(first.device_key.to_bytes() == second.device_key.to_bytes());
     assert_eq!(first.device_pseudonym, second.device_pseudonym);
-    assert_eq!(first.reset_record, second.reset_record);
+    assert!(first.reset_record == second.reset_record);
     drop(state);
     let _ = std::fs::remove_dir_all(path);
 }

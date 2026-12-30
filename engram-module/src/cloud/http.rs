@@ -15,6 +15,15 @@ pub(super) fn client_builder() -> ClientBuilder {
         .proxy(crate::https::proxy())
 }
 
+pub(super) fn gateway_retry_detail(error: &CloudError) -> String {
+    // A gateway body can echo credentials or other request data. Only its
+    // status belongs in a transport retry log.
+    error.http_status().map_or_else(
+        || "gateway unavailable".into(),
+        |status| format!("HTTP {status}"),
+    )
+}
+
 /// A bad certificate or malformed request will fail the same way on each
 /// attempt. A connection loss is different: the server may have received
 /// the request, so let the caller use its retry or readback policy.
@@ -79,7 +88,15 @@ impl CloudTarget {
     pub(super) fn client(&self) -> Client {
         self.client
             .get_or_init(|| {
-                client_builder()
+                let builder = client_builder();
+                // A 307 could forward the signed reset body even if the HTTP
+                // client removed the restore bearer at a different origin.
+                let builder = if engram_core::restore_preview::has_restore_type(&self.jwt) {
+                    builder.redirect(reqwest::redirect::Policy::none())
+                } else {
+                    builder
+                };
+                builder
                     // Bound connection and pool checkout independently of the
                     // request timeout so a stalled connection cannot block publish.
                     .connect_timeout(CONNECT_TIMEOUT)

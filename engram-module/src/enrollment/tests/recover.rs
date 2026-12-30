@@ -128,7 +128,7 @@ fn daemon_recover_wrong_input_leaves_displaced_reset_and_local_state_untouched()
     );
     let pending = fresh.pending().unwrap();
     assert_eq!(pending.code_hash, [0; 32]);
-    assert_eq!(pending.derivation_seed, None);
+    assert!(pending.derivation_seed.is_some());
     {
         let mut cloud = server.state.lock().unwrap();
         let signer = SigningKey::from_bytes(&source.device_seed);
@@ -216,7 +216,16 @@ fn daemon_recover_changes_nothing_while_the_vault_cant_give_up_old_keys() {
 
 #[test]
 fn daemon_recover_vault_vector_replaces_the_bootstrap_key_on_the_real_worker() {
-    use engram_worker_harness::{RuntimeAvailability, WorkerHarness};
+    daemon_recover_vault_on_real_worker(0);
+}
+
+#[test]
+fn daemon_recover_sign_in_succeeds_at_nonzero_generation_on_real_worker() {
+    daemon_recover_vault_on_real_worker(1);
+}
+
+fn daemon_recover_vault_on_real_worker(generation: u32) {
+    use engram_worker_harness::{RuntimeAvailability, V2Credential, WorkerHarness};
 
     let path = match engram_worker_harness::runtime_availability() {
         RuntimeAvailability::Available(path) => path,
@@ -229,7 +238,9 @@ fn daemon_recover_vault_vector_replaces_the_bootstrap_key_on_the_real_worker() {
             return;
         }
     };
-    let worker = WorkerHarness::start(path, &[]).unwrap();
+    let mut worker = WorkerHarness::start(path, &[]).unwrap();
+    std::fs::write(worker.persist_dir().join("restore-preview-enabled"), []).unwrap();
+    worker.restart().unwrap();
     let client = worker.client_for_account(ACCOUNT).unwrap();
     let url = worker.base_url();
     let jwt = client.account_jwt();
@@ -239,29 +250,29 @@ fn daemon_recover_vault_vector_replaces_the_bootstrap_key_on_the_real_worker() {
     target
         .put_wrapper(&source.wrapper_locator, &source.wrapper_wire)
         .unwrap();
-    cloud::publish_genesis_blocking(
-        &target,
-        ACCOUNT,
-        source.device_seed,
-        source.genesis_wire.clone(),
-        1_000_000,
-    )
-    .unwrap();
+    let published = client.post_v2(ACCOUNT, "lifecycle", &json!({
+        "operation":"genesis_create", "account_generation":generation, "quota_bytes":1_000_000,
+        "device":source.device_pseudonym, "control_head":source.control_head,"control_record":source.genesis_wire,
+    }), V2Credential::AccountJwt).unwrap();
+    assert_eq!(published.status, 200);
 
     let fresh = Fresh::new();
     fresh.state.settings.test_cloud_url(&url);
     let params = super::built_in_cloud::release_params(json!({
         "accountId": hex16(&ACCOUNT), "accountJwt": jwt, "derivedKey": encoded,
     }));
-    let reply = fresh.state.recover(&params).unwrap();
+    let reply = fresh
+        .state
+        .recover(&params)
+        .unwrap_or_else(|(code, _)| panic!("account sign-in recovery refused: {code}"));
     assert!(fresh.state.cloud_configured(&params));
     let chain =
         decode_verified_chain(&target.get_chain_with_account_jwt(&ACCOUNT, 0).unwrap()).unwrap();
     assert_eq!(chain.len(), 3);
     assert_completed(&fresh, &chain, &reply);
-    target
-        .ensure_worker_token(&fresh.state.enrollment().unwrap())
-        .unwrap();
+    let installed = fresh.state.enrollment().unwrap();
+    assert_eq!(installed.account_generation, generation);
+    target.ensure_worker_token(&installed).unwrap();
     fresh.cleanup();
 }
 
@@ -277,7 +288,7 @@ fn daemon_recover_reconciles_exact_pair_when_worker_rekey_reply_is_lost() {
     );
     let pending = fresh.pending().unwrap();
     assert_eq!(pending.code_hash, [0; 32]);
-    assert!(pending.derivation_seed.is_none());
+    assert!(pending.derivation_seed.is_some());
     let expected = vec![pending.reset_record.unwrap(), pending.rekey_record.unwrap()];
     {
         let mut cloud = server.state.lock().unwrap();
@@ -308,6 +319,34 @@ fn daemon_recover_reconciles_exact_pair_when_worker_rekey_reply_is_lost() {
         );
         assert_completed(&fresh, &cloud.chain, &reply);
     }
+    fresh.cleanup();
+}
+
+#[test]
+fn daemon_recover_finishes_nonce_witness_after_restart_before_install() {
+    let (server, _, key) = format_two_cloud();
+    let fresh = Fresh::new();
+    let params = key_request(&server.url, &key);
+    server.state.lock().unwrap().drop_append_and_readback = true;
+    assert_eq!(
+        fresh.state.recover(&params).unwrap_err().0,
+        "recovery_reset_reconcile_failed"
+    );
+    let witness = fresh.pending().unwrap();
+    assert!(witness.derivation_seed.is_some());
+    assert!(!fresh.state.keystore.as_ref().unwrap().exists());
+    {
+        let mut cloud = server.state.lock().unwrap();
+        assert_eq!(cloud.chain.len(), 2);
+        assert!(cloud.sent.first() == witness.reset_record.as_ref());
+        cloud.unreadable = false;
+    }
+    let fresh = fresh.restart();
+    let reply = fresh.state.recover(&params).unwrap();
+    let cloud = server.state.lock().unwrap();
+    assert_eq!(cloud.sent.len(), 2, "retry appended more than the rekey");
+    assert_completed(&fresh, &cloud.chain, &reply);
+    drop(cloud);
     fresh.cleanup();
 }
 

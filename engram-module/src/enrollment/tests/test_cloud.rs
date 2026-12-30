@@ -339,16 +339,31 @@ fn serve(
         .device_names
         .retain(|device, _| roster.devices.values().any(|enrolled| enrolled == device));
     let response = match (method.as_str(), family) {
-        ("GET", "sync-challenge") => json!(sync::issue_challenge(
-            sync_key,
-            roster.account_id,
-            joiner.unwrap(),
-            now,
-            [18; 16],
-        )),
+        ("GET", "sync-challenge") => {
+            // A recovery identity is not known when the fixture starts. Like
+            // the Worker, bind the challenge to the device the caller names.
+            let Some(device) = headers
+                .get("x-engram-device-key")
+                .and_then(|key| crate::hex_to_32(key))
+            else {
+                return reject(stream, 400, "invalid_device_key");
+            };
+            if !roster.devices.contains_key(&device) {
+                return reject(stream, 403, "device_not_enrolled");
+            }
+            json!(sync::issue_challenge(
+                sync_key,
+                roster.account_id,
+                device,
+                now,
+                [18; 16]
+            ))
+        }
         ("POST", "sync") => {
             let request: sync::SyncRequest = serde_json::from_slice(&body).unwrap();
-            assert_eq!(Some(request.device_public), joiner);
+            if let Some(joiner) = joiner {
+                assert_eq!(request.device_public, joiner);
+            }
             assert!(roster.devices.contains_key(&request.device_public));
             let mut ephemeral = Zeroizing::new([0; 32]);
             getrandom::getrandom(&mut *ephemeral).unwrap();

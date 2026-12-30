@@ -30,6 +30,7 @@ pub(super) struct RecordedVault {
     key_mode: AtomicU8,
     tokens: Mutex<Vec<String>>,
     requests: Mutex<Vec<Value>>,
+    run_reply: Mutex<Option<Value>>,
 }
 
 impl RecordedVault {
@@ -41,6 +42,7 @@ impl RecordedVault {
             key_mode: 0.into(),
             tokens: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
+            run_reply: Mutex::new(None),
         })
     }
 
@@ -79,6 +81,7 @@ impl RecordedVault {
         let case = match request["params"].as_object().unwrap() {
             params if params.contains_key("try") => "matching_try",
             params if params.contains_key("backup") => "pick",
+            params if params.contains_key("run") => "run",
             _ => "list",
         };
         let mut expected: Value =
@@ -89,8 +92,22 @@ impl RecordedVault {
                 .as_object()
                 .is_some_and(|params| params.len() == 3));
         }
+        if case == "run" {
+            expected["params"]["run"] = request["params"]["run"].clone();
+        }
         assert_eq!(request, expected);
+        if mode == 4 && case == "run" {
+            return Ok(self
+                .recorded("fetch", "missing_key_for_run", "reply_utf8")
+                .as_bytes()
+                .to_vec());
+        }
         if mode == 0 {
+            if case == "run" {
+                if let Some(reply) = self.run_reply.lock().unwrap().as_ref() {
+                    return Ok(reply.to_string().into_bytes());
+                }
+            }
             return Ok(self
                 .recorded("fetch", case, "reply_utf8")
                 .as_bytes()
@@ -460,6 +477,306 @@ fn publish_fixtures(
     }).unwrap();
 }
 
+pub(in crate::restore_runtime) struct JoinFixture {
+    pub worker: WorkerHarness,
+    pub picked: Value,
+    pub account: [u8; 16],
+    genesis: control::ControlRecord,
+    signer: SigningKey,
+}
+
+impl JoinFixture {
+    pub fn start() -> Option<Self> {
+        Self::with_legacy_copy(false)
+    }
+
+    pub fn with_legacy_copy(legacy: bool) -> Option<Self> {
+        let runtime = worker::runtime_or_skip()?;
+        let recorded = RecordedVault::new();
+        let (genesis, signer, device) = genesis();
+        let head = control::record_hash(&genesis);
+        let (picked, mut objects) = backup_objects(&signer, device, head, 1, None);
+        let mut scope: Vec<_> = objects
+            .iter()
+            .map(|object| crate::hex_to_16(object.key.rsplit_once('/').unwrap().1).unwrap())
+            .collect();
+        scope.sort_unstable();
+        let mut copy = wrapper_fixture(&recorded, head);
+        if legacy {
+            let payload = account::build_wrapper_payload(
+                &KEYSET,
+                &[(0, BMK)],
+                &SigningKey::from_bytes(&RECOVERY_SEED),
+                &head,
+            );
+            copy.bytes = wrapper::seal_wrapper(
+                &wrapper::generate_code(&[7; 16]),
+                &account_id(),
+                &KEYSET,
+                0,
+                wrapper::ArgonParams::default(),
+                [6; 16],
+                [5; 24],
+                &payload,
+            )
+            .unwrap();
+        }
+        objects.push(copy);
+        let mut worker = WorkerHarness::start(runtime, &objects).unwrap();
+        std::fs::write(worker.persist_dir().join("restore-preview-enabled"), []).unwrap();
+        worker.restart().unwrap();
+        publish_fixtures(
+            &mut worker,
+            &genesis,
+            device,
+            &[Backup {
+                device: picked.device.clone(),
+                manifest_id: picked.manifest_id.clone(),
+                commit_hash: picked.commit_hash.clone(),
+            }],
+        );
+        // The confirmed pin reads the generation's immutable object set, not
+        // just the published columns the preview reads.
+        worker
+            .with_worker_stopped(|dir| {
+                let (db, _) = worker::open_account_do(dir, account_id())?;
+                let manifest = crate::hex_to_16(&picked.manifest_id).unwrap();
+                // Inline record descriptor, codec v1, retained state, and the
+                // generation's full and generation-section object vectors.
+                let mut payload = vec![0, 1];
+                payload.extend(device);
+                payload.extend(1u64.to_le_bytes());
+                payload.push(0);
+                payload.extend(manifest);
+                for _ in 0..2 {
+                    payload.extend((scope.len() as u64).to_le_bytes());
+                    payload.extend(scope.iter().flatten());
+                }
+                payload.extend([0; 16]); // No entry sections or retained-per-entry ranks.
+                db.execute(
+                    "UPDATE v3_generations SET payload=?,object_count=? WHERE rank=1",
+                    rusqlite::params![payload, scope.len() as i64],
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        let fixture = Self {
+            worker,
+            picked: json!(picked),
+            account: account_id(),
+            genesis,
+            signer,
+        };
+        fixture.allow_recovery();
+        Some(fixture)
+    }
+
+    fn allow_recovery(&self) {
+        let client = self.worker.client_for_account(self.account).unwrap();
+        let reply = client
+            .post_v2(
+                self.account,
+                "test-usage",
+                &json!({"op":"stub","path":"/__stub/rules","body":{
+                    "account":ACCOUNT, "computerCounts":{"keyId":ulid::encode([0x61;16]),
+                        "reply":{"ok":true,"counts":true,"deletion_asked":false}}
+                }}),
+                V2Credential::AccountJwt,
+            )
+            .unwrap();
+        assert_eq!(reply.status, 200);
+    }
+
+    pub fn configure(&self, state: &mut EngramState, run: &str, url: &str) {
+        let vault = RecordedVault::new();
+        let mut reply: Value =
+            serde_json::from_str(vault.recorded("fetch", "run", "reply_utf8")).unwrap();
+        reply["result"]["run"] = json!(run);
+        reply["result"]["backup"] = self.picked.clone();
+        *vault.run_reply.lock().unwrap() = Some(reply);
+        state.settings.test_cloud_url(url);
+        state.restore_preview.enabled = true;
+        state.restore_preview.recorded_vault = Some(vault);
+    }
+
+    pub fn change_vault(state: &EngramState, field: &str, value: Value) -> Value {
+        let vault = state.restore_preview.recorded_vault.as_ref().unwrap();
+        let mut reply = vault.run_reply.lock().unwrap();
+        let result = &mut reply.as_mut().unwrap()["result"];
+        let field = if let Some(part) = field.strip_prefix("backup.") {
+            &mut result["backup"][part]
+        } else {
+            &mut result[field]
+        };
+        std::mem::replace(field, value)
+    }
+
+    pub fn forget_key(state: &EngramState, forget: bool) {
+        Self::key_mode(state, if forget { 4 } else { 0 });
+    }
+
+    pub fn key_mode(state: &EngramState, mode: u8) {
+        state
+            .restore_preview
+            .recorded_vault
+            .as_ref()
+            .unwrap()
+            .key_mode
+            .store(mode, Ordering::SeqCst);
+    }
+
+    pub async fn try_key(state: &Arc<EngramState>) -> Value {
+        dispatch(state, binding(claustrum()), TRY, json!({"try": TRY_ID}))
+            .await
+            .1
+    }
+
+    pub async fn sources(state: &Arc<EngramState>) -> Value {
+        dispatch(state, binding(Principal::Direct), SOURCES, json!({}))
+            .await
+            .1
+    }
+
+    pub fn set_backup_removed(&mut self, removed: bool) {
+        self.worker
+            .with_worker_stopped(|dir| {
+                let (db, _) = worker::open_account_do(dir, self.account)?;
+                db.execute(
+                    "UPDATE v3_generations SET state=? WHERE rank=1",
+                    [if removed { 3 } else { 0 }],
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        self.allow_recovery();
+    }
+
+    pub fn extend_history(&mut self, records: u64) {
+        let target = self.target();
+        let chain = crate::decode_verified_chain(
+            &target.get_chain_with_account_jwt(&self.account, 0).unwrap(),
+        )
+        .unwrap();
+        let mut tip = chain.last().unwrap().clone();
+        assert!(control::record_hash(&chain[0]) == control::record_hash(&self.genesis));
+        self.worker
+            .with_worker_stopped(|dir| {
+                let (mut db, _) = worker::open_account_do(dir, self.account)?;
+                let tx = db.transaction().map_err(|error| error.to_string())?;
+                while tip.seq + 1 < records {
+                    tip = control::sign_record(
+                        control::record_hash(&tip),
+                        tip.seq + 1,
+                        &self.signer,
+                        control::RecordBody::GcPlan {
+                            plan_digest: [4; 32],
+                            sweep_epoch: 1,
+                            ts: NOW_US,
+                        },
+                    );
+                    tx.execute(
+                        "INSERT INTO v2_control_chain(seq, wire) VALUES (?, ?)",
+                        rusqlite::params![
+                            i64::try_from(tip.seq).unwrap(),
+                            control::record_to_bytes(&tip)
+                        ],
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
+                tx.execute(
+                    "UPDATE v2_control_meta SET control_head=? WHERE id=1",
+                    [&control::record_hash(&tip)],
+                )
+                .map_err(|error| error.to_string())?;
+                tx.commit().map_err(|error| error.to_string())
+            })
+            .unwrap();
+        self.allow_recovery();
+    }
+
+    pub fn target(&self) -> crate::cloud::CloudTarget {
+        let client = self.worker.client_for_account(self.account).unwrap();
+        crate::cloud::CloudTarget::new(self.worker.base_url(), client.account_jwt().into(), None)
+    }
+
+    pub fn assert_no_join_credentials(&self, state: &EngramState, observed: &[u8]) {
+        let vault = state.restore_preview.recorded_vault.as_ref().unwrap();
+        let reply = vault.key();
+        let encoded = reply["result"]["key_b64url"].as_str().unwrap();
+        let key = jwt::b64url_decode(encoded).unwrap();
+        let signer = SigningKey::from_bytes(&RECOVERY_SEED);
+        let head = control::record_hash(&self.genesis);
+        let mut forbidden = vec![encoded.as_bytes().to_vec(), key, RECOVERY_SEED.to_vec()];
+        for (index, token) in vault.tokens.lock().unwrap().iter().enumerate() {
+            let jti = [u8::try_from(index + 1).unwrap(); 16];
+            let proof = engram_core::restore_preview::signing_message(self.account, head, jti);
+            let signature = signer.sign(&proof).to_bytes();
+            forbidden.push(token.as_bytes().to_vec());
+            forbidden.push(signature.to_vec());
+            forbidden.push(crate::hex_bytes(&signature).into_bytes());
+        }
+        let file = state.keystore.as_ref().unwrap();
+        if let Some(keys) = file.load().unwrap() {
+            forbidden.push(keys.device_seed.to_vec());
+            forbidden.push(crate::hex_bytes(&keys.device_seed).into_bytes());
+        }
+        for secret in forbidden {
+            let contains =
+                |bytes: &[u8]| bytes.windows(secret.len()).any(|window| window == secret);
+            assert!(
+                !contains(observed),
+                "a restore credential appeared in a reply or log"
+            );
+            for (_, bytes) in local_files(&file.data_dir()) {
+                assert!(
+                    !contains(&bytes),
+                    "a restore credential appeared in a local file"
+                );
+            }
+        }
+    }
+
+    pub fn contend_at_reset(&self, times: u8) -> engram_worker_harness::proxy::FaultRule {
+        use engram_worker_harness::proxy::ProxyFault;
+
+        let target = self.target();
+        let account = self.account;
+        let authority = SigningKey::from_bytes(&RECOVERY_SEED);
+        let mut won = 0;
+        Box::new(move |request| {
+            if request.method != "POST" || !request.path.ends_with("/recovery") || won == times {
+                return None;
+            }
+            let pending: Vec<u8> =
+                serde_json::from_value(request.json_body.as_ref().unwrap()["record"].clone())
+                    .unwrap();
+            let pending = control::record_from_bytes(&pending).unwrap();
+            won += 1;
+            let key = SigningKey::from_bytes(&[0x90 + won; 32]);
+            let competitor = control::sign_record(
+                pending.parent,
+                pending.seq,
+                &authority,
+                control::RecordBody::RecoveryReset {
+                    new_device_pubkey: key.verifying_key().to_bytes(),
+                    device_pseudonym: [0x90 + won; 16],
+                    recovery_authority_pubkey: authority.verifying_key().to_bytes(),
+                    wrapper_epoch: 0,
+                    ts: NOW_US,
+                },
+            );
+            // The other computer lands while this computer's proposal is
+            // still in flight. Forward the losing proposal to the real Worker.
+            target
+                .recovery_reset_append(&account, &control::record_to_bytes(&competitor))
+                .unwrap();
+            None::<ProxyFault>
+        })
+    }
+}
+
 fn call_vectors(name: &str, value: &Value) {
     let root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/engram-restore-preview-calls-v1");
@@ -498,7 +815,7 @@ fn local_files(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
 }
 
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+pub(in crate::restore_runtime) struct Log(pub Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Log {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -512,6 +829,84 @@ impl std::io::Write for Log {
 
 fn try_reply(recorded: &RecordedVault, case: &str) -> Value {
     serde_json::from_str(recorded.recorded("try", case, "reply_utf8")).unwrap()
+}
+
+#[test]
+fn restore_key_try_reopens_copy_when_history_moves_during_download() {
+    let Some(fixture) = JoinFixture::start() else {
+        return;
+    };
+    let proxy = worker::proxy::RecordingProxy::start(fixture.worker.base_url()).unwrap();
+    let target = fixture.target();
+    let account = fixture.account;
+    let recovery = SigningKey::from_bytes(&RECOVERY_SEED);
+    let bootstrap = SigningKey::from_bytes(&[0x76; 32]);
+    let reset = control::sign_record(
+        control::record_hash(&fixture.genesis),
+        1,
+        &recovery,
+        control::RecordBody::RecoveryReset {
+            new_device_pubkey: bootstrap.verifying_key().to_bytes(),
+            device_pseudonym: [0x76; 16],
+            recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+            wrapper_epoch: 0,
+            ts: NOW_US,
+        },
+    );
+    let mut append = Some(Box::new(move || {
+        target
+            .recovery_reset_append(&account, &control::record_to_bytes(&reset))
+            .unwrap();
+    }) as Box<dyn FnOnce() + Send>);
+    proxy.hold_responses(Box::new(move |request| {
+        if request.method == "GET" && request.path.starts_with("/wrapper/") {
+            append.take()
+        } else {
+            None
+        }
+    }));
+    let (home, mut state) = crate::test_support::ceremony_test_state();
+    let _cleanup = crate::ProvisionalDirectory::new(home);
+    fixture.configure(&mut state, "rr_unused", &proxy.url());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    assert_eq!(
+        rt.block_on(JoinFixture::try_key(&Arc::new(state)))["result"]["state"],
+        "opens"
+    );
+    assert_eq!(
+        proxy
+            .take_requests()
+            .iter()
+            .filter(|request| request.path.starts_with("/wrapper/"))
+            .count(),
+        2,
+        "opens must come from a fresh read of the copy after the head changes"
+    );
+}
+
+#[test]
+fn restore_sources_does_not_reuse_preview_opened_with_another_key() {
+    let Some(fixture) = JoinFixture::start() else {
+        return;
+    };
+    let (home, mut state) = crate::test_support::ceremony_test_state();
+    let _cleanup = crate::ProvisionalDirectory::new(home);
+    fixture.configure(&mut state, "rr_unused", &fixture.worker.base_url());
+    let state = Arc::new(state);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    assert!(rt.block_on(JoinFixture::sources(&state))["result"].is_object());
+    assert!(state.restore_preview.slot.lock().unwrap().opened.is_some());
+
+    // The vault now holds a different key, not the one that opened our cache.
+    JoinFixture::key_mode(&state, 1);
+    let reply = rt.block_on(JoinFixture::sources(&state));
+    assert_eq!(reply["code"], "recovery_other_key");
 }
 
 #[test]

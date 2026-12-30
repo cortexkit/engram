@@ -16,6 +16,11 @@ pub(super) enum For<'a> {
     List,
     Backup(&'a Backup),
     Try(&'a str),
+    Run {
+        run: &'a str,
+        account: &'a str,
+        backup: &'a Backup,
+    },
 }
 
 impl For<'_> {
@@ -25,6 +30,7 @@ impl For<'_> {
             Self::List => (),
             Self::Backup(backup) => params["backup"] = json!(backup),
             Self::Try(id) => params["try"] = json!(id),
+            Self::Run { run, .. } => params["run"] = json!(run),
         }
         json!({"method": "recovery.restore_key", "params": params})
     }
@@ -104,7 +110,7 @@ async fn call(vault: &Vault, request: Value) -> Result<Zeroizing<Vec<u8>>> {
 
 pub(super) async fn key(vault: &Vault, selection: For<'_>) -> Result<Key> {
     let reply = call(vault, selection.request()).await?;
-    decode_key(&reply)
+    decode_key(&reply, selection)
 }
 
 pub(super) async fn token(vault: &Vault) -> Result<Token> {
@@ -134,14 +140,35 @@ struct KeyReply<'a> {
     key_b64url: Option<&'a str>,
     recovery_key_id: Option<&'a str>,
     account_id: Option<&'a str>,
+    run: Option<&'a str>,
+    backup: Option<Backup>,
 }
 
-fn decode_key(reply: &[u8]) -> Result<Key> {
+fn decode_key(reply: &[u8], selection: For<'_>) -> Result<Key> {
     let wire = serde_json::from_slice::<Envelope<KeyReply<'_>>>(reply)
-        .map_err(|_| Failure::Unreachable)?
+        .map_err(|error| {
+            if matches!(selection, For::Run { .. }) && error.is_data() {
+                Failure::PlanChanged
+            } else {
+                Failure::Unreachable
+            }
+        })?
         .result;
     if let Some(error) = wire.error {
         return Err(refusal(error.code, error.retry_after_ms));
+    }
+    if let For::Run {
+        run,
+        account,
+        backup,
+    } = selection
+    {
+        if wire.run != Some(run)
+            || wire.account_id != Some(account)
+            || wire.backup.as_ref() != Some(backup)
+        {
+            return Err(Failure::PlanChanged);
+        }
     }
     let key = wire.key_b64url.ok_or(Failure::Unreachable)?;
     let mut scratch = Zeroizing::new([0; 33]);
@@ -222,15 +249,14 @@ fn refusal(code: &str, retry_after_ms: Option<u64>) -> Failure {
     match code {
         "needs_recovery_key" => Failure::NeedsKey,
         "plan_changed" => Failure::PlanChanged,
+        "restore_run_not_active" => Failure::RunNotActive,
         "account_login_required" | "not_signed_in" => Failure::SignIn,
         "machine_waiting" | "joining" | "waiting_for_join" => Failure::Waiting,
         "machine_revoked" | "computer_removed" => Failure::Removed,
         "account_deleted" => Failure::Deleted,
         "account_deletion_pending" | "account_deletion_requested" => Failure::DeletionPending,
         "not_found" | "unknown_method" => Failure::OldVault,
-        "rate_limited" | "account_rate_limited" => {
-            Failure::RateLimited(retry_after_ms.unwrap_or(60_000))
-        }
+        "rate_limited" | "account_rate_limited" => Failure::RateLimited(retry_after_ms),
         _ => Failure::Unreachable,
     }
 }

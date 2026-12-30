@@ -334,9 +334,48 @@
         "restore_run": "rr_confirmed_fixture"
       }
     },
+    "name": "ready_account_busy",
+    "refusal": {
+      "code": "restore_account_busy",
+      "detail": null
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_account_full",
+    "refusal": {
+      "code": "restore_account_full",
+      "detail": null
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
     "name": "ready_backup_gone",
     "refusal": {
       "code": "restore_backup_unavailable",
+      "detail": null
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_cloud_unavailable",
+    "refusal": {
+      "code": "restore_cloud_unavailable",
       "detail": null
     }
   },
@@ -366,6 +405,62 @@
     }
   },
   {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_needs_recovery_key",
+    "refusal": {
+      "code": "needs_recovery_key",
+      "detail": null,
+      "message": "Enter the recovery key again."
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_other_backup",
+    "refusal": {
+      "code": "restore_other_backup",
+      "detail": null
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_other_key",
+    "refusal": {
+      "code": "recovery_other_key",
+      "detail": {
+        "needs_key_id": "ec6a224f51624fcb0da9f4f8cb2fd9dd"
+      },
+      "message": "These backups open with a different recovery key."
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_picked_backup_removed_before_join",
+    "refusal": {
+      "code": "restore_backup_unavailable",
+      "detail": null
+    }
+  },
+  {
     "answer": {
       "ready": true
     },
@@ -378,6 +473,32 @@
     "name": "ready_reacquired_pin"
   },
   {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_recovery_incomplete",
+    "refusal": {
+      "code": "recovery_incomplete",
+      "detail": null
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_recovery_uses_old_code",
+    "refusal": {
+      "code": "recovery_uses_old_code",
+      "detail": null
+    }
+  },
+  {
     "answer": {
       "ready": true
     },
@@ -388,6 +509,35 @@
       }
     },
     "name": "ready_repeated"
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_restore_rate_limited",
+    "refusal": {
+      "code": "restore_rate_limited",
+      "detail": null
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_run_stopped_after_join",
+    "refusal": {
+      "code": "run_unknown",
+      "detail": {
+        "reason": "not_running",
+        "state": "stopped"
+      }
+    }
   },
   {
     "call": {
@@ -415,6 +565,84 @@
     "name": "ready_service_unsupported",
     "refusal": {
       "code": "run_unknown",
+      "detail": null
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_vault_other_account",
+    "refusal": {
+      "code": "plan_changed",
+      "detail": null
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_vault_other_commit",
+    "refusal": {
+      "code": "plan_changed",
+      "detail": null
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_vault_other_device",
+    "refusal": {
+      "code": "plan_changed",
+      "detail": null
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_vault_other_manifest",
+    "refusal": {
+      "code": "plan_changed",
+      "detail": null
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_vault_other_run",
+    "refusal": {
+      "code": "plan_changed",
+      "detail": null
+    }
+  },
+  {
+    "call": {
+      "op": "engram.restore_ready",
+      "params": {
+        "restore_run": "rr_confirmed_fixture"
+      }
+    },
+    "name": "ready_vault_unavailable",
+    "refusal": {
+      "code": "restore_vault_unavailable",
       "detail": null
     }
   },

@@ -901,8 +901,13 @@ route and no implemented server reconstruction from R2 mirrors. See
   state, then appends `RECOVERY_RESET` through `/recovery` under the account JWT
   and `ROSTER_REKEY` through `/roster` under the bootstrap device's token. A
   reset needs two free history slots. Only after installing the fresh
-  operational key does the call return `complete: true`. It records the exact
-  signed records, not the derived key, to reconcile a lost reply. Restore is
+  operational key does the call return `complete: true`. Before the rekey it
+  reads the account generation from sealed sync at the verified head rather
+  than assuming the account hasn't been wiped. It records the exact
+  signed records and a per-attempt public nonce, not the derived key, to reconcile
+  a lost reply without giving two computers the same key. If a rollback to 0.1.3
+  interrupts a nonce-bearing reset before its rekey, update again and retry the
+  same recovery to finish it. Restore is
   blocked while the rekey is pending. If another computer rotates keys during
   recovery, recovery stops with `recovery_epoch_advanced`; add this computer
   through normal enrollment instead. On a computer that is enrolled in the same
