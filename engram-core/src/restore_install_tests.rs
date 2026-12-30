@@ -55,6 +55,43 @@ fn file_install_refuses_a_save_at_the_vacated_live_name() {
     }
 }
 
+#[test]
+fn putting_the_original_back_does_not_replace_a_new_save() {
+    let base = tempdir("file-rollback-owner-save");
+    let live = base.join("tool.sh");
+    let id = "repo/2f7265706f/file/746f6f6c2e7368";
+    fs::write(&live, b"original").unwrap();
+    let (item, object) = item_for("tool.sh", b"backup bytes", [38; 16]);
+    let source = MemSource(std::collections::HashMap::from([object]));
+    let run = RestoreRun {
+        targets: BTreeMap::from([(id.into(), live.clone())]),
+        scratch_dirs: BTreeMap::new(),
+        work_dir: base.join("scratch"),
+        source: &source,
+        retain_backup_dir: Some(base.join("copies")),
+        unconsented_backup_dir: None,
+    };
+    let mut journal = MemJournal::default();
+    run.prepare(&[entry(id, vec![item])], &mut journal).unwrap();
+    let plan = run.plan_entry(id).unwrap();
+    let undo = run.undo_root(id).unwrap();
+    let (hook_live, hook_undo) = (live.clone(), undo.clone());
+    crate::restore_fs::set_fault(Some(Box::new(move |operation, from, to| {
+        if operation == "rename" && from == hook_undo && to == Some(hook_live.as_path()) {
+            assert!(!hook_live.exists());
+            fs::write(&hook_live, b"owner's intervening save")?;
+        }
+        Ok(())
+    })));
+    let result = run.install_entry(id, &plan, &mut journal, &|_| Err("does not open".into()));
+    crate::restore_fs::set_fault(None);
+
+    assert!(result.is_err());
+    assert_eq!(fs::read(&live).unwrap(), b"owner's intervening save");
+    assert_eq!(fs::read(&undo).unwrap(), b"original");
+    fs::remove_dir_all(base).unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn retention_rename_exdev_falls_back_during_install() {
