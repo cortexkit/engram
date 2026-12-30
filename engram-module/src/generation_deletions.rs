@@ -205,6 +205,9 @@ impl EngramState {
             }
         };
         let chain = ReadChain::from_wires(ks, &wires)?;
+        if let Some(store) = &self.store {
+            crate::last_copy::forget_released_in_history(store, ks, &chain.0);
+        }
         let own: Vec<_> = deleted_ranks(&chain.0, ks.device_pseudonym).collect();
         if !own.is_empty() {
             if let Err(error) = self.forget_deleted_ranks(ks.account_id, ks.device_pseudonym, &own)
@@ -246,6 +249,7 @@ impl SyncCleanup {
     }
 
     pub(crate) fn apply_deletions(&self, ks: &Keystore, chain: &[ControlRecord]) {
+        crate::last_copy::forget_released_in_history(&self.store, ks, chain);
         let mut own = deleted_ranks(chain, ks.device_pseudonym).peekable();
         if own.peek().is_none() {
             return;

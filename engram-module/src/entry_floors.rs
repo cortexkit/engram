@@ -403,6 +403,14 @@ impl ReleasePlan {
             }
             _ => error.into_route_error(),
         })?;
+        if let Some(store) = &state.store {
+            let own = self
+                .entries
+                .iter()
+                .filter(|entry| entry.device_status == DeviceStatus::This)
+                .map(|entry| (entry.entry_id.as_str(), entry.rank));
+            crate::last_copy::forget_released(store, own);
+        }
         Ok(
             json!({"released": self.entries, "logicalBytes": self.logical_bytes, "sizeNote": SIZE_NOTE, "deletionNote": GRACE_NOTE}),
         )

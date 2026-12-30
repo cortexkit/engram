@@ -2007,7 +2007,20 @@ impl EngramState {
         )?;
         // An omitted entry's object-limit skip replaces its capture-time skips.
         capture_skips.retain(|skip| !omitted_in_place.contains(&skip.entry_id));
-        capture_skips.extend(repo_budget.skips(&journal, closure_limit));
+        let earlier_copy = |entry_id: &str| {
+            last_copy::find(store, entry_id, |row| {
+                carried_times.signed_time(row, entry_id)
+            })
+            // Only a note about the past, so it doesn't stop a backup.
+            .inspect_err(|error| {
+                tracing::warn!(
+                    error = %error,
+                    "could not note when a folder that is left out of the backup was last saved"
+                );
+            })
+            .ok()
+        };
+        capture_skips.extend(repo_budget.skips(&journal, closure_limit, earlier_copy));
         repo_budget::refresh_skips(&journal, &filled_by_people, &mut capture_skips);
         let mut base_rows: std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> =
             match published_head.as_ref() {

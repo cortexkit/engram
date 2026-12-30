@@ -52,6 +52,7 @@ mod hub_objects;
 #[cfg(test)]
 mod hub_test_vectors;
 mod keystore;
+mod last_copy;
 mod logging;
 use engram_store::LogLimit;
 use logging::log_recovered_lock;
