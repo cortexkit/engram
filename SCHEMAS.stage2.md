@@ -888,7 +888,10 @@ supply an account, a backup selection, a path, a digest, or key material.
   integrity failure is a refusal for that module, not a lost run pin.
   `check_only:true` starts no job and returns `prepared_bytes` for this
   module's complete, verified folder, including after a restart. It counts
-  zero when there is no verified folder and does not change it.
+  zero when there is no verified folder and does not change it. With a saved
+  receipt, checking space or polling a completed job rechecks the document,
+  names, types and sizes without rereading payload bytes. A new preparation
+  job after a restart still verifies the payload before reusing a folder.
 - `engram.restore_finish {restore_run}` returns `{"released":true}` on a
   service-confirmed terminal run. It releases the run pin and forgets the
   local record, but removes no prepared, installed, or undo folders. A

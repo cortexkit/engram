@@ -21,7 +21,7 @@ use engram_core::{
 use super::{
     handoff_source::{AdmissionError, VerifiedManifest},
     private_target::handoff_publication::{
-        publish_guarded, ContentError, ContentRequest, PublicationError,
+        publish_guarded, ContentError, ContentRequest, FolderShape, PublicationError,
     },
     source::CLOUD_OBJECT_READS,
 };
@@ -76,7 +76,13 @@ enum WarningCode {
     DroppedPrivilegedModeBits,
 }
 
-type PublishedContent = (PathBuf, (String, u64), Vec<Warning>);
+pub(super) struct VerifiedContent {
+    pub document_sha256: String,
+    pub bytes: u64,
+    pub shape: FolderShape,
+}
+
+type PublishedContent = (PathBuf, VerifiedContent, Vec<Warning>);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum PrepareError {
@@ -201,7 +207,7 @@ fn prepare(request: Request<'_>) -> Result<PreparedHandoff, PrepareError> {
     let entry_count = metadata.entries.len();
     let progress = managed.progress;
     let document = managed_document(metadata, managed)?;
-    let (destination, (document_sha256, item_bytes), warnings) = prepare_content(
+    let (destination, complete, warnings) = prepare_content(
         manifest,
         document,
         progress,
@@ -216,16 +222,16 @@ fn prepare(request: Request<'_>) -> Result<PreparedHandoff, PrepareError> {
             bytes_total: None,
             bytes_done: None,
         },
-        |_, _| Ok(()),
+        |_| Ok(()),
     )?;
     Ok(PreparedHandoff {
         destination,
-        document_sha256,
+        document_sha256: complete.document_sha256,
         manifest_id: selection.manifest_id,
         commit_hash: selection.commit_hash,
         module,
         entry_count,
-        item_bytes,
+        item_bytes: complete.bytes,
         signer,
         warnings,
     })
@@ -254,8 +260,8 @@ pub(super) fn prepare_verified(
     source: VerifiedManifest,
     keys: &Keystore,
     request: VerifiedRequest<'_>,
-    authorize: impl FnOnce(&str, u64) -> Result<(), ContentError>,
-) -> Result<(String, u64), PrepareError> {
+    authorize: impl FnOnce(&VerifiedContent) -> Result<(), ContentError>,
+) -> Result<VerifiedContent, PrepareError> {
     let progress = request.managed.progress;
     let document = if request.entry_ids.is_empty() {
         let mut document = Handoff::new(request.handoff.module, Vec::new())
@@ -309,7 +315,7 @@ fn prepare_content(
     keystore: &Keystore,
     reader: &super::source::StagingSource,
     counters: Progress<'_>,
-    authorize: impl FnOnce(&str, u64) -> Result<(), ContentError>,
+    authorize: impl FnOnce(&VerifiedContent) -> Result<(), ContentError>,
 ) -> Result<PublishedContent, PrepareError> {
     let Paths {
         data_dir,
@@ -375,9 +381,14 @@ fn prepare_content(
             if bytes.len() > MAX_DOCUMENT_BYTES {
                 return Err(ContentError::EncodeDescriptor);
             }
-            Ok(((restore_document_sha256(&bytes), item_bytes), bytes))
+            let complete = VerifiedContent {
+                document_sha256: restore_document_sha256(&bytes),
+                bytes: item_bytes,
+                shape: stage.folder_shape()?,
+            };
+            Ok((complete, bytes))
         },
-        |(digest, bytes)| authorize(digest, *bytes),
+        authorize,
     )?;
     Ok((destination, complete, warnings))
 }

@@ -28,7 +28,7 @@ use crate::{
         handoff_preparation::{self, Managed, Paths, PrepareError, Progress, VerifiedRequest},
         handoff_source::{verify_manifest, BackupIdentity},
         private_target::handoff_publication::{
-            check_private_dir, flush_private_dir, inspect_private_dir, ContentError,
+            check_private_dir, flush_private_dir, inspect_private_dir, ContentError, FolderShape,
             PublicationError,
         },
     },
@@ -72,6 +72,14 @@ pub(super) struct Job {
 }
 
 impl Job {
+    #[cfg(test)]
+    pub(super) fn failed(&self) -> bool {
+        self.answer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(Result::is_err)
+    }
     fn new(pin_id: [u8; 16], expected_bytes: Option<u64>) -> Self {
         Self {
             pin_id,
@@ -141,9 +149,10 @@ fn verified_folder(
     plan: &Plan,
     paths: &ModuleRecord,
     service_digest: Option<&str>,
+    verify_payload: bool,
 ) -> Option<Complete> {
     inspect_private_dir(&paths.folder, || {
-        read_verified_folder(run, module, plan, paths, service_digest)
+        read_verified_folder(run, module, plan, paths, service_digest, verify_payload)
     })
 }
 
@@ -153,6 +162,7 @@ fn read_verified_folder(
     plan: &Plan,
     paths: &ModuleRecord,
     service_digest: Option<&str>,
+    verify_payload: bool,
 ) -> Option<Complete> {
     let saved = paths
         .complete
@@ -176,6 +186,20 @@ fn read_verified_folder(
             .any(|entry| entry.digest.is_none() || !module.entries.contains(&entry.id))
     {
         return None;
+    }
+    if let Some((complete, shape)) = paths
+        .complete
+        .as_ref()
+        .and_then(|complete| complete.shape.as_ref().map(|shape| (complete, shape)))
+    {
+        if !shape.matches(&paths.folder) {
+            return None;
+        }
+        if !verify_payload {
+            // This shape came from verified contents. The space check
+            // doesn't read payload again; a new job after restart does.
+            return Some(complete.clone());
+        }
     }
     // The shared codec verifies referenced entries. There must also be no
     // unreferenced sibling that a placement command could take by mistake.
@@ -202,6 +226,7 @@ fn read_verified_folder(
     Some(Complete {
         document_sha256: digest,
         bytes,
+        shape: Some(FolderShape::read_verified(&paths.folder)?),
     })
 }
 
@@ -236,7 +261,14 @@ pub(super) async fn prepare(state: &Arc<EngramState>, call: Call<'_>) -> Answer<
         };
         let (run, module, plan) = (run.to_owned(), module.clone(), plan.clone());
         let complete = tokio::task::spawn_blocking(move || {
-            verified_folder(&run, &module, &plan, &paths, service_digest.as_deref())
+            verified_folder(
+                &run,
+                &module,
+                &plan,
+                &paths,
+                service_digest.as_deref(),
+                false,
+            )
         })
         .await
         .map_err(|_| folder_unreadable())?;
@@ -278,14 +310,29 @@ pub(super) async fn prepare(state: &Arc<EngramState>, call: Call<'_>) -> Answer<
             Some(Ok(_)) => {
                 let (run, module, plan) = (run.to_owned(), module.clone(), plan.clone());
                 let complete = tokio::task::spawn_blocking(move || {
-                    verified_folder(&run, &module, &plan, &paths, service_digest.as_deref())
+                    verified_folder(
+                        &run,
+                        &module,
+                        &plan,
+                        &paths,
+                        service_digest.as_deref(),
+                        false,
+                    )
                 })
                 .await
                 .map_err(|_| folder_unreadable())?
                 .ok_or_else(folder_unreadable)?;
                 Ok(prepared(&complete))
             }
-            Some(Err(error)) => Err(error),
+            Some(Err(error)) => {
+                state
+                    .confirmed_restore
+                    .jobs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&key);
+                Err(error)
+            }
         };
     }
 
@@ -295,7 +342,7 @@ pub(super) async fn prepare(state: &Arc<EngramState>, call: Call<'_>) -> Answer<
     let saved_record = record.clone();
     let run_for_pin = run.to_owned();
     let cloud = tokio::task::spawn_blocking(move || {
-        pin::reopen_pin(&context, &saved_record)
+        pin::reopen_pin(&context, &run_for_pin, &saved_record)
             .inspect_err(|error| pin::remember_loss(&context, &run_for_pin, &saved_record, error))
     })
     .await
@@ -341,13 +388,28 @@ fn prep_stopped() -> Refusal {
     )
 }
 
+pub(super) fn forget_failed_jobs(state: &EngramState, run: &str) {
+    state
+        .confirmed_restore
+        .jobs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|(job_run, _), job| {
+            job_run != run
+                || !job
+                    .answer
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .is_some_and(Result::is_err)
+        });
+}
+
 type HeldCloud = (Arc<Keystore>, CloudTarget, CloudRestorePin);
 
 async fn worker(state: Arc<EngramState>, job: Arc<Job>, work: Work, cloud: HeldCloud) {
     let task_state = Arc::clone(&state);
     let task_job = Arc::clone(&job);
-    let run = work.run.clone();
-    let module = work.module.module.clone();
     let task = tokio::task::spawn_blocking(move || {
         materialize(&task_state, &task_job, &work, cloud)
             .inspect_err(|error| pin::remember_loss(&task_state, &work.run, &work.record, error))
@@ -359,30 +421,7 @@ async fn worker(state: Arc<EngramState>, job: Arc<Job>, work: Work, cloud: HeldC
         Ok(Err(error)) => Err(error),
         Err(_) => Err(prep_stopped()),
     };
-    let retry_ack = result
-        .as_ref()
-        .is_err_and(|error| error.0 == "restore_service_unavailable")
-        && super::ledger::lookup(&state, &run)
-            .ok()
-            .flatten()
-            .and_then(|record| {
-                record
-                    .modules
-                    .get(&module)
-                    .and_then(|module| module.complete.clone())
-            })
-            .is_some();
     *job.answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
-    if retry_ack {
-        // A lost acknowledgement must not require another download. The next
-        // request verifies the existing folder and retries the service call.
-        state
-            .confirmed_restore
-            .jobs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&(run, module));
-    }
 }
 
 fn materialize(
@@ -401,6 +440,7 @@ fn materialize(
                 &work.plan,
                 &work.paths,
                 work.service_digest.as_deref(),
+                true,
             )
             .ok_or_else(folder_unreadable)?,
         ),
@@ -486,7 +526,7 @@ fn materialize(
         .as_ref()
         .ok_or_else(run_unknown)?
         .executor;
-    let (document_sha256, bytes) = handoff_preparation::prepare_verified(
+    let verified = handoff_preparation::prepare_verified(
         signed,
         &keys,
         VerifiedRequest {
@@ -508,19 +548,20 @@ fn materialize(
                 bytes_done: Some(&job.done),
             },
         },
-        |digest, bytes| {
+        |verified| {
             let authorize = || -> Answer<()> {
                 pin::check_pin(&run_pin)?;
                 let ack = work.ack();
-                executor.block_on(check_open(state, &ack, digest))?;
+                executor.block_on(check_open(state, &ack, &verified.document_sha256))?;
                 // This receipt precedes rename. If the process is cut after the
                 // rename, the next one can prove what it finds without downloading.
                 save_receipt(
                     state,
                     &ack,
                     Complete {
-                        document_sha256: digest.to_owned(),
-                        bytes,
+                        document_sha256: verified.document_sha256.clone(),
+                        bytes: verified.bytes,
+                        shape: Some(verified.shape.clone()),
                     },
                 )
             };
@@ -531,8 +572,9 @@ fn materialize(
     Ok((
         work.ack(),
         Complete {
-            document_sha256,
-            bytes,
+            document_sha256: verified.document_sha256,
+            bytes: verified.bytes,
+            shape: Some(verified.shape),
         },
     ))
 }

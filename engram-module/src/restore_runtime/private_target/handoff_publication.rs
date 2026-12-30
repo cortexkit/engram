@@ -25,8 +25,10 @@ mod platform;
 #[cfg(windows)]
 #[path = "handoff_windows.rs"]
 mod platform;
+mod shape;
 #[cfg(test)]
 mod tests;
+pub(in super::super) use shape::FolderShape;
 
 const STAGING_PREFIX: &str = ".engram-handoff-";
 
@@ -116,6 +118,9 @@ pub(in super::super) struct StagingTarget {
 }
 
 impl StagingTarget {
+    pub(in super::super) fn folder_shape(&self) -> Result<FolderShape, ContentError> {
+        FolderShape::staged(&self.receipt).ok_or(ContentError::EntryDigest)
+    }
     // Keep the private target's creation records until the outer rename is
     // committed. The caller never receives a staging pathname for writing.
     pub(in super::super) fn restore(

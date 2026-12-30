@@ -44,7 +44,10 @@ pub(crate) struct Runtime {
     active: AtomicBool,
     operations: tokio::sync::Mutex<()>,
     ledger: Mutex<()>,
+    opening_pin: Mutex<()>,
+    pins: Mutex<BTreeMap<String, pin::OpenPin>>,
     jobs: Mutex<BTreeMap<(String, String), Arc<preparation::Job>>>,
+    activity_outage_log: Mutex<Option<std::time::Instant>>,
 }
 
 struct Registered {
@@ -355,6 +358,22 @@ pub(crate) fn admit_backup(state: &EngramState) -> Answer<()> {
         Ok(false) => Ok(()),
         Ok(true) => Err(refusal("restore_in_progress", BACKUP_PAUSED)),
         Err(error) => Err(service_refusal(error)),
+    }
+}
+
+pub(crate) fn log_activity_outage(state: &EngramState) {
+    const INTERVAL: Duration = Duration::from_secs(30 * 60);
+    let mut last = state
+        .confirmed_restore
+        .activity_outage_log
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let now = std::time::Instant::now();
+    if last.is_none_or(|last| now.duration_since(last) >= INTERVAL) {
+        *last = Some(now);
+        tracing::warn!(
+            "The backup schedule will retry when it can check whether a restore is in progress."
+        );
     }
 }
 

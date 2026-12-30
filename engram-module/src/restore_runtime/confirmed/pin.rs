@@ -82,14 +82,20 @@ fn target(state: &EngramState, ks: &Keystore) -> Answer<CloudTarget> {
         .ok()
         .flatten()
         .ok_or_else(cloud_unavailable)?;
-    ensure_worker_token_resyncing(&target, ks, state.keystore.as_ref()).map_err(|error| {
-        if error.is_device_not_enrolled_refusal() {
-            keys_missing()
-        } else {
-            cloud_unavailable()
-        }
-    })?;
+    authenticate(state, ks, &target)?;
     Ok(target)
+}
+
+fn authenticate(state: &EngramState, ks: &Keystore, target: &CloudTarget) -> Answer<()> {
+    ensure_worker_token_resyncing(target, ks, state.keystore.as_ref())
+        .map(|_| ())
+        .map_err(|error| {
+            if error.is_device_not_enrolled_refusal() {
+                keys_missing()
+            } else {
+                cloud_unavailable()
+            }
+        })
 }
 
 pub(super) fn find_backup(
@@ -217,14 +223,106 @@ fn prove_backup(
     Ok(epoch)
 }
 
+#[derive(Clone)]
+pub(super) struct OpenPin {
+    id: [u8; 16],
+    cloud: Arc<PinResources>,
+}
+
+struct PinResources(Option<(CloudTarget, CloudRestorePin)>);
+
+impl Drop for PinResources {
+    fn drop(&mut self) {
+        if let Ok(executor) = tokio::runtime::Handle::try_current() {
+            // The final cached target can be dropped by the async control
+            // loop. Its blocking HTTP client shuts down on a blocking thread.
+            let cloud = self.0.take();
+            drop(executor.spawn_blocking(move || drop(cloud)));
+        }
+    }
+}
+
+impl OpenPin {
+    fn new(id: [u8; 16], target: CloudTarget, pin: CloudRestorePin) -> Self {
+        Self {
+            id,
+            cloud: Arc::new(PinResources(Some((target, pin)))),
+        }
+    }
+
+    fn resources(&self) -> &(CloudTarget, CloudRestorePin) {
+        self.cloud.0.as_ref().expect("live restore pin resources")
+    }
+
+    fn renewal_due(&self) -> bool {
+        self.resources().1.renewal_due()
+    }
+
+    fn cached(state: &EngramState, run: &str, record: &RunRecord) -> Option<Self> {
+        state
+            .confirmed_restore
+            .pins
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(run)
+            .filter(|open| open.id == record.pin_id)
+            .cloned()
+    }
+
+    fn remember(self, state: &EngramState, run: &str) {
+        // Maintenance can race a replacement or release. Don't cache a pin
+        // that is no longer named by the durable run record.
+        let _ = Ledger::inspect(state, |ledger| {
+            if ledger
+                .runs
+                .get(run)
+                .is_some_and(|record| record.pin_id == self.id && !record.pin_lost)
+            {
+                state
+                    .confirmed_restore
+                    .pins
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(run.to_owned(), self);
+            }
+        });
+    }
+}
+
 pub(super) fn reopen_pin(
     state: &EngramState,
+    run: &str,
     record: &RunRecord,
 ) -> Answer<(Arc<Keystore>, CloudTarget, CloudRestorePin)> {
+    let (keys, open) = open_existing(state, run, record)?;
+    let (target, pin) = open.resources().clone();
+    Ok((keys, target, pin))
+}
+
+fn open_existing(
+    state: &EngramState,
+    run: &str,
+    record: &RunRecord,
+) -> Answer<(Arc<Keystore>, OpenPin)> {
+    // On a restart, a preparation can arrive during the maintenance pass.
+    // Share its first renewal rather than creating two independent leases.
+    let _opening = state
+        .confirmed_restore
+        .opening_pin
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     if record.pin_lost {
         return Err(pin_lost());
     }
     let ks = load_keys(state, &record.account, Some(record.key_epoch))?;
+    if let Some(open) = OpenPin::cached(state, run, record) {
+        if open.renewal_due() {
+            let (target, pin) = open.resources();
+            authenticate(state, &ks, target)?;
+            check_pin(pin)?;
+        }
+        return Ok((ks, open));
+    }
     let target = target(state, &ks)?;
     let device = crate::hex_to_16(&record.device).ok_or_else(plan_changed)?;
     let pin = CloudRestorePin::from_run(
@@ -235,7 +333,9 @@ pub(super) fn reopen_pin(
         record.pin_id,
     );
     check_pin(&pin)?;
-    Ok((ks, target, pin))
+    let open = OpenPin::new(record.pin_id, target, pin);
+    open.clone().remember(state, run);
+    Ok((ks, open))
 }
 
 pub(super) fn check_pin(pin: &CloudRestorePin) -> Answer<()> {
@@ -264,16 +364,31 @@ pub(super) fn remember_loss(state: &EngramState, run: &str, record: &RunRecord, 
     }
 }
 
+struct ReadyPin {
+    record: RunRecord,
+    open: OpenPin,
+    acquired_for_request: Option<[u8; 16]>,
+}
+
 fn open_or_reacquire(
     state: &EngramState,
+    run: &str,
     plan: &Plan,
     digest: &str,
     previous: Option<RunRecord>,
-) -> Answer<RunRecord> {
+) -> Answer<ReadyPin> {
     if let Some(record) = &previous {
-        match reopen_pin(state, record) {
-            Ok(_) => return Ok(record.clone()),
-            Err(error) if error.0 == "restore_pin_lost" => (),
+        match open_existing(state, run, record) {
+            Ok((_, open)) => {
+                return Ok(ReadyPin {
+                    record: record.clone(),
+                    open,
+                    acquired_for_request: None,
+                })
+            }
+            Err(error) if error.0 == "restore_pin_lost" => {
+                remember_loss(state, run, record, &error)
+            }
             Err(error) => return Err(error),
         }
     }
@@ -306,7 +421,7 @@ fn open_or_reacquire(
         let store = state.store.as_ref().ok_or_else(backup_unavailable)?;
         verify_manifest(
             backup,
-            Some(held),
+            Some(held.clone()),
             &target,
             ks.clone(),
             store,
@@ -318,7 +433,7 @@ fn open_or_reacquire(
         let _ = target.restore_pin_release_on_drop(ks.account_id, pin_id);
         return Err(error);
     }
-    Ok(RunRecord {
+    let record = RunRecord {
         plan_sha256: digest.to_owned(),
         account: plan.backup.account_id.clone(),
         device: plan.backup.device.clone(),
@@ -330,6 +445,11 @@ fn open_or_reacquire(
         key_epoch: epoch,
         last_seen_ms: now_ms(),
         modules: previous.map_or_else(Default::default, |record| record.modules),
+    };
+    Ok(ReadyPin {
+        record,
+        open: OpenPin::new(pin_id, target, held),
+        acquired_for_request: Some(ks.account_id),
     })
 }
 
@@ -340,36 +460,56 @@ pub(super) async fn ready(
     plan: &Plan,
     previous: Option<RunRecord>,
 ) -> Answer<Value> {
-    let record = blocking(state, {
+    let ReadyPin {
+        mut record,
+        open,
+        acquired_for_request,
+    } = blocking(state, {
         let plan = plan.clone();
         let digest = digest.to_owned();
-        move |state| open_or_reacquire(state, &plan, &digest, previous)
+        let run = run.clone();
+        move |state| open_or_reacquire(state, &run, &plan, &digest, previous)
     })
     .await?;
-    let fresh = query_run(state, &run)
-        .await
-        .map_err(super::service_refusal)?;
-    let (fresh_plan, _) = fresh
-        .verify_running(&run)
-        .map_err(|_| super::run_unknown())?;
-    if !record.matches(
-        fresh
-            .plan_sha256
-            .as_deref()
-            .ok_or_else(super::run_unknown)?,
-        &fresh_plan.backup,
-    ) {
-        return Err(plan_changed());
-    }
-    let mut record = record;
-    record.last_seen_ms = record.last_seen_ms.max(now_ms());
-    Ledger::edit(state, |ledger| {
-        if let Some(current) = ledger.runs.get(&run) {
-            record.modules = current.modules.clone();
+    let persisted = async {
+        let fresh = query_run(state, &run)
+            .await
+            .map_err(super::service_refusal)?;
+        let (fresh_plan, _) = fresh
+            .verify_running(&run)
+            .map_err(|_| super::run_unknown())?;
+        if !record.matches(
+            fresh
+                .plan_sha256
+                .as_deref()
+                .ok_or_else(super::run_unknown)?,
+            &fresh_plan.backup,
+        ) {
+            return Err(plan_changed());
         }
-        ledger.runs.insert(run.clone(), record);
-        Ok(true)
-    })?;
+        record.last_seen_ms = record.last_seen_ms.max(now_ms());
+        Ledger::edit(state, |ledger| {
+            if let Some(current) = ledger.runs.get(&run) {
+                record.modules = current.modules.clone();
+                if current.pin_id == record.pin_id && current.pin_lost {
+                    return Err(pin_lost());
+                }
+            }
+            ledger.runs.insert(run.clone(), record);
+            Ok(true)
+        })
+    }
+    .await;
+    if let Err(error) = persisted {
+        if let Some(account) = acquired_for_request {
+            let _ = blocking(state, move |_| {
+                release(&open.resources().0, account, open.id)
+            })
+            .await;
+        }
+        return Err(error);
+    }
+    open.remember(state, &run);
     ack(
         state,
         BACKUP_READY,
@@ -379,6 +519,7 @@ pub(super) async fn ready(
         }),
     )
     .await?;
+    super::preparation::forget_failed_jobs(state, &run);
     Ok(json!({"ready":true}))
 }
 
@@ -395,15 +536,27 @@ async fn blocking<T: Send + 'static>(
 pub(super) async fn release_existing(state: &Arc<EngramState>, run: String) -> Answer<()> {
     if let Some(record) = ledger::lookup(state, &run)? {
         blocking(state, move |state| {
-            let ks = load_keys(state, &record.account, None)?;
+            // Only a definitive local change of enrollment ends our ability
+            // to manage this pin. Vault and Worker failures leave it recorded.
+            let ks = state.enrollment_checked().map_err(|_| keys_missing())?;
+            let Some(ks) = ks.filter(|ks| {
+                ks.is_cloud_enrollment()
+                    && engram_core::ulid::encode(ks.account_id) == record.account
+            }) else {
+                return Ok(());
+            };
             let target = target(state, &ks)?;
-            target
-                .restore_pin_release_on_drop(ks.account_id, record.pin_id)
-                .map_err(|_| cloud_unavailable())
+            release(&target, ks.account_id, record.pin_id)
         })
         .await?;
         Ledger::edit(state, |ledger| Ok(ledger.runs.remove(&run).is_some()))?;
     }
+    state
+        .confirmed_restore
+        .pins
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&run);
     state
         .confirmed_restore
         .jobs
@@ -411,6 +564,12 @@ pub(super) async fn release_existing(state: &Arc<EngramState>, run: String) -> A
         .unwrap_or_else(|p| p.into_inner())
         .retain(|(job_run, _), _| job_run != &run);
     Ok(())
+}
+
+fn release(target: &CloudTarget, account_id: [u8; 16], pin_id: [u8; 16]) -> Answer<()> {
+    target
+        .restore_pin_release_on_drop(account_id, pin_id)
+        .map_err(|_| cloud_unavailable())
 }
 
 pub(super) async fn maintain(state: &Arc<EngramState>) {
@@ -446,7 +605,10 @@ pub(super) async fn maintain(state: &Arc<EngramState>) {
         // hold up preparation or check-only reads: a strict renewal can't
         // recreate a pin that finish released in the meantime.
         let _ = blocking(state, move |state| {
-            reopen_pin(state, &record)
+            if OpenPin::cached(state, &run, &record).is_some_and(|open| !open.renewal_due()) {
+                return Ok(());
+            }
+            reopen_pin(state, &run, &record)
                 .map(|_| ())
                 .inspect_err(|error| remember_loss(state, &run, &record, error))
         })

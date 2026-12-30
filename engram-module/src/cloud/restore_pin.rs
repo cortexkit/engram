@@ -87,6 +87,11 @@ impl CloudRestorePin {
         self.set(true)
     }
 
+    pub(crate) fn renewal_due(&self) -> bool {
+        let last = self.last_renewed.lock().expect("restore pin mutex");
+        restore_pin_renew_due(*last, PinRenewal::now())
+    }
+
     fn set(&self, renew: bool) -> Result<(), CloudError> {
         let mut last = self.last_renewed.lock().expect("restore pin mutex");
         // Read before the request: its answer may take a while, and the pin

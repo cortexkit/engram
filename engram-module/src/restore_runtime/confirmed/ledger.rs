@@ -50,6 +50,8 @@ pub(super) struct ModuleRecord {
 pub(super) struct Complete {
     pub document_sha256: String,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<crate::restore_runtime::private_target::handoff_publication::FolderShape>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
