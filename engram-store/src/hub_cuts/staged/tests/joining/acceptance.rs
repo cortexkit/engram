@@ -31,7 +31,12 @@ fn queue_restore(store: &EngramStore, id: [u8; 16]) -> crate::archives::ArchiveR
     link
 }
 
-fn taken(store: &EngramStore, id: [u8; 16], items: &[HubImportItem<'_>], payloads: &[&[u8]]) {
+pub(super) fn taken(
+    store: &EngramStore,
+    id: [u8; 16],
+    items: &[HubImportItem<'_>],
+    payloads: &[&[u8]],
+) {
     assert_eq!(items.len(), payloads.len());
     install(store, id, items);
     for (item, payload) in items.iter().zip(payloads) {
