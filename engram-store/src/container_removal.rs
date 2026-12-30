@@ -16,7 +16,8 @@
 
 use super::{
     cut_fence, fixed_bytes, get_unsigned, hub_cuts, index_error, resolve_history, retention,
-    sql_u64, EngramStore, EngramStoreError, HistoryScope, HistoryTables, LeaseState, Migration,
+    session_history, sql_u64, EngramStore, EngramStoreError, HistoryScope, HistoryTables,
+    LeaseState, Migration,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
@@ -403,6 +404,34 @@ impl EngramStore {
                 "UPDATE session_container_removals SET pending=0 WHERE session_ref=?1",
                 [session],
             )?;
+            Ok(())
+        })
+    }
+
+    /// Only confirmed removal of the requested container retires held ranges.
+    /// A refusal or a reply for work that was called off is not a deletion.
+    pub fn confirm_container_removal(
+        &self,
+        session: [u8; 16],
+        token: [u8; 16],
+    ) -> Result<(), EngramStoreError> {
+        self.with_session_change(Some(session), |conn| {
+            let generations = session_history::generations_ready(conn)?;
+            let changed = conn.execute(
+                "UPDATE session_container_removals SET pending=0
+                 WHERE session_ref=?1 AND token_object_id=?2 AND pending=1",
+                params![session, token],
+            )?;
+            if changed == 1
+                && generations
+                && !conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_container_records WHERE session_ref=?1)",
+                    [session],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                hub_cuts::held::retire(conn, session, None)?;
+            }
             Ok(())
         })
     }

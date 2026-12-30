@@ -184,9 +184,18 @@ impl EngramStore {
             for (position, item) in cut.items()?.into_iter().enumerate() {
                 let history = cut.history(conn, &item)?;
                 let floor = if cut.imported(conn, &item, position)? {
-                    // An empty page checks the end digest without loading payload bytes.
-                    cut.range(conn, &history, &item, item.end_offset..item.end_offset)?
-                        .floor
+                    if let Some(floor) =
+                        held::frozen_floor(conn, &history, item.session_ref, &item.stream)?
+                    {
+                        if floor > item.end_offset {
+                            return Err(store_conflict("unavailable"));
+                        }
+                        floor
+                    } else {
+                        // An empty page checks the end digest without loading payload bytes.
+                        cut.range(conn, &history, &item, item.end_offset..item.end_offset)?
+                            .floor
+                    }
                 } else {
                     cut.row
                         .hub_manifest_floor(&item)
@@ -222,6 +231,9 @@ impl EngramStore {
             let history = cut.history(conn, &item)?;
             if !cut.imported(conn, &item, position)? {
                 return Err(store_conflict(cut.pending));
+            }
+            if held::frozen_floor(conn, &history, item.session_ref, &item.stream)?.is_some() {
+                return Err(store_conflict("cut_range_not_local"));
             }
             let through = from.saturating_add(limit as u64).min(item.end_offset);
             let range = cut.range(conn, &history, &item, from.min(through)..through)?;
