@@ -800,7 +800,7 @@ impl EngramStore {
     /// Close the cut and remove only the record it produced. The caller must
     /// keep the archive ID lock through removal of the cut's files.
     pub fn abort_archive_source(&self, id: [u8; 16]) -> Result<CutOutcome, EngramStoreError> {
-        self.with_session_change(None, |conn| {
+        self.with_cleanup_change(None, |conn| {
             let Some(mut source) = archive_source(conn, id)? else {
                 return Ok(CutOutcome::refused("not_found"));
             };
@@ -870,7 +870,7 @@ impl EngramStore {
         size: u64,
         sha256: [u8; 32],
     ) -> Result<bool, EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        let finished = self.with_conn_fenced(|conn| {
             let Some(mut source) = writing_archive_source(conn, id)? else {
                 return Ok(false);
             };
@@ -886,7 +886,11 @@ impl EngramStore {
             source.row.state = CutState::Published;
             cut_save(conn, &source.row)?;
             Ok(true)
-        })
+        })?;
+        if finished {
+            self.wake_history_cleanup();
+        }
+        Ok(finished)
     }
 
     /// Drop the writing job's ownership while keeping the cut reserved until
@@ -906,7 +910,9 @@ impl EngramStore {
                 )?;
             }
             Ok(())
-        })
+        })?;
+        self.wake_history_cleanup();
+        Ok(())
     }
 
     /// Read the verified archive ID and replay label for a restore cut.

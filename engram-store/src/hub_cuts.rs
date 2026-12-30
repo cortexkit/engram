@@ -11,6 +11,7 @@ use super::{
     *,
 };
 
+pub mod cleanup;
 pub(crate) mod held;
 mod import;
 pub mod old_container;
@@ -2381,7 +2382,7 @@ impl EngramStore {
         code: &str,
         detail: &str,
     ) -> Result<(), EngramStoreError> {
-        self.with_session_change(None, |conn| fail_source(conn, id, code, detail))
+        self.with_cleanup_change(None, |conn| fail_source(conn, id, code, detail))
     }
 
     pub fn abort_hub_source(
@@ -2389,7 +2390,7 @@ impl EngramStore {
         id: [u8; 16],
         upload_live: bool,
     ) -> Result<CutOutcome, EngramStoreError> {
-        self.with_session_change(None, |conn| {
+        self.with_cleanup_change(None, |conn| {
             let Some(mut row) = cut_load(conn, id)?.filter(|row| row.local) else {
                 return Ok(CutOutcome::refused("not_found"));
             };
@@ -2440,7 +2441,7 @@ impl EngramStore {
         id: [u8; 16],
         upload_live: bool,
     ) -> Result<CutOutcome, EngramStoreError> {
-        self.with_session_change(None, |conn| {
+        self.with_cleanup_change(None, |conn| {
             let Some(mut row) = cut_load(conn, id)?.filter(|row| row.local) else {
                 return Ok(CutOutcome::refused("not_found"));
             };
@@ -3276,7 +3277,7 @@ impl EngramStore {
     }
 
     pub fn abort_hub_takeover(&self, id: [u8; 16]) -> Result<(), EngramStoreError> {
-        self.with_session_change(None, |conn| {
+        self.with_cleanup_change(None, |conn| {
             let job = receiver_cut(conn, id, false)?.ok_or_else(|| store_conflict("not_found"))?;
             match job.phase {
                 HubTakeoverPhase::Aborted => return Ok(()),
@@ -3340,7 +3341,7 @@ impl EngramStore {
         id: [u8; 16],
         account: impl FnOnce() -> Result<Option<[u8; 16]>, String>,
     ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
-        self.with_session_change(None, |conn| {
+        self.with_cleanup_change(None, |conn| {
             let job = receiver_cut(conn, id, false)?.ok_or_else(|| store_conflict("not_found"))?;
             let mode = ReceiverMode::for_cut(conn, id)?;
             let jobs = mode.jobs();
@@ -3429,7 +3430,7 @@ impl EngramStore {
         &self,
         id: [u8; 16],
     ) -> Result<ReleasedCutOutcome, EngramStoreError> {
-        self.with_session_change(None, |conn| {
+        self.with_cleanup_change(None, |conn| {
             let job = receiver_cut(conn, id, false)?.ok_or_else(|| store_conflict("not_found"))?;
             match job.phase {
                 HubTakeoverPhase::Aborted => return Ok(ReleasedCutOutcome::Aborted),
