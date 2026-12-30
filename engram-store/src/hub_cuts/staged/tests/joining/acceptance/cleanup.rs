@@ -550,3 +550,34 @@ fn cleanup_reclaims_pending_discard_and_trim_rows_only_after_accept() {
         assert!(sequences(&store, None).is_empty());
     }
 }
+
+/// The clean-up selects copies in one transaction and deletes in later ones.
+/// A copy that it selected while it still arrived can be the live one by then,
+/// with its job over, so that nothing but the live pointer protects it.
+#[test]
+fn cleanup_keeps_a_copy_that_becomes_live_after_it_was_selected() {
+    let mut steps = 0;
+    loop {
+        let dir = TestStore::new("history-cleanup-becomes-live");
+        let store = EngramStore::open(&dir.descriptor()).unwrap();
+        queue(&store, CUT);
+        taken(&store, CUT, &[item(0, STREAM, &[(1, 1)], b"a")], &[b"a"]);
+        let arrived = generated(&store, CUT);
+        let mut cursor = HistoryCleanup::default();
+        let ended =
+            (0..steps).any(|_| store.clean_session_history_step(&mut cursor).unwrap() == Done);
+        store.accept_hub_takeover(CUT).unwrap();
+        store.release_hub_takeover(CUT).unwrap();
+        while store.clean_session_history_step(&mut cursor).unwrap() != Done {}
+        assert_eq!(
+            sequences(&store, Some(arrived)),
+            [1],
+            "live after {steps} steps"
+        );
+        if ended {
+            break;
+        }
+        steps += 1;
+    }
+    assert!(steps > 2, "the clean-up never selected a copy");
+}
