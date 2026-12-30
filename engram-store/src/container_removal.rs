@@ -94,6 +94,9 @@ fn removable(
     lease: LeaseState,
     term: u64,
 ) -> rusqlite::Result<Option<EmptiedHead>> {
+    if hub_cuts::old_container::exists(conn, session)? {
+        return Ok(None);
+    }
     let history = resolve_history(conn, HistoryScope::Live(session))?;
     let HistoryTables { offsets, .. } = history;
     if !matches!(lease, LeaseState::Active | LeaseState::Inactive) {
@@ -374,6 +377,9 @@ impl EngramStore {
     ) -> Result<Option<PendingContainerRemoval>, EngramStoreError> {
         self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
+            if hub_cuts::old_container::exists(conn, session)? {
+                return Ok(None);
+            }
             conn.execute(
                 "UPDATE session_container_removals SET pending=0 WHERE session_ref=?1 AND pending=1
                  AND EXISTS(SELECT 1 FROM lease_state l WHERE l.session_ref=?1)",

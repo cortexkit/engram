@@ -422,7 +422,9 @@ renews its token; an idle one reads it at start-up and once a day. A device that
 wiped the backups itself with an older build goes through the same check once,
 after its update.
 
-`cloudBackup` is true when enrolled and false when unenrolled or purged. It is
+`cloudBackup` is true when enrolled and false when unenrolled or purged, or when
+this chat's backup is not being continued after an accept. In that case
+`cloudOffset` is zero, even if an older copy is still in the backup. It is
 the only way to distinguish backup being off from having uploaded nothing yet.
 When backup is off, `cloudOffset` is zero and `session.cover` returns immediately
 without uploading. An unreadable enrollment makes both methods refuse
@@ -754,6 +756,9 @@ can name sessions that live elsewhere by now, so a module asks before it goes on
 with one that it finds there:
 
 `session.status {sessionRef}` returns `{sessionRef, place, inUse?, computerName?}`.
+When a received chat is not continuing its backup here, the reply includes
+`cloudBackup: false` and `olderCopyInBackup`. The latter is true once the older
+copy has been set aside or is awaiting removal.
 It takes no lease, binds nothing and changes nothing. If this computer has a
 history of the session, the answer comes from the local store. Otherwise it costs
 one read of the container, and sometimes the account's list of computers.
@@ -919,7 +924,7 @@ both surfaces.
 | `caller_forbidden` | `session.checkpoint`, `session.trim`, `session.discard`, `session.digest` | The caller is not a daemon-attested module on an unscoped door binding. | Stop |
 | `stream_label_too_long` | `session.checkpoint`, `session.trim`, `session.discard`, `session.digest` | The caller's module ID makes a stream label longer than 64 bytes. | Stop |
 | `unavailable` | `session.checkpoint`, `session.trim`, `session.discard`, `session.digest` | Local storage failed; discard also uses this code if enrollment is unreadable or the stream end has no indexed SHA-256 state. For checkpoint and trim, enrollment is unreadable or the cloud is unreachable and no local confirmed commit proves cloud-backed retention is enabled. | Retry |
-| `cloud_backup_off` | `session.checkpoint`, `session.trim` | This computer has no cloud backup (unenrolled or purged), so nothing is trimmed; keep writing with `session.admit` and skip retention until `session.offsets` reports `cloudBackup: true`. | NoOp |
+| `cloud_backup_off` | `session.checkpoint`, `session.trim` | This computer has no cloud backup (unenrolled or purged), or it is not continuing this chat's backup. Nothing is trimmed; keep writing with `session.admit` and skip retention until `session.offsets` reports `cloudBackup: true`. | NoOp |
 | `offset_out_of_range` | `session.digest` | The requested end exceeds the durable end; `detail.streamEnd` names it. | Stop |
 | `below_floor` | `session.digest` | The requested end precedes the committed trim floor; `detail.floor` names it. | Stop |
 | `digest_unindexed` | `session.digest` | No running-hash index row ends at the requested end, or its hash chain is unknown; verification is impossible. | Stop |

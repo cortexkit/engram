@@ -29,7 +29,7 @@ impl EngramStore {
         self.with_visible_history_at(session, None, read)
     }
 
-    fn with_visible_history_at<T>(
+    pub(super) fn with_visible_history_at<T>(
         &self,
         session: [u8; 16],
         generation: Option<SessionHistoryGeneration>,
@@ -101,6 +101,7 @@ impl EngramStore {
                 conn.query_row(&history.wal_head_sql(), [session], |r| get_unsigned(r, 0))?;
             Ok(SessionReadPosition {
                 generation: history.generation(),
+                old_container: old_container::exists(conn, session)?,
                 floor,
                 end,
                 through,
@@ -182,6 +183,19 @@ impl EngramStore {
         stream: &str,
         confirmed_seq: impl FnOnce(Option<&[u8]>) -> Result<u64, String>,
     ) -> Result<(u64, u64), EngramStoreError> {
+        self.session_stream_offset_view(session, stream, true, confirmed_seq)
+            .map(|(end, cloud, _)| (end, cloud))
+    }
+
+    /// Return the live end, cloud coverage, and whether the two copies are
+    /// isolated, all from one snapshot even if a cut is about to be accepted.
+    pub fn session_stream_offset_view(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        check_cloud: bool,
+        confirmed_seq: impl FnOnce(Option<&[u8]>) -> Result<u64, String>,
+    ) -> Result<(u64, u64, bool), EngramStoreError> {
         self.with_visible_hub_history(session, |conn| {
             let HistoryTables { offsets, .. } = resolve_history(conn, HistoryScope::Live(session))?;
             let end = conn
@@ -192,8 +206,13 @@ impl EngramStore {
                 )
                 .optional()?
                 .unwrap_or(0) as u64;
-            let cloud = known_cloud_offset(conn, session, stream, confirmed_seq)?;
-            Ok((end, cloud))
+            let isolated = old_container::exists(conn, session)?;
+            let cloud = if check_cloud && !isolated {
+                known_cloud_offset(conn, session, stream, confirmed_seq)?
+            } else {
+                0
+            };
+            Ok((end, cloud, isolated))
         })
     }
 

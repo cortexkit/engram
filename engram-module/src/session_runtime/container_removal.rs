@@ -237,6 +237,9 @@ impl EngramState {
         store: &engram_store::EngramStore,
         session: [u8; 16],
     ) -> Result<(), engram_store::EngramStoreError> {
+        if store.session_has_old_container(session)? {
+            return Ok(());
+        }
         let Some(removal) = store.claim_container_removal(session)? else {
             return Ok(());
         };

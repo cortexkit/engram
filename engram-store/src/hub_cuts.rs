@@ -13,6 +13,7 @@ use super::{
 
 pub(crate) mod held;
 mod import;
+pub(crate) mod old_container;
 mod receiver_read;
 mod sealed_cloud;
 pub use receiver_read::{HubReceiverManifest, HubReceiverPage};
@@ -734,6 +735,31 @@ impl EngramStore {
         payload_len: u64,
         frame: impl Fn(u64) -> Result<Vec<u8>, String>,
     ) -> Result<DoorAppend, EngramStoreError> {
+        self.append_local_record(session, stream, from_offset, payload_len, frame, false)
+    }
+
+    /// Append on the strength of the accepted cut, not an old lease. If a
+    /// bind installed new authority in the meantime, the door must try again.
+    pub fn append_isolated_session_record(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        from_offset: impl Into<Option<u64>>,
+        payload_len: u64,
+        frame: impl Fn(u64) -> Result<Vec<u8>, String>,
+    ) -> Result<DoorAppend, EngramStoreError> {
+        self.append_local_record(session, stream, from_offset, payload_len, frame, true)
+    }
+
+    fn append_local_record(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        from_offset: impl Into<Option<u64>>,
+        payload_len: u64,
+        frame: impl Fn(u64) -> Result<Vec<u8>, String>,
+        require_isolation: bool,
+    ) -> Result<DoorAppend, EngramStoreError> {
         if stream.is_empty() || stream.len() > 64 {
             return Err(EngramStoreError::InvalidData(
                 "invalid session stream label".into(),
@@ -743,6 +769,9 @@ impl EngramStore {
         self.with_session_change(Some(session), |conn| {
             if let Some((cut_id, handed_off)) = cut_fence(conn, session)? {
                 return Ok(DoorAppend::Fenced { cut_id, handed_off });
+            }
+            if require_isolation && !old_container::exists(conn, session)? {
+                return Ok(DoorAppend::AuthorityLapsed);
             }
             let append = append_record_conn(
                 conn,
@@ -3297,6 +3326,16 @@ impl EngramStore {
     /// Persist the first accept's lifted latches so a replay cannot lift a
     /// latch written by a later handoff of the same container.
     pub fn accept_hub_takeover(&self, id: [u8; 16]) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.accept_hub_takeover_with_account(id, || Ok(None))
+    }
+
+    /// Resolve the enrollment only for a new acceptance. A replay returns its
+    /// saved outcome even if that enrollment can no longer be read.
+    pub fn accept_hub_takeover_with_account(
+        &self,
+        id: [u8; 16],
+        account: impl FnOnce() -> Result<Option<[u8; 16]>, String>,
+    ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
         self.with_session_change(None, |conn| {
             let job = receiver_cut(conn, id, false)?.ok_or_else(|| store_conflict("not_found"))?;
             let mode = ReceiverMode::for_cut(conn, id)?;
@@ -3321,9 +3360,13 @@ impl EngramStore {
                 HubTakeoverPhase::Taken => {}
             }
             let sessions = job.items.iter().map(|item| item.session_ref).collect::<BTreeSet<_>>();
+            let reset_record = mode == ReceiverMode::Staged || sessions.iter().try_fold(false, |found, &session| {
+                Ok::<_, rusqlite::Error>(found || old_container::exists(conn, session)?)
+            })?;
+            let account = if reset_record { account().map_err(|error| index_error(&error))? } else { None };
             let row = cut_load(conn, id)?.ok_or_else(|| index_error("missing takeover cut"))?;
             if mode == ReceiverMode::Staged {
-                staged::switch_live_generations(conn, &row, &job.items, &sessions)?;
+                staged::switch_live_generations(conn, &row, &job.items, &sessions, account)?;
                 conn.execute("DELETE FROM session_staged_live_revisions WHERE cut_id=?1", [id])?;
             }
             let mut lifted = Vec::new();
@@ -3350,6 +3393,9 @@ impl EngramStore {
                 )?;
                 // This computer has to look at the cloud's copy afresh before
                 // it writes, and compare it with what the import brought back.
+                if mode == ReceiverMode::InPlace && old_container::exists(conn, session)? {
+                    old_container::reset(conn, id, session, account)?;
+                }
                 if mode == ReceiverMode::InPlace && import::floors_below_cloud(conn, session)? {
                     sealed_cloud::save_fold_floor(conn, session)?;
                     clear_cloud_records_of(conn, session, true)?;
