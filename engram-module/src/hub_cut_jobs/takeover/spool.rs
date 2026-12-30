@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use engram_core::private_fs;
+use engram_core::{private_fs, volume_identity::same_volume};
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 
@@ -58,51 +58,6 @@ pub(super) fn check_import_space(
         check_free_space(database, database_bytes, &free_space)?;
         check_free_space(spool_path, spool_bytes, free_space)
     }
-}
-
-#[cfg(unix)]
-fn same_volume(a: &Path, b: &Path) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(fs::metadata(a)?.dev() == fs::metadata(b)?.dev())
-}
-
-#[cfg(windows)]
-fn same_volume(a: &Path, b: &Path) -> io::Result<bool> {
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetVolumePathNameW(file: *const u16, volume: *mut u16, capacity: u32) -> i32;
-        fn GetVolumeNameForVolumeMountPointW(
-            path: *const u16,
-            name: *mut u16,
-            capacity: u32,
-        ) -> i32;
-    }
-    fn volume(path: &Path) -> io::Result<String> {
-        let path = fs::canonicalize(path)?;
-        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        let mut mount = vec![0u16; 32768];
-        // The name is terminated and the output has capacity UTF-16 units.
-        if unsafe { GetVolumePathNameW(name.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        // Compare volume GUIDs when available: one volume can have multiple
-        // mount paths. Network shares may only have a mount path.
-        let mut guid = [0u16; 128];
-        // The mount is terminated by GetVolumePathNameW; the GUID buffer is writable.
-        if unsafe {
-            GetVolumeNameForVolumeMountPointW(mount.as_ptr(), guid.as_mut_ptr(), guid.len() as u32)
-        } != 0
-        {
-            let end = guid.iter().position(|&ch| ch == 0).unwrap_or(guid.len());
-            return Ok(String::from_utf16_lossy(&guid[..end]).to_lowercase());
-        }
-        let end = mount.iter().position(|&ch| ch == 0).unwrap_or(mount.len());
-        Ok(String::from_utf16_lossy(&mount[..end]).to_lowercase())
-    }
-    Ok(volume(a)? == volume(b)?)
 }
 
 /// Refuse `receiver_disk_full` unless `root`'s filesystem has `needed` bytes

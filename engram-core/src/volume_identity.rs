@@ -1,6 +1,29 @@
-//! A Windows volume GUID, not a serial number, proves rename compatibility.
+//! Volume checks for disk budgeting and restore validation.
 use std::{io, path::Path};
 
+/// Whether to charge two allocations to the same filesystem. An unknown
+/// Windows volume counts as shared for budgeting, not as proof that a rename
+/// is safe.
+#[cfg(any(unix, windows))]
+pub fn same_volume(a: &Path, b: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::{fs, os::unix::fs::MetadataExt};
+
+        Ok(fs::metadata(a)?.dev() == fs::metadata(b)?.dev())
+    }
+    #[cfg(windows)]
+    {
+        use crate::restore_windows::volume_name;
+
+        Ok(match (volume_name(a)?, volume_name(b)?) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        })
+    }
+}
+
+#[cfg(any(windows, test))]
 pub(crate) fn ensure_same_filesystem_using(
     prepared: &Path,
     live: &Path,
