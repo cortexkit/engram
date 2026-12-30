@@ -139,6 +139,15 @@ fn assert_import(store: &EngramStore, db: &Connection) {
 
 #[tokio::test]
 async fn frozen_upload_round_trips_after_restart_and_re_exports() {
+    frozen_round_trip(true).await;
+}
+
+#[tokio::test]
+async fn staged_frozen_upload_round_trips_after_restart_and_re_exports() {
+    frozen_round_trip(false).await;
+}
+
+async fn frozen_round_trip(in_place: bool) {
     let (federation, stream) = ready().await;
     let sender = access(&federation, AUTHOR).await;
     let destination = access(&federation, RECEIVER).await;
@@ -193,14 +202,25 @@ async fn frozen_upload_round_trips_after_restart_and_re_exports() {
     let (receiver_dir, receiver_descriptor, receiver) = setup();
     let received = receiver.store.as_ref().unwrap();
     assert_eq!(received.session_wal_held_range(SESSION).unwrap(), None);
-    take_over(
-        &receiver,
-        &receiver_dir.0,
-        &destination,
-        &offer(ID, &status),
-    )
-    .await;
-    assert_import(received, &db(&receiver_descriptor));
+    let request = offer(ID, &status);
+    let receiver_db = db(&receiver_descriptor);
+    if in_place {
+        assert_eq!(
+            command(&receiver, RECEIVER, "cut.takeover", &request)["takeover"],
+            "in_progress"
+        );
+        crate::hub_cut_jobs::receiver_test_fixtures::seed_in_place_job(&receiver_db, ID);
+    }
+    take_over(&receiver, &receiver_dir.0, &destination, &request).await;
+    if in_place {
+        assert_import(received, &receiver_db);
+    } else {
+        assert!(received
+            .session_wal_page(SESSION, 1, 10)
+            .unwrap()
+            .is_empty());
+        assert!(received.session_stream_offsets(SESSION).unwrap().is_empty());
+    }
     for (stream, seqs, skip) in STREAMS {
         let all = payloads(seqs);
         let floor = skip * SIZE;
@@ -210,6 +230,26 @@ async fn frozen_upload_round_trips_after_restart_and_re_exports() {
         assert_eq!(page["bytes"], crate::hex_bytes(&all[floor..]));
     }
     command(&receiver, RECEIVER, "cut.accept", &lookup);
+    if !in_place {
+        let mut frames = Vec::new();
+        for (stream, seqs, skip) in STREAMS {
+            let size = seqs.len() * SIZE;
+            assert_eq!(
+                received.session_stream_offsets(SESSION).unwrap()[stream],
+                size as u64
+            );
+            let floor = received.session_stream_read_floor(SESSION, stream).unwrap();
+            assert_eq!(floor.map_or(0, |(floor, _)| floor), (skip * SIZE) as u64);
+            for (i, &seq) in seqs.iter().enumerate().skip(skip) {
+                frames.push((
+                    u64::from(seq),
+                    encode_record_frame(stream, (i * SIZE) as u64, &[seq; SIZE]).unwrap(),
+                ));
+            }
+        }
+        frames.sort_unstable_by_key(|(seq, _)| *seq);
+        assert_eq!(received.session_wal_page(SESSION, 1, 10).unwrap(), frames);
+    }
     assert_eq!(
         command(&source, AUTHOR, "cut.handoff", &lookup)["state"],
         "released"
