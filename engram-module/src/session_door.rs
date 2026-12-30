@@ -1481,6 +1481,8 @@ thread_local! {
     /// append, to model a caller paused between the two.
     pub(crate) static ADMIT_BEFORE_APPEND: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
+    pub(crate) static ADMIT_AFTER_ISOLATED_CHOICE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) struct AdmittedRecord {
@@ -1502,12 +1504,6 @@ pub(crate) fn append_admitted_record<T>(
     bytes: &[u8],
     on_append: impl FnOnce(AdmittedRecord) -> Result<T>,
 ) -> Result<Option<T>> {
-    let fence = state.session_handoff_fence_for(session_ref);
-    let _fence = fence.lock().unwrap_or_else(|error| {
-        crate::log_recovered_lock("session_handoff");
-        fence.clear_poison();
-        error.into_inner()
-    });
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
     let mut on_append = Some(on_append);
     for _ in 0..2 {
@@ -1567,6 +1563,19 @@ fn append_admitted_record_at<T>(
     else {
         return Ok(None);
     };
+    #[cfg(test)]
+    if matches!(authority, WriteAuthority::Isolated) {
+        ADMIT_AFTER_ISOLATED_CHOICE.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+    }
+    // The authority check is advisory until this fence is held. A comparison
+    // can install a cloud grant meanwhile; the append transaction then refuses
+    // the old isolated authority and the door uses the new grant.
+    let fence = state.session_handoff_fence_for(session_ref);
+    let _fence = fence.lock().unwrap_or_else(|error| {
+        crate::log_recovered_lock("session_handoff");
+        fence.clear_poison();
+        error.into_inner()
+    });
     let enrollment_fence = state
         .keystore
         .as_ref()

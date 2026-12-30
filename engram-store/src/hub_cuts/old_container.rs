@@ -1,5 +1,37 @@
 use super::*;
 
+mod comparison;
+pub use comparison::{ComparedContainerBinding, ContainerComparison, ContainerComparisonRecord};
+
+pub(crate) fn reset_after_unenroll(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    if session_history::generations_ready(conn)? {
+        conn.execute(
+            "UPDATE session_container_records SET state='not_compared' WHERE state='set_aside'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn reset_gone(
+    conn: &rusqlite::Connection,
+    account: [u8; 16],
+    session: Option<[u8; 16]>,
+) -> rusqlite::Result<()> {
+    if session_history::generations_ready(conn)? {
+        conn.execute(
+            "UPDATE session_container_records SET state='not_compared',
+               saved_head=CASE WHEN saved_head_account IS NOT ?1 THEN saved_head END,
+               saved_head_account=CASE WHEN saved_head_account IS NOT ?1 THEN saved_head_account END,
+               deletion_note_number=CASE WHEN deletion_note_account IS NOT ?1 THEN deletion_note_number END,
+               deletion_note_account=CASE WHEN deletion_note_account IS NOT ?1 THEN deletion_note_account END
+             WHERE (?2 IS NULL OR session_ref=?2)",
+            params![account, session],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn exists(conn: &rusqlite::Connection, session: [u8; 16]) -> rusqlite::Result<bool> {
     if !session_history::generations_ready(conn)? {
         return Ok(false);

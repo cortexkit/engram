@@ -1,6 +1,7 @@
 use super::*;
 
 mod cloud_clear;
+mod comparison;
 mod held;
 mod held_guards;
 mod rollback;

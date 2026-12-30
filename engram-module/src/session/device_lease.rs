@@ -677,7 +677,7 @@ impl DeviceLease {
         let reply =
             serde_json::from_value(reply).map_err(|_| invalid("invalid device lease reply"))?;
         self.observe(reply, started)?;
-        self.release_target = Some(target.clone());
+        self.release_target = Some(target.clone().without_comparison_check());
         Ok(())
     }
 
@@ -908,6 +908,92 @@ impl DeviceLease {
             | SessionReply::ContainerTaken { bind_gen, .. } => bind_gen,
             _ => return Err(invalid("unexpected bind reply")),
         };
+        self.remember_binding(session, acquire_id, generation, started)
+    }
+
+    /// Bind exactly the observed container; never substitute a newer head after
+    /// a refusal. A take names its sequence and bind generation on the wire and
+    /// must return the entire head we compared before we use the binding.
+    pub(crate) fn bind_compared(
+        &mut self,
+        target: &CloudTarget,
+        account: [u8; 16],
+        session: [u8; 16],
+        container: Option<&Container>,
+    ) -> Result<u64, CloudError> {
+        self.acquire(target, account)?;
+        let expected = container.map(|c| c.head.clone()).unwrap_or_else(empty_head);
+        let generation = container.map_or(0, |c| c.bind_gen);
+        let own_replay = container.is_some_and(|c| self.holds_unreleased(c));
+        let request = if container.is_some_and(|c| Some(c.holder_device.0) != self.device()) {
+            let (_, current) = read(target, account, session)?;
+            if !current.is_some_and(|current| {
+                current.head == expected
+                    && current.bind_gen == generation
+                    && container
+                        .is_some_and(|compared| current.holder_device == compared.holder_device)
+            }) {
+                return Err(invalid("compared container changed before take"));
+            }
+            SessionRequest::ContainerTake {
+                session_ref: Hex(session),
+                term: self.term,
+                instance_id: Hex(instance_id()),
+                expected_seq: expected.seq,
+                expected_bind_gen: generation,
+                force: false,
+            }
+        } else {
+            SessionRequest::ContainerBind {
+                session_ref: Hex(session),
+                term: self.term,
+                instance_id: Hex(instance_id()),
+                expected_head: expected.clone(),
+                expected_bind_gen: if own_replay {
+                    generation
+                        .checked_sub(1)
+                        .ok_or_else(|| invalid("invalid bind generation"))?
+                } else {
+                    generation
+                },
+            }
+        };
+        let started = GrantTime::now();
+        let (head, observed) = match send(target, account, request)? {
+            SessionReply::ContainerBound { head, bind_gen }
+            | SessionReply::ContainerTaken { head, bind_gen } => (head, bind_gen),
+            _ => return Err(invalid("unexpected compared bind reply")),
+        };
+        #[cfg(test)]
+        let head = EDIT_COMPARED_REPLY_HEAD.with(|hook| {
+            let mut head = head;
+            if let Some(edit) = hook.borrow_mut().take() {
+                edit(&mut head);
+            }
+            head
+        });
+        let bound_generation = if own_replay {
+            Some(generation)
+        } else {
+            generation.checked_add(1)
+        };
+        // Removal and recreation could reuse a sequence and generation between
+        // the read and take. Taking does not change the head or records; never
+        // activate a binding on the strength of the reused numbers alone.
+        if head != expected || Some(observed) != bound_generation {
+            return Err(invalid("compared container changed before bind"));
+        }
+        self.remember_binding(session, [0; 16], observed, started)
+            .map(|(term, _)| term)
+    }
+
+    fn remember_binding(
+        &mut self,
+        session: [u8; 16],
+        acquire_id: [u8; 16],
+        generation: u64,
+        started: GrantTime,
+    ) -> Result<(u64, u64), CloudError> {
         self.bindings.insert(
             session,
             Binding {
@@ -1092,6 +1178,7 @@ pub(crate) fn status(
 #[cfg(test)]
 thread_local! {
     pub(crate) static SESSION_STATUS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static EDIT_COMPARED_REPLY_HEAD: std::cell::RefCell<Option<fn(&mut Head)>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
