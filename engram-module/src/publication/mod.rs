@@ -98,51 +98,6 @@ pub(crate) fn commit_generation_after_staging_barrier(
     Ok((sequence, journal_bytes))
 }
 
-/// Log the account's cloud quota (usedBytes / quotaBytes) to stderr.
-/// Diagnostic for publishes refused at the account's storage safety ceiling
-/// (`storage_ceiling_exceeded`): surfaces the real
-/// numbers in the supervisor log instead of guessing whether the account
-/// is genuinely full or the reserve is inflated by duplicate objects from
-/// an empty-map capture.
-///
-/// Mints a worker token before reading. `/state` is bearer-gated, and under
-/// the collapsed device-auth profile the account JWT on disk is expired by
-/// design, so a target built without a token falls back to that dead JWT and
-/// the read fails 401 on every scheduler tick. Publishing is unaffected,
-/// because it mints first, so a 401 here once read as a credential outage
-/// while publishing was actually blocked by something else. A diagnostic that
-/// cannot read is worse than none: it reports a failure of itself in the
-/// vocabulary of the thing it was watching.
-pub(crate) fn log_cloud_quota(state: &EngramState) {
-    let Some(ks) = state.enrollment() else {
-        tracing::debug!(reason = "not_enrolled", "the cloud storage use is not read");
-        return;
-    };
-    let Some(target) = state.cloud_worker_target(&json!({}), &ks, state.keystore.as_ref()) else {
-        tracing::debug!(
-            reason = "cloud_not_ready",
-            "the cloud storage use is not read"
-        );
-        return;
-    };
-    match target.get_state(&ks.account_id) {
-        Ok(st) => match (
-            st.get("used_bytes").and_then(serde_json::Value::as_u64),
-            st.get("quota_bytes").and_then(serde_json::Value::as_u64),
-        ) {
-            (Some(used), Some(quota)) => {
-                tracing::info!(
-                    used_bytes = used,
-                    quota_bytes = quota,
-                    "read the cloud storage use"
-                )
-            }
-            _ => tracing::warn!("the cloud did not report its storage use"),
-        },
-        Err(e) => tracing::warn!(error = ?e, "could not read the cloud storage use"),
-    }
-}
-
 /// Publish at most one healthy staged generation, preferring the freshest full
 /// snapshot while continuing past plans that delete themselves as unpublishable.
 /// Keeping the walk here makes the queue progress rule directly testable without
@@ -212,18 +167,6 @@ pub(crate) async fn drain_staged_backlog(
                     // This could be a transient local read failure. Leave the
                     // row and its files alone and try the other backups.
                     continue;
-                }
-                // CloudTarget uses reqwest's blocking client. Keep its quota
-                // diagnostic on the blocking pool too; dropping that client's
-                // private runtime on this async task panics and kills the drain.
-                let quota_state = Arc::clone(&state);
-                if let Err(join) =
-                    tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await
-                {
-                    tracing::warn!(
-                        error = %join,
-                        "reading the cloud storage use stopped unexpectedly"
-                    );
                 }
                 if code != "stale_dedup_plan" && code != engram_store::RESERVATION_ENDED_CODE {
                     break;
@@ -1399,6 +1342,7 @@ impl EngramState {
             if capacity::could_be_a_size_refusal(error) {
                 self.check_publication_capacity(&target, closure_objects)?;
             }
+            // Use this target's sign-in for both the diagnostic and the health notice.
             match target.get_state(&ks.account_id) {
                 Ok(st) => match (
                     st.get("used_bytes").and_then(serde_json::Value::as_u64),

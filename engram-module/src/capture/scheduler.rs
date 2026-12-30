@@ -679,13 +679,6 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     })
     .await;
     match outcome {
-        Ok(Ok(_)) => {}
-        // A manual run is in flight; the next tick retries.
-        Ok(Err((code, _)))
-            if code == "busy"
-                || code == backup_app::pause::PAUSED
-                || code == "capture_halted"
-                || code == "restore_in_progress" => {}
         Ok(Err((code, _)))
             if matches!(
                 code.as_str(),
@@ -694,23 +687,9 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
         {
             crate::restore_runtime::confirmed::log_activity_outage(&state);
         }
-        // Asked every few minutes until there is room, so no cloud request.
-        Ok(Err((code, _))) if code == engram_store::NOT_ENOUGH_DISK_SPACE_CODE => {}
-        // The refusal came with the account's state.
-        Ok(Err((code, _))) if code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => {}
-        // `backup_run` has logged the failure itself.
-        Ok(Err(_)) => {
-            // CloudTarget owns a blocking reqwest runtime. Construct and
-            // drop it on the blocking pool; dropping it on this async task
-            // panics and would kill the scheduler after a capture failure.
-            let quota_state = Arc::clone(&state);
-            if let Err(join) =
-                tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await
-            {
-                tracing::warn!(error = %join, "reading the cloud storage use stopped unexpectedly");
-            }
-        }
         Err(join) => tracing::error!(error = %join, "the scheduled backup stopped unexpectedly"),
+        // The backup itself handles capture failures and any cloud refusal.
+        Ok(_) => {}
     }
 }
 

@@ -630,6 +630,45 @@ fn an_upload_that_ran_out_of_time_never_counts_as_a_stale_dedup_map() {
 }
 
 #[test]
+fn failed_waiting_upload_reads_quota_once_without_signing_in_again() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xd6) else { return };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    f.state.settings.test_cloud_url(&proxy.url());
+    proxy.set_refusal(Some(Box::new(|request| {
+        request
+            .json_body
+            .as_ref()
+            .and_then(|b| b["request"]["op"].as_str())
+            == Some("v3.commit_begin")
+    })));
+    let params = f.with(json!({"workerUrl": proxy.url()}));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert!(!runtime.block_on(drain_staged_backlog(Arc::clone(&f.state), params)));
+
+    let failure = f.store().last_publish_failure().unwrap().unwrap();
+    assert_eq!(failure.generation_seq, 2);
+    assert!(failure.used_bytes.is_some() && failure.quota_bytes.is_some());
+    let requests = proxy.take_requests();
+    let refused = requests
+        .iter()
+        .rposition(|request| request.refused)
+        .unwrap();
+    let after_refusal = &requests[refused + 1..];
+    let count = |method, suffix| {
+        after_refusal
+            .iter()
+            .filter(|r| r.method == method && r.path.split('?').next().unwrap().ends_with(suffix))
+            .count()
+    };
+    assert_eq!(
+        (count("GET", "/state"), count("POST", "/auth")),
+        (1, 0),
+        "{after_refusal:?}"
+    );
+}
+
+#[test]
 fn repeated_upload_lapses_report_progress_until_an_upload_finishes() {
     let _guards = serial();
     let Some(f) = Fixture::new(0xd0) else { return };
