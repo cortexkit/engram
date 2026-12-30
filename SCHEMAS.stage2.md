@@ -800,7 +800,9 @@ example because of a missing extension or collation, so nothing is known about
 the database; otherwise the member is absent. `damaged` is absent when there is
 nothing to name. A finished `restore.start` job has `damaged` in its `result`
 and beside it. A job that finished after a restart has no `result` but still has
-`damaged`. A wrong digest, length or signature fails the restore as before.
+`damaged`. A failed job also names damaged databases in the entries already
+committed before it stopped, including after a daemon restart. A wrong digest,
+length or signature fails the restore as before.
 
 With `privateTarget:true` such a database is refused instead, with
 `restored_database_damaged` and the same list in `detail.damaged`, and nothing
