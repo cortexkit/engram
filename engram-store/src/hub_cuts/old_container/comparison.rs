@@ -62,7 +62,7 @@ pub struct ComparedContainerBinding {
     pub roots: Vec<[u8; 16]>,
 }
 
-fn enrollment(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+pub(super) fn enrollment(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
     conn.query_row(
         "SELECT enrollment_generation FROM generation_seq_watermark WHERE id=1",
         [],
@@ -304,21 +304,7 @@ impl EngramStore {
         self.inner
             .with_conn_snapshot(|conn| {
                 let history = resolve_history(conn, HistoryScope::Live(attempt.session))?;
-                conn.query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 FROM {offsets} o LEFT JOIN {floors} f
-                 ON f.session_ref=o.session_ref AND f.stream=o.stream
-                 WHERE o.session_ref=?1 AND o.end_offset>COALESCE(f.floor,0))
-                 OR EXISTS(SELECT 1 FROM {wal} w WHERE w.session_ref=?1 AND NOT EXISTS (
-                     SELECT 1 FROM {idx} i WHERE i.session_ref=?1 AND i.seq=w.seq))",
-                        offsets = history.offsets,
-                        floors = history.floors,
-                        wal = history.records,
-                        idx = history.index,
-                    ),
-                    [attempt.session],
-                    |r| r.get(0),
-                )
+                deletion::has_live_records(conn, &history, attempt.session)
             })
             .map_err(Into::into)
     }
@@ -386,6 +372,10 @@ impl EngramStore {
     ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(attempt.session), |conn| {
             let through = binding.map_or(0, |binding| binding.last_seq);
+            // A deletion note blocks activation even if the discard moved no
+            // floor. Once an append cancels the note, the old proof is still
+            // valid if the floors and the records through the compared head
+            // are unchanged; the cloud grant must still match that exact head.
             if attempt.set_aside || !matches(conn, attempt, Some(through))? { return Ok(false); }
             sealed_cloud::save_fold_floor(conn, attempt.session)?;
             forget_cloud_records_of(conn, attempt.session)?;

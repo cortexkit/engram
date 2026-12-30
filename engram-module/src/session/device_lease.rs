@@ -677,7 +677,7 @@ impl DeviceLease {
         let reply =
             serde_json::from_value(reply).map_err(|_| invalid("invalid device lease reply"))?;
         self.observe(reply, started)?;
-        self.release_target = Some(target.clone().without_comparison_check());
+        self.release_target = Some(target.clone().without_container_work_check());
         Ok(())
     }
 

@@ -6,6 +6,9 @@ use engram_core::session_index::RunningSha256;
 use engram_store::hub_cuts::old_container::{ComparedContainerBinding, ContainerComparison};
 use engram_store::{EngramStore, LeasePubOk, LeaseRow, LeaseState, SessionConfirmedState};
 
+mod deletion;
+pub(super) use deletion::DeletionPasses;
+
 const CHECK_ASIDE_MS: u64 = 6 * 60 * 60 * 1_000;
 const RETRY_MS: u64 = 30_000;
 const MAX_RETRY_MS: u64 = 60 * 60 * 1_000;
@@ -435,9 +438,7 @@ impl EngramState {
                     })
             }
         };
-        let target = target
-            .clone()
-            .for_container_comparison(still_current.clone());
+        let target = target.clone().for_container_work(still_current.clone());
         let res = (|| -> Result<Option<Retry>, ()> {
             use session::device_lease;
             let (now_do_ms, container) =
@@ -506,6 +507,8 @@ impl EngramState {
             if holder.is_some() {
                 return Ok(holder);
             }
+            #[cfg(test)]
+            AFTER_COMPARED_CONTAINER_WALK.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
             retry = Some(Retry::BindFailed);
             let through = agreed.as_ref().map_or(0, |agreed| agreed.binding.last_seq);
             *proof.lock().map_err(|_| ())? = (attempt.clone(), Some(through));
@@ -586,6 +589,7 @@ impl EngramState {
 #[cfg(test)]
 thread_local! {
     pub(super) static AFTER_COMPARED_CONTAINER_GRANT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static AFTER_COMPARED_CONTAINER_WALK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]

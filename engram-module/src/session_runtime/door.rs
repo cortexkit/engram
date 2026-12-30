@@ -447,9 +447,12 @@ impl EngramState {
         let rows = store.lease_states().map_err(store_error)?;
         let mut sessions = Vec::new();
         let isolated = store
-            .session_old_container_statuses()
+            .session_old_container_statuses_for_display()
             .map_err(store_error)?;
         for (&session, &older_copy) in &isolated {
+            let Some(older_copy) = older_copy else {
+                continue;
+            };
             if requested.is_none_or(|value| value == session) {
                 sessions.push(json!({
                     "sessionRef": hex16(&session),
