@@ -3,7 +3,7 @@ use crate::restore_runtime::preview::tests::JoinFixture;
 use engram_core::control::{self, RecordBody};
 use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(super) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -11,7 +11,7 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-fn planned(fixture: &JoinFixture) -> Value {
+pub(super) fn planned(fixture: &JoinFixture) -> Value {
     let mut plan = plan();
     plan["backup"] = fixture.picked.clone();
     plan["backup"]["account_id"] = json!(engram_core::ulid::encode(fixture.account));
@@ -21,13 +21,16 @@ fn planned(fixture: &JoinFixture) -> Value {
     plan
 }
 
-fn fresh(fixture: &JoinFixture, url: &str) -> (crate::ProvisionalDirectory, EngramState) {
+pub(super) fn fresh(
+    fixture: &JoinFixture,
+    url: &str,
+) -> (crate::ProvisionalDirectory, EngramState) {
     let (path, mut state) = crate::test_support::ceremony_test_state();
     fixture.configure(&mut state, RUN, url);
     (crate::ProvisionalDirectory::new(path), state)
 }
 
-fn records(fixture: &JoinFixture) -> Vec<control::ControlRecord> {
+pub(super) fn records(fixture: &JoinFixture) -> Vec<control::ControlRecord> {
     let target = fixture.target();
     crate::decode_verified_chain(
         &target
@@ -37,7 +40,7 @@ fn records(fixture: &JoinFixture) -> Vec<control::ControlRecord> {
     .unwrap()
 }
 
-fn no_join(fixture: &JoinFixture, state: &EngramState, length: usize) {
+pub(super) fn no_join(fixture: &JoinFixture, state: &EngramState, length: usize) {
     assert_eq!(
         tokio::task::block_in_place(|| records(fixture).len()),
         length
@@ -64,7 +67,7 @@ fn counts(chain: &[control::ControlRecord]) -> (usize, usize) {
     (resets, rekeys)
 }
 
-fn ready() -> Value {
+pub(super) fn ready() -> Value {
     json!({"restore_run":RUN})
 }
 

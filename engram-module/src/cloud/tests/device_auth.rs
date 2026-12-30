@@ -6,6 +6,8 @@ use ed25519_dalek::SigningKey;
 use engram_core::signed_req::{req_from_bytes, verify_req_signature, Operation, SignedReq};
 use serde_json::json;
 
+mod redirects;
+
 const WORKER_READER_ID: [u8; 32] = *b"controlReader\x02\x00\x00\x00\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 const LEGACY_WORKER_REFUSAL: &str = "device_auth_operation_mismatch";
 
