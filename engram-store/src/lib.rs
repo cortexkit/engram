@@ -12749,6 +12749,11 @@ mod tests {
                 conn.execute("UPDATE session_discard_requests SET target=19", [])?;
                 // A clear ends an unfinished removal; a finished one is kept.
                 conn.execute("UPDATE session_container_removals SET pending=0", [])?;
+                // Every clear puts the older cloud copy back to be compared.
+                conn.execute(
+                    "UPDATE session_container_records SET state='not_compared'",
+                    [],
+                )?;
                 // Generic placeholder blobs are not encoded module journals.
                 conn.execute("UPDATE writer_fold_state SET fold_recovery_journal=X''", [])?;
                 // The generic fixture gives every hub child the same cut id.
