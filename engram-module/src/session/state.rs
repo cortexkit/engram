@@ -634,21 +634,26 @@ fn empty_state() -> SessionCommit {
     }
 }
 
-fn tails_match(raw: &[u8], tails: &[ObjRef]) -> bool {
-    let mut remaining = raw;
-    for reference in tails {
-        let Ok(len) = usize::try_from(reference.raw_len) else {
-            return false;
+/// How many of the newest tails `raw` ends with, and where the first of them
+/// starts in it. `raw` holds whole records up to the last tail's end, maybe
+/// without the oldest ones.
+fn local_tails(raw: &[u8], tails: &[ObjRef]) -> (usize, usize) {
+    let mut end = raw.len();
+    let mut count = 0;
+    for reference in tails.iter().rev() {
+        let Some(start) = usize::try_from(reference.raw_len)
+            .ok()
+            .and_then(|len| end.checked_sub(len))
+        else {
+            break;
         };
-        let Some(bytes) = remaining.get(..len) else {
-            return false;
-        };
-        if *blake3::hash(bytes).as_bytes() != reference.digest {
-            return false;
+        if *blake3::hash(&raw[start..end]).as_bytes() != reference.digest {
+            break;
         }
-        remaining = &remaining[len..];
+        end = start;
+        count += 1;
     }
-    remaining.is_empty()
+    (count, end)
 }
 
 /// Close the old leaf as it stands if the new children do not fit. Closing a
@@ -881,7 +886,7 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
         });
     }
     if state.folded_seq < body.last_seq {
-        let local = match source {
+        match source {
             FoldInput::LocalBacklog(increment) => {
                 if !body.tails.is_empty()
                     || increment.first_seq != state.folded_seq + 1
@@ -889,19 +894,30 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
                 {
                     return Err("session_fold_sequence_invalid".into());
                 }
-                Some(increment.bytes)
+                if input.is_empty() {
+                    input = increment.bytes;
+                } else {
+                    input.extend(increment.bytes);
+                }
             }
-            FoldInput::UploadedTails => store
-                .read_session_wal(body.session_ref, state.folded_seq + 1, body.last_seq)
-                .ok()
-                .filter(|raw| tails_match(raw, &body.tails)),
-            FoldInput::FirstCopy { .. } => Some(Vec::new()),
-        };
-        match local {
-            Some(raw) if input.is_empty() => input = raw,
-            Some(raw) => input.extend(raw),
-            None => {
-                for reference in &body.tails {
+            FoldInput::FirstCopy { .. } => {}
+            FoldInput::UploadedTails => {
+                // Another computer's tails may be only in the cloud, for example
+                // before the start of a history that arrived shortened. This
+                // pass's own tails may be only here: a tail that the fold
+                // replaces at once is never uploaded. So decide for each tail.
+                let first_local = store
+                    .session_wal_held_range(body.session_ref)
+                    .ok()
+                    .flatten()
+                    .map_or(state.folded_seq + 1, |(first, _)| {
+                        first.max(state.folded_seq + 1)
+                    });
+                let raw = store
+                    .read_session_wal(body.session_ref, first_local, body.last_seq)
+                    .unwrap_or_default();
+                let (local, start) = local_tails(&raw, &body.tails);
+                for reference in &body.tails[..body.tails.len() - local] {
                     input.extend(read_reference(
                         target,
                         ks,
@@ -909,6 +925,11 @@ pub fn plan_incremental_fold_with_plane<W: WalSource, U: TailUploader>(
                         ObjectType::Slab,
                         ObjectReadCaller::Writer,
                     )?);
+                }
+                if input.is_empty() && start == 0 {
+                    input = raw;
+                } else {
+                    input.extend_from_slice(&raw[start..]);
                 }
             }
         }

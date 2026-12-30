@@ -1,5 +1,8 @@
 use super::{source_read_tests::raw_db, tests::TestStore, *};
-use engram_core::session_index::encode_record_frame;
+use engram_core::{
+    hub_cut::{CutIdentity, ManifestItem, Midstate},
+    session_index::encode_record_frame,
+};
 
 const ID: [u8; 16] = [8; 16];
 const SESSION: [u8; 16] = [4; 16];
@@ -20,6 +23,22 @@ fn hash(bytes: &[u8]) -> RunningSha256 {
 }
 
 fn frozen_source_fixture(name: &str, floor: u64) -> (TestStore, EngramStore, [CutItem; 2]) {
+    let (dir, store, items) = unsealed_source_fixture(name);
+    let CutOutcome::Row(mut row) = store
+        .seal_hub_session_cut(ID, &items, [1; 16], [2; 16])
+        .unwrap()
+        .outcome
+    else {
+        panic!("the complete synthetic session must seal");
+    };
+    assert_eq!(row.hub_manifest_floor(&items[0]).unwrap(), 0);
+    // Seed a shortened cut in the existing sealed row without a writer for it.
+    row.hub_floors.insert(hub_floor_key(&items[0]), floor);
+    cut_save(&raw_db(&dir), &row).unwrap();
+    (dir, store, items)
+}
+
+fn unsealed_source_fixture(name: &str) -> (TestStore, EngramStore, [CutItem; 2]) {
     let dir = TestStore::new(name);
     let store = EngramStore::open(&dir.descriptor()).unwrap();
     let main_seqs = [1, 4, 6, 8, 9];
@@ -50,18 +69,58 @@ fn frozen_source_fixture(name: &str, floor: u64) -> (TestStore, EngramStore, [Cu
             end_offset: offsets[stream],
             digest: hash(&payloads(seqs)).finish(),
         });
-    let CutOutcome::Row(mut row) = store
-        .seal_hub_session_cut(ID, &items, [1; 16], [2; 16])
-        .unwrap()
-        .outcome
-    else {
-        panic!("the complete synthetic session must seal");
-    };
-    assert_eq!(row.hub_manifest_floor(&items[0]).unwrap(), 0);
-    // Seed a shortened cut in the existing sealed row without a writer for it.
-    row.hub_floors.insert(hub_floor_key(&items[0]), floor);
-    cut_save(&raw_db(&dir), &row).unwrap();
     (dir, store, items)
+}
+
+/// The size check runs before the seal's transaction. If the range that would be
+/// frozen isn't the one that was sized, nothing may be sealed.
+#[test]
+fn a_seal_freezes_only_the_ranges_that_were_sized() {
+    let (_dir, store, items) = unsealed_source_fixture("sized-ranges");
+    let ranges = store.hub_move_source_ranges(&items).unwrap().unwrap();
+    let sized: Vec<_> = ranges
+        .into_iter()
+        .enumerate()
+        .map(|(index, (item, range))| ManifestItem {
+            digest: item.digest,
+            end_offset: item.end_offset,
+            floor: range.floor,
+            index,
+            midstate: Midstate {
+                chaining: range.chaining,
+                tail: range.tail,
+            },
+            plain_length: item.end_offset - range.floor,
+            records: range.records,
+            seq_head: range.seq_head,
+            session_ref: item.session_ref,
+            stream: item.stream,
+        })
+        .collect();
+    let seal = |sized: &[ManifestItem]| {
+        store
+            .seal_hub_transfer(
+                CutIdentity {
+                    author_box: [1; 16],
+                    cut_id: ID,
+                    receiver_box: [2; 16],
+                },
+                &items,
+                &TransferStarts::new(),
+                sized,
+                TransferCoverage::BackupOff,
+            )
+            .unwrap()
+    };
+    let mut other_records = sized.clone();
+    other_records[0].records.pop();
+    let mut other_floor = sized.clone();
+    other_floor[1].floor = SIZE;
+    for changed in [&other_records[..], &other_floor[..], &sized[..1]] {
+        assert!(seal(changed).is_err_and(|retry| retry.0.is_empty()));
+        assert!(store.session_cut(ID).unwrap().is_none());
+    }
+    assert!(matches!(seal(&sized).unwrap().outcome, CutOutcome::Row(_)));
 }
 
 fn set_live_floor(db: &rusqlite::Connection, floor: u64, prefix: &[u8]) {

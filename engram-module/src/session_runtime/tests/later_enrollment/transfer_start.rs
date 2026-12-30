@@ -140,9 +140,8 @@ fn seal_and_accept(
 
 #[test]
 fn transfer_start_backup_with_cloud_coverage() {
-    // This exercises an explicit writer pass, not successful scheduling. For
-    // the covered cut, three scheduler passes left the lease Active but
-    // reported an upload error with cloudOffset 0 and durableOffset 14.
+    // The cloud's tail lies before the start of the shortened history, and the
+    // receiver's own first tail is only in its store: the fold needs both.
     backup_with_cloud_copy(true);
 }
 
@@ -200,40 +199,21 @@ fn backup_with_cloud_copy(enough: bool) {
         start,
         enough,
     );
-    let store = receiver.store.as_ref().unwrap();
     receiver_target.ensure_worker_token(&receiver_keys).unwrap();
     let mut scheduler = SessionWriterScheduler::default();
-    for pass in 1..=3 {
+    // Binding, verifying the cloud head and uploading take up to three ticks.
+    for _ in 1..=3 {
         receiver.session_writer_scheduler_tick(&receiver_target, &mut scheduler);
-        let offsets = offset(&receiver, id, A);
-        let state = store.get_lease_state(id).unwrap().map(|row| row.state);
-        let health = receiver.session_progress_health.lock().unwrap();
-        eprintln!("pass {pass}: lease={state:?}, offsets={offsets}, previous_lease_wait={}, held_elsewhere={}, upload_error={}",
-            health.previous_lease_waits.contains(&id), health.held_elsewhere.contains(&id), health.upload_errors.contains_key(&id));
-        drop(health);
-        if offsets["cloudOffset"] == item.end_offset {
+        if offset(&receiver, id, A)["cloudOffset"] == item.end_offset {
             break;
         }
     }
-    if offset(&receiver, id, A)["cloudOffset"] != item.end_offset {
-        let admission =
-            session_door::require_writable_lease(&receiver, id, Some(receiver_target.clone()));
-        let state = store.get_lease_state(id).unwrap().map(|row| row.state);
-        if state == Some(LeaseState::TakeoverVerify) {
-            receiver
-                .complete_takeover_verify(&receiver_target, &receiver_keys, id)
-                .expect("receiver must verify the cloud head before uploading");
-        } else {
-            assert_eq!(
-                state,
-                Some(LeaseState::Active),
-                "receiver did not bind and verify after accept: {admission:?}"
-            );
-        }
-        receiver
-            .drive_session_writer(&receiver_target, &receiver_keys, id, false)
-            .expect("verified receiver must upload its retained history");
-    }
+    assert!(!receiver
+        .session_progress_health
+        .lock()
+        .unwrap()
+        .upload_errors
+        .contains_key(&id));
     assert_eq!(offset(&receiver, id, A)["cloudOffset"], item.end_offset);
     admit(&receiver, id, A, item.end_offset, b"!").unwrap();
     receiver
