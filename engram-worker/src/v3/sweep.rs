@@ -2422,6 +2422,9 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             Fixture::TraceClear => super::store::clear_writes(),
             Fixture::Trace => return Ok(super::store::take_writes()),
             Fixture::Usage => {
+                // Include deferred requests so cost tests can attribute usage
+                // to the operation, regardless of which request flushes it.
+                let deferred = account.fixture_deferred_usage().await;
                 #[derive(Deserialize)]
                 struct Row {
                     do_requests: i64,
@@ -2432,8 +2435,8 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                 let row = query::<_, Row>(rows, "SELECT COALESCE(SUM(do_requests),0) AS do_requests, COALESCE(SUM(worker_requests),0) AS worker_requests, COALESCE(SUM(r2_class_a_ops),0) AS r2_class_a_ops, COALESCE(SUM(r2_class_b_ops),0) AS r2_class_b_ops FROM v2_usage_open", &[]).ok().unwrap_or_default();
                 let row = row.first();
                 return Ok(serde_json::json!({
-                    "do_requests": row.map(|r| r.do_requests).unwrap_or(0),
-                    "worker_requests": row.map(|r| r.worker_requests).unwrap_or(0),
+                    "do_requests": row.map(|r| r.do_requests).unwrap_or(0) + deferred.do_requests as i64,
+                    "worker_requests": row.map(|r| r.worker_requests).unwrap_or(0) + deferred.worker_requests as i64,
                     "r2_class_a_ops": row.map(|r| r.r2_class_a_ops).unwrap_or(0),
                     "r2_class_b_ops": row.map(|r| r.r2_class_b_ops).unwrap_or(0),
                 }));

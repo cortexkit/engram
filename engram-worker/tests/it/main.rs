@@ -6,6 +6,7 @@ mod do_rows;
 #[path = "../../src/rows_sql.rs"]
 pub mod rows_sql;
 mod sqlite;
+use sqlite as test_sqlite;
 
 mod shared_rows;
 mod usage_metering;

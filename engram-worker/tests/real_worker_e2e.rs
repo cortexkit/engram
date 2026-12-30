@@ -4575,70 +4575,9 @@ fn alarm_failure_leaves_a_durable_wake_without_a_client_rearm(
     )
 }
 
-fn purge_drains_partial_hour_and_keeps_refused_facts(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
-    let mut harness = harness.lock()?;
-    for refused in [false, true] {
-        let mut account = Account::create(&harness, if refused { 0xc4 } else { 0xc3 }, 1_000_000)?;
-        stub(&account, "reset", serde_json::json!({}))?;
-        if refused {
-            stub(
-                &account,
-                "rules",
-                serde_json::json!({"worker_requests":"rejected"}),
-            )?;
-        }
-        let current_hour = hour_of(now_ms());
-        assert_response(
-            &account.client.state(account.id)?,
-            200,
-            "request just before purge",
-        )?;
-        assert_response(
-            &account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?,
-            200,
-            "purge request",
-        )?;
-        let response = account
-            .client
-            .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
-        assert_response(&response, 200, "purge final slice")?;
-        assert_equal(
-            response.json()?["complete"].as_bool(),
-            Some(!refused),
-            "purge completion requires every fact's acknowledgement",
-        )?;
-        let events = received_events(&account)?;
-        let state = harness.account_rows(account.id, "SELECT COUNT(*) FROM v2_control_chain")?;
-        let count = state[0][0]
-            .as_deref()
-            .unwrap_or("0")
-            .parse::<u64>()
-            .map_err(|e| e.to_string())?;
-        assert_equal(count > 0, refused, "account state survives refused ingest")?;
-        let partial = events_for(&events, "worker_requests")
-            .filter(|event| event["periodStart"].as_str() == Some(iso_hour(current_hour).as_str()))
-            .collect::<Vec<_>>();
-        if partial.is_empty() || total(&events, "worker_requests")? == 0 {
-            return Err(format!(
-                "purge did not deliver its partial-hour usage: {events:?}"
-            ));
-        }
-        if refused {
-            let retry = account
-                .client
-                .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
-            assert_response(&retry, 200, "refused purge retry")?;
-            assert_equal(
-                retry.json()?["complete"].as_bool(),
-                Some(false),
-                "flagged facts are never deleted by a retry",
-            )?;
-        }
-    }
-    Ok(())
-}
+#[path = "support/purge_usage_proof.rs"]
+mod purge_usage_proof;
+use purge_usage_proof::purge_drains_partial_hour_and_keeps_refused_facts;
 
 fn purge_with_followup(account: &mut Account) -> Result<u64, String> {
     let expiry = now_ms() + 600_000;

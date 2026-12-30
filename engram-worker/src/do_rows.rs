@@ -24,6 +24,12 @@ pub(crate) fn alarm_sets() -> u64 {
     count
 }
 
+pub(crate) fn sql_writes() -> u64 {
+    let mut count = 0;
+    with_active(|c| count = c.writes.get());
+    count
+}
+
 thread_local! {
     static ACTIVE: RefCell<Option<Rc<Counters>>> = const { RefCell::new(None) };
 }

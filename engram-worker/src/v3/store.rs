@@ -204,7 +204,7 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
             .replace(Some(DecisionSnapshot::default()))
             .is_some();
         let _reset = Reset(&self.decision, was_active);
-        self.rows.counting().atomic(work).map_err(storage_error)?
+        self.rows.with_usage_meta_transaction(work, storage_error)
     }
 
     fn exec(&self, sql: &str, params: &[SqlParam]) -> Result<()> {

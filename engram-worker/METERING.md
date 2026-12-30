@@ -24,11 +24,11 @@ content-shaped dimension exists.
 
 | Resource | Contract class | Source | Exact? |
 | --- | --- | --- | --- |
-| `stored_live_byte_hours` | product level | Physical Live object bytes only, initialized from the keyed `v2_object_totals(state=1)` row and integrated before every object state/length change in that effect's transaction. Idle sealing integrates the unchanged level too. | Exact byte-ms integral; rendered with the decimal rule below. The cost fold for `r2_storage_byte_hours` emits at most `MAX_FOLD_HOURS` (30 days) of completed hours per call, so after a longer idle gap it drops the older idle hours. This resource is billed, so it runs the fold in chunks of at most `MAX_FOLD_HOURS` hours and emits every hour of the gap. |
+| `stored_live_byte_hours` | product level | Physical Live object bytes only, initialized from the keyed quota registers. Level changes and completed hours update the fold; an unchanged level within the hour needs no update. | Exact byte-ms integral with a forward-moving clock; see the backwards-clock rule below. The cost fold for `r2_storage_byte_hours` drops older idle hours after `MAX_FOLD_HOURS` (30 days). This billed resource folds in bounded chunks and emits every completed hour with a nonzero quantity. |
 | `uploaded_bytes` | product counted | The physical Claimed → Live transition at publication materialization or session settlement, after size/digest verification. Wire length, once per object key. | Exactly once; Reuse, abandoned/expired/refused claims, rollbacks and retries never count. |
 | `restore_ops` | product counted | Creation of a new cloud restore pin, inside its effect transaction. | Once per new pin; renewals, set replays and releases do not count. A restore that fails immediately after pinning still counts one operation. |
 | `restored_bytes` | product counted, **metered only, not billable** | Successful object GET bodies whose `x-engram-restore-pin` identifies an active pin of the authenticated account, validated by that account's DO on the edge egress report. | Lossy in the user's favour: failed reports are never retried; delayed reports after expiry/release undercount. |
-| `r2_storage_byte_hours` | derived | The transactional `used_bytes` register, folded over completed UTC hours. The fold runs inside the storage transaction of every effect that writes the register, so the gauge is constant between two fold calls. | Exact at the request clock's millisecond resolution (see "Decimal quantities"). |
+| `r2_storage_byte_hours` | derived | The transactional `used_bytes` register, folded over completed UTC hours and before a change of level. An unchanged observation within the hour needs no update. | Exact at the request clock's millisecond resolution with a forward-moving clock; the same backwards-clock rule applies as for product storage. |
 | `r2_class_a_ops` | counted | Object PUTs that call R2 PUT: collected via Analytics Engine. Wrapper PUTs, generation mirror PUTs, delete-intent PUTs and LIST calls: counted in the account object. | The Analytics Engine portion is estimated if sampled. R2 deletes are free and do not count. |
 | `r2_class_b_ops` | counted | Object and wrapper GETs, hits and misses: unpinned object GETs via Analytics Engine; pinned object GETs and wrapper GETs via the edge's meter post. Object PUT-path HEADs via Analytics Engine. The wrapper PUT's existence HEAD, upload verification HEADs, expired-claim settlement and sweep HEADs, and the delete executor's HEADs: counted in the account object. | Excludes requests refused before reaching R2. The Analytics Engine portion is estimated if sampled. |
 | `worker_requests` | counted | Client requests the edge forwards to the account object (including claims and wrapper PUTs; unauthenticated sync is counted on its first hop), object and wrapper GETs by the same paths as Class B, and every object PUT that reaches R2 via Analytics Engine. | Excludes requests refused at the edge before R2 or forwarding (bad token, oversize body). The Analytics Engine portion is estimated if sampled. |
@@ -47,6 +47,21 @@ to the account service. They update only the deadline on the existing device lea
 do not upsert the hourly usage buffer, insert a drain task, or re-arm its alarm.
 The invocation log still counts their physical SQL work. Acquire, release,
 takeover, refused renewals, and every other session route remain metered.
+
+Client requests that write no SQL records and incur no R2 operation or egress
+can keep their operational request and SQL read counts in the account object's
+memory. A metered write, a maintenance or usage alarm, or the 64th deferred
+request flushes those counts. The terminal purge flush includes any remaining
+counts before sealing, even if they land in an hour later than the unchanged
+storage and product freeze instant. A failed or rolled-back flush leaves the
+old buffer in memory. Each flush counts the actual accumulator row it writes,
+not one row per buffered request. Product quantities never wait in this buffer.
+
+Deferred counts belong to the hour when they are stored, clamped to the first
+open hour; a sealed hour is never reopened. Only those deferred operational
+counts can move to a later hour. Without eviction their totals are unchanged;
+all other quantities keep their original hourly placement. Eviction can lose
+the deferred counts: these meters may count too little, never too much.
 
 `do_storage_byte_hours` and `do_compute_gb_s` are in the contract registry
 and are not emitted either.
@@ -134,6 +149,12 @@ floor (the first hour whose counters have not been sealed yet, for example
 because the clock went backwards after a later hour was sealed), the count is
 added to the open-floor hour instead: earlier hours have already been sealed
 into facts, and their counters cannot accept more.
+
+If the clock steps back after an unchanged storage-level observation, a later
+level change may count from the new, earlier time instead of from that
+observation. It cannot count from before the last stored change or covered
+interval, even after eviction. The attribution can move by at most the clock
+step; the covered time has no gap or overlap.
 
 Product tables are created lazily: `v2_usage_product_origin` (four immutable
 rows with update/delete triggers), `v2_usage_product_ack`, `v2_usage_live` (one

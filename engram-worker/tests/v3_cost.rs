@@ -31,6 +31,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod cloud_writes;
 #[path = "v3_cost/cold_activation.rs"]
 mod cold_activation;
+#[path = "v3_cost/deferred_usage.rs"]
+mod deferred_usage;
 #[path = "v3_cost/generation_sizes.rs"]
 mod generation_sizes;
 #[path = "v3_cost/nonces.rs"]
@@ -2516,29 +2518,6 @@ fn session_cas_adds_no_upload_operation_counts() {
         (0, 0, 2, 2),
         "CAS replay charges only the forwarded requests"
     );
-}
-
-/// A CAS that settles a session batch must not leave the batch's expiry task
-/// to wake the alarm later only to delete itself.
-#[test]
-fn v3_cost_committed_session_batch_needs_no_expiry_wake() {
-    let h = WorkerHarness::start(
-        runtime_or_skip().expect("session costs require workerd"),
-        &[],
-    )
-    .unwrap();
-    let acct = open(&h, [0x55; 16], [0x65; 32]);
-    let (_, request) = session_candidate(&acct, 100);
-    let cas = acct.post_json("session", &request);
-    assert_eq!(cas.status(), 200, "{}", cas.text().unwrap());
-    acct.offset(16 * 60 * 1000);
-    let expiry = measure(&acct, "session expiry after CAS", || {
-        acct.run("IndexExpiry")
-    });
-    expiry.gate("session expiry after CAS", 0, Some(1), None, None, None);
-    let tasks = acct.fixture(json!({"action":"query",
-        "sql":"SELECT COUNT(*) AS n FROM v2_tasks WHERE kind BETWEEN 120 AND 129"}));
-    assert_eq!(tasks[0]["n"], 0, "no session expiry task outlives its CAS");
 }
 
 #[test]

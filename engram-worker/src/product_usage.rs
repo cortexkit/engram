@@ -9,6 +9,10 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "product_usage_tests.rs"]
+mod tests;
+
 pub const RESOURCES: [UsageResource; 4] = [
     UsageResource::StoredLiveByteHours,
     UsageResource::UploadedBytes,
@@ -134,8 +138,9 @@ pub fn v3_changed<B: SqlBackend>(rows: &SqlRows<B>, uploaded_before: u64) -> R<(
     let now = rows.request_time();
     activate(rows, now)?;
     let mut meta = rows.usage_meta_at(now)?;
-    integrate(rows, &mut meta, live_total(rows)?, now, false)?;
-    rows.save_usage_meta(&meta)?;
+    if integrate(rows, &mut meta, live_total(rows)?, now, false)? != 0 {
+        rows.save_usage_meta(&meta)?;
+    }
     let uploaded = rows
         .usage_scalar(
             "SELECT uploaded_bytes AS scalar FROM v2_registers WHERE id=1",
@@ -229,6 +234,12 @@ fn integrate<B: SqlBackend>(
         return Ok(0);
     };
     let end = sql_i64(now)?.max(fold.gauge_changed_at_ms);
+    if !terminal && fold.gauge_at_fold == level && end < fold.last_fold_hour + HOUR_MS {
+        // The entire unfinished interval still has one level. Keep the last
+        // durable change as the cursor until the level changes or an hour ends.
+        return Ok(0);
+    }
+    let before = fold.clone();
     let mut added = 0;
     while fold.gauge_changed_at_ms < end {
         let chunk_end = end.min(fold.last_fold_hour + metering::MAX_FOLD_HOURS as i64 * HOUR_MS);
@@ -262,7 +273,9 @@ fn integrate<B: SqlBackend>(
         fold.pending_byte_ms = 0;
     }
     fold.gauge_at_fold = if terminal { 0 } else { level };
-    save_live(rows, &fold)?;
+    if fold != before {
+        save_live(rows, &fold)?;
+    }
     Ok(added)
 }
 
