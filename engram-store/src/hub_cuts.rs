@@ -11,8 +11,10 @@ use super::{
     *,
 };
 
+pub(crate) mod held;
 mod import;
 mod receiver_read;
+mod sealed_cloud;
 pub use receiver_read::{HubReceiverManifest, HubReceiverPage};
 pub(crate) mod receiver_mode;
 mod staged;
@@ -656,6 +658,10 @@ pub(crate) fn clear_cloud_records_of(
     if held_here {
         record_dropped_lease_authority(conn, Some(session))?;
     }
+    forget_cloud_records_of(conn, session)
+}
+
+fn forget_cloud_records_of(conn: &rusqlite::Connection, session: [u8; 16]) -> rusqlite::Result<()> {
     expire_unfinished_handoffs(conn, Some(session))?;
     for table in cloud_session_tables(conn)? {
         conn.execute(
@@ -1606,6 +1612,7 @@ impl EngramStore {
             let mut hub_seq_heads = BTreeMap::new();
             let mut hub_floors = BTreeMap::new();
             let mut fold_floors = BTreeMap::new();
+            let mut index_cloud_reads = BTreeSet::new();
             if hub_route {
                 for &session in &sessions {
                     if let Some(code) = hub_writer_refusal(conn, session)? {
@@ -1631,7 +1638,9 @@ impl EngramStore {
                     let history = resolve_history(conn, HistoryScope::Live(session))?;
                     let seq: u64 = conn.query_row(&history.wal_head_sql(), params![session], |r| get_unsigned(r, 0))?;
                     hub_seq_heads.insert(cut_hex(&session), seq);
-                    if self.enrollment_generation.is_some() {
+                    if sealed_cloud::uses_index_at_seal(conn, session)? {
+                        index_cloud_reads.insert(session);
+                    } else if self.enrollment_generation.is_some() {
                         fold_floors.insert(session, owned_fold_floor(conn, session)?);
                     }
                 }
@@ -1668,7 +1677,8 @@ impl EngramStore {
                     if selection.as_ref().is_some_and(|selected| !selected.matches_size(item, &range)) {
                         return Ok(Err(RetrySeal(Vec::new())));
                     }
-                    if !payloads_available(conn, &history, item, &range, fold_floors.get(&item.session_ref).copied().unwrap_or(0))? {
+                    if !index_cloud_reads.contains(&item.session_ref)
+                        && !payloads_available(conn, &history, item, &range, fold_floors.get(&item.session_ref).copied().unwrap_or(0))? {
                         return fail("cut_range_not_local");
                     }
                     hub_floors.insert(key, range.floor);
@@ -1697,6 +1707,9 @@ impl EngramStore {
             for session in sessions {
                 if hub_route {
                     session_history::bind_live_history(conn, id, session)?;
+                    if index_cloud_reads.contains(&session) {
+                        sealed_cloud::mark_index(conn, id, session)?;
+                    }
                 }
                 conn.execute("INSERT INTO session_cut_containers(cut_id,session_ref) VALUES(?1,?2)", params![id,session])?;
             }
@@ -1723,6 +1736,17 @@ impl EngramStore {
             .with_conn_snapshot(|conn| {
                 let history =
                     resolve_history(conn, HistoryScope::Cut(item.session_ref, row.cut_id))?;
+                if !sealed_cloud::check_held_source(
+                    conn,
+                    &history,
+                    row.cut_id,
+                    item.session_ref,
+                    &item.stream,
+                    floor,
+                    item.end_offset,
+                )? {
+                    return Ok(None);
+                }
                 index_source_range(conn, &history, item, seq_head, Some(floor))
             })
             .map_err(Into::into)
@@ -1741,6 +1765,28 @@ impl EngramStore {
         take: std::ops::Range<u64>,
         fetch: impl FnOnce(&[u64]) -> Result<BTreeMap<u64, Vec<u8>>, HubSourceReadError>,
     ) -> Result<Vec<u8>, HubSourceReadError> {
+        self.read_hub_source_frame_with_cloud_policy(
+            session_ref,
+            stream,
+            range,
+            take,
+            |missing, _| fetch(missing),
+        )
+    }
+
+    /// Fetch passes the cut's cloud read mode. Every fetched record must
+    /// reproduce the frozen index, regardless of the mode.
+    pub fn read_hub_source_frame_with_cloud_policy(
+        &self,
+        session_ref: [u8; 16],
+        stream: &str,
+        range: HubFrameRange<'_>,
+        take: std::ops::Range<u64>,
+        fetch: impl FnOnce(
+            &[u64],
+            HubSourceCloudMode,
+        ) -> Result<BTreeMap<u64, Vec<u8>>, HubSourceReadError>,
+    ) -> Result<Vec<u8>, HubSourceReadError> {
         let HubFrameRange {
             cut_id,
             floor,
@@ -1748,101 +1794,121 @@ impl EngramStore {
             tail,
             records,
         } = range;
-        if take.start < floor
-            || take.end > records.last().map_or(floor, |&(_, end)| end)
-            || take.start > take.end
-        {
+        let end = records.last().map_or(floor, |&(_, end)| end);
+        if take.start < floor || take.end > end || take.start > take.end {
             return Err(HubSourceReadError::Mismatch);
         }
         if take.is_empty() {
-            return Ok(Vec::new());
-        }
-        let held =
-            self.with_visible_hub_history(session_ref, |conn| {
+            let allowed = self.with_visible_hub_history(session_ref, |conn| {
                 let history = resolve_history(conn, HistoryScope::Cut(session_ref, cut_id))?;
-                let HistoryTables {
-                    index,
-                    records: wal,
-                    ..
-                } = history;
-                let first = records.partition_point(|&(_, end)| end <= take.start);
-                let last = records.partition_point(|&(_, end)| end < take.end);
-                let wanted = &records[first..=last];
-                let start = first.checked_sub(1).map_or(floor, |i| records[i].1);
-                let state = match first.checked_sub(1) {
-                    None => (chaining.to_vec(), tail.to_vec()),
-                    Some(previous) => {
-                        let state = conn
-                            .query_row(
-                                &format!(
-                                    "SELECT sha_chaining,sha_tail FROM {index}
+                sealed_cloud::check_held_source(
+                    conn,
+                    &history,
+                    cut_id,
+                    session_ref,
+                    stream,
+                    floor,
+                    end,
+                )
+            })?;
+            return if allowed {
+                Ok(Vec::new())
+            } else {
+                Err(HubSourceReadError::Gone)
+            };
+        }
+        let held = self.with_visible_hub_history(session_ref, |conn| {
+            let history = resolve_history(conn, HistoryScope::Cut(session_ref, cut_id))?;
+            if !sealed_cloud::check_held_source(
+                conn,
+                &history,
+                cut_id,
+                session_ref,
+                stream,
+                floor,
+                end,
+            )? {
+                return Err(store_conflict("cut_range_not_local"));
+            }
+            let HistoryTables {
+                index,
+                records: wal,
+                ..
+            } = history;
+            let first = records.partition_point(|&(_, end)| end <= take.start);
+            let last = records.partition_point(|&(_, end)| end < take.end);
+            let wanted = &records[first..=last];
+            let start = first.checked_sub(1).map_or(floor, |i| records[i].1);
+            let state = match first.checked_sub(1) {
+                None => (chaining.to_vec(), tail.to_vec()),
+                Some(previous) => {
+                    let state = conn
+                        .query_row(
+                            &format!(
+                                "SELECT sha_chaining,sha_tail FROM {index}
                              WHERE session_ref=?1 AND seq=?2"
-                                ),
-                                params![session_ref, sql_u64(records[previous].0)?],
-                                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
-                            )
-                            .optional()?;
-                        let Some(state) = state else {
-                            return Ok(None);
-                        };
-                        state
-                    }
-                };
-                // One cursor for the whole frame: a lookup for each record
-                // would hold the shared connection for thousands of queries
-                // when the records are small.
-                let mut q = conn.prepare(&format!(
-                    "SELECT i.seq,i.start_offset,i.end_offset,w.bytes,i.sha_chaining,i.sha_tail
+                            ),
+                            params![session_ref, sql_u64(records[previous].0)?],
+                            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                        )
+                        .optional()?;
+                    let Some(state) = state else {
+                        return Ok(None);
+                    };
+                    state
+                }
+            };
+            // One cursor for the whole frame: a lookup for each record
+            // would hold the shared connection for thousands of queries
+            // when the records are small.
+            let mut q = conn.prepare(&format!(
+                "SELECT i.seq,i.start_offset,i.end_offset,w.bytes,i.sha_chaining,i.sha_tail
                   FROM {index_seek_i}
                   LEFT JOIN {wal} w ON w.session_ref=i.session_ref AND w.seq=i.seq
                  WHERE i.session_ref=?1 AND i.stream=?2 AND i.end_offset>?3 AND i.end_offset<=?4
                  ORDER BY i.end_offset,i.seq",
-                    index_seek_i = index.indexed(" i")
-                ))?;
-                let mut found = q.query(params![
-                    session_ref,
-                    stream,
-                    sql_u64(start)?,
-                    sql_u64(records[last].1)?
-                ])?;
-                let mut rows = Vec::with_capacity(wanted.len());
-                let mut at = start;
-                while let Some(row) = found.next()? {
-                    let Some(&(seq, end)) = wanted.get(rows.len()) else {
-                        break;
-                    };
-                    // Only a row that is exactly the frozen record counts. If
-                    // one is missing or changed, the list stays incomplete.
-                    if get_unsigned::<u64>(row, 0)? != seq
-                        || get_unsigned::<u64>(row, 1)? != at
-                        || get_unsigned::<u64>(row, 2)? != end
-                    {
-                        continue;
-                    }
-                    let row = (
-                        row.get::<_, Option<Vec<u8>>>(3)?,
-                        row.get::<_, Vec<u8>>(4)?,
-                        row.get::<_, Vec<u8>>(5)?,
-                    );
-                    rows.push((seq, end, row));
-                    at = end;
+                index_seek_i = index.indexed(" i")
+            ))?;
+            let mut found = q.query(params![
+                session_ref,
+                stream,
+                sql_u64(start)?,
+                sql_u64(records[last].1)?
+            ])?;
+            let mut rows = Vec::with_capacity(wanted.len());
+            let mut at = start;
+            while let Some(row) = found.next()? {
+                let Some(&(seq, end)) = wanted.get(rows.len()) else {
+                    break;
+                };
+                // Only a row that is exactly the frozen record counts. If
+                // one is missing or changed, the list stays incomplete.
+                if get_unsigned::<u64>(row, 0)? != seq
+                    || get_unsigned::<u64>(row, 1)? != at
+                    || get_unsigned::<u64>(row, 2)? != end
+                {
+                    continue;
                 }
-                if rows.len() != wanted.len() {
-                    return Ok(None);
-                }
-                let fold_floor =
-                    if rows.iter().any(|(_, _, (raw, _, _))| raw.is_none()) {
-                        conn.query_row(
-                    "SELECT retention_floor FROM writer_fold_watermarks WHERE session_ref=?1",
-                    params![session_ref], |row| get_unsigned::<u64>(row, 0),
-                ).optional()?.unwrap_or(0)
-                    } else {
-                        0
-                    };
-                Ok(Some((start, state, rows, fold_floor)))
-            })?;
+                let row = (
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                );
+                rows.push((seq, end, row));
+                at = end;
+            }
+            if rows.len() != wanted.len() {
+                return Ok(None);
+            }
+            let policy = if rows.iter().any(|(_, _, (raw, _, _))| raw.is_none()) {
+                sealed_cloud::fetch_policy(conn, cut_id, session_ref)?
+            } else {
+                sealed_cloud::FetchPolicy::LiveFloor(None)
+            };
+            Ok(Some((start, state, rows, policy)))
+        })?;
         // Fetch and hash outside the store lock. Fetched records never enter the WAL.
-        let Some((mut start, (chaining, tail), rows, fold_floor)) = held else {
+        let Some((mut start, (chaining, tail), rows, policy)) = held else {
             return Err(HubSourceReadError::Mismatch);
         };
         let Some(mut hash) = <[u8; 32]>::try_from(chaining)
@@ -1855,32 +1921,57 @@ impl EngramStore {
             .iter()
             .filter_map(|(seq, _, (raw, _, _))| raw.is_none().then_some(*seq))
             .collect();
-        if missing.iter().any(|&seq| seq >= fold_floor) {
+        if missing.iter().any(|&seq| !policy.permits(seq)) {
             return Err(HubSourceReadError::Gone);
         }
+        let missing_error = |error| {
+            if matches!(policy, sealed_cloud::FetchPolicy::Index)
+                && matches!(
+                    error,
+                    HubSourceReadError::Mismatch | HubSourceReadError::Untrusted
+                )
+            {
+                HubSourceReadError::Unavailable(
+                    "the backup could not supply the exact frozen record".into(),
+                )
+            } else {
+                error
+            }
+        };
         let mut fetched = if missing.is_empty() {
             BTreeMap::new()
         } else {
-            fetch(&missing)?
+            fetch(&missing, policy.mode()).map_err(missing_error)?
         };
         let mut out = Vec::new();
         for (seq, end, (raw, chained, chained_tail)) in rows {
+            let from_cloud = raw.is_none();
+            let mismatch = || {
+                if from_cloud {
+                    missing_error(HubSourceReadError::Mismatch)
+                } else {
+                    HubSourceReadError::Mismatch
+                }
+            };
             let raw = raw
                 .or_else(|| fetched.remove(&seq))
-                .ok_or(HubSourceReadError::Gone)?;
+                .ok_or_else(|| match policy.mode() {
+                    HubSourceCloudMode::Index => missing_error(HubSourceReadError::Mismatch),
+                    _ => HubSourceReadError::Gone,
+                })?;
             let Ok(record) = engram_core::session_index::parse_record_frame(&raw) else {
-                return Err(HubSourceReadError::Mismatch);
+                return Err(mismatch());
             };
             if end <= start
                 || record.stream != stream
                 || record.offset != start
                 || record.payload.len() as u64 != end - start
             {
-                return Err(HubSourceReadError::Mismatch);
+                return Err(mismatch());
             }
             hash.update(record.payload);
             if chained != hash.chaining_value() || chained_tail != hash.tail() {
-                return Err(HubSourceReadError::Mismatch);
+                return Err(mismatch());
             }
             let from = start.max(take.start);
             let to = end.min(take.end);
@@ -1892,6 +1983,16 @@ impl EngramStore {
         }
         Ok(out)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HubSourceCloudMode {
+    /// The current local fold watermark is usable only with our own cloud head.
+    LiveFloor,
+    /// The first accept clear saved the cut's earlier fold watermark.
+    SavedFloor,
+    /// Only the frozen index proves which missing records may be read.
+    Index,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -3223,8 +3324,6 @@ impl EngramStore {
             let row = cut_load(conn, id)?.ok_or_else(|| index_error("missing takeover cut"))?;
             if mode == ReceiverMode::Staged {
                 staged::switch_live_generations(conn, &row, &job.items, &sessions)?;
-                // A staged cloud-state clear belongs here, after the switch. It
-                // must not promote floors or record loss in the new live copy.
                 conn.execute("DELETE FROM session_staged_live_revisions WHERE cut_id=?1", [id])?;
             }
             let mut lifted = Vec::new();
@@ -3252,6 +3351,7 @@ impl EngramStore {
                 // This computer has to look at the cloud's copy afresh before
                 // it writes, and compare it with what the import brought back.
                 if mode == ReceiverMode::InPlace && import::floors_below_cloud(conn, session)? {
+                    sealed_cloud::save_fold_floor(conn, session)?;
                     clear_cloud_records_of(conn, session, true)?;
                 }
                 mark_local_authority(conn, session)?;
