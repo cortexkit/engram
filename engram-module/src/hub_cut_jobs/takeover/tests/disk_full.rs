@@ -3,6 +3,78 @@ use super::*;
 const MIB: usize = 1024 * 1024;
 
 #[tokio::test]
+async fn staged_disk_shortfall_and_full_chunk_leave_live_history_untouched() {
+    let (dir, descriptor, state) = setup();
+    let store = state.store.as_ref().unwrap();
+    let db = db(&descriptor);
+    let hub = Hub::default();
+    let params = publish_manifest(
+        &hub,
+        ID,
+        vec![item(0, A, b"floor", &[(3, b"first"), (4, b"second")], 9)],
+    )
+    .await;
+    publish(&hub, ID, ObjectIndex::Stream(0), b"firstsecond").await;
+    command(&state, "cut.takeover", &params).unwrap();
+    // Simulate a job queued by an older binary on the migrated store.
+    db.execute("DELETE FROM session_in_place_takeovers", [])
+        .unwrap();
+
+    let StorageBackend::Sqlite { path } = &descriptor.backend else {
+        unreachable!()
+    };
+    let path = Path::new(path);
+    let measured_database = if cfg!(windows) {
+        path.parent().unwrap()
+    } else {
+        path
+    };
+    tick(&state, store, &hub, &dir.0, |measured: &Path| {
+        assert_eq!(
+            measured.canonicalize().unwrap(),
+            measured_database.canonicalize().unwrap()
+        );
+        // Check the real API accepts the resolved directory, including Windows
+        // verbatim paths, before simulating a shortfall.
+        fs4::available_space(measured)?;
+        Ok(DISK_MARGIN)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        cut_status(&state, &params),
+        failure(true, None, "receiver_disk_full")
+    );
+    assert_eq!(count(&db, "session_hub_takeover_jobs"), 0);
+    assert_eq!(count(&db, "session_staged_takeover_jobs"), 1);
+
+    // Exhaust a real SQLite AUTOINCREMENT so the second row aborts the chunk.
+    db.execute_batch(
+        "CREATE TABLE exhausted_ids (id INTEGER PRIMARY KEY AUTOINCREMENT);
+        INSERT INTO exhausted_ids VALUES (9223372036854775807);
+        CREATE TRIGGER reject_staged_record BEFORE INSERT ON session_generation_record_index
+        WHEN NEW.seq=4 BEGIN INSERT INTO exhausted_ids VALUES (NULL); END;",
+    )
+    .unwrap();
+    command(&state, "cut.takeover", &params).unwrap();
+    drive(&state, &hub, &dir.0).await;
+    assert_eq!(
+        cut_status(&state, &params),
+        failure(true, Some(0), "receiver_disk_full")
+    );
+    assert_eq!(count(&db, "session_generation_wal_records"), 0);
+    assert_eq!(count(&db, "session_generation_record_index"), 0);
+    assert_eq!(count(&db, engram_store::test_history_tables().records), 0);
+
+    db.execute("DROP TRIGGER reject_staged_record", []).unwrap();
+    command(&state, "cut.takeover", &params).unwrap();
+    drive(&state, &hub, &dir.0).await;
+    assert_eq!(cut_status(&state, &params)["takeover"]["state"], "taken");
+    assert_eq!(count(&db, "session_generation_wal_records"), 2);
+    assert_eq!(count(&db, engram_store::test_history_tables().records), 0);
+}
+
+#[tokio::test]
 async fn sqlite_full_during_import_surfaces_disk_full_and_rolls_back() {
     let (dir, descriptor, state) = setup();
     let db = db(&descriptor);

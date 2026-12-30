@@ -526,9 +526,7 @@ async fn verify_manifest(
         let name = hub_object.map(|object| object.to_string());
         match store.install_hub_manifest(id, &items, name.as_deref())? {
             HubManifestInstall::Ready => Ok(()),
-            HubManifestInstall::CompactionInFlight | HubManifestInstall::AwaitingStagedImport => {
-                Err(Stop::Deferred)
-            }
+            HubManifestInstall::CompactionInFlight => Err(Stop::Deferred),
             HubManifestInstall::Closed => Err(Stop::Closed),
         }
     })
@@ -540,6 +538,51 @@ struct ImportContext<'a, F> {
     root: &'a Path,
     free_space: F,
     guard: &'a ImportGuard<'a>,
+    staged: bool,
+}
+
+fn check_staged_space(
+    store: &EngramStore,
+    id: [u8; 16],
+    items: &[ManifestItem],
+    context: &ImportContext<'_, impl Fn(&Path) -> std::io::Result<u64>>,
+    hub: bool,
+) -> Result<bool> {
+    let manifest: Vec<_> = items.iter().map(import_item).collect();
+    let Some((database, bytes, pending, started)) = store.staged_takeover_space(id, &manifest)?
+    else {
+        return Ok(false);
+    };
+    let spool_bytes = if hub {
+        pending
+            .iter()
+            .map(|&index| spool::maximum_wire_size(items[index].plain_length))
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    spool::check_import_space(
+        &database,
+        context.root,
+        bytes,
+        spool_bytes,
+        &context.free_space,
+    )
+    .map_err(|error| match started {
+        Some(index) => error.at(index),
+        None => error,
+    })?;
+    store.clear_takeover_disk_failure(id)?;
+    Ok(true)
+}
+
+async fn finish_parts(store: &EngramStore, id: [u8; 16]) -> Result<()> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || store.finish_hub_takeover_parts(id))
+        .await
+        .map_err(|error| Stop::defer("session part task", error))??;
+    Ok(())
 }
 
 async fn import_stream(
@@ -558,8 +601,16 @@ async fn import_stream(
     let mut download = spool::Download::new(object)?;
     live(store, job_id)?;
     download.check_stream_length(item.plain_length)?;
+    let needed = if context.staged {
+        download.size()
+    } else {
+        spool::disk_needed(download.size())
+    };
     let (spool, mut file) =
-        spool::Spool::create(context.root, job_id, download.size(), &context.free_space)?;
+        spool::Spool::create(context.root, job_id, needed, &context.free_space)?;
+    if !context.staged {
+        store.clear_takeover_disk_failure(job_id)?;
+    }
     let mut opener = FrameOpener::new(key, &frame_id, ObjectIndex::Stream(index));
     let mut running = item.running_at_floor()?;
     let mut frame = cancellable(cancel, download.next()).await??;
@@ -676,7 +727,17 @@ async fn hub_takeover(
     }
     result?;
     let PreparedManifest { items, key, .. } = prepared;
+    let staged = check_staged_space(store, job.id, &items, context, true)?;
+    let context = ImportContext {
+        staged,
+        root: context.root,
+        free_space: &context.free_space,
+        guard: context.guard,
+    };
     for index in pending_streams(job, context.guard, items.len()) {
+        if staged {
+            check_staged_space(store, job.id, &items, &context, true)?;
+        }
         let objects = match hub {
             Some(objects) => objects,
             None => {
@@ -698,13 +759,13 @@ async fn hub_takeover(
                 Arc::clone(&items),
                 index,
                 &key,
-                context,
+                &context,
             )
         })
         .await;
         stream_result(job.id, context.guard, index, result)?;
     }
-    Ok(())
+    finish_parts(store, job.id).await
 }
 
 fn pending_streams<'a>(
@@ -765,13 +826,17 @@ pub(super) async fn tick(
         let Some(job) = store.hub_takeover(id)? else {
             continue;
         };
-        if job.manifest_verified && !active.retries.lock().unwrap().has_due(&job) {
+        if job.manifest_verified
+            && job.imported.contains(&false)
+            && !active.retries.lock().unwrap().has_due(&job)
+        {
             continue;
         }
         let context = ImportContext {
             root: spool_root,
             free_space: &free_space,
             guard: &importing,
+            staged: false,
         };
         let result = match store.archive_restore_link(id)? {
             Some(link) => restore::import(state, store, &job, &link, &context).await,
@@ -976,6 +1041,7 @@ mod source_tests {
             root: &dir.0,
             free_space: &free_space,
             guard: &guard,
+            staged: false,
         };
         import_stream(store, &source, ids, items, 0, &key, &context)
             .await

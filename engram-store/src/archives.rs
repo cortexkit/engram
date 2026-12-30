@@ -239,13 +239,16 @@ pub(crate) fn session_cut_kind(
     conn: &Connection,
     id: [u8; 16],
 ) -> rusqlite::Result<Option<SessionCutKind>> {
+    let links = crate::hub_cuts::receiver_mode::ReceiverMode::for_cut(conn, id)?.restore_links();
     conn.query_row(
-        "SELECT CASE
+        &format!(
+            "SELECT CASE
             WHEN route='cloud' THEN 'cloud'
             WHEN EXISTS(SELECT 1 FROM session_archive_jobs WHERE cut_id=?1) THEN 'archive'
-            WHEN EXISTS(SELECT 1 FROM session_archive_restore_links WHERE cut_id=?1) THEN 'restore'
+            WHEN EXISTS(SELECT 1 FROM {links} WHERE cut_id=?1) THEN 'restore'
             ELSE 'hub' END
-         FROM session_cuts WHERE cut_id=?1",
+         FROM session_cuts WHERE cut_id=?1"
+        ),
         params![id],
         |r| match r.get::<_, String>(0)?.as_str() {
             "cloud" => Ok(SessionCutKind::Cloud),
@@ -375,8 +378,9 @@ fn writing_archive_source(
 }
 
 fn restore_link(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<Option<ArchiveRestoreLink>> {
+    let links = crate::hub_cuts::receiver_mode::ReceiverMode::for_cut(conn, id)?.restore_links();
     conn.query_row(
-        "SELECT archive_id,ticket_fingerprint,agent_id,participants_json FROM session_archive_restore_links WHERE cut_id=?1",
+        &format!("SELECT archive_id,ticket_fingerprint,agent_id,participants_json FROM {links} WHERE cut_id=?1"),
         params![id],
         |r| Ok(ArchiveRestoreLink {
             archive_id: fixed_bytes(r.get(0)?, "invalid restore archive ID")?,
@@ -391,9 +395,13 @@ fn restore_link(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<Option<Arch
 /// A move between computers has no restore link, so accepting one leaves
 /// archive records alone.
 pub(crate) fn mark_restore_spent(conn: &Connection, cut_id: [u8; 16]) -> rusqlite::Result<()> {
+    let links =
+        crate::hub_cuts::receiver_mode::ReceiverMode::for_cut(conn, cut_id)?.restore_links();
     conn.execute(
-        "UPDATE session_archive_records SET spent=1
-         WHERE spent=0 AND archive_id=(SELECT archive_id FROM session_archive_restore_links WHERE cut_id=?1)",
+        &format!(
+            "UPDATE session_archive_records SET spent=1
+         WHERE spent=0 AND archive_id=(SELECT archive_id FROM {links} WHERE cut_id=?1)"
+        ),
         params![cut_id],
     )?;
     Ok(())
@@ -708,6 +716,10 @@ impl EngramStore {
                     SELECT 1 FROM session_archive_restore_links l
                     JOIN session_hub_takeover_jobs j USING(cut_id)
                     WHERE l.archive_id=?1 AND j.phase NOT IN ('aborted','released')
+                    UNION ALL
+                    SELECT 1 FROM session_staged_archive_restore_links l
+                    JOIN session_staged_takeover_jobs j USING(cut_id)
+                    WHERE l.archive_id=?1 AND j.phase NOT IN ('aborted','released')
                 )",
                 params![id],
                 |row| row.get(0),
@@ -927,6 +939,23 @@ impl EngramStore {
         link: &ArchiveRestoreLink,
         manifest_sha256: [u8; 32],
     ) -> Result<(HubTakeover, ArchiveRestoreLink), EngramStoreError> {
+        self.start_archive_restore_in_mode(
+            id,
+            receiver,
+            link,
+            manifest_sha256,
+            crate::hub_cuts::receiver_mode::ReceiverMode::InPlace,
+        )
+    }
+
+    pub(crate) fn start_archive_restore_in_mode(
+        &self,
+        id: [u8; 16],
+        receiver: [u8; 16],
+        link: &ArchiveRestoreLink,
+        manifest_sha256: [u8; 32],
+        mode: crate::hub_cuts::receiver_mode::ReceiverMode,
+    ) -> Result<(HubTakeover, ArchiveRestoreLink), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             if let Some(replay) = replay_restore(conn, id, link.archive_id, link.ticket_fingerprint)? {
                 return Ok(replay);
@@ -935,11 +964,12 @@ impl EngramStore {
                 return Err(store_conflict("archive_not_found"));
             }
             let request = HubTakeoverRequest { author: ARCHIVE_NO_SENDING_BOX, sealed_key: vec![0; 81], manifest_sha256 };
-            insert_takeover(conn, id, &request, receiver)?;
+            insert_takeover(conn, id, &request, receiver, mode)?;
             let protection = if link.ticket_fingerprint.is_some() { "password" } else { "account_keys" };
+            let links = mode.restore_links();
             conn.execute(
-                "INSERT INTO session_archive_restore_links(cut_id,archive_id,protection,ticket_fingerprint,agent_id,participants_json)
-                 VALUES(?1,?2,?3,?4,?5,?6)",
+                &format!("INSERT INTO {links}(cut_id,archive_id,protection,ticket_fingerprint,agent_id,participants_json)
+                 VALUES(?1,?2,?3,?4,?5,?6)"),
                 params![id, link.archive_id, protection, link.ticket_fingerprint, link.agent_id, link.participants_json],
             )?;
             let job = receiver_cut(conn, id, false)?.ok_or_else(|| index_error("missing new restore takeover"))?;

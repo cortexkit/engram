@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::Path,
 };
@@ -11,9 +11,9 @@ use engram_store::archives::ArchiveRestoreLink;
 use zeroize::Zeroizing;
 
 use super::{
-    call_error, door_store, import_item, live, pending_streams, spool, start_reply, stream_result,
-    verify_manifest, Arc, DoorResult, EngramState, EngramStore, HubTakeover, ImportContext,
-    ImportIds, ManifestItem, Result, Stop, Value, FRAME_WIRE_LEN, SPOOL_FOLDER,
+    call_error, check_staged_space, door_store, finish_parts, import_item, live, pending_streams,
+    spool, start_reply, stream_result, verify_manifest, Arc, DoorResult, EngramState, EngramStore,
+    HubTakeover, ImportContext, ImportIds, ManifestItem, Result, Stop, Value, FRAME_WIRE_LEN,
 };
 use crate::{
     archive::{
@@ -26,6 +26,8 @@ use crate::{
 };
 use engram_core::wire_hex;
 use serde_json::json;
+#[cfg(test)]
+use {super::SPOOL_FOLDER, std::fs};
 
 type Id = [u8; 16];
 
@@ -130,14 +132,20 @@ fn admit(
     let reader = ArchiveReader::read_header(copy, Some(archive_id)).map_err(opened_error)?;
 
     let admit_opened = |mut opened: OpenedArchive<File>| {
-        let largest_stream = opened
-            .length_walk()
-            .map_err(opened_error)?
-            .iter()
-            .map(|object| object.wire_length)
-            .max()
-            .unwrap_or(0);
-        check_disk(&data_dir, largest_stream, free_space)?;
+        opened.length_walk().map_err(opened_error)?;
+        let items: Vec<_> = opened.manifest().items.iter().map(import_item).collect();
+        let (database, needed) = store.archive_restore_space(&items).map_err(call_error)?;
+        spool::check_free_space(
+            &database,
+            needed.saturating_add(spool::DISK_MARGIN),
+            free_space,
+        )
+        .map_err(|error| match error {
+            Stop::Failure(failure) if failure.code == "receiver_disk_full" => {
+                json!({"error":"receiver_disk_full"})
+            }
+            _ => unavailable(),
+        })?;
         let label = &opened.manifest().label;
         let link = ArchiveRestoreLink {
             archive_id: opened.header().archive_id,
@@ -195,28 +203,6 @@ fn admit(
         }
     };
     reply(state, &job, &link)
-}
-
-fn check_disk(
-    data_dir: &Path,
-    largest_stream: u64,
-    free_space: impl FnOnce(&Path) -> io::Result<u64>,
-) -> DoorResult<()> {
-    let spool_root = data_dir.join(SPOOL_FOLDER);
-    // The spool directory may not exist yet. Its parent is on the filesystem
-    // where it would be created; admission never needs to create it.
-    let path = match fs::symlink_metadata(&spool_root) {
-        Ok(metadata) if metadata.is_dir() && !engram_core::native_paths::is_link(&metadata) => {
-            &spool_root
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => data_dir,
-        _ => return Err(unavailable()),
-    };
-    let free = free_space(path).map_err(|_| unavailable())?;
-    if free < spool::archive_disk_needed(largest_stream) {
-        return Err(json!({"error":"receiver_disk_full"}));
-    }
-    Ok(())
 }
 
 fn reply(state: &EngramState, job: &HubTakeover, link: &ArchiveRestoreLink) -> DoorResult<Value> {
@@ -312,11 +298,14 @@ async fn import_archive_stream(
         wire_length.div_ceil(FRAME_WIRE_LEN as u64),
         item.plain_length,
     )?;
-    spool::check_free_space(
-        context.root,
-        spool::archive_disk_needed(wire_length),
-        &context.free_space,
-    )?;
+    if !context.staged {
+        spool::check_free_space(
+            context.root,
+            spool::archive_disk_needed(wire_length),
+            &context.free_space,
+        )?;
+        store.clear_takeover_disk_failure(job_id)?;
+    }
     let file = file
         .try_clone()
         .map_err(|error| Stop::defer("archive file", error))?;
@@ -436,8 +425,18 @@ pub(super) async fn import(
     .map_err(|error| Stop::defer("archive open task", error))??;
 
     verify_manifest(state, store, job.id, Arc::clone(&items), None).await?;
+    let staged = check_staged_space(store, job.id, &items, context, false)?;
+    let context = ImportContext {
+        staged,
+        root: context.root,
+        free_space: &context.free_space,
+        guard: context.guard,
+    };
     for index in pending_streams(job, context.guard, items.len()) {
         live(store, job.id)?;
+        if staged {
+            check_staged_space(store, job.id, &items, &context, false)?;
+        }
         let result = match layout.get(index) {
             Some(&object) => {
                 import_archive_stream(
@@ -447,7 +446,7 @@ pub(super) async fn import(
                     ids,
                     items[index].clone(),
                     &key,
-                    context,
+                    &context,
                 )
                 .await
             }
@@ -455,7 +454,7 @@ pub(super) async fn import(
         };
         stream_result(job.id, context.guard, index, result)?;
     }
-    Ok(())
+    finish_parts(store, job.id).await
 }
 
 #[cfg(test)]

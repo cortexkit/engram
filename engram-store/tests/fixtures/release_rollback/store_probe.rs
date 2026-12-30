@@ -117,8 +117,10 @@ fn previous_release_rolls_back_clears_and_cannot_access_renamed_history() {
         conn.execute("UPDATE cortexkit_schema_version SET version=93 WHERE namespace='engram' AND version=92", []).unwrap();
         if profile == "with generation" {
             conn.execute_batch("INSERT INTO session_history_generations(session_ref) VALUES(X'05050505050505050505050505050505');
-                INSERT INTO session_generation_wal_records SELECT 1,session_ref,seq,bytes FROM session_original_wal_records;
-                INSERT INTO session_generation_record_index SELECT 1,session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail FROM session_original_record_index;
+                INSERT INTO session_generation_wal_records(generation_id,session_ref,seq,bytes)
+                    SELECT 1,session_ref,seq,bytes FROM session_original_wal_records;
+                INSERT INTO session_generation_record_index(generation_id,session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail)
+                    SELECT 1,session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail FROM session_original_record_index;
                 INSERT INTO session_generation_stream_offsets SELECT 1,session_ref,stream,end_offset FROM session_original_stream_offsets;
                 INSERT INTO session_generation_stream_floors SELECT 1,session_ref,stream,0,zeroblob(32),X'' FROM session_original_stream_offsets;
                 INSERT INTO session_live_generations(session_ref,generation_id) SELECT session_ref,1 FROM session_history_generations;
