@@ -1370,14 +1370,14 @@ fn publish_shape(
         })
         .sum();
     // The reservation and generation upserts each maintain a state index for
-    // bounded maintenance. The expiry task upsert now preserves pruning of
-    // terminal reservations instead of deleting the task (two extra writes).
+    // bounded maintenance. The shared expiry timer already stands at the
+    // earliest deadline, so neither a claim nor the commit writes it again.
     // Each batch transition maintains its state/expiry index for settlement.
     // The entry-floor upsert now maintains two partial indexes in place of
     // rewriting the one unindexed legacy BLOB. This shape captures one entry.
     // The quota-audit sequence advances inside the register write, so it
     // adds no row however many batches the commit names.
-    let commit_writes = 19 + FLOOR_INDEX_WRITES + 2 * batches + begin.page_count + set_pages;
+    let commit_writes = 16 + FLOOR_INDEX_WRITES + 2 * batches + begin.page_count + set_pages;
     committed.gate(
         "commit+mirror",
         commit_writes,
@@ -1419,14 +1419,14 @@ fn publish_shape(
         + begun.rows_written
         + page_writes
         + committed.rows_written;
-    // Indexed reservation/batch/generation upserts and retention of the
-    // terminal expiry task contribute the fixed and per-batch costs above.
+    // Indexed reservation/batch/generation upserts contribute the fixed and
+    // per-batch costs above.
     // Each declaration page is inserted and deleted; only byte-sized
     // SetStore pages vary with the closure size. The quota-audit sequence
     // rides on each transaction's register write and adds no row.
     assert_eq!(
         total_writes,
-        27 + FLOOR_INDEX_WRITES + 11 * batches + 2 * begin.page_count + set_pages
+        24 + FLOOR_INDEX_WRITES + 8 * batches + 2 * begin.page_count + set_pages
     );
     say(format!(
         "COST_PUBLISH {label} closure={total} new={new_ids} pages={} W={total_writes} commit_body={}",
@@ -2263,12 +2263,28 @@ fn alarm_maintenance_records_usage_but_reporting_wake_does_not() {
     let h = WorkerHarness::start(runtime_or_skip().expect("alarms require workerd"), &[]).unwrap();
     let acct = open(&h, [0xa6; 16], [0xa6; 32]);
     acct.fixture(json!({"action":"init"}));
-    let sweep = acct
-        .fixture(json!({"action":"query","sql":"SELECT deadline FROM v2_tasks WHERE kind=110"}))[0]
-        ["deadline"]
+    // Counts of requests that only read wait in memory for the next request
+    // that writes. Write them out now, and prepare the rest with uncounted
+    // requests, or the first alarm would seem to count for more than one.
+    let lease = acct.post_json(
+        "session",
+        &json!({"operation":"v3.device_lease","instance_id":hex_of(&CANDIDATE_INSTANCE)}),
+    );
+    assert_eq!(lease.status(), 200, "{}", lease.text().unwrap());
+    let quiet_sql = |action: &str, sql: &str| {
+        quiet_alarm_hook(
+            &acct,
+            json!({"operation":"sweep_fixture","data":{"action":action,"sql":sql}}),
+        )
+    };
+    let sweep = quiet_sql("query", "SELECT deadline FROM v2_tasks WHERE kind=110");
+    let sweep = serde_json::from_str::<Value>(&sweep).unwrap()[0]["deadline"]
         .as_u64()
         .unwrap();
-    acct.fixture(json!({"action":"sql","sql":"DELETE FROM v2_tasks WHERE kind BETWEEN 100 AND 129 AND kind<>110"}));
+    quiet_sql(
+        "sql",
+        "DELETE FROM v2_tasks WHERE kind BETWEEN 100 AND 129 AND kind<>110",
+    );
     freeze_alarm_clock(&acct, sweep);
     let before = query_alarm_usage(&acct);
     assert_eq!(wake_account_alarm(&acct), "sweep marked");
@@ -2291,7 +2307,7 @@ fn alarm_maintenance_records_usage_but_reporting_wake_does_not() {
         "scan page must meter its R2 list"
     );
 
-    acct.fixture(json!({"action":"sql","sql":"DELETE FROM v2_tasks WHERE kind<>20"}));
+    quiet_sql("sql", "DELETE FROM v2_tasks WHERE kind<>20");
     // Close the usage hours opened during setup and the sweep, leaving only reporting due.
     freeze_alarm_clock(&acct, sweep + 2 * 3_600_000);
     let body = wake_account_alarm(&acct);
