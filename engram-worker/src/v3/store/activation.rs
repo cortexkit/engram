@@ -55,9 +55,13 @@ pub(crate) fn activate_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, now: u64) 
     if rows.account_wipe_state()?.is_none() {
         return Ok(false);
     }
-    // Install the cursor with the floor tables, before claim migration can
-    // create those tables through the shared schema without a cursor.
+    // Install the migration cursor with the legacy floor schema, before
+    // preparing the shared store schema. Do this before requests can fork
+    // their row handle for an ownership transaction.
     super::install_legacy_floor_schema(rows)?;
+    SqlStore::existing(rows)
+        .prepare_store_schema()
+        .map_err(schema_error)?;
     let floor = now.saturating_add(MAX_RESERVATION_MS.max(SESSION_CLAIM_TTL_MS));
     prepare_claim_schema(rows, floor, now)?;
     Ok(true)
@@ -259,9 +263,6 @@ fn has_column<B: SqlBackend>(store: &SqlStore<'_, B>, table: &str, column: &str)
 }
 
 fn migrate<B: SqlBackend>(store: &SqlStore<'_, B>, floor: u64) -> Result<()> {
-    for statement in SCHEMA {
-        store.exec(statement, &[])?;
-    }
     if !has_column(store, "v3_uncharged", "min_deadline")? {
         store.exec(ADD_MIN_DEADLINE, &[])?;
     }
@@ -372,6 +373,26 @@ mod tests {
     use super::*;
     use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
     use std::sync::Arc;
+
+    #[test]
+    fn rolled_back_store_schema_is_not_cached() {
+        let rows = SqlRows::new(CountingSql::new(
+            Arc::new(crate::test_sqlite::Sqlite::new()),
+            RequestCounters::new(Arc::new(InstanceGauge::new("schema rollback".into()))),
+        ));
+        let store = SqlStore::existing(&rows);
+        let failed: R<()> = rows.atomic(|| {
+            store.prepare_store_schema().map_err(schema_error)?;
+            Err(RowsError::Conflict("forced rollback".into()))
+        });
+        assert!(matches!(failed, Err(RowsError::Conflict(_))));
+        assert!(!rows.v3_store_schema_ready());
+        assert!(!has_column(&store, "v3_candidates", "epoch").unwrap());
+
+        store.prepare_store_schema().unwrap();
+        assert!(rows.v3_store_schema_ready());
+        assert!(has_column(&store, "v3_candidates", "epoch").unwrap());
+    }
 
     #[test]
     fn legacy_floor_schema_and_initial_cursor_roll_back_together() {

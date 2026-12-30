@@ -152,7 +152,7 @@ pub struct EngramAccountDo {
     pub(super) state: State,
     pub(super) env: Env,
     instance_gauge: Arc<rows_sql::InstanceGauge>,
-    publish_schema_ready: Arc<std::sync::atomic::AtomicBool>,
+    schema_ready: Arc<rows_sql::SchemaReady>,
     claim_schema_ready: Cell<bool>,
     test_retained_rows: RefCell<Vec<rows_sql::Tracked<Vec<u8>>>>,
     /// Set only through the test route: the edge meter post is refused, so
@@ -525,7 +525,7 @@ impl DurableObject for EngramAccountDo {
             state,
             env,
             instance_gauge: Arc::new(rows_sql::InstanceGauge::new(nonce)),
-            publish_schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            schema_ready: Arc::default(),
             claim_schema_ready: Cell::new(false),
             test_retained_rows: RefCell::new(Vec::new()),
             test_refuse_meter: Cell::new(false),
@@ -639,7 +639,8 @@ impl EngramAccountDo {
         // The synchronous SQL transaction completes before the invocation's
         // first await. Count migration SQL separately from request metering.
         let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
-        let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters));
+        let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters))
+            .with_schema_state(Arc::clone(&self.schema_ready));
         let ready = crate::v3::store::activate_claim_schema(&rows, Date::now().as_millis())
             .map_err(|error| Error::RustError(error.to_string()))?;
         self.claim_schema_ready.set(ready);
@@ -868,7 +869,7 @@ impl EngramAccountDo {
             let rows =
                 rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters.clone()))
                     .with_request_time(request_now)
-                    .with_schema_state(Arc::clone(&self.publish_schema_ready));
+                    .with_schema_state(Arc::clone(&self.schema_ready));
             let account_state = rows
                 .account_wipe_state()
                 .map_err(|e| Error::RustError(e.to_string()))?;
@@ -974,7 +975,7 @@ impl EngramAccountDo {
                     && req.headers().get(crate::TEST_CLOCK_HEADER)?.is_some(),
             )
             .with_request_time(request_now)
-            .with_schema_state(Arc::clone(&self.publish_schema_ready));
+            .with_schema_state(Arc::clone(&self.schema_ready));
         let account_state = rows
             .account_wipe_state()
             .map_err(|e| Error::RustError(e.to_string()))?;
@@ -1941,7 +1942,7 @@ impl EngramAccountDo {
         let mut rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters))
             .with_product_meters(self.product_meters, false)
             .with_request_time(now)
-            .with_schema_state(Arc::clone(&self.publish_schema_ready));
+            .with_schema_state(Arc::clone(&self.schema_ready));
         let removal = rows
             .account_removal()
             .map_err(|e| Error::RustError(e.to_string()))?;

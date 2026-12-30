@@ -171,19 +171,30 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
 
     pub fn new(rows: &'a SqlRows<B>) -> Result<Self> {
         rows.prepare_publish_schema().map_err(storage_error)?;
-        let store = Self {
-            rows,
-            decision: RefCell::new(None),
-        };
-        store.transaction(|| {
-            for statement in SCHEMA {
-                store.exec(statement, &[])?;
-            }
-            Ok(())
-        })?;
+        let store = Self::existing(rows);
+        store.prepare_store_schema()?;
         #[cfg(all(test, not(target_arch = "wasm32")))]
         activation::prepare_claim_schema(rows, 0, 0).map_err(storage_error)?;
         Ok(store)
+    }
+
+    fn prepare_store_schema(&self) -> Result<()> {
+        if self.rows.v3_store_schema_ready() {
+            return Ok(());
+        }
+        let nested = self.rows.in_usage_meta_transaction();
+        self.transaction(|| {
+            for statement in SCHEMA {
+                self.exec(statement, &[])?;
+            }
+            Ok(())
+        })?;
+        // A savepoint may succeed even if its enclosing transaction rolls
+        // back. Only publish readiness for committed schema changes.
+        if !nested {
+            self.rows.confirm_v3_store_schema_ready();
+        }
+        Ok(())
     }
 
     pub(crate) fn rows(&self) -> &'a SqlRows<B> {

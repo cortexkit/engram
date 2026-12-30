@@ -41,6 +41,7 @@ pub struct Controls {
     crash: Option<CrashPoint>,
     pub(crate) sweep_c7: Vec<engram_core::cloud::v3::Id>,
     pub(crate) sweep_list_limit: Option<u32>,
+    pub(crate) sweep_list_fixture: Option<(u32, u32)>,
     pub(crate) sweep_delete_advance: i64,
     pub(crate) sweep_steps: Option<usize>,
     /// Armed by the sweep fixture: `Some(claim)` races one missing-candidate

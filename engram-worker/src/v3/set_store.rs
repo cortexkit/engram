@@ -84,7 +84,16 @@ impl<'a, B: SqlBackend> SetStore<'a, B> {
             )
             .map_err(storage_error)?;
         super::store::note_reads(self.rows, sql, before);
-        Ok(rows.pop().map(|row| row.into_inner().bytes))
+        let bytes = rows.pop().map(|row| row.into_inner().bytes);
+        #[cfg(feature = "test-hooks")]
+        if let Some(bytes) = &bytes {
+            self.rows
+                .counting()
+                .counters()
+                .phases
+                .count_cleanup_chunk(bytes.len());
+        }
+        Ok(bytes)
     }
 
     pub fn delete_set(&self, owner: OwnerKey) -> Result<()> {

@@ -32,6 +32,16 @@ struct Chunk {
     bytes: Vec<u8>,
 }
 
+fn decode_chunk(bytes: &[u8]) -> Result<Vec<Candidate>> {
+    let values: Vec<Candidate> = decode(bytes)?;
+    if values.len() > MEMBERS_PER_CHUNK
+        || !values.windows(2).all(|w| w[0].object.id < w[1].object.id)
+    {
+        return Err(Refusal::SetCorrupt);
+    }
+    Ok(values)
+}
+
 struct Input<'s, 'a, B: SqlBackend> {
     store: &'s SqlStore<'a, B>,
     source: Source,
@@ -104,7 +114,7 @@ impl<'s, 'a, B: SqlBackend> Input<'s, 'a, B> {
             let mut params = vec![SqlParam::Integer(chunk)];
             params.extend(self.source.epoch.map(SqlParam::Integer));
             self.store
-                .query::<Chunk>(
+                .query_cleanup_chunks(
                     &format!(
                         "SELECT chunk,bytes FROM {} WHERE chunk=?{predicate}",
                         self.source.table
@@ -139,12 +149,7 @@ impl<'s, 'a, B: SqlBackend> Input<'s, 'a, B> {
                 break;
             }
             if let Some(chunk) = self.chunks.pop_front() {
-                let values: Vec<Candidate> = decode(&chunk.bytes)?;
-                if values.len() > MEMBERS_PER_CHUNK
-                    || !values.windows(2).all(|w| w[0].object.id < w[1].object.id)
-                {
-                    return Err(Refusal::SetCorrupt);
-                }
+                let values = decode_chunk(&chunk.bytes)?;
                 self.values = values.into_iter();
                 continue;
             }
@@ -158,7 +163,7 @@ impl<'s, 'a, B: SqlBackend> Input<'s, 'a, B> {
             } else {
                 ""
             };
-            let page = self.store.query::<Chunk>(
+            let page = self.store.query_cleanup_chunks(
                 &format!(
                     "SELECT chunk,bytes FROM {} WHERE chunk>?{predicate} ORDER BY chunk LIMIT 5",
                     self.source.table
@@ -179,6 +184,71 @@ impl<'s, 'a, B: SqlBackend> Input<'s, 'a, B> {
         } else {
             Ok(None)
         }
+    }
+}
+
+impl<B: SqlBackend> SqlStore<'_, B> {
+    fn query_cleanup_chunks(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Chunk>> {
+        let chunks = self.query::<Chunk>(sql, params)?;
+        #[cfg(feature = "test-hooks")]
+        self.rows
+            .counting()
+            .counters()
+            .phases
+            .count_cleanup_chunk(chunks.iter().map(|chunk| chunk.bytes.len()).sum());
+        Ok(chunks)
+    }
+
+    fn append_scan(&self, effects: &[Effect]) -> Result<bool> {
+        let page: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::ScanCandidate(candidate) => Some(candidate.clone()),
+                _ => None,
+            })
+            .collect();
+        let Some(first) = page.first() else {
+            return Ok(false);
+        };
+        if !page.windows(2).all(|w| w[0].object.id < w[1].object.id) {
+            return Ok(false);
+        }
+        let mut next = 0i64;
+        let mut filled = 0;
+        if let Some(tail) = self
+            .query_cleanup_chunks(
+                "SELECT chunk,bytes FROM v3_candidates WHERE epoch=1 ORDER BY chunk DESC LIMIT 1",
+                &[],
+            )?
+            .pop()
+        {
+            let mut values = decode_chunk(&tail.bytes)?;
+            // Replayed or overlapping changes still use the sorted merge, so a
+            // repeated sighting replaces the same id instead of duplicating it.
+            if values
+                .last()
+                .is_none_or(|last| last.object.id >= first.object.id)
+            {
+                return Ok(false);
+            }
+            next = tail.chunk.checked_add(1).ok_or(Refusal::SetCorrupt)?;
+            filled = page.len().min(MEMBERS_PER_CHUNK - values.len());
+            if filled != 0 {
+                values.extend_from_slice(&page[..filled]);
+                self.exec(
+                    "UPDATE v3_candidates SET bytes=? WHERE epoch=1 AND chunk=?",
+                    &[blob(encode(&values)), SqlParam::Integer(tail.chunk)],
+                )?;
+            }
+        }
+        for values in page[filled..].chunks(MEMBERS_PER_CHUNK) {
+            self.exec(
+                "INSERT INTO v3_candidates(epoch,chunk,bytes) VALUES(1,?,?)",
+                &[SqlParam::Integer(next), blob(encode(&values.to_vec()))],
+            )?;
+            next = next.checked_add(1).ok_or(Refusal::SetCorrupt)?;
+        }
+        Ok(true)
     }
 }
 
@@ -398,6 +468,12 @@ impl<B: SqlBackend> SqlStore<'_, B> {
                 .take_while(|e| !matches!(e, Effect::CompleteCandidates))
                 .any(|e| matches!(e, Effect::Mark(_) | Effect::MarkReset));
         if !completed && !scanning {
+            return Ok(());
+        }
+        // A listing advances in key order. Preserve the existing packed rows
+        // (apart from filling the partial tail) instead of merging every page
+        // from the beginning. Promotion still validates the whole scan.
+        if load_scan && !completed && self.append_scan(effects)? {
             return Ok(());
         }
         // Index only the caller's effect batch, never the stored candidate sets.
