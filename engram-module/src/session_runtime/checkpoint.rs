@@ -20,9 +20,6 @@ pub(crate) struct CheckpointBatch {
     proofs: Vec<Uploaded>,
     #[serde(default)]
     replace_token: bool,
-    /// The local history that `tails` name records of.
-    #[serde(default)]
-    history: engram_store::SessionHistoryGeneration,
 }
 
 pub(crate) fn seal_prepared_tail(
@@ -81,9 +78,6 @@ pub(super) fn freeze_checkpoint(
         grant: None,
         proofs: Vec::new(),
         replace_token: false,
-        history: store
-            .session_history_generation(session)
-            .map_err(store_error)?,
     };
     if journal.checkpoint_batch.replace(batch).is_some() {
         return Err(failed("another checkpoint is pending".into()));
@@ -119,14 +113,9 @@ pub(super) fn resume_checkpoint(
         || signed.account_generation != ks.account_generation
         || signed.holder != ks.device_pseudonym
         || store.writer_claim_seq(session).map_err(store_error)? != Some(batch.token_claim_seq)
-        || store
-            .session_history_generation(session)
-            .map_err(store_error)?
-            != batch.history
     {
         // No CAS can have left while the checkpoint is here. A changed head,
-        // account generation or local history needs a new proposal from
-        // retained WAL.
+        // or account generation needs a new proposal from retained WAL.
         edit_batch(store, session, |journal| {
             journal.checkpoint_batch = None;
             Ok(())

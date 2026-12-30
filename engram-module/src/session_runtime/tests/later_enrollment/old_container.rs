@@ -549,10 +549,10 @@ fn staged_old_container_retry_own_replay_and_paused_admission() {
 }
 
 /// A save can stop between its claim and its first upload. If the chat then
-/// comes back from another computer with other messages, those are what has to
-/// reach the cloud, not the ones that the stopped save had sealed.
+/// comes back from another computer, everything has to reach the cloud: what
+/// the stopped save had sealed, and what was written on the other computer.
 #[test]
-fn staged_accept_drops_a_save_that_was_frozen_from_the_replaced_history() {
+fn staged_accept_finishes_a_save_that_stopped_before_the_chat_moved_away() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS
         .lock()
@@ -582,19 +582,26 @@ fn staged_accept_drops_a_save_that_was_frozen_from_the_replaced_history() {
         .is_some());
 
     release(&state, &target, id);
-    staged_accept(&state, &path, [0x9d; 16], id, &[b"agrees", b" new"]);
+    staged_accept(
+        &state,
+        &path,
+        [0x9d; 16],
+        id,
+        &[b"agrees", b" old", b" new"],
+    );
     let mut scheduler = SessionWriterScheduler::default();
     state.session_writer_scheduler_tick(&target, &mut scheduler);
     assert!(!store.session_has_old_container(id).unwrap());
     state
         .drive_session_writer(&target, &keys, id, false)
         .unwrap();
-    assert_eq!(
-        state.session_read(&params).unwrap()["records"],
-        json!([
-            {"stream":A,"offset":0,"walBytes":hex_bytes(b"agrees")},
-            {"stream":A,"offset":6,"walBytes":hex_bytes(b" new")},
-        ])
-    );
+    let saved = state.session_read(&params).unwrap();
+    let saved: String = saved["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["walBytes"].as_str().unwrap())
+        .collect();
+    assert_eq!(saved, hex_bytes(b"agrees old new"));
     close_state_and_remove_dir(state, &path);
 }

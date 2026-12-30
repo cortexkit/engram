@@ -63,10 +63,7 @@ impl HistoryTables {
 
 /// Identity to carry between calls. It contains no table handles, and must be
 /// checked against the live pointer in the same transaction as the next operation.
-/// The module keeps it in its own notes; without a value it names the history
-/// that a session had before any was replaced.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionHistoryGeneration(Option<i64>);
 
 impl SessionHistoryGeneration {
