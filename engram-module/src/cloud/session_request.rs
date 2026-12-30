@@ -3,8 +3,40 @@ use super::{
 };
 use crate::session::device_lease;
 
-#[cfg(test)]
 impl CloudTarget {
+    pub fn session_status(
+        &self,
+        account_id: [u8; 16],
+        session_ref: [u8; 16],
+    ) -> Result<serde_json::Value, CloudError> {
+        device_lease::status(self, account_id, session_ref)
+    }
+
+    pub(crate) fn for_container_comparison(
+        mut self,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.comparison_current = Some(std::sync::Arc::new(current));
+        self
+    }
+
+    pub(crate) fn without_comparison_check(mut self) -> Self {
+        self.comparison_current = None;
+        self
+    }
+
+    pub(super) fn check_comparison_request(&self) -> Result<(), CloudError> {
+        if self
+            .comparison_current
+            .as_ref()
+            .is_some_and(|current| !current())
+        {
+            return Err(CloudError::NotAsked);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn age_worker_token(&self, seconds: u64) {
         if let Some(state) = self.worker_tokens.token.lock().unwrap().as_mut() {
             state.exp_unix = state.exp_unix.saturating_sub(seconds);
@@ -112,6 +144,7 @@ impl CloudTarget {
             None => request,
         });
         let sent = device_lease::GrantTime::now().instant;
+        self.check_comparison_request()?;
         let reply = exchange(request)?;
         if reply.status != 200 {
             self.worker_tokens
