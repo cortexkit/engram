@@ -248,7 +248,10 @@ fn object_fixture(id: [u8; 16], bytes: Vec<u8>) -> R2Fixture {
 }
 
 fn genesis() -> (control::ControlRecord, SigningKey, [u8; 16]) {
-    let signer = SigningKey::from_bytes(&SOURCE_SEED);
+    genesis_with_signer(SigningKey::from_bytes(&SOURCE_SEED))
+}
+
+fn genesis_with_signer(signer: SigningKey) -> (control::ControlRecord, SigningKey, [u8; 16]) {
     let device = engram_core::cloud::sync::device_pseudonym(&signer.verifying_key().to_bytes());
     let record = control::sign_record(
         [0; 32],
@@ -299,9 +302,20 @@ fn backup_objects(
     rank: u8,
     damage: Option<&str>,
 ) -> (Backup, Vec<R2Fixture>) {
+    backup_objects_with_id(signer, device, head, rank, rank, damage)
+}
+
+fn backup_objects_with_id(
+    signer: &SigningKey,
+    device: [u8; 16],
+    head: [u8; 32],
+    rank: u8,
+    object: u8,
+    damage: Option<&str>,
+) -> (Backup, Vec<R2Fixture>) {
     use commit::{CommitHeader, Entry, Item, ItemKind, SignedCommit};
     use envelope::{Encoding, ObjectContext, ObjectType};
-    let id = [rank; 16];
+    let id = [object; 16];
     let entries = (0..if rank == 2 { 51 } else { 1 })
         .map(|i| Entry {
             entry_id: format!("example/unit-{i:02}"),
@@ -327,7 +341,7 @@ fn backup_objects(
         .iter()
         .enumerate()
         .map(|(index, piece)| {
-            let mut piece_id = [rank + 0x40; 16];
+            let mut piece_id = [object + 0x40; 16];
             piece_id[..8].copy_from_slice(&(index as u64).to_le_bytes());
             let piece = commit::seal_index_piece(
                 &BMK,
@@ -378,7 +392,7 @@ fn backup_objects(
     let context = ObjectContext {
         account_id: account_id(),
         keyset_id: KEYSET,
-        key_epoch: 0,
+        key_epoch: if damage == Some("epoch") { 1 } else { 0 },
         object_type: ObjectType::Manifest,
         object_id: id,
         encoding: Encoding::Zstd,
@@ -390,7 +404,9 @@ fn backup_objects(
         &commit.to_pieced_root_plaintext(&root).unwrap(),
     )
     .unwrap();
-    fixtures.push(object_fixture(id, wire));
+    if damage != Some("missing") {
+        fixtures.push(object_fixture(id, wire));
+    }
     (
         Backup {
             device: crate::hex16(&device),
@@ -436,18 +452,18 @@ fn publish_fixtures(
     }).unwrap();
 }
 
-fn call_vectors(value: &Value) {
+fn call_vectors(name: &str, value: &Value) {
     let root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/engram-restore-preview-calls-v1");
     let mut bytes = serde_json::to_string_pretty(value).unwrap();
     bytes.push('\n');
     if std::env::var_os("ENGRAM_RECORD_RESTORE_PREVIEW").is_some() {
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("cases.received.json"), bytes).unwrap();
+        std::fs::write(root.join(format!("{name}.received.json")), bytes).unwrap();
     } else {
         assert_eq!(
             bytes,
-            std::fs::read_to_string(root.join("cases.json")).unwrap()
+            std::fs::read_to_string(root.join(format!("{name}.json"))).unwrap()
         );
     }
 }
@@ -534,6 +550,10 @@ fn restore_preview_real_worker_dispatch_reads_without_enrollment_or_writes() {
         .block_on(dispatch(&state, direct(), SOURCES, json!({})))
         .1;
     assert_eq!(answer["code"], "cloud_update_required");
+    assert_eq!(
+        answer["message"],
+        "The backup service can't show your backups on a new computer yet. Try again later."
+    );
     for marker in [
         "restore-preview-enabled",
         "account-erase-test",
@@ -661,6 +681,10 @@ fn restore_preview_real_worker_dispatch_reads_without_enrollment_or_writes() {
         let (kind, reply) = rt.block_on(dispatch(&state, direct(), INVENTORY, json!(backup)));
         assert_eq!(kind, FrameType::Error);
         assert_eq!(reply["code"], "object_corrupt", "{reply}");
+        assert_eq!(
+            reply["message"],
+            "This backup is damaged. Choose another one."
+        );
     }
     change_corrupt_visibility(&mut worker, 3);
     let new_record = control::sign_record(
@@ -748,6 +772,12 @@ fn restore_preview_real_worker_dispatch_reads_without_enrollment_or_writes() {
         rt.block_on(dispatch(&state, candidate(), TRY, attempt())).1,
         try_reply(&recorded, "old_form")
     );
+    let (_, reply) = rt.block_on(dispatch(&state, direct(), SOURCES, json!({})));
+    assert_eq!(reply["code"], "recovery_uses_old_code");
+    assert_eq!(
+        reply["message"],
+        "These backups open with your old recovery code, not with recovery words."
+    );
     let response = worker::local_http_client().build().unwrap().post(format!("{}/__account-erase-test/erase", worker.base_url()))
         .header("content-type", "application/json")
         .body(json!({"account_id":ACCOUNT,"deletion_id":ulid::encode([0x71;16]),"started_at_ms":NOW_US/1_000}).to_string())
@@ -780,7 +810,174 @@ fn restore_preview_real_worker_dispatch_reads_without_enrollment_or_writes() {
     assert!(state.restore_preview.slot.lock().unwrap().opened.is_none());
     drop(state);
     let _ = std::fs::remove_dir_all(home);
-    call_vectors(&recorded_calls);
+    call_vectors("cases", &recorded_calls);
+}
+
+#[test]
+fn restore_preview_unreadable_roots_do_not_hide_other_backups() {
+    let Some(wrangler) = worker::runtime_or_skip() else {
+        return;
+    };
+    let recorded = RecordedVault::new();
+    let mut peers = [1, 2, 3].map(|seed| {
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        let device = engram_core::cloud::sync::device_pseudonym(&key.verifying_key().to_bytes());
+        (key, device)
+    });
+    peers.sort_by_key(|(_, id)| *id);
+    let [(left_key, left), (signer, _), (right_key, right)] = peers;
+    let (genesis, signer, middle) = genesis_with_signer(signer);
+    let genesis_head = control::record_hash(&genesis);
+    let add = |parent, seq, key: &SigningKey, device| {
+        control::sign_record(
+            parent,
+            seq,
+            &signer,
+            control::RecordBody::RosterAdd {
+                new_pubkey: key.verifying_key().to_bytes(),
+                device_pseudonym: device,
+                ts: seq + 1,
+            },
+        )
+    };
+    let add_left = add(genesis_head, 1, &left_key, left);
+    let add_right = add(control::record_hash(&add_left), 2, &right_key, right);
+    let head = control::record_hash(&add_right);
+    let mut objects = vec![wrapper_fixture(&recorded, genesis_head)];
+    let mut backups = Vec::new();
+    for (index, damage) in [
+        None,
+        Some("missing"),
+        Some("signature"),
+        None,
+        Some("epoch"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (backup, fixtures) = backup_objects(&signer, middle, head, index as u8 + 1, damage);
+        objects.extend(fixtures);
+        backups.push(backup);
+    }
+    let mut peers = Vec::new();
+    for (key, device, object) in [(&left_key, left, 0x11), (&right_key, right, 0x12)] {
+        let (backup, fixtures) = backup_objects_with_id(key, device, head, 1, object, None);
+        objects.extend(fixtures);
+        peers.push(backup);
+    }
+    let mut worker = WorkerHarness::start(wrangler, &objects).unwrap();
+    std::fs::write(worker.persist_dir().join("restore-preview-enabled"), []).unwrap();
+    worker.restart().unwrap();
+    publish_fixtures(&mut worker, &genesis, middle, &backups);
+    let mut client = worker.client_for_account(account_id()).unwrap();
+    for (record, devices) in [
+        (add_left, vec![middle, left]),
+        (add_right, vec![middle, left, right]),
+    ] {
+        client
+            .mint_worker_token(account_id(), &signer, record.parent, 1)
+            .unwrap();
+        let response = client
+            .post_v2(
+                account_id(),
+                "roster",
+                &json!({
+                    "operation":"control_head_cas", "expected_head":record.parent,
+                    "new_head":control::record_hash(&record), "seq":record.seq,
+                    "record":control::record_to_bytes(&record), "devices":devices,
+                }),
+                V2Credential::WorkerToken,
+            )
+            .unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+    }
+    worker.with_worker_stopped(|dir| {
+        let (db, _) = worker::open_account_do(dir, account_id())?;
+        for backup in &peers {
+            db.execute_batch(&format!(
+                "INSERT OR IGNORE INTO v3_floors(device) VALUES(x'{device}');
+                 INSERT INTO v3_generations(device,rank,manifest_id,published_at,head_hash,state,quarantined_at,object_count,payload,size_bytes)
+                 VALUES(x'{device}',1,x'{manifest}',200,x'{hash}',0,NULL,1,x'',4096);",
+                device=backup.device, manifest=backup.manifest_id, hash=backup.commit_hash,
+            )).map_err(|e| e.to_string())?;
+        }
+        db.execute_batch("UPDATE v3_generations SET state=3 WHERE rank>3;").map_err(|e| e.to_string())
+    }).unwrap();
+
+    let mut state = EngramState::default();
+    state.settings.test_cloud_url(&worker.base_url());
+    state.restore_preview.enabled = true;
+    state.restore_preview.recorded_vault = Some(recorded);
+    let state = Arc::new(state);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let call =
+        |method, params| rt.block_on(dispatch(&state, binding(Principal::Direct), method, params));
+    let (kind, computers) = call(SOURCES, json!({}));
+    assert_eq!(kind, FrameType::Response, "{computers}");
+    let rows = computers["result"]["computers"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, peer) in [(&rows[0], &peers[0]), (&rows[2], &peers[1])] {
+        assert_eq!(row["device"], peer.device);
+        assert_eq!(row["newest"]["made_at_ms"], NOW_US / 1_000);
+        assert!(row["newest"].get("unreadable").is_none());
+    }
+    assert_eq!(
+        rows[1],
+        json!({
+            "device": backups[2].device, "name": DEVICE_NAME, "more_backups": true,
+            "newest": {
+                "account_id": ACCOUNT, "manifest_id": backups[2].manifest_id,
+                "commit_hash": backups[2].commit_hash, "download_bytes": 4096, "unreadable": true,
+            },
+        })
+    );
+    worker
+        .with_worker_stopped(|dir| {
+            let (db, _) = worker::open_account_do(dir, account_id())?;
+            db.execute_batch("UPDATE v3_generations SET state=0 WHERE rank>3;")
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    let device = json!({"device":backups[0].device});
+    let (kind, history) = call(SOURCES, device.clone());
+    assert_eq!(kind, FrameType::Response, "{history}");
+    let rows = history["result"]["backups"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    for (row, backup) in rows.iter().zip(backups.iter().rev()) {
+        assert_eq!(row["manifest_id"], backup.manifest_id);
+    }
+    // The rank-2 row remains in the list, but its root is gone by object read.
+    for (index, refusal) in [
+        (0, "recovery_incomplete"),
+        (2, "object_corrupt"),
+        (3, "backup_unavailable"),
+    ] {
+        let backup = &backups[4 - index];
+        assert_eq!(
+            rows[index],
+            json!({
+                "device": backup.device, "account_id": ACCOUNT, "manifest_id": backup.manifest_id,
+                "commit_hash": backup.commit_hash, "download_bytes": 4096, "unreadable": true,
+            })
+        );
+        let (kind, reply) = call(INVENTORY, json!(backup));
+        assert_eq!(kind, FrameType::Error);
+        assert_eq!(reply["code"], refusal, "{reply}");
+    }
+    for index in [1, 4] {
+        assert_eq!(rows[index]["made_at_ms"], NOW_US / 1_000);
+        assert!(rows[index].get("unreadable").is_none());
+    }
+    call_vectors(
+        "unreadable",
+        &json!([
+            {"op":SOURCES,"params":{},"reply":computers},
+            {"op":SOURCES,"params":device,"reply":history},
+        ]),
+    );
 }
 
 #[tokio::test]

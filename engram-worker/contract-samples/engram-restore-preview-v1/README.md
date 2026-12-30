@@ -81,7 +81,11 @@ empty exact-selection page is final only when the cursor is null. Unknown or
 repeated members and partial selections are refused. Pages reflect live state
 and are not snapshots. A published backup may carry forward entries from its
 predecessor; those entries keep their own capture times. The program
-authenticates each root before displaying a backup.
+authenticates each root before displaying its signed facts. If one root is
+damaged, lacks a usable epoch key or can no longer be fetched, the program
+keeps its listing row and marks it unreadable, without a signed capture time or
+computer identity. The Worker does not set that flag: its list can still contain
+a row whose object is gone by the time the program requests it.
 `has_two_control_slots` says whether the observed head has room for a recovery
 reset and its key confirmation; it does not reserve those slots.
 

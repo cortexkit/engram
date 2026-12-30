@@ -158,14 +158,7 @@ impl CloudBackup {
         manifest: &AuthenticatedManifest,
         device: bool,
     ) -> Value {
-        let mut reply = json!({
-            "account_id": engram_core::ulid::encode(opened.roster.account_id),
-            "manifest_id": self.ids.manifest_id,
-            "commit_hash": self.ids.commit_hash,
-        });
-        if device {
-            reply["device"] = json!(self.ids.device);
-        }
+        let mut reply = self.display_ids(opened, device);
         if let Some(stamp) = manifest
             .read_times()
             .into_values()
@@ -173,6 +166,18 @@ impl CloudBackup {
             .filter(|stamp| *stamp != 0)
         {
             reply["made_at_ms"] = json!(stamp / 1_000);
+        }
+        reply
+    }
+
+    fn display_ids(&self, opened: &Opened, device: bool) -> Value {
+        let mut reply = json!({
+            "account_id": engram_core::ulid::encode(opened.roster.account_id),
+            "manifest_id": self.ids.manifest_id,
+            "commit_hash": self.ids.commit_hash,
+        });
+        if device {
+            reply["device"] = json!(self.ids.device);
         }
         reply
     }
@@ -305,12 +310,26 @@ pub(super) async fn read(
         {
             return Err(Failure::Unreachable);
         }
-        let root = row.root(gateway, opened, proof).await?;
-        if params.device.is_some() {
-            answers.push(row.with_list_sizes(row.display(opened, &root.manifest, true)));
+        let root = match row.root(gateway, opened, proof).await {
+            Ok(root) => Some(root),
+            Err(Failure::Corrupt | Failure::Incomplete | Failure::BackupUnavailable) => None,
+            Err(error) => return Err(error),
+        };
+        let device_history = params.device.is_some();
+        let backup = match &root {
+            Some(root) => row.display(opened, &root.manifest, device_history),
+            None => {
+                let mut backup = row.display_ids(opened, device_history);
+                backup["unreadable"] = json!(true);
+                backup
+            }
+        };
+        let backup = row.with_list_sizes(backup);
+        if device_history {
+            answers.push(backup);
             continue;
         }
-        let mut newest = row.with_list_sizes(row.display(opened, &root.manifest, false));
+        let mut newest = backup;
         let until = newest
             .as_object_mut()
             .and_then(|object| object.remove("restorable_until_ms"));
@@ -321,7 +340,7 @@ pub(super) async fn read(
         if let Some(name) = name(&page.device_names, opened, &row.ids.device) {
             computer["name"] = json!(name);
         }
-        if let Some(source) = root.source {
+        if let Some(source) = root.and_then(|root| root.source) {
             let machine_id = crate::hex16(&source.machine_id);
             computer["machine_id"] = json!(machine_id);
             if let Some(id) = source.account_fingerprint {

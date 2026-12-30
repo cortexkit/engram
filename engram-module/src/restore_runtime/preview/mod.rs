@@ -90,7 +90,7 @@ impl Failure {
             ),
             Self::OldForm => (
                 "recovery_uses_old_code",
-                "These backups open with your old recovery code.",
+                "These backups open with your old recovery code, not with recovery words.",
             ),
             Self::Incomplete => (
                 "recovery_incomplete",
@@ -102,12 +102,12 @@ impl Failure {
             ),
             Self::OldCloud => (
                 "cloud_update_required",
-                "Your backups are on a service that does not support preview yet.",
+                "The backup service can't show your backups on a new computer yet. Try again later.",
             ),
             Self::BackupUnavailable => {
                 ("backup_unavailable", "That backup is no longer available.")
             }
-            Self::Corrupt => ("object_corrupt", "The backup could not be verified."),
+            Self::Corrupt => ("object_corrupt", "This backup is damaged. Choose another one."),
             Self::RateLimited(_) => (
                 "restore_rate_limited",
                 "Too many requests were made; try again in a moment.",
