@@ -11,6 +11,7 @@ pub(crate) mod preview;
 pub(crate) mod private_target;
 pub(crate) mod recovery;
 pub(crate) mod repeated_reads;
+pub(crate) mod scratch;
 mod selection;
 pub(crate) mod source;
 pub(crate) use job_plan::validate_job_params;

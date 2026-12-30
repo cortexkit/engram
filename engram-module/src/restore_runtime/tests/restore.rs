@@ -779,6 +779,84 @@ fn original_restore_refuses_whole_entries_with_overlapping_nested_project_target
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[test]
+fn backup_after_an_original_file_restore_omits_retained_sibling_copies_but_keeps_lookalikes() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("project");
+    repos::tests::init_repo(&root, "docs/\n");
+    let docs = root.join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    let note = docs.join("note.txt");
+    std::fs::write(&note, "backed up").unwrap();
+    register_test_roots(&state, vec![root.clone()]);
+    let capture = || {
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap()
+    };
+    let entry = repos::entry_id(&root, "docs");
+    let first = capture();
+    std::fs::write(&note, "original before restore").unwrap();
+    let restored = state
+        .restore_run(&json!({
+            "generation": first["generation"], "paths": [format!("{entry}/note.txt")],
+            "overwrite": true,
+        }))
+        .unwrap();
+    let kept = PathBuf::from(restored["preRestoreBackup"].as_str().unwrap());
+    let journal = state
+        .store
+        .as_ref()
+        .unwrap()
+        .restore_run_summaries()
+        .unwrap();
+    assert_eq!(journal.len(), 1);
+    let scratch =
+        engram_core::restore::target_scratch_dir(&note, &hex16(&journal[0].restore_id)).unwrap();
+    let local_copy = scratch.join("restore-backups");
+    if local_copy != kept {
+        // Put the actual undo bytes where a restore on another volume keeps them,
+        // without requiring a second volume on every test machine.
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::rename(kept, &local_copy).unwrap();
+    }
+    let original = std::fs::read_dir(&local_copy)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::read(&original).unwrap(),
+        b"original before restore"
+    );
+
+    let similar_dir = ".note.txt.engram-restore-11111111111111111111111111111111";
+    let similar_file = ".note.txt.engram-restore-22222222222222222222222222222222";
+    std::fs::create_dir(docs.join(similar_dir)).unwrap();
+    std::fs::write(docs.join(similar_dir).join("personal.txt"), "not scratch").unwrap();
+    std::fs::write(docs.join(similar_file), "also not scratch").unwrap();
+    let second = capture();
+    let staged = run_journal(&state, &second);
+    let mut files: Vec<_> = staged.entries[&entry]
+        .iter()
+        .map(|item| item.path.clone())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            format!("{similar_dir}/personal.txt"),
+            similar_file.into(),
+            "note.txt".into()
+        ]
+    );
+    assert_eq!(std::fs::read(original).unwrap(), b"original before restore");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// A project can list a single file. A restore replaces only that file, so
 /// nothing would move the log of an old database away from beside it.
 #[test]

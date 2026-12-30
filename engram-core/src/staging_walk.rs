@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{
     refuse_symlink_root, CaptureMechanism, CapturePlan, CaptureRoots, EntryRoot, PageDbClosureNeed,
-    StageError,
+    StageError, StagedItem,
 };
 
 #[path = "staging_source.rs"]
@@ -14,6 +14,19 @@ use source::{exceeds_plain_file_limit, in_use, refused_open, Kind};
 pub(super) use source::{read_open_file, FiletreeSource, SealRead};
 
 pub(super) type PrunedPaths = BTreeSet<Vec<OsString>>;
+
+/// A zero-byte file: an item with no data references.
+pub(super) fn empty_item(path: String) -> StagedItem {
+    StagedItem {
+        path,
+        mode: 0o644,
+        raw_len: 0,
+        digest: *blake3::hash(&[]).as_bytes(),
+        is_db: false,
+        chunks: Vec::new(),
+        closure_only: Vec::new(),
+    }
+}
 
 fn folded_components(path: &Path) -> Vec<OsString> {
     path.components()
@@ -366,8 +379,15 @@ impl CaptureRoots<'_> {
         let source = source.skipping_unreadable(
             is_settings || entry.filled_by_people || matches!(entry.root, EntryRoot::Workspace(_)),
         );
-        let walked = walk_files_pruning(&source, &root, false, &prunes, expected)
-            .map_err(|error| error.at_source(&root))?;
+        let walked = walk_files_pruning(
+            &source,
+            &root,
+            false,
+            &prunes,
+            &plan.restore_scratch_dirs,
+            expected,
+        )
+        .map_err(|error| error.at_source(&root))?;
         for file in walked.regular {
             if !filetree_item_path(&root, &file, basename.as_deref())
                 .is_some_and(|path| crate::restore::validate_restore_path(&path))
@@ -611,9 +631,18 @@ pub(super) fn walk_files_pruning(
     root: &Path,
     report_links: bool,
     prunes: &PrunedPaths,
+    restore_scratch_dirs: &BTreeSet<PathBuf>,
     expected_file: Option<bool>,
 ) -> Result<WalkedFiles, StageError> {
-    walk_files_filtered(source, root, report_links, prunes, expected_file, |_| {})
+    walk_files_filtered(
+        source,
+        root,
+        report_links,
+        prunes,
+        restore_scratch_dirs,
+        expected_file,
+        |_| {},
+    )
 }
 
 #[cfg(test)]
@@ -632,6 +661,7 @@ pub(super) fn walk_files_with_handoff(
         root,
         report_links,
         &BTreeSet::new(),
+        &BTreeSet::new(),
         None,
         before_read_dir,
     )
@@ -644,10 +674,17 @@ fn walk_files_filtered(
     root: &Path,
     report_links: bool,
     prunes: &PrunedPaths,
+    restore_scratch_dirs: &BTreeSet<PathBuf>,
     expected_file: Option<bool>,
     mut before_read_dir: impl FnMut(&Path),
 ) -> Result<WalkedFiles, StageError> {
     let mut walked = WalkedFiles::default();
+    if root
+        .ancestors()
+        .any(|path| restore_scratch_dirs.contains(path))
+    {
+        return Ok(walked);
+    }
     if is_pruned(root, prunes) {
         walked.pruned.push(root.to_path_buf());
         return Ok(walked);
@@ -695,6 +732,9 @@ fn walk_files_filtered(
             match directory.child_kind(name) {
                 Ok(Kind::Link) if !report_links => {}
                 Ok(Kind::Link | Kind::Other) => walked.non_regular.push(path),
+                // Match the exact directory from the journal, not a folded
+                // alias that could be a different name on this filesystem.
+                Ok(Kind::Directory) if restore_scratch_dirs.contains(&path) => {}
                 Ok(Kind::Directory) => stack.push(path),
                 Ok(Kind::File) => walked.regular.push(path),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

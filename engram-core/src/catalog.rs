@@ -310,6 +310,8 @@ pub struct CapturePlan {
     /// that backs up this folder has any
     /// ([`share_settings_exclusions`](crate::staging::share_settings_exclusions)).
     pub settings_exclusions: crate::staging::SettingsExclusions,
+    /// Local restore scratch directories attributed to this computer's journal.
+    pub restore_scratch_dirs: std::sync::Arc<std::collections::BTreeSet<PathBuf>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -507,6 +509,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
         excluded,
         excluded_filetrees,
         settings_exclusions: Default::default(),
+        restore_scratch_dirs: Default::default(),
     })
 }
 
