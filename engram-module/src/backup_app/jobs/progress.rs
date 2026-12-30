@@ -195,6 +195,18 @@ impl Job {
                     progress.status.result = Some(result);
                 }
                 Err(refusal) => {
+                    if kind == BackupJobKind::Restore {
+                        // A later failure does not undo earlier commits. Use
+                        // the same evidence as recovery after a daemon restart.
+                        progress.status.damaged = self
+                            .scope
+                            .store
+                            .restore_rows_shared(self.id)
+                            .map(|(entries, detail)| {
+                                super::recovery::installed_damaged(&entries, detail.as_deref())
+                            })
+                            .unwrap_or_default();
+                    }
                     // Legacy transport errors can include the caller's URL.
                     // Persist the classification without logging credentials.
                     progress.status.fail(refusal.redact_params(params));

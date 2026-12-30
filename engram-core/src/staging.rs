@@ -41,9 +41,9 @@ mod payload;
 pub use faults::{RefuseSourceFaults, SourceFault, SourceFaults};
 pub(crate) use filetree_walk::foreign_settings_paths;
 use filetree_walk::{
-    bounded_path_report, check_workspace_root_kind, declared_filetree_basename, filetree_item_path,
-    filetree_source_root, is_engram_settings, non_regular_skip_reason, read_open_file,
-    walk_files_pruning, FiletreeSource, SealRead,
+    bounded_path_report, check_workspace_root_kind, declared_filetree_basename, empty_item,
+    filetree_item_path, filetree_source_root, is_engram_settings, non_regular_skip_reason,
+    read_open_file, walk_files_pruning, FiletreeSource, SealRead,
 };
 pub use filetree_walk::{
     settings_without_a_copy, share_settings_exclusions, SettingsExclusions, SettingsMissing,
@@ -1576,9 +1576,15 @@ impl Staging<'_> {
                     source.approved_digest =
                         plan.approved_file_digests.get(&entry.entry_id).copied();
                     source.disk_room = disk_room;
-                    let mut walked =
-                        walk_files_pruning(&source, &root, report_links, &prunes, expected_file)
-                            .map_err(|error| error.at_source(&root))?;
+                    let mut walked = walk_files_pruning(
+                        &source,
+                        &root,
+                        report_links,
+                        &prunes,
+                        &plan.restore_scratch_dirs,
+                        expected_file,
+                    )
+                    .map_err(|error| error.at_source(&root))?;
                     journal.record_pruned(
                         &entry.entry_id,
                         &root,
@@ -2916,19 +2922,6 @@ struct ReusedMember {
     row: crate::dedup::MemberRow,
 }
 
-/// A zero-byte file: an item with no data references.
-fn empty_item(path: String) -> StagedItem {
-    StagedItem {
-        path,
-        mode: 0o644,
-        raw_len: 0,
-        digest: *blake3::hash(&[]).as_bytes(),
-        is_db: false,
-        chunks: Vec::new(),
-        closure_only: Vec::new(),
-    }
-}
-
 /// The pack being filled by one packing stream.
 #[derive(Default)]
 struct PackStream {
@@ -3860,6 +3853,7 @@ mod sweep_tests {
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
             settings_exclusions: Default::default(),
+            restore_scratch_dirs: Default::default(),
             approved_file_digests: Default::default(),
         };
         let bmk = [0x42u8; 32];
@@ -4890,6 +4884,7 @@ mod capture_hold_tests {
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
             settings_exclusions: Default::default(),
+            restore_scratch_dirs: Default::default(),
             approved_file_digests: Default::default(),
         }
     }

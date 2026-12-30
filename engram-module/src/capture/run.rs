@@ -807,7 +807,15 @@ impl EngramState {
             GenerationScope::Partial
         };
         let mut absent_sources: Vec<AbsentPortableSource> = Vec::new();
+        let restore_scratch_dirs = Arc::new(
+            crate::restore_runtime::scratch::journaled_sibling_dirs(
+                store,
+                &kf.data_dir().join("restore"),
+            )
+            .map_err(store_error)?,
+        );
         for (module_id, plan, source_root) in &mut capture_set {
+            plan.restore_scratch_dirs = Arc::clone(&restore_scratch_dirs);
             // A restore marker is local to the module's data root. Omit it before
             // preflight so an absent or unreadable marker can't trigger carry.
             // Earlier backups don't record source placement; an item with this
@@ -822,6 +830,14 @@ impl EngramState {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
                     .with_workspaces(&repo_discovery.roots);
+            plan.include.retain(|entry| {
+                roots.resolve(entry.root).map_or(true, |root| {
+                    !root
+                        .join(&entry.rel_path)
+                        .ancestors()
+                        .any(|path| restore_scratch_dirs.contains(path))
+                })
+            });
             self.check_restore_recovery_paths(plan.include.iter().filter_map(|entry| {
                 roots
                     .resolve(entry.root)

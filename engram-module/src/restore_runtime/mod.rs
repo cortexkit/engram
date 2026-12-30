@@ -11,6 +11,7 @@ pub(crate) mod preview;
 pub(crate) mod private_target;
 pub(crate) mod recovery;
 pub(crate) mod repeated_reads;
+pub(crate) mod scratch;
 mod selection;
 pub(crate) mod source;
 pub(crate) use job_plan::validate_job_params;
@@ -913,7 +914,11 @@ impl EngramState {
                 target_root.map(std::path::Path::new),
                 &database_names,
             )?,
-            None => (entries, ScopedPaths::default()),
+            None => {
+                // Whole entries can still name nested targets in separate projects.
+                selection::refuse_overlapping_targets(targets.values())?;
+                (entries, ScopedPaths::default())
+            }
         };
         for entry in &entries {
             refuse_mixed_database(&entry.entry_id, &targets, &labels)?;
@@ -1021,7 +1026,7 @@ impl EngramState {
             store,
             restore_id,
             job: job.map(Arc::as_ref),
-            origin: Some(origin),
+            origin: Some((origin, &labels)),
             detail: RestoreJournalDetail {
                 paths: requested_paths.clone(),
                 target_root: target_root.map(PathBuf::from).unwrap_or_default(),

@@ -45,7 +45,7 @@ impl RestoreJournalDetail {
 /// module store before the corresponding filesystem step.
 pub(crate) struct StoreJournal<'a> {
     pub(crate) job: Option<&'a crate::backup_app::jobs::Job>,
-    pub(crate) origin: Option<super::source::RestoreOrigin>,
+    pub(super) origin: Option<(super::source::RestoreOrigin, &'a super::ScopedPaths)>,
     pub(crate) store: &'a engram_store::EngramStore,
     pub(crate) restore_id: [u8; 16],
     pub(crate) detail: RestoreJournalDetail,
@@ -389,8 +389,9 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
         let write = || {
             let detail = || serde_json::to_vec(&self.detail);
             let association = match (state, self.origin) {
-                (S::Committed, Some(origin)) => origin
-                    .restored_module(entry_id)
+                // A selected child's generated swap ID doesn't name its module.
+                (S::Committed, Some((origin, labels))) => origin
+                    .restored_module(labels.original_entry(entry_id))
                     .map(|module| (module, origin.author)),
                 _ => None,
             };

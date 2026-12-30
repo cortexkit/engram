@@ -564,23 +564,29 @@ impl RestoreSelection {
                 });
             }
         }
-        let mut seen = BTreeSet::new();
-        for target in targets.values() {
-            let key = engram_core::path_identity::filesystem_path_comparison_key(
-                &target.to_string_lossy(),
-            );
-            if !seen.insert(PathBuf::from(key)) {
-                return Err(("invalid_request".into(), "restore targets overlap".into()));
-            }
-        }
-        if seen
-            .iter()
-            .any(|target| target.ancestors().skip(1).any(|p| seen.contains(p)))
-        {
-            return Err(("invalid_request".into(), "restore targets overlap".into()));
-        }
+        refuse_overlapping_targets(targets.values())?;
         Ok((scoped, labels))
     }
+}
+
+pub(super) fn refuse_overlapping_targets<'a>(
+    targets: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<(), Refusal> {
+    let mut seen = BTreeSet::new();
+    for target in targets {
+        let key =
+            engram_core::path_identity::filesystem_path_comparison_key(&target.to_string_lossy());
+        if !seen.insert(PathBuf::from(key)) {
+            return Err(("invalid_request".into(), "restore targets overlap".into()));
+        }
+    }
+    if seen
+        .iter()
+        .any(|target| target.ancestors().skip(1).any(|p| seen.contains(p)))
+    {
+        return Err(("invalid_request".into(), "restore targets overlap".into()));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -594,6 +600,10 @@ struct Label {
 }
 
 impl ScopedPaths {
+    pub(super) fn original_entry<'a>(&'a self, id: &'a str) -> &'a str {
+        self.0.get(id).map_or(id, |label| &label.entry)
+    }
+
     pub(super) fn selector<'a>(&'a self, id: &'a str) -> &'a str {
         self.0.get(id).map_or(id, |label| &label.selector)
     }

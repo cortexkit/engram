@@ -534,6 +534,99 @@ fn boot_recovers_restore_and_export_jobs_even_after_more_than_a_week() {
     }
 }
 
+#[tokio::test]
+async fn a_failed_restore_job_reports_only_damage_in_committed_entries_after_restart() {
+    use crate::restore_runtime::tests::damaged::{backed_up, Damaged};
+    let _kdf_slot = crate::test_support::kdf();
+    let (home, mut state, generation) = {
+        let Damaged {
+            home,
+            state,
+            generation,
+            ..
+        } = backed_up("b");
+        (home, state, generation)
+    };
+    state.operator = crate::operator_confirm::Connection::new(&["operator.confirm".into()]);
+    let mut recorded = Vec::new();
+    let state = Arc::new(state);
+    for (index, error_entry) in ["healthy/files", "cingulate/approvals"]
+        .into_iter()
+        .enumerate()
+    {
+        let target = home.join(format!("restored-{index}"));
+        *state.backup_jobs.test_before_run.lock().unwrap() = Some(Box::new(move || {
+            RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |id, _| {
+                    if id == error_entry {
+                        return Err("injected: replacement failed validation".into());
+                    }
+                    Ok(())
+                }));
+            });
+        }));
+        let (tx, mut rx) = mpsc::channel(10);
+        request(
+            &state,
+            &tx,
+            1,
+            RESTORE_START,
+            json!({
+                "generation": generation, "targetRoot": target,
+                "requestKey": format!("partial-{index}"),
+            }),
+        )
+        .await;
+        let (corr, prompt) = next(&mut rx, FrameType::Request).await;
+        approve(&state, corr, prompt);
+        let started = next(&mut rx, FrameType::Response).await.1;
+        let id = crate::hex_to_16(started["jobId"].as_str().unwrap()).unwrap();
+        request(&state, &tx, 2, WATCH, json!({"jobId": started["jobId"]})).await;
+        let status = loop {
+            let (_, status) = next(&mut rx, FrameType::StreamData).await;
+            if status["phase"] == "failed" {
+                break status;
+            }
+        };
+        assert_eq!(next(&mut rx, FrameType::StreamEnd).await.0, 2);
+        assert_eq!(status["refusal"]["code"], "restore_failed", "{status}");
+        assert!(!target.join("healthy_files").exists());
+        let committed_damaged = error_entry == "healthy/files";
+        assert_eq!(
+            target.join("cingulate_approvals/approvals.db").is_file(),
+            committed_damaged
+        );
+        if committed_damaged {
+            let damaged = status["damaged"]
+                .as_array()
+                .expect("the committed database warning");
+            assert_eq!(damaged.len(), 1);
+            assert_eq!(damaged[0]["entryId"], "cingulate/approvals");
+            assert_eq!(damaged[0]["path"], "approvals.db");
+            assert_eq!(
+                damaged[0]["causes"][0]["code"],
+                "restore_database_damaged_as_is"
+            );
+        } else {
+            assert!(status.get("damaged").is_none(), "{status}");
+        }
+        recorded.push((id, status));
+    }
+    drop(state);
+    let (_, state) = crate::test_support::ceremony_test_state_at(home.join("engram"));
+    let state = Arc::new(state);
+    state.recover_pending_restore_runs().unwrap();
+    recover_jobs(&state).unwrap();
+    for (id, status) in recorded {
+        assert_eq!(
+            reply_causes::observe_status_and_watch(&state, id, RESTORE_STATUS).await,
+            status
+        );
+    }
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// The daemon can stop between the check of a restored database and the reply.
 #[tokio::test]
 async fn a_crash_after_the_restore_doesnt_lose_that_a_database_was_damaged() {

@@ -25,18 +25,13 @@ pub(crate) fn validate_job_params(params: &Value, device: [u8; 16]) -> Result<()
     }
     super::damaged::allowed(params, false)?;
     let remote = requested_generation_device(params)?.is_some_and(|id| id != device);
-    match params.get("generation") {
-        None | Some(Value::Null) if remote => Err((
+    if super::identity::generation_number(params)?.is_none() && remote {
+        return Err((
             "generation_required".into(),
             "Name the generation of the other computer to restore.".into(),
-        )),
-        None | Some(Value::Null) => Ok(()),
-        Some(rank) if rank.as_u64().is_some_and(|n| n > 0 && n <= i64::MAX as u64) => Ok(()),
-        _ => Err((
-            "invalid_request".into(),
-            "generation must be a positive generation number".into(),
-        )),
+        ));
     }
+    Ok(())
 }
 
 pub(crate) struct JobReads {
