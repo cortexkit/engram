@@ -95,6 +95,10 @@ struct Held {
     asked: Vec<u64>,
     /// Refuse every change to a stored reservation, as an older Worker does.
     no_extensions: bool,
+    /// How many more extensions to grant, if there is a limit.
+    extensions_left: Option<usize>,
+    /// Requests for an extension that get lost on their way here.
+    lose_requests: usize,
     /// Store what the next request asks for, but lose the answer.
     lose_answer: bool,
     /// How long the answer to a commit takes.
@@ -317,8 +321,17 @@ impl Edge {
             } => {
                 held.asked.push(expires_at);
                 let changed = held.until.is_some_and(|until| until != expires_at);
-                if self.over(held.until) || (changed && held.no_extensions) {
+                if changed && held.lose_requests > 0 {
+                    held.lose_requests -= 1;
+                    return None;
+                }
+                if self.over(held.until)
+                    || (changed && (held.no_extensions || held.extensions_left == Some(0)))
+                {
                     return Some(Err(r#"{"code":"claim_batch_conflict"}"#));
+                }
+                if let Some(left) = held.extensions_left.as_mut().filter(|_| changed) {
+                    *left -= 1;
                 }
                 held.until = held.until.max(Some(expires_at));
                 if std::mem::take(&mut held.lose_answer) {
@@ -599,6 +612,107 @@ fn an_upload_is_extended_after_another_computer_changed_the_account() {
         .unwrap();
     edge.assert_stored_once(9);
     assert_eq!(reads.load(SeqCst), 1);
+}
+
+/// Upload `hours` objects, each of which takes an hour of the simulated time.
+/// So an extension is asked for exactly when it is due, which gains the least.
+fn upload_for(
+    hours: usize,
+    name: &str,
+    held: Held,
+) -> (Arc<Edge>, Result<serde_json::Value, CloudError>) {
+    let clock = Clock::start();
+    let time = Arc::clone(&clock.0);
+    let (edge, url) = Edge::with_clock(&clock, move |_, _| {
+        time.fetch_add(HOUR_MS, SeqCst);
+        PutReply::Stored
+    });
+    *edge.seen.held.lock().unwrap() = held;
+    // The manifest is one of the objects.
+    let (_directory, publication) = Publication::staged(name, &vec![2_000; hours - 1]);
+    let result = publication.publish(&url, 1, ONE_MINUTE);
+    (edge, result)
+}
+
+/// The estimate for the most objects that one publication may upload, in hours.
+fn largest_estimate_hours(factor: u64) -> usize {
+    use engram_core::cloud::v3::publish_wire::{MAX_CLOSURE, MAX_PAGES};
+    (publication_replay_required_ms(MAX_CLOSURE, MAX_PAGES) * factor).div_ceil(HOUR_MS) as usize
+}
+
+fn assert_never_committed(edge: &Edge, result: Result<serde_json::Value, CloudError>) {
+    result.unwrap_err();
+    assert!(!edge.seen.commit_arrived.load(SeqCst));
+    assert!(edge.seen.head.lock().unwrap().is_none());
+}
+
+#[test]
+fn three_renewals_carry_the_largest_upload_through_twice_its_estimate() {
+    let hours = largest_estimate_hours(2);
+    assert_eq!(hours, 65);
+    let three = || Held {
+        extensions_left: Some(3),
+        ..Held::default()
+    };
+    let (edge, result) = upload_for(hours, "three-renewals", three());
+    assert_eq!(result.unwrap()["transferredObjects"], hours);
+    edge.assert_stored_once(hours);
+    let held = edge.seen.held.lock().unwrap();
+    assert_eq!(held.extensions_left, Some(0));
+    let gains: Vec<_> = held
+        .asked
+        .windows(2)
+        .map(|ends| ends[1] - ends[0])
+        .collect();
+    assert_eq!(gains, [6 * HOUR_MS; 4], "the fourth was refused");
+    drop(held);
+
+    // A request that never arrives is repeated, and the upload still finishes.
+    let (edge, result) = upload_for(
+        hours,
+        "lost-renewal",
+        Held {
+            lose_requests: 1,
+            ..three()
+        },
+    );
+    assert_eq!(result.unwrap()["transferredObjects"], hours);
+    edge.assert_stored_once(hours);
+}
+
+#[test]
+fn an_upload_that_outlasts_its_renewals_is_never_reported_as_done() {
+    let hours = largest_estimate_hours(2);
+    let two = Held {
+        extensions_left: Some(2),
+        ..Held::default()
+    };
+    let (edge, result) = upload_for(hours, "two-renewals", two);
+    assert_never_committed(&edge, result);
+    // Two reservations' gains end at 59 h 50 min, during the 60th upload.
+    edge.assert_stored_once(59);
+
+    let unreachable = Held {
+        lose_requests: usize::MAX,
+        ..Held::default()
+    };
+    let (edge, result) = upload_for(hours, "no-renewal", unreachable);
+    assert_never_committed(&edge, result);
+    // The first reservation ends at 47 h 50 min, during the 48th upload.
+    edge.assert_stored_once(47);
+}
+
+#[test]
+fn the_largest_upload_needs_no_renewal_at_its_estimated_speed() {
+    let hours = largest_estimate_hours(1);
+    assert_eq!(hours, 33);
+    let older_worker = Held {
+        no_extensions: true,
+        ..Held::default()
+    };
+    let (edge, result) = upload_for(hours, "estimated-speed", older_worker);
+    assert_eq!(result.unwrap()["transferredObjects"], hours);
+    edge.assert_stored_once(hours);
 }
 
 /// An upload of nine objects that stopped after three. Returns the switch that

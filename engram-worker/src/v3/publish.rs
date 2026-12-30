@@ -613,7 +613,7 @@ struct Prepared {
     entries: Vec<(Id, u8)>,
 }
 
-// Scale tests seed acknowledged uploads instead of issuing 65,536 object PUTs.
+// Scale tests seed acknowledged uploads instead of issuing one PUT per object.
 // Commit still verifies every authentic upload receipt against persisted claims.
 #[cfg(feature = "test-hooks")]
 #[derive(Deserialize)]
@@ -637,7 +637,7 @@ pub(crate) fn fixture_batch<B: SqlBackend>(
             fixture.device.0,
             rows.request_time(),
         )?;
-        if fixture.seq >= 16 {
+        if fixture.seq >= OPEN_CLAIM_RESERVATION_CAP as u64 {
             return Err(Refusal::InvalidInput);
         }
         let key = BatchKey {
@@ -649,7 +649,7 @@ pub(crate) fn fixture_batch<B: SqlBackend>(
             .map(|n| engram_core::client_ops::PublishClaim {
                 object_id: (n as u128).to_be_bytes(),
                 object_type: if n == 1 { 2 } else { 0 },
-                wire_len: 71 * 1024 * 1024 * 1024 / 65_536,
+                wire_len: 71 * 1024 * 1024 * 1024 / publish_wire::MAX_CLOSURE,
                 wire_b3: [0x51; 32],
             })
             .collect::<Vec<_>>();
@@ -775,14 +775,13 @@ fn prepare<B: SqlBackend>(
     {
         return Err(Refusal::InvalidInput);
     }
-    let full: Vec<Id> = declaration
-        .entries
-        .iter()
-        .flat_map(|e| e.members.iter().copied())
-        .chain(std::iter::once(b.manifest_id.0))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    // Entries can name the same object many times over. Insert the members one by
+    // one: collecting into the set would first copy and sort every membership.
+    let mut distinct = BTreeSet::from([b.manifest_id.0]);
+    for entry in &declaration.entries {
+        distinct.extend(entry.members.iter().copied());
+    }
+    let full: Vec<Id> = distinct.into_iter().collect();
     if full.len() as u64 > publish_wire::MAX_CLOSURE {
         return Err(Refusal::InvalidInput);
     }
@@ -823,7 +822,7 @@ fn prepare<B: SqlBackend>(
         .into_iter()
         .map(|b| (b.batch_id, b))
         .collect();
-    let mut uploads = Vec::new();
+    let mut uploads = Vec::with_capacity(declaration.uploads.len());
     let mut new_bytes = 0u64;
     for upload in declaration.uploads {
         let batch = batches
@@ -1126,19 +1125,14 @@ fn respond_commit_error<B: SqlBackend>(
         (|| -> Decision<Option<Id>> {
             let p = prepare(rows, store, pub_id, device, now)?;
             let reservation = store.reservation(pub_id)?.ok_or(Refusal::ClaimExpired)?;
-            let sources = reservation
-                .sources
-                .into_iter()
-                .filter_map(|key| match store.generation(key) {
-                    Ok(Some(g)) if g.state == GenerationState::Retained => Some(Ok(g)),
-                    Ok(_) => None,
-                    Err(e) => Some(Err(e)),
-                })
-                .collect::<Decision<Vec<_>>>()?;
+            let full = p.generation.full;
+            let in_source = decide::held_by_sources(store, &reservation.sources, &full)?;
             let uploaded: BTreeSet<Id> = p.uploads.iter().map(|u| u.object_id).collect();
-            Ok(p.generation.full.into_iter().find(|id| {
-                !uploaded.contains(id) && !sources.iter().any(|g| g.full.binary_search(id).is_ok())
-            }))
+            Ok(full
+                .into_iter()
+                .zip(in_source)
+                .find(|(id, in_source)| !in_source && !uploaded.contains(id))
+                .map(|(id, _)| id))
         })()
         .ok()
         .flatten()

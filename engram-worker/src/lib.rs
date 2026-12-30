@@ -82,7 +82,13 @@ fn cloud_plane_version(setting: Option<&str>) -> std::result::Result<u64, &'stat
 }
 
 fn health_body(setting: Option<&str>) -> std::result::Result<serde_json::Value, &'static str> {
-    Ok(serde_json::json!({"status": "ok", "version": cloud_plane_version(setting)?}))
+    use engram_core::cloud::v3::publish_wire::{HEALTH_BACKUP_OBJECT_LIMIT, MAX_CLOSURE};
+    let version = cloud_plane_version(setting)?;
+    let mut body = serde_json::json!({"status": "ok", "version": version});
+    if version == 3 {
+        body[HEALTH_BACKUP_OBJECT_LIMIT] = MAX_CLOSURE.into();
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -97,6 +103,10 @@ mod plane_version_tests {
         );
         assert_eq!(health_body(Some("2")).unwrap()["version"], 2);
         assert_eq!(health_body(Some("3")).unwrap()["version"], 3);
+        assert_eq!(
+            health_body(Some("3")).unwrap()["backup_object_limit"],
+            131_072
+        );
         for setting in ["", "1", "4", "03", "true", " 3"] {
             assert_eq!(
                 health_body(Some(setting)),

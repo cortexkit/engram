@@ -1,3 +1,4 @@
+mod capacity;
 pub(crate) mod newest_backup;
 pub(crate) mod outage;
 pub(crate) mod recovery;
@@ -5,6 +6,7 @@ pub(crate) mod retention;
 pub(crate) mod uploaded_staging;
 pub(crate) mod waiting;
 
+pub(crate) use capacity::{BACKUP_SERVICE_UPDATE_CODE, BACKUP_SERVICE_UPDATE_SENTENCE};
 pub(crate) use recovery::*;
 
 use crate::*;
@@ -844,6 +846,8 @@ impl EngramState {
         // Journals of older versions can be in another order. The upload puts its
         // own copy in order, unless this one already is.
         declaration.normalize();
+        // The journal's declaration lists the entry objects but not the manifest.
+        let closure_objects = declaration.closure.len() as u64 + 1;
 
         // A fresh attempt starts cloud work only after validating its staging.
         // An interrupted attempt reuses the target that checked its remote head.
@@ -1019,6 +1023,7 @@ impl EngramState {
             head_checked_before_attempt = !landed;
         }
 
+        self.check_publication_capacity(&target, closure_objects)?;
         let journal_cursor = store.journal_cursor().map_err(store_error)?;
         let mut attempt = match store
             .publication_attempt(generation.device_seq)
@@ -1301,6 +1306,11 @@ impl EngramState {
         if let Err(error) = &result {
             self.upload_outage
                 .store(error.is_outage(), std::sync::atomic::Ordering::Relaxed);
+            // A deployment may have changed since preflight. Confirm the
+            // advertised limit rather than guessing from an ambiguous refusal.
+            if capacity::could_be_a_size_refusal(error) {
+                self.check_publication_capacity(&target, closure_objects)?;
+            }
             match target.get_state(&ks.account_id) {
                 Ok(st) => match (
                     st.get("used_bytes").and_then(serde_json::Value::as_u64),

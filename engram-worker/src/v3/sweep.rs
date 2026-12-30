@@ -2071,6 +2071,8 @@ enum Fixture {
         limit: u32,
     },
     Objects {
+        #[serde(default)]
+        start: u32,
         count: u32,
     },
     Candidates {
@@ -2130,6 +2132,9 @@ enum Fixture {
         rank: u64,
         start: u32,
         count: u32,
+        /// Entries that each hold every object but the manifest.
+        #[serde(default)]
+        entries: u32,
     },
     Ownership {
         ids: Vec<Id>,
@@ -2320,10 +2325,10 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                 store.apply(&[Effect::Deletion(Deletion{batch_id:[90;16],members,state:DeleteState::Deleted,decremented:true,deleted_at:Some(0)})]).map_err(core)?;
             }
             Fixture::ListLimit{limit}=>{account.v3_hooks.borrow_mut().sweep_list_limit=Some(limit);}
-            Fixture::Objects{count}=>{
+            Fixture::Objects{start,count}=>{
                 let bucket=account.env.bucket("ENGRAM_OBJECTS").map_err(error)?;
                 let prefix=prefix(rows)?;
-                for i in 0..count {
+                for i in start..start+count {
                     let mut id=[0;16];id[12..].copy_from_slice(&i.to_be_bytes());
                     bucket.put(format!("{prefix}{}",crate::hex(&id)),vec![0;7]).execute().await.map_err(error)?;
                 }
@@ -2448,20 +2453,21 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                 let owners = query::<_,serde_json::Value>(rows, "SELECT SUM(length(bytes)) AS bytes, COUNT(*) AS pages FROM v3_set_chunks WHERE owner_key IN (?,?) GROUP BY owner_key", &[blob(owner.encode()),blob(record.encode())])?;
                 return Ok(serde_json::json!({"chunk_bytes":super::store::BLOB_CHUNK,"owners":owners}));
             }
-            Fixture::SeedRetained { device, rank, start, count } => {
+            Fixture::SeedRetained { device, rank, start, count, entries } => {
                 let device = crate::decode_hex::<16>(&device).ok_or_else(|| error("invalid device"))?;
                 if count == 0 || start.checked_add(count).is_none() {
                     return Err(error("invalid seed"));
                 }
                 let manifest = seed_id(start);
-                let full = (start..start + count).map(seed_id).collect();
+                let full: Vec<Id> = (start..start + count).map(seed_id).collect();
+                let sections = (1..=entries).map(|entry| (seed_id(entry), full[1..].to_vec())).collect();
                 store.apply(&[Effect::Generation(Generation {
                     key: GenerationKey { device, rank },
                     state: GenerationState::Retained,
                     manifest,
                     full,
                     generation_section: vec![manifest],
-                    sections: Default::default(),
+                    sections,
                     floors: Default::default(),
                 })]).map_err(core)?;
             }

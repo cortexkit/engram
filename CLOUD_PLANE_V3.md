@@ -95,6 +95,13 @@ receipts, so interruption can resume the same publication. Its sender is
 [`cloud/publish.rs`](engram-module/src/cloud/publish.rs); the Worker
 implementation is [`v3/publish.rs`](engram-worker/src/v3/publish.rs).
 
+Current Workers report `backup_object_limit: 131072` in the plane-3 `/health`
+reply. A valid plane-3 reply without that member reports the original limit of
+65,536. A client checks this before uploading a larger staged backup; if the
+service cannot accept it, the backup and its progress stay local under the same
+ordering and supersession rules as an ordinary backup. This is the service
+acceptance limit, not the number of objects capture can stage in a new backup.
+
 1. **Reserve** (`v3.reserve`) names the publication, byte allotment, expiry and
    source generations. Sources must be `Retained` at admission. A reservation
    charges the allotment against quota and refuses an expiry beyond 48 hours
