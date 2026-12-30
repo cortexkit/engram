@@ -2096,6 +2096,9 @@ impl EngramState {
             &device_key,
         )
         .map_err(|error| ("publication_invalid".to_string(), error.to_string()))?;
+        // Ask once for each new signed root, even if it stays local. A
+        // recapture makes its own observation rather than reusing the old one.
+        let backup_source = super::backup_source::observe(self, kf.machine.as_ref());
         {
             let new_set: std::collections::BTreeSet<[u8; 16]> =
                 new_piece_ids.iter().copied().collect();
@@ -2332,6 +2335,16 @@ impl EngramState {
                 )
             })?;
         }
+        if let Some(source) = backup_source.as_ref() {
+            super::backup_source::stage(
+                &staging_dir,
+                &write_bmk,
+                &manifest_ctx,
+                &commit,
+                &device_key,
+                source,
+            )?;
+        }
         // The manifest is part of the generation's staged wire inventory;
         // including it keeps the numerator and denominator on the same wire
         // byte basis when the publication is fully novel. An incomplete
@@ -2349,13 +2362,11 @@ impl EngramState {
         }
         journal.complete = true;
         // Durable local commit order (completing the staged-object barrier):
-        // 1. every locally staged chunk, every new piece and the manifest are
-        //    synced as one batch; reused pieces are not copied at capture time;
+        // 1. every locally staged chunk, every new piece, the manifest and any
+        //    sealed backup source are synced as one batch;
         // 2. the final journal bytes and id are written and synced;
         // 3. the staging directory is synced so every new name is durable;
         // 4. only then may the SQLite row make this generation selectable.
-        // Future staged artifacts must join the additional-object list below,
-        // before the shared barrier, rather than adding another fsync sequence.
         let mut barrier_ids: Vec<[u8; 16]> = Vec::with_capacity(new_piece_ids.len() + 1);
         barrier_ids.extend(new_piece_ids.iter().copied());
         barrier_ids.push(manifest_object_id);
@@ -2364,6 +2375,7 @@ impl EngramState {
             &journal,
             &mut mint,
             &barrier_ids,
+            backup_source.is_some(),
             || {
                 store.record_generation_with_trigger(
                     reservation,

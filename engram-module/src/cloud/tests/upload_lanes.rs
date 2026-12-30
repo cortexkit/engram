@@ -7,6 +7,7 @@ use super::super::upload_lanes::{
     TEST_LANES_LOWERED, TEST_UPLOAD_POLICY, UPLOAD_LANES,
 };
 use super::*;
+use engram_core::backup_source::HEADER_NAME;
 use engram_core::cloud::v3::{
     claim::{ClaimHeader, CLAIM_HEADER},
     publish_wire::{Envelope, Reply, Request, Stored},
@@ -17,6 +18,8 @@ use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod backup_source;
 
 const PUB_ID: [u8; 16] = [0x5E; 16];
 const MANIFEST_ID: [u8; 16] = [0xAA; 16];
@@ -40,6 +43,7 @@ type OnPut = dyn Fn(&Edge, &Put) -> PutReply + Send + Sync;
 #[derive(Clone, Debug)]
 struct Put {
     id: String,
+    backup_source: Option<String>,
     /// PUTs in flight when this one arrived, itself included.
     in_flight: usize,
 }
@@ -197,6 +201,7 @@ impl Edge {
         }
         let mut length = 0;
         let mut claim_end = None;
+        let mut backup_source = None;
         loop {
             let mut line = String::new();
             reader.read_line(&mut line).ok()?;
@@ -210,6 +215,9 @@ impl Edge {
                 claim_end = ClaimHeader::decode(value.trim())
                     .ok()
                     .map(|claim| claim.expires_at);
+            }
+            if name.eq_ignore_ascii_case(HEADER_NAME) {
+                backup_source = Some(value.trim().to_owned());
             }
         }
         let mut words = request_line.split(' ');
@@ -238,6 +246,7 @@ impl Edge {
             let put = Put {
                 id: path.trim_start_matches("/o/").to_string(),
                 in_flight: arrived,
+                backup_source,
             };
             self.seen.puts.lock().unwrap().push(put.clone());
             let reply = if self.over(claim_end) {

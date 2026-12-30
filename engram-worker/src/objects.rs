@@ -2,6 +2,7 @@
 //! claim receipt at the edge and never enter the account Durable Object.
 
 use crate::auth;
+use engram_core::backup_source;
 use worker::*;
 
 fn bucket(env: &Env) -> Result<Bucket> {
@@ -139,7 +140,7 @@ pub(crate) async fn put_object_v3(
     if length != header.wire_len {
         return typed_upload_error(400, "content_length_mismatch");
     }
-    use engram_core::envelope::{check_upload_wire_length, UploadWireLengthError};
+    use engram_core::envelope::{check_upload_wire_length, ObjectType, UploadWireLengthError};
     if let Err(error) = check_upload_wire_length(header.object_type, length) {
         return match error {
             UploadWireLengthError::UnknownType => typed_upload_error(400, "invalid_request"),
@@ -165,7 +166,7 @@ pub(crate) async fn put_object_v3(
     if !bytes_match_binding(&body, header.object_type, length, &header.wire_b3) {
         return typed_upload_error(409, "object_binding_mismatch");
     }
-    let metadata: std::collections::HashMap<String, String> = [
+    let binding_metadata: std::collections::HashMap<String, String> = [
         ("b3".into(), hex(&header.wire_b3)),
         ("len".into(), length.to_string()),
         ("bind".into(), hex(&bind(account_id, header.batch_id))),
@@ -178,7 +179,10 @@ pub(crate) async fn put_object_v3(
     };
     let matching = |object: &Object| -> Result<bool> {
         let stored = object.custom_metadata()?;
-        Ok(object.size() == length && metadata.iter().all(|(k, v)| stored.get(k) == Some(v)))
+        Ok(object.size() == length
+            && binding_metadata
+                .iter()
+                .all(|(k, v)| stored.get(k) == Some(v)))
     };
     let response = async {
         // Keep this HEAD before the PUT, although the conditional PUT alone
@@ -196,6 +200,20 @@ pub(crate) async fn put_object_v3(
                 if expired() {
                     return typed_upload_error(409, "claim_expired");
                 }
+                // The optional source belongs to the first write, not to the
+                // binding used to recognize an already-stored upload.
+                let mut metadata = binding_metadata.clone();
+                if header.object_type == ObjectType::Manifest as u8 {
+                    if let Some(value) = req
+                        .headers()
+                        .get(backup_source::HEADER_NAME)
+                        .ok()
+                        .flatten()
+                        .filter(|value| backup_source::is_valid_transport(value))
+                    {
+                        metadata.insert(backup_source::METADATA_KEY.into(), value);
+                    }
+                }
                 operations.r2_class_a_ops += 1;
                 let written = objects
                     .put(&path.r2_key, body)
@@ -203,7 +221,7 @@ pub(crate) async fn put_object_v3(
                         etag_does_not_match: Some("*".into()),
                         ..Default::default()
                     })
-                    .custom_metadata(metadata.clone())
+                    .custom_metadata(metadata)
                     .execute()
                     .await?;
                 if written.is_none() {
@@ -286,7 +304,18 @@ pub async fn get_object(
                 .body()
                 .ok_or_else(|| Error::RustError("R2 object has no body".into()))?;
             egress_bytes = size;
-            Response::from_body(body.response_body()?)?
+            let mut response = Response::from_body(body.response_body()?)?;
+            if let Some(value) = object
+                .custom_metadata()
+                .ok()
+                .and_then(|mut metadata| metadata.remove(backup_source::METADATA_KEY))
+                .filter(|value| backup_source::is_valid_transport(value))
+            {
+                response
+                    .headers_mut()
+                    .set(backup_source::HEADER_NAME, &value)?;
+            }
+            response
         }
         None => Response::error("not found", 404)?,
     };

@@ -76,16 +76,20 @@ pub(crate) fn commit_generation_after_staging_barrier(
     journal: &engram_core::staging::Journal,
     mint_object_id: &mut dyn FnMut() -> [u8; 16],
     additional_object_ids: &[[u8; 16]],
+    backup_source_expected: bool,
     record_generation: impl FnOnce() -> Result<u64, engram_store::EngramStoreError>,
 ) -> Result<(u64, u64), (String, String)> {
-    let journal_bytes = staging
-        .write_journal(journal, mint_object_id, additional_object_ids)
-        .map_err(|error| {
-            (
-                "capture_failed".to_string(),
-                format!("staging barrier: {error:?}"),
-            )
-        })?;
+    let journal_bytes = if backup_source_expected {
+        staging.write_journal_with_backup_source(journal, mint_object_id, additional_object_ids)
+    } else {
+        staging.write_journal(journal, mint_object_id, additional_object_ids)
+    }
+    .map_err(|error| {
+        (
+            "capture_failed".to_string(),
+            format!("staging barrier: {error:?}"),
+        )
+    })?;
     let sequence =
         record_generation().map_err(|error| ("store_failed".to_string(), format!("{error}")))?;
     Ok((sequence, journal_bytes))

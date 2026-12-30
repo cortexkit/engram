@@ -12,10 +12,14 @@
 use super::cut_off::{cut_off_due, CutOffClient};
 use super::reservation_extension::reservation_now_ms;
 use super::*;
+use engram_core::backup_source::{HEADER_NAME, SEALED_LEN};
+use engram_core::staging::BACKUP_SOURCE_FILE;
 use std::collections::HashMap;
+use std::io::{self, Read};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, PoisonError};
+use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Objects uploaded at once. Each lane is its own connection, because the
@@ -167,6 +171,9 @@ struct Lane<'a> {
     /// The manifest's authenticated bytes. They are uploaded as they were
     /// checked, not read from staging again.
     manifest: ([u8; 16], Bytes),
+    /// Once the manifest is scheduled, even an absent value is kept for every
+    /// retry in this publish. The next publish takes its own snapshot.
+    manifest_source: OnceLock<Option<String>>,
     one_lane_timeout: Duration,
     token: TokenRefresh,
 }
@@ -235,6 +242,7 @@ impl<'a> UploadLanes<'a> {
                 wire,
                 staging_dir,
                 manifest,
+                manifest_source: OnceLock::new(),
                 one_lane_timeout: policy.one_lane_timeout,
                 token: TokenRefresh::default(),
             },
@@ -306,7 +314,7 @@ impl<'a> UploadLanes<'a> {
             // The coordinator owns `jobs`: returning drops it, which ends the lanes.
             Coordinator {
                 batch,
-                wire: lane.wire,
+                lane,
                 limit,
                 confirmed,
                 pause,
@@ -327,7 +335,7 @@ type LaneOutcome =
 
 struct Coordinator<'a, F, P> {
     batch: &'a [PendingUpload<'a>],
-    wire: &'a CutOffClient,
+    lane: &'a Lane<'a>,
     limit: &'a mut LaneLimit,
     confirmed: F,
     pause: P,
@@ -357,7 +365,7 @@ where
             let pause = (self.pause)();
             self.paused |= pause.now || pause.stop_since.is_some();
             if cut_off_due(pause.stop_since) {
-                self.wire.cut_off();
+                self.lane.wire.cut_off();
             }
             while self.failure.is_none() && !self.paused {
                 let Some(index) = self.next_object() else {
@@ -395,6 +403,11 @@ where
     }
 
     fn start(&mut self, index: usize) -> Attempt {
+        if self.batch[index].claim.object_id == self.lane.manifest.0 {
+            self.lane
+                .manifest_source
+                .get_or_init(|| staged_backup_source(self.lane.staging_dir));
+        }
         let limit = self.limit.current();
         // Beside other uploads, leave room for the lane that may be added
         // while this one runs. A single lane needs none: when its limit rises,
@@ -609,16 +622,20 @@ impl Lane<'_> {
             .header(
                 engram_core::cloud::v3::claim::CLAIM_HEADER,
                 &upload.claim_header,
-            )
-            .body(wire);
-        let reply =
-            self.wire
-                .send(request)
-                .ok_or(LaneError::CutOff)?
-                .map_err(|error| match error {
-                    AttemptError::Transport(detail) => LaneError::LinkLost(detail),
-                    error => LaneError::Other(error),
-                })?;
+            );
+        let source = self.manifest_source.get().and_then(Option::as_ref);
+        let request = match source.filter(|_| claim.object_id == self.manifest.0) {
+            Some(source) => request.header(HEADER_NAME, source),
+            None => request,
+        };
+        let reply = self
+            .wire
+            .send(request.body(wire))
+            .ok_or(LaneError::CutOff)?
+            .map_err(|error| match error {
+                AttemptError::Transport(detail) => LaneError::LinkLost(detail),
+                error => LaneError::Other(error),
+            })?;
         let reply = refuse_edge_loss(reply)?;
         if reply.status != 200 {
             let text = reply.error_text();
@@ -653,6 +670,62 @@ impl Lane<'_> {
         }
         Ok(wire)
     }
+}
+
+fn staged_backup_source(dir: &Path) -> Option<String> {
+    match read_backup_source(&dir.join(BACKUP_SOURCE_FILE)) {
+        Ok(source) => source,
+        Err(_) => {
+            tracing::warn!(
+                "could not read staged backup source; uploading the manifest without it"
+            );
+            None
+        }
+    }
+}
+
+fn read_backup_source(path: &Path) -> io::Result<Option<String>> {
+    use engram_core::native_paths::is_link;
+    use std::fs::{self, File};
+
+    let check_file = |metadata: &fs::Metadata| {
+        if metadata.is_file() && !is_link(metadata) {
+            Ok(())
+        } else {
+            Err(io::Error::from(io::ErrorKind::InvalidInput))
+        }
+    };
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => check_file(&metadata)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+
+    let mut options = File::options();
+    options.read(true);
+    // The entry can change between the metadata check and the open. Do not
+    // follow a replacement link or wait on a replacement pipe.
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    check_file(&file.metadata()?)?;
+
+    let mut sealed = Vec::with_capacity(SEALED_LEN + 1);
+    file.take((SEALED_LEN + 1) as u64)
+        .read_to_end(&mut sealed)?;
+    if sealed.len() != SEALED_LEN {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    Ok(Some(hex(&sealed)))
 }
 
 /// How long an upload may take while up to `sharing` of them share the uplink.

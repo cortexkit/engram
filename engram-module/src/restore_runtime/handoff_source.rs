@@ -215,7 +215,7 @@ pub(super) fn admit_source(
     };
     // Manifest opening binds the object id and the keystore's account and
     // keyset, already matched to the selection, in the authenticated envelope.
-    let (manifest, manifest_wire_len) = reader.read_manifest_root_checked(
+    let (manifest, manifest_wire_len, _) = reader.read_manifest_root_checked(
         manifest_id,
         commit_hash,
         local_stage.map(|row| row.key_epoch),

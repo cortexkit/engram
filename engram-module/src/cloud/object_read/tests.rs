@@ -1,5 +1,90 @@
 use super::*;
 use crate::cloud::tests::{json_step, scripted_server, with_cached_worker_token, Step};
+use crate::test_support::manifest_cloud;
+
+#[test]
+fn manifest_read_uses_only_the_successful_reply_and_keeps_its_pin() {
+    let header = engram_core::backup_source::encode_transport(
+        &[0xa6; engram_core::backup_source::SEALED_LEN],
+    );
+    let object_id = [0x0B; 16];
+    let wire = b"manifest wire".to_vec();
+    for (failure_header, success_header) in [(Some(header.clone()), None), (None, Some(header))] {
+        let (mut target, server) = manifest_cloud::serve(vec![
+            (
+                500,
+                br#"{"code":"internal_error"}"#.to_vec(),
+                failure_header,
+            ),
+            (200, wire.clone(), success_header.clone()),
+        ]);
+        target.isolate_object_read_metrics();
+        with_cached_worker_token(&target);
+        let pin_id = [0x0C; 16];
+        let pin = CloudRestorePin {
+            pin_id,
+            account_id: [2; 16],
+            device: [5; 16],
+            rank: 7,
+            last_renewed: std::sync::Arc::new(std::sync::Mutex::new(Some(PinRenewal::now()))),
+            released: std::sync::Arc::new(RestorePinRelease {
+                target: None,
+                account_id: [2; 16],
+                pin_id,
+                finished: std::sync::atomic::AtomicBool::new(false),
+            }),
+        };
+        assert_eq!(
+            target
+                .get_manifest_with_restore_pin(&object_id, Some(&pin))
+                .unwrap(),
+            Some((wire.clone(), success_header)),
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (method, path, body, headers) in requests {
+            assert_eq!(method, "GET");
+            assert_eq!(path, format!("/o/{}", hex(&object_id)));
+            assert!(body.is_empty());
+            assert_eq!(headers["x-engram-restore-pin"], hex(&pin_id));
+            assert_eq!(headers["authorization"], "Bearer worker-token");
+        }
+        assert_eq!(
+            target.object_read_metrics().json()["restore"],
+            serde_json::json!({"getAttempts": 2, "cacheHits": 0, "bytes": wire.len()}),
+        );
+    }
+}
+
+#[test]
+fn manifest_read_keeps_missing_and_unavailable_verdicts_even_with_a_header() {
+    let header = engram_core::backup_source::encode_transport(
+        &[0xb7; engram_core::backup_source::SEALED_LEN],
+    );
+    for status in [404, 503] {
+        let (mut target, server) = manifest_cloud::serve(vec![
+            (
+                status,
+                br#"{"code":"unavailable"}"#.to_vec(),
+                Some(header.clone()),
+            ),
+            (200, b"unexpected manifest wire".to_vec(), None),
+        ]);
+        target.isolate_object_read_metrics();
+        with_cached_worker_token(&target);
+        let result = target.get_manifest_with_restore_pin(&[0x0B; 16], None);
+        if status == 404 {
+            assert!(result.unwrap().is_none());
+        } else {
+            assert!(matches!(result, Err(CloudError::Rejected(503, _))));
+        }
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(
+            target.object_read_metrics().json()["restore"],
+            serde_json::json!({"getAttempts": 1, "cacheHits": 0, "bytes": 0}),
+        );
+    }
+}
 
 #[test]
 fn object_read_retries_internal_error_then_returns_bytes() {

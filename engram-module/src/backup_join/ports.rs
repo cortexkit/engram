@@ -5,6 +5,9 @@ use serde_json::{json, Value};
 use subc_client_rs::{CallError, SubcConsumer};
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+pub(crate) mod computers_test_transport;
+
 pub(super) const CAPABILITY: &str = "card-requester-engram/v1";
 
 pub(crate) type Refusal = (String, String);
@@ -24,7 +27,7 @@ pub(super) fn unavailable() -> Refusal {
 #[derive(Deserialize)]
 pub(crate) struct ComputerList {
     #[serde(rename = "self")]
-    pub(super) here: ListedComputer,
+    pub(crate) here: ListedComputer,
     pub(crate) computers: Vec<ListedComputer>,
 }
 
@@ -185,7 +188,23 @@ impl<'a> LiveModules<'a> {
     ) -> Result<Value, CallRefusal> {
         let body = serde_json::to_vec(&json!({"method": method, "params": params}))
             .map_err(|_| unavailable())?;
-        let bytes = hub_keys::call(self.consumer().await?, target, body)
+        #[cfg(test)]
+        let reply = if target == "callosum" && method == "callosum.computers_read" {
+            computers_test_transport::reply(&body)
+        } else {
+            None
+        };
+        #[cfg(not(test))]
+        let reply = None;
+        let bytes = match reply {
+            Some(bytes) => bytes,
+            None => self.call_raw(target, body).await?,
+        };
+        serde_json::from_slice(&Zeroizing::new(bytes)).map_err(|_| unavailable().into())
+    }
+
+    async fn call_raw(&self, target: &str, body: Vec<u8>) -> Result<Vec<u8>, CallRefusal> {
+        hub_keys::call(self.consumer().await?, target, body)
             .await
             .map_err(|error| match error {
                 // Read only the refusal code and this number; upstream messages
@@ -199,8 +218,7 @@ impl<'a> LiveModules<'a> {
                     refused
                 }
                 _ => unavailable().into(),
-            })?;
-        serde_json::from_slice(&Zeroizing::new(bytes)).map_err(|_| unavailable().into())
+            })
     }
 }
 

@@ -463,6 +463,18 @@ both forever.
   is not supported. Deploy a Worker that admits `IndexPiece` before placing a
   daemon that writes it.
 
+An optional backup source record is separate from the manifest bytes. At
+capture, the writer attests that the module's registered machine id is the
+source of this exact backup. It also attests to the account fingerprint if
+Connected Devices confirmed it for the same machine at capture time. Only
+the account fingerprint can match an account device; neither value derives
+from the other, from a name or from the backup writer pseudonym. The writer
+signs the record against the manifest's identity with the same device key
+that signed the root, and seals it using a key derived from the manifest's
+backup key epoch. This is a backup attestation, not authority to act on the
+account. An absent or unverifiable record leaves the backup readable without
+a source identity.
+
 ## Publish
 
 `engram-module/src/cloud/publish.rs` drives worker `v3/publish.rs`.
@@ -491,6 +503,11 @@ control-head fence; commit pages have a binary body.
    incarnation, MAC, type, length and digest before the conditional R2 write,
    and returns an upload receipt only after storage succeeds or an identical
    stored binding is verified. No account DO call is made for the PUT.
+   A manifest PUT can carry the sealed source as `x-engram-backup-source`.
+   Only the first successful manifest PUT stores it as opaque R2 metadata;
+   manifest GET returns it without changing the body. Release the Worker
+   before a module that sends the header: an older Worker accepts the PUT
+   but drops the header, and the missing value is never added later.
    The daemon uploads a batch's objects over up to 8 lanes
    (`cloud/upload_lanes.rs`), one batch at a time. One thread owns the store and
    persists each receipt as its upload is confirmed, so a crash loses only the
