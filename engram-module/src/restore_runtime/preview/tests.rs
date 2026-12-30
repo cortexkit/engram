@@ -188,7 +188,11 @@ fn restore_preview_default_manifest_keeps_legacy_grants_and_operations() {
             .map(|name| name.to_string())
             .collect()
     );
-    assert!(OPS.iter().all(|op| !declared.contains(*op)));
+    let confirmed = crate::restore_runtime::confirmed::OPS;
+    assert!(OPS
+        .iter()
+        .chain(&confirmed)
+        .all(|op| !declared.contains(*op)));
     let enabled =
         serde_json::to_value(crate::manifest_with_restore_preview("engram", true)).unwrap();
     assert_eq!(
@@ -196,7 +200,7 @@ fn restore_preview_default_manifest_keeps_legacy_grants_and_operations() {
         json!({"audience":"cortexkit-engram:restore","operation":"account_token"})
     );
     let wire = enabled.to_string();
-    assert!(OPS.iter().all(|op| wire.contains(op)));
+    assert!(OPS.iter().chain(&confirmed).all(|op| wire.contains(op)));
 }
 
 #[tokio::test]

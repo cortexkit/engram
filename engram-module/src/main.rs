@@ -1832,6 +1832,10 @@ fn manifest_with_restore_preview(module_id: &str, preview: bool) -> ModuleManife
                 name: name.into(),
                 kind: ManagementOperationKind::Query,
                 description: None,
+            })).chain(preview.then_some(restore_runtime::confirmed::OPS).into_iter().flatten().map(|name| ManagementOperation {
+                name: name.into(),
+                kind: ManagementOperationKind::Mutate,
+                description: None,
             })).collect(),
             config_schema: json!({ "type": "object" }),
             observability: Vec::new(),

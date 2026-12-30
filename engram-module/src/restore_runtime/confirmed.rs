@@ -30,6 +30,7 @@ pub(crate) const ENABLED: bool = false;
 const READY: &str = "engram.restore_ready";
 const PREPARE: &str = "engram.restore_prepare";
 const FINISH: &str = "engram.restore_finish";
+pub(crate) const OPS: [&str; 3] = [READY, PREPARE, FINISH];
 const POLL: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const UNKNOWN_GRACE_MS: u64 = 8 * 24 * 60 * 60 * 1_000;
@@ -98,7 +99,7 @@ impl Runtime {
     }
 
     pub(crate) fn handles(&self, method: &str) -> bool {
-        self.enabled && matches!(method, READY | PREPARE | FINISH)
+        self.enabled && OPS.contains(&method)
     }
 
     pub(crate) fn active(&self) -> bool {
