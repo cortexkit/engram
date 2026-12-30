@@ -5,9 +5,11 @@ use super::{
     *,
 };
 
+mod baseline;
 mod join;
 mod part;
 mod space;
+pub(super) use baseline::{check_accept_baselines, note_clear_floor, receiver_floor};
 #[cfg(test)]
 mod tests;
 
@@ -35,6 +37,11 @@ pub(super) fn bind_candidate(
         "INSERT INTO session_cut_parts(cut_id,session_ref,state) VALUES(?1,?2,'pending')",
         params![cut, session],
     )?;
+    conn.execute(
+        "INSERT INTO session_staged_live_revisions(session_ref,cut_id,live_generation)
+         VALUES(?1,?2,(SELECT generation_id FROM session_live_generations WHERE session_ref=?1))",
+        params![session, cut],
+    )?;
     Ok(())
 }
 
@@ -43,14 +50,12 @@ fn candidate(
     cut: [u8; 16],
     session: [u8; 16],
 ) -> rusqlite::Result<i64> {
-    let (generation, latch_matches): (i64, bool) = conn.query_row(
-        "SELECT b.generation_id,b.hub_latch_cut_id IS (SELECT cut_id FROM session_hub_latches WHERE session_ref=?2)
-         FROM session_cut_generations b WHERE b.cut_id=?1 AND b.session_ref=?2",
-        params![cut, session], |r| Ok((r.get(0)?, r.get(1)?)),
+    baseline::saved_latch(conn, cut, session)?;
+    let generation: i64 = conn.query_row(
+        "SELECT generation_id FROM session_cut_generations WHERE cut_id=?1 AND session_ref=?2",
+        params![cut, session],
+        |r| r.get(0),
     )?;
-    if !latch_matches {
-        return Err(store_conflict("cut_import_conflict"));
-    }
     let live = resolve_history(conn, HistoryScope::Live(session))?.generation();
     let bound = resolve_history(conn, HistoryScope::Cut(session, cut))?.generation();
     if bound.sql_id() != Some(generation) || bound == live {
@@ -95,6 +100,7 @@ fn pending_stream(
 #[derive(PartialEq, Eq)]
 struct LiveExtent {
     generation: SessionHistoryGeneration,
+    attempt: Option<baseline::AttemptStamp>,
     floor: Option<(u64, Vec<u8>, Vec<u8>)>,
     stored_end: Option<u64>,
     arrived_end: u64,
@@ -102,20 +108,15 @@ struct LiveExtent {
 }
 
 impl LiveExtent {
-    fn read(conn: &rusqlite::Connection, item: &HubImportItem<'_>) -> rusqlite::Result<Self> {
+    fn read(
+        conn: &rusqlite::Connection,
+        item: &HubImportItem<'_>,
+        attempt: Option<baseline::AttemptStamp>,
+    ) -> rusqlite::Result<Self> {
         let session = item.session_ref;
         let history = resolve_history(conn, HistoryScope::Live(session))?;
         let floor = retention::floor_state_in(conn, &history, session, item.stream)?;
-        let stored_end = conn
-            .query_row(
-                &format!(
-                    "SELECT end_offset FROM {} WHERE session_ref=?1 AND stream=?2",
-                    history.offsets
-                ),
-                params![session, item.stream],
-                |r| get_unsigned(r, 0),
-            )
-            .optional()?;
+        let stored_end = baseline::live_end(conn, &history, session, item.stream)?;
         let (indexed_end, mut highest_seq) = conn.query_row(
             &format!("SELECT COALESCE(MAX(end_offset),0),COALESCE(MAX(seq),0) FROM {} WHERE session_ref=?1 AND stream=?2", history.index),
             params![session, item.stream], |r| Ok((get_unsigned::<u64>(r, 0)?, get_unsigned::<u64>(r, 1)?)),
@@ -135,6 +136,7 @@ impl LiveExtent {
         })?;
         Ok(Self {
             generation: history.generation(),
+            attempt,
             floor,
             stored_end,
             arrived_end,
@@ -164,23 +166,21 @@ impl LiveExtent {
     ) -> rusqlite::Result<()> {
         let session = item.session_ref;
         let history = resolve_history(conn, HistoryScope::Live(session))?;
-        let end = conn
-            .query_row(
-                &format!(
-                    "SELECT end_offset FROM {} WHERE session_ref=?1 AND stream=?2",
-                    history.offsets
-                ),
-                params![session, item.stream],
-                |r| get_unsigned(r, 0),
-            )
-            .optional()?;
+        let end = baseline::live_end(conn, &history, session, item.stream)?;
         if self.generation != history.generation()
+            || !self.attempt()?.matches(conn, session)?
             || self.stored_end != end
             || self.floor != retention::floor_state_in(conn, &history, session, item.stream)?
         {
             return Err(index_error("live stream changed during staging"));
         }
         Ok(())
+    }
+
+    fn attempt(&self) -> rusqlite::Result<&baseline::AttemptStamp> {
+        self.attempt
+            .as_ref()
+            .ok_or_else(|| index_error("missing live stream attempt stamp"))
     }
 }
 
@@ -362,8 +362,11 @@ fn publish(
     }
     conn.execute("UPDATE session_staged_takeover_streams SET state='imported' WHERE cut_id=?1 AND object_index=?2", params![cut, owner])?;
     if let Some(seq) = plan.lowest_new_seq {
-        conn.execute("UPDATE session_cut_parts SET lowest_new_seq=min(COALESCE(lowest_new_seq,?3),?3) WHERE cut_id=?1 AND session_ref=?2",
-            params![cut, item.session_ref, sql_u64(seq)?])?;
+        conn.execute(
+            "UPDATE session_cut_parts SET lowest_new_seq=min(COALESCE(lowest_new_seq,?3),?3)
+            WHERE cut_id=?1 AND session_ref=?2",
+            params![cut, item.session_ref, sql_u64(seq)?],
+        )?;
     }
     maybe_taken(conn, cut)
 }
@@ -410,19 +413,62 @@ fn advance_stage(
 }
 
 fn maybe_taken(conn: &rusqlite::Connection, cut: [u8; 16]) -> rusqlite::Result<()> {
-    conn.execute("UPDATE session_staged_takeover_jobs SET phase='taken'
+    let ready: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM session_staged_takeover_jobs
         WHERE cut_id=?1 AND phase='importing' AND manifest_verified=1
         AND NOT EXISTS (SELECT 1 FROM session_staged_takeover_streams WHERE cut_id=?1 AND state='pending')
-        AND NOT EXISTS (SELECT 1 FROM session_cut_parts WHERE cut_id=?1 AND state='pending')", [cut])?;
+        AND NOT EXISTS (SELECT 1 FROM session_cut_parts WHERE cut_id=?1 AND state='pending'))", [cut], |r| r.get(0))?;
+    if ready && baseline::requeue_changed(conn, cut)? {
+        conn.execute("UPDATE session_cut_parts AS p SET lowest_new_seq=(
+            SELECT MIN(b.lowest_new_seq) FROM session_cut_stream_baselines b WHERE b.cut_id=p.cut_id AND b.session_ref=p.session_ref)
+            WHERE cut_id=?1", [cut])?;
+        conn.execute(
+            "UPDATE session_staged_takeover_jobs SET phase='taken' WHERE cut_id=?1",
+            [cut],
+        )?;
+    }
     Ok(())
 }
 
 impl EngramStore {
-    fn read_staging<T>(
+    pub(super) fn read_staging<T>(
         &self,
         read: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Result<T, EngramStoreError> {
         Ok(self.inner.with_read_snapshot(|conn| Ok(read(conn)))??)
+    }
+
+    fn repair_invalidated(&self, cut: [u8; 16], session: [u8; 16]) -> Result<(), EngramStoreError> {
+        // Clear invalidated owners before checking collisions, so a stale
+        // local row in one stream cannot block the replay of a sibling.
+        while self.with_conn_fenced(|conn| {
+            if !takeover_live(conn, cut)? || receiver_fence(conn, session)? != Some(cut) {
+                return Ok(false);
+            }
+            let generation = candidate(conn, cut, session)?;
+            let row = cut_load(conn, cut)?.ok_or_else(|| index_error("missing takeover cut"))?;
+            for item in cut_items(&row)?.iter().filter(|item| item.session_ref == session) {
+                let owner = *row.hub_stream_indexes.get(&hub_floor_key(item))
+                    .ok_or_else(|| index_error("missing staged object index"))?;
+                let owner = sql_u64(owner)?;
+                let rebuild: bool = conn.query_row("SELECT rebuild FROM session_staged_takeover_streams
+                    WHERE cut_id=?1 AND object_index=?2 AND state='pending'", params![cut, owner], |r| r.get(0))
+                    .optional()?.unwrap_or(false);
+                if rebuild {
+                    if !delete_owned_batch(conn, generation, owner)? {
+                        conn.execute("UPDATE session_staged_takeover_streams SET rebuild=0 WHERE cut_id=?1 AND object_index=?2", params![cut, owner])?;
+                    }
+                    return Ok(true);
+                }
+            }
+            let rebuild: bool = conn.query_row("SELECT rebuild FROM session_cut_parts
+                WHERE cut_id=?1 AND session_ref=?2 AND state='pending'", params![cut, session], |r| r.get(0))
+                .optional()?.unwrap_or(false);
+            if rebuild && !delete_owned_batch(conn, generation, PART_OWNER)? {
+                conn.execute("UPDATE session_cut_parts SET rebuild=0 WHERE cut_id=?1 AND session_ref=?2", params![cut, session])?;
+            }
+            Ok(rebuild)
+        })? {}
+        Ok(())
     }
 
     fn check_local_join(
@@ -509,9 +555,16 @@ impl EngramStore {
         mut open: impl FnMut() -> rusqlite::Result<SpoolRecords<'a, 'b, R>>,
         mut on_progress: impl FnMut(),
     ) -> Result<bool, EngramStoreError> {
+        self.repair_invalidated(cut, item.session_ref)?;
         let Some(extent) = self.read_staging(|conn| {
             pending_stream(conn, cut, item)?
-                .map(|_| LiveExtent::read(conn, item))
+                .map(|_| {
+                    LiveExtent::read(
+                        conn,
+                        item,
+                        Some(baseline::AttemptStamp::read(conn, item.session_ref)?),
+                    )
+                })
                 .transpose()
         })?
         else {

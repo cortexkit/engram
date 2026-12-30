@@ -1,5 +1,7 @@
 use super::*;
 
+mod visibility;
+
 const STREAM: &str = "reserved:joined";
 
 fn shortened<'a>(
@@ -138,7 +140,7 @@ fn matching_touch_and_overlap_copy_the_prefix_and_keep_the_live_rows() {
             assert_eq!(joined_page(&store, 0..6).unwrap().bytes, b"abcdef");
         }
         let job = store.hub_takeover(CUT).unwrap().unwrap();
-        assert_eq!(store.hub_receiver_read_floors(&job).unwrap(), [0]);
+        assert_eq!(store.hub_receiver_manifest(job.id).unwrap().items[0].1, 0);
         let lowest: Option<u64> = store
             .read_staging(|conn| {
                 conn.query_row(

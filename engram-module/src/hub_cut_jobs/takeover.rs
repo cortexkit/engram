@@ -4,10 +4,9 @@ use std::{
     sync::{Arc, Condvar},
 };
 
-use engram_core::{
-    hub_cut::{FrameOpener, SealedKey, SealedKeyError},
-    session_index::RunningSha256,
-};
+use engram_core::hub_cut::{FrameOpener, SealedKey, SealedKeyError};
+#[cfg(test)]
+use engram_core::session_index::RunningSha256;
 use engram_store::{
     EngramStoreError, HubImportItem, HubManifestInstall, HubTakeover, HubTakeoverFailure,
     HubTakeoverPhase, HubTakeoverRequest, ReleasedCutOutcome,
@@ -260,21 +259,11 @@ pub(crate) fn release(state: &EngramState, store: &EngramStore, id: [u8; 16]) ->
     Ok(json!({"outcome":outcome,"reservationDropped":true}))
 }
 
-fn readable(job: &HubTakeover) -> bool {
-    matches!(
-        job.phase,
-        HubTakeoverPhase::Importing | HubTakeoverPhase::Taken | HubTakeoverPhase::Accepted
-    )
-}
-
 pub(crate) fn manifest(store: &EngramStore, job: &HubTakeover) -> DoorResult<Value> {
-    if !readable(job) || !job.manifest_verified {
-        return Err(json!({"error":"cut_not_published"}));
-    }
-    let floors = store.hub_receiver_read_floors(job).map_err(door_store)?;
+    let view = store.hub_receiver_manifest(job.id).map_err(call_error)?;
     Ok(crate::cut_ops::read_view(
-        job.request.author,
-        job.items.iter().zip(floors),
+        view.author,
+        view.items.iter().map(|(item, floor)| (item, *floor)),
     ))
 }
 
@@ -286,68 +275,24 @@ pub(crate) fn read(
     from: u64,
     limit: usize,
 ) -> DoorResult<Value> {
-    let mut reply = read_import(store, job, session_ref, stream, from, limit)?;
-    if let Some(link) = store.archive_restore_link(job.id).map_err(door_store)? {
-        reply["sourceCutId"] = json!(crate::hex16(&link.archive_id));
-    }
-    Ok(reply)
-}
-
-fn read_import(
-    store: &EngramStore,
-    job: &HubTakeover,
-    session_ref: [u8; 16],
-    stream: &str,
-    from: u64,
-    limit: usize,
-) -> DoorResult<Value> {
-    if !readable(job) {
-        return Err(json!({"error":"cut_takeover_closed"}));
-    }
-    let pending = || {
-        json!({"error":if job.incomplete_refusal() == "cut_takeover_closed" {
-            "cut_takeover_closed"
-        } else {
-            "cut_import_pending"
-        }})
-    };
-    if !job.manifest_verified {
-        return Err(pending());
-    }
-    let (item, imported) = job
-        .items
-        .iter()
-        .zip(&job.imported)
-        .find(|(item, _)| item.session_ref == session_ref && item.stream == stream)
-        .ok_or_else(|| json!({"error":"cut_item_missing"}))?;
-    if !imported {
-        return Err(pending());
-    }
+    let page = store
+        .read_hub_receiver_page(job.id, session_ref, stream, from, limit)
+        .map_err(call_error)?;
+    let item = page.item;
     if from > item.end_offset {
         return Err(json!({"error":"offset_out_of_range","streamEnd":item.end_offset}));
     }
-    // An imported [0, 0) has no WAL rows. The manifest supplies its digest,
-    // and verification only accepts the canonical SHA-256 state at floor 0.
-    if item.end_offset == 0 {
-        return Ok(
-            json!({"bytes":"","fromOffset":0,"endOffset":0,"streamEnd":0,
-            "digest":crate::hex_bytes(&item.digest),"floor":0,
-            "midstate":Midstate { chaining: RunningSha256::new().chaining_value(), tail: Vec::new() }}),
-        );
-    }
-    let to = from.saturating_add(limit as u64).min(item.end_offset);
-    let range = store
-        .read_hub_receiver_range(job.id, item, from..to)
-        .map_err(door_store)?
-        .ok_or_else(|| json!({"error":"unavailable"}))?;
+    let range = page.range;
     if from < range.floor {
         return Err(json!({"error":"below_floor","floor":range.floor}));
     }
-    Ok(
-        json!({"bytes":crate::hex_bytes(&range.bytes),"fromOffset":from,"endOffset":to,
+    let mut reply = json!({"bytes":crate::hex_bytes(&range.bytes),"fromOffset":from,"endOffset":page.through,
         "streamEnd":item.end_offset,"digest":crate::hex_bytes(&item.digest),"floor":range.floor,
-        "midstate":Midstate { chaining: range.chaining, tail: range.tail }}),
-    )
+        "midstate":Midstate { chaining: range.chaining, tail: range.tail }});
+    if let Some(archive_id) = page.archive_id {
+        reply["sourceCutId"] = json!(crate::hex16(&archive_id));
+    }
+    Ok(reply)
 }
 
 #[derive(Debug)]
