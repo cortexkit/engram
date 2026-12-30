@@ -202,6 +202,7 @@ pub struct EngramAccountDo {
     /// (`sync_routes::take_budget`).
     pub(super) sync_window: Cell<(u64, u32)>,
     verified_fold: std::rc::Rc<routes_v2::VerifiedFoldCache>,
+    restore_preview_limits: RefCell<routes_v2::restore_preview_reads::Limits>,
     #[cfg(feature = "test-hooks")]
     pub(super) v3_hooks: RefCell<crate::v3::hooks::Controls>,
 }
@@ -561,6 +562,7 @@ impl DurableObject for EngramAccountDo {
             usage_writer: futures_util::lock::Mutex::new(()),
             sync_window: Cell::new((0, 0)),
             verified_fold: std::rc::Rc::new(routes_v2::VerifiedFoldCache::default()),
+            restore_preview_limits: RefCell::default(),
             #[cfg(feature = "test-hooks")]
             v3_hooks: RefCell::new(crate::v3::hooks::Controls::default()),
         }
@@ -727,6 +729,10 @@ impl EngramAccountDo {
     }
 
     async fn fetch_inner(&self, mut req: Request) -> Result<Response> {
+        let preview = routes_v2::restore_preview_reads::is_preview(&req);
+        let restore_recovery = req.method() == Method::Post
+            && req.path().ends_with("/recovery")
+            && req.headers().has(crate::restore_preview::INTERNAL_TOKEN)?;
         if req.method() == Method::Post && req.path() == crate::account_erase_rpc::PATH {
             return self.accept_account_erase(&mut req).await;
         }
@@ -847,7 +853,9 @@ impl EngramAccountDo {
         let test_usage =
             req.path().ends_with("/test-usage") && crate::test_hooks_enabled(&self.env);
         if frozen && !purge_request && !test_usage {
-            return if req.path().ends_with("/meter") {
+            return if preview || restore_recovery {
+                crate::typed_error(403, crate::restore_preview::UNAVAILABLE)
+            } else if req.path().ends_with("/meter") {
                 Response::ok("purging")
             } else {
                 Response::error("account purge awaits usage acknowledgement", 409)
@@ -888,6 +896,9 @@ impl EngramAccountDo {
         // The few routes `admitted_during_backup_wipe` names touch only rows
         // the wipe keeps, and a device needs them to outlast a long wipe.
         let backup_wiping = account_state == Some(true);
+        if (preview || restore_recovery) && account_state != Some(false) {
+            return crate::typed_error(403, crate::restore_preview::UNAVAILABLE);
+        }
         if backup_wiping
             && !(crate::test_hooks_enabled(&self.env) && req.path().ends_with("/test-v3"))
             && !admitted_during_backup_wipe(&req.method(), &req.path())

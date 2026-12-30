@@ -122,6 +122,9 @@ ENGRAM_REPORT_CLEANUP_HALT = "1"
 # a cut sealed at plane 2. Going back to 2 is not a safe rollback once
 # plane-3 commits exist. Keep this in the committed config.
 ENGRAM_CLOUD_PLANE_VERSION = "3"
+# Pre-enrollment reads and restore-token recovery stay off until the client and
+# account service are ready. The ordinary account-JWT routes are unchanged.
+ENGRAM_RESTORE_PREVIEW = "0"
 # Usage metering operator inputs, deliberately unset (METERING.md, "Accounts
 # metered before metered_since"). Set for a single deploy only, then remove:
 #   USAGE_METERED_SINCE_OVERRIDE = "YYYY-MM-DDTHH:MM:SSZ"  exact metered_since

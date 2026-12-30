@@ -414,6 +414,37 @@ pub async fn verify_request_jwt(
     }
 }
 
+pub(crate) fn restore_bearer(req: &Request) -> Option<String> {
+    bearer_token(req).ok()
+}
+
+pub(crate) async fn verify_restore_bearer(
+    token: Option<&str>,
+    env: &Env,
+    now_unix_s: u64,
+) -> std::result::Result<engram_core::restore_preview::RestoreToken, Result<Response>> {
+    use engram_core::restore_preview::{self, TokenError};
+
+    let token = token
+        .filter(|token| restore_preview::has_restore_type(token))
+        .ok_or_else(|| crate::typed_error(401, "invalid_restore_token"))?;
+    match verify_with_rotation_retry(env, |jwks| {
+        restore_preview::verify_token(token, jwks, now_unix_s).map_err(|why| match why {
+            TokenError::UnknownKid => JwtError::UnknownKid,
+            _ => JwtError::Malformed,
+        })
+    })
+    .await
+    {
+        Ok(claims) => Ok(claims),
+        Err(VerifyFailure::Rejected(_)) => Err(crate::typed_error(401, "invalid_restore_token")),
+        Err(VerifyFailure::TrustRootUnavailable(why)) => {
+            console_error!("restore token JWKS unavailable: {why}");
+            Err(crate::typed_error(503, "identity_backend_unavailable"))
+        }
+    }
+}
+
 pub fn jwks_json(env: &Env) -> std::result::Result<String, String> {
     let keys = worker_token_keys(env)?;
     let keys = keys

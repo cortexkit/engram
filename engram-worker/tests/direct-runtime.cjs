@@ -77,9 +77,21 @@ async function main() {
   if (fs.existsSync(path.join(persistence, "attestation-setting-missing"))) {
     delete worker.bindings.ENGRAM_ENFORCE_ATTESTATION;
   }
+  if (fs.existsSync(path.join(persistence, "restore-preview-enabled"))) {
+    worker.bindings.ENGRAM_RESTORE_PREVIEW = "1";
+  }
+  if (fs.existsSync(path.join(persistence, "restore-token-required"))) {
+    worker.bindings.ENGRAM_TEST_RESTORE_TOKEN_REQUIRED = "1";
+  }
   const stub = resolveWorker(stubConfig);
   stub.name = "cortexkit-account";
   if (fs.existsSync(path.join(persistence, "usage-ingest-without-backup-started"))) {
+    worker.serviceBindings.USAGE_INGEST = {
+      name: stub.name,
+      entrypoint: "UsageIngestWithoutBackupStarted",
+    };
+  }
+  if (fs.existsSync(path.join(persistence, "usage-ingest-without-computer-counts"))) {
     worker.serviceBindings.USAGE_INGEST = {
       name: stub.name,
       entrypoint: "UsageIngestWithoutBackupStarted",

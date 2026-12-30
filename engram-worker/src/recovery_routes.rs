@@ -3,17 +3,16 @@
 //! A user who has lost every enrolled device recovers on a fresh machine. That
 //! machine has no roster key, so it cannot mint a worker token or use the roster
 //! CAS, which only admits callers already on the roster. This route accepts one
-//! record type, RECOVERY_RESET, from a caller holding the account JWT. The edge
-//! admits only account JWTs here and refuses worker tokens.
+//! record type, RECOVERY_RESET, from a caller holding an account JWT or a
+//! restore token. The edge refuses enrolled-device worker tokens.
 //!
-//! Recovery needs both credentials. The account JWT proves a human controls the
-//! account. The RECOVERY_RESET must be signed by the account's current recovery
-//! authority, which only the recovery code can re-derive, and the chain fold
-//! enforces that signer. Neither credential recovers the account alone: a JWT
-//! holder without the code cannot sign the record, and a signed record without a
-//! JWT never reaches this object.
+//! The RECOVERY_RESET must be signed by the account's current recovery
+//! authority, which the chain fold enforces. A restore token also needs a live
+//! account-service check: the computer key may have been removed since issuance.
 
 use super::*;
+use crate::computer_counts::{AccountService, ComputerCounts};
+use crate::restore_preview;
 use crate::typed_error;
 use engram_core::control::{ChainError, RecordBody};
 use rows_sql::{AccountRows, Effect, RowsError};
@@ -58,33 +57,104 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     {
         return Some(typed_error(403, "account_jwt_required"));
     }
+    Some(
+        dispatch_with_account_service(req, rows, account_do, &AccountService(&account_do.env))
+            .await,
+    )
+}
+
+async fn dispatch_with_account_service<B: rows_sql::SqlBackend + 'static>(
+    req: &mut Request,
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+    service: &impl ComputerCounts,
+) -> Result<Response> {
+    let token = restore_preview::internal_token(req)?;
+    if let Some(token) = &token {
+        if !restore_preview::enabled(&account_do.env) {
+            return Response::error("not found", 404);
+        }
+        if !restore_preview::token_matches_path(req, token) {
+            return typed_error(403, restore_preview::ACCOUNT_MISMATCH);
+        }
+        if token.expires_at_unix_s <= crate::request_now(req, &account_do.env)? / 1000 {
+            return typed_error(401, "invalid_restore_token");
+        }
+        if super::restore_preview_reads::restore_unavailable(rows)
+            .map_err(|error| worker::Error::RustError(error.to_string()))?
+        {
+            return typed_error(403, restore_preview::UNAVAILABLE);
+        }
+    } else if restore_preview::requires_restore_token(&account_do.env) {
+        return typed_error(403, "restore_token_required");
+    }
     let request = match req.json::<RecoveryRequest>().await {
         Ok(request) => request,
-        Err(_) => return Some(typed_error(400, "malformed_recovery_request")),
+        Err(_) => return typed_error(400, "malformed_recovery_request"),
     };
     let cache = std::rc::Rc::clone(&account_do.verified_fold);
-    Some(
-        match account_do
-            .in_ownership_transaction(rows, move |write_rows| {
-                // Check the head and capacity in the transaction that moves
-                // the head; another device may have taken the last slot.
-                let (effects, bindings) =
-                    match recovery_effects_cached(&*write_rows, request.record, Some(&cache)) {
-                        Ok(result) => result,
-                        Err(Ok(refusal)) => return Ok(Err(refusal)),
-                        Err(Err(error)) => return Err(error),
-                    };
-                write_rows.apply(&effects)?;
-                write_rows.replace_roster_bindings(&bindings)?;
-                Ok(Ok(()))
-            })
-            .await
-        {
-            Ok(Ok(())) => Response::from_json(&serde_json::json!({"applied": true})),
-            Ok(Err(refusal)) => typed_error(refusal.status, refusal.code),
-            Err(error) => crate::internal_error("recovery", &error),
-        },
+    let using_restore = token.is_some();
+    let candidate = match parse_reset(&request.record) {
+        Ok(candidate) => candidate,
+        Err(refusal) => return typed_error(refusal.status, refusal.code),
+    };
+    if let Some(token) = &token {
+        // Check the signed request before asking the service, then repeat the
+        // chain check in the write because the RPC yields to other requests.
+        match verify_reset(rows, &candidate, Some(&cache)) {
+            Ok(_) => {}
+            Err(Ok(refusal)) => return typed_error(refusal.status, refusal.code),
+            Err(Err(error)) => return crate::internal_error("recovery", &error),
+        }
+        if !service.computer_counts(token).await {
+            return typed_error(403, "recovery_key_not_current");
+        }
+    }
+    let test_now = crate::test_clock_value(
+        req.headers().get(crate::TEST_CLOCK_HEADER)?.as_deref(),
+        account_do.env.var(crate::TEST_CLOCK_BINDING).is_ok(),
     )
+    .map_err(worker::Error::from)?;
+    match account_do
+        .in_ownership_transaction(rows, move |write_rows| {
+            if let Some(token) = token {
+                if super::restore_preview_reads::restore_unavailable(write_rows)? {
+                    return Ok(Err(Refusal::new(403, restore_preview::UNAVAILABLE)));
+                }
+                if test_now.unwrap_or_else(|| worker::Date::now().as_millis()) / 1000
+                    >= token.expires_at_unix_s
+                {
+                    return Ok(Err(Refusal::new(401, "invalid_restore_token")));
+                }
+            }
+            // Check the head and capacity in the transaction that moves
+            // the head; another device may have taken the last slot.
+            let (effects, bindings) = match recovery_effects_cached(
+                &*write_rows,
+                candidate,
+                request.record,
+                Some(&cache),
+            ) {
+                Ok(result) => result,
+                Err(Ok(refusal)) => return Ok(Err(refusal)),
+                Err(Err(error)) => return Err(error),
+            };
+            write_rows.apply(&effects)?;
+            write_rows.replace_roster_bindings(&bindings)?;
+            Ok(Ok(()))
+        })
+        .await
+    {
+        Ok(Ok(())) => Response::from_json(&serde_json::json!({"applied": true})),
+        Ok(Err(refusal)) => typed_error(refusal.status, refusal.code),
+        Err(RowsError::Conflict(code)) if using_restore => match code.as_str() {
+            "backup_wipe_in_progress" | "purge_followup_pending" => {
+                typed_error(403, restore_preview::UNAVAILABLE)
+            }
+            _ => crate::internal_error("recovery", &code),
+        },
+        Err(error) => crate::internal_error("recovery", &error),
+    }
 }
 
 /// Verify a RECOVERY_RESET against the stored chain and return the effects that
@@ -101,47 +171,22 @@ fn recovery_effects(
     (Vec<Effect>, Vec<rows_sql::RosterKeyBinding>),
     std::result::Result<Refusal, RowsError>,
 > {
-    recovery_effects_cached(rows, record, None)
+    let candidate = parse_reset(&record).map_err(Ok)?;
+    recovery_effects_cached(rows, candidate, record, None)
 }
 
 #[allow(clippy::type_complexity)]
 fn recovery_effects_cached(
     rows: &impl AccountRows,
+    candidate: engram_core::control::ControlRecord,
     record: Vec<u8>,
     cache: Option<&VerifiedFoldCache>,
 ) -> std::result::Result<
     (Vec<Effect>, Vec<rows_sql::RosterKeyBinding>),
     std::result::Result<Refusal, RowsError>,
 > {
-    let candidate = engram_core::control::record_from_bytes(&record)
-        .ok_or(Ok(Refusal::new(400, "control_record_malformed")))?;
-    crate::bounded_sql_integer(candidate.seq).map_err(|code| Ok(Refusal::new(400, code)))?;
-    // Only a reset may arrive under a bare account JWT. Any other record type
-    // is signed by a roster device, and a roster device has the roster route.
-    if !matches!(candidate.body, RecordBody::RecoveryReset { .. }) {
-        return Err(Ok(Refusal::new(403, "recovery_reset_required")));
-    }
-    if rows.control_head().map_err(Err)? != candidate.parent {
-        return Err(Ok(Refusal::new(409, "control_head_mismatch")));
-    }
-    let mut fold = verified_fold(rows, cache).map_err(Err)?;
-    if candidate.seq != fold.state().head_seq + 1 {
-        return Err(Ok(Refusal::new(409, "control_sequence_conflict")));
-    }
-    if !fold.has_room_for(&candidate) {
-        return Err(Ok(Refusal::new(409, CONTROL_CHAIN_FULL)));
-    }
-    let new_head = engram_core::control::record_hash(&candidate);
-    // The fold is the signer check: a RECOVERY_RESET verifies only when the
-    // account's current recovery authority signed it.
-    fold.push_new(&candidate).map_err(|error| {
-        Ok(match error {
-            ChainError::UnauthorizedSigner { .. } | ChainError::BadSignature { .. } => {
-                Refusal::new(403, "recovery_reset_unauthorized")
-            }
-            _ => Refusal::new(400, "control_record_invalid"),
-        })
-    })?;
+    let fold = verify_reset(rows, &candidate, cache)?;
+    let new_head = fold.state().head;
     let projection = fold.state().clone();
     if let Some(cache) = cache {
         cache.remember(rows.registers().map_err(Err)?.account_generation, fold);
@@ -159,6 +204,45 @@ fn recovery_effects_cached(
         ],
         rows_sql::chain_bindings(&projection),
     ))
+}
+
+fn parse_reset(record: &[u8]) -> std::result::Result<engram_core::control::ControlRecord, Refusal> {
+    let candidate = engram_core::control::record_from_bytes(record)
+        .ok_or(Refusal::new(400, "control_record_malformed"))?;
+    crate::bounded_sql_integer(candidate.seq).map_err(|code| Refusal::new(400, code))?;
+    // Roster-signed mutations use their separate route and credential.
+    if !matches!(candidate.body, RecordBody::RecoveryReset { .. }) {
+        return Err(Refusal::new(403, "recovery_reset_required"));
+    }
+    Ok(candidate)
+}
+
+fn verify_reset(
+    rows: &impl AccountRows,
+    candidate: &engram_core::control::ControlRecord,
+    cache: Option<&VerifiedFoldCache>,
+) -> std::result::Result<VerifiedControlFold, std::result::Result<Refusal, RowsError>> {
+    if rows.control_head().map_err(Err)? != candidate.parent {
+        return Err(Ok(Refusal::new(409, "control_head_mismatch")));
+    }
+    let mut fold = verified_fold(rows, cache).map_err(Err)?;
+    if candidate.seq != fold.state().head_seq + 1 {
+        return Err(Ok(Refusal::new(409, "control_sequence_conflict")));
+    }
+    if !fold.has_room_for(candidate) {
+        return Err(Ok(Refusal::new(409, CONTROL_CHAIN_FULL)));
+    }
+    // The fold is the signer check: a RECOVERY_RESET verifies only when the
+    // account's current recovery authority signed it.
+    fold.push_new(candidate).map_err(|error| {
+        Ok(match error {
+            ChainError::UnauthorizedSigner { .. } | ChainError::BadSignature { .. } => {
+                Refusal::new(403, "recovery_reset_unauthorized")
+            }
+            _ => Refusal::new(400, "control_record_invalid"),
+        })
+    })?;
+    Ok(fold)
 }
 
 #[cfg(test)]

@@ -163,6 +163,8 @@ mod purge_routes;
 pub(crate) mod read_routes;
 #[path = "recovery_routes.rs"]
 mod recovery_routes;
+#[path = "restore_preview_reads.rs"]
+pub(super) mod restore_preview_reads;
 #[path = "restore_routes.rs"]
 pub(crate) mod restore_routes;
 #[path = "roster_routes.rs"]
@@ -266,6 +268,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
 ) -> Option<Result<Response>> {
     let path = req.path();
+    if restore_preview_reads::is_preview(req) {
+        return Some(named(
+            "restore preview",
+            restore_preview_reads::dispatch(req, rows, account_do),
+        ));
+    }
     if let Err(error) = rows.prepare_publish_schema() {
         return Some(crate::internal_error(&path, &error));
     }
