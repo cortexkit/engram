@@ -297,11 +297,13 @@ fn unknown_page_map_format_version_is_refused_by_name() {
 #[test]
 fn test_generation_closure_over_cap_planning_boundary_refusal() {
     let limit = GENERATION_CLOSURE_LIMIT;
-    let tree2_under = limit - 1 - 50_000;
+    // The largest, whatever the limit is.
+    let db1 = limit - 30_000;
+    let tree2_under = 9_999;
 
     // Under the cap: one object below the limit
     let mut under_cap = BTreeMap::new();
-    under_cap.insert("db1".to_string(), 30_000);
+    under_cap.insert("db1".to_string(), db1);
     under_cap.insert("tree1".to_string(), 20_000);
     under_cap.insert("tree2".to_string(), tree2_under);
     let proj = generation_closure_over_cap(&under_cap)
@@ -310,11 +312,11 @@ fn test_generation_closure_over_cap_planning_boundary_refusal() {
     assert_eq!(proj.limit, GENERATION_CLOSURE_LIMIT);
     assert_eq!(proj.top_consumers.len(), 3);
     assert_eq!(proj.top_consumers[0].entry_id, "db1");
-    assert_eq!(proj.top_consumers[0].objects, 30_000);
+    assert_eq!(proj.top_consumers[0].objects, db1);
 
     // Exactly at the cap
     let mut at_cap = BTreeMap::new();
-    at_cap.insert("db1".to_string(), 30_000);
+    at_cap.insert("db1".to_string(), db1);
     at_cap.insert("tree1".to_string(), 20_000);
     at_cap.insert("tree2".to_string(), tree2_under + 1);
     let proj = generation_closure_over_cap(&at_cap).expect("the limit itself must be accepted");
@@ -323,7 +325,7 @@ fn test_generation_closure_over_cap_planning_boundary_refusal() {
 
     // One object over the cap -> must refuse typed!
     let mut over_cap = BTreeMap::new();
-    over_cap.insert("db1".to_string(), 30_000);
+    over_cap.insert("db1".to_string(), db1);
     over_cap.insert("tree1".to_string(), 20_000);
     over_cap.insert("tree2".to_string(), tree2_under + 2);
     let err = generation_closure_over_cap(&over_cap)
@@ -331,7 +333,7 @@ fn test_generation_closure_over_cap_planning_boundary_refusal() {
     assert_eq!(err.used, limit + 1);
     assert_eq!(err.limit, GENERATION_CLOSURE_LIMIT);
     assert!(err.to_string().contains("generation_closure_over_cap"));
-    assert!(err.detail.contains("db1: 30000 objects"));
+    assert!(err.detail.contains(&format!("db1: {db1} objects")));
 }
 
 // ---------------------------------------------------------------------------
