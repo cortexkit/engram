@@ -172,6 +172,7 @@ pub(crate) fn complete_local_purge(
     keystore
         .mark_cloud_purged()
         .map_err(crate::keystore::ceremony_failure)?;
+    crate::restore_runtime::confirmed::reuse::forget(state, None)?;
     state.with_session_clear(store, || store.complete_pending_purge(account_id))?;
     // The cached session objects are ciphertext of the account the purge just
     // deleted. They go after the purge is recorded, so a failure here leaves a
@@ -526,6 +527,7 @@ impl EngramState {
         let plan = self.unenroll_candidate(kf, params)?;
         plan.recheck(approved)?;
         let marker = plan.marker();
+        crate::restore_runtime::confirmed::reuse::forget(self, None)?;
         crate::publication::newest_backup::forget(kf)?;
         self.with_session_clear(store, || store.clear_for_unenroll())?;
         // Deleted after the store transaction commits: a crash in between

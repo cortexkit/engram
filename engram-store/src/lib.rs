@@ -5247,47 +5247,6 @@ impl EngramStore {
         Ok(())
     }
 
-    pub fn rotate_publication_attempt(
-        &self,
-        generation_seq: u64,
-        expected_pub_id: [u8; 16],
-        next_pub_id: [u8; 16],
-    ) -> Result<PublicationAttemptRow, EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            let changed = conn.execute(
-                "UPDATE publication_attempts
-                 SET pub_id=?1,attempt=attempt+1
-                 WHERE generation_seq=?2 AND pub_id=?3",
-                params![next_pub_id, sql_u64(generation_seq)?, expected_pub_id],
-            )?;
-            let stored = conn.query_row(
-                "SELECT pub_id,attempt FROM publication_attempts WHERE generation_seq=?1",
-                params![sql_u64(generation_seq)?],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
-            )?;
-            if changed == 0 && stored.0 != next_pub_id.to_vec() {
-                return Err(store_conflict("publication attempt identity changed"));
-            }
-            for table in [
-                "publication_claim_batches",
-                "publication_reservations",
-                "publication_sources",
-                "publication_upload_receipts",
-            ] {
-                conn.execute(
-                    &format!("DELETE FROM {table} WHERE pub_id=?1"),
-                    params![expected_pub_id],
-                )?;
-            }
-            Ok(PublicationAttemptRow {
-                generation_seq,
-                pub_id: fixed_bytes(stored.0, "publication attempt id")?,
-                attempt: u32::try_from(stored.1)
-                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, stored.1))?,
-            })
-        })
-    }
-
     /// Note objects that no later backup may reuse, because the cloud lost,
     /// damaged or refused them. A publication keeps the notes: another backup
     /// can still name such an object and be the one the next capture builds on.

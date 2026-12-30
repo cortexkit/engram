@@ -7,7 +7,7 @@ use engram_core::{
     restore_handoff::HandoffError,
 };
 
-use super::source::{ManifestRootReadError, StagingSource};
+use super::source::{ManifestRootReadError, ManifestVerifier, StagingSource};
 use crate::{
     cloud::{CloudRestorePin, CloudTarget},
     generation_deletions::{
@@ -213,6 +213,144 @@ pub(super) fn admit_source(
     })
 }
 
+#[derive(Clone, Copy)]
+enum SourcePolicy {
+    Restore,
+    Reuse,
+}
+
+fn check_generation(
+    backup: BackupIdentity,
+    target: &CloudTarget,
+    keystore: &Keystore,
+    policy: SourcePolicy,
+) -> Result<(), AdmissionError> {
+    use AdmissionError::*;
+
+    // The rank alone does not identify a backup: compare the immutable identity.
+    let row = cloud_generation_row(target, keystore, backup.device, backup.rank, true)
+        .map_err(|_| GenerationReadFailed)?
+        .ok_or(GenerationGone)?;
+    if generation_manifest_id(&row).map_err(|_| GenerationReadFailed)? != backup.manifest_id {
+        return Err(ManifestMismatch);
+    }
+    if generation_commit_hash(&row).map_err(|_| GenerationReadFailed)? != backup.commit_hash {
+        return Err(CommitMismatch);
+    }
+    match (row["state"].as_str(), policy) {
+        (Some("retained"), _) | (Some("quarantined"), SourcePolicy::Restore) => Ok(()),
+        // A retired generation can still grant a pin for entries it holds as
+        // last copies. That pin does not protect the full backup.
+        (Some("retired" | "removing" | "quarantined"), _) => Err(GenerationNotRestorable),
+        _ => Err(GenerationReadFailed),
+    }
+}
+
+fn checked_verifier(
+    backup: BackupIdentity,
+    target: &CloudTarget,
+    keystore: &Keystore,
+    policy: SourcePolicy,
+) -> Result<ManifestVerifier, AdmissionError> {
+    use AdmissionError::*;
+
+    let chain = ReadChain::read(keystore, target).map_err(|(code, _)| {
+        if matches!(policy, SourcePolicy::Restore)
+            || matches!(
+                code.as_str(),
+                "cloud_unreachable" | crate::https::CERTIFICATE_UNVERIFIED_CODE
+            )
+        {
+            ControlChainUnavailable
+        } else {
+            ManifestInvalid
+        }
+    })?;
+    chain
+        .check(backup.device, backup.rank, Some(backup.manifest_id))
+        .map_err(|_| GenerationDeleted)?;
+    chain.manifest_verifier().map_err(|_| match policy {
+        SourcePolicy::Restore => ControlChainUnavailable,
+        SourcePolicy::Reuse => ManifestInvalid,
+    })
+}
+
+fn check_signed_identity(
+    backup: BackupIdentity,
+    verifier: &ManifestVerifier,
+    manifest: &AuthenticatedManifest,
+) -> Result<[u8; 16], AdmissionError> {
+    use AdmissionError::*;
+    let signer = verifier
+        .signer_pseudonym(manifest.commit(), &backup.commit_hash)
+        .ok_or(UnresolvedSigner)?;
+    if signer != backup.device {
+        return Err(SignerMismatch);
+    }
+    if manifest.commit().header.writer_device_seq != backup.rank {
+        return Err(RankMismatch);
+    }
+    Ok(signer)
+}
+
+#[derive(Debug)]
+pub(crate) enum ReuseReadError {
+    Missing,
+    Damaged,
+    Unanswered,
+}
+
+impl From<AdmissionError> for ReuseReadError {
+    fn from(error: AdmissionError) -> Self {
+        match error {
+            AdmissionError::GenerationGone
+            | AdmissionError::GenerationNotRestorable
+            | AdmissionError::GenerationDeleted => Self::Missing,
+            AdmissionError::GenerationReadFailed | AdmissionError::ControlChainUnavailable => {
+                Self::Unanswered
+            }
+            _ => Self::Damaged,
+        }
+    }
+}
+
+pub(super) fn check_reuse_generation(
+    backup: BackupIdentity,
+    target: &CloudTarget,
+    keystore: &Keystore,
+) -> Result<(), ReuseReadError> {
+    check_generation(backup, target, keystore, SourcePolicy::Reuse).map_err(Into::into)
+}
+
+/// A local copy cannot prove that the reservation can name this source.
+pub(super) fn verify_manifest_for_reuse(
+    backup: BackupIdentity,
+    key_epoch: u32,
+    target: &CloudTarget,
+    keystore: &Keystore,
+) -> Result<AuthenticatedManifest, ReuseReadError> {
+    check_reuse_generation(backup, target, keystore)?;
+    let verifier = checked_verifier(backup, target, keystore, SourcePolicy::Reuse)?;
+    let wire = target
+        .get_object(
+            &backup.manifest_id,
+            crate::cloud::object_read_metrics::ObjectReadCaller::Capture,
+        )
+        .map_err(|_| ReuseReadError::Unanswered)?
+        .ok_or(ReuseReadError::Missing)?;
+    let (manifest, _, _) = StagingSource::authenticate_manifest_root(
+        keystore,
+        backup.manifest_id,
+        backup.commit_hash,
+        Some(key_epoch),
+        Some(&verifier),
+        (wire, None),
+    )
+    .map_err(|_| ReuseReadError::Damaged)?;
+    check_signed_identity(backup, &verifier, &manifest)?;
+    Ok(manifest)
+}
+
 /// Verify the signed source independently of any one module's entry selection.
 pub(super) fn verify_manifest(
     backup: BackupIdentity,
@@ -231,31 +369,8 @@ pub(super) fn verify_manifest(
         commit_hash,
     } = backup;
 
-    // The pin identifies a generation by number, not by content. Check that
-    // exact row after pinning; the latest backup does not identify this one.
-    let row = cloud_generation_row(target, &keystore, device, rank, true)
-        .map_err(|_| GenerationReadFailed)?
-        .ok_or(GenerationGone)?;
-    if generation_manifest_id(&row).map_err(|_| GenerationReadFailed)? != manifest_id {
-        return Err(ManifestMismatch);
-    }
-    if generation_commit_hash(&row).map_err(|_| GenerationReadFailed)? != commit_hash {
-        return Err(CommitMismatch);
-    }
-    match row["state"].as_str() {
-        Some("retained" | "quarantined") => {}
-        // A retired generation can still grant a pin for entries it holds as
-        // last copies. That pin does not protect the full backup.
-        Some("retired" | "removing") => return Err(GenerationNotRestorable),
-        _ => return Err(GenerationReadFailed),
-    }
-    let chain = ReadChain::read(&keystore, target).map_err(|_| ControlChainUnavailable)?;
-    chain
-        .check(device, rank, Some(manifest_id))
-        .map_err(|_| GenerationDeleted)?;
-    let verifier = chain
-        .manifest_verifier()
-        .map_err(|_| ControlChainUnavailable)?;
+    check_generation(backup, target, &keystore, SourcePolicy::Restore)?;
+    let verifier = checked_verifier(backup, target, &keystore, SourcePolicy::Restore)?;
 
     let local_stage = if device == keystore.device_pseudonym {
         store
@@ -291,21 +406,13 @@ pub(super) fn verify_manifest(
         local_stage.map(|row| row.key_epoch),
         Some(&verifier),
     )?;
-    let signer = verifier
-        .signer_pseudonym(manifest.commit(), &commit_hash)
-        .ok_or(UnresolvedSigner)?;
-    if signer != device {
-        return Err(SignerMismatch);
-    }
-    if manifest.commit().header.writer_device_seq != rank {
-        return Err(RankMismatch);
-    }
+    let _signer = check_signed_identity(backup, &verifier, &manifest)?;
     Ok(VerifiedManifest {
         reader,
         manifest,
         #[cfg(test)]
         wire_len: _manifest_wire_len,
         #[cfg(test)]
-        signer,
+        signer: _signer,
     })
 }

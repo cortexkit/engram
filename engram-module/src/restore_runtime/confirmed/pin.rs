@@ -495,6 +495,7 @@ pub(super) async fn ready(
                     return Err(pin_lost());
                 }
             }
+            super::reuse::remember_at_admission(state, ledger, &record)?;
             ledger.runs.insert(run.clone(), record);
             Ok(true)
         })

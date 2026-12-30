@@ -156,6 +156,7 @@ impl<'a> PublishedBase<'a> {
             cloud: OnceCell::new(),
             used_cloud: Cell::new(false),
             outage: Cell::new(false),
+            cloud_errors_unanswered: false,
         };
         let root = self.root(row)?;
         let piece_digests: BTreeMap<_, _> = root

@@ -3,6 +3,7 @@
 mod ledger;
 mod pin;
 mod preparation;
+pub(crate) mod reuse;
 #[cfg(test)]
 mod tests;
 
