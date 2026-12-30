@@ -12,6 +12,9 @@ use super::{
 };
 
 mod import;
+pub(crate) mod receiver_mode;
+mod staged;
+use receiver_mode::{receiver_jobs, ReceiverMode};
 pub(crate) mod lost;
 mod transfer_start;
 mod visibility;
@@ -936,6 +939,11 @@ fn read_receiver_range(
     // An import that an earlier version finished can have kept a local floor
     // above the manifest's, so the floor is not compared with it.
     let history = resolve_history(conn, HistoryScope::Cut(item.session_ref, row.cut_id))?;
+    if ReceiverMode::for_cut(conn, row.cut_id)? == ReceiverMode::Staged
+        && history.generation().sql_id().is_none()
+    {
+        return Err(index_error("staged range has no candidate generation"));
+    }
     read_source_range(conn, &history, item, seq_head, None, take)
 }
 
@@ -2324,7 +2332,8 @@ impl EngramStore {
                 let mut query = conn.prepare(
                     "SELECT l.session_ref,l.cut_id FROM session_handed_off l
                      WHERE l.session_ref > COALESCE(?1, X'')
-                     AND NOT EXISTS (SELECT 1 FROM session_hub_takeover_jobs j WHERE j.cut_id=l.cut_id)
+                      AND NOT EXISTS (SELECT 1 FROM session_hub_takeover_jobs j WHERE j.cut_id=l.cut_id)
+                      AND NOT EXISTS (SELECT 1 FROM session_staged_takeover_jobs j WHERE j.cut_id=l.cut_id)
                      ORDER BY l.session_ref LIMIT ?2",
                 )?;
                 let sessions = query
@@ -2656,7 +2665,6 @@ pub enum HubManifestInstall {
     Ready,
     Closed,
     CompactionInFlight,
-    AwaitingStagedImport,
 }
 
 /// Local store coordinates from an authenticated hub manifest item.
@@ -2713,12 +2721,16 @@ fn receiver_fence(
     if !local_session_schema_ready(conn)? {
         return Ok(None);
     }
+    let jobs = receiver_jobs(conn)?;
     conn.query_row(
-        "SELECT f.cut_id FROM session_hub_receiver_fences f JOIN session_hub_takeover_jobs j USING(cut_id)
-         WHERE f.session_ref=?1 AND j.phase IN ('importing','taken') ORDER BY f.cut_id LIMIT 1",
+        &format!(
+            "SELECT f.cut_id FROM session_hub_receiver_fences f JOIN {jobs} j USING(cut_id)
+         WHERE f.session_ref=?1 AND j.phase IN ('importing','taken') ORDER BY f.cut_id LIMIT 1"
+        ),
         params![session],
         |r| fixed_bytes(r.get(0)?, "invalid takeover fence"),
-    ).optional()
+    )
+    .optional()
 }
 
 pub(crate) fn hub_writer_refusal(
@@ -2750,9 +2762,12 @@ pub(crate) fn check_hub_writer(
 }
 
 fn takeover_live(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<bool> {
+    let jobs = ReceiverMode::for_cut(conn, id)?.jobs();
     let running: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session_hub_takeover_jobs
-         WHERE cut_id=?1 AND phase='importing' AND job_state='running')",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {jobs}
+         WHERE cut_id=?1 AND phase='importing' AND job_state='running')"
+        ),
         params![id],
         |r| r.get(0),
     )?;
@@ -2767,13 +2782,17 @@ pub(crate) fn receiver_cut(
     id: [u8; 16],
     read_hub_identity: bool,
 ) -> rusqlite::Result<Option<HubTakeover>> {
+    let mode = ReceiverMode::for_cut(conn, id)?;
+    let jobs = mode.jobs();
     let mut job = conn
         .query_row(
-            "SELECT CASE WHEN ?2 THEN j.author ELSE zeroblob(16) END,
+            &format!(
+                "SELECT CASE WHEN ?2 THEN j.author ELSE zeroblob(16) END,
                 j.manifest_sha256,CASE WHEN ?2 THEN j.sealed_key ELSE zeroblob(81) END,
                 c.receiver,j.phase,j.manifest_verified,
                 j.failure_index,j.failure_code,j.failure_detail
-         FROM session_hub_takeover_jobs j JOIN session_cuts c USING(cut_id) WHERE j.cut_id=?1",
+         FROM {jobs} j JOIN session_cuts c USING(cut_id) WHERE j.cut_id=?1"
+            ),
             params![id, read_hub_identity],
             |r| {
                 let failure = if let Some(code) = r.get::<_, Option<String>>(7)? {
@@ -2815,7 +2834,10 @@ pub(crate) fn receiver_cut(
         )
         .optional()?;
     if let Some(job) = &mut job {
-        let mut q = conn.prepare("SELECT state='imported' FROM session_hub_takeover_streams WHERE cut_id=?1 ORDER BY object_index")?;
+        let streams = mode.streams();
+        let mut q = conn.prepare(&format!(
+            "SELECT state='imported' FROM {streams} WHERE cut_id=?1 ORDER BY object_index"
+        ))?;
         job.imported = q
             .query_map(params![id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -2846,10 +2868,11 @@ pub(crate) fn latest_receiver_stream_end(
     // greater local end with a smaller one, so the greatest accepted end is
     // the end from the latest arrival. Do not rely on session_accepted_hub_imports:
     // lease verification can clear that marker without changing this stream.
-    let mut query = conn.prepare(
-        "SELECT c.data FROM session_hub_takeover_jobs j JOIN session_cuts c USING(cut_id)
-         WHERE j.manifest_verified=1 AND j.phase IN ('accepted','released')",
-    )?;
+    let jobs = receiver_jobs(conn)?;
+    let mut query = conn.prepare(&format!(
+        "SELECT c.data FROM {jobs} j JOIN session_cuts c USING(cut_id)
+         WHERE j.manifest_verified=1 AND j.phase IN ('accepted','released')"
+    ))?;
     let mut rows = query.query([])?;
     let mut latest = None;
     while let Some(row) = rows.next()? {
@@ -2925,9 +2948,10 @@ fn visit_unindexed_wal(
     // Unindexed record frames still count as local stream history.
     let mut q = conn.prepare_cached(
         &format!("SELECT w.seq,w.bytes FROM {records} w WHERE w.session_ref=?1
+         AND substr(w.bytes,1,4)=?2
          AND NOT EXISTS (SELECT 1 FROM {index} i WHERE i.session_ref=w.session_ref AND i.seq=w.seq)"),
     )?;
-    let mut rows = q.query(params![session])?;
+    let mut rows = q.query(params![session, engram_core::session_index::RECORD_MAGIC])?;
     while let Some(row) = rows.next()? {
         let raw: Vec<u8> = row.get(1)?;
         if let Some(frame) = parse_unindexed_wal_frame(&raw)? {
@@ -2952,15 +2976,16 @@ pub(crate) fn resume_takeover(
     if previous.phase != HubTakeoverPhase::Importing {
         return Ok(previous);
     }
+    let jobs = ReceiverMode::for_cut(conn, previous.id)?.jobs();
     if failure.code == "receiver_disk_full" {
         // Queue one retry without hiding the failure while space is still short.
         conn.execute(
-            "UPDATE session_hub_takeover_jobs SET job_state='running' WHERE cut_id=?1",
+            &format!("UPDATE {jobs} SET job_state='running' WHERE cut_id=?1"),
             params![previous.id],
         )?;
         return Ok(previous);
     }
-    conn.execute("UPDATE session_hub_takeover_jobs SET job_state='running',failure_index=NULL,failure_code=NULL,failure_detail=NULL WHERE cut_id=?1", params![previous.id])?;
+    conn.execute(&format!("UPDATE {jobs} SET job_state='running',failure_index=NULL,failure_code=NULL,failure_detail=NULL WHERE cut_id=?1"), params![previous.id])?;
     Ok(HubTakeover {
         failure: None,
         ..previous
@@ -2974,6 +2999,7 @@ pub(crate) fn insert_takeover(
     id: [u8; 16],
     request: &HubTakeoverRequest,
     receiver: [u8; 16],
+    mode: ReceiverMode,
 ) -> rusqlite::Result<()> {
     let row = CutRow {
         cut_id: id,
@@ -2998,12 +3024,25 @@ pub(crate) fn insert_takeover(
         "UPDATE session_cuts SET route='hub',receiver=?2 WHERE cut_id=?1",
         params![id, receiver],
     )?;
-    conn.execute("INSERT INTO session_hub_takeover_jobs(cut_id,author,manifest_sha256,sealed_key,phase,job_state)
-                  VALUES(?1,?2,?3,?4,'importing','running')", params![id, request.author, request.manifest_sha256, request.sealed_key])?;
+    let jobs = mode.jobs();
     conn.execute(
-        "INSERT INTO session_in_place_takeovers(cut_id) VALUES(?1)",
-        params![id],
+        &format!(
+            "INSERT INTO {jobs}(cut_id,author,manifest_sha256,sealed_key,phase,job_state)
+                  VALUES(?1,?2,?3,?4,'importing','running')"
+        ),
+        params![
+            id,
+            request.author,
+            request.manifest_sha256,
+            request.sealed_key
+        ],
     )?;
+    if mode == ReceiverMode::InPlace {
+        conn.execute(
+            "INSERT INTO session_in_place_takeovers(cut_id) VALUES(?1)",
+            [id],
+        )?;
+    }
     Ok(())
 }
 
@@ -3029,7 +3068,7 @@ impl EngramStore {
             if request.author == receiver {
                 return Err(store_conflict("invalid_request"));
             }
-            insert_takeover(conn, id, request, receiver)?;
+            insert_takeover(conn, id, request, receiver, ReceiverMode::InPlace)?;
             receiver_cut(conn, id, true)?.ok_or_else(|| index_error("missing new takeover"))
         })
     }
@@ -3078,6 +3117,13 @@ impl EngramStore {
                 }
                 HubTakeoverPhase::Importing | HubTakeoverPhase::Taken => {}
             }
+            if ReceiverMode::for_cut(conn, id)? == ReceiverMode::Staged {
+                conn.execute(
+                    "UPDATE session_staged_takeover_jobs SET phase='aborted' WHERE cut_id=?1",
+                    [id],
+                )?;
+                return drop_receiver_protections(conn, id);
+            }
             let imported = import::abort_imported_sessions(conn, &job)?;
             for &session in &imported.extended {
                 if conn.execute(
@@ -3117,10 +3163,12 @@ impl EngramStore {
     pub fn accept_hub_takeover(&self, id: [u8; 16]) -> Result<Vec<[u8; 16]>, EngramStoreError> {
         self.with_session_change(None, |conn| {
             let job = receiver_cut(conn, id, false)?.ok_or_else(|| store_conflict("not_found"))?;
+            let mode = ReceiverMode::for_cut(conn, id)?;
+            let jobs = mode.jobs();
             match job.phase {
                 HubTakeoverPhase::Accepted | HubTakeoverPhase::Released => {
                     let saved: String = conn.query_row(
-                        "SELECT accept_outcome FROM session_hub_takeover_jobs WHERE cut_id=?1",
+                        &format!("SELECT accept_outcome FROM {jobs} WHERE cut_id=?1"),
                         params![id], |r| r.get(0),
                     )?;
                     return serde_json::from_str(&saved).map_err(|e| index_error(&e.to_string()));
@@ -3135,6 +3183,9 @@ impl EngramStore {
                 }
                 HubTakeoverPhase::Aborted => return Err(store_conflict("cut_takeover_closed")),
                 HubTakeoverPhase::Taken => {}
+            }
+            if mode == ReceiverMode::Staged {
+                return Err(store_conflict("unavailable"));
             }
             let sessions = job.items.iter().map(|item| item.session_ref).collect::<BTreeSet<_>>();
             let row = cut_load(conn, id)?.ok_or_else(|| index_error("missing takeover cut"))?;
@@ -3206,8 +3257,9 @@ impl EngramStore {
                 params![id],
             )?;
             drop_receiver_protections(conn, id)?;
+            let jobs = ReceiverMode::for_cut(conn, id)?.jobs();
             conn.execute(
-                "UPDATE session_hub_takeover_jobs SET phase='released',release_outcome='published' WHERE cut_id=?1",
+                &format!("UPDATE {jobs} SET phase='released',release_outcome='published' WHERE cut_id=?1"),
                 params![id],
             )?;
             Ok(ReleasedCutOutcome::Published)
@@ -3229,8 +3281,9 @@ impl EngramStore {
                 };
                 // Earlier manifests used the canonical cut item order.
                 let index = row.hub_stream_indexes.get(&hub_floor_key(item)).copied().unwrap_or(canonical_index);
+                let streams = ReceiverMode::for_cut(conn, id)?.streams();
                 let imported = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_hub_takeover_streams WHERE cut_id=?1 AND object_index=?2 AND state='imported')",
+                    &format!("SELECT EXISTS(SELECT 1 FROM {streams} WHERE cut_id=?1 AND object_index=?2 AND state='imported')"),
                     params![id, sql_u64(index)?], |r| r.get::<_, bool>(0),
                 )?;
                 if !imported {
@@ -3273,8 +3326,9 @@ impl EngramStore {
 
     pub fn running_hub_takeovers(&self) -> Result<Vec<[u8; 16]>, EngramStoreError> {
         self.inner.with_conn(|conn| {
-            let mut q = conn.prepare("SELECT cut_id FROM session_hub_takeover_jobs
-                                      WHERE phase='importing' AND job_state='running' ORDER BY cut_id")?;
+            let jobs = receiver_jobs(conn)?;
+            let mut q = conn.prepare(&format!("SELECT cut_id FROM {jobs}
+                                      WHERE phase='importing' AND job_state='running' ORDER BY cut_id"))?;
             let rows = q.query_map([], |r| fixed_bytes(r.get(0)?, "invalid takeover id"))?.collect();
             rows
         }).map_err(Into::into)
@@ -3293,7 +3347,8 @@ impl EngramStore {
     ) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
             if takeover_live(conn, id)? {
-                conn.execute("UPDATE session_hub_takeover_jobs SET job_state='failed',failure_index=?2,failure_code=?3,failure_detail=?4 WHERE cut_id=?1", params![id, failure.index.map(sql_u64).transpose()?, failure.code, failure.detail.as_ref().map(serde_json::Value::to_string)])?;
+                let jobs = ReceiverMode::for_cut(conn, id)?.jobs();
+                conn.execute(&format!("UPDATE {jobs} SET job_state='failed',failure_index=?2,failure_code=?3,failure_detail=?4 WHERE cut_id=?1"), params![id, failure.index.map(sql_u64).transpose()?, failure.code, failure.detail.as_ref().map(serde_json::Value::to_string)])?;
             }
             Ok(())
         })
@@ -3352,29 +3407,22 @@ impl EngramStore {
                 return Ok(HubManifestInstall::Closed);
             }
             let job = receiver_cut(conn, id, false)?.ok_or_else(|| index_error("missing takeover"))?;
-            let in_place: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_in_place_takeovers WHERE cut_id=?1)",
-                params![id],
-                |r| r.get(0),
-            )?;
-            if !in_place {
-                // An older program can queue jobs here. Once imports can build a
-                // candidate generation, move these jobs there before installing.
-                return Ok(HubManifestInstall::AwaitingStagedImport);
-            }
             if job.manifest_verified {
                 if let Some(name) = name {
                     record_receipt(conn, id, name)?;
                 }
                 return Ok(HubManifestInstall::Ready);
             }
+            let mode = receiver_mode::mode_for_install(conn, id)?;
+            let jobs = mode.jobs();
+            let streams = mode.streams();
             for &session in &sessions {
                 let replaced: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM session_live_generations WHERE session_ref=?1)",
                     params![session],
                     |r| r.get(0),
                 )?;
-                if replaced {
+                if mode == ReceiverMode::InPlace && replaced {
                     return Err(store_conflict("cut_import_conflict"));
                 }
                 if retention::has_compaction_plan(conn, session)? {
@@ -3412,12 +3460,17 @@ impl EngramStore {
                 row.hub_floors.insert(hub_floor_key(cut_item), item.floor);
                 row.hub_stream_indexes.insert(hub_floor_key(cut_item), item.index);
                 row.hub_seq_heads.insert(cut_hex(&item.session_ref), item.seq_head);
-                conn.execute("INSERT INTO session_hub_takeover_streams(cut_id,object_index,state) VALUES(?1,?2,'pending')", params![id, sql_u64(item.index)?])?;
+                conn.execute(&format!("INSERT INTO {streams}(cut_id,object_index,state) VALUES(?1,?2,'pending')"), params![id, sql_u64(item.index)?])?;
             }
             cut_save(conn, &row)?;
-            retention::cancel_unplanned_floors(conn, &items)?;
+            if mode == ReceiverMode::InPlace {
+                retention::cancel_unplanned_floors(conn, &items)?;
+            }
             for session in sessions {
-                session_history::bind_original_history(conn, id, session)?;
+                match mode {
+                    ReceiverMode::InPlace => session_history::bind_original_history(conn, id, session)?,
+                    ReceiverMode::Staged => staged::bind_candidate(conn, id, session)?,
+                }
                 for table in ["session_hub_receiver_fences", "session_hub_receiver_reservations", "session_hub_payload_pins"] {
                     conn.execute(&format!("INSERT INTO {table}(cut_id,session_ref) VALUES(?1,?2)"), params![id, session])?;
                 }
@@ -3425,7 +3478,7 @@ impl EngramStore {
             if let Some(name) = name {
                 record_receipt(conn, id, name)?;
             }
-            conn.execute("UPDATE session_hub_takeover_jobs SET manifest_verified=1,phase=CASE WHEN ?2=0 THEN 'taken' ELSE phase END WHERE cut_id=?1", params![id, sql_u64(items.len())?])?;
+            conn.execute(&format!("UPDATE {jobs} SET manifest_verified=1,phase=CASE WHEN ?2=0 THEN 'taken' ELSE phase END WHERE cut_id=?1"), params![id, sql_u64(items.len())?])?;
             Ok(HubManifestInstall::Ready)
         })
     }

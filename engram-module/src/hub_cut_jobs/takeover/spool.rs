@@ -25,6 +25,86 @@ pub(super) fn archive_disk_needed(wire_bytes: u64) -> u64 {
     wire_bytes.saturating_add(DISK_MARGIN)
 }
 
+pub(super) fn maximum_wire_size(plain: u64) -> u64 {
+    // At an exact frame boundary the sealer can emit an empty final frame.
+    plain.saturating_add((plain / FRAME_PLAIN_LEN as u64 + 1).saturating_mul(FRAME_OVERHEAD))
+}
+
+pub(super) fn check_import_space(
+    database: &Path,
+    spool: &Path,
+    database_bytes: u64,
+    spool_bytes: u64,
+    free_space: impl Fn(&Path) -> io::Result<u64>,
+) -> Result<()> {
+    let database_bytes = database_bytes.saturating_add(DISK_MARGIN);
+    if spool_bytes == 0 {
+        return check_free_space(database, database_bytes, free_space);
+    }
+    let spool_path = match fs::symlink_metadata(spool) {
+        Ok(metadata) if metadata.is_dir() && !engram_core::native_paths::is_link(&metadata) => {
+            spool
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => spool.parent().unwrap_or(spool),
+        _ => return Err(Stop::defer("spool", "root is not a plain directory")),
+    };
+    if same_volume(database, spool_path).map_err(disk_error)? {
+        check_free_space(
+            database,
+            database_bytes.saturating_add(spool_bytes),
+            free_space,
+        )
+    } else {
+        check_free_space(database, database_bytes, &free_space)?;
+        check_free_space(spool_path, spool_bytes, free_space)
+    }
+}
+
+#[cfg(unix)]
+fn same_volume(a: &Path, b: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(fs::metadata(a)?.dev() == fs::metadata(b)?.dev())
+}
+
+#[cfg(windows)]
+fn same_volume(a: &Path, b: &Path) -> io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumePathNameW(file: *const u16, volume: *mut u16, capacity: u32) -> i32;
+        fn GetVolumeNameForVolumeMountPointW(
+            path: *const u16,
+            name: *mut u16,
+            capacity: u32,
+        ) -> i32;
+    }
+    fn volume(path: &Path) -> io::Result<String> {
+        let path = fs::canonicalize(path)?;
+        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut mount = vec![0u16; 32768];
+        // The name is terminated and the output has capacity UTF-16 units.
+        if unsafe { GetVolumePathNameW(name.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // Compare volume GUIDs when available: one volume can have multiple
+        // mount paths. Network shares may only have a mount path.
+        let mut guid = [0u16; 128];
+        // The mount is terminated by GetVolumePathNameW; the GUID buffer is writable.
+        if unsafe {
+            GetVolumeNameForVolumeMountPointW(mount.as_ptr(), guid.as_mut_ptr(), guid.len() as u32)
+        } != 0
+        {
+            let end = guid.iter().position(|&ch| ch == 0).unwrap_or(guid.len());
+            return Ok(String::from_utf16_lossy(&guid[..end]).to_lowercase());
+        }
+        let end = mount.iter().position(|&ch| ch == 0).unwrap_or(mount.len());
+        Ok(String::from_utf16_lossy(&mount[..end]).to_lowercase())
+    }
+    Ok(volume(a)? == volume(b)?)
+}
+
 /// Refuse `receiver_disk_full` unless `root`'s filesystem has `needed` bytes
 /// free. A spool root that does not exist yet is measured at its parent.
 pub(super) fn check_free_space(
@@ -32,8 +112,17 @@ pub(super) fn check_free_space(
     needed: u64,
     free_space: impl FnOnce(&Path) -> io::Result<u64>,
 ) -> Result<()> {
+    #[cfg(windows)]
+    let file_directory;
     let path = match fs::symlink_metadata(root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => root.parent().unwrap_or(root),
+        #[cfg(windows)]
+        Ok(metadata) if !metadata.is_dir() => {
+            // Windows queries free space with a directory. Resolve the file
+            // first so a link still measures the volume containing the DB.
+            file_directory = fs::canonicalize(root).map_err(disk_error)?;
+            file_directory.parent().unwrap_or(root)
+        }
         _ => root,
     };
     if free_space(path).map_err(disk_error)? < needed {
@@ -113,7 +202,7 @@ impl Spool {
     pub(super) fn create(
         root: &Path,
         id: [u8; 16],
-        bytes: u64,
+        needed: u64,
         free_space: impl FnOnce(&Path) -> io::Result<u64>,
     ) -> Result<(Self, tokio::fs::File)> {
         private_fs::create_dir_all(root).map_err(disk_error)?;
@@ -121,7 +210,7 @@ impl Spool {
         if !metadata.is_dir() || engram_core::native_paths::is_link(&metadata) {
             return Err(Stop::defer("spool", "root is not a plain directory"));
         }
-        if free_space(root).map_err(disk_error)? < disk_needed(bytes) {
+        if free_space(root).map_err(disk_error)? < needed {
             return Err(Stop::code("receiver_disk_full"));
         }
         let dir = root.join(crate::hex16(&id));

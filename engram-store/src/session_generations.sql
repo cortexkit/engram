@@ -42,9 +42,11 @@ CREATE TABLE session_generation_wal_records (
     session_ref BLOB NOT NULL,
     seq INTEGER NOT NULL,
     bytes BLOB NOT NULL,
+    stage_owner INTEGER CHECK(stage_owner>=-1),
     PRIMARY KEY(generation_id,seq),
     FOREIGN KEY(generation_id,session_ref) REFERENCES session_history_generations(generation_id,session_ref)
 ) STRICT;
+CREATE INDEX session_generation_wal_stage ON session_generation_wal_records(generation_id,stage_owner,seq) WHERE stage_owner IS NOT NULL;
 CREATE TABLE session_generation_record_index (
     generation_id INTEGER NOT NULL,
     session_ref BLOB NOT NULL,
@@ -54,10 +56,12 @@ CREATE TABLE session_generation_record_index (
     end_offset INTEGER NOT NULL CHECK(end_offset>=start_offset),
     sha_chaining BLOB NOT NULL CHECK(length(sha_chaining)=32),
     sha_tail BLOB NOT NULL CHECK(length(sha_tail)=end_offset%64),
+    stage_owner INTEGER CHECK(stage_owner>=0),
     PRIMARY KEY(generation_id,seq),
     FOREIGN KEY(generation_id,session_ref) REFERENCES session_history_generations(generation_id,session_ref)
 ) STRICT;
 CREATE INDEX session_generation_record_index_stream ON session_generation_record_index(generation_id,stream,end_offset,seq);
+CREATE INDEX session_generation_index_stage ON session_generation_record_index(generation_id,stage_owner,seq) WHERE stage_owner IS NOT NULL;
 CREATE TABLE session_generation_stream_offsets (
     generation_id INTEGER NOT NULL,
     session_ref BLOB NOT NULL,
@@ -107,6 +111,7 @@ CREATE TABLE session_cut_parts (
     stream_inventory BLOB,
     unstreamed_state BLOB,
     lowest_new_seq INTEGER CHECK(lowest_new_seq>0),
+    progress_seq INTEGER,
     PRIMARY KEY(cut_id,session_ref),
     FOREIGN KEY(cut_id,session_ref) REFERENCES session_cut_generations(cut_id,session_ref)
 ) STRICT;
@@ -162,6 +167,7 @@ CREATE TABLE session_staged_takeover_streams (
     cut_id BLOB NOT NULL REFERENCES session_staged_takeover_jobs(cut_id),
     object_index INTEGER NOT NULL CHECK(object_index>=0),
     state TEXT NOT NULL CHECK(state IN ('pending','imported')),
+    progress_seq INTEGER,
     PRIMARY KEY(cut_id,object_index)
 ) STRICT;
 CREATE TABLE session_staged_archive_restore_links (
@@ -178,6 +184,15 @@ CREATE TABLE session_in_place_takeovers (
     cut_id BLOB PRIMARY KEY REFERENCES session_hub_takeover_jobs(cut_id)
 ) STRICT;
 INSERT INTO session_in_place_takeovers(cut_id) SELECT cut_id FROM session_hub_takeover_jobs;
+
+-- Installing a staged manifest leaves the old live history and its receipt
+-- intact. Acceptance needs the receipt to identify the old cloud copy.
+DROP TRIGGER session_verified_head_receiver_fence;
+CREATE TRIGGER session_verified_head_receiver_fence AFTER INSERT ON session_hub_receiver_fences
+WHEN EXISTS (SELECT 1 FROM session_in_place_takeovers WHERE cut_id=NEW.cut_id)
+BEGIN
+    DELETE FROM session_verified_heads WHERE session_ref=NEW.session_ref;
+END;
 
 -- The old handoff writes latches before progress. Abort the transaction, not
 -- just the insert: earlier sessions of the same cut must remain writable too.

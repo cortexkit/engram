@@ -2,21 +2,21 @@ use std::io::Read;
 
 use super::*;
 
-const CHUNK_PAYLOAD: usize = 16 * 1024 * 1024;
+pub(super) const CHUNK_PAYLOAD: usize = 16 * 1024 * 1024;
 const LOCAL_WAL_PAGE: i64 = 256;
 
 type Floor = (u64, Vec<u8>, Vec<u8>);
 
-struct Record {
-    seq: u64,
-    start: u64,
-    end: u64,
-    raw: Vec<u8>,
-    chaining: [u8; 32],
-    tail: Vec<u8>,
+pub(super) struct Record {
+    pub(super) seq: u64,
+    pub(super) start: u64,
+    pub(super) end: u64,
+    pub(super) raw: Vec<u8>,
+    pub(super) chaining: [u8; 32],
+    pub(super) tail: Vec<u8>,
 }
 
-struct SpoolRecords<'a, 'b, R> {
+pub(super) struct SpoolRecords<'a, 'b, R> {
     item: &'a HubImportItem<'b>,
     reader: R,
     running: RunningSha256,
@@ -85,18 +85,27 @@ impl<'a, 'b, R: Read> SpoolRecords<'a, 'b, R> {
         Ok(())
     }
 
-    fn chunk(&mut self) -> rusqlite::Result<(Vec<Record>, bool)> {
+    pub(super) fn chunk(&mut self) -> rusqlite::Result<(Vec<Record>, bool)> {
+        self.chunk_accounting_for(0)
+    }
+
+    pub(super) fn staged_chunk(&mut self) -> rusqlite::Result<(Vec<Record>, bool)> {
+        self.chunk_accounting_for(self.header.len() + 12 + super::staged::RECORD_ROW_OVERHEAD)
+    }
+
+    fn chunk_accounting_for(&mut self, overhead: usize) -> rusqlite::Result<(Vec<Record>, bool)> {
         let mut records = Vec::new();
         let mut bytes = 0usize;
         while let Some(&(seq, end)) = self.item.records.get(self.next) {
             let start = self.running.len();
             let payload = self.payload_len(end)?;
-            if !records.is_empty() && bytes.saturating_add(payload as usize) > CHUNK_PAYLOAD {
+            let size = (payload as usize).saturating_add(overhead);
+            if !records.is_empty() && bytes.saturating_add(size) > CHUNK_PAYLOAD {
                 return Ok((records, false));
             }
             let mut raw = Vec::new();
             self.read_record(payload, &mut raw)?;
-            bytes += payload as usize;
+            bytes += size;
             records.push(Record {
                 seq,
                 start,
@@ -782,6 +791,13 @@ impl EngramStore {
                 max_record_bytes,
             )
         };
+        if self
+            .inner
+            .with_conn(|conn| ReceiverMode::for_cut(conn, id))?
+            == ReceiverMode::Staged
+        {
+            return self.import_staged_stream(id, item, name, open, on_progress);
+        }
         let Some(mut expected) = self.read_import(id, item.session_ref, |conn, history| {
             is_pending(conn, id, item)?
                 .then(|| Fingerprint::read(conn, history, item))
