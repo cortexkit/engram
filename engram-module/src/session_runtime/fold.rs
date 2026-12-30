@@ -964,10 +964,7 @@ pub(crate) fn resume_writer_fold(
     writer_fold_crash_point("after_v3_uploads")?;
     let indexes = fold_plan_indexes(ks, plan).map_err(|e| ("writer_fold_failed".into(), e))?;
     for (id, index) in &indexes {
-        if let Err(error) = target
-            .declare_session_index(ks, session, *id, index)
-            .and_then(|()| target.finalize_session_index(ks, session, *id, index))
-        {
+        if let Err(error) = target.publish_session_index(ks, session, *id, index) {
             if matches!(&error, cloud::CloudError::Rejected(status, body)
                 if session::writer::UploadError::from_status_body(*status, body) == session::writer::UploadError::IndexExpired)
             {

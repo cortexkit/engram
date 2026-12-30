@@ -1098,10 +1098,7 @@ pub(crate) mod fold_scale_worker {
                 renew(state, target, ks, id);
             }
             target
-                .declare_session_index(ks, id, r.object_id, i)
-                .unwrap();
-            target
-                .finalize_session_index(ks, id, r.object_id, i)
+                .publish_session_index(ks, id, r.object_id, i)
                 .unwrap();
         }
         let reference = CommitRef {

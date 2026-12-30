@@ -2557,39 +2557,59 @@ impl CloudTarget {
             .map_err(|error| CloudError::Http(format!("bad json: {error}")).into())
     }
 
-    pub fn declare_session_index(
+    /// Tell the cloud which objects a chat's index names. Call it again after
+    /// a restart or a lost reply: an index that was finished then is refused by
+    /// the declaration or by its chunks, and only then is it worth asking
+    /// whether it is finished. Asking first costs a refused request each time.
+    pub fn publish_session_index(
         &self,
         ks: &crate::keystore::Keystore,
         session_ref: [u8; 16],
         index_id: [u8; 16],
         index: &engram_core::commit::SessionIndex,
     ) -> Result<(), CloudError> {
-        use engram_core::cloud::v3::{
-            idset,
-            session_wire::{IndexKind, Request},
-        };
-        // Finalize has an exact replay rule. Probe it first so recovery
-        // never re-declares an index finalized before a lost reply.
-        if self
-            .session_index_v3(
+        use engram_core::cloud::v3::{session::Hex, session_wire::Request};
+        let finalize = || {
+            self.session_index_v3(
                 ks.account_id,
                 session_ref,
                 Request::IndexFinalize {
-                    index_id: engram_core::cloud::v3::session::Hex(index_id),
+                    index_id: Hex(index_id),
                 },
             )
-            .is_ok()
-        {
-            return Ok(());
-        }
-        let runtime = self.session_runtime(ks.account_id)?;
-        let runtime = runtime.lock().expect("device lease");
-        let proof = runtime
+        };
+        let proof = self
+            .session_runtime(ks.account_id)?
+            .lock()
+            .expect("device lease")
             .receipts
             .get(&index_id)
-            .cloned()
-            .ok_or_else(|| CloudError::Http("index upload receipt missing".into()))?;
-        drop(runtime);
+            .cloned();
+        let Some(proof) = proof else {
+            return finalize().map_err(|_| CloudError::Http("index upload receipt missing".into()));
+        };
+        match self.declare_session_index(ks, session_ref, index_id, proof, index) {
+            Ok(()) => finalize(),
+            Err(refused @ CloudError::Rejected(..)) => finalize().map_err(|_| refused),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Declare the index and send all its members, in chunks.
+    fn declare_session_index(
+        &self,
+        ks: &crate::keystore::Keystore,
+        session_ref: [u8; 16],
+        index_id: [u8; 16],
+        proof: engram_core::cloud::v3::session::Uploaded,
+        index: &engram_core::commit::SessionIndex,
+    ) -> Result<(), CloudError> {
+        use engram_core::cloud::v3::{
+            idset,
+            session::Hex,
+            session_wire::{IndexKind, Request},
+        };
+        let runtime = self.session_runtime(ks.account_id)?;
         let mut members: Vec<_> = index.entries.iter().map(|e| e.obj.object_id).collect();
         members.sort_unstable();
         self.session_index_v3(
@@ -2605,41 +2625,17 @@ impl CloudTarget {
                     .len()
                     .try_into()
                     .map_err(|_| CloudError::Http("index too large".into()))?,
-                digest: engram_core::cloud::v3::session::Hex(idset::content_digest(&members)),
+                digest: Hex(idset::content_digest(&members)),
             },
-        )
-    }
-
-    pub fn finalize_session_index(
-        &self,
-        ks: &crate::keystore::Keystore,
-        session_ref: [u8; 16],
-        index_id: [u8; 16],
-        index: &engram_core::commit::SessionIndex,
-    ) -> Result<(), CloudError> {
-        use engram_core::cloud::v3::{idset, session::Hex, session_wire::Request};
-        if self
-            .session_index_v3(
-                ks.account_id,
-                session_ref,
-                Request::IndexFinalize {
-                    index_id: Hex(index_id),
-                },
-            )
-            .is_ok()
-        {
-            return Ok(());
-        }
-        let mut members: Vec<_> = index.entries.iter().map(|e| e.obj.object_id).collect();
-        members.sort_unstable();
+        )?;
         for (chunk, members) in members.chunks(idset::IDSET_CHUNK_IDS).enumerate() {
-            let runtime = self.session_runtime(ks.account_id)?;
-            let runtime = runtime.lock().expect("device lease");
-            let receipts = members
-                .iter()
-                .filter_map(|id| runtime.receipts.get(id).cloned())
-                .collect();
-            drop(runtime);
+            let receipts = {
+                let runtime = runtime.lock().expect("device lease");
+                members
+                    .iter()
+                    .filter_map(|id| runtime.receipts.get(id).cloned())
+                    .collect()
+            };
             self.session_index_v3(
                 ks.account_id,
                 session_ref,
@@ -2651,13 +2647,7 @@ impl CloudTarget {
                 },
             )?;
         }
-        self.session_index_v3(
-            ks.account_id,
-            session_ref,
-            Request::IndexFinalize {
-                index_id: Hex(index_id),
-            },
-        )
+        Ok(())
     }
 
     fn session_index_v3(

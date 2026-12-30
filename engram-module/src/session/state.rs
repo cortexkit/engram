@@ -1128,8 +1128,7 @@ pub fn upload_fold_plan(
 ) -> Result<(), FoldError> {
     target.put_session_fold_batch(ks.account_id, generation, &plan.uploads)?;
     for (reference, index) in &plan.indexes {
-        target.declare_session_index(ks, session_ref, reference.object_id, index)?;
-        target.finalize_session_index(ks, session_ref, reference.object_id, index)?;
+        target.publish_session_index(ks, session_ref, reference.object_id, index)?;
     }
     // Planner tests treat this as publication completion. Later reads must use
     // backing storage, not metadata held for an in-flight CAS.
@@ -1480,9 +1479,18 @@ pub(crate) mod tests {
                 declared > last_put,
                 "native declaration requires the index upload receipt"
             );
-            assert!(requests[declared + 1..]
+            // Each index costs three requests here, and none that only asks
+            // whether the index is finished already.
+            let index_requests: Vec<_> = requests
                 .iter()
-                .any(|(_, _, body)| operation(body).as_deref() == Some("v3.index_finalize")));
+                .filter_map(|(_, _, body)| operation(body))
+                .filter(|operation| operation.starts_with("v3.index_"))
+                .collect();
+            assert_eq!(
+                index_requests,
+                ["v3.index_declare", "v3.index_chunk", "v3.index_finalize"]
+                    .repeat(plan.indexes.len())
+            );
         }
         body.folded_commit = Some(plan.commit_ref);
         body.tails.clear();
