@@ -1,6 +1,6 @@
 use super::{
-    commit_genesis, genesis_bindings, genesis_credit_denial, lifecycle_effects, refusal,
-    LifecycleRequest,
+    check_genesis_quota, commit_genesis, genesis_bindings, genesis_credit_denial,
+    lifecycle_effects, quota_refusal, refusal, LifecycleRequest,
 };
 use crate::account_do::rows_sql::{self, AccountRows, RowsError, SqlRows};
 use crate::{account_do::EngramAccountDo, auth, typed_error};
@@ -27,6 +27,7 @@ pub(super) async fn apply<B: rows_sql::SqlBackend + 'static>(
     request: LifecycleRequest,
     attestation: Attestation,
     deadline: u64,
+    account_limit: u64,
 ) -> Result<Response> {
     let LifecycleRequest::GenesisCreate {
         quota_bytes,
@@ -45,6 +46,10 @@ pub(super) async fn apply<B: rows_sql::SqlBackend + 'static>(
     // turn a lost success reply into a refusal. Recheck during the transaction.
     let credit_checked = match first_record(rows) {
         Ok(None) => {
+            // Refuse before arming cleanup for unused bootstrap copies.
+            if let Err(error) = check_genesis_quota(quota_bytes, account_limit) {
+                return quota_refusal(error, account_limit, Some(quota_bytes));
+            }
             if let Some(response) = genesis_credit_denial(&account_do.env, account_id).await {
                 return response;
             }
@@ -102,7 +107,7 @@ pub(super) async fn apply<B: rows_sql::SqlBackend + 'static>(
             }
             page.queue_wrapper_deletion(retired_in_transaction, Some(0))?;
             let bindings = genesis_bindings(&wire);
-            let effects = lifecycle_effects(page, account_id, request)?;
+            let effects = lifecycle_effects(page, account_id, request, account_limit)?;
             commit_genesis(page, &effects, &bindings)?;
             crate::backup_started::Pending::enqueue(page, account_id, control_head).map(Some)
         })
@@ -121,6 +126,6 @@ pub(super) async fn apply<B: rows_sql::SqlBackend + 'static>(
             Response::from_json(&serde_json::json!({"applied": true}))
         }
         Err(RowsError::Conflict(code)) if code == auth::ENABLE_EXPIRED => typed_error(401, &code),
-        Err(error) => refusal(error),
+        Err(error) => quota_refusal(error, account_limit, Some(quota_bytes)),
     }
 }

@@ -331,6 +331,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(registers) => registers,
         Err(error) => return Some(crate::internal_error(&path, &error)),
     };
+    let Some(account_id) = path.split('/').nth(2).and_then(hex_to_array::<16>) else {
+        return Some(crate::typed_error(400, "bad_account_id"));
+    };
     let roster = match rows.roster() {
         Ok(roster) => roster,
         Err(error) => return Some(crate::internal_error(&path, &error)),
@@ -402,6 +405,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "account_generation": registers.account_generation,
         "used_bytes": registers.used_bytes,
         "quota_bytes": registers.quota_bytes,
+        "max_quota_bytes": crate::account_limits::account_limit(&account_do.env, account_id),
         "current_rank": registers.current_rank,
         "purging": registers.purging,
         "retention_keep_generations": registers.retention_keep_generations,

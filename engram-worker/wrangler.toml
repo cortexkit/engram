@@ -82,6 +82,10 @@ entrypoint = "EngramUsageIngest"
 # the secret ENGRAM_ACCOUNT_ERASE_LIST (IDs separated by spaces), and none
 # without that secret; use it to stop erasing without refusing test accounts.
 ENGRAM_ACCOUNT_ERASE = "1"
+# Only new quotas and increases are capped at 100 GB (decimal). The secret
+# ENGRAM_ACCOUNT_LIMITS replaces that maximum for listed accounts. Supply
+# space-separated <26-character account ID>:<bytes> entries; invalid entries
+# are ignored and the smallest valid entry for an account wins.
 # Keep credit enforcement off until the account service and backup systems
 # have been verified together.
 ENGRAM_CREDIT = "0"

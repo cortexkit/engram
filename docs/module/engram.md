@@ -88,7 +88,7 @@ Sign in to CortexKit on the computer you want to back up. Open its Backup and Re
 
 If the page asks for a recovery key, create one in the Credential Vault first. That key protects the recovery copy; Backup and Restore does not issue separate recovery words. Keep your recovery words somewhere safe: you will need them if you lose every enrolled computer.
 
-The storage limit is a ceiling, not a bill. The page shows the current storage price when available; requests cost extra and depend on use. If backup is already on for your account, add the new computer by approval. If you no longer have the first computer, see [Recover after losing every computer](#recover-after-losing-every-computer).
+The storage limit is a ceiling, not a bill. You can raise it to 100 GB per account unless CortexKit has set a different maximum for your account. The page shows the current storage price when available; requests cost extra and depend on use. If backup is already on for your account, add the new computer by approval. If you no longer have the first computer, see [Recover after losing every computer](#recover-after-losing-every-computer).
 
 ### Add a second computer
 

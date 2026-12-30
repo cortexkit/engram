@@ -1283,7 +1283,7 @@ fn route_error_body(code: &str, message: &str) -> Result<serde_json::Value, Modu
             error["detail"] = json!({ "damaged": refusal["damaged"].clone() });
         }
     }
-    if code == "quota_below_used" {
+    if matches!(code, "quota_below_used" | "quota_above_account_limit") {
         if let Ok(refusal) = serde_json::from_str::<serde_json::Value>(message) {
             error["message"] = refusal["message"].clone();
             error["detail"] = refusal["detail"].clone();

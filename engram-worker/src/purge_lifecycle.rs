@@ -277,6 +277,9 @@ impl EngramAccountDo {
                         ..Default::default()
                     });
                 let snapshot = rows.fork();
+                let mut deferred = self.deferred_reads.lock().await;
+                let buffered = *deferred;
+                let virtual_clock = self.deferred_clock_is_virtual();
                 crate::do_rows::storage(&self.state)
                     .transaction(move |txn| async move {
                         txn.put("purge_usage_frozen", true).await?;
@@ -289,11 +292,15 @@ impl EngramAccountDo {
                                 ..Default::default()
                             },
                             now,
+                            Self::deferred_flush_time(&snapshot, virtual_clock),
+                            Self::deferred_for_rows(&snapshot, buffered).map_err(failed)?,
+                            false,
                         )
                         .map_err(|e| Error::RustError(e.to_string()))?;
                         Ok(())
                     })
                     .await?;
+                *deferred = Default::default();
                 self.invalidate_purge_runtime_state();
                 now
             }
@@ -537,7 +544,7 @@ impl EngramAccountDo {
                 r2_class_a_ops: progress.r2_lists,
                 ..Default::default()
             });
-        rows_sql::usage_rows::flush_request(
+        self.persist_request_usage(
             rows,
             rows_sql::metering::MeterDelta {
                 do_requests: 1,
@@ -545,6 +552,7 @@ impl EngramAccountDo {
             },
             rows.request_time(),
         )
+        .await
         .map_err(failed)?;
         crate::do_rows::storage(&self.state).set_alarm(1i64).await?;
         Response::ok("purge object page complete")

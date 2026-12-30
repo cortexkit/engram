@@ -419,9 +419,10 @@ fn remove_database_cause(row: &mut Value, code: &str) {
 }
 
 async fn backup_replies(route: &mut Route, samples: &mut Samples<'_>, generation: u64) {
-    route
+    let usage = route
         .call(samples, "usage", "backup.usage", json!({}), None)
         .await;
+    assert_eq!(usage["result"]["maxQuotaBytes"], 100_000_000_000u64);
     let overview = route
         .call(samples, "overview", "backup.overview", json!({}), None)
         .await;
@@ -2074,6 +2075,30 @@ async fn quota_replies(route: &mut Route, samples: &mut Samples<'_>) {
         .unwrap();
     assert!(reply["detail"]["usedBytes"].as_u64().unwrap() >= expected_used && expected_used > 0);
     samples.replies.get_mut("quota-below-used").unwrap()["request"] = request;
+
+    let request = json!({"quotaBytes":100_000_000_001u64});
+    let approvals = route.approvals.len();
+    let reply = route
+        .call(
+            samples,
+            "quota-above-account-limit",
+            METHOD,
+            request.clone(),
+            Some("quota_above_account_limit"),
+        )
+        .await;
+    assert_eq!(
+        route.approvals.len(),
+        approvals,
+        "a known refusal must not prompt"
+    );
+    assert_eq!(reply["message"], "One account can store at most 100 GB for now. Write to help@cortexkit.io if you need more.");
+    assert_eq!(reply["detail"]["maxQuotaBytes"], 100_000_000_000u64);
+    assert_eq!(reply["detail"]["quotaBytes"], request["quotaBytes"]);
+    samples
+        .replies
+        .get_mut("quota-above-account-limit")
+        .unwrap()["request"] = request;
 }
 
 struct Route {

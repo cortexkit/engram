@@ -189,6 +189,17 @@ longer than that grace; its objects are protected by the open claim batches,
 which every mark and every deletion claim reads. This invariant does not apply to
 the separate quarantine grace ([constants](engram-core/src/cloud/v3/decide.rs#L17-L20)).
 
+Settlement also finds due open session claims through the indexed state,
+domain and expiry columns. It moves a bounded page into resolution, then
+rearms for the next expiry if there is one. New session claims arm only the
+shared expiry task, and a save does not modify it. A legacy per-claim task can
+still run, but does not settle a batch again if the indexed page got there
+first. Session index declarations keep their own expiry tasks.
+
+Once the Worker admits claims without per-claim tasks, do not roll back past
+the Worker that introduced indexed session expiry. Earlier Workers can run
+the shared publication task but cannot find those open session claims.
+
 Wrapper bytes are a separate register, not backup-object rows. The value
 survives a backup wipe by recomputation from kept rows; metering derives object
 Live totals from registers rather than walking objects. When a `KEY_ROTATE`
@@ -1014,6 +1025,13 @@ meter path. See [`objects.rs`](engram-worker/src/objects.rs#L232-L305),
 health information; it is not a per-object reclamation listing. See
 [`state_fields`](engram-worker/src/v3/sweep.rs#L291-L340) and
 [`rows_sql.rs`](engram-worker/src/rows_sql.rs#L1095-L1117).
+
+`/state` includes `max_quota_bytes` alongside the stored `quota_bytes`. The
+Worker caps a new quota or an increase at 100,000,000,000 bytes by default;
+the `ENGRAM_ACCOUNT_LIMITS` secret can replace that cap per account. A refusal
+is HTTP 409 `quota_above_account_limit`, with `detail.maxQuotaBytes` and the
+requested `detail.quotaBytes`. An existing quota above the cap is unchanged
+and still governs upload admission.
 
 ## Implementation boundaries
 

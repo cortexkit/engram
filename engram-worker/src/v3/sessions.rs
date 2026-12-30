@@ -90,41 +90,6 @@ fn schedule<B: SqlBackend>(
 ) -> Decision<()> {
     exec(rows,"INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(?,?,?,?) ON CONFLICT(kind,task_key) DO NOTHING", &[SqlParam::Integer(kind),SqlParam::Text(key),SqlParam::Text(payload.to_string()),number(deadline)?])
 }
-fn batch_expiry_key(owner: Id, client_key: Id) -> String {
-    format!("{}:{}", crate::hex(&owner), crate::hex(&client_key))
-}
-/// A CAS that names every claim of a session batch has settled it, so the
-/// batch's expiry task has nothing left to do. Delete it here rather than let
-/// it wake the alarm when the claim window ends only to delete itself.
-///
-/// The task row stays the expiry mechanism for batches that are still Open:
-/// a Worker rolled back to one that expires session batches only from these
-/// rows must still find a task for every Open batch.
-fn release_committed_expiry_tasks<B: SqlBackend>(
-    rows: &SqlRows<B>,
-    effects: &[Effect],
-) -> Decision<()> {
-    for effect in effects {
-        let Effect::Batches { put, .. } = effect else {
-            continue;
-        };
-        for batch in put {
-            if let (BatchState::Committed, Domain::Session, SeqKey::ClientKey(client_key)) =
-                (&batch.state, &batch.key.domain, &batch.key.seq_key)
-            {
-                exec(
-                    rows,
-                    "DELETE FROM v2_tasks WHERE kind=? AND task_key=?",
-                    &[
-                        SqlParam::Integer(SESSION_BATCH_EXPIRY),
-                        SqlParam::Text(batch_expiry_key(batch.key.owner, *client_key)),
-                    ],
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
 fn response<T: Serialize>(r: Decision<T>) -> Result<Response> {
     match r {
         Ok(reply) => Response::from_json(&reply),
@@ -601,7 +566,6 @@ fn cas<B: SqlBackend>(
     h.interval.push(*header);
     h.clear_handoff();
     store.apply(&effects)?;
-    release_committed_expiry_tasks(rows, &effects)?;
     save_headers(rows, session_ref.0, &h)?;
     Ok(SessionReply::SessionCasCommitted {
         head,
@@ -644,13 +608,7 @@ fn mutate<B: SqlBackend>(
             if b.state != BatchState::Open || b.expires_at <= now {
                 return Err(Refusal::ClaimExpired);
             }
-            schedule(
-                rows,
-                SESSION_BATCH_EXPIRY,
-                batch_expiry_key(owner, client_key.0),
-                b.expires_at,
-                serde_json::json!({"session_ref":Hex(owner),"client_key":client_key}),
-            )?;
+            super::settlement::arm_session_expiry(rows, b.expires_at).map_err(storage_error)?;
             Ok(Reply::Claimed {
                 batch_id: Hex(b.batch_id),
                 expires_at: b.expires_at,

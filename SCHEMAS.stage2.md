@@ -1249,7 +1249,9 @@ action result.
   read per event. Send `Cancel` on the subscription correlation to end it
   with `StreamEnd {}`. The watch does not keep sending an old account's data
   when enrollment changes.
-- **`backup.usage {}`** returns `usedBytes`, `limitBytes`, plus the available
+- **`backup.usage {}`** returns `usedBytes`, `limitBytes`, `maxQuotaBytes`
+  (the account's maximum for new quotas, omitted when the cloud doesn't
+  report it), plus the available
   top-level registers `liveBytes`, `deletingBytes`, `claimedBytes` (pending
   claim bytes), `abandonedKeptBytes`, and `recoveryCopyBytes` (wrapper bytes).
   The registers need not sum to `usedBytes`. `forecast` has signed
@@ -1577,6 +1579,11 @@ an allowed lower returns `{ok:true, quotaBytes, detail}`. A lower that would
 leave the account over quota refuses `quota_below_used`, with
 `detail: {usedBytes, quotaBytes}`. `quotaBytes` is the proposed limit, not the
 unchanged current limit. Older Workers may omit either detail member.
+A raise above the account's maximum refuses `quota_above_account_limit`,
+with `detail: {maxQuotaBytes, quotaBytes}`.
+If the maximum and current quota are known before confirmation, the daemon
+refuses without asking. An existing quota above the maximum can still be
+kept or lowered.
 
 ### Deleting restore points
 
