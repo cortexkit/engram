@@ -3862,8 +3862,9 @@ fn writer_tick_sql_work_follows_actionable_sessions_not_settled_idle_rows() {
     assert_eq!(with_settled.1, active_only.1, "settled rows were decoded");
     assert_eq!(idle_renewal.1, 0, "idle renewal decoded lease rows");
     // One snapshot: its start and end, two statements that find the history
-    // tables, and the two probes over all rows at once.
-    assert!(idle_renewal.0 <= 6, "idle renewal did not use a bulk probe");
+    // tables, one that looks for the table of older cloud copies, and the two
+    // probes over all rows at once.
+    assert!(idle_renewal.0 <= 7, "idle renewal did not use a bulk probe");
     drop(db);
     close_state_and_remove_dir(state, &path);
 }
