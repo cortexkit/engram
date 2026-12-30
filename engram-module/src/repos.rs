@@ -588,6 +588,15 @@ fn probe_root(root: &Path, probe: &RootProbe) -> RootProbeResult {
                 continue;
             };
             let mut entry_id = entry_id(root, &relative);
+            if entry_id.len() > engram_core::commit::MANIFEST_STRING_BYTES {
+                // Both entry kinds have the same encoded length. The include
+                // list is all we know about a path we won't open.
+                if !include.directory {
+                    entry_id = file_entry_id(root, &relative);
+                }
+                omit_overlong_entry(&entry_id, &mut skips);
+                continue;
+            }
             probe.set_step("checking a listed .engram path");
             let Some(meta) = path_metadata(&root.join(&relative))? else {
                 skip(
@@ -618,7 +627,10 @@ fn probe_root(root: &Path, probe: &RootProbe) -> RootProbeResult {
             entries.push((entry_id, relative.into()));
         }
         if approved_list.is_some() {
-            entries.push((file_entry_id(root, INCLUDE_LIST), INCLUDE_LIST.into()));
+            let id = file_entry_id(root, INCLUDE_LIST);
+            if !omit_overlong_entry(&id, &mut skips) {
+                entries.push((id, INCLUDE_LIST.into()));
+            }
         }
         Ok(RootProbeSuccess::Listed {
             entries,
@@ -631,6 +643,15 @@ fn probe_root(root: &Path, probe: &RootProbe) -> RootProbeResult {
         unlisted,
         no_list,
     }
+}
+
+fn omit_overlong_entry(id: &str, skips: &mut Vec<GenerationCaptureSkip>) -> bool {
+    if id.len() <= engram_core::commit::MANIFEST_STRING_BYTES {
+        return false;
+    }
+    let reason = crate::repo_budget::left_out_sentence(id).expect("planned project entry ID");
+    skip(skips, id, Cause::RepoOverBackupLimit, reason);
+    true
 }
 
 fn configured_probe_timeout(_root: &Path) -> Duration {
@@ -804,11 +825,13 @@ fn discover_with(result: RootReply, plain_folders: PlainFolders) -> Discovery {
                         "repo_filesystem_root_refused: a filesystem root cannot be backed up as a whole folder",
                     );
                 } else {
-                    discovery.plan.include.push(filetree_entry(
-                        entry_id(&root, WHOLE_FOLDER),
-                        PathBuf::new(),
-                        index,
-                    ));
+                    let id = entry_id(&root, WHOLE_FOLDER);
+                    if !omit_overlong_entry(&id, &mut discovery.skips) {
+                        discovery
+                            .plan
+                            .include
+                            .push(filetree_entry(id, PathBuf::new(), index));
+                    }
                 }
             }
             // Nobody asked for a nightly backup of this folder, so there is

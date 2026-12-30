@@ -61,7 +61,7 @@ fn filetree_publishes_small_file_and_reports_oversized_file() {
 }
 
 #[test]
-fn repo_publishes_small_file_and_reports_oversized_files() {
+fn repo_publishes_small_file_and_omits_oversized_standalone_entry() {
     let _kdf_slot = kdf();
     let _serial = SESSION_FIX_TESTS
         .lock()
@@ -89,7 +89,7 @@ fn repo_publishes_small_file_and_reports_oversized_files() {
         "oversized file must not be in the generation"
     );
     assert_eq!(items[0].path, "note");
-    assert!(journal.entries.get(&file_id).is_none_or(Vec::is_empty));
+    assert!(!journal.entries.contains_key(&file_id));
     let status = state.status(&json!({}));
     assert_skip(&status, &dir_id, "large.bin");
     assert_skip(&status, &file_id, "standalone.bin");

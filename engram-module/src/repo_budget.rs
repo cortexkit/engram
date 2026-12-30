@@ -6,8 +6,10 @@ use engram_store::{
     EarlierCopy, GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip,
 };
 
+mod entries;
 mod exact;
 mod filled;
+pub(crate) use entries::fit_entry_count;
 pub(crate) use exact::{fit_index, PackedCaptureIndex};
 pub(crate) use filled::{leave_out_largest, refresh_skips};
 
@@ -201,6 +203,42 @@ impl RepoBudget {
             self.replan = Some(summary);
         }
         ("generation_closure_over_cap".into(), error.to_string())
+    }
+
+    /// Once the filetree pass has finished, each checkout with items has
+    /// charged one index piece. Only dropping the whole group frees that slot.
+    pub(crate) fn omit_repo_pieces(
+        &mut self,
+        journal: &engram_core::staging::Journal,
+        needed: u64,
+    ) {
+        if self.changed || needed == 0 {
+            return;
+        }
+        let mut groups = BTreeMap::<_, Vec<&String>>::new();
+        for (id, items) in &journal.entries {
+            let (repo, group) = engram_core::commit::pieced_group_key(id);
+            if repo && !items.is_empty() {
+                groups.entry(group).or_default().push(id);
+            }
+        }
+        groups.retain(|_, ids| ids.iter().all(|id| self.may_omit(id)));
+        if (groups.len() as u64) < needed {
+            return;
+        }
+        let mut smallest: Vec<_> = groups.into_iter().collect();
+        smallest.sort_unstable_by_key(|(group, ids)| (ids.len(), *group));
+        let mut entries = 0;
+        for (_, ids) in smallest.into_iter().take(needed as usize) {
+            entries += ids.len();
+            for id in ids {
+                self.skipped.insert(id.clone(), (0, false));
+            }
+        }
+        self.changed = true;
+        self.replan = Some(format!(
+            "gate=entry_capture evidence=proof dropped_entries={entries} freed_pieces={needed}"
+        ));
     }
 
     /// Omit repo entries until `projection`, every count of it exact, fits

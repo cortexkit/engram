@@ -57,7 +57,7 @@ pub(crate) fn fit_index(
             )));
         };
         for (id, _) in &omission.entries {
-            if !budget.skipped.contains_key(id) {
+            if !budget.skipped.contains_key(id) && !budget.implicit_lists.contains(id) {
                 carry_candidates.push(id.clone());
             }
             if let Some(items) = journal.entries.remove(id) {

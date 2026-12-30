@@ -127,6 +127,151 @@ fn one_unreadable_file_costs_a_project_nothing_but_its_newest_version() {
 }
 
 #[test]
+fn one_project_backup_reports_only_files_it_read_in_a_partly_unreadable_folder() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, data_home, state, _)) = fleet_worker_fixture([0xdf; 16]) else {
+        return;
+    };
+    let root = repos::tests::unlinked_dir(&data_home).join("shop");
+    repos::tests::init_repo(&root, "docs/\n");
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    register_test_roots(&state, vec![root.clone()]);
+    let data = root.join("docs/data");
+    std::fs::write(&data, b"readable once").unwrap();
+    std::fs::write(root.join("docs/note"), b"first").unwrap();
+    let state = Arc::new(state);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let project_run = |key| {
+        runtime
+            .block_on(capture::project::handle(
+                &state,
+                json!({"projectId": "shop", "requestKey": key}),
+            ))
+            .unwrap()
+    };
+    project_run("first");
+    std::fs::write(root.join("docs/note"), b"second").unwrap();
+    std::fs::write(&data, b"newer").unwrap();
+    #[cfg(unix)]
+    let guard = UnreadablePathGuard::new(&data);
+    #[cfg(windows)]
+    let guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&data)
+            .unwrap()
+    };
+
+    let result = project_run("second");
+    let folder = &result["folders"][0];
+    assert_eq!(folder["files"], 1, "{result}");
+    assert_eq!(folder["bytes"], 6, "{result}");
+    assert!(folder["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("earlier copies that exist are kept"));
+    assert_eq!(
+        contents(
+            &run_journal(&state, &result),
+            &repos::entry_id(&root, "docs")
+        ),
+        [
+            ("data".into(), digest(b"readable once")),
+            ("note".into(), digest(b"second")),
+        ]
+    );
+    drop(guard);
+    drop(state);
+    drop(worker);
+    std::fs::remove_dir_all(data_home).unwrap();
+}
+
+#[test]
+fn the_publication_entry_limit_trims_the_longer_project_list_not_the_small_project() {
+    let _kdf = kdf();
+    let f = Fixture::new();
+    let small = f.checkout("small");
+    let large = repos::tests::unlinked_dir(&f.data_home).join("large");
+    let limit = engram_core::client_ops::PUBLICATION_ENTRY_CAP;
+    // The sorted-first file is listed last: the declaration order, not the
+    // spelling of the entry ID, tells us which two files can be left out.
+    let names = (0..limit)
+        .rev()
+        .map(|n| format!("file-{n:04}"))
+        .collect::<Vec<_>>();
+    repos::tests::init_repo(&large, &names.join("\n"));
+    for name in &names {
+        std::fs::write(large.join(name), []).unwrap();
+    }
+    register_test_roots(&f.state, vec![small.clone(), large.clone()]);
+
+    let run = f
+        .state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .expect("a long project list must not block the rest of the backup");
+    let journal = run_journal(&f.state, &run);
+    assert_eq!(journal.entries.len(), limit);
+    assert!(journal.entries.contains_key("alpha/tree"));
+    assert!(journal
+        .entries
+        .contains_key(&repos::entry_id(&small, "docs")));
+    for (i, name) in names.iter().enumerate() {
+        let id = repos::file_entry_id(&large, name);
+        assert_eq!(journal.entries.contains_key(&id), i < limit - 2, "{name}");
+    }
+    let skips = run["skipped"].as_array().unwrap();
+    assert_eq!(skips.len(), 2, "{skips:?}");
+    for name in &names[limit - 2..] {
+        let id = repos::file_entry_id(&large, name);
+        assert!(skips
+            .iter()
+            .any(|skip| skip["entry"] == id && skip["cause"] == "repo_over_backup_limit"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_listed_path_with_an_overlong_entry_id_does_not_cost_its_project_or_the_modules() {
+    let _kdf = kdf();
+    let f = Fixture::new();
+    let root = repos::tests::unlinked_dir(&f.data_home).join("long");
+    let mut relative = std::path::PathBuf::new();
+    let id = loop {
+        relative.push("x".repeat(130));
+        let id = repos::file_entry_id(&root, relative.to_str().unwrap());
+        if id.len() > engram_core::commit::MANIFEST_STRING_BYTES {
+            break id;
+        }
+    };
+    let listed = format!("note\n{}\n", relative.to_str().unwrap());
+    repos::tests::init_repo(&root, &listed);
+    std::fs::create_dir_all(root.join(relative.parent().unwrap())).unwrap();
+    std::fs::write(root.join(&relative), b"too deep").unwrap();
+    std::fs::write(root.join("note"), b"still read").unwrap();
+    register_test_roots(&f.state, vec![root.clone()]);
+    let run = f
+        .state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .expect("an unrepresentable project path must not block the rest of the backup");
+    let journal = run_journal(&f.state, &run);
+    assert!(journal.entries.contains_key("alpha/tree"));
+    assert!(journal
+        .entries
+        .contains_key(&repos::file_entry_id(&root, "note")));
+    assert!(!journal.entries.contains_key(&id));
+    assert!(run["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|skip| { skip["entry"] == id && skip["cause"] == "repo_over_backup_limit" }));
+}
+
+#[test]
 fn projects_stay_in_the_backup_while_nobody_can_list_them() {
     let _kdf_slot = kdf();
     let f = Fixture::new();

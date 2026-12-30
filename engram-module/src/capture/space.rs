@@ -127,11 +127,13 @@ pub(super) fn check(
             .map(|(_, plan, source_root)| roots(source_root).source_bytes(plan))
             .fold(0, u64::saturating_add)
     });
-    // A database that is captured whole is first copied into staging, and that
-    // copy goes before the next one is made.
+    // The full SQLite copy or initial page spool stays while the sealed data
+    // is written, then goes before the next one is made.
     let largest_copy = capture_set
         .iter()
-        .map(|(_, plan, source_root)| roots(source_root).largest_snapshot_bytes(plan))
+        .map(|(_, plan, source_root)| {
+            roots(source_root).largest_snapshot_bytes(plan, recent.is_empty())
+        })
         .max()
         .unwrap_or(0);
     let needed = expected

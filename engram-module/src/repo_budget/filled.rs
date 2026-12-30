@@ -24,8 +24,8 @@ pub(crate) fn leave_out_largest(
         if count(journal)? <= limit {
             break;
         }
-        // Empty files take no objects.
-        let mut largest: Vec<&StagedItem> = items.iter().filter(|item| item.raw_len > 0).collect();
+        // Even empty files take space in the packed index.
+        let mut largest: Vec<&StagedItem> = items.iter().collect();
         largest.sort_by(|a, b| (b.raw_len, &b.path).cmp(&(a.raw_len, &a.path)));
         if largest.is_empty() {
             continue;
@@ -60,7 +60,8 @@ pub(crate) fn leave_out_largest(
                 .map(|reference| reference.object_id),
         );
         changed = true;
-        if enough == largest.len() {
+        if kept.is_empty() || (largest[0].raw_len != 0 && kept.iter().all(|item| item.raw_len == 0))
+        {
             // An entry without any content must not replace the last copy.
             journal.entries.remove(entry_id);
             journal.filetree.remove(entry_id);

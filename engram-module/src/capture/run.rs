@@ -1596,12 +1596,17 @@ impl EngramState {
                             refusal.used = closure_limit
                                 .saturating_add(refusal.used.saturating_sub(refusal.limit));
                             refusal.limit = closure_limit;
-                            repo_budget.refusal(
+                            let needed = refusal.used.saturating_sub(refusal.limit);
+                            let failure = repo_budget.refusal(
                                 repo_budget::RefusalGate::EntryCapture,
                                 &projection,
                                 &captured,
                                 refusal,
-                            )
+                            );
+                            if pass == engram_core::staging::CapturePass::PageDbOnly {
+                                repo_budget.omit_repo_pieces(journal, needed);
+                            }
+                            failure
                         }
                         e => (
                             "capture_failed".to_string(),
@@ -1800,6 +1805,7 @@ impl EngramState {
                 exclusion_carry.insert(entry_id.clone(), carried);
             }
         }
+        let project_file_counts = project.map(|_| super::project::file_counts(&journal));
         super::set_aside::keep_unreadable_files(&mut journal, &settings_exclusions, |entries| {
             self.carry_base_journal(store, &ks, &published_base, entries)
         });
@@ -1961,8 +1967,15 @@ impl EngramState {
             &staging_dir,
             |journal| Ok(final_projection(journal).values().sum()),
         )?;
-        let projection = final_projection(&journal);
         let mut omitted_in_place = std::collections::BTreeSet::new();
+        repo_budget::fit_entry_count(
+            &mut journal,
+            repo_budget,
+            capture_set.iter().flat_map(|(_, plan, _)| &plan.include),
+            &staging_dir,
+            &mut omitted_in_place,
+        )?;
+        let projection = final_projection(&journal);
         let repo_payload = projection
             .iter()
             .filter(|(id, _)| repo_budget.may_omit(id))
@@ -2657,11 +2670,11 @@ impl EngramState {
         let page_db_status = std::mem::take(&mut journal.page_db);
         let page_db_exclusions = std::mem::take(&mut journal.page_db_exclusions);
         let filetree_status = std::mem::take(&mut journal.filetree);
-        let project_folders = project.map(|_| {
+        let project_folders = project_file_counts.map(|counts| {
             super::project::folder_report(
                 &repo_discovery.roots,
                 &repo_discovery.unlisted_roots,
-                &journal.entries,
+                &counts,
                 &filetree_status,
                 &capture_skips,
             )

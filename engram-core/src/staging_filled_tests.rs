@@ -489,7 +489,7 @@ fn a_file_that_grows_during_the_capture_has_to_fit_as_a_large_one() {
     fixture.write("files/grows", b"small");
     fixture.write("files/other", b"other");
     let grows = fixture.root.join("files/grows");
-    between_filetree_passes::set(move || fs::write(&grows, noise(1, 5 * MIB)).unwrap());
+    between_filetree_passes::set(move |_| fs::write(&grows, noise(1, 5 * MIB)).unwrap());
     let journal = fixture.capture(Some(1), &mut Earlier::default());
     between_filetree_passes::clear();
     let journal = journal.unwrap();

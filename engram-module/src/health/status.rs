@@ -1060,13 +1060,13 @@ impl EngramState {
                         let left_out = repo_problem(skip).is_some()
                             || (skip.cause == Cause::FileUnreadable
                                 && skip.entry_id.starts_with("repo/"));
-                        matches!(
+                        (matches!(
                             skip.cause,
                             Cause::ManifestUploadLimit | Cause::RepoOverBackupLimit
-                        ) || (left_out
+                        ) || left_out)
                             && !discovery.skips.iter().any(|now| {
                                 (&now.entry_id, now.cause) == (&skip.entry_id, skip.cause)
-                            }))
+                            })
                     })
                     .map(repo_budget::skip_json),
             );
