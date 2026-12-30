@@ -341,12 +341,15 @@ fn staged_accept_and_abort_have_one_winner() {
 
 #[test]
 fn staged_abort_grants_each_owed_authority_after_restart() {
-    for event in [
-        "lease_drop",
-        "unfinished_removal",
-        "missing_copy",
-        "handed_off",
-        "cloud_latch",
+    for (event, wipe) in [
+        ("lease_drop", false),
+        ("lease_drop", true),
+        ("unfinished_removal", false),
+        ("missing_copy", false),
+        ("handed_off", false),
+        ("handed_off", true),
+        ("cloud_latch", false),
+        ("cloud_latch", true),
     ] {
         let dir = TestStore::new("staged-authority-owed");
         let store = EngramStore::open(&dir.descriptor()).unwrap();
@@ -377,6 +380,8 @@ fn staged_abort_grants_each_owed_authority_after_restart() {
         if event == "missing_copy" {
             let record = store.session_cloud_record(SESSION).unwrap();
             assert_eq!(store.forget_missing_cloud_copy(&record).unwrap(), Some(0));
+        } else if wipe {
+            store.wipe_backup_plane().unwrap();
         } else {
             store.clear_for_unenroll().unwrap();
         }

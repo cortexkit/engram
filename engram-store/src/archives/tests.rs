@@ -512,7 +512,7 @@ fn restore_admission_uses_sentinels_and_replays_without_the_record() {
     );
     store.inner.with_conn(|conn| {
         let row = conn.query_row(
-            "SELECT route,author,sealed_key,manifest_sha256 FROM session_cuts JOIN session_hub_takeover_jobs USING(cut_id) WHERE cut_id=?1",
+            "SELECT route,author,sealed_key,manifest_sha256 FROM session_cuts JOIN session_staged_takeover_jobs USING(cut_id) WHERE cut_id=?1",
             params![RESTORE],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?)),
         )?;
@@ -559,6 +559,7 @@ fn restore_admission_uses_sentinels_and_replays_without_the_record() {
 
 #[test]
 fn lifecycle_clears_keep_every_archive_table_and_cut() {
+    const STAGED: [u8; 16] = [6; 16];
     for clear in ["unenroll", "purge", "backup wipe"] {
         let fixture = Fixture::new();
         let store = fixture.open();
@@ -571,7 +572,16 @@ fn lifecycle_clears_keep_every_archive_table_and_cut() {
         seed_open_upload(&store);
         let link = restore_link_for(IMPORTED);
         store
-            .start_archive_restore(RESTORE, DEVICE, &link, [7; 32])
+            .start_archive_restore_in_mode(
+                RESTORE,
+                DEVICE,
+                &link,
+                [7; 32],
+                crate::hub_cuts::receiver_mode::ReceiverMode::InPlace,
+            )
+            .unwrap();
+        store
+            .start_archive_restore(STAGED, DEVICE, &link, [7; 32])
             .unwrap();
 
         match clear {
@@ -600,6 +610,16 @@ fn lifecycle_clears_keep_every_archive_table_and_cut() {
             "{clear}"
         );
         assert_eq!(
+            store.session_cut_kind(STAGED).unwrap(),
+            Some(SessionCutKind::Restore),
+            "{clear}"
+        );
+        assert_eq!(
+            store.archive_restore_link(STAGED).unwrap(),
+            Some(link),
+            "{clear}"
+        );
+        assert_eq!(
             store.archive_id_owner(IMPORTED).unwrap(),
             Some(ArchiveIdOwner::Record),
             "{clear}"
@@ -614,6 +634,15 @@ fn lifecycle_clears_keep_every_archive_table_and_cut() {
                         })?;
                     assert_eq!(count, 1, "{clear}: {table}");
                 }
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT count(*) FROM session_staged_archive_restore_links",
+                        [],
+                        |row| row.get::<_, i64>(0)
+                    )?,
+                    1,
+                    "{clear}"
+                );
                 Ok(())
             })
             .unwrap();

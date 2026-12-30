@@ -332,7 +332,7 @@ fn check_management_error(secrets: &Secrets, reply: &Value, code: &str, reason: 
 fn assert_restore_sentinel(dir: &Path, id: Id) {
     let (author, key): (Vec<u8>, Vec<u8>) = store_reader(dir)
         .query_row(
-            "SELECT author,sealed_key FROM session_hub_takeover_jobs WHERE cut_id=?1",
+            "SELECT author,sealed_key FROM session_staged_takeover_jobs WHERE cut_id=?1",
             params![id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

@@ -58,8 +58,32 @@ pub(in crate::hub_cut_jobs) fn seed_frozen_floor(db: &Connection, state: &Engram
     let mut row = serde_json::to_value(store.session_cut(ID).unwrap().unwrap()).unwrap();
     let floor = &mut row["hub_floors"][floor_key()];
     assert_eq!(*floor, 0);
-    // Replace only the floor captured by the seal, never the live stream floor.
     *floor = json!(FLOOR);
     save_row(db, &row);
+    row
+}
+
+pub(in crate::hub_cut_jobs) fn set_pending_frozen_floor(
+    db: &Connection,
+    state: &EngramState,
+    cut: [u8; 16],
+    stream: &str,
+    from: usize,
+) -> Value {
+    let store = state.store.as_ref().unwrap();
+    let mut row = serde_json::to_value(store.session_cut(cut).unwrap().unwrap()).unwrap();
+    assert_eq!(row["state"], "pending");
+    let floor = &mut row["hub_floors"][format!("{}/{stream}", crate::hex16(&SESSION))];
+    assert_eq!(*floor, 0);
+    // Replace only the floor captured by the seal, never the live stream floor.
+    *floor = json!(from);
+    assert_eq!(
+        db.execute(
+            "UPDATE session_cuts SET data=?2 WHERE cut_id=?1",
+            params![cut, serde_json::to_vec(&row).unwrap()],
+        )
+        .unwrap(),
+        1
+    );
     row
 }

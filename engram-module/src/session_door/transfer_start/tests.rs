@@ -690,7 +690,7 @@ fn accepted_import_row(state: &EngramState, db: &Connection, phase: &str) -> Id 
         )
         .unwrap();
     db.execute(
-        "UPDATE session_hub_takeover_jobs SET phase=?2 WHERE cut_id=?1",
+        "UPDATE session_staged_takeover_jobs SET phase=?2 WHERE cut_id=?1",
         params![id, phase],
     )
     .unwrap();
@@ -718,7 +718,7 @@ fn receiver_fences_latches_compaction_and_full_reservations_are_ineligible() {
         REFUSED
     );
     sql.execute(
-        "UPDATE session_hub_takeover_jobs SET phase='taken' WHERE cut_id=?1",
+        "UPDATE session_staged_takeover_jobs SET phase='taken' WHERE cut_id=?1",
         [receiver],
     )
     .unwrap();
@@ -727,7 +727,7 @@ fn receiver_fences_latches_compaction_and_full_reservations_are_ineligible() {
         REFUSED
     );
     sql.execute(
-        "UPDATE session_hub_takeover_jobs SET phase='accepted' WHERE cut_id=?1",
+        "UPDATE session_staged_takeover_jobs SET phase='accepted' WHERE cut_id=?1",
         [receiver],
     )
     .unwrap();

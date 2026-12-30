@@ -2,12 +2,13 @@ use super::*;
 
 #[tokio::test]
 async fn s14_disk_full_retries_the_same_cut_without_lifting_fences() {
-    let (dir, _, state) = setup();
+    let (dir, descriptor, state) = setup();
     let store = state.store.as_ref().unwrap();
     let hub = Hub::default();
     let params = publish_manifest(&hub, ID, vec![item(0, A, b"", &[(1, b"authentic")], 10)]).await;
     publish(&hub, ID, ObjectIndex::Stream(0), b"authentic").await;
     assert_eq!(command(&state, "cut.takeover", &params).unwrap(), started());
+    seed_in_place_job(&db(&descriptor), ID);
     for attempt in 0..2 {
         if attempt > 0 {
             assert_eq!(
@@ -128,6 +129,7 @@ async fn s14_entirely_obsolete_prefix_can_reuse_incoming_sequence_without_rewind
             publish_manifest(&hub, ID, vec![item(0, A, b"newprefix", &[(2, b"tail")], 2)]).await;
         publish(&hub, ID, ObjectIndex::Stream(0), b"tail").await;
         command(&state, "cut.takeover", &params).unwrap();
+        seed_in_place_job(&db(&descriptor), ID);
         drive(&state, &hub, &dir.0).await;
         assert_eq!(cut_status(&state, &params)["takeover"]["state"], "taken");
         assert_eq!(
@@ -142,5 +144,54 @@ async fn s14_entirely_obsolete_prefix_can_reuse_incoming_sequence_without_rewind
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, 2);
         assert_eq!(store.session_wal_watermark(SESSION).unwrap(), 20);
+    }
+}
+
+#[tokio::test]
+async fn staged_gap_can_reuse_a_held_sequence_without_rewinding_head() {
+    for unindexed in [false, true] {
+        let (dir, descriptor, state) = setup();
+        let store = state.store.as_ref().unwrap();
+        let hub = Hub::default();
+        append_at(store, A, 2, 0, b"other!");
+        append_at(store, A, 20, 6, b"old");
+        let db = db(&descriptor);
+        if unindexed {
+            db.execute(
+                &format!(
+                    "DELETE FROM {} WHERE stream=?1",
+                    engram_store::test_history_tables().index
+                ),
+                [A],
+            )
+            .unwrap();
+        }
+        let before = store.session_wal_page(SESSION, 1, 21).unwrap();
+        let params = publish_manifest(
+            &hub,
+            ID,
+            vec![item(0, A, b"new prefix", &[(2, b"tail")], 2)],
+        )
+        .await;
+        publish(&hub, ID, ObjectIndex::Stream(0), b"tail").await;
+        command(&state, "cut.takeover", &params).unwrap();
+        drive(&state, &hub, &dir.0).await;
+        assert_eq!(cut_status(&state, &params)["takeover"]["state"], "taken");
+        assert_eq!(store.session_wal_page(SESSION, 1, 21).unwrap(), before);
+        assert_eq!(
+            read_session(&state, ID, A, 10).unwrap()["bytes"],
+            crate::hex_bytes(b"tail")
+        );
+        command(&state, "cut.accept", &params).unwrap();
+        let live = store.session_wal_page(SESSION, 1, 21).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].0, 2);
+        assert_eq!(
+            crate::session::records::decode(&live[0].1).unwrap()[0].bytes,
+            b"tail"
+        );
+        assert_eq!(store.session_wal_watermark(SESSION).unwrap(), 20);
+        assert_eq!(db.query_row("SELECT live_floor,arrived_end,missing_end FROM session_active_held_ranges WHERE session_ref=?1 AND stream=?2",
+            rusqlite::params![SESSION, A], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))).unwrap(), (0, 9, 10));
     }
 }

@@ -406,6 +406,17 @@ async fn restore_file(
     archive: Id,
     ticket: &Value,
 ) -> Value {
+    restore_file_in_mode(state, dir, cut, archive, ticket, false).await
+}
+
+async fn restore_file_in_mode(
+    state: &EngramState,
+    dir: &TestDirectory,
+    cut: Id,
+    archive: Id,
+    ticket: &Value,
+    in_place: bool,
+) -> Value {
     let params = json!({
         "cutId":crate::hex16(&cut),
         "archive":{"archiveId":crate::hex16(&archive),"ticket":ticket},
@@ -414,6 +425,9 @@ async fn restore_file(
         call(state, "cut.takeover", &params).unwrap()["takeover"],
         "in_progress"
     );
+    if in_place {
+        crate::hub_cut_jobs::receiver_test_fixtures::seed_in_place_job(&database(dir), cut);
+    }
     takeover::tick(
         state,
         state.store.as_ref().unwrap(),
@@ -488,7 +502,7 @@ async fn frozen_archive_round_trips_into_a_fresh_store_and_re_exports() {
         bytes
     );
     let ticket = issue(&receiver, Purpose::Restore(FROZEN));
-    let taken = restore_file(&receiver, &dir, RESTORE, FROZEN, &ticket).await;
+    let taken = restore_file_in_mode(&receiver, &dir, RESTORE, FROZEN, &ticket, true).await;
     assert_eq!(taken["state"], "taken", "{taken}");
 
     let mut index = Vec::new();
@@ -547,6 +561,110 @@ async fn frozen_archive_round_trips_into_a_fresh_store_and_re_exports() {
         OTHER,
         OpenKey::PasswordKey(&PASSWORD_KEY),
     );
+}
+
+#[tokio::test]
+async fn staged_frozen_archive_joins_the_live_prefix_and_exports_all_of_it() {
+    let (source_dir, source) = setup();
+    let items = queue_frozen(
+        &source,
+        &database(&source_dir),
+        Some(&issue(&source, Purpose::Archive)),
+    );
+    run_once(&source, &source_dir, FROZEN, File::sync_all, |_| {});
+    let path = Paths::new(&source_dir.0, FROZEN).published;
+    assert_archive(&path, FROZEN, OpenKey::PasswordKey(&PASSWORD_KEY));
+    let bytes = fs::read(&path).unwrap();
+    let whole = source
+        .store
+        .as_ref()
+        .unwrap()
+        .session_wal_page(SESSION, 1, 10)
+        .unwrap();
+
+    for head in [0, 4, 7] {
+        let (dir, receiver) = setup();
+        let store = receiver.store.as_ref().unwrap();
+        let mut offsets = std::collections::BTreeMap::new();
+        for seq in 1..=head {
+            let stream = if MAIN.contains(&seq) { A } else { B };
+            let from = offsets.entry(stream).or_insert(0_u64);
+            store
+                .append_session_record(SESSION, stream, Some(*from), SIZE as u64, |at| {
+                    Ok(encode_record_frame(stream, at, &[seq; SIZE]).unwrap())
+                })
+                .unwrap();
+            *from += SIZE as u64;
+        }
+        let before = store.session_wal_page(SESSION, 1, 10).unwrap();
+        import_file(&receiver, FROZEN, &bytes);
+        let ticket = issue(&receiver, Purpose::Restore(FROZEN));
+        let taken = restore_file(&receiver, &dir, RESTORE, FROZEN, &ticket).await;
+        assert_eq!(taken["state"], "taken", "{taken}");
+        assert_eq!(store.session_wal_page(SESSION, 1, 10).unwrap(), before);
+        assert_eq!(
+            store.session_cut_fence(SESSION).unwrap(),
+            Some((RESTORE, false))
+        );
+        assert!(!store.archive_record(FROZEN).unwrap().unwrap().spent);
+        let a = payloads(&MAIN);
+        let floor = if head == 0 { FLOOR } else { 0 };
+        let offsets: Vec<_> = if head == 0 {
+            vec![FLOOR]
+        } else {
+            vec![0, FLOOR - 1, FLOOR]
+        };
+        for &from in &offsets {
+            let page = read_restored(&receiver, SESSION, RESTORE, A, from);
+            assert_eq!(page["sourceCutId"], crate::hex16(&FROZEN));
+            assert_eq!(page["floor"], floor);
+            assert_eq!(page["streamEnd"], a.len());
+            assert_eq!(page["digest"], crate::hex_bytes(&Sha256::digest(&a)));
+            assert_eq!(page["bytes"], crate::hex_bytes(&a[from..]));
+        }
+        drop(receiver);
+        let (_, receiver) = test_support::ceremony_test_state_at(dir.0.clone());
+        for from in offsets {
+            assert_eq!(
+                read_restored(&receiver, SESSION, RESTORE, A, from)["bytes"],
+                crate::hex_bytes(&a[from..])
+            );
+        }
+        finish_restore(&receiver);
+        let store = receiver.store.as_ref().unwrap();
+        assert!(store.archive_record(FROZEN).unwrap().unwrap().spent);
+        assert_eq!(store.session_cut_fence(SESSION).unwrap(), None);
+        let wanted = whole
+            .iter()
+            .filter(|(seq, _)| head != 0 || ![u64::from(MAIN[0]), u64::from(MAIN[1])].contains(seq))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(store.session_wal_page(SESSION, 1, 10).unwrap(), wanted);
+        let ticket = issue(&receiver, Purpose::Archive);
+        call(
+            &receiver,
+            "cut.seal",
+            &request(OTHER, &items, Some(&ticket)),
+        )
+        .unwrap();
+        run_once(&receiver, &dir, OTHER, File::sync_all, |_| {});
+        let onward = Paths::new(&dir.0, OTHER).published;
+        let mut opened = ArchiveReader::read_header(File::open(onward).unwrap(), Some(OTHER))
+            .unwrap()
+            .open(OpenKey::PasswordKey(&PASSWORD_KEY))
+            .unwrap();
+        opened.verify_all().unwrap();
+        let item = opened
+            .manifest()
+            .items
+            .iter()
+            .find(|item| item.stream == A)
+            .unwrap();
+        assert_eq!(item.floor, floor as u64);
+        assert_eq!(item.end_offset, a.len() as u64);
+        assert_eq!(item.plain_length, (a.len() - floor) as u64);
+        assert_eq!(item.digest.as_slice(), Sha256::digest(&a).as_slice());
+    }
 }
 
 #[tokio::test]

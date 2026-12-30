@@ -31,8 +31,6 @@ fn staged_old_container_ignores_an_active_lease_offline_and_after_restart() {
     .unwrap();
     let params = request(ID, [3; 32]);
     command(&state, "cut.takeover", &params).unwrap();
-    sql.execute("DELETE FROM session_in_place_takeovers", [])
-        .unwrap();
     let incoming = HubImportItem {
         index: 0,
         session_ref: SESSION,

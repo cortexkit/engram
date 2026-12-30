@@ -2,6 +2,8 @@ use super::*;
 use crate::hub_cut_jobs::Driver;
 use std::result::Result;
 
+mod returning_prefix;
+
 #[derive(Default)]
 struct MoveHub(MemoryHubObjects);
 
@@ -99,6 +101,7 @@ async fn s14_return_move_installs_a_floor_beyond_the_receivers_old_end() {
     Driver::default().tick(a_store, &hub).await.unwrap();
     let outbound = offer(&a, ID, AUTHOR);
     as_box(&b, RECEIVER, "cut.takeover", &outbound);
+    seed_in_place_job(&db(&b_descriptor), ID);
     drive(&b, &hub, &b_dir.0).await;
     as_box(&b, RECEIVER, "cut.accept", &outbound);
     as_box(&a, AUTHOR, "cut.handoff", &outbound);
@@ -143,6 +146,7 @@ async fn s14_return_move_installs_a_floor_beyond_the_receivers_old_end() {
     Driver::default().tick(b_store, &hub).await.unwrap();
     let inbound = offer(&b, id, RECEIVER);
     as_box(&a, AUTHOR, "cut.takeover", &inbound);
+    seed_in_place_job(&db(&a_descriptor), id);
     drive(&a, &hub, &a_dir.0).await;
     assert_eq!(cut_status(&a, &inbound)["takeover"]["state"], "taken");
     assert_eq!(
@@ -238,7 +242,7 @@ fn unenrolled_hub_round_trip_keeps_two_streams_bytes_digests_floor_and_sequence_
 async fn round_trip(proxy: &engram_worker_harness::proxy::RecordingProxy) {
     for floor in [0, 3] {
         let (a_dir, descriptor, mut a) = setup();
-        let (b_dir, _, mut b) = setup();
+        let (b_dir, b_descriptor, mut b) = setup();
         for state in [&mut a, &mut b] {
             state.settings.test_cloud_url(&proxy.url());
             assert!(state.enrollment_checked().unwrap().is_none());
@@ -279,9 +283,9 @@ async fn round_trip(proxy: &engram_worker_harness::proxy::RecordingProxy) {
         let hub = MoveHub::default();
         let mut first = b"onethree".to_vec();
         let mut second = b"twofour".to_vec();
-        for (i, ((source, source_box), (receiver, receiver_box, root))) in [
-            ((&a, AUTHOR), (&b, RECEIVER, &b_dir.0)),
-            ((&b, RECEIVER), (&a, AUTHOR, &a_dir.0)),
+        for (i, ((source, source_box), (receiver, receiver_box, root, descriptor))) in [
+            ((&a, AUTHOR), (&b, RECEIVER, &b_dir.0, &b_descriptor)),
+            ((&b, RECEIVER), (&a, AUTHOR, &a_dir.0, &descriptor)),
         ]
         .into_iter()
         .enumerate()
@@ -301,6 +305,7 @@ async fn round_trip(proxy: &engram_worker_harness::proxy::RecordingProxy) {
                 as_box(receiver, receiver_box, "cut.takeover", &request),
                 started()
             );
+            seed_in_place_job(&db(descriptor), id);
             drive(receiver, &hub, root).await;
             assert_eq!(cut_status(receiver, &request)["takeover"]["state"], "taken");
             let cut = as_box(receiver, receiver_box, "cut.read", &request);
@@ -455,14 +460,38 @@ async fn lifecycle_clears_leave_live_hub_uploads_and_takeovers_alone() {
             stream.release();
         });
         assert_eq!(cut_status(&receiver, &params)["takeover"]["state"], "taken");
+        assert!(receiver_store
+            .session_wal_page(SESSION, 1, 10)
+            .unwrap()
+            .is_empty());
+        let bound = || {
+            let cut = as_box(&receiver, RECEIVER, "cut.read", &params);
+            for (i, (stream, bytes)) in [(A, b"first".as_slice()), (B, b"second".as_slice())]
+                .into_iter()
+                .enumerate()
+            {
+                let page = read_session(&receiver, ID, stream, 0).unwrap();
+                assert_eq!(page["bytes"], crate::hex_bytes(bytes));
+                assert_eq!(page["streamEnd"], bytes.len());
+                assert_eq!(page["digest"], crate::hex_bytes(&Sha256::digest(bytes)));
+                assert_eq!(page["floor"], 0);
+                assert_eq!(cut["items"][i]["floor"], 0);
+            }
+        };
+        clear.apply(&receiver, receiver_store); // Still taken.
+        bound();
+        as_box(&receiver, RECEIVER, "cut.accept", &params);
+        clear.apply(&receiver, receiver_store); // Already live, but still bound.
+        bound();
+        assert_eq!(receiver_store.session_cut_fence(SESSION).unwrap(), None);
         assert_eq!(
-            read_session(&receiver, ID, A, 0).unwrap()["bytes"],
-            crate::hex_bytes(b"first")
+            receiver_store
+                .session_wal_page(SESSION, 1, 10)
+                .unwrap()
+                .len(),
+            2
         );
-        assert_eq!(
-            read_session(&receiver, ID, B, 0).unwrap()["bytes"],
-            crate::hex_bytes(b"second")
-        );
+        admit(&receiver, A, 5, b"!");
         for store in [source_store, receiver_store] {
             assert!(store.hub_outstanding_deletes().unwrap().is_empty());
         }
