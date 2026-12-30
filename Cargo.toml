@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.3"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/cortexkit/engram"
@@ -40,16 +40,16 @@ getrandom = { version = "0.2", features = ["js"] }
 # subc wire and the in-process daemon the module's E2E tests run, from
 # crates.io. Registry pins move only when engram moves them, never implicitly
 # from a sibling checkout on disk.
-subc-protocol = "0.39.3"
-subc-transport = "0.19.1"
-subc-client-rs = "~0.47.3"
-subc-daemon = "=0.56.12"
+subc-protocol = "=0.40.22"
+subc-transport = "0.20.4"
+subc-client-rs = "=0.52.39"
+subc-daemon = "=0.78.1"
 # The SDK adopts the daemon's private registration descriptor through subc-os.
-subc-os = "0.1.60"
+subc-os = "0.1.97"
 # Engram's keys live in the vault as one module-owned secret, reached through
 # claustrum's client on a self-claim consumer (module_secret.* methods).
-cortexkit-claustrum-client = "0.19.0"
-cortexkit-bus-client = "=0.5.1"
+cortexkit-claustrum-client = "=0.27.1"
+cortexkit-bus-client = "=0.6.2"
 cortexkit-bus-naming = "=0.5.30"
 async-nats = { version = "0.50", default-features = false, features = ["jetstream"] }
 

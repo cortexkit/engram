@@ -27,6 +27,7 @@ use tokio::{net::TcpStream, time::Instant};
 const WAIT: Duration = Duration::from_secs(30);
 const DESKTOP_HARNESS: &str = "engram-archive-samples-desktop";
 const UNSTAMPED_HARNESS: &str = "engram-archive-samples";
+const DELETE_CONFIRM_SAMPLE_PREFIX: &str = "delete-confirm-";
 const MODULE_LOGS_DIR: &str = "archive-sample-participants";
 const PASSWORD: &str = "ckagent-v1-fixture-password";
 const ACCOUNT_VECTOR: &[u8] =
@@ -110,7 +111,7 @@ impl Samples {
         }
     }
 
-    fn check(self) {
+    fn check(self, delete_confirm_only: bool) {
         // Write the observed set elsewhere when updating. The test never
         // overwrites a checked-in sample or accepts one as input to a request.
         if let Some(path) = std::env::var_os("ENGRAM_ARCHIVE_SAMPLE_OUTPUT") {
@@ -125,6 +126,13 @@ impl Samples {
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
             // The disk-admission sample uses a Unix sparse file fixture.
             .filter(|entry| cfg!(unix) || entry.file_name() != "takeover-disk-full.json")
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(DELETE_CONFIRM_SAMPLE_PREFIX)
+                    == delete_confirm_only
+            })
             .map(|entry| {
                 (
                     entry.file_name().into_string().unwrap(),
@@ -136,8 +144,69 @@ impl Samples {
             self.0.keys().collect::<Vec<_>>(),
             checked_in.keys().collect::<Vec<_>>()
         );
-        for (name, reply) in self.0 {
-            assert_eq!(reply, checked_in[&name], "contract sample {name}");
+        for (name, mut reply) in self.0 {
+            let legacy = &checked_in[&name];
+            // These archive methods are management calls from the app or the
+            // unrestricted operator, unlike the participant's session methods.
+            let cause = match name.as_str() {
+                "ticket-wrong-password.json"
+                | "read-damaged.json"
+                | "import-commit-damaged.json" => Some(("archive_unreadable", "other")),
+                "ticket-untrusted-app.json"
+                | "list-untrusted-app.json"
+                | "delete-untrusted-app.json" => Some(("operator_carrier_required", "permission")),
+                "ticket-not-found.json" | "read-not-found.json" | "delete-not-found.json" => {
+                    Some(("archive_not_found", "not_found"))
+                }
+                "ticket-archive-with-backup.json" | "ticket-account-without-backup.json" => {
+                    Some(("archive_protection_unavailable", "other"))
+                }
+                "ticket-account-with-backup.json"
+                | "read-too-large.json"
+                | "read-past-eof.json"
+                | "import-commit-incomplete.json"
+                | "import-commit-digest.json"
+                | "import-append-too-large.json"
+                | "import-append-past-size.json"
+                | "import-append-gap.json"
+                | "import-append-conflict.json"
+                | "import-append-committed.json" => Some(("invalid_request", "input")),
+                "delete-in-use.json" => Some(("archive_in_use", "wait")),
+                "delete-confirm-presence-unavailable.json" => {
+                    Some(("operator_presence_unavailable", "permission"))
+                }
+                "delete-confirm-declined.json" => Some(("operator_declined", "permission")),
+                _ => None,
+            };
+            if let Some((code, group)) = cause {
+                let body = &mut reply["reply"];
+                let mut expected = json!({"code":code,"group":group});
+                // Reads have no start status. Ticket validation and approval
+                // refusals prove nothing started. Other handler errors do not.
+                if !name.starts_with("read-") && !name.starts_with("list-") {
+                    expected["started"] = if name.starts_with("ticket-")
+                        || name.starts_with("delete-confirm-")
+                        || name.ends_with("-untrusted-app.json")
+                    {
+                        json!("no")
+                    } else {
+                        json!("unknown")
+                    };
+                }
+                assert_eq!(body["detail"]["causes"], json!([expected]), "{name}");
+                let detail = body["detail"].as_object_mut().unwrap();
+                detail.remove("causes");
+                if detail.is_empty() {
+                    match legacy["reply"].get("detail") {
+                        None => {
+                            body.as_object_mut().unwrap().remove("detail");
+                        }
+                        Some(Value::Null) => body["detail"] = Value::Null,
+                        _ => (),
+                    }
+                }
+            }
+            assert_eq!(reply, *legacy, "contract sample {name}");
         }
     }
 }
@@ -208,8 +277,11 @@ struct SampleDaemon {
 
 impl SampleDaemon {
     async fn start(worker_url: Option<&str>) -> Self {
+        Self::start_with_operator_script(worker_url, &"approve\n".repeat(32)).await
+    }
+
+    async fn start_with_operator_script(worker_url: Option<&str>, operator_script: &str) -> Self {
         let temp_dir = support::unique_temp_dir("engram-desktop-samples");
-        cortexkit_lease::create_private_dir(&temp_dir).unwrap();
         let connection_file = temp_dir.join("subc-conn.json");
         let config_home = temp_dir.join("config");
         if let Some(worker_url) = worker_url {
@@ -256,7 +328,7 @@ impl SampleDaemon {
             )));
         }
         let script = temp_dir.join("operator.script");
-        fs::write(&script, "approve\n".repeat(32)).unwrap();
+        fs::write(&script, operator_script).unwrap();
         config.operator_script = Some(script);
         config.operator_events = Some(temp_dir.join("operator.events"));
         let mut task = tokio::spawn(subc_daemon::bootstrap::run_with_config(config));
@@ -373,7 +445,10 @@ struct Device {
 
 impl Device {
     async fn start(worker_url: Option<&str>) -> Self {
-        let daemon = SampleDaemon::start(worker_url).await;
+        Self::from_daemon(SampleDaemon::start(worker_url).await).await
+    }
+
+    async fn from_daemon(daemon: SampleDaemon) -> Self {
         let identity = await_participant(&daemon.temp_dir, "entorhinal").await;
         let (mgmt, door) = daemon.routes(&identity).await;
         Self {
@@ -2149,6 +2224,118 @@ async fn sample_takeover_disk_full(device: &mut Device, samples: &mut Samples, k
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_delete_requires_operator_confirmation() {
+    if support::run_as_ckdev_test_with_env([("SUBC_TEST_OPERATOR_APP_HARNESS", DESKTOP_HARNESS)]) {
+        return;
+    }
+    let mut samples = Samples::default();
+    for (script, refusal, spent) in [
+        ("decline\n", Some(("declined", "operator_declined")), true),
+        (
+            "unavailable\n",
+            Some(("presence-unavailable", "operator_presence_unavailable")),
+            false,
+        ),
+        ("approve\n", None, false),
+    ] {
+        let daemon = SampleDaemon::start_with_operator_script(None, script).await;
+        let mut device = Device::from_daemon(daemon).await;
+        let events = device.daemon.temp_dir.join("operator.events");
+        let upload = import(&mut device.mgmt, "delete-confirm", PASSWORD_VECTOR).await;
+        let committed = device
+            .mgmt
+            .call("archive.import_commit", upload, None)
+            .await;
+        let archive = committed["result"]["archiveId"].as_str().unwrap();
+        let path = device
+            .home()
+            .join("archives")
+            .join(format!("{archive}.ckagent"));
+        if spent {
+            let raw = wire_hex::decode::<16>(archive).unwrap();
+            assert_eq!(
+                device
+                    .db()
+                    .execute(
+                        "UPDATE session_archive_records SET spent=1 WHERE archive_id=?1",
+                        [raw],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        let params = json!({"archiveId":archive});
+        let before = device.mgmt.call("archive.list", json!({}), None).await;
+        assert_eq!(before["result"]["archives"][0]["archiveId"], archive);
+        assert_eq!(before["result"]["archives"][0]["spent"], spent);
+
+        let mut untrusted = open_route(
+            &device.daemon.connection_file,
+            None,
+            "management",
+            UNSTAMPED_HARNESS,
+        )
+        .await;
+        untrusted
+            .call(
+                "archive.delete",
+                params.clone(),
+                Some("operator_carrier_required"),
+            )
+            .await;
+        device
+            .mgmt
+            .call(
+                "archive.delete",
+                json!({"archiveId":"AB".repeat(16)}),
+                Some("invalid_request"),
+            )
+            .await;
+        assert!(support::prompt_events(&events).is_empty());
+        assert_eq!(fs::read(&path).unwrap(), PASSWORD_VECTOR);
+        assert_eq!(
+            device.mgmt.call("archive.list", json!({}), None).await,
+            before
+        );
+
+        let reply = device
+            .mgmt
+            .call("archive.delete", params, refusal.map(|(_, code)| code))
+            .await;
+        let after = device.mgmt.call("archive.list", json!({}), None).await;
+        if let Some((name, code)) = refusal {
+            assert_eq!(reply["detail"]["daemonCode"], code);
+            assert_eq!(fs::read(&path).unwrap(), PASSWORD_VECTOR);
+            assert_eq!(after, before);
+            samples.save(
+                &format!("{DELETE_CONFIRM_SAMPLE_PREFIX}{name}"),
+                "archive.delete",
+                reply,
+            );
+        } else {
+            assert_eq!(reply["result"], json!({}));
+            assert_eq!(
+                fs::metadata(&path).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert_eq!(after["result"]["archives"], json!([]));
+        }
+        let prompts = support::prompt_events(&events);
+        assert_eq!(prompts.len(), 1, "{script:?} must show exactly one prompt");
+        let text = prompts[0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!(
+                "permanently delete Fonso archive {archive}; this may be the only copy"
+            )),
+            "{text}"
+        );
+        drop(untrusted);
+        device.stop().await;
+    }
+    samples.check(true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_contract_samples_match_production_replies() {
     if support::run_as_ckdev_test_with_env([("SUBC_TEST_OPERATOR_APP_HARNESS", DESKTOP_HARNESS)]) {
         return;
@@ -2249,5 +2436,5 @@ async fn archive_contract_samples_match_production_replies() {
     probe.abort();
     source.stop().await;
     account_samples(receiver, &mut samples).await;
-    samples.check();
+    samples.check(false);
 }

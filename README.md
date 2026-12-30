@@ -48,11 +48,13 @@ commit makes its packages and publishes nothing, so that people can install and
 test them. Pushing the tag `v<version>` on the same commit builds nothing and
 publishes exactly those files.
 
-The packages are one archive for each of darwin-arm64, linux-x64, linux-arm64, windows-x64 and
-windows-arm64. Each `ck-engram-<target>.zip` holds the program and
-`THIRD-PARTY-NOTICES.md`, our own license and the license texts of everything in it. The release
-also carries a `.sha256` file per archive, the module page and
-`release-manifest.json`, which the CortexKit installer reads.
+The release requires six archives: `darwin-arm64`, `darwin-x64`, `linux-x64`,
+`linux-arm64`, `windows-x64` and `windows-arm64`. Each `ck-engram-<target>.zip`
+holds the program and `THIRD-PARTY-NOTICES.md`, our own license and the license
+texts of everything in it. The release also carries a `.sha256` file per archive,
+the module page and `release-manifest.json`, which the CortexKit installer reads.
+An Engram Intel Mac archive alone does not make CortexKit Setup or the release
+list available on Intel Macs: the whole set to be installed must support Intel.
 
 That file declares a format number for `store.db`. Only if it differs from the
 installed release's does `ck upgrade` copy the database before the update, and
@@ -78,7 +80,8 @@ A tag is published only when all of this holds:
 - Every program reports exactly this version and commit, contains no path of the
   build machine, and passes its system's check: at most glibc 2.28 on Linux, no
   Visual C++ runtime imports on Windows, a notarized Developer ID signature with
-  the hardened runtime on macOS.
+  the hardened runtime on macOS. Each macOS archive must also start on a native
+  macOS 15 runner for its architecture.
 - Exactly one successful run by hand made packages from this commit. With two,
   nobody could tell which files were tested; delete the run whose files weren't.
 - The files downloaded back from the draft release equal the ones of that run.

@@ -299,6 +299,9 @@ pub enum CatalogError {
 pub struct CapturePlan {
     pub module_id: String,
     pub include: Vec<PlannedEntry>,
+    /// Wholly captured file contents that must match the bytes that approved
+    /// their capture. Used for the list that opted a plain project folder in.
+    pub approved_file_digests: BTreeMap<String, [u8; 32]>,
     pub excluded: BTreeMap<String, Exclusion>,
     /// Valid declared non-portable paths. Filetrees prune these from their
     /// descendants; diagnostics also check for excluded sources and links.
@@ -500,6 +503,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
     Ok(CapturePlan {
         module_id: d.module_id,
         include,
+        approved_file_digests: BTreeMap::new(),
         excluded,
         excluded_filetrees,
         settings_exclusions: Default::default(),

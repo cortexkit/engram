@@ -61,9 +61,9 @@ Gated methods: `engram.purge`, `engram.backup_wipe`, `engram.unenroll`, `engram.
 `engram.export_generation`, `engram.generation_retirement_backfill`,
 `restore.run` except `dryRun:true`, `session.force_take`,
 `session.park_repair`, `backup.pause`, `backup.resume`, `restore.start`,
-`export.start`, and `backup.delete_restore_points` on a real call with a
-nonempty plan to confirm. Read-only status, capture, verify, ordinary backups
-and coordinated session writes/handoff do not require presence.
+`export.start`, `archive.delete`, and `backup.delete_restore_points` on a real
+call with a nonempty plan to confirm. Read-only status, capture, verify, ordinary
+backups and coordinated session writes/handoff do not require presence.
 
 `engram.backup_wipe` accepts optional boolean `fresh` (default `false`), plus
 an optional `accountJwt`. The first call durably
@@ -149,8 +149,8 @@ operation refuses with `account_changed`, and nothing was done.
 
 An operation asks nothing only if it is on Engram's list of those that don't have
 to. One that has neither a question nor a place on that list refuses with
-`internal_error`. `archive.delete` is on the list: only the trusted desktop app may
-call it, and there the person has to press and hold the button.
+`internal_error`. Only the trusted desktop app may call `archive.delete`. The
+app's press-and-hold does not replace the daemon's operator confirmation.
 
 These errors include `detail.daemonCode` with the daemon's refusal code (or
 a local diagnostic such as `unsupported_control_frame` for an older daemon).
@@ -1435,8 +1435,11 @@ outside those folders forward from this computer's newest published generation.
 Git checkouts still require a tracked `.engram` list. A folder outside Git uses
 its `.engram` list if present and otherwise backs up the whole folder. Only this
 on-request backup captures an unlisted folder outside Git; the nightly backup
-takes a folder, Git or not, only through its `.engram` list. Once the backup
-account is gone, the request is refused with `account_gone` and says the same as
+takes a folder, Git or not, only through its `.engram` list. Both capture the
+valid list itself in a plain folder, even when it selects no paths. The list is
+skipped if the captured bytes differ from the list that selected the paths.
+Once the backup account is gone, the request is refused with `account_gone`
+and says the same as
 `backup.overview` with that code.
 
 If this computer's last full backup is still waiting to upload, it uploads
@@ -1501,8 +1504,10 @@ ordinary files with such names. A database is replaced only once its logs are
 downloaded, too, and they then follow it at once. If this computer stops in between,
 the new database lies beside the old log until the next bring. No program should open
 it before that. `removedOnSource` lists only files
-last brought from this same computer. `skipped` lists links, and on Windows
-also files whose name or folder name Windows can't hold; the rest is brought.
+last brought from this same computer. `skipped` lists links, the root
+`.engram` captured with a plain folder when the destination is inside Git, and
+on Windows also files whose name or folder name Windows can't hold; the rest is
+brought.
 An existing copy is replaced only if an earlier bring recorded it, its bytes
 are unchanged, no log lies beside it, and it came from this same computer. A copy from another computer
 with the same name, or from one that wasn't recorded, stays, and the new one
@@ -1876,11 +1881,19 @@ mismatches list as `damaged`. Listing checks the header and, for an unlocked
 row, its manifest; it does not verify stream frames. `spent` marks a prior
 restore acceptance, not a prohibition on restoring again.
 
-`archive.delete` removes the file and then its row. If the file can't be removed,
-for example because another program on Windows has it open, the call fails, the row
-stays and the call can be repeated. If the program ends between the two steps, the
-row stays without a file: it lists as `damaged`, a read refuses
-`archive_not_found`, and another `archive.delete` removes it.
+After the trusted desktop app is admitted and the archive ID is validated,
+`archive.delete` asks for one fresh [operator confirmation](#operator-approval).
+The prompt names that exact archive ID and warns that it may be the only copy.
+Previously restored (`spent`) archives also require confirmation. If the person
+declines or presence cannot be verified, neither the file nor its row changes.
+
+After confirmation, `archive.delete` checks under the archive's lock that any
+writing or restore cut using the archive has been released or aborted. Only then
+does it remove the file and its row. If the file can't be removed, for example
+because another program on Windows has it open, the call fails and the row stays.
+If the program ends after removing the file but before removing the row, the row
+stays: it lists as `damaged`, a read refuses `archive_not_found`, and another
+confirmed `archive.delete` removes the row.
 
 Offsets and lengths count raw bytes; `bytes` is lowercase hex. A read returns
 at most 1 MiB per call, clamps at the file end and returns empty `bytes` for

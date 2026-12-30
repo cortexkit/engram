@@ -383,7 +383,7 @@ async fn decline_preserves_state(method: &str, kind: Setup) {
     );
     let text = prompts.last().unwrap()["text"].as_str().unwrap();
     assert!(
-        text.starts_with("approve a request from engram: "),
+        text.starts_with("approve a request from Backup and Restore: "),
         "{text}"
     );
     assert!(text.ends_with("(requested by a local program)"), "{text}");
@@ -527,7 +527,7 @@ fn decline_revoke_preserves_store_and_disk() {
                 assert_eq!(prompts.len(), 2, "revoke must ask exactly once");
                 let text = prompts[1]["text"].as_str().unwrap();
                 assert!(
-                    text.starts_with("approve a request from engram: "),
+                    text.starts_with("approve a request from Backup and Restore: "),
                     "{text}"
                 );
                 assert!(text.ends_with("(requested by a local program)"), "{text}");

@@ -1204,6 +1204,13 @@ local route opened by the trusted CortexKit desktop app instead.
 If the desktop app itself receives `operator_carrier_required`, trust its
 build with `ck app trust`, then reconnect and open a new route.
 
+After the trusted desktop check and archive ID validation, `archive.delete`
+requires one fresh daemon operator confirmation for that archive, even if it
+was previously restored (`spent`). An untrusted caller is refused without a
+prompt. Declining or not completing confirmation leaves both the file and its
+record untouched. See [Operator approval](SCHEMAS.stage2.md#operator-approval)
+for the confirmation refusal codes and their `detail.daemonCode` values.
+
 | Code | Methods | Meaning | Caller action |
 | --- | --- | --- | --- |
 | `operator_carrier_required` | `archive.ticket`, `archive.list`, `archive.read`, `archive.delete`, `archive.import_begin`, `archive.import_append`, `archive.import_status`, `archive.import_commit` | The caller is not the trusted desktop app. | Stop |

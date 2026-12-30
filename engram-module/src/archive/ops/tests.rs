@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use subc_protocol::session::OperatorConfirmReply;
 use tokio::sync::mpsc;
 
 const ARCHIVE: Id = [0x12; 16];
@@ -32,7 +34,8 @@ const PASSWORD_PARAMS: PasswordParams = PasswordParams {
 const WRAP_KEY: [u8; 32] = [0x36; 32];
 
 fn fixture() -> (TestDirectory, Arc<EngramState>) {
-    let (path, state) = ceremony_test_state();
+    let (path, mut state) = ceremony_test_state();
+    state.operator = crate::operator_confirm::Connection::new(&["operator.confirm".into()]);
     fs::create_dir(path.join("archives")).unwrap();
     (TestDirectory(path), Arc::new(state))
 }
@@ -119,8 +122,12 @@ async fn bind(state: &Arc<EngramState>, frame: Frame) {
     assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
 }
 
-async fn call(state: &Arc<EngramState>, method: &str, params: Value) -> (FrameType, Value) {
-    let (tx, mut rx) = mpsc::channel(2);
+async fn start_call(
+    state: &Arc<EngramState>,
+    method: &str,
+    params: Value,
+) -> (mpsc::Sender<Frame>, mpsc::Receiver<Frame>) {
+    let (tx, rx) = mpsc::channel(2);
     let request = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
@@ -131,7 +138,45 @@ async fn call(state: &Arc<EngramState>, method: &str, params: Value) -> (FrameTy
     )
     .unwrap();
     handle_frame(request, &tx, state).await.unwrap();
-    let reply = rx.recv().await.unwrap();
+    (tx, rx)
+}
+
+async fn next_frame(rx: &mut mpsc::Receiver<Frame>) -> Frame {
+    tokio::time::timeout(Duration::from_secs(8), rx.recv())
+        .await
+        .expect("expected an archive management frame")
+        .unwrap()
+}
+
+async fn approve_delete(state: &Arc<EngramState>, tx: &mpsc::Sender<Frame>, prompt: Frame) {
+    assert_eq!(prompt.header.ty, FrameType::Request);
+    assert_eq!((prompt.header.channel, prompt.header.epoch), (0, 0));
+    let question: Value = serde_json::from_slice(&prompt.body).unwrap();
+    assert_eq!(question["op"], "operator.confirm");
+    let reply = Frame::build(
+        FrameType::Response,
+        crate::control_flags(),
+        0,
+        0,
+        prompt.header.corr,
+        serde_json::to_vec(&OperatorConfirmReply::confirmed()).unwrap(),
+    )
+    .unwrap();
+    handle_frame(reply, tx, state).await.unwrap();
+}
+
+async fn call(state: &Arc<EngramState>, method: &str, params: Value) -> (FrameType, Value) {
+    let (tx, mut rx) = start_call(state, method, params).await;
+    let mut reply = next_frame(&mut rx).await;
+    if reply.header.ty == FrameType::Request {
+        assert_eq!(method, DELETE_OP);
+        approve_delete(state, &tx, reply).await;
+        reply = next_frame(&mut rx).await;
+    }
+    route_reply(reply)
+}
+
+fn route_reply(reply: Frame) -> (FrameType, Value) {
     assert_eq!(
         (reply.header.channel, reply.header.epoch, reply.header.corr),
         (9, 3, 43)
@@ -430,7 +475,10 @@ async fn read_distinguishes_wrong_size_from_missing_file() {
         "archive_unreadable",
     )
     .await;
-    assert_eq!(reply["detail"], json!({"reason": "damaged"}));
+    assert_eq!(
+        reply["detail"],
+        json!({"reason": "damaged", "causes":[{"code":"archive_unreadable","group":"other"}]})
+    );
     fs::remove_file(path).unwrap();
     refusal(
         &state,
@@ -530,10 +578,25 @@ async fn delete_checks_every_live_restore_cut_and_does_not_remove_its_link() {
     let accepted = [0x22; 16];
     bind(&state, desktop_management_bind_frame()).await;
     let params = json!({"archiveId": hex16(&ARCHIVE)});
+    let (tx, mut rx) = start_call(&state, DELETE_OP, params.clone()).await;
+    let prompt = next_frame(&mut rx).await;
+    assert_eq!(prompt.header.ty, FrameType::Request);
+    assert!(path.exists());
+    assert!(store.archive_record(ARCHIVE).unwrap().is_some());
+    assert!(state
+        .hub_cuts
+        .archive_locks
+        .for_id(ARCHIVE)
+        .try_lock()
+        .is_ok());
+    // A restore can start after the question is sent but before the operator answers.
     store
         .start_archive_restore(importing, [0x23; 16], &link, [0x24; 32])
         .unwrap();
-    refusal(&state, "archive.delete", params.clone(), "archive_in_use").await;
+    approve_delete(&state, &tx, prompt).await;
+    let (ty, reply) = route_reply(next_frame(&mut rx).await);
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "archive_in_use");
     store
         .start_archive_restore(accepted, [0x23; 16], &link, [0x24; 32])
         .unwrap();

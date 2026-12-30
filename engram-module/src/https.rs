@@ -102,6 +102,19 @@ impl LocalFault {
         }
     }
 
+    /// Use the fault observed at the transport, not a marker in refusal text.
+    /// The reply does not need to identify the host.
+    pub(crate) fn tls_cause(self) -> Option<cortexkit_causes::Cause> {
+        let fault = match self {
+            Self::Unreachable => Fault::ProxyUnreachable,
+            Self::Refused => Fault::ProxyRefused,
+            Self::SignIn => Fault::ProxyWantsSignIn,
+            Self::CertificateDate => Fault::Expired,
+            Self::Clock => return None,
+        };
+        Some(fault.cause(None))
+    }
+
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::Unreachable => {

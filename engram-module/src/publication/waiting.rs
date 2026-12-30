@@ -7,6 +7,7 @@
 //! it could never upload, and the newer module data it holds exists nowhere
 //! else.
 
+use super::BackupObservation;
 use crate::*;
 use engram_store::{BackupRunTrigger, EngramStore, GenerationRow, PublicationHead};
 
@@ -114,6 +115,7 @@ impl EngramState {
     /// of them. When neither is possible the partial backup must not run: the
     /// refusal says so, and the waiting backup keeps its place and its upload
     /// progress.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_waiting_full_backup(
         &self,
         store: &EngramStore,
@@ -121,6 +123,7 @@ impl EngramState {
         params: &serde_json::Value,
         waiting: &GenerationRow,
         caller: engram_store::CaptureCaller,
+        stop: &mut Option<state::UploadStopReason>,
     ) -> Result<(), (String, String)> {
         if self.metered_network_holds_uploads() {
             return Err((
@@ -147,7 +150,10 @@ impl EngramState {
                 reply["detail"].as_str().unwrap_or_default().into(),
             ))
         };
-        let mut result = self.backup_publish_inner(&request).and_then(uploaded);
+        let mut observation = None;
+        let mut result = self
+            .backup_publish_inner_observed(&request, &mut observation)
+            .and_then(uploaded);
         backup_app::history::completed(
             &activity,
             store,
@@ -173,9 +179,11 @@ impl EngramState {
                 request.remove("descriptorPath");
                 request.remove("sourceRoot");
             }
+            let mut run = capture::run::RunContext::new(caller);
             result = self
-                .backup_run_inner(&request, &mut None, caller)
+                .backup_run_in_context(&request, &mut None, &mut run)
                 .and_then(uploaded);
+            observation = run.observation;
             backup_app::history::completed(
                 &activity,
                 store,
@@ -200,6 +208,7 @@ impl EngramState {
             code.as_str(),
             backup_app::credit::PAUSED | backup_app::STEPPED_ASIDE_CODE
         ) {
+            *stop = BackupObservation::upload_stop(observation);
             detail
         } else {
             let paused = store

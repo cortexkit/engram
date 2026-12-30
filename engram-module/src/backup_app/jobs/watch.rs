@@ -1,5 +1,7 @@
-use super::{blocking, job_id, unknown_job, Refusal, Scope};
-use crate::{send_route_error_body, session_offsets_watch::emit, EngramState, ModuleError};
+use super::{blocking, job_id, unknown_job, with_status_causes, Refusal, Scope};
+use crate::management::app_causes::{AppContext, BackupObservation};
+use crate::session_offsets_watch::{emit, emit_with_causes};
+use crate::{send_route_error_body, EngramState, ModuleError};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use subc_protocol::{EnvelopeHeader, ErrorBody, Frame, FrameType};
@@ -11,6 +13,7 @@ pub(crate) async fn refuse(
     writer: &mpsc::Sender<Frame>,
     header: &EnvelopeHeader,
     refusal: Refusal,
+    app: Option<AppContext>,
 ) -> Result<(), ModuleError> {
     let message = refusal.detail["message"].as_str().unwrap_or(&refusal.code);
     let mut error =
@@ -23,6 +26,15 @@ pub(crate) async fn refuse(
         header.epoch,
         header.corr,
         error,
+        app.map(|app| {
+            app.with_stage(refusal.stage)
+                .classify(&refusal.code)
+                .with_backup_observation(
+                    refusal
+                        .waiting_upload_stop
+                        .map(BackupObservation::UploadStopped),
+                )
+        }),
     )
     .await
 }
@@ -32,6 +44,7 @@ pub(crate) async fn start(
     writer: &mpsc::Sender<Frame>,
     state: &Arc<EngramState>,
     params: Value,
+    app: Option<AppContext>,
 ) -> Result<(), ModuleError> {
     let Frame { header, body } = frame;
     drop(body);
@@ -40,12 +53,13 @@ pub(crate) async fn start(
             writer,
             &header,
             Refusal::new("invalid_request", "job.watch requires a subscription frame"),
+            app,
         )
         .await;
     }
     let id = match job_id(&params) {
         Ok(id) => id,
-        Err(error) => return refuse(writer, &header, error).await,
+        Err(error) => return refuse(writer, &header, error, app).await,
     };
     let key = (header.channel, header.epoch, header.corr);
     let cancel = Arc::new(CancellationToken::new());
@@ -59,6 +73,7 @@ pub(crate) async fn start(
             writer,
             &header,
             Refusal::new("invalid_request", "correlation already has a watch"),
+            app,
         )
         .await;
     }
@@ -69,11 +84,11 @@ pub(crate) async fn start(
             biased;
             _ = cancel.cancelled() => Ok(()),
             _ = writer.closed() => { state.backup_jobs.watches.finish(key, &cancel); return; },
-            result = stream(&state, &writer, &header, id) => result,
+            result = stream(&state, &writer, &header, id, app) => result,
         };
         let result = match result {
             Ok(()) => emit(&writer, &header, FrameType::StreamEnd, json!({})).await,
-            Err(error) => refuse(&writer, &header, error).await,
+            Err(error) => refuse(&writer, &header, error, app).await,
         };
         state.backup_jobs.watches.finish(key, &cancel);
         if let Err(error) = result {
@@ -88,6 +103,7 @@ async fn stream(
     writer: &mpsc::Sender<Frame>,
     header: &EnvelopeHeader,
     id: [u8; 16],
+    app: Option<AppContext>,
 ) -> Result<(), Refusal> {
     let mut enrollment = state
         .keystore
@@ -113,7 +129,9 @@ async fn stream(
         if (status.phase.terminal() || Instant::now() >= next_progress)
             && previous.as_ref() != Some(&value)
         {
-            emit(writer, header, FrameType::StreamData, value.clone())
+            // Only a change in the legacy status should trigger an event.
+            let enriched = app.and_then(|_| with_status_causes(&value));
+            emit_with_causes(writer, header, &value, enriched.as_ref())
                 .await
                 .map_err(|_| {
                     Refusal::new("internal_error", "The job status could not be delivered.")

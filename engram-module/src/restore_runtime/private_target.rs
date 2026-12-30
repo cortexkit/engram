@@ -92,6 +92,7 @@ pub(super) struct Request<'a> {
     pub warnings: Vec<Value>,
     pub dry_run: bool,
     pub allow_damaged: bool,
+    pub refused_damage: &'a mut Vec<super::damaged::DamagedDatabase>,
 }
 
 impl PrivateTarget {
@@ -124,6 +125,7 @@ impl PrivateTarget {
             mut warnings,
             dry_run,
             allow_damaged,
+            refused_damage,
         } = request;
         let work = scratch_path(restore_root, &restore_id);
         // Scope selectors against an absent path in Engram's scratch area, not
@@ -186,7 +188,9 @@ impl PrivateTarget {
         })?;
 
         if !allow_damaged && !damaged.is_empty() {
-            return Err(super::damaged::refusal(&damaged));
+            let refusal = super::damaged::refusal(&damaged);
+            *refused_damage = damaged;
+            return Err(refusal);
         }
 
         #[cfg(test)]
@@ -718,6 +722,7 @@ mod tests {
                 warnings: vec![],
                 dry_run: false,
                 allow_damaged: false,
+                refused_damage: &mut Vec::new(),
             })
             .unwrap_err();
         assert_eq!(refusal.0, "restore_failed", "{refusal:?}");

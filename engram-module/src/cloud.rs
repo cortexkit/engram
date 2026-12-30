@@ -22,16 +22,16 @@ mod backup_setup;
 pub(crate) use backup_setup::WriteVerdict;
 mod cut_off;
 mod device_auth;
-pub(crate) use device_auth::WorkerTokenCache;
 #[cfg(test)]
 pub(crate) use device_auth::TEST_CLOCK_OFFSET_MS;
+pub(crate) use device_auth::{MintFailure, WorkerTokenCache};
 mod device_name;
 pub(crate) use device_name::LastContact;
 mod http;
 mod lifecycle;
 mod outage;
 mod sync;
-use self::http::{classify_send_error, client_builder};
+use self::http::{classify_send_error, client_builder, send_and_read_with_fault};
 pub(crate) use sync::SetupLanding;
 
 const MIN_CLOUD_PLANE_VERSION: u64 = 2;
@@ -442,56 +442,6 @@ impl CloudTarget {
         // refreshes must never sign against an unverified head.
         *self.mint_creds.lock().expect("mint creds mutex") = Some(creds);
         Ok(token)
-    }
-
-    /// Return a cached worker token while it has at least
-    /// `TOKEN_REFRESH_MARGIN_SECS` left; otherwise mint one with the enrolled
-    /// roster device key.
-    pub fn ensure_worker_token(
-        &self,
-        keystore: &crate::keystore::Keystore,
-    ) -> Result<String, CloudError> {
-        let creds = Self::mint_credentials(keystore);
-        *self.mint_creds.lock().expect("mint creds mutex") = Some(creds.clone());
-        if let Some(cached) = self.worker_tokens.fresh_for(&creds) {
-            return Ok(cached);
-        }
-        let _mint = self.lock_worker_token_mint()?;
-        self.worker_tokens
-            .fresh_for(&creds)
-            .map_or_else(|| self.mint_worker_token(&creds), Ok)
-    }
-
-    /// POST the possession proof (a device-signed DeviceAuth request
-    /// built from the captured seed, account id, and control head) to
-    /// the bearer-less mint route and cache the returned token. Pure
-    /// client-side: no JWT involved.
-    fn mint_worker_token(&self, creds: &MintCreds) -> Result<String, CloudError> {
-        self.mint_worker_token_with(creds, |attempt| retrying("worker token mint", attempt))
-    }
-
-    /// One mint, keeping a transport loss distinguishable from a refusal so
-    /// the caller decides whether to retry.
-    fn mint_worker_token_once(&self, creds: &MintCreds) -> Result<String, AttemptError> {
-        // A request can reuse a token refreshed while it waited for the lock.
-        let _mint = self.lock_worker_token_mint()?;
-        if let Some(token) = self.worker_tokens.fresh_for(creds) {
-            return Ok(token);
-        }
-        let mut transport = None;
-        let minted = self.mint_worker_token_with(creds, |attempt| {
-            attempt().map_err(|error| match error {
-                AttemptError::Transport(detail) => {
-                    transport = Some(detail.clone());
-                    CloudError::Unanswered(detail)
-                }
-                AttemptError::Answered(error) | AttemptError::UploadReply(error) => error,
-            })
-        });
-        match (minted, transport) {
-            (Err(_), Some(detail)) => Err(AttemptError::Transport(detail)),
-            (minted, _) => minted.map_err(AttemptError::Answered),
-        }
     }
 
     /// Refuse a pre-v2 Worker before the auth mint or any publication
@@ -2310,11 +2260,7 @@ fn exchange(request: reqwest::blocking::RequestBuilder) -> Result<HttpReply, Att
 /// Send one request and read its whole reply. A transport loss from here
 /// happened between this computer and the edge.
 fn send_and_read(request: reqwest::blocking::RequestBuilder) -> Result<HttpReply, AttemptError> {
-    let response = request.send().map_err(classify_send_error)?;
-    let status = response.status().as_u16();
-    let headers = response.headers().clone();
-    let body = response.bytes().map(|body| body.to_vec());
-    read_reply(status, headers, body)
+    send_and_read_with_fault(request, &mut None)
 }
 
 /// Judge a reply whose status arrived, by whether its body did too.

@@ -283,15 +283,18 @@ impl OwedKeyChange {
         now_ms.saturating_sub(self.since_ms) >= SHOWN_AFTER_MS
     }
 
-    pub(crate) fn sentence(&self) -> String {
+    pub(crate) fn report(&self) -> (String, Option<String>) {
         const WHAT: &str =
             "A computer was removed from the backup, but the backup keys haven't changed yet.";
         if !self.needs_person {
-            return format!("{WHAT} This finishes by itself.");
+            return (format!("{WHAT} This finishes by itself."), None);
         }
-        let computer =
-            device_name::known_in_words(&self.device, 40).unwrap_or_else(|| "that computer".into());
-        format!("{WHAT} Remove {computer} once more to finish it.")
+        let name = device_name::known_in_words(&self.device, 40);
+        let computer = name.as_deref().unwrap_or("that computer");
+        (
+            format!("{WHAT} Remove {computer} once more to finish it."),
+            name,
+        )
     }
 }
 

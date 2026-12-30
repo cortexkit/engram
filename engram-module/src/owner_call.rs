@@ -248,15 +248,48 @@ mod tests {
             .expect("the owner call must return on its own deadline, not hang")
     }
 
-    /// An owner that accepts the route and never answers is cut off at the
-    /// caller's deadline. The call also runs from a thread with no Tokio
-    /// runtime, which must not panic.
+    /// The short deadline covers the handshake too, even without a Tokio runtime.
+    #[test]
+    fn a_silent_route_open_is_cut_off_without_a_runtime() {
+        let (connection, requests) = test_owner_daemon(None);
+        let error = call_error_within(connection, Duration::from_millis(300));
+        assert_eq!(error, "owner did not answer within 300ms");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Drive the handshake separately so a busy runner cannot spend the whole
+    /// deadline opening the route instead of waiting for the silent owner.
     #[test]
     fn a_silent_owner_is_cut_off_at_the_call_deadline() {
         let (connection, requests) =
             test_owner_daemon(Some(json!({"route_channel": 3, "route_epoch": 1})));
-        let error = call_error_within(connection, Duration::from_millis(300));
-        assert!(error.contains("did not answer"), "{error}");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut call = Box::pin(call_owner_method(
+            &connection,
+            "subconscious-broca",
+            BindIdentity::new("engram-owner-call-test", "s-1"),
+            "import_unit",
+            json!({"id": "s-1"}),
+        ));
+        runtime.block_on(async {
+            tokio::select! {
+                result = &mut call => panic!("unexpected owner reply: {result:?}"),
+                () = tokio::time::sleep(Duration::from_secs(10)) => panic!("request not received"),
+                () = async {
+                    while requests.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+        });
+        let _entered = runtime.enter();
+        let deadline = Duration::from_millis(300);
+        let guarded = async { tokio::time::timeout(Duration::from_secs(20), call).await };
+        assert_eq!(block_on_bounded(deadline, guarded).unwrap_err(), deadline);
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 

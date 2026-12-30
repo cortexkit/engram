@@ -56,9 +56,6 @@ const ASKS_NOTHING: &[&str] = &[
     archive::import::COMMIT_OP,
     // The person enters the password of the archive in the app for it.
     archive::tickets::TICKET_OP,
-    // Deletes an archived agent, maybe its only copy. Only the trusted desktop
-    // app gets this far, and there the person has to press and hold the button.
-    archive::ops::DELETE_OP,
     // The person has just started what these stop.
     backup_app::jobs::RESTORE_CANCEL,
     backup_app::jobs::EXPORT_CANCEL,
@@ -844,6 +841,13 @@ pub(crate) fn purge_effect(state: &EngramState) -> Result<String, Refusal> {
 fn describe(state: &EngramState, method: &str, params: &Value) -> Result<Option<String>, Refusal> {
     let lifecycle = enrollment_guard(state, method)?;
     let effect = match method {
+        archive::ops::DELETE_OP => {
+            let id = archive::ops::archive_id(params)?;
+            format!(
+                "permanently delete Fonso archive {}; this may be the only copy",
+                hex16(&id)
+            )
+        }
         RETENTION_SET_OP => {
             let (generations, days) = retention_policy_params(params)?;
             format!(
@@ -1134,6 +1138,10 @@ pub(crate) fn project_files_summary(
 }
 
 fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Refusal> {
+    if method == archive::ops::DELETE_OP {
+        // Local archives can exist without backup enrollment or readable keys.
+        return archive::require_cleanup(state, method);
+    }
     let _lifecycle = enrollment_guard(state, method)?;
     let needs_enrollment = !matches!(
         method,
@@ -1702,7 +1710,11 @@ mod tests {
         let asked: Vec<_> = valid_requests()
             .iter()
             .map(|(method, _)| *method)
-            .chain([ENROLL_COMPLETE_OP, RELEASE_ENTRY_FLOORS_OP])
+            .chain([
+                ENROLL_COMPLETE_OP,
+                RELEASE_ENTRY_FLOORS_OP,
+                archive::ops::DELETE_OP,
+            ])
             .collect();
         let manifest = crate::test_support::manifest_operations();
         for method in &manifest {

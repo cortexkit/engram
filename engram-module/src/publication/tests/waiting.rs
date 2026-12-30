@@ -308,6 +308,21 @@ fn a_pause_stops_a_projects_backup_and_the_full_one_before_it() {
 
     let refusal = paused_during_an_upload("first");
     assert_eq!(refusal.code, WAITING_BACKUP_CODE);
+    assert_eq!(
+        refusal.waiting_upload_stop,
+        Some(state::UploadStopReason::Paused)
+    );
+    let stored = serde_json::to_value(&refusal).unwrap();
+    assert_eq!(
+        stored,
+        json!({"code":refusal.code, "detail":refusal.detail})
+    );
+    assert_eq!(
+        serde_json::from_value::<Refusal>(stored)
+            .unwrap()
+            .waiting_upload_stop,
+        None
+    );
     assert_eq!(refusal.detail["retryable"], true);
     assert_eq!(
         refusal.detail["message"],

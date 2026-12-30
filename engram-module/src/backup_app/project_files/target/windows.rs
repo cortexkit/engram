@@ -20,6 +20,10 @@ pub(in super::super) struct Directory {
 }
 
 impl Root {
+    pub(in super::super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(in super::super) fn open(path: &Path) -> io::Result<Self> {
         let file = open_locked_directory_no_follow(path)?;
         Ok(Self {

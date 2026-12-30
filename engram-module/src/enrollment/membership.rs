@@ -117,7 +117,8 @@ impl Membership {
         self.out(device) == Some(Out::AccountGone)
     }
 
-    /// An actual sign-in, not just the absence of a refusal or a keyless account check.
+    /// Only a successful sign-in counts. Checking that the account exists
+    /// without proving possession of the device key cannot confirm membership.
     pub(crate) fn is_active(&self, device: Id) -> bool {
         self.0.observed.borrow().active == Some(device)
     }

@@ -332,20 +332,24 @@ fn start_locked(
         let _ = calls::overview_setup(state);
     }
     let current = state.backup_setup.snapshot();
-    if binding.pending(&scope)?.is_some()
-        && state.backup_setup.joining()
-        && current.request_key.as_deref() == Some(&key)
-    {
+    let pending = binding.pending(&scope)?.is_some();
+    if pending && state.backup_setup.joining() && current.request_key.as_deref() == Some(&key) {
         return Ok(calls::reply(current));
     }
+    let stage = if pending {
+        crate::management::started::Stage::Uncertain
+    } else {
+        crate::management::started::Stage::Before
+    };
     if state.backup_setup.busy() {
         return Err(calls::with_setup(
             "already_running",
             "Backup setup is already running",
             current,
-        ));
+        )
+        .at(stage));
     }
-    let mode = calls::enrollment(state)?;
+    let mode = calls::enrollment(state).map_err(|refusal| refusal.at(stage))?;
     let way_back = calls::way_back(state);
     match mode {
         calls::Mode::Cloud if way_back.is_none() => return Ok(calls::reply(Setup::new(State::On))),
@@ -354,7 +358,8 @@ fn start_locked(
             return Err(Refusal::new(
                 "local_only_enrollment",
                 "This computer already holds backup keys",
-            ))
+            )
+            .at(stage))
         }
         calls::Mode::Off => (),
     }
@@ -368,7 +373,8 @@ fn start_locked(
             code,
             "Backup join is not available from this setup state",
             current,
-        ));
+        )
+        .at(stage));
     }
     let listed = current.computers.as_deref().unwrap_or(&[]);
     let pick = match &named {
@@ -384,20 +390,27 @@ fn start_locked(
                 "None of your paired computers is ready to share its backup",
                 current.clone(),
             )
+            .at(stage)
         })?;
     if way_back.is_some() {
-        forget_unused_entry(state, &scope)?;
+        forget_unused_entry(state, &scope).map_err(Refusal::uncertain)?;
     }
+    // Returning this computer to its backup account can discard a pending
+    // enrollment before the join starts.
+    let stage = if way_back.is_some() {
+        crate::management::started::Stage::Uncertain
+    } else {
+        stage
+    };
     let _guard = crate::keystore::ceremony::try_lock().ok_or_else(|| {
-        Refusal::new("busy", "Recovery or enrollment is running on this computer")
+        Refusal::new("busy", "Recovery or enrollment is running on this computer").at(stage)
     })?;
-    if calls::enrollment(state)? != mode {
-        return Err(Refusal::new(
-            "busy",
-            "Enrollment changed while backup join was starting",
-        ));
+    if calls::enrollment(state).map_err(|refusal| refusal.at(stage))? != mode {
+        return Err(
+            Refusal::new("busy", "Enrollment changed while backup join was starting").at(stage),
+        );
     }
-    require_nothing_pending(state, &scope, None)?;
+    require_nothing_pending(state, &scope, None).map_err(|refusal| refusal.at(stage))?;
     let attempt = Attempt {
         key,
         named,
@@ -417,9 +430,10 @@ fn start_locked(
     };
     binding.record_pending(
         &scope,
-        serde_json::to_vec(&attempt).map_err(crate::backup_app::request_keys::storage)?,
+        serde_json::to_vec(&attempt)
+            .map_err(|error| crate::backup_app::request_keys::storage(error).at(stage))?,
     )?;
-    begin(state, &attempt, false)?;
+    begin(state, &attempt, false).map_err(Refusal::uncertain)?;
     Ok(calls::reply(state.backup_setup.snapshot()))
 }
 

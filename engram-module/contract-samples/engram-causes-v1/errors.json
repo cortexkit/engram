@@ -1,0 +1,103 @@
+{
+  "archive-read-missing": {
+    "frame": "error",
+    "method": "archive.read",
+    "params": {
+      "archiveId": "00000000000000000000000000000000",
+      "length": 0,
+      "offset": 0
+    },
+    "reply": {
+      "code": "archive_not_found",
+      "detail": {
+        "causes": [
+          {
+            "code": "archive_not_found",
+            "group": "not_found"
+          }
+        ]
+      },
+      "message": "archive not found"
+    }
+  },
+  "export-status-unknown": {
+    "frame": "error",
+    "method": "export.status",
+    "params": {
+      "jobId": "00000000000000000000000000000000"
+    },
+    "reply": {
+      "code": "unknown_job",
+      "detail": {
+        "causes": [
+          {
+            "code": "unknown_job",
+            "group": "not_found"
+          }
+        ],
+        "message": "No unexpired job matches this id."
+      },
+      "message": "No unexpired job matches this id."
+    }
+  },
+  "job-watch-unknown": {
+    "frame": "error",
+    "method": "job.watch",
+    "params": {
+      "jobId": "00000000000000000000000000000000"
+    },
+    "reply": {
+      "code": "unknown_job",
+      "detail": {
+        "causes": [
+          {
+            "code": "unknown_job",
+            "group": "not_found"
+          }
+        ],
+        "message": "No unexpired job matches this id."
+      },
+      "message": "No unexpired job matches this id."
+    }
+  },
+  "restore-run-unmatched": {
+    "frame": "error",
+    "method": "restore.run",
+    "params": {
+      "paths": []
+    },
+    "reply": {
+      "code": "restore_paths_unmatched",
+      "detail": {
+        "causes": [
+          {
+            "code": "restore_paths_unmatched",
+            "group": "not_found",
+            "started": "no"
+          }
+        ]
+      },
+      "message": "requested paths matched no manifest entries: []"
+    }
+  },
+  "restore-status-unknown": {
+    "frame": "error",
+    "method": "restore.status",
+    "params": {
+      "jobId": "00000000000000000000000000000000"
+    },
+    "reply": {
+      "code": "unknown_job",
+      "detail": {
+        "causes": [
+          {
+            "code": "unknown_job",
+            "group": "not_found"
+          }
+        ],
+        "message": "No unexpired job matches this id."
+      },
+      "message": "No unexpired job matches this id."
+    }
+  }
+}

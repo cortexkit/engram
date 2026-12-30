@@ -3,11 +3,12 @@
 #
 #   scripts/release/rehearse.sh [--programs <dir>] <output-dir> <target>...
 #
-# Targets: darwin-arm64 linux-x64 linux-arm64 windows-x64 windows-arm64. Run it
+# Targets: darwin-arm64 darwin-x64 linux-x64 linux-arm64 windows-x64 windows-arm64. Run it
 # from a clean commit on macOS, on Linux x64 or arm64, or in Git Bash on
 # Windows, for targets of that system. It runs the same scripts, in the same
 # order, as .github/workflows/release.yml. macOS archives get an ad hoc
 # signature, because the Developer ID certificate exists only on GitHub.
+# The list of causes Engram can report and its checksum go beside the verified archives.
 #
 # --programs packages <dir>/<target>/ck-engram[.exe] instead of building it. Use
 # it when release-build.sh ran on a computer without network access, where the
@@ -26,6 +27,11 @@ programs=''
 while [[ "${1:-}" == --* ]]; do
     case "$1" in
         --programs) programs=${2:?--programs needs a folder}; shift ;;
+        --help)
+            printf '%s\n' "usage: $0 [--programs <dir>] <output-dir> <target>..." \
+                'Verify release archives without publishing; --programs packages existing binaries.' \
+                'The output includes causes-engram.json and its .sha256 beside the archives.'
+            exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 1 ;;
     esac
     shift
@@ -40,6 +46,7 @@ system=$(uname -s)
 case "$system" in
     MINGW*|MSYS*|CYGWIN*) python=python system=Windows ;;
 esac
+"$python" scripts/release/assets.py causes-pair "$output" --check-only
 tools=$PWD/target/release-tools
 version=$(bash scripts/release/crate-version.sh)
 if [[ -n "${RELEASE_REVISION:-}" ]]; then
@@ -52,6 +59,7 @@ for target in "$@"; do
     printf '\n== %s ==\n' "$target"
     case "$target" in
         darwin-arm64) rust_target=aarch64-apple-darwin ;;
+        darwin-x64) rust_target=x86_64-apple-darwin ;;
         linux-x64) rust_target=x86_64-unknown-linux-gnu ;;
         linux-arm64) rust_target=aarch64-unknown-linux-gnu ;;
         windows-x64) rust_target=x86_64-pc-windows-msvc ;;
@@ -101,7 +109,7 @@ for target in "$@"; do
             # Keep the loose .app out of the rehearsal's release asset inventory.
             scratch=$(mktemp -d "$output/.macos-app.XXXXXXXX")
             trap 'rm -rf "$scratch"' EXIT
-            pin=43dd56f680310f2eef22b11b272d2497ef17caf0
+            pin=7496e7d39c2d47b0b9532eefeb94333fb994ec15
             step=.github/actions/macos-module-app
             git -C "$scratch" init --quiet
             GIT_ALLOW_PROTOCOL=file:https git -C "$scratch" fetch --quiet --depth 1 \
@@ -125,5 +133,6 @@ for target in "$@"; do
     )
 done
 
+"$python" scripts/release/assets.py causes-pair "$output"
 printf '\nREHEARSAL of %s at %s: not published.\n' "$version" "$revision"
 cat "$output"/*.sha256

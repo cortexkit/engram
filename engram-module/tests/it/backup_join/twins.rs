@@ -64,15 +64,33 @@ impl Twin {
     }
 
     async fn stop(&self) {
-        self.daemon.stop().await;
         let mut consumer = support::connect_consumer(&self.daemon.connection).await;
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        self.daemon.stop().await;
+        // The catalog keeps installed modules even after shutdown. The supervisor
+        // reports disabled and not live once it has reaped the child.
         for corr in 1.. {
-            let modules = support::catalog_list(&mut consumer, corr).await;
-            if !modules.iter().any(|module| module["module_id"] == "engram") {
+            let reply =
+                support::control_rpc(&mut consumer, corr, json!({"op":"supervisor.list"})).await;
+            assert_eq!(
+                reply.header.ty,
+                FrameType::Response,
+                "supervisor.list: {}",
+                String::from_utf8_lossy(&reply.body)
+            );
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            let status = body["modules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|module| module["module_id"] == "engram")
+                .unwrap_or_else(|| panic!("engram not in supervisor.list: {body}"));
+            assert!(Instant::now() < deadline, "Engram did not stop: {status}");
+            if status["state"].as_str() == Some("disabled")
+                && status["live"].as_bool() == Some(false)
+            {
                 break;
             }
-            assert!(Instant::now() < deadline, "Engram did not stop");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -378,12 +396,12 @@ async fn two_computers(url: &str, jwt: &str) {
         "device":shared, "generation":first["generation"], "targetRoot":target, "confirm":true,
     });
     copy.call("restore.run", restore).await;
-    let files: Vec<_> = std::fs::read_dir(&target)
+    let mut files: Vec<_> = std::fs::read_dir(&target)
         .unwrap()
-        .map(|entry| entry.unwrap().path())
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
         .collect();
-    assert_eq!(files.len(), 1, "{files:?}");
-    assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "first");
+    files.sort();
+    assert_eq!(files, ["first", "notes.txt\n"]);
 
     // With its old identity, the copy let go of the conversations. So the
     // original doesn't have to wait minutes until it can write again, and the

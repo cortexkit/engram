@@ -18,6 +18,7 @@ Options:
   --subc <connection-file>  Path to the daemon-supplied connection file (also spelled --subc=<connection-file>)
   --version                 Print the binary version and exit
   --manifest                Print the module manifest as JSON and exit
+  --causes                  Print the published cause list as JSON and exit
   --help, -h                Print this help and exit";
 
 /// Print the usage text to stdout. The caller exits 0 immediately after, so
@@ -102,12 +103,33 @@ pub(crate) fn wants_manifest(args: &[OsString]) -> bool {
     args.iter().any(|arg| arg == "--manifest")
 }
 
+pub(crate) fn wants_causes(args: &[OsString]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--subc" {
+            args.next();
+        } else if arg == "--causes" {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn write_causes() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(engram_module::causes::registry_bytes()?)?;
+    stdout.flush()?;
+    Ok(())
+}
+
 /// The first unknown option, if any.
 ///
 /// Accepted today are `--subc <file>`, `--subc=<file>`, `--version`,
-/// `--manifest`, `--help` and `-h`. The value following a bare `--subc` belongs to that
-/// flag even when it starts with a dash, so it is skipped here the same way
-/// the connection-file parser consumes it.
+/// `--manifest`, `--causes`, `--help` and `-h`. The value following a bare
+/// `--subc` belongs to that flag even when it starts with a dash, so it is
+/// skipped here the same way the connection-file parser consumes it.
 pub(crate) fn unknown_option(args: &[OsString]) -> Option<String> {
     let mut index = 0;
     while index < args.len() {
@@ -117,7 +139,12 @@ pub(crate) fn unknown_option(args: &[OsString]) -> Option<String> {
             index += 2;
             continue;
         }
-        if arg == "--version" || arg == "--manifest" || arg == "--help" || arg == "-h" {
+        if arg == "--version"
+            || arg == "--manifest"
+            || arg == "--causes"
+            || arg == "--help"
+            || arg == "-h"
+        {
             index += 1;
             continue;
         }
@@ -188,5 +215,14 @@ mod tests {
         let args = vec![OsString::from("--manifest")];
         assert!(wants_manifest(&args));
         assert_eq!(unknown_option(&args), None);
+    }
+
+    #[test]
+    fn causes_is_an_option_but_can_be_the_connection_file() {
+        let args = [OsString::from("--causes")];
+        assert!(wants_causes(&args));
+        assert_eq!(unknown_option(&args), None);
+        let args = [OsString::from("--subc"), OsString::from("--causes")];
+        assert!(!wants_causes(&args));
     }
 }

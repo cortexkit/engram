@@ -50,7 +50,7 @@ fn read_error(error: io::Error) -> Refusal {
     }
 }
 
-fn archive_id(params: &Value) -> Result<Id> {
+pub(crate) fn archive_id(params: &Value) -> Result<Id> {
     params["archiveId"]
         .as_str()
         .and_then(wire_hex::decode)

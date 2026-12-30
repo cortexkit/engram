@@ -123,3 +123,59 @@ fn installed_damaged(
         .flatten()
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn recovered_damage_causes_only_describe_committed_journal_entries() {
+        let database = |entry| {
+            json!({
+                "entryId": entry, "path": "state.db", "detail": "not sound", "sentence": "Damaged."
+            })
+        };
+        let journal = serde_json::to_vec(&json!({
+            "targetRoot":"/example", "keepBackup":false,
+            "damaged":{
+                "first/database":[database("first/database")],
+                "second/database":[database("second/database")],
+                "third/database":[database("third/database")]
+            }
+        }))
+        .unwrap();
+        let row = |entry: &str, state: &str| engram_store::RestoreRow {
+            restore_id: [1; 16],
+            entry_id: entry.into(),
+            state: state.into(),
+            detail_blob: None,
+        };
+        let prepared = row("first/database", "prepared");
+        assert!(installed_damaged(std::slice::from_ref(&prepared), Some(&journal)).is_empty());
+
+        let mut status = Status::planning(1);
+        status.fail(Refusal::new(
+            "restore_failed",
+            "Not all entries were restored.",
+        ));
+        status.damaged = installed_damaged(
+            &[
+                prepared,
+                row("second/database", "committed"),
+                row("third/database", "rolled_back"),
+            ],
+            Some(&journal),
+        );
+        let reply = super::super::with_status_causes(&status.json()).unwrap();
+        assert_eq!(reply["damaged"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["damaged"][0]["entryId"], "second/database");
+        assert_eq!(
+            reply["damaged"][0]["causes"],
+            json!([{
+                "code":"restore_database_damaged_as_is","group":"other",
+                "values":{"module":{"id":"second"}}
+            }])
+        );
+    }
+}

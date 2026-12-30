@@ -765,6 +765,7 @@ async fn listed_plain_project_folder_round_trips_to_original_and_target_root() {
     std::fs::write(root.join("nested/note"), b"whole folder backup").unwrap();
     // The nightly backup takes a folder outside Git only through its list.
     std::fs::write(root.join(".engram"), "nested/\n").unwrap();
+    std::fs::write(root.join("unlisted"), b"not selected").unwrap();
     let _entorhinal = start_stub_module(
         &daemon.connection_file_path,
         stub_manifest_for("entorhinal", &["enumerate"]),
@@ -781,7 +782,7 @@ async fn listed_plain_project_folder_round_trips_to_original_and_target_root() {
         json!({"captureOnly": true}),
     )
     .await;
-    assert_eq!(capture["entries"], 1, "{capture}");
+    assert_eq!(capture["entries"], 2, "{capture}");
 
     std::fs::remove_dir_all(&root).unwrap();
     project_test_rpc(
@@ -796,6 +797,8 @@ async fn listed_plain_project_folder_round_trips_to_original_and_target_root() {
         std::fs::read(root.join("nested/note")).unwrap(),
         b"whole folder backup"
     );
+    assert_eq!(std::fs::read(root.join(".engram")).unwrap(), b"nested/\n");
+    assert!(!root.join("unlisted").try_exists().unwrap());
     let target = daemon.temp_dir.join("alternate");
     project_test_rpc(
         &mut consumer,
@@ -815,6 +818,13 @@ async fn listed_plain_project_folder_round_trips_to_original_and_target_root() {
         std::fs::read(target.join(key).join("note")).unwrap(),
         b"whole folder backup"
     );
+    let list = format!(
+        "repo/{}/file/{}",
+        path_hex(&root),
+        path_hex(std::path::Path::new(".engram"))
+    );
+    let key = engram_core::restore::restore_entry_key(&list).unwrap();
+    assert_eq!(std::fs::read(target.join(key)).unwrap(), b"nested/\n");
     module.stop().await.expect("stop the module");
 }
 

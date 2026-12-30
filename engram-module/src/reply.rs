@@ -14,6 +14,34 @@ pub(crate) fn body(ty: FrameType, value: &Value) -> Result<(FrameType, Vec<u8>),
     body_with_refusal(ty, value).map(|encoded| (encoded.ty, encoded.bytes))
 }
 
+/// Enrichment is optional; exceeding the budget must not change the original
+/// frame or the existing oversize behavior.
+pub(crate) fn body_with_causes(
+    ty: FrameType,
+    original: &Value,
+    enriched: Option<&Value>,
+) -> Result<(FrameType, Vec<u8>), ModuleError> {
+    bound_body(ty, body_bytes_with_causes(original, enriched)?)
+}
+
+/// Keep the original bytes if the optional enrichment would not fit. The
+/// frame path still handles an already-oversize original as it always did.
+pub(crate) fn body_bytes_with_causes(
+    original: &impl serde::Serialize,
+    enriched: Option<&impl serde::Serialize>,
+) -> Result<Vec<u8>, ModuleError> {
+    let original = serde_json::to_vec(original).map_err(ModuleError::Json)?;
+    if original.len() <= MAX_BODY_BYTES {
+        if let Some(enriched) = enriched {
+            let enriched = serde_json::to_vec(enriched).map_err(ModuleError::Json)?;
+            if enriched.len() <= MAX_BODY_BYTES {
+                return Ok(enriched);
+            }
+        }
+    }
+    Ok(original)
+}
+
 pub(crate) struct EncodedReply {
     pub ty: FrameType,
     pub bytes: Vec<u8>,
@@ -105,6 +133,23 @@ mod tests {
         let serialized_size = serde_json::to_vec(&value).unwrap().len();
         let (ty, bytes) = body(FrameType::Response, &value).unwrap();
         refusal(ty, &bytes, serialized_size);
+    }
+
+    #[test]
+    fn optional_enrichment_preserves_the_original_at_the_boundary() {
+        let value = json!({"detail":""});
+        let enriched = json!({"detail":"", "causes":[{"code":"publish_stale", "group":"other"}]});
+        let overhead = serde_json::to_vec(&enriched).unwrap().len();
+        for extra in [0, 1, overhead] {
+            let detail = "x".repeat(MAX_BODY_BYTES - overhead + extra);
+            let mut original = value.clone();
+            original["detail"] = json!(detail);
+            let mut candidate = enriched.clone();
+            candidate["detail"] = original["detail"].clone();
+            let bytes = body_bytes_with_causes(&original, Some(&candidate)).unwrap();
+            let expected = if extra == 0 { &candidate } else { &original };
+            assert_eq!(bytes, serde_json::to_vec(expected).unwrap());
+        }
     }
 
     #[tokio::test]

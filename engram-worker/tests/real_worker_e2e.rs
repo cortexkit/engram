@@ -3797,11 +3797,22 @@ fn quiet_zero_storage_advances_the_ledger_and_old_empty_batches_back_off(
             "quiet watermark",
         )?;
         assert_equal(
-            batch["meteredSince"].is_string(),
+            batch.get("meteredSince").is_none() && batch.get("meteredSinceByResource").is_none(),
             true,
-            "quiet meteredSince",
+            "only the watermark is sent on a quiet hour after starts settle",
         )?;
     }
+    let idle = quiet_drain(&account, first + 2 * HOUR_MS + 1)?;
+    assert_equal(
+        received_batches(&account)?.len(),
+        batches.len(),
+        "no empty batch when nothing is due",
+    )?;
+    assert_equal(
+        idle["next"].as_u64(),
+        Some(hour_of(first) + 3 * HOUR_MS + 5 * 60_000),
+        "idle drain waits for the next hour",
+    )?;
     let usage = usage_state(&account)?;
     assert_equal(
         usage["ledger_watermark"]["stored"].as_str(),
@@ -3875,10 +3886,10 @@ fn drain_an_hour(
     Ok((report, usage_state(account)?))
 }
 
-/// The account's first request records `metered_since`; every batch carries
-/// it as `meteredSince` at second precision, and the facts of its hour say
-/// they are partial. The ledger's acknowledgements of `meteredSince`
-/// (`recorded`, `unchanged`, `refused`, absent) and of the watermark
+/// The account's first request records `metered_since`; the Worker sends it
+/// at second precision until the ledger settles it, and the facts of its
+/// hour say they are partial. The ledger's acknowledgements of the start
+/// and of the watermark
 /// (`applied`, `behind`, ahead of engram, absent) are decoded and shown on
 /// `/state`; a refusal and a ledger ahead of engram are incidents there,
 /// and the facts settle regardless.
@@ -3955,12 +3966,21 @@ fn usage_batches_carry_metered_since_and_surface_the_ledger_acknowledgements(
         "no watermark sent yet",
     )?;
 
-    // Second batch: the same value again, and the first claimed hour.
+    // Second batch: the first claimed hour, without the acknowledged start.
     let (_, usage) = drain_an_hour(&account, first + HOUR_MS)?;
     assert_equal(
+        received_batches(&account)?
+            .last()
+            .unwrap()
+            .get("meteredSince")
+            .is_none(),
+        true,
+        "the second batch omits the acknowledged service start",
+    )?;
+    assert_equal(
         usage["ledger_metered_since"]["outcome"].as_str(),
-        Some("unchanged"),
-        "unchanged",
+        Some("recorded"),
+        "the original acknowledgement remains visible",
     )?;
     assert_equal(
         usage["ledger_watermark"]["outcome"].as_str(),
@@ -3972,6 +3992,45 @@ fn usage_batches_carry_metered_since_and_surface_the_ledger_acknowledgements(
         Some(false),
         "applied is no incident",
     )?;
+
+    // A separate store still needs to send its start after a transport error
+    // and after an older ledger returns no acknowledgement.
+    let account = Account::create(&harness, 0xb9, 1_000_000)?;
+    let since_iso = usage_state(&account)?["metered_since_iso"]
+        .as_str()
+        .ok_or("no start")?
+        .to_owned();
+    let first = hour_of(now_ms()) + HOUR_MS + 60_000;
+    stub(&account, "rules", serde_json::json!({"batchStatus": 503}))?;
+    let report = drain_usage(&account, first)?;
+    assert_equal(
+        report.get("error").is_some(),
+        true,
+        "transport failure is visible",
+    )?;
+    assert_equal(
+        usage_state(&account)?["ledger_metered_since"]["outcome"].is_null(),
+        true,
+        "transport failure acknowledges nothing",
+    )?;
+    stub(
+        &account,
+        "rules",
+        serde_json::json!({"meteredSince": "absent"}),
+    )?;
+    let (_, usage) = drain_an_hour(&account, first + HOUR_MS)?;
+    assert_equal(
+        usage["ledger_metered_since"]["outcome"].as_str(),
+        Some("absent"),
+        "an absent ack is visible before a meaningful reply",
+    )?;
+    for batch in received_batches(&account)? {
+        assert_equal(
+            batch["meteredSince"].as_str(),
+            Some(since_iso.as_str()),
+            "the pending start was retried",
+        )?;
+    }
 
     // The ledger refuses meteredSince and holds a watermark ahead of engram's.
     stub(
@@ -4013,7 +4072,7 @@ fn usage_batches_carry_metered_since_and_surface_the_ledger_acknowledgements(
         "engram keeps its own value",
     )?;
 
-    // A ledger that predates the field, and a watermark it already passed.
+    // Later batches carry watermarks but never repeat the refused start.
     stub(
         &account,
         "rules",
@@ -4022,8 +4081,8 @@ fn usage_batches_carry_metered_since_and_surface_the_ledger_acknowledgements(
     let (_, usage) = drain_an_hour(&account, first + 3 * HOUR_MS)?;
     assert_equal(
         usage["ledger_metered_since"]["outcome"].as_str(),
-        Some("absent"),
-        "absent",
+        Some("refused"),
+        "the refused start remains visible when omitted",
     )?;
     assert_equal(
         usage["ledger_watermark"]["outcome"].as_str(),
@@ -4037,11 +4096,9 @@ fn usage_batches_carry_metered_since_and_surface_the_ledger_acknowledgements(
     )?;
     let batches = received_batches(&account)?;
     assert_equal(
-        batches
-            .last()
-            .and_then(|batch| batch["meteredSince"].as_str()),
-        Some(since_iso.as_str()),
-        "meteredSince is sent until and after it is acknowledged",
+        batches.last().and_then(|batch| batch.get("meteredSince")),
+        None,
+        "meteredSince is omitted after a conclusive refusal",
     )?;
 
     stub(
@@ -6711,6 +6768,57 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
                 "relabel is logged once per resource",
             )?;
         }
+
+        // A conclusive resource refusal must not keep the start in hourly
+        // payloads, even while the other starts and the watermark progress.
+        let refused = Account::create(&harness, 0x7d, 1_000_000)?;
+        usage_state(&refused)?;
+        let local =
+            usage_state(&refused)?["product"]["uploaded_bytes"]["metered_since_iso"].clone();
+        let first = hour_of(now_ms()) + HOUR_MS + 60_000;
+        stub(
+            &refused,
+            "rules",
+            serde_json::json!({"meteredSinceByResource":{"uploaded_bytes":"refused","restored_bytes":"absent"}}),
+        )?;
+        quiet_drain(&refused, first)?;
+        let refused_ack =
+            usage_state(&refused)?["product"]["uploaded_bytes"]["ledger_metered_since"].clone();
+        assert_equal(
+            refused_ack["incident"].as_bool(),
+            Some(true),
+            "the refusal is an incident",
+        )?;
+        assert_equal(
+            refused_ack["stored"].as_str(),
+            Some("2020-01-01T00:00:00Z"),
+            "stored resource start",
+        )?;
+        quiet_drain(&refused, first + HOUR_MS)?;
+        let batches = received_batches(&refused)?;
+        let starts = &batches.last().unwrap()["meteredSinceByResource"];
+        assert_equal(
+            starts.get("uploaded_bytes").is_none(),
+            true,
+            "the refused resource start is omitted",
+        )?;
+        assert_equal(
+            starts["restored_bytes"].is_string(),
+            true,
+            "only the unacknowledged resource start is retried",
+        )?;
+        let state = usage_state(&refused)?;
+        assert_equal(
+            state["product"]["uploaded_bytes"]["metered_since_iso"].clone(),
+            local,
+            "the local resource origin is unchanged",
+        )?;
+        assert_equal(
+            state["product"]["uploaded_bytes"]["ledger_metered_since"].clone(),
+            refused_ack,
+            "the omitted acknowledgement remains visible",
+        )?;
+        assert_equal(harness.logs().matches("USAGE INCIDENT: the ledger answered refused for meteredSinceByResource uploaded_bytes").count(), 1, "the resource refusal is logged once")?;
 
         // The second generation reuses the chunk, adding one manifest.
         let mut uploads = Account::create(&harness, 0x05, 1_000_000)?;

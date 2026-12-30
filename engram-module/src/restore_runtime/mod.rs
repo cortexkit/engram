@@ -409,12 +409,29 @@ impl EngramState {
     /// and another device's generation comes from the cloud `/generations`
     /// listing for that device and rank. A generation the named device does
     /// not have is refused; it is never replaced by another device's.
+    #[cfg(test)]
     pub(crate) fn restore_run(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.restore_run_staged(params)
+            .map_err(|error| error.legacy)
+    }
+
+    pub(crate) fn restore_run_staged(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, crate::management::started::OperationRefusal> {
         let _guard = RunGuard::acquire_over_upload(self, RunKind::Restore)?;
-        self.explain_read(self.restore_run_inner(params, None))
+        let mut refused_damage = Vec::new();
+        self.explain_read(self.restore_run_observed(params, None, &mut refused_damage))
+            .map_err(|legacy| {
+                // Refusing before publication leaves the target untouched, but
+                // reading the cloud chain may already have applied deletions locally.
+                let mut refusal = crate::management::started::OperationRefusal::uncertain(legacy);
+                refusal.restore_damage = refused_damage;
+                refusal
+            })
     }
 
     pub(crate) fn preflight_restore_job(
@@ -470,6 +487,17 @@ impl EngramState {
         params: &serde_json::Value,
         job: Option<&Arc<crate::backup_app::jobs::Job>>,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.restore_run_observed(params, job, &mut Vec::new())
+    }
+
+    fn restore_run_observed(
+        &self,
+        params: &serde_json::Value,
+        job: Option<&Arc<crate::backup_app::jobs::Job>>,
+        refused_damage: &mut Vec<damaged::DamagedDatabase>,
+    ) -> Result<serde_json::Value, (String, String)> {
+        #[cfg(not(any(unix, windows)))]
+        let _ = refused_damage;
         self.check_global_restore_recovery()?;
         // Read both the pending witness and the enrollment under the ceremony
         // lock, so recovery cannot install its bootstrap key between the reads.
@@ -829,6 +857,7 @@ impl EngramState {
                 warnings: origin_warnings,
                 dry_run,
                 allow_damaged,
+                refused_damage,
             })?;
             if !dry_run {
                 restored_data.remember(store)?;

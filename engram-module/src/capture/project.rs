@@ -72,7 +72,9 @@ fn run(state: &EngramState, params: &Value, account: [u8; 16]) -> Answer {
     let id = params["projectId"]
         .as_str()
         .filter(|id| !id.trim().is_empty())
-        .ok_or_else(|| Refusal::new("invalid_request", "projectId must be a nonempty string"))?;
+        .ok_or_else(|| {
+            Refusal::new("invalid_request", "projectId must be a nonempty string").before()
+        })?;
     // The request selects a project, not the capture mode, source, or cloud
     // destination. The pipeline reads the computer's own settings.
     let capture_params = json!({});
@@ -80,7 +82,7 @@ fn run(state: &EngramState, params: &Value, account: [u8; 16]) -> Answer {
     state
         .backup_run_selected(
             &capture_params,
-            RunContext::new(CaptureCaller::Management),
+            &mut RunContext::new(CaptureCaller::Management),
             environment,
             Some(ProjectCapture { id, account }),
         )
@@ -91,16 +93,24 @@ fn run(state: &EngramState, params: &Value, account: [u8; 16]) -> Answer {
                 .remove("published");
             reply
         })
-        .map_err(refusal)
+        .map_err(|error| {
+            let mut answer = refusal(error.legacy).at(error.stage);
+            if answer.code == WAITING_BACKUP_CODE {
+                answer.waiting_upload_stop =
+                    crate::management::app_causes::BackupObservation::upload_stop(
+                        error.backup_observation,
+                    );
+            }
+            answer
+        })
 }
 
 fn refusal(failure: (String, String)) -> Refusal {
     let (code, message) = crate::https::name_local_fault(failure);
     match code.as_str() {
-        "busy" | WAITING_BACKUP_CODE => Refusal {
-            code,
-            detail: json!({"message": message, "retryable": true}),
-        },
+        "busy" | WAITING_BACKUP_CODE => {
+            Refusal::with_detail(code, json!({"message": message, "retryable": true}))
+        }
         // Their messages are sentences for the person.
         engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE
         | engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => Refusal::new("unavailable", message),

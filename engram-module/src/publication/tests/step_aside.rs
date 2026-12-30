@@ -44,7 +44,26 @@ fn a_restore_during_an_upload_works_and_the_upload_goes_on_where_it_stopped() {
     params["workerUrl"] = json!(proxy.url());
     let upload = {
         let (state, params) = (Arc::clone(&state), params.clone());
-        std::thread::spawn(move || state.backup_run_management(&params))
+        bind_operator(&state, 9, 3);
+        std::thread::spawn(move || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let request = Frame::build(
+                    FrameType::Request,
+                    control_flags(),
+                    9,
+                    3,
+                    43,
+                    serde_json::to_vec(&json!({"method": BACKUP_RUN_OP, "params": params}))
+                        .unwrap(),
+                )
+                .unwrap();
+                let (tx, mut rx) = mpsc::channel(1);
+                handle_frame(request, &tx, &state).await.unwrap();
+                let reply = rx.recv().await.unwrap();
+                assert_eq!(reply.header.ty, FrameType::Response);
+                serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap()["result"].clone()
+            })
+        })
     };
     let mut requests = Vec::new();
     while object_uploads(&requests).len() < 3 {
@@ -65,9 +84,13 @@ fn a_restore_during_an_upload_works_and_the_upload_goes_on_where_it_stopped() {
         earlier
     );
 
-    let reply = upload.join().unwrap().unwrap();
+    let reply = upload.join().unwrap();
     assert_eq!(reply["published"], false);
     assert_eq!(reply["uploadSteppedAside"], true);
+    assert_eq!(
+        reply["causes"],
+        json!([{"code":"upload_yielded","group":"wait"}])
+    );
     requests.extend(proxy.take_requests());
     let before = object_uploads(&requests).len();
     let snapshot = state.health_cache.read().unwrap().clone();
