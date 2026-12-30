@@ -41,6 +41,7 @@ pub(crate) const KEPT_LOCAL_TABLES: &[&str] = &[
     "session_generation_stream_floors",
     "session_cut_stream_baselines",
     "session_cut_parts",
+    "session_staged_live_revisions",
     "session_held_ranges",
     "session_container_records",
     "session_container_deletion_numbers",
