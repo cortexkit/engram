@@ -163,7 +163,7 @@ pub(crate) fn discover_except(
     };
     let mut walked = Vec::new();
     for (link, error) in unreadable_links {
-        walked.push(Walked::Classified(ModuleCatalog::Invalid {
+        walked.push(Walked::Classified(Box::new(ModuleCatalog::Invalid {
             claimed_module_id: None,
             module_id: link
                 .file_name()
@@ -173,7 +173,7 @@ pub(crate) fn discover_except(
                 "reading fleet symlink target for {}: {error}",
                 link.display()
             ),
-        }));
+        })));
     }
     for dir in dirs {
         let module_id = dir
@@ -185,36 +185,36 @@ pub(crate) fn discover_except(
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let stores = count_top_level_stores(&dir);
-                walked.push(Walked::Classified(ModuleCatalog::NotEnrolled {
+                walked.push(Walked::Classified(Box::new(ModuleCatalog::NotEnrolled {
                     module_id,
                     stores,
-                }));
+                })));
                 continue;
             }
             Err(error) => {
-                walked.push(Walked::Classified(ModuleCatalog::Invalid {
+                walked.push(Walked::Classified(Box::new(ModuleCatalog::Invalid {
                     module_id,
                     claimed_module_id: None,
                     error: format!(
                         "reading descriptor metadata {}: {error}",
                         descriptor_path.display()
                     ),
-                }));
+                })));
                 continue;
             }
         }
         let outcome = match std::fs::read_to_string(&descriptor_path) {
-            Err(e) => Walked::Classified(ModuleCatalog::Invalid {
+            Err(e) => Walked::Classified(Box::new(ModuleCatalog::Invalid {
                 module_id,
                 claimed_module_id: None,
                 error: format!("unreadable descriptor: {e}"),
-            }),
+            })),
             Ok(json) => match engram_core::catalog::plan(&json) {
-                Err(e) => Walked::Classified(ModuleCatalog::Invalid {
+                Err(e) => Walked::Classified(Box::new(ModuleCatalog::Invalid {
                     module_id,
                     claimed_module_id: None,
                     error: format!("descriptor rejected: {e:?}"),
-                }),
+                })),
                 Ok(plan) => {
                     if skip(&plan.module_id) {
                         continue;
@@ -230,11 +230,11 @@ pub(crate) fn discover_except(
                             claimed_module_id: plan.module_id,
                         }
                     } else {
-                        Walked::Classified(ModuleCatalog::Enrolled {
+                        Walked::Classified(Box::new(ModuleCatalog::Enrolled {
                             module_id,
                             data_dir: dir,
                             plan,
-                        })
+                        }))
                     }
                 }
             },
@@ -249,7 +249,7 @@ pub(crate) fn discover_except(
 
 /// A directory read during the walk, before mismatched descriptors are judged.
 enum Walked {
-    Classified(ModuleCatalog),
+    Classified(Box<ModuleCatalog>),
     /// A descriptor that parsed but declared a module other than its directory.
     ModuleIdMismatch {
         directory: String,
@@ -275,16 +275,17 @@ fn settle_module_id_mismatches(walked: Vec<Walked>) -> Vec<ModuleCatalog> {
     let enrolled: engram_core::catalog_placement::EnrolledModules = walked
         .iter()
         .filter_map(|entry| match entry {
-            Walked::Classified(ModuleCatalog::Enrolled { module_id, .. }) => {
-                Some(module_id.clone())
-            }
-            _ => None,
+            Walked::Classified(module) => match &**module {
+                ModuleCatalog::Enrolled { module_id, .. } => Some(module_id.clone()),
+                _ => None,
+            },
+            Walked::ModuleIdMismatch { .. } => None,
         })
         .collect();
     walked
         .into_iter()
         .map(|entry| match entry {
-            Walked::Classified(module) => module,
+            Walked::Classified(module) => *module,
             Walked::ModuleIdMismatch {
                 directory,
                 claimed_module_id,
