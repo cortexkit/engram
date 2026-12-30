@@ -2,6 +2,7 @@ use super::*;
 
 mod cloud_clear;
 mod held;
+mod held_guards;
 mod rollback;
 mod sqlite;
 
