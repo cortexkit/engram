@@ -7,7 +7,7 @@ use engram_core::{
     cut::{self, CutItem},
     hub_cut::CutIdentity,
 };
-use engram_store::{archives::SessionCutKind, CutOutcome, CutRow, EngramStore, HubTakeoverPhase};
+use engram_store::{archives::SessionCutKind, CutOutcome, CutRow, EngramStore};
 use serde_json::{json, Value};
 
 type Result<T> = std::result::Result<T, Value>;
@@ -272,16 +272,6 @@ pub(crate) fn execute_with_identity(
                 "cut.abort" => takeover::abort(state, store, id),
                 "cut.accept" => with_cut_lanes(state, &job.items, || takeover::accept(store, id)),
                 "cut.release" => takeover::release(state, store, id),
-                "cut.read"
-                    if kind == Some(SessionCutKind::Restore)
-                        && job.phase == HubTakeoverPhase::Importing
-                        && job
-                            .failure
-                            .as_ref()
-                            .is_some_and(|f| f.code == "archive_ticket_unknown") =>
-                {
-                    Err(refusal("archive_ticket_unknown"))
-                }
                 "cut.read" => takeover::manifest(store, &job),
                 "cut.status" => Ok(takeover::status(&job)),
                 _ => Err(hub_cut_jobs::step_unavailable()),
