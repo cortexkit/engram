@@ -175,6 +175,17 @@ fn read_frame(
     range: &HubSourceRange,
     take: std::ops::Range<u64>,
 ) -> Result<Vec<u8>, HubSourceReadError> {
+    read_frame_fetching(store, range, take, |_| {
+        panic!("a local fixture must not fetch cloud payloads")
+    })
+}
+
+fn read_frame_fetching(
+    store: &EngramStore,
+    range: &HubSourceRange,
+    take: std::ops::Range<u64>,
+    fetch: impl FnOnce(&[u64]) -> Result<BTreeMap<u64, Vec<u8>>, HubSourceReadError>,
+) -> Result<Vec<u8>, HubSourceReadError> {
     store.read_hub_source_frame(
         SESSION,
         MAIN,
@@ -186,7 +197,7 @@ fn read_frame(
             records: &range.records,
         },
         take,
-        |_| panic!("a local fixture must not fetch cloud payloads"),
+        fetch,
     )
 }
 
@@ -535,10 +546,14 @@ fn damaged_or_missing_retained_payloads_do_not_change_the_frozen_floor() {
         params![SESSION],
     )
     .unwrap();
-    assert!(matches!(
-        read_frame(&store, &range, take.clone()),
+    // Only the backup could still have the record, and it doesn't.
+    let mut asked = Vec::new();
+    let read = read_frame_fetching(&store, &range, take.clone(), |missing| {
+        asked = missing.to_vec();
         Err(HubSourceReadError::Gone)
-    ));
+    });
+    assert!(matches!(read, Err(HubSourceReadError::Gone)));
+    assert_eq!(asked, [6]);
     assert!(read_source_range(
         &db,
         &crate::session_history::original_for_test(&db),
