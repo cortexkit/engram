@@ -396,7 +396,11 @@ async fn apply_genesis<B: rows_sql::SqlBackend + 'static>(
             }
             commit_genesis(write_rows, &effects, &bindings)
         })
-        .await
+        .await?;
+    // Genesis installed the same store tables. Share that knowledge only
+    // after its ownership transaction commits.
+    rows.confirm_v3_store_schema_ready();
+    Ok(())
 }
 
 fn commit_genesis<B: rows_sql::SqlBackend>(

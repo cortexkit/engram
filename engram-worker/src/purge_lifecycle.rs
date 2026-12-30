@@ -450,8 +450,7 @@ impl EngramAccountDo {
             self.purge_signed.set(false);
             // Cleanup dropped a schema trigger. Prepare again on this instance
             // only after the wipe has finished, never between deletion pages.
-            self.publish_schema_ready
-                .store(false, std::sync::atomic::Ordering::Release);
+            self.schema_ready.clear();
             let followup = crate::do_rows::storage(&self.state)
                 .get::<Followup>("purge_followup")
                 .await?
@@ -617,7 +616,7 @@ impl EngramAccountDo {
                 let rows = rows
                     .with_request_time(now)
                     .with_product_meters(self.product_meters, false)
-                    .with_schema_state(Arc::clone(&self.publish_schema_ready));
+                    .with_schema_state(Arc::clone(&self.schema_ready));
                 self.finish_purge_locked(&rows, &followup.account, 0)
                     .await?;
                 return Response::ok("purge usage phase complete");

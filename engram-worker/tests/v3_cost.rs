@@ -138,8 +138,8 @@ impl Cell {
         };
         assert_eq!(
             calls(|sql| sql.starts_with("CREATE TABLE IF NOT EXISTS v3_device_leases")),
-            1,
-            "{name}: session handler and lease fence must share one schema pass"
+            0,
+            "{name}: neither the session handler nor the lease fence should prepare a warm schema"
         );
         assert_eq!(
             calls(|sql| sql.contains("LEFT JOIN v2_account_incarnation")),
