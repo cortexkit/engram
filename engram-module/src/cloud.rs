@@ -499,7 +499,7 @@ impl CloudTarget {
     }
 }
 
-const RESTORE_PIN_TTL_MS: u64 = 60 * 60 * 1000;
+pub(crate) const RESTORE_PIN_TTL_MS: u64 = 60 * 60 * 1000;
 /// Each attempt of the release a dropped pin sends (see
 /// `restore_pin_release_on_drop`).
 const PIN_RELEASE_ON_DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -533,7 +533,7 @@ fn restore_pin_renew_due(last: Option<PinRenewal>, now: PinRenewal) -> bool {
 }
 
 /// The cloud doesn't renew a pin that ran out, and forgets it after a while.
-fn restore_pin_ran_out(error: &CloudError) -> bool {
+pub(crate) fn restore_pin_ran_out(error: &CloudError) -> bool {
     let CloudError::Rejected(status, body) = error else {
         return false;
     };
@@ -560,6 +560,7 @@ struct RestorePinRelease {
     account_id: [u8; 16],
     pin_id: [u8; 16],
     finished: std::sync::atomic::AtomicBool,
+    on_drop: bool,
 }
 
 /// An owned WireRef (client_ops::WireRef borrows nothing but keeping
@@ -1370,7 +1371,7 @@ impl CloudTarget {
     /// two-minute attempts, keeping a detached thread (and its connection) alive
     /// for up to sixteen minutes after the restore finished, for a pin that
     /// expires on its own within `RESTORE_PIN_TTL_MS` anyway.
-    fn restore_pin_release_on_drop(
+    pub(crate) fn restore_pin_release_on_drop(
         &self,
         account_id: [u8; 16],
         pin_id: [u8; 16],
@@ -1380,17 +1381,16 @@ impl CloudTarget {
             "pin_id": pin_id,
         });
         let mut last = None;
-        for attempt in 0..2 {
+        for _ in 0..2 {
             match self.restore_pin_once_with_timeout(
                 account_id,
                 &request,
                 PIN_RELEASE_ON_DROP_TIMEOUT,
             ) {
                 Ok(()) => return Ok(()),
-                // The resend of a release that landed finds no pin: 404 `pin`
-                // is the outcome the release asked for.
+                // With no matching pin, there is nothing left to release.
                 Err(AttemptError::Answered(CloudError::Rejected(404, body)))
-                    if attempt > 0 && typed_refusal_code(&body).as_deref() == Some("pin") =>
+                    if typed_refusal_code(&body).as_deref() == Some("pin") =>
                 {
                     return Ok(())
                 }
@@ -1445,6 +1445,7 @@ impl CloudTarget {
 
 mod object_read;
 pub(crate) mod object_read_metrics;
+mod restore_pin;
 
 pub fn publish_genesis_blocking(
     target: &CloudTarget,
@@ -1455,132 +1456,6 @@ pub fn publish_genesis_blocking(
 ) -> Result<serde_json::Value, CloudError> {
     let device_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
     target.publish_genesis(account_id, &device_key, genesis_wire, quota_bytes)
-}
-
-impl CloudRestorePin {
-    pub fn acquire_generation(
-        target: CloudTarget,
-        account_id: [u8; 16],
-        device: [u8; 16],
-        rank: u64,
-    ) -> Result<Self, CloudError> {
-        let pin = Self::unset(target, account_id, device, rank);
-        pin.set(false)?;
-        Ok(pin)
-    }
-
-    /// A pin that ends at `expires_at`, as if the computer had slept since its
-    /// last renewal.
-    #[cfg(test)]
-    pub(crate) fn acquire_until(
-        target: CloudTarget,
-        account_id: [u8; 16],
-        device: [u8; 16],
-        rank: u64,
-        expires_at: u64,
-    ) -> Result<Self, CloudError> {
-        let pin = Self::unset(target.clone(), account_id, device, rank);
-        target.restore_pin_set(account_id, pin.pin_id, device, rank, expires_at)?;
-        Ok(pin)
-    }
-
-    fn unset(target: CloudTarget, account_id: [u8; 16], device: [u8; 16], rank: u64) -> Self {
-        let mut pin_id = [0u8; 16];
-        getrandom::getrandom(&mut pin_id).expect("OS CSPRNG");
-        Self {
-            released: std::sync::Arc::new(RestorePinRelease {
-                target: Some(target),
-                account_id,
-                pin_id,
-                finished: std::sync::atomic::AtomicBool::new(false),
-            }),
-            account_id,
-            device,
-            rank,
-            pin_id,
-            last_renewed: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        }
-    }
-
-    pub fn ensure_valid(&self) -> Result<(), CloudError> {
-        if self
-            .released
-            .finished
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(CloudError::Http("restore pin was released".into()));
-        }
-        self.set(true)
-    }
-
-    fn set(&self, renew: bool) -> Result<(), CloudError> {
-        let mut last = self.last_renewed.lock().expect("restore pin mutex");
-        // Read before the request: its answer may take a while, and the pin
-        // ends counted from here.
-        let now = PinRenewal::now();
-        if renew && !restore_pin_renew_due(*last, now) {
-            return Ok(());
-        }
-        let expires_at = now.wall_ms.saturating_add(RESTORE_PIN_TTL_MS);
-        let target = self
-            .released
-            .target
-            .as_ref()
-            .expect("live restore pin target");
-        let renewed = renew
-            && match target.restore_pin_renew(self.account_id, self.pin_id, expires_at) {
-                Ok(()) => true,
-                // It ran out while the computer slept. The cloud sets it again
-                // unless the backup is gone. If only some entries of the backup
-                // are kept there, it holds just those, so another entry can
-                // turn out to be missing later, when its data is read.
-                Err(error) if restore_pin_ran_out(&error) => false,
-                Err(error) => return Err(error),
-            };
-        if !renewed {
-            target.restore_pin_set(
-                self.account_id,
-                self.pin_id,
-                self.device,
-                self.rank,
-                expires_at,
-            )?;
-        }
-        *last = Some(now);
-        Ok(())
-    }
-}
-
-impl Drop for RestorePinRelease {
-    fn drop(&mut self) {
-        // Arc drops its payload exactly once, including concurrent final drops.
-        // HTTP runs on a detached thread because Drop may run on an async worker.
-        self.finished
-            .store(true, std::sync::atomic::Ordering::Release);
-        let Some(target) = self.target.take() else {
-            return;
-        };
-        let account_id = self.account_id;
-        let pin_id = self.pin_id;
-        if let Err(error) = std::thread::Builder::new()
-            .name("engram-pin-release".into())
-            .spawn(move || {
-                crate::thread_protection::protect_current_thread("restore pin release");
-                if let Err(error) = target.restore_pin_release_on_drop(account_id, pin_id) {
-                    tracing::warn!(
-                        error = ?error,
-                        "could not end the hold on cloud data after a restore; the hold ends by \
-                        itself"
-                    );
-                }
-            })
-        {
-            tracing::warn!(
-                error = %error,
-                "could not end the hold on cloud data after a restore; the hold ends by itself"
-            );
-        }
-    }
 }
 
 /// The Worker's answer for an account it doesn't have.
@@ -5136,6 +5011,7 @@ mod paging_and_pin_tests {
                 account_id: [1; 16],
                 pin_id: [3; 16],
                 finished: false.into(),
+                on_drop: true,
             }),
         };
         assert_eq!(
@@ -5242,6 +5118,7 @@ mod paging_and_pin_tests {
             account_id: [1; 16],
             pin_id: [2; 16],
             finished: std::sync::atomic::AtomicBool::new(false),
+            on_drop: true,
         });
         let pin = CloudRestorePin {
             account_id: [1; 16],

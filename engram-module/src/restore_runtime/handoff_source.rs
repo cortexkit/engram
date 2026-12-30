@@ -1,13 +1,15 @@
 use std::{path::Path, sync::Arc};
 
+#[cfg(test)]
+use engram_core::restore_handoff::{build_handoff_metadata, HandoffMetadata, HandoffRequest};
 use engram_core::{
     commit::{AuthenticatedManifest, ManifestResolveError},
-    restore_handoff::{build_handoff_metadata, HandoffError, HandoffMetadata, HandoffRequest},
+    restore_handoff::HandoffError,
 };
 
 use super::source::{ManifestRootReadError, StagingSource};
 use crate::{
-    cloud::{typed_refusal_code, CloudError, CloudRestorePin, CloudTarget},
+    cloud::{CloudRestorePin, CloudTarget},
     generation_deletions::{
         cloud_generation_row, generation_commit_hash, generation_manifest_id, ReadChain,
     },
@@ -18,6 +20,7 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 pub(super) struct TrustedSelection<'a> {
     pub(super) account_id: [u8; 16],
     pub(super) keyset_id: [u8; 16],
@@ -29,6 +32,7 @@ pub(super) struct TrustedSelection<'a> {
     pub(super) entry_ids: &'a [&'a str],
 }
 
+#[cfg(test)]
 pub(super) struct AdmittedSource {
     pub(super) reader: StagingSource,
     pub(super) manifest: AuthenticatedManifest,
@@ -37,18 +41,40 @@ pub(super) struct AdmittedSource {
     pub(super) signer: [u8; 16],
 }
 
+pub(super) struct VerifiedManifest {
+    pub reader: StagingSource,
+    pub manifest: AuthenticatedManifest,
+    #[cfg(test)]
+    pub wire_len: u64,
+    #[cfg(test)]
+    pub signer: [u8; 16],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BackupIdentity {
+    pub device: [u8; 16],
+    pub rank: u64,
+    pub manifest_id: [u8; 16],
+    pub commit_hash: [u8; 32],
+}
+
 /// No source diagnostic includes data from the cloud reply, manifest or disk.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum AdmissionError {
     #[error("selected account does not match the keystore")]
+    #[cfg(test)]
     AccountMismatch,
     #[error("selected keyset does not match the keystore")]
+    #[cfg(test)]
     KeysetMismatch,
     #[error("handoff needs an authenticated cloud target")]
+    #[cfg(test)]
     CloudRequired,
     #[error("handoff needs current run pin evidence")]
+    #[cfg(test)]
     RunPinRequired,
     #[error("run pin does not match the selected cloud generation")]
+    #[cfg(test)]
     RunPinMismatch,
     #[error("selected generation is absent from the cloud")]
     GenerationGone,
@@ -109,6 +135,7 @@ impl From<ManifestRootReadError> for AdmissionError {
 /// comparison is local; it does not inspect, renew or release that pin on the Worker.
 /// The returned reader owns a separate pin for preparation and checks it even
 /// when reading pieces and items from staging.
+#[cfg(test)]
 pub(super) fn admit_source(
     selection: &TrustedSelection<'_>,
     run_pin: Option<&CloudRestorePin>,
@@ -117,6 +144,7 @@ pub(super) fn admit_source(
     store: &engram_store::EngramStore,
     staging_root: &Path,
 ) -> Result<AdmittedSource, AdmissionError> {
+    use crate::cloud::{typed_refusal_code, CloudError};
     use AdmissionError::*;
 
     let TrustedSelection {
@@ -162,10 +190,52 @@ pub(super) fn admit_source(
             Err(_) => return Err(PreparationPinFailed),
         };
 
-    // The pin request identifies a generation by number, not by content. Read
-    // that exact row after setting the pin; staging records and the head are
-    // not evidence that the number still names this backup.
-    let row = current_row()?.ok_or(GenerationGone)?;
+    let verified = verify_manifest(
+        BackupIdentity {
+            device,
+            rank,
+            manifest_id,
+            commit_hash,
+        },
+        Some(preparation_pin),
+        target,
+        keystore,
+        store,
+        staging_root,
+    )?;
+    let metadata = build_handoff_metadata(&verified.manifest, &request, entry_ids)?;
+    Ok(AdmittedSource {
+        reader: verified.reader,
+        manifest: verified.manifest,
+        manifest_wire_len: verified.wire_len,
+        metadata,
+        signer: verified.signer,
+    })
+}
+
+/// Verify the signed source independently of any one module's entry selection.
+pub(super) fn verify_manifest(
+    backup: BackupIdentity,
+    pin: Option<CloudRestorePin>,
+    target: &CloudTarget,
+    keystore: Arc<Keystore>,
+    store: &engram_store::EngramStore,
+    staging_root: &Path,
+) -> Result<VerifiedManifest, AdmissionError> {
+    use AdmissionError::*;
+
+    let BackupIdentity {
+        device,
+        rank,
+        manifest_id,
+        commit_hash,
+    } = backup;
+
+    // The pin identifies a generation by number, not by content. Check that
+    // exact row after pinning; the latest backup does not identify this one.
+    let row = cloud_generation_row(target, &keystore, device, rank, true)
+        .map_err(|_| GenerationReadFailed)?
+        .ok_or(GenerationGone)?;
     if generation_manifest_id(&row).map_err(|_| GenerationReadFailed)? != manifest_id {
         return Err(ManifestMismatch);
     }
@@ -199,15 +269,15 @@ pub(super) fn admit_source(
         || format!("cloud-{}-{rank}", hex16(&device)),
         |row| hex16(&row.pub_id),
     );
-    preparation_pin
-        .ensure_valid()
-        .map_err(|_| PreparationPinFailed)?;
+    if let Some(pin) = &pin {
+        pin.ensure_valid().map_err(|_| PreparationPinFailed)?;
+    }
     let reader = StagingSource {
         staging_dir: staging_root.join(staged_publication),
         staging_root: staging_root.to_path_buf().into(),
         cloud: Some(target.clone()),
         cloud_holds_objects: true,
-        restore_pin: Some(preparation_pin),
+        restore_pin: pin,
         keystore,
         missing_cloud_objects: Default::default(),
         job_reads: None,
@@ -215,7 +285,7 @@ pub(super) fn admit_source(
     };
     // Manifest opening binds the object id and the keystore's account and
     // keyset, already matched to the selection, in the authenticated envelope.
-    let (manifest, manifest_wire_len, _) = reader.read_manifest_root_checked(
+    let (manifest, _manifest_wire_len, _) = reader.read_manifest_root_checked(
         manifest_id,
         commit_hash,
         local_stage.map(|row| row.key_epoch),
@@ -230,12 +300,12 @@ pub(super) fn admit_source(
     if manifest.commit().header.writer_device_seq != rank {
         return Err(RankMismatch);
     }
-    let metadata = build_handoff_metadata(&manifest, &request, entry_ids)?;
-    Ok(AdmittedSource {
+    Ok(VerifiedManifest {
         reader,
         manifest,
-        manifest_wire_len,
-        metadata,
+        #[cfg(test)]
+        wire_len: _manifest_wire_len,
+        #[cfg(test)]
         signer,
     })
 }

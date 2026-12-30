@@ -32,6 +32,7 @@ fn manifest_read_uses_only_the_successful_reply_and_keeps_its_pin() {
                 account_id: [2; 16],
                 pin_id,
                 finished: std::sync::atomic::AtomicBool::new(false),
+                on_drop: true,
             }),
         };
         assert_eq!(

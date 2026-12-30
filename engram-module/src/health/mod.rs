@@ -1797,6 +1797,11 @@ impl EngramState {
         let mut summary_reasons = raw_session_problems;
         summary_reasons.extend(session_problems);
         summary_reasons.extend(health_text.summary_reasons);
+        if self.confirmed_restore.active() {
+            let sentence = crate::restore_runtime::confirmed::BACKUP_PAUSED;
+            detail = format!("{sentence} {detail}");
+            summary_reasons.insert(0, sentence.into());
+        }
         if let Some(notice) = snap.upload_lapses.notice().filter(|_| !snap.account_gone) {
             detail = format!("{detail} {notice}");
             summary_reasons.push(notice);

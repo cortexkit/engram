@@ -678,7 +678,10 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     match outcome {
         Ok(Ok(_)) => {}
         // A manual run is in flight; the next tick retries.
-        Ok(Err((code, _))) if code == "busy" || code == backup_app::pause::PAUSED => {}
+        Ok(Err((code, _)))
+            if code == "busy"
+                || code == backup_app::pause::PAUSED
+                || code == "restore_in_progress" => {}
         // Asked every few minutes until there is room, so no cloud request.
         Ok(Err((code, _))) if code == engram_store::NOT_ENOUGH_DISK_SPACE_CODE => {}
         // The refusal came with the account's state.

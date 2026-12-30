@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fs};
+use std::{collections::BTreeSet, fs, sync::Arc};
 
 use engram_core::{
     commit::{CommitHeader, DataRef, Entry, Item, ObjRef, SignedCommit},
@@ -10,9 +10,12 @@ use serde_json::{json, Value};
 use super::*;
 use crate::{
     capture::local_generation_manifest_entries,
-    cloud::tests::{json_step, scripted_server, with_cached_worker_token, Step},
+    cloud::{
+        tests::{json_step, scripted_server, with_cached_worker_token, Step},
+        CloudRestorePin, CloudTarget,
+    },
     hex16, hex32,
-    restore_runtime::tests::damaged::backed_up,
+    restore_runtime::{handoff_source::TrustedSelection, tests::damaged::backed_up},
     test_support::{
         captured_log, fleet_backup_test_fixture, kdf, pieced_root_for_row,
         write_fleet_module_entries,

@@ -27,7 +27,6 @@ use {
     },
 };
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 pub(super) mod handoff_publication;
 #[cfg(windows)]
 mod windows;
@@ -162,15 +161,15 @@ impl PrivateTarget {
         }
 
         let (_scratch, prepared, report) =
-            prepare_files(restore_root, &work, &entries, source, None).map_err(
-                |error| match error {
+            prepare_files(restore_root, &work, &entries, source, None, None).map_err(|error| {
+                match error {
                     PrepareFilesError::Scratch(error) => failed(error),
                     PrepareFilesError::Restore(RestoreError::ObjectReadUnavailable(error)) => {
                         object_read_refusal(&error, "prepare")
                     }
                     PrepareFilesError::Restore(error) => failed(format!("prepare: {error:?}")),
-                },
-            )?;
+                }
+            })?;
 
         let mut plan = Vec::new();
         let mut damaged = Vec::new();
@@ -281,13 +280,14 @@ enum PrepareFilesError {
     Restore(RestoreError),
 }
 
-fn prepare_files(
+fn prepare_files<'a>(
     restore_root: &Path,
     work: &Path,
     entries: &[Entry],
     source: &dyn ChunkSource,
     progress: Option<&engram_core::restore::RestoreCheckProgress>,
-) -> Result<(ProvisionalDirectory, Preparations, Vec<String>), PrepareFilesError> {
+    done: Option<&'a std::sync::atomic::AtomicU64>,
+) -> Result<(ProvisionalDirectory, Preparations<'a>, Vec<String>), PrepareFilesError> {
     let scratch = create_scratch(restore_root, work).map_err(PrepareFilesError::Scratch)?;
     let run = RestoreRun {
         scratch_dirs: BTreeMap::new(),
@@ -297,7 +297,7 @@ fn prepare_files(
         retain_backup_dir: None,
         unconsented_backup_dir: None,
     };
-    let mut prepared = Preparations::default();
+    let mut prepared = Preparations(BTreeMap::new(), done);
     let report = match progress {
         Some(counter) => run.prepare_with_progress(entries, &mut prepared, counter),
         None => run.prepare(entries, &mut prepared),
@@ -310,7 +310,7 @@ fn output_tree(
     work: &Path,
     entries: &[Entry],
     targets: &BTreeMap<String, PathBuf>,
-    mut prepared: Preparations,
+    mut prepared: Preparations<'_>,
     mut observe: impl FnMut(&str, &PreparedEntry),
 ) -> Result<Directory, Refusal> {
     let absent = work.join("preview-target");
@@ -355,9 +355,12 @@ fn check_root(fd: &OwnedFd, owner: u32) -> Result<(), Refusal> {
 // Preparation is scratch only. Its dedicated directory can be reclaimed at
 // boot without a journal because it can never hold a pre-restore copy.
 #[derive(Default)]
-struct Preparations(BTreeMap<String, PreparedEntry>);
+struct Preparations<'a>(
+    BTreeMap<String, PreparedEntry>,
+    Option<&'a std::sync::atomic::AtomicU64>,
+);
 
-impl RestoreJournal for Preparations {
+impl RestoreJournal for Preparations<'_> {
     fn record(&mut self, _: &str, _: RestoreState) -> Result<(), RestoreError> {
         Err(RestoreError::JournalWrite(io::Error::other(
             "private restore only prepares scratch",
@@ -380,6 +383,14 @@ impl RestoreJournal for Preparations {
         if state != RestoreState::Prepared {
             return self.record(id, state);
         }
+        if let Some(done) = self.1 {
+            let bytes = preparation
+                .nodes
+                .values()
+                .map(|node| node.bytes)
+                .sum::<u64>();
+            done.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
         self.0.insert(id.to_owned(), preparation);
         Ok(())
     }
@@ -395,14 +406,12 @@ struct Directory(BTreeMap<OsString, Node>);
 struct Node {
     payload: Payload,
     created: Option<Created>,
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
     sha256: Option<[u8; 32]>,
 }
 
 enum Payload {
     Directory(Directory),
     File(PathBuf, restore::PreparedNode),
-    #[cfg(test)]
     Descriptor,
 }
 
@@ -411,7 +420,6 @@ impl Directory {
         let node = self.0.entry(name.to_owned()).or_insert_with(|| Node {
             payload: Payload::Directory(Self::default()),
             created: None,
-            #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
             sha256: None,
         });
         match &mut node.payload {
@@ -444,7 +452,6 @@ impl Directory {
                 slot.insert(Node {
                     payload,
                     created: None,
-                    #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
                     sha256: None,
                 });
                 Ok(())
@@ -540,15 +547,8 @@ impl Directory {
                         .map_err(failed)?;
                     let source = File::open(src).map_err(failed)?;
                     let dest = create_output_file(parent, name, &mut node.created)?;
-                    copy_verified(
-                        source,
-                        &dest,
-                        prepared,
-                        #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
-                        node.sha256.as_mut(),
-                    )?;
+                    copy_verified(source, &dest, prepared, node.sha256.as_mut())?;
                 }
-                #[cfg(test)]
                 Payload::Descriptor => return Err(failed("descriptor is written after content")),
             }
         }
@@ -606,23 +606,17 @@ fn copy_verified(
     mut source: File,
     mut dest: &File,
     prepared: &restore::PreparedNode,
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))] sha256: Option<
-        &mut [u8; 32],
-    >,
+    sha256: Option<&mut [u8; 32]>,
 ) -> Result<(), Refusal> {
     let copied = io::copy(&mut source, &mut dest).map_err(failed)?;
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
     handoff_publication::checkpoint(handoff_publication::Point::FileCopied).map_err(failed)?;
     dest.rewind().map_err(failed)?;
     let mut hasher = blake3::Hasher::new();
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
     if let Some(sha256) = sha256 {
         handoff_publication::hash_verified_copy(dest, &mut hasher, sha256).map_err(failed)?;
     } else {
         hasher.update_reader(&mut dest).map_err(failed)?;
     }
-    #[cfg(not(all(test, any(target_os = "linux", target_os = "macos", windows))))]
-    hasher.update_reader(&mut dest).map_err(failed)?;
     if copied != prepared.bytes
         || dest.metadata().map_err(failed)?.len() != prepared.bytes
         || hasher.finalize().as_bytes() != &prepared.digest

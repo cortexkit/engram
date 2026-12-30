@@ -133,15 +133,8 @@ impl Directory {
                     let dest =
                         cortexkit_lease::create_private_file_at(parent, name).map_err(creating)?;
                     let dest = node.created.insert(dest);
-                    copy_verified(
-                        source,
-                        dest,
-                        prepared,
-                        #[cfg(test)]
-                        node.sha256.as_mut(),
-                    )?;
+                    copy_verified(source, dest, prepared, node.sha256.as_mut())?;
                 }
-                #[cfg(test)]
                 Payload::Descriptor => return Err(failed("descriptor is written after content")),
             }
         }

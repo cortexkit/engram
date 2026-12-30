@@ -163,6 +163,7 @@ impl EngramState {
         // released. A match arm would drop the guard at its own end and leave both
         // unguarded.
         let guard = RunGuard::acquire(self, RunKind::Backup).map_err(OperationRefusal::before)?;
+        crate::restore_runtime::confirmed::admit_backup(self).map_err(OperationRefusal::before)?;
         if project.is_some() {
             // Its answer is the finished upload, and a person waits for it.
             guard.keep_slot();
