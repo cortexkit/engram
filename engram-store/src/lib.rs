@@ -4682,12 +4682,8 @@ impl EngramStore {
             if let Some((cut_id, handed_off)) = cut_fence(conn, session_ref)? {
                 return Ok(DoorAppend::Fenced { cut_id, handed_off });
             }
-            let (lease, deadline) = session_lease_check::read(conn, session_ref)?;
-            if !matches!(lease, Some(LeaseState::Active | LeaseState::Uncertain)) {
-                return Ok(DoorAppend::LeaseNotWritable(lease));
-            }
-            if !authorized(deadline) {
-                return Err(store_conflict(session_lease_check::AUTHORITY_LAPSED));
+            if let Some(refusal) = session_lease_check::refusal(conn, session_ref, authorized)? {
+                return Ok(refusal);
             }
             append_record_conn(
                 conn,

@@ -175,14 +175,7 @@ impl EngramStore {
             hub_cuts::clear_cloud_records_of(conn, session, true)?;
             // A lease that another computer once took is left out above, but
             // this one has been granted again.
-            conn.execute(
-                "INSERT OR IGNORE INTO session_local_authority(session_ref)
-                 SELECT ?1 WHERE NOT EXISTS(
-                     SELECT 1 FROM session_handed_off WHERE session_ref=?1
-                 ) AND NOT EXISTS(
-                     SELECT 1 FROM session_hub_receiver_fences WHERE session_ref=?1)",
-                [session],
-            )?;
+            hub_cuts::grant_or_defer_local_authority(conn, "SELECT ?1 AS session_ref", [session])?;
             let mut lost = 0;
             for (stream, floor) in floors(conn)? {
                 if hub_cuts::lost::lost_through(conn, session, &stream)? == Some(floor) {

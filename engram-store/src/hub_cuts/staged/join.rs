@@ -18,7 +18,7 @@ pub(super) struct LocalRow {
 }
 
 impl LocalRow {
-    fn payload(&self, stream: &str) -> rusqlite::Result<Option<&[u8]>> {
+    pub(super) fn payload(&self, stream: &str) -> rusqlite::Result<Option<&[u8]>> {
         self.raw
             .as_deref()
             .map(|bytes| {
@@ -50,12 +50,12 @@ impl LocalRow {
 /// sizes before the payloads so a page holds at most one chunk of local data.
 pub(super) fn local_page(
     conn: &rusqlite::Connection,
-    item: &HubImportItem<'_>,
+    session: [u8; 16],
+    stream: &str,
     after: u64,
     through: Option<u64>,
 ) -> rusqlite::Result<(Vec<LocalRow>, Option<u64>)> {
-    let HistoryTables { records, index, .. } =
-        resolve_history(conn, HistoryScope::Live(item.session_ref))?;
+    let HistoryTables { records, index, .. } = resolve_history(conn, HistoryScope::Live(session))?;
     let mut keys = conn.prepare_cached(&format!(
         "SELECT i.seq,length(w.bytes),i.start_offset,i.end_offset,i.sha_chaining,i.sha_tail
          FROM {index} i LEFT JOIN {records} w ON w.session_ref=?1 AND w.seq=i.seq
@@ -68,8 +68,8 @@ pub(super) fn local_page(
     ))?;
     let through = through.map(sql_u64).transpose()?.unwrap_or(i64::MAX);
     let mut rows = keys.query(params![
-        item.session_ref,
-        item.stream,
+        session,
+        stream,
         sql_u64(after)?,
         engram_core::session_index::RECORD_MAGIC,
         through
@@ -89,7 +89,7 @@ pub(super) fn local_page(
         }
         let seq = get_unsigned(row, 0)?;
         let raw: Option<Vec<u8>> = length
-            .map(|_| wal.query_row(params![item.session_ref, sql_u64(seq)?], |r| r.get(0)))
+            .map(|_| wal.query_row(params![session, sql_u64(seq)?], |r| r.get(0)))
             .transpose()?;
         cursor = seq;
         count += 1;
@@ -110,7 +110,7 @@ pub(super) fn local_page(
             .transpose()?
             .flatten()
         {
-            if frame.stream == item.stream {
+            if frame.stream == stream {
                 let start = frame.offset;
                 let end = start
                     .checked_add(frame.payload.len() as u64)
@@ -317,7 +317,7 @@ impl JoinPlan {
                 payload_present_count=excluded.payload_present_count,payload_present_bytes=excluded.payload_present_bytes,
                  retirement_proof=excluded.retirement_proof,retirement_cut_id=excluded.retirement_cut_id,
                  history_revision=excluded.history_revision,floor_present=excluded.floor_present,
-                 lowest_new_seq=excluded.lowest_new_seq,clear_floor=NULL,clear_chaining=NULL,clear_tail=NULL",
+                 lowest_new_seq=excluded.lowest_new_seq,clear_floor=NULL,clear_chaining=NULL,clear_tail=NULL,clear_lost=0",
             params![cut, item.session_ref, item.stream, sql_u64(floor.len())?, floor.chaining_value(), floor.tail(),
                 live.stored_end.map(sql_u64).transpose()?, sql_u64(live.arrived_end)?,
                 self.arrived.as_ref().map(RunningSha256::chaining_value), self.arrived.as_ref().map(RunningSha256::tail),

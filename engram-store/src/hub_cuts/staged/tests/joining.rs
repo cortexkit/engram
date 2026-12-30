@@ -1,5 +1,6 @@
 use super::*;
 
+mod acceptance;
 mod visibility;
 
 const STREAM: &str = "reserved:joined";
