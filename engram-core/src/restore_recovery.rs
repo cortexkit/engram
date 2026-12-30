@@ -486,7 +486,7 @@ pub(super) fn require_absent(path: &Path) -> Result<(), RestoreError> {
 
 pub(super) fn move_for_rollback(from: &Path, to: &Path, _step: &str) -> Result<(), RestoreError> {
     require_absent(to)?;
-    crate::restore_fs::rename(from, to)?;
+    crate::restore_fs::rename_no_replace(from, to)?;
     #[cfg(test)]
     after_mutation(_step);
     sync_rename_parents(from, to)?;

@@ -1,5 +1,60 @@
 use super::{tests::*, *};
 
+#[test]
+fn file_install_refuses_a_save_at_the_vacated_live_name() {
+    for had_original in [true, false] {
+        let base = tempdir("file-install-owner-save");
+        let live = base.join("tool.sh");
+        let id = "repo/2f7265706f/file/746f6f6c2e7368";
+        if had_original {
+            fs::write(&live, b"original").unwrap();
+        }
+        let (item, object) = item_for("tool.sh", b"backup bytes", [37; 16]);
+        let source = MemSource(std::collections::HashMap::from([object]));
+        let run = RestoreRun {
+            targets: BTreeMap::from([(id.into(), live.clone())]),
+            scratch_dirs: BTreeMap::new(),
+            work_dir: base.join("scratch"),
+            source: &source,
+            retain_backup_dir: Some(base.join("copies")),
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal::default();
+        run.prepare(&[entry(id, vec![item])], &mut journal).unwrap();
+        let plan = run.plan_entry(id).unwrap();
+        let temp = run.temp_root(id).unwrap();
+        let undo = run.undo_root(id).unwrap();
+        let hook_live = live.clone();
+        let hook_temp = temp.clone();
+        crate::restore_fs::set_fault(Some(Box::new(move |operation, from, to| {
+            if operation == "rename" && from == hook_temp && to == Some(hook_live.as_path()) {
+                assert!(!hook_live.exists());
+                fs::write(&hook_live, b"owner's intervening save")?;
+            }
+            Ok(())
+        })));
+        let result = run.install_entry(id, &plan, &mut journal, &|_| Ok(()));
+        crate::restore_fs::set_fault(None);
+
+        assert_eq!(fs::read(&live).unwrap(), b"owner's intervening save");
+        assert!(
+            matches!(result, Err(RestoreError::AmbiguousRollback { .. })),
+            "{result:?}"
+        );
+        assert_eq!(journal.0[id], RestoreState::Installing);
+        assert_eq!(fs::read(temp).unwrap(), b"backup bytes");
+        if had_original {
+            assert_eq!(fs::read(undo).unwrap(), b"original");
+        }
+        assert_eq!(
+            run.recover(&plan, &mut journal).unwrap().ambiguous_entries,
+            [id]
+        );
+        assert_eq!(fs::read(live).unwrap(), b"owner's intervening save");
+        fs::remove_dir_all(base).unwrap();
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn retention_rename_exdev_falls_back_during_install() {

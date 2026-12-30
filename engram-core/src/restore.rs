@@ -1966,9 +1966,9 @@ impl RestoreRun<'_> {
                     // (parked_preimage_refuses_nodes_outside_the_consented_plan).
                     let consequences = preimage_mismatches(entry_id, &undo, consented_plan)?;
                     if !consequences.is_empty() {
-                        match fs::metadata(&live) {
+                        match fs::symlink_metadata(&live) {
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                fs::rename(&undo, &live)?;
+                                fs::rename_no_replace(&undo, &live)?;
                                 changed.renamed(&undo, &live);
                                 changed.flush()?;
                                 journal.record(entry_id, RestoreState::RolledBack)?;
@@ -2038,7 +2038,11 @@ impl RestoreRun<'_> {
             if let Some(parent) = live.parent() {
                 changed.create_dir_all(parent)?;
             }
-            fs::rename(&tmp, &live)?;
+            if file_target {
+                fs::rename_no_replace(&tmp, &live)?;
+            } else {
+                fs::rename(&tmp, &live)?;
+            }
             installed = true;
             #[cfg(windows)]
             crate::private_fs::reset_to_inherited(&live, true)?;
@@ -2301,7 +2305,7 @@ impl RestoreRun<'_> {
             // Absence metadata identifies the original, not the current live
             // tree: an owner could have recreated live before Installed. Without
             // proof of swap completion, preserve both rather than erase its work.
-            match fs::metadata(live) {
+            match fs::symlink_metadata(live) {
                 Ok(_) => {
                     return Err(RestoreError::AmbiguousRollback {
                         entry_id: entry_id.to_string(),
@@ -2341,14 +2345,16 @@ impl RestoreRun<'_> {
 
         // The marker or a plan-bound parked tree proves which pre-swap state to
         // restore. Only after that proof may rollback remove installed content.
-        match fs::metadata(live) {
-            Ok(_) => remove_entry_path(live)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(RestoreError::TargetRead {
-                    path: live.clone(),
-                    source,
-                })
+        if installed_state_recorded {
+            match fs::metadata(live) {
+                Ok(_) => remove_entry_path(live)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(RestoreError::TargetRead {
+                        path: live.clone(),
+                        source,
+                    });
+                }
             }
         }
         if original_was_recorded_absent {
@@ -2356,7 +2362,7 @@ impl RestoreRun<'_> {
             sync_rename_parents(&undo, live)?;
             self.clear_absence_marker(entry_id)?;
         } else {
-            crate::restore_fs::rename(&undo, live)?;
+            crate::restore_fs::rename_no_replace(&undo, live)?;
             sync_rename_parents(&undo, live)?;
         }
         journal.record(entry_id, RestoreState::RolledBack)?;

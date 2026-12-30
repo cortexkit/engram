@@ -2,26 +2,66 @@
 
 use std::{fs, io, path::Path};
 
-// Everything else is std::fs unchanged; only `rename` below is replaced, so a
-// restore's moves of live, undo and temporary trees keep Windows read-only state.
 pub(crate) use std::fs::*;
 
 pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
-    let from = from.as_ref();
-    let to = to.as_ref();
+    rename_with(from.as_ref(), to.as_ref(), |from, to| fs::rename(from, to))
+}
+
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    rename_with(from, to, no_replace)
+}
+
+fn rename_with(
+    from: &Path,
+    to: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     #[cfg(test)]
     fault("rename", from, Some(to))?;
     #[cfg(windows)]
     {
         let permissions = clear_readonly(from)?;
-        let result = fs::rename(from, to);
+        let result = rename(from, to);
         if let Some(permissions) = permissions {
             fs::set_permissions(if result.is_ok() { to } else { from }, permissions)?;
         }
         result
     }
     #[cfg(not(windows))]
-    fs::rename(from, to)
+    rename(from, to)
+}
+
+#[cfg(windows)]
+use crate::restore_windows::rename_no_replace as no_replace;
+
+#[cfg(not(windows))]
+fn no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        use rustix::io::Errno;
+        // rustix uses renameat2 with RENAME_NOREPLACE on Linux and the
+        // renameatx_np variant of RENAME_EXCL on macOS.
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error == Errno::NOSYS
+                    || error == Errno::INVAL
+                    || io::Error::from(error).kind() == io::ErrorKind::Unsupported => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    // On filesystems without exclusive rename, a name created between this
+    // last check and the ordinary rename can still be replaced.
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "restore destination is occupied",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
