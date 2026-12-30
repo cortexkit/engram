@@ -76,7 +76,7 @@ pub(crate) fn start_store_tasks(
     ]
 }
 
-pub(crate) fn start_schedulers(state: &Arc<EngramState>) -> [JoinHandle<()>; 6] {
+pub(crate) fn start_schedulers(state: &Arc<EngramState>) -> [JoinHandle<()>; 7] {
     // These timers only start with a usable store and after boot recovery.
     [
         background_task("backup schedule", Arc::clone(state), scheduler_loop),
@@ -94,6 +94,11 @@ pub(crate) fn start_schedulers(state: &Arc<EngramState>) -> [JoinHandle<()>; 6] 
             enrollment::recovery_renewal::run,
         ),
         background_task("backup join", Arc::clone(state), backup_join::run),
+        background_task(
+            "account removal check",
+            Arc::clone(state),
+            enrollment::account_removal::run,
+        ),
         background_task(
             "backup key refresh",
             Arc::clone(state),

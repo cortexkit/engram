@@ -1,5 +1,6 @@
 use super::Computer;
 use crate::{backup_app::request_keys::Refusal as CallRefusal, hub_keys, EngramState};
+use engram_core::device_name::Registration;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, SubcConsumer};
@@ -26,12 +27,15 @@ pub(crate) struct ComputerList {
     #[serde(rename = "self")]
     pub(super) here: ListedComputer,
     pub(crate) computers: Vec<ListedComputer>,
+    /// Missing on versions that don't report confirmed account removals.
+    pub(crate) removed: Option<Vec<RemovedComputer>>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ListedComputer {
     pub(crate) machine_id: String,
     pub(crate) fingerprint: String,
+    enrollment_id: Option<String>,
     pub(super) name: Option<String>,
     verified_by_person: Option<bool>,
     introduced_by: Option<Introducer>,
@@ -40,6 +44,23 @@ pub(crate) struct ListedComputer {
     removed: bool,
     pub(crate) connected: Option<bool>,
     pub(crate) last_seen_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RemovedComputer {
+    fingerprint: Option<String>,
+    enrollment_id: Option<String>,
+    #[serde(rename = "self")]
+    this_computer: Option<bool>,
+}
+
+impl RemovedComputer {
+    pub(crate) fn registration(&self) -> Option<Registration> {
+        if self.this_computer == Some(true) {
+            return None;
+        }
+        Registration::from_parts(self.fingerprint.as_deref()?, self.enrollment_id.as_deref()?)
+    }
 }
 
 /// The computer whose introduction made this pairing. It stays named after it
@@ -116,6 +137,30 @@ impl ListedComputer {
 }
 
 impl ComputerList {
+    pub(crate) fn self_registration(&self) -> Option<Registration> {
+        Registration::from_parts(&self.here.fingerprint, self.here.enrollment_id.as_deref()?)
+    }
+
+    pub(crate) fn rejoined(&self, registration: &Registration) -> bool {
+        self.computers.iter().any(|row| {
+            row.same_account == Some(true)
+                && row.fingerprint == registration.fingerprint
+                && row
+                    .enrollment_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty() && id != registration.enrollment_id)
+        })
+    }
+
+    pub(crate) fn leaves_with_account(&self, registration: &Registration) -> bool {
+        self.removed.is_some()
+            && !self.rejoined(registration)
+            && self
+                .computers
+                .iter()
+                .any(|row| row.fingerprint == registration.fingerprint && row.eligible())
+    }
+
     pub(super) fn require(&self, computer: &Computer) -> Result<&ListedComputer, Refusal> {
         let computer = self
             .computers
@@ -125,6 +170,24 @@ impl ComputerList {
         computer.require_pairing()?;
         Ok(computer)
     }
+}
+
+/// A refused or unanswered lookup is not evidence that any computer left.
+pub(crate) async fn account_computers(state: &EngramState) -> Option<ComputerList> {
+    account_computers_at(&state.connection_file_path).await
+}
+
+pub(crate) async fn account_computers_at(connection: &std::path::Path) -> Option<ComputerList> {
+    account_computers_with(LiveModules::at(connection).computers()).await
+}
+
+async fn account_computers_with(
+    read: impl std::future::Future<Output = Result<ComputerList, Refusal>>,
+) -> Option<ComputerList> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .ok()?
+        .ok()
 }
 
 fn not_paired() -> Refusal {
@@ -142,21 +205,25 @@ pub(crate) trait Modules: Sync {
 }
 
 pub(crate) struct LiveModules<'a> {
-    state: &'a EngramState,
+    connection: &'a std::path::Path,
     consumer: tokio::sync::OnceCell<std::sync::Arc<SubcConsumer>>,
 }
 
 impl<'a> LiveModules<'a> {
     pub(crate) fn new(state: &'a EngramState) -> Self {
+        Self::at(&state.connection_file_path)
+    }
+
+    fn at(connection: &'a std::path::Path) -> Self {
         Self {
-            state,
+            connection,
             consumer: Default::default(),
         }
     }
 
     async fn consumer(&self) -> Result<&SubcConsumer, Refusal> {
         self.consumer
-            .get_or_try_init(|| hub_keys::connect_claimed(&self.state.connection_file_path))
+            .get_or_try_init(|| hub_keys::connect_claimed(self.connection))
             .await
             .map(std::sync::Arc::as_ref)
             .map_err(|_| unavailable())
@@ -207,11 +274,10 @@ impl<'a> LiveModules<'a> {
 #[async_trait::async_trait]
 impl Modules for LiveModules<'_> {
     async fn computers(&self) -> Result<ComputerList, Refusal> {
-        serde_json::from_value(
+        read_computers(
             self.call("callosum", "callosum.computers_read", json!({}))
                 .await?,
         )
-        .map_err(|_| unavailable())
     }
 
     async fn can_file(&self) -> Result<bool, Refusal> {
@@ -238,3 +304,11 @@ impl Modules for LiveModules<'_> {
             .ok_or_else(unavailable)
     }
 }
+
+fn read_computers(reply: Value) -> Result<ComputerList, Refusal> {
+    serde_json::from_value(reply).map_err(|_| unavailable())
+}
+
+#[cfg(test)]
+#[path = "computers_read_tests.rs"]
+mod computers_read_tests;

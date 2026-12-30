@@ -1411,7 +1411,12 @@ without being degraded for it. `git_unavailable` and `repo_git_refused`: a
   machine ID or `null` when unknown. Each enrolled computer seals its own OS name and machine ID with a key
   derived from the account backup key. Other computers open it locally when
   they hold that key epoch. When no name is available, `name` is omitted and
-  the app can fall back to `addedAt`. `lastBackupAt`, `lastGeneration`, and
+  the app can fall back to `addedAt`. Each other computer still in the backup
+  has `leavesWithAccount`. It is `true` when this computer knows the other's
+  account registration and its pairing, so an account removal also takes it
+  out of the backup automatically. `false` means it may have to be removed
+  from the backup separately. The registration is never returned.
+  `lastBackupAt`, `lastGeneration`, and
   `state` come from local data for this computer and from a bounded cloud read
   for the others. `restorePoints` counts the restore points the cloud keeps,
   without those being deleted or about to expire. It always comes from the
@@ -1423,7 +1428,10 @@ without being degraded for it. `git_unavailable` and `repo_git_refused`: a
   summary members except `state`. Its restore points are in `backup.list`, whose
   rows carry the same `computer`. The row goes with its last backup. The cloud
   deleted the names of computers that were removed before it could keep them, so
-  such a computer has no row. An older Worker keeps no name either. `replacedBy`,
+  such a computer ordinarily has no row. The computer that took it out of the
+  backup because of an account removal keeps a row and marks it
+  `removedBecause:"account"`; a missing mark means the reason is not known
+  here. An older Worker keeps no name either. `replacedBy`,
   with the ID of this computer's own row, marks the earlier entry of this computer,
   which lost its keys and got a new entry. A page can say: "Old entry of this
   computer, goes away by itself". Only that computer knows it, so no other one has

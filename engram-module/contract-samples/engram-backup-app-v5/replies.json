@@ -166,6 +166,7 @@
             {
               "addedAt": 1799999940000,
               "computer": "22222222222222222222222222222222",
+              "leavesWithAccount": false,
               "machine": "0123456789abcdef0123456789abcdef",
               "name": "Example peer",
               "restorePoints": 0,
@@ -203,11 +204,41 @@
             {
               "addedAt": 1799999940000,
               "computer": "22222222222222222222222222222222",
+              "leavesWithAccount": false,
               "machine": "0123456789abcdef0123456789abcdef",
               "name": "Example peer",
               "replacedBy": "00000000000000000000000000000001",
               "restorePoints": 0,
               "state": "behind",
+              "thisComputer": false
+            }
+          ]
+        }
+      }
+    },
+    "computers-paired-with-account": {
+      "frame": "response",
+      "method": "backup.computers",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "addedAt": 1799999940000,
+              "computer": "00000000000000000000000000000001",
+              "machine": null,
+              "restorePoints": 0,
+              "state": "behind",
+              "thisComputer": true
+            },
+            {
+              "computer": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "lastBackupAt": 1800000000000,
+              "lastGeneration": 1,
+              "leavesWithAccount": true,
+              "machine": null,
+              "name": "Example peer",
+              "restorePoints": 1,
+              "state": "up_to_date",
               "thisComputer": false
             }
           ]
@@ -248,6 +279,36 @@
         "includeRemoved": true
       }
     },
+    "computers-removed-from-account": {
+      "frame": "response",
+      "method": "backup.computers",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "addedAt": 1799999940000,
+              "computer": "00000000000000000000000000000001",
+              "machine": null,
+              "name": "Example computer",
+              "restorePoints": 0,
+              "state": "behind",
+              "thisComputer": true
+            },
+            {
+              "computer": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "lastBackupAt": 1800000000000,
+              "lastGeneration": 1,
+              "machine": null,
+              "name": "Example peer",
+              "removed": true,
+              "removedBecause": "account",
+              "restorePoints": 1,
+              "thisComputer": false
+            }
+          ]
+        }
+      }
+    },
     "computers-with-names": {
       "frame": "response",
       "method": "backup.computers",
@@ -268,6 +329,7 @@
             {
               "addedAt": 1799999940000,
               "computer": "22222222222222222222222222222222",
+              "leavesWithAccount": false,
               "machine": "0123456789abcdef0123456789abcdef",
               "name": "Example peer",
               "restorePoints": 0,

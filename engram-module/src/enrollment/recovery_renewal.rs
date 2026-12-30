@@ -83,8 +83,9 @@ pub(crate) async fn run(state: Arc<EngramState>) {
                 else { std::future::pending::<()>().await; }
             } => true,
         };
-        let state = Arc::clone(&state);
+        let for_check = Arc::clone(&state);
         let result = tokio::task::spawn_blocking(move || {
+            let state = for_check;
             let result = check_scheduled(&state, changed);
             // These other maintenance steps keep their startup and daily cadence,
             // rather than making cloud requests on each local recovery-key check.
@@ -104,6 +105,11 @@ pub(crate) async fn run(state: Arc<EngramState>) {
         })
         .await
         .unwrap_or_else(|error| Err(("recovery_check_stopped".into(), error.to_string())));
+        if result == Ok(Checked::Done) {
+            if let Some(published) = super::device_name::publish_in_background(&state) {
+                let _ = published.await;
+            }
+        }
         startup = false;
         delay = match result {
             Ok(Checked::RecoveryUnfinished) => AFTER_RECOVERY,

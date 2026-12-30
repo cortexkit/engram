@@ -2534,6 +2534,7 @@ pub(crate) fn ceremony_test_state_at(
             backup_join_incoming: Default::default(),
             membership: Default::default(),
             key_change: Default::default(),
+            account_removal: Default::default(),
             key_refresh: Default::default(),
             replacement: Default::default(),
             capture_failure_gate: Default::default(),
@@ -3158,6 +3159,28 @@ pub(crate) fn upload_retry_fixture(marker: [u8; 16]) -> Option<UploadRetryFixtur
     params["descriptorPath"] = json!(descriptor);
     params["sourceRoot"] = json!(source);
     Some((worker, path, state, params))
+}
+
+/// Seeds the local Worker when the enrollment fixture created only local state.
+pub(crate) fn publish_test_genesis(
+    state: &EngramState,
+    worker: &engram_worker_harness::WorkerHarness,
+    jwt: &str,
+    quota: u64,
+) {
+    let ks = state.enrollment().unwrap();
+    let target = crate::cloud::CloudTarget::new(worker.base_url(), jwt.to_owned(), None);
+    target
+        .put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire)
+        .unwrap();
+    crate::cloud::publish_genesis_blocking(
+        &target,
+        ks.account_id,
+        ks.device_seed,
+        ks.genesis_wire.clone(),
+        quota,
+    )
+    .unwrap();
 }
 
 /// Joins another computer, called `name`, to the account of `first` and backs it

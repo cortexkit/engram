@@ -47,7 +47,9 @@ mod tests {
 }
 
 #[cfg(feature = "client")]
-pub use client::{open, open_metadata, seal, seal_with_machine, ComputerMetadata};
+pub use client::{
+    open, open_metadata, seal, seal_metadata, seal_with_machine, ComputerMetadata, Registration,
+};
 
 #[cfg(feature = "client")]
 mod client {
@@ -57,17 +59,35 @@ mod client {
     use chacha20poly1305::{XChaCha20Poly1305, XNonce};
     use zeroize::Zeroizing;
 
+    #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+    pub struct Registration {
+        pub fingerprint: String,
+        pub enrollment_id: String,
+    }
+
+    impl Registration {
+        pub fn from_parts(fingerprint: &str, enrollment_id: &str) -> Option<Self> {
+            (!fingerprint.is_empty() && !enrollment_id.is_empty()).then(|| Self {
+                fingerprint: fingerprint.to_owned(),
+                enrollment_id: enrollment_id.to_owned(),
+            })
+        }
+    }
+
     #[derive(Serialize, Deserialize)]
-    struct Plaintext<'a> {
+    struct Plaintext<'a, R> {
         v: u8,
         name: &'a str,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<&'a str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registration: Option<R>,
     }
 
     pub struct ComputerMetadata {
         pub name: String,
         pub machine: Option<String>,
+        pub registration: Option<Registration>,
     }
 
     fn cipher(
@@ -107,7 +127,53 @@ mod client {
         name: &str,
         machine: Option<&str>,
     ) -> Option<DeviceNameRecord> {
-        if name.is_empty() || name.chars().count() > MAX_NAME_SCALARS {
+        seal_plaintext(
+            bmk,
+            keyset_id,
+            account,
+            device,
+            epoch,
+            Plaintext {
+                v: 1,
+                name,
+                machine,
+                registration: None,
+            },
+        )
+    }
+
+    pub fn seal_metadata(
+        bmk: &[u8; 32],
+        keyset_id: &[u8; 16],
+        account: &[u8; 16],
+        device: [u8; 16],
+        epoch: u32,
+        metadata: &ComputerMetadata,
+    ) -> Option<DeviceNameRecord> {
+        seal_plaintext(
+            bmk,
+            keyset_id,
+            account,
+            device,
+            epoch,
+            Plaintext {
+                v: 1,
+                name: &metadata.name,
+                machine: metadata.machine.as_deref(),
+                registration: metadata.registration.as_ref(),
+            },
+        )
+    }
+
+    fn seal_plaintext(
+        bmk: &[u8; 32],
+        keyset_id: &[u8; 16],
+        account: &[u8; 16],
+        device: [u8; 16],
+        epoch: u32,
+        plaintext: Plaintext<'_, &Registration>,
+    ) -> Option<DeviceNameRecord> {
+        if plaintext.name.is_empty() || plaintext.name.chars().count() > MAX_NAME_SCALARS {
             return None;
         }
         let mut record = DeviceNameRecord {
@@ -115,14 +181,7 @@ mod client {
             epoch,
             sealed: Vec::new(),
         };
-        let bytes = Zeroizing::new(
-            rmp_serde::to_vec_named(&Plaintext {
-                v: 1,
-                name,
-                machine,
-            })
-            .ok()?,
-        );
+        let bytes = Zeroizing::new(rmp_serde::to_vec_named(&plaintext).ok()?);
         let mut nonce = [0; NONCE_LEN];
         getrandom::getrandom(&mut nonce).ok()?;
         let ciphertext = cipher(bmk, keyset_id, account, &record)
@@ -148,12 +207,25 @@ mod client {
         account: &[u8; 16],
         record: &DeviceNameRecord,
     ) -> Option<ComputerMetadata> {
+        #[derive(Default, Deserialize)]
+        struct OptionalRegistration<'a> {
+            fingerprint: Option<&'a str>,
+            enrollment_id: Option<&'a str>,
+        }
+
         let bytes = decrypt(bmk, keyset_id, account, record)?;
-        let Plaintext { v, name, machine } = rmp_serde::from_slice(bytes.as_slice()).ok()?;
+        let Plaintext {
+            v,
+            name,
+            machine,
+            registration,
+        } = rmp_serde::from_slice::<Plaintext<'_, OptionalRegistration<'_>>>(&bytes).ok()?;
         (v == 1 && !name.is_empty() && name.chars().count() <= MAX_NAME_SCALARS).then(|| {
             ComputerMetadata {
                 name: name.to_owned(),
                 machine: machine.map(str::to_owned),
+                registration: registration
+                    .and_then(|row| Registration::from_parts(row.fingerprint?, row.enrollment_id?)),
             }
         })
     }
@@ -199,5 +271,36 @@ mod client {
         let current = open_metadata(&bmk, &keyset, &account, &record).unwrap();
         assert_eq!(current.name, name);
         assert_eq!(current.machine, None);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn device_name_with_registration_fits_and_released_reader_reads_name_and_machine() {
+        // The plaintext layout shipped in 0.1.3.
+        #[derive(Serialize, Deserialize)]
+        struct Plaintext<'a> {
+            v: u8,
+            name: &'a str,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            machine: Option<&'a str>,
+        }
+
+        let (bmk, keyset, account, device) = ([1; 32], [2; 16], [3; 16], [4; 16]);
+        let machine = "0123456789abcdef0123456789abcdef";
+        let metadata = ComputerMetadata {
+            name: "🌳".repeat(MAX_NAME_SCALARS),
+            machine: Some(machine.to_owned()),
+            registration: Registration::from_parts(machine, "01KPN6DWE00000000000000001"),
+        };
+        let record = seal_metadata(&bmk, &keyset, &account, device, 0, &metadata).unwrap();
+        assert!(record.sealed.len() < MAX_SEALED_LEN);
+        let bytes = decrypt(&bmk, &keyset, &account, &record).unwrap();
+        let legacy: Plaintext<'_> = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(
+            (legacy.v, legacy.name, legacy.machine),
+            (1, metadata.name.as_str(), Some(machine))
+        );
+        let current = open_metadata(&bmk, &keyset, &account, &record).unwrap();
+        assert!(current.registration.is_some() && current.registration == metadata.registration);
     }
 }
