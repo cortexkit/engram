@@ -790,7 +790,9 @@ impl EngramStore {
                 return Ok(CutOutcome::refused("archive_not_written"));
             }
             if !source.row.handoff_started {
-                latch_source(conn, &mut source.row, true)?;
+                if let Some(refusal) = latch_source(conn, &mut source.row, true)? {
+                    return Ok(refusal);
+                }
                 drop_source_reservation(conn, id)?;
             }
             Ok(CutOutcome::Row(source.row))
