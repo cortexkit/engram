@@ -160,10 +160,12 @@ transaction. There is no session DO, cross-DO settlement outbox, asynchronous
 settlement acknowledgement or separate roots attestation.
 The account cap of 64 active batches is shared by session and publish batches.
 Both Open and Resolving batches count; their ids block overlapping claims until
-settlement. Replaying an existing batch does not consume another slot. A session
-checkpoint claims all new tails in one batch and its token in a second batch;
-a fold claims its objects and token together. A backlog of tails therefore does
-not fill the claim directory before its own CAS can settle the batches.
+settlement. Replaying an existing batch does not consume another slot. An
+ordinary checkpoint seals the new tails and token first and claims them in one
+batch. Folds, including the first cloud copy of a previously local history,
+also claim their frozen objects and token together.
+Recovery of a previously claimed tail can issue a separate claim for a fresh
+token without claiming the tail again.
 
 A lost CAS reply is not a refusal. Read `container_read` and compare the exact
 candidate sequence, token object id, token digest and signed-header hash before
@@ -209,6 +211,19 @@ locally: advance and persist `claim_seq`, clear that attempt and report
 old object id. Successful upload completion durably stores the plaintext/wire
 bindings and receipt before clearing pending state; token replacement is a
 separate step.
+
+A checkpoint journals the sealed token and exact tail bindings before claiming
+them together. It saves the batch grants before the first PUT and saves each
+upload receipt separately, so a failed PUT does not repeat one already proven.
+The compare-and-swap intent becomes visible in the same store transaction as
+all of its upload receipts. Until then, a released writer that does not support
+claiming a checkpoint's objects together sees only the retained WAL and
+confirmed head and may send a new proposal with fresh IDs. Once that transaction
+is durable, either writer can finish the saved CAS or identify an already-committed
+head by readback.
+A term change or a token PUT collision can leave the slabs valid while requiring
+a replacement token. A refused whole claim or an expired batch cannot prove
+either upload.
 
 ## Writer scenario matrix
 

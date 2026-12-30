@@ -3401,6 +3401,17 @@ pub(crate) fn f1_token_collision_remints(deleting: bool) {
         .iter()
         .all(|proof| proof.object_id.0 != object));
     let refused_requests = proxy.take_requests();
+    let slab = refused_requests
+        .iter()
+        .filter_map(|r| r.json_body.as_ref())
+        .filter(|body| body["operation"] == "v3.session_claim_batch")
+        .flat_map(|body| body["claims"].as_array().unwrap())
+        .map(|value| {
+            serde_json::from_value::<engram_core::client_ops::PublishClaim>(value.clone()).unwrap()
+        })
+        .find(|claim| claim.object_type == engram_core::envelope::ObjectType::Slab as u8)
+        .unwrap()
+        .object_id;
     if !deleting {
         assert!(
             refused_requests
@@ -3424,13 +3435,25 @@ pub(crate) fn f1_token_collision_remints(deleting: bool) {
     let current = current.unwrap();
     assert_eq!(current.head.seq, 1);
     assert_ne!(current.head.token_object_id.unwrap().0, object);
+    let retried = proxy.take_requests();
     assert!(
-        !proxy
-            .take_requests()
+        !retried
             .iter()
             .any(|r| r.method == "PUT" && r.path.ends_with(&hex16(&object))),
         "the refused id must never be retried"
     );
+    let (_, token) = read_current_session_token(&target, &ks, session, ObjectReadCaller::Other)
+        .unwrap()
+        .unwrap();
+    if deleting {
+        // The whole claim was refused; it conferred no grant for the slab.
+        assert_ne!(token.body.tails[0].object_id, slab);
+    } else {
+        assert_eq!(token.body.tails[0].object_id, slab);
+        assert!(!retried
+            .iter()
+            .any(|r| r.method == "PUT" && r.path.ends_with(&hex16(&slab))));
+    }
     assert_eq!(store.session_wal_watermark(session).unwrap(), 1);
 }
 
