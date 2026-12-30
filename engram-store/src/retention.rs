@@ -159,7 +159,7 @@ pub(crate) fn floor_state(
 
 pub(crate) fn floor_state_in(
     conn: &rusqlite::Connection,
-    history: &HistoryTables,
+    history: &ResolvedHistory<'_>,
     session: [u8; 16],
     stream: &str,
 ) -> rusqlite::Result<Option<FloorState>> {
@@ -213,7 +213,7 @@ pub(crate) fn indexed_state(
 
 pub(crate) fn indexed_state_in(
     conn: &rusqlite::Connection,
-    history: &HistoryTables,
+    history: &ResolvedHistory<'_>,
     session: [u8; 16],
     stream: &str,
     end: u64,
@@ -239,13 +239,9 @@ pub(crate) fn covered_offset(
     stream: &str,
     seq: u64,
 ) -> rusqlite::Result<Option<u64>> {
-    let HistoryTables {
-        index,
-        index_by_stream,
-        ..
-    } = resolve_history(conn, HistoryScope::Live(session))?;
+    let HistoryTables { index, .. } = resolve_history(conn, HistoryScope::Live(session))?;
     let floor = committed_floor(conn, session, stream)?;
-    let end: Option<i64> = conn.query_row(&format!("SELECT MAX(end_offset) FROM {index} INDEXED BY {index_by_stream} WHERE session_ref=?1 AND stream=?2 AND seq<=?3 AND end_offset>?4"),params![session,stream,sql_u64(seq)?,floor.map(sql_u64).transpose()?.unwrap_or(-1)],|r| r.get(0))?;
+    let end: Option<i64> = conn.query_row(&format!("SELECT MAX(end_offset) FROM {index_seek} WHERE session_ref=?1 AND stream=?2 AND seq<=?3 AND end_offset>?4", index_seek = index.indexed("")),params![session,stream,sql_u64(seq)?,floor.map(sql_u64).transpose()?.unwrap_or(-1)],|r| r.get(0))?;
     Ok(end.map(|v| v as u64).into_iter().chain(floor).max())
 }
 
@@ -264,7 +260,6 @@ pub(crate) fn arrived_end(
     let HistoryTables {
         offsets,
         index,
-        index_by_stream,
         records,
         ..
     } = resolve_history(conn, HistoryScope::Live(session))?;
@@ -288,8 +283,9 @@ pub(crate) fn arrived_end(
     let floor = floor_state(conn, session, stream)?.map_or(0, |state| state.0);
     let indexed: Option<u64> = conn.query_row(
         &format!(
-            "SELECT MAX(end_offset) FROM {index} INDEXED BY {index_by_stream}
-         WHERE session_ref=?1 AND stream=?2"
+            "SELECT MAX(end_offset) FROM {index_seek}
+         WHERE session_ref=?1 AND stream=?2",
+            index_seek = index.indexed("")
         ),
         params![session, stream],
         |r| get_optional_unsigned(r, 0),
@@ -330,7 +326,6 @@ pub(crate) fn lower_ends_to_arrived(
         offsets,
         floors,
         index,
-        index_by_stream,
         ..
     } = resolve_history(conn, only.map_or(HistoryScope::AllLive, HistoryScope::Live))?;
     let unindexed = conn
@@ -341,9 +336,10 @@ pub(crate) fn lower_ends_to_arrived(
                ON f.session_ref=o.session_ref AND f.stream=o.stream
              WHERE (?1 IS NULL OR o.session_ref=?1) AND o.end_offset>COALESCE(f.floor,0)
                AND NOT EXISTS(
-                   SELECT 1 FROM {index} i INDEXED BY {index_by_stream}
+                   SELECT 1 FROM {index_seek_i}
                    WHERE i.session_ref=o.session_ref AND i.stream=o.stream
-                     AND i.end_offset=o.end_offset)"
+                     AND i.end_offset=o.end_offset)",
+            index_seek_i = index.indexed(" i")
         ))?
         .query_map([only], |row| {
             Ok((
@@ -374,8 +370,10 @@ pub(crate) fn lower_ends_to_arrived(
         if arrived > 0 {
             conn.execute(
                 &format!(
-                    "UPDATE {offsets} SET end_offset=?3
-                 WHERE session_ref=?1 AND stream=?2"
+                    "UPDATE {target} SET end_offset=?3
+                 WHERE {generation}session_ref=?1 AND stream=?2",
+                    target = offsets.write()?.table,
+                    generation = offsets.write()?.filter(offsets.write()?.table)
                 ),
                 params![session, stream, sql_u64(arrived)?],
             )?;
@@ -383,7 +381,11 @@ pub(crate) fn lower_ends_to_arrived(
         }
         for table in [offsets, floors] {
             conn.execute(
-                &format!("DELETE FROM {table} WHERE session_ref=?1 AND stream=?2"),
+                &format!(
+                    "DELETE FROM {target} WHERE {generation}session_ref=?1 AND stream=?2",
+                    target = table.write()?.table,
+                    generation = table.write()?.filter(table.write()?.table)
+                ),
                 params![session, stream],
             )?;
         }
@@ -503,7 +505,7 @@ fn write_confirmed_state_inner(
         let found = local_only && lost == Some(local_floor);
         if found && reopen_at_module_trim(conn, session, &s.label, s.floor)? {
             super::hub_cuts::lost::forget(conn, session, &s.label)?;
-            conn.execute(&format!("UPDATE {offsets} SET end_offset=MAX(end_offset,?3) WHERE session_ref=?1 AND stream=?2"),params![session,s.label,sql_u64(s.end)?])?;
+            conn.execute(&format!("UPDATE {target} SET end_offset=MAX(end_offset,?3) WHERE {generation}session_ref=?1 AND stream=?2", target = offsets.write()?.table, generation = offsets.write()?.filter(offsets.write()?.table)),params![session,s.label,sql_u64(s.end)?])?;
             request_floor(conn, session, &s.label, s.floor)?;
             continue;
         }
@@ -520,7 +522,7 @@ fn write_confirmed_state_inner(
                     |row| get_unsigned(row, 0),
                 )
                 .optional()?;
-            conn.execute(&format!("INSERT INTO {floors}(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail"), params![session,s.label,sql_u64(s.floor)?,s.sha_chaining,s.sha_tail])?;
+            conn.execute(&format!("INSERT INTO {insertion} ON CONFLICT({key}) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail", insertion = floors.write()?.insert("session_ref,stream,floor,sha_chaining,sha_tail", "?1,?2,?3,?4,?5"), key = floors.write()?.key("stream")), params![session,s.label,sql_u64(s.floor)?,s.sha_chaining,s.sha_tail])?;
             if s.floor > local_floor && requested.is_some_and(|requested| requested >= s.floor) {
                 record_module_trim(conn, session, &s.label)?;
             }
@@ -531,7 +533,7 @@ fn write_confirmed_state_inner(
                 )?;
             }
         }
-        conn.execute(&format!("INSERT INTO {offsets}(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)"),params![session,s.label,sql_u64(s.end)?])?;
+        conn.execute(&format!("INSERT INTO {insertion} ON CONFLICT({key}) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)", insertion = offsets.write()?.insert("session_ref,stream,end_offset", "?1,?2,?3"), key = offsets.write()?.key("stream")),params![session,s.label,sql_u64(s.end)?])?;
         conn.execute("INSERT INTO session_trim_requests(session_ref,stream,requested_floor) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET requested_floor=MAX(requested_floor,excluded.requested_floor)",params![session,s.label,sql_u64(s.floor)?])?;
     }
     container_removal::forget(conn, session)?;
@@ -600,7 +602,7 @@ pub(crate) fn cloud_commit_reservations(
 
 pub(crate) fn check_stream_capacity(
     conn: &rusqlite::Connection,
-    history: &HistoryTables,
+    history: &ResolvedHistory<'_>,
     session: [u8; 16],
     stream: &str,
 ) -> rusqlite::Result<()> {
@@ -929,6 +931,7 @@ enum LeaseWrite {
 
 impl EngramStore {
     pub fn clear_session_authority_v3(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| clear_session_authority_v3_rows(conn, Some(session)))
     }
 
@@ -1046,6 +1049,7 @@ impl EngramStore {
         &self,
         session: [u8; 16],
     ) -> Result<Option<SessionConfirmedState>, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn(|conn| confirmed_state(conn, session))
             .map_err(Into::into)
@@ -1279,18 +1283,18 @@ impl EngramStore {
                 if held.as_deref().is_some_and(|v|v!=bytes) { return Err(store_conflict("import WAL bytes conflict")); }
             }
             if held_len.is_none() {
-                conn.execute(&format!("INSERT INTO {records}(session_ref,seq,bytes) VALUES(?1,?2,?3)"),params![session,sql_u64(seq)?,bytes])?;
+                conn.execute(&format!("INSERT INTO {insertion}", insertion = records.write()?.insert("session_ref,seq,bytes", "?1,?2,?3")),params![session,sql_u64(seq)?,bytes])?;
             }
             if !indexed_matches {
                 // Unindexed legacy bytes and stale SHA state cannot use the
                 // digest fast path. Restore their index from the verified chain.
-                conn.execute(&format!("DELETE FROM {index} WHERE session_ref=?1 AND seq=?2"),params![session,sql_u64(seq)?])?;
+                conn.execute(&format!("DELETE FROM {target} WHERE {generation}session_ref=?1 AND seq=?2", target = index.write()?.table, generation = index.write()?.filter(index.write()?.table)),params![session,sql_u64(seq)?])?;
                 if let Some(running) = &running {
                     insert_session_record_index(conn,&history,session,seq,&frame,running)?;
                 }
             }
             let end = frame.offset.checked_add(frame.payload.len() as u64).ok_or_else(||index_error("session stream offset overflow"))?;
-            conn.execute(&format!("INSERT INTO {offsets}(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset WHERE end_offset<excluded.end_offset"),params![session,frame.stream,sql_u64(end)?])?;
+            conn.execute(&format!("INSERT INTO {insertion} ON CONFLICT({key}) DO UPDATE SET end_offset=excluded.end_offset WHERE end_offset<excluded.end_offset", insertion = offsets.write()?.insert("session_ref,stream,end_offset", "?1,?2,?3"), key = offsets.write()?.key("stream")),params![session,frame.stream,sql_u64(end)?])?;
             Ok(())
         })
     }
@@ -1299,6 +1303,7 @@ impl EngramStore {
         &self,
         session: [u8; 16],
     ) -> Result<BTreeSet<[u8; 16]>, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn(|conn| reserving_cuts(conn, session))
             .map_err(Into::into)
@@ -1312,6 +1317,7 @@ impl EngramStore {
         end: u64,
         plane_version: u64,
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
             let HistoryTables { offsets, index, records, .. } = resolve_history(conn, HistoryScope::Live(session))?;
             plane(plane_version)?;
@@ -1360,6 +1366,7 @@ impl EngramStore {
         stream: &str,
         start: u64,
     ) -> Result<Option<u64>, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn(|conn| {
                 Ok(conn
@@ -1418,7 +1425,7 @@ impl EngramStore {
             for (stream, floor) in &floors {
                 removed += conn.execute(
                     &format!(
-                        "DELETE FROM {index} WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3"
+                        "DELETE FROM {target} WHERE {generation}session_ref=?1 AND stream=?2 AND end_offset<=?3", target = index.write()?.table, generation = index.write()?.filter(index.write()?.table)
                     ),
                     params![session, stream, sql_u64(*floor)?],
                 )? as u64;
@@ -1444,7 +1451,7 @@ impl EngramStore {
                 let end = frame.offset.checked_add(frame.payload.len() as u64);
                 if end.is_some_and(|end| end <= *floor) {
                     removed += conn.execute(
-                        &format!("DELETE FROM {records} WHERE session_ref=?1 AND seq=?2"),
+                        &format!("DELETE FROM {target} WHERE {generation}session_ref=?1 AND seq=?2", target = records.write()?.table, generation = records.write()?.filter(records.write()?.table)),
                         params![session, seq],
                     )? as u64;
                 }
@@ -1458,8 +1465,9 @@ impl EngramStore {
         session: [u8; 16],
         stream: &str,
     ) -> Result<SessionTrimStatus, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
-            .with_conn(|conn| trim_status(conn, session, stream))
+            .with_conn_snapshot(|conn| trim_status(conn, session, stream))
             .map_err(Into::into)
     }
 
@@ -1564,6 +1572,7 @@ impl EngramStore {
         &self,
         session: [u8; 16],
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
             let plan =
                 load_plan(conn, session)?.ok_or_else(|| store_conflict("no matching fold plan"))?;
@@ -1637,6 +1646,7 @@ impl EngramStore {
         session: [u8; 16],
         hash: [u8; 32],
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
             let plan =
                 load_plan(conn, session)?.ok_or_else(|| store_conflict("no matching fold plan"))?;
@@ -1655,10 +1665,12 @@ impl EngramStore {
     }
 
     pub fn writer_fold_cas_sent(&self, session: [u8; 16]) -> Result<bool, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner.with_conn(|conn|Ok(conn.query_row("SELECT cas_sent FROM writer_fold_state WHERE session_ref=?1 AND pending_fold IS NOT NULL",params![session],|r|r.get::<_,i64>(0)).optional()?.unwrap_or(0)!=0)).map_err(Into::into)
     }
 
     pub fn compaction_cursor(&self, session: [u8; 16]) -> Result<Option<u64>, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn(|conn| {
                 Ok(conn
@@ -1682,6 +1694,7 @@ impl EngramStore {
         expected: Option<u64>,
         next: Option<u64>,
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
             active_unfenced(conn,session)?;
             if !reserving_cuts(conn,session)?.is_empty() { return Err(store_conflict("trim_cut_reserved")); }

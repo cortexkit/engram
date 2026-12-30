@@ -155,8 +155,9 @@ impl EngramStore {
         start: u64,
         coverage: TransferCoverage<'_>,
     ) -> Result<bool, EngramStoreError> {
+        self.require_session_scope(item.session_ref)?;
         self.inner
-            .with_read(|conn| valid(conn, item, start, coverage))
+            .with_read_snapshot(|conn| valid(conn, item, start, coverage))
             .map_err(Into::into)
     }
 
@@ -167,8 +168,12 @@ impl EngramStore {
         previous: Option<(&CutItem, u64)>,
         coverage: TransferCoverage<'_>,
     ) -> Result<(bool, bool), EngramStoreError> {
+        self.require_session_scope(item.session_ref)?;
+        if let Some((item, _)) = previous {
+            self.require_session_scope(item.session_ref)?;
+        }
         self.inner
-            .with_read(|conn| {
+            .with_read_snapshot(|conn| {
                 let current = valid(conn, item, start, coverage)?;
                 let previous = if let Some((item, start)) = previous.filter(|_| current) {
                     valid(conn, item, start, coverage)?

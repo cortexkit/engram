@@ -1867,7 +1867,7 @@ fn cloud_retention_tables_are_account_scoped_and_checkpoint_rows_are_not_importe
     }
     assert_eq!(
         s.inner
-            .with_conn(|conn| floor_state(conn, SESSION, STREAM))
+            .with_conn_snapshot(|conn| floor_state(conn, SESSION, STREAM))
             .unwrap()
             .map(|floor| floor.0),
         Some(0),

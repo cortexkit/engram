@@ -44,11 +44,13 @@ mod newest_backup;
 pub use newest_backup::{EarlierWipes, COPIED_COMPUTER_CODE};
 mod retention;
 mod session_history;
-#[doc(hidden)]
-pub use session_history::test_history_tables;
 use session_history::{
     append_record_conn, index_session_record, insert_session_record_index, resolve_history,
-    session_record_running_state, HistoryScope, HistoryTables,
+    session_record_running_state, HistoryScope, HistoryTables, ResolvedHistory,
+};
+#[doc(hidden)]
+pub use session_history::{
+    test_history_tables, SessionHistoryGeneration, SessionReadPosition, SESSION_HISTORY_CHANGED,
 };
 mod revoke_journal;
 pub use retention::*;
@@ -1470,6 +1472,11 @@ pub enum EngramStoreError {
 
 impl From<StoreError> for EngramStoreError {
     fn from(error: StoreError) -> Self {
+        if let StoreError::Io(io) = &error {
+            if let Some(conflict) = io.get_ref().and_then(|source| find_conflict(source)) {
+                return Self::Conflict(conflict);
+            }
+        }
         // Keep backend errors such as StorageFull typed for callers.
         find_conflict(&error)
             .map(Self::Conflict)
@@ -2602,11 +2609,6 @@ fn has_session_ref_column(
 /// `session_ref` column has to be placed in one of the lists above.
 fn backup_wipe_tables(conn: &rusqlite::Connection) -> Result<Vec<String>, rusqlite::Error> {
     let local_schema = hub_cuts::local_session_schema_ready(conn)?;
-    let history = if local_schema {
-        None
-    } else {
-        Some(resolve_history(conn, HistoryScope::AllLive)?)
-    };
     let mut session_tables = Vec::new();
     let mut backup_app_tables = Vec::new();
     for table in module_tables(conn)? {
@@ -2628,12 +2630,7 @@ fn backup_wipe_tables(conn: &rusqlite::Connection) -> Result<Vec<String>, rusqli
         if !has_session_ref_column(conn, &table)? {
             return Err(store_conflict("backup_wipe_unclassified_table"));
         }
-        // A pre-hub wipe can delete history. Use the same names as other
-        // history statements even when the table was found in the inventory.
-        let history_table = history
-            .as_ref()
-            .and_then(|history| history.names().into_iter().find(|name| *name == table));
-        session_tables.push(history_table.map_or(table, str::to_owned));
+        session_tables.push(table);
     }
     // With hub routes, shared cut tables are cleared row-by-row. An older
     // migration prefix retains the original whole-table wipe, including WAL.
@@ -2711,54 +2708,6 @@ impl EngramStore {
         signal: std::sync::Arc<dyn Fn() + Send + Sync>,
     ) -> SessionChangeSubscription {
         self.session_changes.subscribe(session, signal)
-    }
-
-    fn with_session_change<T>(
-        &self,
-        session: Option<[u8; 16]>,
-        f: impl FnOnce(&rusqlite::Connection) -> Result<T, rusqlite::Error>,
-    ) -> Result<T, EngramStoreError> {
-        let result = self.with_conn_fenced(f)?;
-        self.session_changes.notify(session);
-        Ok(result)
-    }
-
-    fn with_conn_fenced<T>(
-        &self,
-        f: impl FnOnce(&rusqlite::Connection) -> Result<T, rusqlite::Error>,
-    ) -> Result<T, EngramStoreError> {
-        // Capture typed conflicts before the storage wrapper turns them into text.
-        // Return the error through the transaction so the write rolls back.
-        let mut conflict = None;
-        let inner = &self.inner;
-        let result = inner.with_conn_fenced(|conn| {
-            let result = (|| {
-                if let Some(expected) = self.enrollment_generation {
-                    let current: i64 = conn.query_row(
-                        "SELECT enrollment_generation FROM generation_seq_watermark WHERE id=1",
-                        [],
-                        |row| row.get(0),
-                    )?;
-                    if current != expected {
-                        return Err(store_conflict("enrollment_changed"));
-                    }
-                }
-                let result = f(conn);
-                if result.is_ok() {
-                    // This fence covers every lease mutation, including bulk clears.
-                    self.renewable_lease_hint.invalidate();
-                }
-                result
-            })();
-            if let Err(error) = &result {
-                conflict = find_conflict(error);
-            }
-            result
-        });
-        match (result, conflict) {
-            (Err(_), Some(conflict)) => Err(EngramStoreError::Conflict(conflict)),
-            (result, _) => result.map_err(Into::into),
-        }
     }
 
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, EngramStoreError> {
@@ -4450,6 +4399,7 @@ impl EngramStore {
     /// Register a lineage only once. Retrying registration must not replace a
     /// lease that has subsequently been acquired or advanced.
     pub fn initialize_lease_state(&self, row: &LeaseRow) -> Result<(), EngramStoreError> {
+        self.require_session_scope(row.session_ref)?;
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO lease_state
@@ -4479,6 +4429,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<LeaseLossCause>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         let value: Option<String> = self.inner.with_conn(|conn| {
             conn.query_row(
                 "SELECT loss_cause FROM lease_state WHERE session_ref = ?1",
@@ -4503,6 +4454,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<(u64, u64)>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner.with_conn(|conn| conn.query_row(
             "SELECT retry_at_unix_ms,debounce_ms FROM session_writer_schedule WHERE session_ref=?1",
             params![session_ref], |row| Ok((row.get::<_,i64>(0)? as u64,row.get::<_,i64>(1)? as u64))
@@ -4515,6 +4467,7 @@ impl EngramStore {
         retry_at: u64,
         debounce_ms: u64,
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.with_conn_fenced(|conn| {
             conn.execute("INSERT INTO session_writer_schedule VALUES(?1,?2,?3) ON CONFLICT(session_ref) DO UPDATE SET retry_at_unix_ms=excluded.retry_at_unix_ms,debounce_ms=excluded.debounce_ms",
                 params![session_ref,sql_u64(retry_at)?,sql_u64(debounce_ms)?])?;
@@ -4527,6 +4480,7 @@ impl EngramStore {
         session_ref: [u8; 16],
         cause: Option<LeaseLossCause>,
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "UPDATE lease_state SET loss_cause = ?2 WHERE session_ref = ?1",
@@ -4577,6 +4531,7 @@ impl EngramStore {
         session_ref: [u8; 16],
         watermark: u64,
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO session_watermarks(session_ref,durable_watermark,updated_at) VALUES(?1,?2,unixepoch())
@@ -4592,6 +4547,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<u64>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner
             .with_conn(|conn| {
                 Ok(conn
@@ -4614,6 +4570,7 @@ impl EngramStore {
         pub_ok: LeasePubOk,
         cloud_durable: bool,
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.with_conn_fenced(|conn| {
             conn.execute("UPDATE lease_state SET classification_term = ?2, classification_token_hash = ?3, classification_cloud_durable = ?4, pub_ok = ?5, updated_at = unixepoch() WHERE session_ref = ?1", params![session_ref, sql_u64(term)?, base_token_hash, i64::from(cloud_durable), pub_ok.as_str()])?;
             Ok(())
@@ -4622,6 +4579,7 @@ impl EngramStore {
     }
 
     pub fn put_session_root(&self, row: &SessionRootRow) -> Result<(), EngramStoreError> {
+        self.require_session_scope(row.session_ref)?;
         self.with_conn_fenced(|conn| {
             let current = conn.query_row("SELECT last_verified_token_hash, token_seq FROM session_roots WHERE session_ref = ?1", params![row.session_ref], |r| Ok((fixed_bytes::<32>(r.get::<_, Vec<u8>>(0)?, "session root hash must be 32 bytes")?, r.get::<_, i64>(1)?))).optional()?;
             if let Some((hash, seq)) = current {
@@ -4639,6 +4597,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<SessionRootRow>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner.with_conn(|conn| conn.query_row("SELECT last_verified_token_hash, token_seq FROM session_roots WHERE session_ref = ?1", params![session_ref], |r| Ok(SessionRootRow { session_ref, last_verified_token_hash: fixed_bytes::<32>(r.get::<_, Vec<u8>>(0)?, "session root hash must be 32 bytes")?, token_seq: r.get::<_, i64>(1)? as u64 })).optional()).map_err(Into::into)
     }
 
@@ -4647,6 +4606,7 @@ impl EngramStore {
         session_ref: [u8; 16],
         base_token_hash: [u8; 32],
     ) -> Result<[u8; 16], EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.with_conn_fenced(|conn| {
             conn.execute("INSERT OR IGNORE INTO fork_nonces(session_ref,base_token_hash,nonce) VALUES(?1,?2,randomblob(16))", params![session_ref, base_token_hash])?;
             let nonce: Vec<u8> = conn.query_row("SELECT nonce FROM fork_nonces WHERE session_ref = ?1 AND base_token_hash = ?2", params![session_ref, base_token_hash], |r| r.get(0))?;
@@ -4659,6 +4619,7 @@ impl EngramStore {
         session_ref: [u8; 16],
         claim_seq: u64,
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO writer_claim_watermarks(session_ref,claim_seq) VALUES(?1,?2)
@@ -4671,6 +4632,7 @@ impl EngramStore {
     }
 
     pub fn writer_claim_seq(&self, session_ref: [u8; 16]) -> Result<Option<u64>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner
             .with_conn(|conn| {
                 Ok(conn
@@ -4744,6 +4706,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<([u8; 16], bool)>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner
             .with_conn(|conn| cut_fence(conn, session_ref))
             .map_err(Into::into)
@@ -4759,6 +4722,7 @@ impl EngramStore {
         token_hash: [u8; 32],
         foreign: bool,
     ) -> Result<bool, EngramStoreError> {
+        self.require_session_scope(expected.session_ref)?;
         self.with_conn_fenced(|conn| {
             Ok(conn.execute("UPDATE lease_state SET state='local_only',classification_term=?2,classification_token_hash=?3,classification_cloud_durable=NULL,acquire_id=NULL,renewal_deadline_unix_ms=NULL,loss_cause=?4,forced=0 WHERE session_ref=?1 AND state=?5 AND classification_term IS ?6 AND acquire_id IS ?7 AND renewal_deadline_unix_ms IS ?8 AND last_token_hash IS ?9 AND pub_ok=?10",params![expected.session_ref,sql_u64(term)?,token_hash,if foreign {"foreign_holder"} else {"expired"},expected.state.as_str(),expected.classification_term.map(sql_u64).transpose()?,expected.acquire_id,expected.renewal_deadline_unix_ms.map(sql_u64).transpose()?,expected.last_token_hash,expected.pub_ok.as_str()])?==1)
         })
@@ -4867,6 +4831,7 @@ impl EngramStore {
         previous: &str,
         next: &str,
     ) -> Result<CutOutcome, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
             let Some(mut row) = cut_load(conn, id)? else {
                 return Ok(CutOutcome::refused("not_found"));
@@ -4892,6 +4857,7 @@ impl EngramStore {
         session_ref: [u8; 16],
         uploaded_through: u64,
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.with_conn_fenced(|conn| {
             hub_cuts::check_hub_writer(conn, session_ref)?;
             conn.execute(
@@ -4910,6 +4876,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<u64>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner
             .with_conn(|conn| {
                 Ok(conn
@@ -4927,6 +4894,7 @@ impl EngramStore {
     /// Persist writer fold counters independently from uploaded-tail state so
     /// the next admission evaluates the same fold triggers after a restart.
     pub fn put_writer_fold_state(&self, state: &WriterFoldState) -> Result<(), EngramStoreError> {
+        self.require_session_scope(state.session_ref)?;
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO writer_fold_state(session_ref,barrier_count,tail_bytes,last_fold_unix_ms)
@@ -4951,6 +4919,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<WriterFoldState>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner
             .with_conn(|conn| {
                 conn.query_row(
@@ -5446,6 +5415,7 @@ impl EngramStore {
         token_seq: u64,
         roots: &[[u8; 16]],
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         let mut roots = roots.to_vec();
         roots.sort_unstable();
         roots.dedup();
@@ -5485,6 +5455,7 @@ impl EngramStore {
         token_seq: u64,
         roots: &[[u8; 16]],
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(expected.session_ref)?;
         let expected_roots: Vec<u8> = expected.roots.iter().flatten().copied().collect();
         let mut roots = roots.to_vec();
         roots.sort_unstable();
@@ -5583,6 +5554,7 @@ impl EngramStore {
         token_seq: u64,
         roots: &[[u8; 16]],
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(expected.session_ref)?;
         let expected_roots: Vec<u8> = expected.roots.iter().flatten().copied().collect();
         let mut roots = roots.to_vec();
         roots.sort_unstable();
@@ -5652,6 +5624,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<SessionProtectedUnionRow>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         let raw = self.inner.with_conn(|conn| {
             conn.query_row(
                 "SELECT token_object_id,token_seq,roots FROM session_protected_unions WHERE session_ref=?1",
@@ -5700,6 +5673,7 @@ impl EngramStore {
         &self,
         claim: &PendingTailClaimRow,
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(claim.session_ref)?;
         self.with_conn_fenced(|conn| {
             let changed = conn.execute(
                 "INSERT INTO pending_tail_claims(session_ref,claim_seq,first_seq,last_seq,object_id,wire_len,wire_b3,account_generation,key_epoch)
@@ -5733,6 +5707,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<PendingTailClaimRow>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner
             .with_conn(|conn| {
                 conn.query_row(
@@ -5759,6 +5734,7 @@ impl EngramStore {
     }
 
     pub fn clear_pending_tail_claim(&self, session_ref: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "DELETE FROM pending_tail_claims WHERE session_ref=?1",
@@ -5794,6 +5770,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<Vec<u8>>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner
             .with_conn(|conn| {
                 conn.query_row(
@@ -5810,6 +5787,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<StoredWriterFold>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         let bytes: Option<Vec<u8>> = self.inner.with_conn(|conn| {
             conn.query_row(
                 "SELECT pending_fold FROM writer_fold_state WHERE session_ref=?1",
@@ -5889,6 +5867,7 @@ impl EngramStore {
         session_ref: [u8; 16],
         token_header_hash: [u8; 32],
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.with_conn_fenced(|conn| {
             let bytes: Vec<u8> = conn.query_row(
                 "SELECT pending_fold FROM writer_fold_state WHERE session_ref=?1",
@@ -6007,6 +5986,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<WriterFoldWatermarks>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner.with_conn(|conn| {
             conn.query_row("SELECT covered_through,retention_floor,completed_token_seq,completed_header_hash FROM writer_fold_watermarks WHERE session_ref=?1", params![session_ref], |row| Ok(WriterFoldWatermarks {
                 covered_through: row.get::<_, i64>(0)? as u64,
@@ -6061,6 +6041,7 @@ impl EngramStore {
         session: [u8; 16],
         proof: &engram_core::cloud::v3::session::Uploaded,
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| insert_session_receipt_v3(conn, session, proof))
     }
 
@@ -6068,6 +6049,7 @@ impl EngramStore {
         &self,
         session: [u8; 16],
     ) -> Result<Vec<engram_core::cloud::v3::session::Uploaded>, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner.with_conn(|conn| {
             let mut statement = conn.prepare("SELECT batch_id,object_id,receipt FROM session_upload_receipts_v3 WHERE session_ref=?1 ORDER BY batch_id,object_id")?;
             let receipts = statement.query_map(params![session], |row| Ok(engram_core::cloud::v3::session::Uploaded {
@@ -6083,6 +6065,7 @@ impl EngramStore {
         &self,
         session: [u8; 16],
     ) -> Result<Option<u64>, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn(|conn| {
                 conn.query_row(
@@ -6218,39 +6201,12 @@ impl EngramStore {
             .is_some_and(|journal| journal.phase != "complete"))
     }
 
-    pub fn put_session_cas_intent_v3(
-        &self,
-        session: [u8; 16],
-        request: &[u8],
-    ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            let changed = conn.execute("INSERT INTO session_cas_intents_v3(session_ref,request) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET request=excluded.request WHERE request=excluded.request", params![session, request])?;
-            if changed != 1 { return Err(store_conflict("a different session CAS intent is live")); }
-            Ok(())
-        })
-    }
-
-    pub fn session_cas_intent_v3(
-        &self,
-        session: [u8; 16],
-    ) -> Result<Option<Vec<u8>>, EngramStoreError> {
-        self.inner
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT request FROM session_cas_intents_v3 WHERE session_ref=?1",
-                    params![session],
-                    |row| row.get(0),
-                )
-                .optional()
-            })
-            .map_err(Into::into)
-    }
-
     pub fn clear_session_cas_intent_v3(
         &self,
         session: [u8; 16],
         expected: &[u8],
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "DELETE FROM session_cas_intents_v3 WHERE session_ref=?1 AND request=?2",
@@ -6271,6 +6227,7 @@ impl EngramStore {
         token: [u8; 16],
         action: SessionCasRetryV3,
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
             let current: Option<Vec<u8>> = conn.query_row("SELECT request FROM session_cas_intents_v3 WHERE session_ref=?1", params![session], |row| row.get(0)).optional()?;
             if current.as_deref() != Some(request) { return Err(store_conflict("CAS refusal no longer names the live intent")); }
@@ -6304,6 +6261,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Vec<CompletedTailUploadRow>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         let mut tails = self.inner.with_conn(|conn| {
             let mut stmt =
                 conn.prepare("SELECT binding FROM completed_tail_uploads WHERE session_ref=?1")?;
@@ -6329,6 +6287,7 @@ impl EngramStore {
         session_ref: [u8; 16],
         object_id: [u8; 16],
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "DELETE FROM completed_tail_uploads WHERE session_ref=?1 AND object_id=?2",
@@ -6527,6 +6486,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<LeaseRow>, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner
             .with_conn(|conn| {
                 conn.query_row(
@@ -7312,11 +7272,11 @@ mod tests {
 
     fn session_wal_rows(s: &EngramStore, session_ref: [u8; 16]) -> Vec<(u64, Vec<u8>)> {
         s.inner
-            .with_conn(|conn| {
+            .with_conn_snapshot(|conn| {
                 let mut statement = conn.prepare(&format!(
                     "SELECT seq,bytes FROM {records}
                      WHERE session_ref=?1 ORDER BY seq",
-                    records = crate::test_history_tables().records
+                    records = resolve_history(conn, HistoryScope::Live(session_ref))?.records
                 ))?;
                 let rows = statement
                     .query_map(params![session_ref], |row| {
@@ -11116,7 +11076,7 @@ mod tests {
             older.migrate(NS, migrations_before(46)).unwrap();
             older.with_conn_fenced(|conn| {
                 conn.execute("INSERT INTO writer_fold_state(session_ref,barrier_count,tail_bytes,last_fold_unix_ms,cumulative_archive_index,pending_claim_seq,pending_archive_index) VALUES(?1,64,4096,1234,X'010203',9,X'04FF00800506')", params![[5u8; 16]])?;
-                conn.execute(&format!("INSERT INTO {records}(session_ref,seq,bytes) VALUES(?1,1,?2),(?1,2,?3)", records = crate::test_history_tables().records), params![[5u8; 16], b"one".as_slice(), b"two".as_slice()])?;
+                conn.execute(&format!("INSERT INTO {records}(session_ref,seq,bytes) VALUES(?1,1,?2),(?1,2,?3)", records = session_history::PRE_GENERATIONS.records), params![[5u8; 16], b"one".as_slice(), b"two".as_slice()])?;
                 Ok(())
             }).unwrap();
         }
@@ -13143,7 +13103,7 @@ mod tests {
             assert!(s.get_lease_state(session).unwrap().is_none());
             assert_eq!(s.locally_held_containers().unwrap(), vec![session]);
             s.inner
-                .with_conn(|conn| {
+                .with_conn_snapshot(|conn| {
                     assert_eq!(
                         retention::floor_state(conn, session, "reserved:a")?.map(|v| v.0),
                         Some(3)

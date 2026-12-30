@@ -654,6 +654,18 @@ impl EngramState {
         session_ref: [u8; 16],
         store: &engram_store::EngramStore,
     ) -> Result<(), (String, String)> {
+        crate::state::with_session_history(store, session_ref, |store| {
+            self.complete_takeover_verify_at(target, ks, session_ref, store)
+        })
+    }
+
+    fn complete_takeover_verify_at(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        store: &engram_store::EngramStore,
+    ) -> Result<(), (String, String)> {
         // Reads the whole history unless a receipt says it was read already.
         // The store deletes a receipt when another computer took the lease or
         // when this computer gave the conversation away. A fresh acquisition
@@ -682,7 +694,9 @@ impl EngramState {
             "takeover verification requires the module store".into(),
         ))?;
         let store = store.enrollment_scope().map_err(store_error)?;
-        self.verify_takeover(target, ks, session_ref, &store, false)
+        crate::state::with_session_history(&store, session_ref, |store| {
+            self.verify_takeover(target, ks, session_ref, store, false)
+        })
     }
 
     pub(crate) fn complete_recovery_verify(
@@ -693,7 +707,9 @@ impl EngramState {
         store: &engram_store::EngramStore,
     ) -> Result<(), (String, String)> {
         let store = store.enrollment_scope().map_err(store_error)?;
-        self.verify_takeover_with_receipt(target, ks, session_ref, &store)
+        crate::state::with_session_history(&store, session_ref, |store| {
+            self.verify_takeover_with_receipt(target, ks, session_ref, store)
+        })
     }
 
     pub(crate) fn complete_idle_wake_verify(
@@ -704,7 +720,9 @@ impl EngramState {
         store: &engram_store::EngramStore,
     ) -> Result<(), (String, String)> {
         let store = store.enrollment_scope().map_err(store_error)?;
-        self.verify_takeover_with_receipt(target, ks, session_ref, &store)
+        crate::state::with_session_history(&store, session_ref, |store| {
+            self.verify_takeover_with_receipt(target, ks, session_ref, store)
+        })
     }
 
     fn verify_takeover_with_receipt(

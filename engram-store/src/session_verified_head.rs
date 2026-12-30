@@ -181,12 +181,14 @@ impl EngramStore {
         session: [u8; 16],
         covered_seq: u64,
     ) -> Result<Option<Vec<SessionHistoryStream>>, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn_snapshot(|conn| index_streams(conn, session, covered_seq))
             .map_err(Into::into)
     }
 
     pub fn invalidate_session_history(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "DELETE FROM session_verified_heads WHERE session_ref=?1",
@@ -200,6 +202,7 @@ impl EngramStore {
         &self,
         session: [u8; 16],
     ) -> Result<Option<SessionHistoryReceipt>, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn_snapshot(|conn| {
                 let Some(receipt) = read(conn, session)? else {
@@ -219,6 +222,7 @@ impl EngramStore {
         from: u64,
         through: u64,
     ) -> Result<Option<Vec<SessionHistoryStream>>, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn_snapshot(|conn| {
                 let HistoryTables { index, .. } =
@@ -273,7 +277,10 @@ impl EngramStore {
         let roots: Vec<u8> = roots.into_iter().flatten().collect();
         self.with_session_change(Some(session), |conn| {
             hub_cuts::check_hub_writer(conn, session)?;
-            let current: Option<Vec<u8>> = conn.query_row("SELECT request FROM session_cas_intents_v3 WHERE session_ref=?1", params![session], |row| row.get(0)).optional()?;
+            // A saved request from replaced history is evidence about the
+            // previous cloud copy. The code deciding whether to reuse the
+            // previous cloud copy must reconcile it, not the live copy's writer.
+            let current = super::session_history::cas_intent(conn, session)?;
             if current.as_deref().is_some_and(|bytes| bytes != request) { return Err(store_conflict("session CAS intent changed")); }
             let changed = conn.execute("INSERT INTO session_protected_unions(session_ref,token_object_id,token_seq,roots) VALUES(?1,?2,?3,?4) ON CONFLICT(session_ref) DO UPDATE SET token_object_id=excluded.token_object_id,token_seq=excluded.token_seq,roots=excluded.roots WHERE excluded.token_seq>token_seq OR (excluded.token_seq=token_seq AND excluded.token_object_id=token_object_id AND excluded.roots=roots)", params![session,token,sql_u64(seq)?,roots])?;
             if changed != 1 { return Err(store_conflict("session protected union changed")); }

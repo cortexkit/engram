@@ -961,8 +961,19 @@ impl EngramState {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<(engram_store::LeaseRow, u64)>, String> {
-        use engram_store::LeaseState;
         let store = self.store.as_ref().ok_or("session store unavailable")?;
+        let scoped = store
+            .session_history_scope(session_ref)
+            .map_err(|error| error.to_string())?;
+        self.idle_session_release_candidate_at(session_ref, &scoped)
+    }
+
+    fn idle_session_release_candidate_at(
+        &self,
+        session_ref: [u8; 16],
+        store: &engram_store::EngramStore,
+    ) -> Result<Option<(engram_store::LeaseRow, u64)>, String> {
+        use engram_store::LeaseState;
         let row = store
             .get_lease_state(session_ref)
             .map_err(|e| e.to_string())?
@@ -1109,11 +1120,31 @@ impl EngramState {
         session_ref: [u8; 16],
         store: &engram_store::EngramStore,
     ) -> Result<IdleSessionRelease, String> {
+        crate::state::with_session_history(store, session_ref, |store| {
+            self.release_idle_session_at(target, ks, session_ref, store)
+                .map_err(|error| ("idle_release_failed".into(), error))
+        })
+        .or_else(|(code, detail)| {
+            if code == engram_store::SESSION_HISTORY_CHANGED {
+                Ok(IdleSessionRelease::Deferred)
+            } else {
+                Err(detail)
+            }
+        })
+    }
+
+    fn release_idle_session_at(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        store: &engram_store::EngramStore,
+    ) -> Result<IdleSessionRelease, String> {
         use engram_store::LeaseState;
         let fence = self.session_handoff_fence_for(session_ref);
         let candidate = {
             let _fence = fence.lock().map_err(|e| e.to_string())?;
-            self.idle_session_release_candidate(session_ref)?
+            self.idle_session_release_candidate_at(session_ref, store)?
         };
         let Some((row, end)) = candidate else {
             return Ok(IdleSessionRelease::NotReady);
@@ -1194,7 +1225,9 @@ impl EngramState {
             .map_err(|e| e.to_string())?;
         // Admission and renewal could change local state during preflight.
         // Recheck every local guard and the term before persisting Handoff.
-        let Some((current, current_end)) = self.idle_session_release_candidate(session_ref)? else {
+        let Some((current, current_end)) =
+            self.idle_session_release_candidate_at(session_ref, store)?
+        else {
             return Ok(IdleSessionRelease::NotReady);
         };
         if current.classification_term != row.classification_term || current_end != end {
@@ -1648,6 +1681,10 @@ impl EngramState {
             _ => self.complete_recovery_verify(target, &ks, session, store),
         };
         if let Err((code, detail)) = result {
+            if code == engram_store::SESSION_HISTORY_CHANGED {
+                SESSION_WRITER_WAKE.notify_one();
+                return RecoveryAttempt::Deferred(None);
+            }
             let reason = format!("verification: {code}: {detail}");
             let room_wait = self.room_wait(session);
             if code == "lease_acquiring" && room_wait.is_some() {

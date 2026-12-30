@@ -98,11 +98,13 @@ pub(crate) fn reopen_at_module_trim(
     }
     let changed = conn.execute(
         &format!(
-            "UPDATE {floors} AS f SET floor=t.floor,sha_chaining=t.sha_chaining,
+            "UPDATE {target} AS f SET floor=t.floor,sha_chaining=t.sha_chaining,
              sha_tail=t.sha_tail
          FROM session_module_trims t
-         WHERE f.session_ref=?1 AND f.stream=?2 AND t.session_ref=f.session_ref
-           AND t.stream=f.stream AND t.floor>?3 AND t.floor<=f.floor"
+         WHERE {generation}f.session_ref=?1 AND f.stream=?2 AND t.session_ref=f.session_ref
+           AND t.stream=f.stream AND t.floor>?3 AND t.floor<=f.floor",
+            target = floors.write()?.table,
+            generation = floors.write()?.filter("f")
         ),
         params![session, stream, sql_u64(cloud_floor)?],
     )?;

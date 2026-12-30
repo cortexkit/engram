@@ -884,6 +884,7 @@ pub(crate) fn resume_writer_fold(
     plan: &engram_store::WriterFoldPlan,
     caller: ObjectReadCaller,
 ) -> Result<(), (String, String)> {
+    let store = &store.session_history_scope(session).map_err(store_error)?;
     let payload = read_fold_journal(store, session)
         .map_err(|e| ("writer_fold_failed".into(), e))?
         .publications
@@ -1633,6 +1634,9 @@ pub(crate) fn reconcile_pending_fold_with_fence(
     fenced_header: Option<[u8; 32]>,
     caller: ObjectReadCaller,
 ) -> Result<(), String> {
+    let store = &store
+        .session_history_scope(session_ref)
+        .map_err(|error| error.to_string())?;
     let Some(pending) = store
         .pending_writer_fold_plan(session_ref)
         .map_err(|error| format!("pending fold read failed: {error:?}"))?

@@ -5,6 +5,10 @@ ALTER TABLE session_record_index RENAME TO session_original_record_index;
 ALTER TABLE session_stream_offsets RENAME TO session_original_stream_offsets;
 ALTER TABLE session_stream_floors RENAME TO session_original_stream_floors;
 
+-- A lost compare-and-swap reply can be recovered after restart, but not
+-- applied to a different history. Intents from older binaries are original.
+ALTER TABLE session_cas_intents_v3 ADD COLUMN generation_id INTEGER CHECK(generation_id>0);
+
 CREATE TABLE session_history_generations (
     generation_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(generation_id>0),
     session_ref BLOB NOT NULL CHECK(length(session_ref)=16),

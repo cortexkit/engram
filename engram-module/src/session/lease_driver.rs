@@ -1747,6 +1747,11 @@ impl CloudTokenCasPublisher<'_> {
         request: &engram_core::cloud::session_gateway::TokenCasRequest,
         history: Option<&engram_store::SessionHistoryReceipt>,
     ) -> Result<(), UploadError> {
+        // Check the saved request before either the ordinary completion or
+        // the repair of a speculative local binding.
+        self.store
+            .session_cas_intent_v3(self.session_ref)
+            .map_err(|error| UploadError::Rejected(error.to_string()))?;
         let lane = crate::FOLD_RECOVERY_LANE
             .lock()
             .map_err(|e| UploadError::Rejected(e.to_string()))?;

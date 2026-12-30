@@ -251,6 +251,7 @@ impl EngramStore {
         lease: LeaseState,
         term: u64,
     ) -> Result<bool, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn_snapshot(|conn| Ok(removable(conn, session, lease, term)?.is_some()))
             .map_err(Into::into)
@@ -373,6 +374,7 @@ impl EngramStore {
         &self,
         session: [u8; 16],
     ) -> Result<Option<PendingContainerRemoval>, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "UPDATE session_container_removals SET pending=0 WHERE session_ref=?1 AND pending=1
@@ -398,6 +400,7 @@ impl EngramStore {
     /// The cloud no longer has the container, or it isn't this computer's to
     /// remove any more.
     pub fn finish_container_removal(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "UPDATE session_container_removals SET pending=0 WHERE session_ref=?1",
@@ -412,6 +415,7 @@ impl EngramStore {
         session: [u8; 16],
         retry_at_ms: u64,
     ) -> Result<(), EngramStoreError> {
+        self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "UPDATE session_container_removals SET failures=failures+1,retry_at_ms=?2
@@ -426,6 +430,7 @@ impl EngramStore {
     /// this computer gave its container up. Every byte it ever had there was
     /// discarded, so nothing is left to upload.
     pub fn container_given_up(&self, session: [u8; 16]) -> Result<bool, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn(|conn| {
                 conn.query_row(

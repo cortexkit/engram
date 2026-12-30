@@ -2,6 +2,8 @@ use super::{ORIGINAL, PRE_GENERATIONS};
 use crate::{tests::table_rows, EngramStore, HubManifestInstall, HubTakeoverPhase, MIGRATIONS};
 use rusqlite::{params, Connection};
 
+mod switched;
+
 pub(crate) const KEPT_LOCAL_TABLES: &[&str] = &[
     ORIGINAL.records,
     ORIGINAL.offsets,

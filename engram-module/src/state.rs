@@ -683,7 +683,41 @@ impl Default for EngramState {
 }
 
 pub(crate) fn store_error(error: engram_store::EngramStoreError) -> (String, String) {
+    if matches!(&error, engram_store::EngramStoreError::Conflict(c) if c.reason == engram_store::SESSION_HISTORY_CHANGED)
+    {
+        return (
+            engram_store::SESSION_HISTORY_CHANGED.into(),
+            "the live session history changed".into(),
+        );
+    }
     ("store_error".into(), format!("{error:?}"))
+}
+
+/// Retry a multi-call session pass without ever retaining a database snapshot
+/// across cloud I/O. History changes are not writer or verification failures.
+pub(crate) fn with_session_history<T>(
+    store: &engram_store::EngramStore,
+    session: [u8; 16],
+    pass: impl Fn(&engram_store::EngramStore) -> Result<T, (String, String)>,
+) -> Result<T, (String, String)> {
+    for _ in 0..2 {
+        let scoped = store.session_history_scope(session).map_err(store_error)?;
+        let result = pass(&scoped);
+        // Some callers carry a string-only transport error. Recheck the
+        // scope so a store refusal through that transport still restarts.
+        match scoped
+            .session_history_generation(session)
+            .map_err(store_error)
+        {
+            Err((code, _)) if code == engram_store::SESSION_HISTORY_CHANGED => continue,
+            Err(error) => return Err(error),
+            Ok(_) => return result,
+        }
+    }
+    Err((
+        engram_store::SESSION_HISTORY_CHANGED.into(),
+        "the live session history changed".into(),
+    ))
 }
 
 /// A keystore file that exists but cannot be loaded. The detail says that the
