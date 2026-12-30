@@ -101,6 +101,62 @@ fn incoming_bytes(
     Ok(size)
 }
 
+fn retained_prefix_bytes(
+    conn: &rusqlite::Connection,
+    item: &HubImportItem<'_>,
+    generation: Option<i64>,
+) -> rusqlite::Result<u64> {
+    let live = LiveExtent::read(conn, item)?;
+    if !live.retains_prefix(item) {
+        return Ok(0);
+    }
+    let HistoryTables { records, index, .. } =
+        resolve_history(conn, HistoryScope::Live(item.session_ref))?;
+    let indexed: u64 = conn.query_row(&format!(
+        "SELECT COALESCE(SUM(
+          CASE WHEN c.seq IS NULL THEN {INDEX_ROW} ELSE 0 END +
+          CASE WHEN w.seq IS NOT NULL AND p.seq IS NULL THEN length(w.bytes)+{WAL_ROW} ELSE 0 END
+         ),0) FROM {index} i
+         LEFT JOIN {records} w ON w.session_ref=?1 AND w.seq=i.seq
+         LEFT JOIN session_generation_record_index c ON c.generation_id=?4 AND c.stage_owner=?5 AND c.seq=i.seq
+           AND c.stream=i.stream AND c.start_offset=i.start_offset AND c.end_offset=i.end_offset
+           AND c.sha_chaining=i.sha_chaining AND c.sha_tail=i.sha_tail
+         LEFT JOIN session_generation_wal_records p ON p.generation_id=?4 AND p.stage_owner=?5 AND p.seq=w.seq AND p.bytes=w.bytes
+         WHERE i.session_ref=?1 AND i.stream=?2 AND i.end_offset<=?3"),
+        params![item.session_ref, item.stream, sql_u64(item.floor)?, generation, sql_u64(item.index)?], |r| get_unsigned(r, 0),
+    )?;
+    let mut total = indexed;
+    visit_unindexed_wal(conn, item.session_ref, |seq, frame| {
+        if frame.stream != item.stream {
+            return Ok(());
+        }
+        let len = frame.payload.len() as u64;
+        let end = frame
+            .offset
+            .checked_add(len)
+            .ok_or_else(|| store_conflict("cut_import_conflict"))?;
+        if end > item.floor {
+            return Ok(());
+        }
+        let (has_wal, has_index): (bool, bool) = conn.query_row(&format!(
+            "SELECT EXISTS(SELECT 1 FROM session_generation_wal_records p JOIN {records} w ON w.session_ref=?1 AND w.seq=p.seq
+                  WHERE p.generation_id=?2 AND p.stage_owner=?3 AND p.seq=?4 AND p.bytes=w.bytes),
+                 EXISTS(SELECT 1 FROM session_generation_record_index c WHERE c.generation_id=?2 AND c.stage_owner=?3
+                   AND c.seq=?4 AND c.stream=?5 AND c.start_offset=?6 AND c.end_offset=?7)"),
+            params![item.session_ref, generation, sql_u64(item.index)?, sql_u64(seq)?, item.stream, sql_u64(frame.offset)?, sql_u64(end)?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if !has_wal {
+            total = total.saturating_add(WAL_ROW + 17 + item.stream.len() as u64 + len);
+        }
+        if end > live.floor_offset() && !has_index {
+            total = total.saturating_add(INDEX_ROW);
+        }
+        Ok(())
+    })?;
+    Ok(total)
+}
+
 impl EngramStore {
     /// Admission has no candidate yet. Reserve the complete copy, not just
     /// the largest stream; a local archive never needs a download spool.
@@ -112,6 +168,7 @@ impl EngramStore {
             let mut size = 0u64;
             for item in manifest {
                 size = size.saturating_add(incoming_bytes(conn, item, None)?);
+                size = size.saturating_add(retained_prefix_bytes(conn, item, None)?);
             }
             for session in manifest
                 .iter()
@@ -142,7 +199,7 @@ impl EngramStore {
             let mut size = 0u64;
             let mut pending = Vec::new();
             let mut started = None;
-            let mut stream = conn.prepare_cached("SELECT state='imported',progress_seq IS NOT NULL FROM session_staged_takeover_streams WHERE cut_id=?1 AND object_index=?2")?;
+            let mut stream = conn.prepare_cached("SELECT state='imported',progress_seq IS NOT NULL OR local_progress_seq IS NOT NULL FROM session_staged_takeover_streams WHERE cut_id=?1 AND object_index=?2")?;
             for item in manifest {
                 let (imported, progressed) = stream.query_row(params![cut, sql_u64(item.index)?], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)))?;
                 if imported || progressed { started = Some(item.index); }
@@ -151,6 +208,7 @@ impl EngramStore {
                     let generation = candidate(conn, cut, item.session_ref)?;
                     // A zero committed high-water mark cannot have any kept rows.
                     size = size.saturating_add(incoming_bytes(conn, item, progressed.then_some(generation))?);
+                    size = size.saturating_add(retained_prefix_bytes(conn, item, progressed.then_some(generation))?);
                 }
             }
             let mut parts = conn.prepare_cached("SELECT session_ref FROM session_cut_parts WHERE cut_id=?1 AND state='pending'")?;
