@@ -284,7 +284,10 @@ fn a_container_stays_while_anything_still_needs_it() {
         confirm(s, &state);
         sql(
             s,
-            "UPDATE session_stream_offsets SET end_offset=6 WHERE stream='reserved:b'",
+            &format!(
+                "UPDATE {offsets} SET end_offset=6 WHERE stream='reserved:b'",
+                offsets = crate::test_history_tables().offsets
+            ),
         );
     });
 
@@ -448,7 +451,8 @@ fn a_released_container_is_found_and_removed_under_the_same_conditions() {
     let plan: Vec<String> = s
         .inner
         .with_conn(|conn| {
-            conn.prepare(&format!("EXPLAIN QUERY PLAN {DISCARDED_INACTIVE_SQL}"))?
+            let sql = discarded_inactive_sql(conn)?;
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
                 .query_map(params![&[][..] as &[u8], 9], |row| row.get(3))?
                 .collect()
         })
@@ -496,7 +500,13 @@ fn a_missing_cloud_copy_counts_only_bytes_that_nobody_discarded_as_lost() {
         state.streams[1].sha_tail = vec![];
         confirm(&s, &state);
         if pruned {
-            sql(&s, "DELETE FROM session_wal_records");
+            sql(
+                &s,
+                &format!(
+                    "DELETE FROM {records}",
+                    records = crate::test_history_tables().records
+                ),
+            );
         }
         let record = s.session_cloud_record(SESSION).unwrap();
         assert!(record.confirmed.is_some());

@@ -440,7 +440,13 @@ fn copies_that_cannot_be_joined_keep_the_clouds_and_note_the_loss_real_worker() 
             // Second lost a record in the middle.
             rusqlite::Connection::open(second.path.join("store.db"))
                 .unwrap()
-                .execute("DELETE FROM session_wal_records WHERE seq=5", [])
+                .execute(
+                    &format!(
+                        "DELETE FROM {records} WHERE seq=5",
+                        records = engram_store::test_history_tables().records
+                    ),
+                    [],
+                )
                 .unwrap();
         }
         rig.wipes(&second.state);
@@ -455,7 +461,7 @@ fn copies_that_cannot_be_joined_keep_the_clouds_and_note_the_loss_real_worker() 
             // that back, so that there are older records here, with a hole.
             let db = rusqlite::Connection::open(rig.path.join("store.db")).unwrap();
             for table in [
-                "session_stream_floors",
+                engram_store::test_history_tables().floors,
                 "session_local_only_floors",
                 "session_lost_prefixes",
             ] {

@@ -329,7 +329,10 @@ fn an_import_that_went_on_after_a_restart_still_knows_what_was_here() {
             // The older part was only in the cloud when cloud backup ended.
             database(&dir)
                 .execute(
-                    "DELETE FROM session_wal_records WHERE seq<=?1",
+                    &format!(
+                        "DELETE FROM {records} WHERE seq<=?1",
+                        records = crate::test_history_tables().records
+                    ),
                     [(here - kept) as i64],
                 )
                 .unwrap();
@@ -472,8 +475,20 @@ fn a_writable_chat_is_bound_anew_if_its_trimmed_part_came_back() {
         store
             .with_conn_fenced(|conn| {
                 retention::write_confirmed_state(conn, SESSION, &signed)?;
-                conn.execute("DELETE FROM session_wal_records WHERE seq=1", [])?;
-                conn.execute("DELETE FROM session_record_index WHERE seq=1", [])
+                conn.execute(
+                    &format!(
+                        "DELETE FROM {records} WHERE seq=1",
+                        records = crate::test_history_tables().records
+                    ),
+                    [],
+                )?;
+                conn.execute(
+                    &format!(
+                        "DELETE FROM {index} WHERE seq=1",
+                        index = crate::test_history_tables().index
+                    ),
+                    [],
+                )
             })
             .unwrap();
         if handed_off {

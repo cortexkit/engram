@@ -51,14 +51,17 @@ pub(crate) fn record_module_trim(
     session: [u8; 16],
     stream: &str,
 ) -> rusqlite::Result<()> {
+    let HistoryTables { floors, .. } = resolve_history(conn, HistoryScope::Live(session))?;
     if ready(conn)? {
         conn.execute(
-            "INSERT INTO session_module_trims(session_ref,stream,floor,sha_chaining,sha_tail)
-             SELECT session_ref,stream,floor,sha_chaining,sha_tail FROM session_stream_floors
+            &format!(
+                "INSERT INTO session_module_trims(session_ref,stream,floor,sha_chaining,sha_tail)
+             SELECT session_ref,stream,floor,sha_chaining,sha_tail FROM {floors}
              WHERE session_ref=?1 AND stream=?2 AND floor>0
              ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,
                  sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail
-             WHERE excluded.floor>session_module_trims.floor",
+             WHERE excluded.floor>session_module_trims.floor"
+            ),
             params![session, stream],
         )?;
     }
@@ -89,15 +92,18 @@ pub(crate) fn reopen_at_module_trim(
     stream: &str,
     cloud_floor: u64,
 ) -> rusqlite::Result<bool> {
+    let HistoryTables { floors, .. } = resolve_history(conn, HistoryScope::Live(session))?;
     if !ready(conn)? {
         return Ok(false);
     }
     let changed = conn.execute(
-        "UPDATE session_stream_floors AS f SET floor=t.floor,sha_chaining=t.sha_chaining,
+        &format!(
+            "UPDATE {floors} AS f SET floor=t.floor,sha_chaining=t.sha_chaining,
              sha_tail=t.sha_tail
          FROM session_module_trims t
          WHERE f.session_ref=?1 AND f.stream=?2 AND t.session_ref=f.session_ref
-           AND t.stream=f.stream AND t.floor>?3 AND t.floor<=f.floor",
+           AND t.stream=f.stream AND t.floor>?3 AND t.floor<=f.floor"
+        ),
         params![session, stream, sql_u64(cloud_floor)?],
     )?;
     Ok(changed == 1)

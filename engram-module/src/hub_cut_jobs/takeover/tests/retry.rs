@@ -81,7 +81,13 @@ async fn s14_mismatched_floor_checkpoint_refuses_matching_suffix() {
     // A WAL record without an index entry still carries local bytes. Since
     // the suffix matches, only checking the floor checkpoint can catch this.
     db(&descriptor)
-        .execute("DELETE FROM session_record_index WHERE seq=2", [])
+        .execute(
+            &format!(
+                "DELETE FROM {index} WHERE seq=2",
+                index = engram_store::test_history_tables().index
+            ),
+            [],
+        )
         .unwrap();
     let params =
         publish_manifest(&hub, ID, vec![item(0, A, b"source", &[(2, b"suffix")], 2)]).await;
@@ -109,7 +115,13 @@ async fn s14_entirely_obsolete_prefix_can_reuse_incoming_sequence_without_rewind
         append_at(store, A, 20, 6, b"old");
         if unindexed {
             db(&descriptor)
-                .execute("DELETE FROM session_record_index WHERE stream=?1", [A])
+                .execute(
+                    &format!(
+                        "DELETE FROM {index} WHERE stream=?1",
+                        index = engram_store::test_history_tables().index
+                    ),
+                    [A],
+                )
                 .unwrap();
         }
         let params =

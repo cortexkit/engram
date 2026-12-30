@@ -1125,7 +1125,13 @@ fn an_older_engram_store_uploads_what_it_still_has_again_real_worker() {
             if pruned {
                 rusqlite::Connection::open(path.join("store.db"))
                     .unwrap()
-                    .execute("DELETE FROM session_wal_records", [])
+                    .execute(
+                        &format!(
+                            "DELETE FROM {records}",
+                            records = engram_store::test_history_tables().records
+                        ),
+                        [],
+                    )
                     .unwrap();
             }
         });

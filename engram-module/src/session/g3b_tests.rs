@@ -175,7 +175,7 @@ mod session_v3_g3b {
         let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
         assert_eq!(
             db.execute(
-                "UPDATE session_wal_records SET bytes=x'ff' WHERE session_ref=?1 AND seq=?2",
+                &format!("UPDATE {records} SET bytes=x'ff' WHERE session_ref=?1 AND seq=?2", records = engram_store::test_history_tables().records),
                 rusqlite::params![id.as_slice(), i64::try_from(plan.last_seq).unwrap()]
             )
             .unwrap(),
@@ -310,13 +310,13 @@ mod session_v3_g3b_import {
             })
             .unwrap();
         let db = rusqlite::Connection::open(local_path.0.join("wal.db")).unwrap();
-        db.execute_batch("CREATE TABLE import_writes(kind TEXT, seq INTEGER);
-            CREATE TRIGGER observe_wal_insert AFTER INSERT ON session_wal_records BEGIN INSERT INTO import_writes VALUES('wal',NEW.seq); END;
-            CREATE TRIGGER observe_wal_update AFTER UPDATE ON session_wal_records BEGIN INSERT INTO import_writes VALUES('wal',NEW.seq); END;
-            CREATE TRIGGER observe_index_insert AFTER INSERT ON session_record_index BEGIN INSERT INTO import_writes VALUES('index',NEW.seq); END;
-            CREATE TRIGGER observe_index_delete AFTER DELETE ON session_record_index BEGIN INSERT INTO import_writes VALUES('index',OLD.seq); END;
-            CREATE TRIGGER observe_offset_insert AFTER INSERT ON session_stream_offsets BEGIN INSERT INTO import_writes VALUES('offset',0); END;
-            CREATE TRIGGER observe_offset_update AFTER UPDATE ON session_stream_offsets BEGIN INSERT INTO import_writes VALUES('offset',0); END;").unwrap();
+        db.execute_batch(&format!("CREATE TABLE import_writes(kind TEXT, seq INTEGER);
+            CREATE TRIGGER observe_wal_insert AFTER INSERT ON {records} BEGIN INSERT INTO import_writes VALUES('wal',NEW.seq); END;
+            CREATE TRIGGER observe_wal_update AFTER UPDATE ON {records} BEGIN INSERT INTO import_writes VALUES('wal',NEW.seq); END;
+            CREATE TRIGGER observe_index_insert AFTER INSERT ON {index} BEGIN INSERT INTO import_writes VALUES('index',NEW.seq); END;
+            CREATE TRIGGER observe_index_delete AFTER DELETE ON {index} BEGIN INSERT INTO import_writes VALUES('index',OLD.seq); END;
+            CREATE TRIGGER observe_offset_insert AFTER INSERT ON {offsets} BEGIN INSERT INTO import_writes VALUES('offset',0); END;
+            CREATE TRIGGER observe_offset_update AFTER UPDATE ON {offsets} BEGIN INSERT INTO import_writes VALUES('offset',0); END;", records = engram_store::test_history_tables().records, index = engram_store::test_history_tables().index, offsets = engram_store::test_history_tables().offsets)).unwrap();
         let cache =
             session::read_cache::ReadCache::new(local_path.0.join("cache"), ks.account_id, id);
         let imported = import_verified_session_head(
@@ -458,7 +458,7 @@ mod session_v3_g3b_compaction {
         trim(store, id, 320);
         let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
         let below = || {
-            db.query_row("SELECT COUNT(*) FROM session_record_index WHERE session_ref=?1 AND end_offset<=320", [id.as_slice()], |r| r.get::<_,i64>(0)).unwrap()
+            db.query_row(&format!("SELECT COUNT(*) FROM {index} WHERE session_ref=?1 AND end_offset<=320", index = engram_store::test_history_tables().index), [id.as_slice()], |r| r.get::<_,i64>(0)).unwrap()
         };
         let held_below = below();
         assert_eq!(held_below, 8);

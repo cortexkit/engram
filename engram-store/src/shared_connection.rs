@@ -51,6 +51,20 @@ impl SharedConnection {
         self.0.with_read(f)
     }
 
+    pub(crate) fn with_conn_snapshot<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        self.with_conn(|conn| read_snapshot(conn, read))
+    }
+
+    pub(crate) fn with_read_snapshot<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        self.with_read(|conn| read_snapshot(conn, read))
+    }
+
     pub(crate) fn migrate(
         &self,
         namespace: &str,
@@ -58,6 +72,20 @@ impl SharedConnection {
     ) -> Result<MigrationOutcome, StoreError> {
         self.0.migrate(namespace, migrations)
     }
+}
+
+// Resolving history and using its tables must see the same SQLite snapshot.
+fn read_snapshot<T>(
+    conn: &Connection,
+    read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    if !conn.is_autocommit() {
+        return read(conn);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let value = read(&tx)?;
+    tx.commit()?;
+    Ok(value)
 }
 
 #[cfg(test)]

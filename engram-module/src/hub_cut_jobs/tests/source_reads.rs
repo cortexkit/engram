@@ -141,7 +141,7 @@ fn assert_invalid_floors(db: &Connection, state: &EngramState, frozen: &Value) {
 
     // Keep an exact copy so each refusal changes only one piece of evidence.
     db.execute(
-        "CREATE TEMP TABLE saved_boundary AS SELECT * FROM session_record_index WHERE session_ref=?1 AND seq=4",
+        &format!("CREATE TEMP TABLE saved_boundary AS SELECT * FROM {index} WHERE session_ref=?1 AND seq=4", index = engram_store::test_history_tables().index),
         [SESSION],
     )
     .unwrap();
@@ -150,23 +150,35 @@ fn assert_invalid_floors(db: &Connection, state: &EngramState, frozen: &Value) {
     for (case, change) in [
         (
             "missing boundary checkpoint",
-            "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=4",
+            &format!(
+                "DELETE FROM {index} WHERE session_ref=?1 AND seq=4",
+                index = engram_store::test_history_tables().index
+            ),
         ),
         (
             "malformed boundary checkpoint",
-            "UPDATE session_record_index SET sha_tail=x'01' WHERE session_ref=?1 AND seq=4",
+            &format!(
+                "UPDATE {index} SET sha_tail=x'01' WHERE session_ref=?1 AND seq=4",
+                index = engram_store::test_history_tables().index
+            ),
         ),
     ] {
         db.execute(change, [SESSION]).unwrap();
         assert_refusal(state, FLOOR, "cut_range_not_local", case);
         assert_eq!(cut_read(state), manifest);
         db.execute(
-            "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=4",
+            &format!(
+                "DELETE FROM {index} WHERE session_ref=?1 AND seq=4",
+                index = engram_store::test_history_tables().index
+            ),
             [SESSION],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO session_record_index SELECT * FROM saved_boundary",
+            &format!(
+                "INSERT INTO {index} SELECT * FROM saved_boundary",
+                index = engram_store::test_history_tables().index
+            ),
             [],
         )
         .unwrap();
@@ -175,7 +187,7 @@ fn assert_invalid_floors(db: &Connection, state: &EngramState, frozen: &Value) {
         .unwrap();
 
     db.execute(
-        "INSERT INTO session_stream_floors SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM session_record_index WHERE session_ref=?1 AND seq=6",
+        &format!("INSERT INTO {floors} SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM {index} WHERE session_ref=?1 AND seq=6", floors = engram_store::test_history_tables().floors, index = engram_store::test_history_tables().index),
         [SESSION],
     )
     .unwrap();
@@ -210,13 +222,19 @@ async fn cut_bound_source_reads_refuse_damaged_or_missing_payloads_after_seal() 
     assert_pages(&state, &[], &[]);
     let wrong = encode_record_frame(A, FLOOR as u64, &[0; SIZE]).unwrap();
     db.execute(
-        "UPDATE session_wal_records SET bytes=?2 WHERE session_ref=?1 AND seq=6",
+        &format!(
+            "UPDATE {records} SET bytes=?2 WHERE session_ref=?1 AND seq=6",
+            records = engram_store::test_history_tables().records
+        ),
         params![SESSION, wrong],
     )
     .unwrap();
     assert_refusal(&state, FLOOR, "cut_digest_mismatch", "damaged payload");
     db.execute(
-        "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=6",
+        &format!(
+            "DELETE FROM {records} WHERE session_ref=?1 AND seq=6",
+            records = engram_store::test_history_tables().records
+        ),
         [SESSION],
     )
     .unwrap();

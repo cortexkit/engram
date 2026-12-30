@@ -15,8 +15,8 @@
 //! can no longer say so.
 
 use super::{
-    cut_fence, fixed_bytes, get_unsigned, hub_cuts, index_error, retention, sql_u64, EngramStore,
-    EngramStoreError, LeaseState, Migration, SESSION_WAL_HEAD_SQL,
+    cut_fence, fixed_bytes, get_unsigned, hub_cuts, index_error, resolve_history, retention,
+    sql_u64, EngramStore, EngramStoreError, HistoryScope, HistoryTables, LeaseState, Migration,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
@@ -52,14 +52,21 @@ pub struct PendingContainerRemoval {
     pub failures: u32,
 }
 
-const DISCARDED_INACTIVE_SQL: &str = "SELECT l.session_ref FROM lease_state l
+fn discarded_inactive_sql(conn: &Connection) -> rusqlite::Result<String> {
+    let HistoryTables {
+        floors, offsets, ..
+    } = resolve_history(conn, HistoryScope::AllLive)?;
+    Ok(format!(
+        "SELECT l.session_ref FROM lease_state l
      WHERE l.state='inactive' AND l.session_ref>?1
-       AND EXISTS(SELECT 1 FROM session_stream_floors f
+       AND EXISTS(SELECT 1 FROM {floors} f
            WHERE f.session_ref=l.session_ref AND f.floor>0)
-       AND NOT EXISTS(SELECT 1 FROM session_stream_offsets o
-           LEFT JOIN session_stream_floors f USING(session_ref,stream)
+       AND NOT EXISTS(SELECT 1 FROM {offsets} o
+           LEFT JOIN {floors} f USING(session_ref,stream)
            WHERE o.session_ref=l.session_ref AND o.end_offset>COALESCE(f.floor,0))
-     ORDER BY l.session_ref LIMIT ?2";
+     ORDER BY l.session_ref LIMIT ?2"
+    ))
+}
 
 /// Clears also run on a store that an earlier program left at an older schema.
 fn ready(conn: &Connection) -> rusqlite::Result<bool> {
@@ -86,11 +93,14 @@ fn removable(
     lease: LeaseState,
     term: u64,
 ) -> rusqlite::Result<Option<EmptiedHead>> {
+    let history = resolve_history(conn, HistoryScope::Live(session))?;
+    let HistoryTables { offsets, .. } = history;
     if !matches!(lease, LeaseState::Active | LeaseState::Inactive) {
         return Ok(None);
     }
     let settled: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lease_state WHERE session_ref=?1 AND state=?3
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM lease_state WHERE session_ref=?1 AND state=?3
                 AND classification_term=?2 AND acquire_id IS NULL AND pub_ok='ok')
             AND NOT EXISTS(SELECT 1 FROM session_cas_intents_v3 WHERE session_ref=?1)
             AND NOT EXISTS(SELECT 1 FROM pending_tail_claims WHERE session_ref=?1)
@@ -103,8 +113,9 @@ fn removable(
             AND NOT EXISTS(SELECT 1 FROM session_accepted_hub_imports WHERE session_ref=?1)
             AND NOT EXISTS(SELECT 1 FROM session_local_only_floors WHERE session_ref=?1)
             AND NOT EXISTS(SELECT 1 FROM session_trim_requests t
-                JOIN session_stream_offsets o USING(session_ref,stream)
-                WHERE t.session_ref=?1 AND t.requested_floor>o.end_offset)",
+                JOIN {offsets} o USING(session_ref,stream)
+                WHERE t.session_ref=?1 AND t.requested_floor>o.end_offset)"
+        ),
         params![session, sql_u64(term)?, lease.as_str()],
         |row| row.get(0),
     )?;
@@ -115,7 +126,9 @@ fn removable(
     {
         return Ok(None);
     }
-    let head: u64 = conn.query_row(SESSION_WAL_HEAD_SQL, [session], |row| get_unsigned(row, 0))?;
+    let head: u64 = conn.query_row(&history.wal_head_sql(), [session], |row| {
+        get_unsigned(row, 0)
+    })?;
     let uploaded: Option<u64> = conn
         .query_row(
             "SELECT uploaded_through FROM writer_upload_watermarks WHERE session_ref=?1",
@@ -137,7 +150,9 @@ fn removable(
         return Ok(None);
     }
     let ends = conn
-        .prepare("SELECT stream,end_offset FROM session_stream_offsets WHERE session_ref=?1")?
+        .prepare(&format!(
+            "SELECT stream,end_offset FROM {offsets} WHERE session_ref=?1"
+        ))?
         .query_map([session], |row| Ok((row.get(0)?, get_unsigned(row, 1)?)))?
         .collect::<rusqlite::Result<BTreeMap<String, u64>>>()?;
     let floors: BTreeMap<_, _> = signed
@@ -237,7 +252,7 @@ impl EngramStore {
         term: u64,
     ) -> Result<bool, EngramStoreError> {
         self.inner
-            .with_conn(|conn| Ok(removable(conn, session, lease, term)?.is_some()))
+            .with_conn_snapshot(|conn| Ok(removable(conn, session, lease, term)?.is_some()))
             .map_err(Into::into)
     }
 
@@ -254,11 +269,14 @@ impl EngramStore {
         term: u64,
     ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
+            let history = resolve_history(conn, HistoryScope::Live(session))?;
+            let floor_table = history.floors;
             let Some((token, floors)) = removable(conn, session, lease, term)? else {
                 return Ok(false);
             };
-            let head: u64 =
-                conn.query_row(SESSION_WAL_HEAD_SQL, [session], |row| get_unsigned(row, 0))?;
+            let head: u64 = conn.query_row(&history.wal_head_sql(), [session], |row| {
+                get_unsigned(row, 0)
+            })?;
             // The upload watermark deleted below can be the only record of how
             // far the container's sequence numbers went: a session taken over
             // after its discard has no local records. If they started again and
@@ -266,9 +284,11 @@ impl EngramStore {
             // cover new records that were never uploaded.
             hub_cuts::raise_sequence_floor(conn, session, head)?;
             conn.execute(
-                "INSERT OR IGNORE INTO session_local_only_floors(session_ref,stream)
-                 SELECT session_ref,stream FROM session_stream_floors
-                 WHERE session_ref=?1 AND floor>0",
+                &format!(
+                    "INSERT OR IGNORE INTO session_local_only_floors(session_ref,stream)
+                 SELECT session_ref,stream FROM {floor_table}
+                 WHERE session_ref=?1 AND floor>0"
+                ),
                 [session],
             )?;
             for table in hub_cuts::cloud_session_tables(conn)? {
@@ -301,8 +321,8 @@ impl EngramStore {
         limit: u32,
     ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
         self.inner
-            .with_conn(|conn| {
-                conn.prepare_cached(DISCARDED_INACTIVE_SQL)?
+            .with_conn_snapshot(|conn| {
+                conn.prepare_cached(&discarded_inactive_sql(conn)?)?
                     .query_map(
                         params![after.as_ref().map_or(&[][..], |id| &id[..]), limit],
                         |row| fixed_bytes(row.get(0)?, "invalid lease session"),

@@ -130,15 +130,18 @@ pub(crate) fn reopen_from_start(
     conn: &rusqlite::Connection,
     session: [u8; 16],
 ) -> rusqlite::Result<()> {
+    let HistoryTables {
+        floors, offsets, ..
+    } = resolve_history(conn, HistoryScope::Live(session))?;
     if !ready(conn)? {
         return Ok(());
     }
     let lost: Vec<String> = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT p.stream FROM session_lost_prefixes p
-             JOIN session_stream_floors f USING(session_ref,stream)
-             WHERE p.session_ref=?1 AND p.lost_through=f.floor",
-        )?
+             JOIN {floors} f USING(session_ref,stream)
+             WHERE p.session_ref=?1 AND p.lost_through=f.floor"
+        ))?
         .query_map([session], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for stream in lost {
@@ -147,20 +150,22 @@ pub(crate) fn reopen_from_start(
         }
     }
     conn.execute(
-        "DELETE FROM session_stream_floors WHERE session_ref=?1
+        &format!(
+            "DELETE FROM {floors} WHERE session_ref=?1
          AND EXISTS(SELECT 1 FROM session_lost_prefixes p
-             WHERE p.session_ref=session_stream_floors.session_ref
-               AND p.stream=session_stream_floors.stream
-               AND p.lost_through=session_stream_floors.floor)",
+             WHERE p.session_ref={floors}.session_ref
+               AND p.stream={floors}.stream
+               AND p.lost_through={floors}.floor)"
+        ),
         [session],
     )?;
     for table in ["session_local_only_floors", "session_lost_prefixes"] {
         conn.execute(
             &format!(
                 "DELETE FROM {table} WHERE session_ref=?1
-                 AND EXISTS(SELECT 1 FROM session_stream_offsets o
+                 AND EXISTS(SELECT 1 FROM {offsets} o
                      WHERE o.session_ref={table}.session_ref AND o.stream={table}.stream)
-                 AND NOT EXISTS(SELECT 1 FROM session_stream_floors f
+                 AND NOT EXISTS(SELECT 1 FROM {floors} f
                      WHERE f.session_ref={table}.session_ref AND f.stream={table}.stream)"
             ),
             [session],
@@ -295,15 +300,21 @@ mod tests {
             ("", Some(FLOOR)),
             // Deleted here; the clean-up hasn't reached the index row.
             (
-                "INSERT INTO session_discard_requests(session_ref,stream,target,prune_cursor)
-                 SELECT session_ref,stream,floor,1 FROM session_stream_floors;",
+                &format!(
+                    "INSERT INTO session_discard_requests(session_ref,stream,target,prune_cursor)
+                 SELECT session_ref,stream,floor,1 FROM {floors};",
+                    floors = crate::test_history_tables().floors
+                ),
                 None,
             ),
             // Signed in the cloud, so it was a trim.
             ("DELETE FROM session_local_only_floors;", None),
             // Trimmed, and the index rows are gone.
             (
-                "DELETE FROM session_record_index WHERE end_offset<=49152;",
+                &format!(
+                    "DELETE FROM {index} WHERE end_offset<=49152;",
+                    index = crate::test_history_tables().index
+                ),
                 None,
             ),
         ] {

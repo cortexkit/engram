@@ -626,7 +626,10 @@ fn oversized_move_is_refused_at_seal_without_reading_payloads() {
     // before checking capacity would report cut_range_not_local instead.
     db(&descriptor)
         .execute(
-            "UPDATE session_wal_records SET bytes=X'00' WHERE session_ref=?1",
+            &format!(
+                "UPDATE {records} SET bytes=X'00' WHERE session_ref=?1",
+                records = engram_store::test_history_tables().records
+            ),
             rusqlite::params![SESSION],
         )
         .unwrap();
@@ -645,7 +648,10 @@ async fn the_hub_space_check_runs_before_any_payload_read() {
     // must not be read, or reported, before the space check refuses.
     db(&descriptor)
         .execute(
-            "DELETE FROM session_wal_records WHERE session_ref=?1",
+            &format!(
+                "DELETE FROM {records} WHERE session_ref=?1",
+                records = engram_store::test_history_tables().records
+            ),
             rusqlite::params![SESSION],
         )
         .unwrap();
@@ -839,7 +845,7 @@ async fn pending_hub_range_survives_normal_fold_pruning_then_reads_refuse_pruned
             })
         })
         .unwrap();
-    db(&descriptor).execute("INSERT INTO session_stream_floors SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM session_record_index WHERE seq=1", []).unwrap();
+    db(&descriptor).execute(&format!("INSERT INTO {floors} SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM {index} WHERE seq=1", floors = engram_store::test_history_tables().floors, index = engram_store::test_history_tables().index), []).unwrap();
     store
         .declare_session_checkpoint(SESSION, A, 3, 6, 3)
         .unwrap();
@@ -899,7 +905,7 @@ async fn pending_hub_range_survives_normal_fold_pruning_then_reads_refuse_pruned
     assert!(store.session_cut(retry).unwrap().is_none());
     // A lifecycle clear can promote the local floor over missing payload. It
     // must not turn the same sealed cut into a shorter readable range.
-    db(&descriptor).execute("UPDATE session_stream_floors SET (floor,sha_chaining,sha_tail)=(SELECT end_offset,sha_chaining,sha_tail FROM session_record_index WHERE seq=2)", []).unwrap();
+    db(&descriptor).execute(&format!("UPDATE {floors} SET (floor,sha_chaining,sha_tail)=(SELECT end_offset,sha_chaining,sha_tail FROM {index} WHERE seq=2)", floors = engram_store::test_history_tables().floors, index = engram_store::test_history_tables().index), []).unwrap();
     let mut at_new_floor = request;
     at_new_floor["fromOffset"] = json!(6);
     assert_eq!(

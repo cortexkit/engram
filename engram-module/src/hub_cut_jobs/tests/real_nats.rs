@@ -436,12 +436,23 @@ fn pruned_cloud_prefix_retries_then_moves_the_full_range_real_worker_and_nats() 
     let index = db(&ceremony_test_storage_descriptor(&path));
     let chaining: Vec<u8> = index
         .query_row(
-            "SELECT sha_chaining FROM session_record_index WHERE session_ref=?1 AND seq=1",
+            &format!(
+                "SELECT sha_chaining FROM {index} WHERE session_ref=?1 AND seq=1",
+                index = engram_store::test_history_tables().index
+            ),
             [SESSION],
             |row| row.get(0),
         )
         .unwrap();
-    index.execute("UPDATE session_record_index SET sha_chaining=zeroblob(32) WHERE session_ref=?1 AND seq=1", [SESSION]).unwrap();
+    index
+        .execute(
+            &format!(
+                "UPDATE {index} SET sha_chaining=zeroblob(32) WHERE session_ref=?1 AND seq=1",
+                index = engram_store::test_history_tables().index
+            ),
+            [SESSION],
+        )
+        .unwrap();
     let mismatch_cut = [0x39; 16];
     seal(&source, mismatch_cut, std::slice::from_ref(&item)).unwrap();
     runtime.block_on(driver.tick(store, &access)).unwrap();
@@ -452,7 +463,10 @@ fn pruned_cloud_prefix_retries_then_moves_the_full_range_real_worker_and_nats() 
     assert_eq!(session_door::execute(&source, A, "session.read", &json!({"cutId":crate::hex16(&ID),"sessionRef":crate::hex16(&SESSION),"fromOffset":0,"limit":3})).unwrap_err()["error"], "cut_digest_mismatch");
     index
         .execute(
-            "UPDATE session_record_index SET sha_chaining=?2 WHERE session_ref=?1 AND seq=1",
+            &format!(
+                "UPDATE {index} SET sha_chaining=?2 WHERE session_ref=?1 AND seq=1",
+                index = engram_store::test_history_tables().index
+            ),
             rusqlite::params![SESSION, chaining],
         )
         .unwrap();

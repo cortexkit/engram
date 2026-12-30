@@ -218,20 +218,20 @@ fn a_container_stays_unless_everything_in_it_is_here_too() {
         (
             "an older part of the other stream only in the cloud",
             cloud(&[(A, 2, 4), (B, 0, 4)]),
-            "INSERT INTO session_stream_floors SELECT session_ref,stream,end_offset,sha_chaining,sha_tail
-               FROM session_record_index WHERE seq=2;",
+            &format!("INSERT INTO {floors} SELECT session_ref,stream,end_offset,sha_chaining,sha_tail
+               FROM {index} WHERE seq=2;", floors = crate::test_history_tables().floors, index = crate::test_history_tables().index),
             CopyComparison::Kept { lost_bytes: 20 },
         ),
         (
             "an index row without its payload",
             cloud(&[(A, 2, 4), (B, 0, 4)]),
-            "DELETE FROM session_wal_records WHERE seq=6;",
+            &format!("DELETE FROM {records} WHERE seq=6;", records = crate::test_history_tables().records),
             CopyComparison::Kept { lost_bytes: 20 },
         ),
         (
             "only index rows below the floor",
             cloud(&[(A, 2, 4), (B, 0, 4)]),
-            "DELETE FROM session_wal_records WHERE seq<=3;",
+            &format!("DELETE FROM {records} WHERE seq<=3;", records = crate::test_history_tables().records),
             CopyComparison::Cloud,
         ),
         (
@@ -402,7 +402,13 @@ fn a_lost_part_comes_back_without_what_was_trimmed_here() {
         s.with_conn_fenced(|conn| retention::write_confirmed_state(conn, SESSION, &signed))
             .unwrap();
         // A fold dropped the uploaded payload, and then the copy was given up.
-        sql(&s, "DELETE FROM session_wal_records WHERE seq<=5");
+        sql(
+            &s,
+            &format!(
+                "DELETE FROM {records} WHERE seq<=5",
+                records = crate::test_history_tables().records
+            ),
+        );
         s.clear_for_unenroll().unwrap();
         assert_eq!((floor(&s, A), lost(&s, A)), (3, Some(3)));
         assert_eq!((floor(&s, B), lost(&s, B)), (2, Some(2)));
@@ -548,7 +554,10 @@ fn the_first_copy_counts_what_is_held_and_what_the_cloud_adds() {
         .inner
         .with_conn(|conn| {
             conn.query_row(
-                "SELECT SUM(length(bytes)) FROM session_wal_records",
+                &format!(
+                    "SELECT SUM(length(bytes)) FROM {records}",
+                    records = crate::test_history_tables().records
+                ),
                 [],
                 |row| get_unsigned(row, 0),
             )

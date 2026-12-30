@@ -100,6 +100,7 @@ pub(crate) fn forget_outrun_discards(
     state: Option<&SessionConfirmedState>,
     ends: &std::collections::BTreeMap<String, u64>,
 ) -> rusqlite::Result<bool> {
+    let HistoryTables { floors, .. } = resolve_history(conn, HistoryScope::Live(session))?;
     let mut forgotten = false;
     for (stream, end) in ends {
         let signed = state
@@ -111,14 +112,14 @@ pub(crate) fn forget_outrun_discards(
         };
         if let Some(signed) = signed {
             conn.execute(
-                "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail)
+                &format!("INSERT INTO {floors}(session_ref,stream,floor,sha_chaining,sha_tail)
                  VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET
-                 floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
+                 floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail"),
                 params![session, stream, sql_u64(floor)?, signed.sha_chaining, signed.sha_tail],
             )?;
         } else {
             conn.execute(
-                "DELETE FROM session_stream_floors WHERE session_ref=?1 AND stream=?2",
+                &format!("DELETE FROM {floors} WHERE session_ref=?1 AND stream=?2"),
                 params![session, stream],
             )?;
         }
@@ -212,8 +213,10 @@ impl EngramStore {
         waiting_only: bool,
     ) -> Result<u64, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
+            let history = resolve_history(conn, HistoryScope::Live(session))?;
+            let HistoryTables { offsets, floors, .. } = history;
             let end = conn.query_row(
-                "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
+                &format!("SELECT end_offset FROM {offsets} WHERE session_ref=?1 AND stream=?2"),
                 params![session, stream],
                 |r| get_unsigned(r, 0),
             ).optional()?.unwrap_or(0);
@@ -272,13 +275,13 @@ impl EngramStore {
             }
             let (_, chaining, tail) = indexed_state(conn, session, stream, end)?
                 .ok_or_else(|| index_error("discard end has no indexed SHA-256 state"))?;
-            let seq = conn.query_row(SESSION_WAL_HEAD_SQL, params![session], |r| get_unsigned(r, 0))?;
+            let seq = conn.query_row(&history.wal_head_sql(), params![session], |r| get_unsigned(r, 0))?;
             // Removing the highest WAL row must not let an append reuse its sequence.
             hub_cuts::raise_sequence_floor(conn, session, seq)?;
             conn.execute(
-                "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail)
+                &format!("INSERT INTO {floors}(session_ref,stream,floor,sha_chaining,sha_tail)
                  VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET
-                 floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
+                 floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail"),
                 params![session, stream, sql_u64(end)?, chaining, tail],
             )?;
             conn.execute(
@@ -368,6 +371,7 @@ impl EngramStore {
         stream: &str,
     ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
+            let HistoryTables { index, records, .. } = resolve_history(conn, HistoryScope::Live(session))?;
             let Some((target, cursor)) = conn.query_row(
                 "SELECT target,prune_cursor FROM session_discard_requests
                  WHERE session_ref=?1 AND stream=?2 AND prune_cursor IS NOT NULL",
@@ -393,14 +397,14 @@ impl EngramStore {
                 i64::MAX as u64
             };
             let indexed = conn.execute(
-                "DELETE FROM session_record_index WHERE session_ref=?1 AND seq IN (
-                     SELECT seq FROM session_record_index WHERE session_ref=?1 AND stream=?2
-                     AND end_offset<=?3 ORDER BY seq LIMIT ?4)",
+                &format!("DELETE FROM {index} WHERE session_ref=?1 AND seq IN (
+                     SELECT seq FROM {index} WHERE session_ref=?1 AND stream=?2
+                     AND end_offset<=?3 ORDER BY seq LIMIT ?4)"),
                 params![session, stream, sql_u64(target)?, PRUNE_BATCH],
             )?;
             let page = {
-                let mut q = conn.prepare_cached("SELECT seq,bytes FROM session_wal_records
-                    WHERE session_ref=?1 AND seq BETWEEN ?2 AND ?3 ORDER BY seq LIMIT ?4")?;
+                let mut q = conn.prepare_cached(&format!("SELECT seq,bytes FROM {records}
+                    WHERE session_ref=?1 AND seq BETWEEN ?2 AND ?3 ORDER BY seq LIMIT ?4"))?;
                 let rows = q.query_map(params![session, sql_u64(cursor)?, sql_u64(max_seq)?, PRUNE_BATCH],
                     |r| Ok((get_unsigned::<u64>(r, 0)?, r.get::<_, Vec<u8>>(1)?)))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -409,14 +413,14 @@ impl EngramStore {
                 if engram_core::session_index::parse_record_frame(bytes).is_ok_and(|record| {
                     record.stream == stream && record.offset.checked_add(record.payload.len() as u64).is_some_and(|end| end <= target)
                 }) {
-                    conn.execute("DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
+                    conn.execute(&format!("DELETE FROM {records} WHERE session_ref=?1 AND seq=?2"),
                         params![session, sql_u64(*seq)?])?;
                 }
             }
             let next = page.last().map_or(cursor, |(seq, _)| seq.saturating_add(1).min(i64::MAX as u64));
             let more = indexed == PRUNE_BATCH as usize || page.len() == PRUNE_BATCH as usize;
             let protected_suffix = cloud && conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_wal_records WHERE session_ref=?1 AND seq>=?2 AND seq>?3)",
+                &format!("SELECT EXISTS(SELECT 1 FROM {records} WHERE session_ref=?1 AND seq>=?2 AND seq>?3)"),
                 params![session, sql_u64(next)?, sql_u64(max_seq)?], |r| r.get::<_, bool>(0),
             )?;
             conn.execute("UPDATE session_discard_requests SET prune_cursor=?3 WHERE session_ref=?1 AND stream=?2",

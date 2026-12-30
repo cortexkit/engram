@@ -26,7 +26,7 @@ impl EngramStore {
         session: [u8; 16],
         read: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Result<T, EngramStoreError> {
-        Ok(self.inner.with_conn(|conn| {
+        Ok(self.inner.with_conn_snapshot(|conn| {
             // Check under the same connection lock as the read. A separate
             // check could race the first import chunk and expose its rows.
             let result = (|| {
@@ -96,8 +96,16 @@ impl EngramStore {
         session_ref: [u8; 16],
     ) -> Result<std::collections::BTreeMap<String, u64>, EngramStoreError> {
         self.with_visible_hub_history(session_ref, |conn| {
-            let mut statement = conn.prepare("SELECT stream,end_offset FROM session_stream_offsets WHERE session_ref=?1 ORDER BY stream")?;
-            let offsets = statement.query_map(params![session_ref], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64)))?.collect::<Result<_, _>>()?;
+            let HistoryTables { offsets, .. } =
+                resolve_history(conn, HistoryScope::Live(session_ref))?;
+            let mut statement = conn.prepare(&format!(
+                "SELECT stream,end_offset FROM {offsets} WHERE session_ref=?1 ORDER BY stream"
+            ))?;
+            let offsets = statement
+                .query_map(params![session_ref], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<Result<_, _>>()?;
             Ok(offsets)
         })
     }
@@ -112,9 +120,15 @@ impl EngramStore {
         confirmed_seq: impl FnOnce(Option<&[u8]>) -> Result<u64, String>,
     ) -> Result<(u64, u64), EngramStoreError> {
         self.with_visible_hub_history(session, |conn| {
-            let end = conn.query_row(
-                "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
-                params![session, stream], |row| row.get::<_, i64>(0)).optional()?.unwrap_or(0) as u64;
+            let HistoryTables { offsets, .. } = resolve_history(conn, HistoryScope::Live(session))?;
+            let end = conn
+                .query_row(
+                    &format!("SELECT end_offset FROM {offsets} WHERE session_ref=?1 AND stream=?2"),
+                    params![session, stream],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(0) as u64;
             let cloud = known_cloud_offset(conn, session, stream, confirmed_seq)?;
             Ok((end, cloud))
         })
@@ -128,8 +142,9 @@ impl EngramStore {
         offsets: &std::collections::BTreeMap<String, u64>,
     ) -> Result<(), EngramStoreError> {
         self.with_session_change(Some(session_ref), |conn| {
+            let offset_table = resolve_history(conn, HistoryScope::Live(session_ref))?.offsets;
             check_hub_writer(conn, session_ref)?;
-            let mut insert = conn.prepare("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset WHERE end_offset<excluded.end_offset")?;
+            let mut insert = conn.prepare(&format!("INSERT INTO {offset_table}(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset WHERE end_offset<excluded.end_offset"))?;
             for (stream, offset) in offsets {
                 let end = i64::try_from(*offset).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
                 insert.execute(params![session_ref, stream, end])?;
@@ -140,7 +155,8 @@ impl EngramStore {
 
     pub fn session_wal_watermark(&self, session_ref: [u8; 16]) -> Result<u64, EngramStoreError> {
         self.with_visible_hub_history(session_ref, |conn| {
-            conn.query_row(SESSION_WAL_HEAD_SQL, params![session_ref], |row| {
+            let history = resolve_history(conn, HistoryScope::Live(session_ref))?;
+            conn.query_row(&history.wal_head_sql(), params![session_ref], |row| {
                 row.get::<_, i64>(0)
             })
             .map(|value| value as u64)
@@ -157,7 +173,8 @@ impl EngramStore {
         budget: usize,
     ) -> Result<(u64, Vec<u8>), EngramStoreError> {
         self.with_visible_hub_history(session_ref, |conn| {
-            let mut statement=conn.prepare("SELECT seq,bytes FROM session_wal_records WHERE session_ref=?1 AND seq>=?2 AND seq<=?3 ORDER BY seq")?;
+            let HistoryTables { records, .. } = resolve_history(conn, HistoryScope::Live(session_ref))?;
+            let mut statement=conn.prepare(&format!("SELECT seq,bytes FROM {records} WHERE session_ref=?1 AND seq>=?2 AND seq<=?3 ORDER BY seq"))?;
             let mut rows=statement.query(params![session_ref,sql_u64(from)?,sql_u64(through)?])?;
             let mut bytes=Vec::new();
             let mut next=from;
@@ -186,10 +203,12 @@ impl EngramStore {
             ));
         }
         self.with_visible_hub_history(session_ref, |conn| {
-            let mut statement = conn.prepare(
-                "SELECT seq,bytes FROM session_wal_records
-                 WHERE session_ref=?1 AND seq>=?2 AND seq<=?3 ORDER BY seq",
-            )?;
+            let HistoryTables { records, .. } =
+                resolve_history(conn, HistoryScope::Live(session_ref))?;
+            let mut statement = conn.prepare(&format!(
+                "SELECT seq,bytes FROM {records}
+                 WHERE session_ref=?1 AND seq>=?2 AND seq<=?3 ORDER BY seq"
+            ))?;
             let rows = statement
                 .query_map(
                     params![session_ref, sql_u64(from_seq)?, sql_u64(through_seq)?],
@@ -226,8 +245,10 @@ impl EngramStore {
         session_ref: [u8; 16],
     ) -> Result<Option<(u64, u64)>, EngramStoreError> {
         self.with_visible_hub_history(session_ref, |conn| {
+            let HistoryTables { records, .. } =
+                resolve_history(conn, HistoryScope::Live(session_ref))?;
             conn.query_row(
-                "SELECT MIN(seq),MAX(seq) FROM session_wal_records WHERE session_ref=?1",
+                &format!("SELECT MIN(seq),MAX(seq) FROM {records} WHERE session_ref=?1"),
                 params![session_ref],
                 |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
             )
@@ -247,8 +268,10 @@ impl EngramStore {
         seq: u64,
     ) -> Result<Option<Vec<u8>>, EngramStoreError> {
         self.with_visible_hub_history(session_ref, |conn| {
+            let HistoryTables { records, .. } =
+                resolve_history(conn, HistoryScope::Live(session_ref))?;
             conn.query_row(
-                "SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
+                &format!("SELECT bytes FROM {records} WHERE session_ref=?1 AND seq=?2"),
                 params![session_ref, sql_u64(seq)?],
                 |row| row.get::<_, Vec<u8>>(0),
             )
@@ -271,11 +294,12 @@ impl EngramStore {
             return Ok(true);
         }
         self.with_visible_hub_history(session_ref, |conn| {
+            let HistoryTables { index, floors, offsets: offset_table, records, .. } = resolve_history(conn, HistoryScope::Live(session_ref))?;
             let complete: bool = conn.query_row(
-                "SELECT MAX(
-                    COALESCE((SELECT MAX(end_offset) FROM session_record_index WHERE session_ref=?1 AND stream=?2),0),
-                    COALESCE((SELECT floor FROM session_stream_floors WHERE session_ref=?1 AND stream=?2),0)
-                 ) >= COALESCE((SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2),0)",
+                &format!("SELECT MAX(
+                    COALESCE((SELECT MAX(end_offset) FROM {index} WHERE session_ref=?1 AND stream=?2),0),
+                    COALESCE((SELECT floor FROM {floors} WHERE session_ref=?1 AND stream=?2),0)
+                 ) >= COALESCE((SELECT end_offset FROM {offset_table} WHERE session_ref=?1 AND stream=?2),0)"),
                 params![session_ref, stream], |row| row.get(0),
             )?;
             if !complete {
@@ -285,16 +309,16 @@ impl EngramStore {
             // Bound the end-offset index scan at the first record ending at
             // or past the requested end. The keyed join loads only held bytes.
             let mut query = conn.prepare(
-                "SELECT w.bytes FROM session_record_index i
-                 CROSS JOIN session_wal_records w ON w.session_ref=i.session_ref AND w.seq=i.seq
+                &format!("SELECT w.bytes FROM {index} i
+                 CROSS JOIN {records} w ON w.session_ref=i.session_ref AND w.seq=i.seq
                  WHERE i.session_ref=?1 AND i.stream=?2 AND i.seq<=?3
                    AND i.end_offset>?4 AND i.start_offset<?5 AND i.start_offset<i.end_offset
                    AND i.end_offset <= COALESCE((
-                       SELECT end_offset FROM session_record_index
+                       SELECT end_offset FROM {index}
                        WHERE session_ref=?1 AND stream=?2 AND end_offset>=?5
                        ORDER BY end_offset LIMIT 1
                    ), ?5)
-                 ORDER BY i.end_offset, i.seq",
+                 ORDER BY i.end_offset, i.seq"),
             )?;
             let mut rows = query.query(params![session_ref, stream, sql_u64(through)?, seek(offsets.start), seek(offsets.end)])?;
             while let Some(row) = rows.next()? {
@@ -334,11 +358,12 @@ impl EngramStore {
         let bytes = serde_json::to_vec(&StoredWriterFold::Plan(plan.clone()))
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         self.with_conn_fenced(|conn| {
+            let HistoryTables { records, .. } = resolve_history(conn, HistoryScope::Live(session_ref))?;
             check_hub_writer(conn, session_ref)?;
             retention::check_plan_mirror(conn, session_ref, plan)?;
             put_fold_bytes(conn, session_ref, &bytes)?;
-            let mut insert = conn.prepare("INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)
-                ON CONFLICT(session_ref,seq) DO UPDATE SET bytes=excluded.bytes WHERE bytes=excluded.bytes")?;
+            let mut insert = conn.prepare(&format!("INSERT INTO {records}(session_ref,seq,bytes) VALUES(?1,?2,?3)
+                ON CONFLICT(session_ref,seq) DO UPDATE SET bytes=excluded.bytes WHERE bytes=excluded.bytes"))?;
             for (seq, record) in fallback_records {
                 if *seq == 0 || *seq > plan.last_seq {
                     return Err(invalid_fold_data("fallback sequence outside plan"));
@@ -378,8 +403,10 @@ impl EngramStore {
             None
         };
         self.with_session_change(Some(session_ref), |conn| {
+            let history = resolve_history(conn, HistoryScope::Live(session_ref))?;
+            let HistoryTables { records, .. } = history;
             check_hub_writer(conn, session_ref)?;
-            let previous = conn.query_row(SESSION_WAL_HEAD_SQL, params![session_ref], |row| {
+            let previous = conn.query_row(&history.wal_head_sql(), params![session_ref], |row| {
                 row.get::<_, i64>(0)
             })? as u64;
             let seq = previous.checked_add(1).ok_or_else(|| {
@@ -388,11 +415,11 @@ impl EngramStore {
                 )))
             })?;
             conn.execute(
-                "INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",
+                &format!("INSERT INTO {records}(session_ref,seq,bytes) VALUES(?1,?2,?3)"),
                 params![session_ref, sql_u64(seq)?, bytes],
             )?;
             if let Some(frame) = &frame {
-                index_session_record(conn, session_ref, seq, frame)?;
+                index_session_record(conn, &history, session_ref, seq, frame)?;
             }
             record_session_activity_v3(conn, session_ref)?;
             Ok(seq)

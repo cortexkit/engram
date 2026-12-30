@@ -50,7 +50,8 @@ fn hub_takeover_admits_other_session_while_partial_rows_stay_hidden() {
             let db = db(&descriptor);
             let on_read = move |at| {
                 if at == 16 * MIB
-                    && count(&db, "session_wal_records") == (16 * MIB / RECORD_BYTES) as u64
+                    && count(&db, engram_store::test_history_tables().records)
+                        == (16 * MIB / RECORD_BYTES) as u64
                 {
                     paused_tx.send(()).unwrap();
                     resume_rx.recv().unwrap();

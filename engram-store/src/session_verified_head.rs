@@ -37,15 +37,16 @@ pub enum TakeoverHistory<'a> {
 }
 
 pub(crate) fn eligible(conn: &rusqlite::Connection, session: [u8; 16]) -> rusqlite::Result<bool> {
+    let HistoryTables { floors, .. } = resolve_history(conn, HistoryScope::Live(session))?;
     // The migration invalidates receipts on handoff, forced take, loss to a
     // peer, import, trim/prune, lifecycle clear/wipe, and another confirmed
     // head. Lease expiry and ordinary non-forced renewal/recovery keep them.
     let eligible: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lease_state WHERE session_ref=?1 AND forced=0
+        &format!("SELECT EXISTS(SELECT 1 FROM lease_state WHERE session_ref=?1 AND forced=0
          AND loss_cause IS NOT 'foreign_holder' AND state IN ('active','uncertain','takeover_verify'))
          AND NOT EXISTS(SELECT 1 FROM session_accepted_hub_imports WHERE session_ref=?1)
-         AND NOT EXISTS(SELECT 1 FROM session_trim_requests r LEFT JOIN session_stream_floors f
-           USING(session_ref, stream) WHERE r.session_ref=?1 AND r.requested_floor>COALESCE(f.floor,0))",
+         AND NOT EXISTS(SELECT 1 FROM session_trim_requests r LEFT JOIN {floors} f
+           USING(session_ref, stream) WHERE r.session_ref=?1 AND r.requested_floor>COALESCE(f.floor,0))"),
         params![session],
         |r| r.get(0),
     )?;
@@ -75,10 +76,11 @@ fn index_streams(
     session: [u8; 16],
     seq: u64,
 ) -> rusqlite::Result<Option<Vec<SessionHistoryStream>>> {
+    let HistoryTables { offsets, .. } = resolve_history(conn, HistoryScope::Live(session))?;
     use engram_core::session_index::RunningSha256;
-    let mut query = conn.prepare(
-        "SELECT stream FROM session_stream_offsets WHERE session_ref=?1 ORDER BY stream",
-    )?;
+    let mut query = conn.prepare(&format!(
+        "SELECT stream FROM {offsets} WHERE session_ref=?1 ORDER BY stream"
+    ))?;
     let mut streams = Vec::new();
     for label in query.query_map(params![session], |r| r.get::<_, String>(0))? {
         let label = label?;
@@ -180,7 +182,7 @@ impl EngramStore {
         covered_seq: u64,
     ) -> Result<Option<Vec<SessionHistoryStream>>, EngramStoreError> {
         self.inner
-            .with_conn(|conn| index_streams(conn, session, covered_seq))
+            .with_conn_snapshot(|conn| index_streams(conn, session, covered_seq))
             .map_err(Into::into)
     }
 
@@ -199,7 +201,7 @@ impl EngramStore {
         session: [u8; 16],
     ) -> Result<Option<SessionHistoryReceipt>, EngramStoreError> {
         self.inner
-            .with_conn(|conn| {
+            .with_conn_snapshot(|conn| {
                 let Some(receipt) = read(conn, session)? else {
                     return Ok(None);
                 };
@@ -217,14 +219,26 @@ impl EngramStore {
         from: u64,
         through: u64,
     ) -> Result<Option<Vec<SessionHistoryStream>>, EngramStoreError> {
-        self.inner.with_conn(|conn| {
-            let Some(added) = through.checked_sub(from) else { return Ok(None); };
-            let indexed: u64 = conn.query_row("SELECT COUNT(*) FROM session_record_index WHERE session_ref=?1 AND seq>?2 AND seq<=?3", params![session, sql_u64(from)?, sql_u64(through)?], |r| get_unsigned(r, 0))?;
-            if indexed != added || !eligible(conn, session)? {
-                return Ok(None);
-            }
-            index_streams(conn, session, through)
-        }).map_err(Into::into)
+        self.inner
+            .with_conn_snapshot(|conn| {
+                let HistoryTables { index, .. } =
+                    resolve_history(conn, HistoryScope::Live(session))?;
+                let Some(added) = through.checked_sub(from) else {
+                    return Ok(None);
+                };
+                let indexed: u64 = conn.query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM {index} WHERE session_ref=?1 AND seq>?2 AND seq<=?3"
+                    ),
+                    params![session, sql_u64(from)?, sql_u64(through)?],
+                    |r| get_unsigned(r, 0),
+                )?;
+                if indexed != added || !eligible(conn, session)? {
+                    return Ok(None);
+                }
+                index_streams(conn, session, through)
+            })
+            .map_err(Into::into)
     }
 
     /// Commit the exact cloud-confirmed checkpoint and retire its send intent

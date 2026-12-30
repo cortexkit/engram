@@ -341,6 +341,7 @@ pub(crate) fn read_source(
             session_ref,
             stream,
             HubFrameRange {
+                cut_id: id,
                 floor: range.floor,
                 chaining: range.chaining,
                 tail: &range.tail,
@@ -747,6 +748,7 @@ async fn upload(
                         item.session_ref,
                         &item.stream,
                         HubFrameRange {
+                            cut_id: id,
                             floor: item.floor,
                             chaining: item.midstate.chaining,
                             tail: &item.midstate.tail,

@@ -262,17 +262,26 @@ fn long_takeover(import: bool) {
         // Leave the cloud with one more record than this computer so the
         // verifier must take its import path, including a real WAL append.
         db.execute(
-            "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=2",
+            &format!(
+                "DELETE FROM {records} WHERE session_ref=?1 AND seq=2",
+                records = engram_store::test_history_tables().records
+            ),
             [id],
         )
         .unwrap();
         db.execute(
-            "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=2",
+            &format!(
+                "DELETE FROM {index} WHERE session_ref=?1 AND seq=2",
+                index = engram_store::test_history_tables().index
+            ),
             [id],
         )
         .unwrap();
         db.execute(
-            "UPDATE session_stream_offsets SET end_offset=2 WHERE session_ref=?1",
+            &format!(
+                "UPDATE {offsets} SET end_offset=2 WHERE session_ref=?1",
+                offsets = engram_store::test_history_tables().offsets
+            ),
             [id],
         )
         .unwrap();

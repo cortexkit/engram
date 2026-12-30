@@ -328,8 +328,14 @@ async fn imports_interleaved_streams_restores_pruned_bytes_and_raises_sequence_f
     let hub = Hub::default();
     append_at(store, A, 1, 0, b"one");
     append_at(store, B, 2, 0, b"two");
-    db.execute("DELETE FROM session_wal_records WHERE seq=1", [])
-        .unwrap();
+    db.execute(
+        &format!(
+            "DELETE FROM {records} WHERE seq=1",
+            records = engram_store::test_history_tables().records
+        ),
+        [],
+    )
+    .unwrap();
     let params = publish_manifest(
         &hub,
         ID,
@@ -698,8 +704,8 @@ async fn disk_full_missing_and_bad_streams_never_change_the_stream() {
         .unwrap();
         assert_eq!(cut_status(&state, &params), failure(true, Some(0), code));
         assert_eq!(count(&db, "session_hub_object_receipts"), 1);
-        assert_eq!(count(&db, "session_record_index"), 0);
-        assert_eq!(count(&db, "session_wal_records"), 0);
+        assert_eq!(count(&db, engram_store::test_history_tables().index), 0);
+        assert_eq!(count(&db, engram_store::test_history_tables().records), 0);
         assert!(store.session_stream_offsets(SESSION).unwrap().is_empty());
         assert_eq!(store.session_sequence_floor(SESSION).unwrap(), 0);
         assert!(!dir.0.join(crate::hex16(&ID)).exists());
@@ -833,7 +839,10 @@ async fn move_back_conflicting_history_never_changes_wal_index_floor_end_or_prog
                 append_at(store, A, 1, 0, b"abc");
                 append_at(store, A, 3, 3, b"def");
                 db.execute(
-                    "UPDATE session_wal_records SET bytes=zeroblob(length(bytes)) WHERE seq=3",
+                    &format!(
+                        "UPDATE {records} SET bytes=zeroblob(length(bytes)) WHERE seq=3",
+                        records = engram_store::test_history_tables().records
+                    ),
                     [],
                 )
                 .unwrap();
@@ -841,8 +850,14 @@ async fn move_back_conflicting_history_never_changes_wal_index_floor_end_or_prog
             "bad_index" => {
                 append_at(store, A, 1, 0, b"abc");
                 append_at(store, A, 3, 3, b"xyz");
-                db.execute("DELETE FROM session_wal_records WHERE seq=3", [])
-                    .unwrap();
+                db.execute(
+                    &format!(
+                        "DELETE FROM {records} WHERE seq=3",
+                        records = engram_store::test_history_tables().records
+                    ),
+                    [],
+                )
+                .unwrap();
             }
             "other_range" => {
                 append_at(store, A, 3, 0, b"abc");
@@ -866,7 +881,10 @@ async fn move_back_conflicting_history_never_changes_wal_index_floor_end_or_prog
                     7
                 };
                 db.execute(
-                    "INSERT INTO session_stream_floors VALUES(?1,?2,?3,?4,?5)",
+                    &format!(
+                        "INSERT INTO {floors} VALUES(?1,?2,?3,?4,?5)",
+                        floors = engram_store::test_history_tables().floors
+                    ),
                     rusqlite::params![SESSION, A, offset, [0u8; 32], vec![0u8; offset as usize]],
                 )
                 .unwrap();
@@ -875,10 +893,10 @@ async fn move_back_conflicting_history_never_changes_wal_index_floor_end_or_prog
         }
         let read_state = || {
             [
-            "SELECT json_group_array(json_array(hex(session_ref),seq,hex(bytes))) FROM session_wal_records",
-            "SELECT json_group_array(json_array(seq,stream,start_offset,end_offset,hex(sha_chaining),hex(sha_tail))) FROM session_record_index",
-            "SELECT json_group_array(json_array(stream,end_offset)) FROM session_stream_offsets",
-            "SELECT json_group_array(json_array(stream,floor,hex(sha_chaining),hex(sha_tail))) FROM session_stream_floors",
+            &format!("SELECT json_group_array(json_array(hex(session_ref),seq,hex(bytes))) FROM {records}", records = engram_store::test_history_tables().records),
+            &format!("SELECT json_group_array(json_array(seq,stream,start_offset,end_offset,hex(sha_chaining),hex(sha_tail))) FROM {index}", index = engram_store::test_history_tables().index),
+            &format!("SELECT json_group_array(json_array(stream,end_offset)) FROM {offsets}", offsets = engram_store::test_history_tables().offsets),
+            &format!("SELECT json_group_array(json_array(stream,floor,hex(sha_chaining),hex(sha_tail))) FROM {floors}", floors = engram_store::test_history_tables().floors),
         ].map(|sql| db.query_row(sql,[],|r|r.get::<_,String>(0)).unwrap())
         };
         let before = read_state();
@@ -915,9 +933,23 @@ async fn move_back_starts_at_the_sealed_floor_below_a_higher_one_here() {
     let hub = Hub::default();
     append_at(store, A, 1, 0, b"abc");
     append_at(store, A, 3, 3, b"def");
-    db.execute("INSERT INTO session_stream_floors SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM session_record_index WHERE seq=3",[]).unwrap();
-    db.execute("DELETE FROM session_wal_records;", []).unwrap();
-    db.execute("DELETE FROM session_record_index;", []).unwrap();
+    db.execute(&format!("INSERT INTO {floors} SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM {index} WHERE seq=3", floors = engram_store::test_history_tables().floors, index = engram_store::test_history_tables().index),[]).unwrap();
+    db.execute(
+        &format!(
+            "DELETE FROM {records};",
+            records = engram_store::test_history_tables().records
+        ),
+        [],
+    )
+    .unwrap();
+    db.execute(
+        &format!(
+            "DELETE FROM {index};",
+            index = engram_store::test_history_tables().index
+        ),
+        [],
+    )
+    .unwrap();
     store.raise_session_sequence_floor(SESSION, 20).unwrap();
     let params = publish_manifest(
         &hub,
@@ -940,9 +972,14 @@ async fn move_back_starts_at_the_sealed_floor_below_a_higher_one_here() {
     assert_eq!(records, [(3, b"def".to_vec()), (4, b"ghi".to_vec())]);
     assert_eq!(store.session_sequence_floor(SESSION).unwrap(), 20);
     let floor: i64 = db
-        .query_row("SELECT floor FROM session_stream_floors", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            &format!(
+                "SELECT floor FROM {floors}",
+                floors = engram_store::test_history_tables().floors
+            ),
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(floor, 3);
     let read = read_session(&state, ID, A, 3).unwrap();
@@ -1103,7 +1140,7 @@ async fn abort_during_a_stream_discards_its_spool_and_never_records_the_receipt(
         json!({"state":"sealed","takeover":{"state":"aborted","manifestVerified":true}})
     );
     assert_eq!(count(&db, "session_hub_object_receipts"), 1);
-    assert_eq!(count(&db, "session_wal_records"), 0);
+    assert_eq!(count(&db, engram_store::test_history_tables().records), 0);
     assert!(!spool.exists());
 }
 
@@ -1153,7 +1190,13 @@ async fn abort_waits_for_a_slow_local_import_step_then_cleans_up() {
     resume.send(()).unwrap();
     assert_eq!(abort.await.unwrap(), aborted());
     worker.await.unwrap();
-    assert_eq!(count(&db(&descriptor), "session_wal_records"), 0);
+    assert_eq!(
+        count(
+            &db(&descriptor),
+            engram_store::test_history_tables().records
+        ),
+        0
+    );
     assert!(!root.join(crate::hex16(&ID)).exists());
 }
 
@@ -1228,7 +1271,7 @@ async fn accept_and_cut_reads_follow_import_progress_and_abort_keeps_imported_ro
     ] {
         assert_eq!(count(&db, table), 0, "{table}");
     }
-    assert_eq!(count(&db, "session_stream_offsets"), 1);
+    assert_eq!(count(&db, engram_store::test_history_tables().offsets), 1);
     assert_eq!(count(&db, "session_hub_latches"), 1);
     assert_eq!(
         store.session_hub_writer_refusal(SESSION).unwrap(),
@@ -1342,10 +1385,11 @@ async fn transient_store_failure_rolls_back_the_stream_and_retries_on_the_next_t
     .await;
     publish(&hub, ID, ObjectIndex::Stream(0), b"firstsecond").await;
     command(&state, "cut.takeover", &params).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER reject_second_record BEFORE INSERT ON session_record_index
+    db.execute_batch(&format!(
+        "CREATE TRIGGER reject_second_record BEFORE INSERT ON {index}
         WHEN NEW.seq=4 BEGIN SELECT RAISE(ABORT, 'write failure'); END;",
-    )
+        index = engram_store::test_history_tables().index
+    ))
     .unwrap();
     drive(&state, &hub, &dir.0).await;
     assert_eq!(
@@ -1354,11 +1398,11 @@ async fn transient_store_failure_rolls_back_the_stream_and_retries_on_the_next_t
             "streams":[{"index":0,"state":"pending"}]}})
     );
     for table in [
-        "session_stream_floors",
+        engram_store::test_history_tables().floors,
         "session_local_only_floors",
-        "session_wal_records",
-        "session_stream_offsets",
-        "session_record_index",
+        engram_store::test_history_tables().records,
+        engram_store::test_history_tables().offsets,
+        engram_store::test_history_tables().index,
         "session_sequence_floors",
     ] {
         assert_eq!(count(&db, table), 0, "{table}");

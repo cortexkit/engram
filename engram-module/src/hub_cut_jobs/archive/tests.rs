@@ -1377,7 +1377,14 @@ async fn an_archive_whose_history_cannot_be_read_waits_longer_after_each_try() {
     // The record was uploaded and then removed from this computer. The
     // watermark says that the cloud holds it.
     let sql = Connection::open(dir.0.join("store.db")).unwrap();
-    sql.execute("DELETE FROM session_wal_records", []).unwrap();
+    sql.execute(
+        &format!(
+            "DELETE FROM {records}",
+            records = engram_store::test_history_tables().records
+        ),
+        [],
+    )
+    .unwrap();
     sql.execute(
         "INSERT INTO writer_fold_watermarks(session_ref,covered_through,retention_floor,completed_token_seq,completed_header_hash)
          VALUES(?1,2,2,1,?2)",

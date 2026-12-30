@@ -18,12 +18,13 @@ async fn sqlite_full_during_import_surfaces_disk_full_and_rolls_back() {
 
     // An AUTOINCREMENT table with the largest ROWID cannot allocate another
     // one. SQLite returns SQLITE_FULL when the trigger attempts the insert.
-    db.execute_batch(
+    db.execute_batch(&format!(
         "CREATE TABLE exhausted_ids (id INTEGER PRIMARY KEY AUTOINCREMENT);
          INSERT INTO exhausted_ids VALUES (9223372036854775807);
-         CREATE TRIGGER reject_second_record BEFORE INSERT ON session_record_index
+         CREATE TRIGGER reject_second_record BEFORE INSERT ON {index}
          WHEN NEW.seq=4 BEGIN INSERT INTO exhausted_ids VALUES (NULL); END;",
-    )
+        index = engram_store::test_history_tables().index
+    ))
     .unwrap();
     drive(&state, &hub, &dir.0).await;
 
@@ -31,8 +32,8 @@ async fn sqlite_full_during_import_surfaces_disk_full_and_rolls_back() {
         cut_status(&state, &params),
         failure(true, Some(0), "receiver_disk_full")
     );
-    assert_eq!(count(&db, "session_wal_records"), 0);
-    assert_eq!(count(&db, "session_record_index"), 0);
+    assert_eq!(count(&db, engram_store::test_history_tables().records), 0);
+    assert_eq!(count(&db, engram_store::test_history_tables().index), 0);
     assert_eq!(count(&db, "session_hub_object_receipts"), 1);
     assert!(!dir.0.join(crate::hex16(&ID)).exists());
 
@@ -54,15 +55,16 @@ async fn sqlite_full_at_import_commit_reports_receiver_disk_full() {
 
     // Contentless FTS5 with no column sizes buffers the index write until
     // COMMIT. Writing the index then hits an exhausted AUTOINCREMENT table.
-    db.execute_batch(
+    db.execute_batch(&format!(
         "CREATE VIRTUAL TABLE import_terms USING fts5(body, content='', columnsize=0);
          CREATE TABLE exhausted_ids (id INTEGER PRIMARY KEY AUTOINCREMENT);
          INSERT INTO exhausted_ids VALUES (9223372036854775807);
          CREATE TRIGGER reject_index_flush BEFORE INSERT ON import_terms_data
          BEGIN INSERT INTO exhausted_ids VALUES (NULL); END;
-         CREATE TRIGGER index_import AFTER INSERT ON session_record_index
+         CREATE TRIGGER index_import AFTER INSERT ON {index}
          BEGIN INSERT INTO import_terms (rowid, body) VALUES (NEW.seq, 'record'); END;",
-    )
+        index = engram_store::test_history_tables().index
+    ))
     .unwrap();
 
     let probe = db.transaction().unwrap();
@@ -83,8 +85,8 @@ async fn sqlite_full_at_import_commit_reports_receiver_disk_full() {
         cut_status(&state, &params),
         failure(true, Some(0), "receiver_disk_full")
     );
-    assert_eq!(count(&db, "session_wal_records"), 0);
-    assert_eq!(count(&db, "session_record_index"), 0);
+    assert_eq!(count(&db, engram_store::test_history_tables().records), 0);
+    assert_eq!(count(&db, engram_store::test_history_tables().index), 0);
     assert_eq!(count(&db, "session_hub_object_receipts"), 1);
 
     db.execute("DROP TRIGGER reject_index_flush", []).unwrap();
@@ -139,10 +141,11 @@ async fn deferred_stream_retries_back_off_independently_and_cap() {
     publish(&hub, ID, ObjectIndex::Stream(1), b"b").await;
     command(&state, "cut.takeover", &params).unwrap();
 
-    db.execute_batch(
-        "CREATE TRIGGER blocked_stream BEFORE INSERT ON session_record_index
+    db.execute_batch(&format!(
+        "CREATE TRIGGER blocked_stream BEFORE INSERT ON {index}
          WHEN NEW.seq=1 BEGIN SELECT RAISE(ABORT, 'write failure'); END;",
-    )
+        index = engram_store::test_history_tables().index
+    ))
     .unwrap();
     let attempts = AtomicUsize::new(0);
     let pass = || {
@@ -207,13 +210,14 @@ async fn deferred_stream_retry_resets_on_new_chunk_but_not_its_replay() {
     pass(false).await.unwrap();
     tokio::time::advance(Duration::from_secs(2)).await;
 
-    db.execute_batch(
-        "CREATE TRIGGER blocked_chunk BEFORE INSERT ON session_record_index
+    db.execute_batch(&format!(
+        "CREATE TRIGGER blocked_chunk BEFORE INSERT ON {index}
          WHEN NEW.seq=65 BEGIN SELECT RAISE(ABORT, 'write failure'); END;",
-    )
+        index = engram_store::test_history_tables().index
+    ))
     .unwrap();
     pass(true).await.unwrap();
-    assert_eq!(count(&db, "session_record_index"), 64);
+    assert_eq!(count(&db, engram_store::test_history_tables().index), 64);
     assert_eq!(store.hub_takeover(ID).unwrap().unwrap().imported, [false]);
 
     let retry = || {

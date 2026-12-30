@@ -3063,7 +3063,10 @@ mod tests {
         conn.execute_batch("PRAGMA ignore_check_constraints=ON;")
             .unwrap();
         conn.execute(
-            "UPDATE session_record_index SET sha_tail=X'00' WHERE end_offset=8",
+            &format!(
+                "UPDATE {index} SET sha_tail=X'00' WHERE end_offset=8",
+                index = engram_store::test_history_tables().index
+            ),
             [],
         )
         .unwrap();
@@ -3075,7 +3078,13 @@ mod tests {
         // Legacy history can have durable bytes but no running-hash index.
         rusqlite::Connection::open(dir.0.join("store.db"))
             .unwrap()
-            .execute("DELETE FROM session_record_index", [])
+            .execute(
+                &format!(
+                    "DELETE FROM {index}",
+                    index = engram_store::test_history_tables().index
+                ),
+                [],
+            )
             .unwrap();
         let error = wire_error(call(json!({"sessionRef":crate::hex16(&id)})).unwrap_err());
         assert_eq!(error.code, "digest_unindexed");
@@ -4279,7 +4288,9 @@ mod tests {
                 move |event| {
                     if let TraceEvent::Row(stmt) = event {
                         let sql = stmt.sql();
-                        if sql.contains("session_wal_records") && sql.contains("bytes") {
+                        if sql.contains(engram_store::test_history_tables().records)
+                            && sql.contains("bytes")
+                        {
                             observed.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -4305,7 +4316,10 @@ mod tests {
         rusqlite::Connection::open(dir.0.join("store.db"))
             .unwrap()
             .execute(
-                "DELETE FROM session_record_index WHERE session_ref=?1",
+                &format!(
+                    "DELETE FROM {index} WHERE session_ref=?1",
+                    index = engram_store::test_history_tables().index
+                ),
                 [id],
             )
             .unwrap();

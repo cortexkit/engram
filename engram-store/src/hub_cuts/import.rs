@@ -128,22 +128,27 @@ impl Fingerprint {
         self.head > 0 || self.end.is_some() || self.floor.is_some()
     }
 
-    fn read(conn: &rusqlite::Connection, item: &HubImportItem<'_>) -> rusqlite::Result<Self> {
+    fn read(
+        conn: &rusqlite::Connection,
+        history: &HistoryTables,
+        item: &HubImportItem<'_>,
+    ) -> rusqlite::Result<Self> {
+        let HistoryTables { index, offsets, .. } = *history;
         let session = item.session_ref;
         let label = item.stream;
-        let head = conn.query_row(SESSION_WAL_HEAD_SQL, params![session], |r| {
+        let head = conn.query_row(&history.wal_head_sql(), params![session], |r| {
             get_unsigned(r, 0)
         })?;
         let (count, max_seq) = conn.query_row(
-            "SELECT COUNT(*),MAX(seq) FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset>?3",
+            &format!("SELECT COUNT(*),MAX(seq) FROM {index} WHERE session_ref=?1 AND stream=?2 AND end_offset>?3"),
             params![session, label, sql_u64(item.floor)?],
             |r| Ok((get_unsigned(r, 0)?, get_optional_unsigned(r, 1)?)),
         )?;
-        let floor = retention::floor_state(conn, session, label)?;
+        let floor = retention::floor_state_in(conn, history, session, label)?;
         let signed = retention::signed_floor_state(conn, session, label)?;
         let end = conn
             .query_row(
-                "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
+                &format!("SELECT end_offset FROM {offsets} WHERE session_ref=?1 AND stream=?2"),
                 params![session, label],
                 |r| get_unsigned(r, 0),
             )
@@ -250,21 +255,27 @@ impl Overlap {
     fn check_local_page(
         &mut self,
         conn: &rusqlite::Connection,
+        history: &HistoryTables,
         item: &HubImportItem<'_>,
         mut after: i64,
     ) -> rusqlite::Result<Option<i64>> {
+        let HistoryTables {
+            index,
+            records: records_table,
+            ..
+        } = *history;
         // Old WAL rows may lack an index. Page through keys and sizes first so
         // even verifying those rows never holds a long read snapshot.
-        let mut page = conn.prepare_cached(
+        let mut page = conn.prepare_cached(&format!(
             "SELECT w.seq, CASE WHEN NOT EXISTS (
-                 SELECT 1 FROM session_record_index i WHERE i.session_ref=w.session_ref AND i.seq=w.seq
+                 SELECT 1 FROM {index} i WHERE i.session_ref=w.session_ref AND i.seq=w.seq
              ) THEN length(w.bytes) END
-             FROM session_wal_records w WHERE w.session_ref=?1 AND w.seq>?2 ORDER BY w.seq LIMIT ?3",
-        )?;
+             FROM {records_table} w WHERE w.session_ref=?1 AND w.seq>?2 ORDER BY w.seq LIMIT ?3"
+        ))?;
         let mut rows = page.query(params![item.session_ref, after, LOCAL_WAL_PAGE])?;
-        let mut wal = conn.prepare_cached(
-            "SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
-        )?;
+        let mut wal = conn.prepare_cached(&format!(
+            "SELECT bytes FROM {records_table} WHERE session_ref=?1 AND seq=?2"
+        ))?;
         let mut bytes = 0usize;
         let mut count = 0;
         while let Some(row) = rows.next()? {
@@ -286,6 +297,7 @@ impl Overlap {
     fn check_local_end(
         &mut self,
         conn: &rusqlite::Connection,
+        history: &HistoryTables,
         item: &HubImportItem<'_>,
     ) -> rusqlite::Result<()> {
         if self.local_end > item.end_offset {
@@ -295,9 +307,14 @@ impl Overlap {
         // nonzero sender floor only when local history continues beyond it.
         self.discard_prefix = self.local_end <= item.floor && item.floor > 0;
         if self.local_end > item.floor && self.local_floor <= item.floor && item.floor > 0 {
-            let (_, chaining, tail) =
-                retention::indexed_state(conn, item.session_ref, item.stream, item.floor)?
-                    .ok_or_else(overlap_conflict)?;
+            let (_, chaining, tail) = retention::indexed_state_in(
+                conn,
+                history,
+                item.session_ref,
+                item.stream,
+                item.floor,
+            )?
+            .ok_or_else(overlap_conflict)?;
             if chaining.as_slice() != item.chaining || tail != item.tail {
                 return Err(overlap_conflict());
             }
@@ -308,16 +325,22 @@ impl Overlap {
     fn check_chunk(
         &mut self,
         conn: &rusqlite::Connection,
+        history: &HistoryTables,
         item: &HubImportItem<'_>,
         floor: Option<&Floor>,
         records: &[Record],
     ) -> rusqlite::Result<()> {
+        let HistoryTables {
+            index,
+            records: records_table,
+            ..
+        } = *history;
         let mut indexed = conn.prepare_cached(
-            "SELECT stream,start_offset,end_offset,sha_chaining,sha_tail FROM session_record_index WHERE session_ref=?1 AND seq=?2",
+            &format!("SELECT stream,start_offset,end_offset,sha_chaining,sha_tail FROM {index} WHERE session_ref=?1 AND seq=?2"),
         )?;
-        let mut held = conn.prepare_cached(
-            "SELECT bytes=?3 FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
-        )?;
+        let mut held = conn.prepare_cached(&format!(
+            "SELECT bytes=?3 FROM {records_table} WHERE session_ref=?1 AND seq=?2"
+        ))?;
         for record in records {
             let indexed_match = indexed
                 .query_row(params![item.session_ref, sql_u64(record.seq)?], |r| {
@@ -369,24 +392,35 @@ impl Overlap {
     fn apply_prefix(
         &self,
         conn: &rusqlite::Connection,
+        history: &HistoryTables,
         item: &HubImportItem<'_>,
         before: &Fingerprint,
     ) -> rusqlite::Result<()> {
+        let HistoryTables {
+            records: records_table,
+            index,
+            floors,
+            ..
+        } = *history;
         let session = item.session_ref;
         let label = item.stream;
         if self.discard_prefix {
             // Keep the allocator from reusing a sequence held by a discarded row.
             raise_sequence_floor(conn, session, before.head)?;
             conn.execute(
-                "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq IN (
-                     SELECT seq FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3)",
+                &format!("DELETE FROM {records_table} WHERE session_ref=?1 AND seq IN (
+                     SELECT seq FROM {index} WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3)"),
                 params![session, label, sql_u64(item.floor)?],
             )?;
-            conn.execute("DELETE FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3",
-                params![session, label, sql_u64(item.floor)?])?;
-            let mut delete = conn.prepare_cached(
-                "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
+            conn.execute(
+                &format!(
+                    "DELETE FROM {index} WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3"
+                ),
+                params![session, label, sql_u64(item.floor)?],
             )?;
+            let mut delete = conn.prepare_cached(&format!(
+                "DELETE FROM {records_table} WHERE session_ref=?1 AND seq=?2"
+            ))?;
             for &seq in &self.unindexed_prefix {
                 delete.execute(params![session, sql_u64(seq)?])?;
             }
@@ -404,8 +438,8 @@ impl Overlap {
                 }));
         if install_floor {
             conn.execute(
-                "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5)
-                 ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
+                &format!("INSERT INTO {floors}(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(session_ref,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail"),
                 params![session, label, sql_u64(item.floor)?, item.chaining, item.tail],
             )?;
             conn.execute(
@@ -424,20 +458,24 @@ impl Overlap {
 /// import then drops this session's cloud records, see `floors_below_cloud`.
 fn reopen_stream(
     conn: &rusqlite::Connection,
+    history: &HistoryTables,
     item: &HubImportItem<'_>,
     signed: Option<&Floor>,
 ) -> rusqlite::Result<()> {
+    let HistoryTables { floors, .. } = *history;
     let session = item.session_ref;
     let label = item.stream;
     if item.floor == 0 {
         conn.execute(
-            "DELETE FROM session_stream_floors WHERE session_ref=?1 AND stream=?2",
+            &format!("DELETE FROM {floors} WHERE session_ref=?1 AND stream=?2"),
             params![session, label],
         )?;
     } else {
         conn.execute(
-            "UPDATE session_stream_floors SET floor=?3,sha_chaining=?4,sha_tail=?5
-             WHERE session_ref=?1 AND stream=?2",
+            &format!(
+                "UPDATE {floors} SET floor=?3,sha_chaining=?4,sha_tail=?5
+             WHERE session_ref=?1 AND stream=?2"
+            ),
             params![
                 session,
                 label,
@@ -480,17 +518,23 @@ pub(super) fn floors_below_cloud(
 
 fn write_chunk(
     conn: &rusqlite::Connection,
+    history: &HistoryTables,
     item: &HubImportItem<'_>,
     local_floor: u64,
     records: &[Record],
 ) -> rusqlite::Result<bool> {
-    let mut wal = conn.prepare_cached(
-        "INSERT OR IGNORE INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",
-    )?;
-    let mut index = conn.prepare_cached(
-        "INSERT INTO session_record_index(session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail)
-         VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_ref,seq) DO NOTHING",
-    )?;
+    let HistoryTables {
+        records: records_table,
+        index,
+        ..
+    } = *history;
+    let mut wal = conn.prepare_cached(&format!(
+        "INSERT OR IGNORE INTO {records_table}(session_ref,seq,bytes) VALUES(?1,?2,?3)"
+    ))?;
+    let mut index = conn.prepare_cached(&format!(
+        "INSERT INTO {index}(session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail)
+         VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_ref,seq) DO NOTHING"
+    ))?;
     let mut wrote = false;
     for r in records.iter().filter(|r| r.end > local_floor) {
         let session = item.session_ref;
@@ -511,13 +555,17 @@ fn write_chunk(
 
 fn publish_stream(
     conn: &rusqlite::Connection,
+    history: &HistoryTables,
     id: [u8; 16],
     item: &HubImportItem<'_>,
     name: Option<&str>,
 ) -> rusqlite::Result<()> {
+    let HistoryTables { offsets, .. } = *history;
     conn.execute(
-        "INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3)
-         ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset",
+        &format!(
+            "INSERT INTO {offsets}(session_ref,stream,end_offset) VALUES(?1,?2,?3)
+         ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset"
+        ),
         params![item.session_ref, item.stream, sql_u64(item.end_offset)?],
     )?;
     // The source can have gone further in another stream. If the import is aborted
@@ -573,15 +621,17 @@ pub(super) fn abort_imported_sessions(
         job.items.iter().zip(&job.imported).zip(streams)
     {
         if partial {
+            let HistoryTables { offsets, index, .. } =
+                resolve_history(conn, HistoryScope::Cut(item.session_ref, job.id))?;
             // The receiver keeps a read-only copy on abort. Publish only the
             // actual end, never the unreceived end from the manifest. A stream
             // that was cut off or deleted here keeps its old end, which can be
             // above what arrived.
             conn.execute(
-                "INSERT INTO session_stream_offsets(session_ref,stream,end_offset)
-                 SELECT ?1,?2,MAX(end_offset) FROM session_record_index WHERE session_ref=?1 AND stream=?2
+                &format!("INSERT INTO {offsets}(session_ref,stream,end_offset)
+                 SELECT ?1,?2,MAX(end_offset) FROM {index} WHERE session_ref=?1 AND stream=?2
                  HAVING COUNT(*)>0
-                 ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)",
+                 ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)"),
                 params![item.session_ref, item.stream],
             )?;
         }
@@ -612,14 +662,20 @@ impl EngramStoreError {
 impl EngramStore {
     fn read_import<T>(
         &self,
-        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+        id: [u8; 16],
+        session: [u8; 16],
+        f: impl FnOnce(&rusqlite::Connection, &HistoryTables) -> rusqlite::Result<T>,
     ) -> Result<T, EngramStoreError> {
         // Keep the typed refusal across the store's backend-error conversion.
-        Ok(self.inner.with_read(|conn| Ok(f(conn)))??)
+        Ok(self.inner.with_read_snapshot(|conn| {
+            Ok(resolve_history(conn, HistoryScope::Cut(session, id))
+                .and_then(|history| f(conn, &history)))
+        })??)
     }
 
     fn authenticate_and_check_overlap(
         &self,
+        id: [u8; 16],
         item: &HubImportItem<'_>,
         before: &Fingerprint,
         mut spool: SpoolRecords<'_, '_, impl Read>,
@@ -628,9 +684,13 @@ impl EngramStore {
         let mut checked = (|| {
             let mut after = Some(-1);
             while let Some(cursor) = after {
-                after = self.read_import(|conn| overlap.check_local_page(conn, item, cursor))?;
+                after = self.read_import(id, item.session_ref, |conn, history| {
+                    overlap.check_local_page(conn, history, item, cursor)
+                })?;
             }
-            self.read_import(|conn| overlap.check_local_end(conn, item))
+            self.read_import(id, item.session_ref, |conn, history| {
+                overlap.check_local_end(conn, history, item)
+            })
         })();
         // Even after a local conflict, finish authenticating the input. Bad
         // ciphertext or digest is a different failure from a valid move that
@@ -638,8 +698,8 @@ impl EngramStore {
         loop {
             let (records, last) = spool.chunk()?;
             if checked.is_ok() {
-                checked = self.read_import(|conn| {
-                    overlap.check_chunk(conn, item, before.floor.as_ref(), &records)
+                checked = self.read_import(id, item.session_ref, |conn, history| {
+                    overlap.check_chunk(conn, history, item, before.floor.as_ref(), &records)
                 });
             }
             if last {
@@ -694,24 +754,24 @@ impl EngramStore {
                 max_record_bytes,
             )
         };
-        let Some(mut expected) = self.read_import(|conn| {
+        let Some(mut expected) = self.read_import(id, item.session_ref, |conn, history| {
             is_pending(conn, id, item)?
-                .then(|| Fingerprint::read(conn, item))
+                .then(|| Fingerprint::read(conn, history, item))
                 .transpose()
         })?
         else {
             return Ok(false);
         };
-        let overlap = match self.authenticate_and_check_overlap(item, &expected, open()?) {
+        let overlap = match self.authenticate_and_check_overlap(id, item, &expected, open()?) {
             Err(EngramStoreError::Conflict(conflict))
                 if conflict.reason == "cut_import_conflict" =>
             {
                 // A changed snapshot should cause a retry, not reject the move.
-                return self.read_import(|conn| {
+                return self.read_import(id, item.session_ref, |conn, history| {
                     if !is_pending(conn, id, item)? {
                         return Ok(false);
                     }
-                    if Fingerprint::read(conn, item)? != expected {
+                    if Fingerprint::read(conn, history, item)? != expected {
                         return Err(history_changed());
                     }
                     Err(overlap_conflict())
@@ -728,11 +788,12 @@ impl EngramStore {
                 if !is_pending(conn, id, item)? {
                     return Ok(None);
                 }
-                if Fingerprint::read(conn, item)? != expected {
+                let history = resolve_history(conn, HistoryScope::Cut(item.session_ref, id))?;
+                if Fingerprint::read(conn, &history, item)? != expected {
                     return Err(history_changed());
                 }
                 if first {
-                    overlap.apply_prefix(conn, item, &expected)?;
+                    overlap.apply_prefix(conn, &history, item, &expected)?;
                     // An import that goes on after an interruption keeps the end from
                     // its first start, because its own records are here by now.
                     let end = expected
@@ -747,14 +808,14 @@ impl EngramStore {
                     )?;
                 }
                 let floor = overlap.local_floor.min(item.floor);
-                let wrote = write_chunk(conn, item, floor, &records)?;
+                let wrote = write_chunk(conn, &history, item, floor, &records)?;
                 if last {
                     if overlap.reopen {
-                        reopen_stream(conn, item, expected.signed.as_ref())?;
+                        reopen_stream(conn, &history, item, expected.signed.as_ref())?;
                     }
-                    publish_stream(conn, id, item, name)?;
+                    publish_stream(conn, &history, id, item, name)?;
                 } else {
-                    expected = Fingerprint::read(conn, item)?;
+                    expected = Fingerprint::read(conn, &history, item)?;
                 }
                 Ok(Some(wrote || last))
             })?;

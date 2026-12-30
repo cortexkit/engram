@@ -168,10 +168,12 @@ fn a_stopped_import_does_not_hide_a_different_record_real_worker() {
     let disk = rig.taken_until(4);
     rusqlite::Connection::open(&disk)
         .unwrap()
-        .execute_batch(
-            "DELETE FROM session_wal_records WHERE seq=2;
-             UPDATE session_record_index SET sha_chaining=zeroblob(32) WHERE seq=2;",
-        )
+        .execute_batch(&format!(
+            "DELETE FROM {records} WHERE seq=2;
+             UPDATE {index} SET sha_chaining=zeroblob(32) WHERE seq=2;",
+            records = engram_store::test_history_tables().records,
+            index = engram_store::test_history_tables().index
+        ))
         .unwrap();
     let ended = rig.started_again(&disk, started);
     assert_eq!(rig.ends(), (OLD, 3));

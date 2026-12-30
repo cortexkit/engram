@@ -110,17 +110,30 @@ async fn s14_return_move_installs_a_floor_beyond_the_receivers_old_end() {
     // Model the store state after a settled trim on B, without a cloud worker.
     let sql = db(&b_descriptor);
     sql.execute(
-        "INSERT INTO session_stream_floors SELECT session_ref,stream,end_offset,sha_chaining,sha_tail
-         FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset=7",
+        &format!(
+            "INSERT INTO {floors} SELECT session_ref,stream,end_offset,sha_chaining,sha_tail
+         FROM {index} WHERE session_ref=?1 AND stream=?2 AND end_offset=7",
+            floors = engram_store::test_history_tables().floors,
+            index = engram_store::test_history_tables().index
+        ),
         rusqlite::params![SESSION, A],
-    ).unwrap();
+    )
+    .unwrap();
     sql.execute(
-        "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq IN
-         (SELECT seq FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=7)",
+        &format!(
+            "DELETE FROM {records} WHERE session_ref=?1 AND seq IN
+         (SELECT seq FROM {index} WHERE session_ref=?1 AND stream=?2 AND end_offset<=7)",
+            records = engram_store::test_history_tables().records,
+            index = engram_store::test_history_tables().index
+        ),
         rusqlite::params![SESSION, A],
-    ).unwrap();
+    )
+    .unwrap();
     sql.execute(
-        "DELETE FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=7",
+        &format!(
+            "DELETE FROM {index} WHERE session_ref=?1 AND stream=?2 AND end_offset<=7",
+            index = engram_store::test_history_tables().index
+        ),
         rusqlite::params![SESSION, A],
     )
     .unwrap();
@@ -143,7 +156,13 @@ async fn s14_return_move_installs_a_floor_beyond_the_receivers_old_end() {
         read_session(&a, id, B, 0).unwrap()["bytes"],
         crate::hex_bytes(b"side")
     );
-    assert_eq!(count(&db(&a_descriptor), "session_record_index"), 2);
+    assert_eq!(
+        count(
+            &db(&a_descriptor),
+            engram_store::test_history_tables().index
+        ),
+        2
+    );
     assert_eq!(a_store.session_wal_page(SESSION, 1, 10).unwrap().len(), 2);
 }
 
@@ -233,7 +252,10 @@ async fn round_trip(proxy: &engram_worker_harness::proxy::RecordingProxy) {
             prefix.update(b"one");
             let sql = db(&descriptor);
             sql.execute(
-                "INSERT INTO session_stream_floors VALUES(?1,?2,?3,?4,?5)",
+                &format!(
+                    "INSERT INTO {floors} VALUES(?1,?2,?3,?4,?5)",
+                    floors = engram_store::test_history_tables().floors
+                ),
                 rusqlite::params![
                     SESSION,
                     A,

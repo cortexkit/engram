@@ -81,15 +81,21 @@ fn valid(
     coverage: TransferCoverage<'_>,
 ) -> rusqlite::Result<bool> {
     let session = item.session_ref;
-    if start == 0 || start >= item.end_offset || stream_end(conn, item)? != Some(item.end_offset) {
+    let history = resolve_history(conn, HistoryScope::Live(session))?;
+    if start == 0
+        || start >= item.end_offset
+        || stream_end(conn, &history, item)? != Some(item.end_offset)
+    {
         return Ok(false);
     }
-    let seq_head = conn.query_row(SESSION_WAL_HEAD_SQL, [session], |row| get_unsigned(row, 0))?;
-    let Some(origin) = floor_start(conn, item, seq_head, Some(start))? else {
+    let seq_head = conn.query_row(&history.wal_head_sql(), [session], |row| {
+        get_unsigned(row, 0)
+    })?;
+    let Some(origin) = floor_start(conn, &history, item, seq_head, Some(start))? else {
         return Ok(false);
     };
-    if !index_starts_at_floor(conn, item, seq_head, &origin)?
-        || !index_checkpoint(conn, item, seq_head, &origin, item.end_offset)?
+    if !index_starts_at_floor(conn, &history, item, seq_head, &origin)?
+        || !index_checkpoint(conn, &history, item, seq_head, &origin, item.end_offset)?
             .is_some_and(|(_, state)| state.finish() == item.digest)
         || lost::lost_through(conn, session, &item.stream)?.is_some()
         || hub_writer_refusal(conn, session)?.is_some()
@@ -109,7 +115,8 @@ fn valid(
     if blocked {
         return Ok(false);
     }
-    let live_floor = retention::floor_state(conn, session, &item.stream)?.map_or(0, |row| row.0);
+    let live_floor =
+        retention::floor_state_in(conn, &history, session, &item.stream)?.map_or(0, |row| row.0);
     if start == live_floor {
         return Ok(true);
     }

@@ -256,7 +256,10 @@ impl History {
         rusqlite::Connection::open(self.dir.0.join("store.db"))
             .unwrap()
             .execute(
-                &format!("DELETE FROM session_wal_records WHERE session_ref=?1 AND {which}"),
+                &format!(
+                    "DELETE FROM {records} WHERE session_ref=?1 AND {which}",
+                    records = engram_store::test_history_tables().records
+                ),
                 [self.body.session_ref],
             )
             .unwrap();
