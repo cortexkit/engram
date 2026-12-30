@@ -4,7 +4,10 @@ use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use engram_core::session_index::RunningSha256;
 
 use super::*;
-use crate::hub_cut_jobs::tests::{setup, A, ID, SESSION};
+use crate::hub_cut_jobs::{
+    receiver_test_fixtures::seed_in_place_job,
+    tests::{setup, A, ID, SESSION},
+};
 use crate::{
     cut_ops,
     hub_objects::memory::{Fault, Gate, MemoryHubObjects, Operation},
@@ -166,7 +169,7 @@ fn takeover_refuses_unsupported_and_legacy_sealed_keys_before_starting_a_job() {
         command(&state, "cut.takeover", &params),
         Err(invalid_field("sealedKey"))
     );
-    assert_eq!(count(&db(&descriptor), "session_hub_takeover_jobs"), 0);
+    assert_eq!(count(&db(&descriptor), "session_staged_takeover_jobs"), 0);
 }
 
 #[tokio::test]
@@ -177,7 +180,7 @@ async fn live_legacy_takeover_fails_terminally_before_vault_or_hub_access() {
     assert_eq!(command(&state, "cut.takeover", &params).unwrap(), started());
     let changed = db(&descriptor)
         .execute(
-            "UPDATE session_hub_takeover_jobs SET sealed_key=zeroblob(80)",
+            "UPDATE session_staged_takeover_jobs SET sealed_key=zeroblob(80)",
             [],
         )
         .unwrap();
@@ -350,6 +353,7 @@ async fn imports_interleaved_streams_restores_pruned_bytes_and_raises_sequence_f
     publish(&hub, ID, ObjectIndex::Stream(0), b"onethree").await;
     publish(&hub, ID, ObjectIndex::Stream(1), b"twofour").await;
     assert_eq!(command(&state, "cut.takeover", &params).unwrap(), started());
+    seed_in_place_job(&db, ID);
     assert_eq!(cut_status(&state, &params), initial_status());
     assert_eq!(store.session_cut_fence(SESSION).unwrap(), None);
     for field in ["author", "manifestSha256", "sealedKey"] {
@@ -695,6 +699,7 @@ async fn disk_full_missing_and_bad_streams_never_change_the_stream() {
             publish(&hub, ID, ObjectIndex::Stream(0), b"different").await;
         }
         command(&state, "cut.takeover", &params).unwrap();
+        seed_in_place_job(&db, ID);
         tick(&state, store, &hub, &dir.0, |_: &Path| {
             Ok(if code == "receiver_disk_full" {
                 0
@@ -716,6 +721,15 @@ async fn disk_full_missing_and_bad_streams_never_change_the_stream() {
 
 #[tokio::test]
 async fn restart_discards_partial_ciphertext_and_resumes_at_first_pending_stream() {
+    restart_during_download(false).await;
+}
+
+#[tokio::test]
+async fn staged_restart_resumes_at_first_pending_stream_without_exposing_rows() {
+    restart_during_download(true).await;
+}
+
+async fn restart_during_download(staged: bool) {
     let (dir, descriptor, state) = setup();
     let store = state.store.as_ref().unwrap();
     let root = dir.0.join("hub-import");
@@ -739,6 +753,9 @@ async fn restart_discards_partial_ciphertext_and_resumes_at_first_pending_stream
     publish(&hub, ID, ObjectIndex::Stream(0), b"first").await;
     publish(&hub, ID, ObjectIndex::Stream(1), &payload).await;
     command(&state, "cut.takeover", &params).unwrap();
+    if !staged {
+        seed_in_place_job(&db(&descriptor), ID);
+    }
     let gate = Arc::new(Gate::default());
     hub.objects
         .pause_read(object(ID, ObjectIndex::Stream(1)), 1, Arc::clone(&gate));
@@ -770,7 +787,10 @@ async fn restart_discards_partial_ciphertext_and_resumes_at_first_pending_stream
             .unwrap(),
         payload[..FRAME_PLAIN_LEN]
     );
-    assert_eq!(store.session_wal_page(SESSION, 1, 20).unwrap().len(), 1);
+    assert_eq!(
+        store.session_wal_page(SESSION, 1, 20).unwrap().len(),
+        usize::from(!staged)
+    );
     drop(download);
     assert!(!spool.exists());
     // A process crash bypasses Drop. Recreate exactly what was on disk when
@@ -803,6 +823,16 @@ async fn restart_discards_partial_ciphertext_and_resumes_at_first_pending_stream
     );
     assert_eq!(hub.opens.load(Ordering::Relaxed), 2);
     assert_eq!(cut_status(&reopened, &params)["takeover"]["state"], "taken");
+    if staged {
+        assert!(reopened
+            .store
+            .as_ref()
+            .unwrap()
+            .session_wal_page(SESSION, 1, 20)
+            .unwrap()
+            .is_empty());
+        command(&reopened, "cut.accept", &params).unwrap();
+    }
     let wal = reopened
         .store
         .as_ref()
@@ -905,6 +935,7 @@ async fn move_back_conflicting_history_never_changes_wal_index_floor_end_or_prog
         let params = publish_manifest(&hub, ID, items).await;
         publish(&hub, ID, ObjectIndex::Stream(0), b"defghi").await;
         command(&state, "cut.takeover", &params).unwrap();
+        seed_in_place_job(&db, ID);
         drive(&state, &hub, &dir.0).await;
         assert_eq!(
             cut_status(&state, &params),
@@ -961,6 +992,7 @@ async fn move_back_starts_at_the_sealed_floor_below_a_higher_one_here() {
     .await;
     publish(&hub, ID, ObjectIndex::Stream(0), b"defghi").await;
     command(&state, "cut.takeover", &params).unwrap();
+    seed_in_place_job(&db, ID);
     drive(&state, &hub, &dir.0).await;
     assert_eq!(cut_status(&state, &params)["takeover"]["state"], "taken");
     let wal = store.session_wal_page(SESSION, 1, 10).unwrap();
@@ -1043,6 +1075,7 @@ async fn what_comes_back_whole_is_readable_whatever_floor_was_signed() {
         .await;
         publish(&hub, ID, ObjectIndex::Stream(0), b"abcdefghi").await;
         command(&state, "cut.takeover", &params).unwrap();
+        seed_in_place_job(&db, ID);
         drive(&state, &hub, &dir.0).await;
         assert_eq!(cut_status(&state, &params)["takeover"]["state"], "taken");
         let read = read_session(&state, ID, A, 0).unwrap();
@@ -1220,6 +1253,7 @@ async fn accept_and_cut_reads_follow_import_progress_and_abort_keeps_imported_ro
     .await;
     publish(&hub, ID, ObjectIndex::Stream(0), b"").await;
     command(&state, "cut.takeover", &params).unwrap();
+    seed_in_place_job(&db, ID);
     let gate = Arc::new(Gate::default());
     hub.objects
         .inject(Operation::Get, Fault::Block(Arc::clone(&gate)));
@@ -1387,6 +1421,7 @@ async fn transient_store_failure_rolls_back_the_stream_and_retries_on_the_next_t
     .await;
     publish(&hub, ID, ObjectIndex::Stream(0), b"firstsecond").await;
     command(&state, "cut.takeover", &params).unwrap();
+    seed_in_place_job(&db, ID);
     db.execute_batch(&format!(
         "CREATE TRIGGER reject_second_record BEFORE INSERT ON {index}
         WHEN NEW.seq=4 BEGIN SELECT RAISE(ABORT, 'write failure'); END;",
@@ -1453,6 +1488,7 @@ async fn hub_stream_restarts_after_blips_and_only_fails_once_retries_are_exhaust
                 .fail_read(object(ID, ObjectIndex::Stream(0)), 1, HubError::Unavailable);
         }
         command(&state, "cut.takeover", &params).unwrap();
+        seed_in_place_job(&db(&descriptor), ID);
         let started = tokio::time::Instant::now();
         drive(&state, &hub, &dir.0).await;
         assert!(started.elapsed() >= Duration::from_secs(waits));
@@ -1505,7 +1541,10 @@ async fn abort_during_hub_backoff_prevents_the_next_attempt() {
     gate.release();
     assert!(futures_util::poll!(&mut driver).is_pending());
     db(&descriptor)
-        .execute("UPDATE session_hub_takeover_jobs SET phase='aborted'", [])
+        .execute(
+            "UPDATE session_staged_takeover_jobs SET phase='aborted'",
+            [],
+        )
         .unwrap();
     driver.await;
     assert_eq!(

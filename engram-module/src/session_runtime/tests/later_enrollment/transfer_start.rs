@@ -29,7 +29,7 @@ fn offset(state: &EngramState, id: [u8; 16], stream: &str) -> serde_json::Value 
 /// not as a substitute for the hub's authenticated object transport.
 fn seal_and_accept(
     source: &EngramState,
-    receiver: &EngramState,
+    (receiver, path): (&EngramState, &Path),
     cut: [u8; 16],
     items: &[CutItem],
     start: u64,
@@ -97,6 +97,7 @@ fn seal_and_accept(
             BOXES.1,
         )
         .unwrap();
+    seed_in_place(path, cut);
     assert_eq!(
         receiver_store
             .install_hub_manifest(cut, &manifest, HUB_MANIFEST_FILE)
@@ -194,7 +195,7 @@ fn backup_with_cloud_copy(enough: bool) {
     let item = item(id, A, bytes);
     seal_and_accept(
         &source,
-        &receiver,
+        (&receiver, &path),
         [0xa1; 16],
         std::slice::from_ref(&item),
         start,
@@ -253,7 +254,7 @@ fn backup_after_shortened_first_copy(plane: u64) {
     let (path, receiver) = ceremony_test_state();
     install_enrollment(&receiver, &keys);
     let items = [item(id, A, b"prefixsnapshot"), item(id, B, b"notesother")];
-    seal_and_accept(&source, &receiver, [0xa7; 16], &items, 6, true);
+    seal_and_accept(&source, (&receiver, &path), [0xa7; 16], &items, 6, true);
     target.ensure_worker_token(&keys).unwrap();
     let head =
         || read_current_session_token(&target, &keys, id, crate::ObjectReadCaller::Other).unwrap();
@@ -354,7 +355,7 @@ fn transfer_start_backup_refuses_writes_if_cloud_head_is_below_an_offline_source
     install_enrollment(&receiver, &keys);
     seal_and_accept(
         &source,
-        &receiver,
+        (&receiver, &path),
         [0xa9; 16],
         &[item(id, A, b"prefixextrasnapshot")],
         11,

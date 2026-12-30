@@ -955,7 +955,7 @@ impl EngramStore {
             receiver,
             link,
             manifest_sha256,
-            crate::hub_cuts::receiver_mode::ReceiverMode::InPlace,
+            crate::hub_cuts::receiver_mode::ReceiverMode::Staged,
         )
     }
 

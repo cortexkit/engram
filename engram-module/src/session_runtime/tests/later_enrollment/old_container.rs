@@ -2,15 +2,14 @@ use super::*;
 
 mod deletion;
 
-fn staged_accept(state: &EngramState, path: &Path, cut: [u8; 16], id: [u8; 16], records: &[&[u8]]) {
-    take_hub_stream(state, cut, id, records, ([1; 16], [4; 16]), || {
-        let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
-        db.execute(
-            "DELETE FROM session_in_place_takeovers WHERE cut_id=?1",
-            [cut],
-        )
-        .unwrap();
-    });
+fn staged_accept(
+    state: &EngramState,
+    _path: &Path,
+    cut: [u8; 16],
+    id: [u8; 16],
+    records: &[&[u8]],
+) {
+    take_hub_stream(state, cut, id, records, ([1; 16], [4; 16]), || {});
     cut_command(state, "cut.accept", cut).unwrap();
     cut_command(state, "cut.release", cut).unwrap();
 }
@@ -44,12 +43,88 @@ fn assert_no_lease_request(proxy: &engram_worker_harness::proxy::RecordingProxy)
                         op,
                         "v3.container_bind"
                             | "v3.container_take"
+                            | "v3.session_claim_batch"
                             | "v3.session_cas"
                             | "v3.container_release"
                     )
             })),
         "{requests:?}"
     );
+}
+
+#[test]
+fn staged_old_container_requires_cloud_to_reach_each_discarded_stream_floor() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for cloud_has_b in [false, true] {
+        let id = [0x90 + u8::from(cloud_has_b); 16];
+        let (worker, source_path, source, target, _) =
+            held_fixture(3, id).expect("isolated Worker required");
+        let (path, receiver) = ceremony_test_state();
+        let keys = fold_scale_worker::second_device(&worker, &source);
+        let source_keys = source.enrollment().unwrap();
+        target.ensure_worker_token(&source_keys).unwrap();
+        session_fix_acquire(&source, &target, id);
+        session_fix_pub(&source, id, engram_store::LeasePubOk::Ok);
+        admit(&source, id, A, 0, b"agrees").unwrap();
+        if cloud_has_b {
+            admit(&source, id, B, 0, b"discarded").unwrap();
+        }
+        source
+            .drive_session_writer(&target, &source_keys, id, false)
+            .unwrap();
+        release(&source, &target, id);
+
+        let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
+        receiver.settings.test_cloud_url(&proxy.url());
+        install_enrollment(&receiver, &keys);
+        let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+        staged_accept(&receiver, &path, [0x92; 16], id, &[b"agrees"]);
+        admit(&receiver, id, B, 0, b"discarded").unwrap();
+        let store = receiver.store.as_ref().unwrap();
+        assert_eq!(
+            store.discard_session_stream(id, B, false, false).unwrap(),
+            9
+        );
+        admit(&receiver, id, B, 9, b"remaining").unwrap();
+        let before = (
+            store.session_stream_read_floor(id, B).unwrap(),
+            store.session_stream_offsets(id).unwrap(),
+            store
+                .read_session_wal(id, 1, store.session_wal_watermark(id).unwrap())
+                .unwrap(),
+        );
+        assert_eq!(before.0.as_ref().map(|floor| floor.0), Some(9));
+        receiver.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
+        if cloud_has_b {
+            let requests = proxy.take_requests();
+            assert!(
+                requests.iter().any(|r| matches!(
+                    session_operation(r),
+                    Some("v3.container_take" | "v3.container_bind")
+                )),
+                "{requests:?}"
+            );
+            assert!(!store.session_has_old_container(id).unwrap());
+        } else {
+            assert_no_lease_request(&proxy);
+            assert_eq!(store.session_old_container_status(id).unwrap(), Some(true));
+            assert_eq!(
+                (
+                    store.session_stream_read_floor(id, B).unwrap(),
+                    store.session_stream_offsets(id).unwrap(),
+                    store
+                        .read_session_wal(id, 1, store.session_wal_watermark(id).unwrap())
+                        .unwrap()
+                ),
+                before
+            );
+        }
+        close_state_and_remove_dir(receiver, &path);
+        close_state_and_remove_dir(source, &source_path);
+    }
 }
 
 #[test]

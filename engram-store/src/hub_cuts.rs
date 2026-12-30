@@ -3155,6 +3155,7 @@ pub(crate) fn insert_takeover(
             request.sealed_key
         ],
     )?;
+    #[cfg(test)]
     if mode == ReceiverMode::InPlace {
         conn.execute(
             "INSERT INTO session_in_place_takeovers(cut_id) VALUES(?1)",
@@ -3171,6 +3172,26 @@ impl EngramStore {
         request: &HubTakeoverRequest,
         receiver: [u8; 16],
     ) -> Result<HubTakeover, EngramStoreError> {
+        self.start_hub_takeover_in_mode(id, request, receiver, ReceiverMode::Staged)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_in_place_hub_takeover(
+        &self,
+        id: [u8; 16],
+        request: &HubTakeoverRequest,
+        receiver: [u8; 16],
+    ) -> Result<HubTakeover, EngramStoreError> {
+        self.start_hub_takeover_in_mode(id, request, receiver, ReceiverMode::InPlace)
+    }
+
+    fn start_hub_takeover_in_mode(
+        &self,
+        id: [u8; 16],
+        request: &HubTakeoverRequest,
+        receiver: [u8; 16],
+        mode: ReceiverMode,
+    ) -> Result<HubTakeover, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             if cut_load(conn, id)?.is_some() {
                 if archives::session_cut_kind(conn, id)? != Some(SessionCutKind::Hub) {
@@ -3186,7 +3207,7 @@ impl EngramStore {
             if request.author == receiver {
                 return Err(store_conflict("invalid_request"));
             }
-            insert_takeover(conn, id, request, receiver, ReceiverMode::InPlace)?;
+            insert_takeover(conn, id, request, receiver, mode)?;
             receiver_cut(conn, id, true)?.ok_or_else(|| index_error("missing new takeover"))
         })
     }
@@ -3579,6 +3600,8 @@ mod chunk_tests;
 #[cfg(test)]
 mod frozen_floor_tests;
 #[cfg(test)]
+mod receiver_compat_tests;
+#[cfg(test)]
 mod source_read_tests;
 
 #[cfg(test)]
@@ -3907,7 +3930,7 @@ mod tests {
         let dir = TestStore::new(name);
         let store = EngramStore::open(&dir.descriptor()).unwrap();
         store
-            .start_hub_takeover(
+            .start_in_place_hub_takeover(
                 MOVE_BACK_CUT,
                 &HubTakeoverRequest {
                     author: [1; 16],

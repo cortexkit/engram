@@ -59,6 +59,8 @@ type HandoffDefects = BTreeMap<([u8; 16], [u8; 16]), String>;
 pub(crate) mod archive;
 mod cleanup;
 mod handoff;
+#[cfg(test)]
+pub(crate) mod receiver_test_fixtures;
 pub(crate) mod source;
 
 #[cfg(test)]

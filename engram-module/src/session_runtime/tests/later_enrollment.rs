@@ -788,6 +788,22 @@ fn take_verified_hub_stream(
     take_hub_stream(state, cut, id, records, (author, receiver), || {});
 }
 
+fn take_in_place_hub_stream(
+    state: &EngramState,
+    path: &Path,
+    cut: [u8; 16],
+    id: [u8; 16],
+    records: &[&[u8]],
+    boxes: ([u8; 16], [u8; 16]),
+) {
+    take_hub_stream(state, cut, id, records, boxes, || seed_in_place(path, cut));
+}
+
+fn seed_in_place(path: &Path, cut: [u8; 16]) {
+    let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    crate::hub_cut_jobs::receiver_test_fixtures::seed_in_place_job(&db, cut);
+}
+
 fn take_hub_stream(
     state: &EngramState,
     cut: [u8; 16],
@@ -868,8 +884,9 @@ fn hub_accept_runs_writer(enroll_after_accept: bool) {
             .unwrap();
         release(&source, &target, id);
         install_enrollment(&receiver, &keys);
-        take_verified_hub_stream(
+        take_in_place_hub_stream(
             &receiver,
+            &path,
             cut,
             id,
             &[b"prefix", b"suffix"],
@@ -878,7 +895,7 @@ fn hub_accept_runs_writer(enroll_after_accept: bool) {
     } else {
         assert!(receiver.enrollment().is_none());
         target.ensure_worker_token(&keys).unwrap();
-        take_verified_hub_stream(&receiver, cut, id, &[b"local"], ([1; 16], [4; 16]));
+        take_in_place_hub_stream(&receiver, &path, cut, id, &[b"local"], ([1; 16], [4; 16]));
         assert!(
             read_current_session_token(&target, &keys, id, crate::ObjectReadCaller::Other)
                 .unwrap()
@@ -1033,8 +1050,9 @@ fn failed_hub_handoff_retries_without_foreign_verification_even_after_cut_releas
         .iter()
         .any(|r| r.fault == Some(ProxyFault::InternalError)));
 
-    take_verified_hub_stream(
+    take_in_place_hub_stream(
         &receiver,
+        &path,
         cut,
         id,
         &[b"prefix", b"suffix"],
@@ -1160,6 +1178,7 @@ fn writer_passes_skip_a_partly_imported_container_and_its_abort_latch() {
             [4; 16],
         )
         .unwrap();
+    seed_in_place(&path, cut);
     let items = [
         (A, b"first".as_slice(), &[(1, 5)][..]),
         (B, b"second".as_slice(), &[(2, 6)][..]),
@@ -1253,7 +1272,7 @@ fn recover_forced_take(restart: bool) {
     let keys = state.enrollment().unwrap();
     let store = state.store.as_ref().unwrap();
     target.ensure_worker_token(&keys).unwrap();
-    take_verified_hub_stream(&state, cut, id, &[b"accepted"], ([1; 16], [4; 16]));
+    take_in_place_hub_stream(&state, &path, cut, id, &[b"accepted"], ([1; 16], [4; 16]));
     cut_command(&state, "cut.accept", cut).unwrap();
     // Leave the durable state a process crash after the forced acquire, but
     // before activation, would leave for the normal scheduler to recover.

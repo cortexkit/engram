@@ -36,6 +36,43 @@ fn held_ranges(store: &EngramStore) -> u64 {
 }
 
 #[test]
+fn old_container_deletion_waits_for_empty_chat_source_cut() {
+    let dir = TestStore::new("deletion-before-source-cut");
+    let store = EngramStore::open(&dir.descriptor()).unwrap();
+    let incoming = item(0, STREAM, &[(1, 1)], b"a");
+    let source = CutItem {
+        session_ref: SESSION,
+        stream: STREAM.into(),
+        end_offset: 1,
+        digest: incoming.digest,
+    };
+    accept(&store, CUT, &[incoming], &[b"a"]);
+    assert_eq!(discard(&store, STREAM, Some(ACCOUNT)), 1);
+    let pending = note(&store, ACCOUNT).unwrap();
+    let cut = store
+        .seal_hub_session_cut(NEXT, &[source], [1; 16], [6; 16])
+        .unwrap();
+    assert!(
+        matches!(cut.outcome, CutOutcome::Row(_)),
+        "{:?}",
+        cut.outcome
+    );
+    store
+        .read_staging(|conn| {
+            assert_eq!(cut_fence(conn, SESSION)?, Some((NEXT, false)));
+            assert!(retention::reserving_cuts(conn, SESSION)?.contains(&NEXT));
+            Ok(())
+        })
+        .unwrap();
+    assert!(!store.old_container_deletion_current(&pending).unwrap());
+    assert!(!store.finish_old_container_deletion(&pending).unwrap());
+    assert_eq!(note(&store, ACCOUNT), Some(pending.clone()));
+    store.abort_hub_source(NEXT, false).unwrap();
+    assert!(store.old_container_deletion_current(&pending).unwrap());
+    assert!(store.finish_old_container_deletion(&pending).unwrap());
+}
+
+#[test]
 fn old_container_deletion_needs_a_known_stream_and_retires_all_ranges_at_last_discard() {
     let dir = TestStore::new("deletion-all-held-ranges");
     let store = EngramStore::open(&dir.descriptor()).unwrap();

@@ -125,7 +125,7 @@ fn fixture(name: &str) -> (TestStore, EngramStore, rusqlite::Connection) {
 
 fn install(store: &EngramStore, id: [u8; 16], items: &[HubImportItem<'_>]) {
     store
-        .start_hub_takeover(
+        .start_in_place_hub_takeover(
             id,
             &HubTakeoverRequest {
                 author: [1; 16],
@@ -320,19 +320,15 @@ fn staged_move_back_retries_without_exposing_or_deleting_the_stale_prefix() {
         .unwrap();
     let stream = Stream::new(SESSION, 0, b"longer signed sender prefix", 17, MIB);
     store
-        .with_conn_fenced(|conn| {
-            insert_takeover(
-                conn,
-                ID,
-                &HubTakeoverRequest {
-                    author: [1; 16],
-                    manifest_sha256: [2; 32],
-                    sealed_key: vec![3; 80],
-                },
-                [6; 16],
-                ReceiverMode::Staged,
-            )
-        })
+        .start_hub_takeover(
+            ID,
+            &HubTakeoverRequest {
+                author: [1; 16],
+                manifest_sha256: [2; 32],
+                sealed_key: vec![3; 80],
+            },
+            [6; 16],
+        )
         .unwrap();
     assert_eq!(
         store
@@ -642,7 +638,7 @@ fn waiting_end_includes_archive_restore_without_the_lease_marker() {
         participants_json: r#"[{"module":"reserved:a","format":1}]"#.into(),
     };
     store
-        .start_archive_restore(ID, OTHER, &link, [1; 32])
+        .start_archive_restore_in_mode(ID, OTHER, &link, [1; 32], ReceiverMode::InPlace)
         .unwrap();
     let stream = Stream::new(SESSION, 0, b"", 1, 4);
     assert_eq!(

@@ -16,9 +16,6 @@ async fn staged_disk_shortfall_and_full_chunk_leave_live_history_untouched() {
     .await;
     publish(&hub, ID, ObjectIndex::Stream(0), b"firstsecond").await;
     command(&state, "cut.takeover", &params).unwrap();
-    // Simulate a job queued by an older binary on the migrated store.
-    db.execute("DELETE FROM session_in_place_takeovers", [])
-        .unwrap();
 
     let StorageBackend::Sqlite { path } = &descriptor.backend else {
         unreachable!()
@@ -87,6 +84,7 @@ async fn sqlite_full_during_import_surfaces_disk_full_and_rolls_back() {
     .await;
     publish(&hub, ID, ObjectIndex::Stream(0), b"firstsecond").await;
     command(&state, "cut.takeover", &params).unwrap();
+    seed_in_place_job(&db, ID);
 
     // An AUTOINCREMENT table with the largest ROWID cannot allocate another
     // one. SQLite returns SQLITE_FULL when the trigger attempts the insert.
@@ -124,6 +122,7 @@ async fn sqlite_full_at_import_commit_reports_receiver_disk_full() {
     let params = publish_manifest(&hub, ID, vec![item(0, A, b"", &[(1, b"record")], 1)]).await;
     publish(&hub, ID, ObjectIndex::Stream(0), b"record").await;
     command(&state, "cut.takeover", &params).unwrap();
+    seed_in_place_job(&db, ID);
 
     // Contentless FTS5 with no column sizes buffers the index write until
     // COMMIT. Writing the index then hits an exhausted AUTOINCREMENT table.
@@ -169,7 +168,7 @@ async fn sqlite_full_at_import_commit_reports_receiver_disk_full() {
 
 #[tokio::test]
 async fn free_space_covers_the_spool_and_database_growth() {
-    let (dir, _, state) = setup();
+    let (dir, descriptor, state) = setup();
     let store = state.store.as_ref().unwrap();
     let hub = Hub::default();
     let bytes = b"payload";
@@ -179,6 +178,7 @@ async fn free_space_covers_the_spool_and_database_growth() {
     let required = (16 * MIB + wire_size * 2) as u64;
 
     command(&state, "cut.takeover", &params).unwrap();
+    seed_in_place_job(&db(&descriptor), ID);
     tick(&state, store, &hub, &dir.0, |_: &Path| Ok(required - 1))
         .await
         .unwrap();
@@ -212,6 +212,7 @@ async fn deferred_stream_retries_back_off_independently_and_cap() {
     publish(&hub, ID, ObjectIndex::Stream(0), b"a").await;
     publish(&hub, ID, ObjectIndex::Stream(1), b"b").await;
     command(&state, "cut.takeover", &params).unwrap();
+    seed_in_place_job(&db, ID);
 
     db.execute_batch(&format!(
         "CREATE TRIGGER blocked_stream BEFORE INSERT ON {index}
@@ -266,6 +267,7 @@ async fn deferred_stream_retry_resets_on_new_chunk_but_not_its_replay() {
     bytes.extend(b"last");
     publish(&hub, ID, ObjectIndex::Stream(0), &bytes).await;
     command(&state, "cut.takeover", &params).unwrap();
+    seed_in_place_job(&db, ID);
 
     let attempts = AtomicUsize::new(0);
     let pass = |can_spool| {
