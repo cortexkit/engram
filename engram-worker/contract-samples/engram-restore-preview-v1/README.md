@@ -65,7 +65,8 @@ Example `200`, `Cache-Control: no-store`:
 
 Rows contain published `retained` and not-yet-expired `quarantined` backups.
 `restorable_until` is present only for quarantined backups. Times are Unix
-milliseconds. Size fields are omitted when not known. `device_names` contains
+milliseconds. `captured_at` is the time at which the backup was complete in the
+cloud, as in `/generations`; the signed root has the time of each copy. Size fields are omitted when not known. `device_names` contains
 the available encrypted names of computers on this page, with sealed bytes in
 lowercase hex. `commit_hash` authenticates the signed root manifest, not the
 publish request. Only the metadata shown here is listed, not conversations.
@@ -111,8 +112,8 @@ bytes or `404`. Recovery uses the signed control record and succeeds with
 `{"applied":true}`. Before a restore-token reset can write, the Worker asks
 `USAGE_INGEST.computerCounts(account, device)` using the two token ULIDs. It
 admits only `{"ok":true,"counts":true,"deletion_asked":false}`, then checks
-the parent again inside the write. No answer is a refusal, not an invitation
-to retry with the old account JWT. Account JWTs are still supported during
+the parent again inside the write. No usable answer is a refusal of its own
+(`account_service_unavailable`), not an invitation to retry with the account JWT. Account JWTs are still supported during
 rollout; the runtime-only `ENGRAM_TEST_RESTORE_TOKEN_REQUIRED=1` switch tests
 their future removal from these two routes. `/chain` remains on account sign-in.
 
@@ -127,9 +128,11 @@ their future removal from these two routes. `/chain` remains on account sign-in.
 | 403 | `restore_unavailable` | Account not enrolled, purging or wiping. |
 | 403 | `account_deleted` | Account erase order already received. |
 | 403 | `restore_token_forbidden` | A restore bearer grants nothing on this route or method. |
-| 403 | `recovery_key_not_current` | The account service could not affirm that the computer key still counts. |
+| 403 | `recovery_key_not_current` | The account service says that this computer was removed. |
+| 403 | `account_deletion_pending` | Somebody asked for the deletion of this account. |
 | 409 | `control_head_mismatch` | Read the signed chain again on account sign-in and use the new head. |
 | 429 | `restore_rate_limited` | Retry after the response's `retry_after_ms` has elapsed. |
+| 503 | `account_service_unavailable` | The account service gave no usable answer about this computer. Nothing was changed; try again later. |
 | 503 | `identity_backend_unavailable` | Account signing keys unavailable. |
 
 The preview limits are 1,200 per account, 300 per token device and 300 per

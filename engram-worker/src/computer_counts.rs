@@ -3,26 +3,33 @@
 use engram_core::restore_preview::RestoreToken;
 use worker::Env;
 
+/// Only `Counts` admits a reset. The others differ in what a person can do:
+/// after `Unknown` the same request can succeed later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Standing {
+    Counts,
+    Removed,
+    DeletionAsked,
+    Unknown,
+}
+
 pub(crate) trait ComputerCounts {
-    async fn computer_counts(&self, token: &RestoreToken) -> bool;
+    async fn computer_counts(&self, token: &RestoreToken) -> Standing;
 }
 
 pub(crate) struct AccountService<'a>(pub &'a Env);
 
 impl ComputerCounts for AccountService<'_> {
-    async fn computer_counts(&self, token: &RestoreToken) -> bool {
-        match call(self.0, token).await {
-            Ok(counts) => counts,
-            Err(error) => {
-                worker::console_error!("computerCounts RPC unavailable: {error}");
-                false
-            }
-        }
+    async fn computer_counts(&self, token: &RestoreToken) -> Standing {
+        call(self.0, token).await.unwrap_or_else(|error| {
+            worker::console_error!("computerCounts RPC unavailable: {error}");
+            Standing::Unknown
+        })
     }
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]
-fn allows(reply: &str) -> bool {
+fn standing(reply: &str) -> Standing {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Reply {
@@ -30,12 +37,16 @@ fn allows(reply: &str) -> bool {
         counts: bool,
         deletion_asked: bool,
     }
-    serde_json::from_str::<Reply>(reply)
-        .is_ok_and(|reply| reply.ok && reply.counts && !reply.deletion_asked)
+    match serde_json::from_str::<Reply>(reply) {
+        Ok(Reply { ok: false, .. }) | Err(_) => Standing::Unknown,
+        Ok(reply) if reply.deletion_asked => Standing::DeletionAsked,
+        Ok(reply) if reply.counts => Standing::Counts,
+        Ok(_) => Standing::Removed,
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn call(env: &Env, token: &RestoreToken) -> worker::Result<bool> {
+async fn call(env: &Env, token: &RestoreToken) -> worker::Result<Standing> {
     use worker::{
         js_sys::{Array, Function, Promise, Reflect, JSON},
         wasm_bindgen::{JsCast, JsValue},
@@ -64,11 +75,11 @@ async fn call(env: &Env, token: &RestoreToken) -> worker::Result<bool> {
     };
     Ok(JSON::stringify(&reply)?
         .as_string()
-        .is_some_and(|text| allows(&text)))
+        .map_or(Standing::Unknown, |text| standing(&text)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn call(_: &Env, _: &RestoreToken) -> worker::Result<bool> {
+async fn call(_: &Env, _: &RestoreToken) -> worker::Result<Standing> {
     Err(worker::Error::RustError(
         "computerCounts requires the Worker runtime".into(),
     ))
@@ -76,24 +87,43 @@ async fn call(_: &Env, _: &RestoreToken) -> worker::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::allows;
+    use super::{standing, Standing};
 
     #[test]
     fn computer_counts_requires_all_three_boolean_members_and_no_unknown_members() {
-        assert!(allows(
-            r#"{"ok":true,"counts":true,"deletion_asked":false}"#
-        ));
-        for reply in [
-            r#"{"ok":false,"counts":true,"deletion_asked":false}"#,
-            r#"{"ok":true,"counts":false,"deletion_asked":false}"#,
-            r#"{"ok":true,"counts":true,"deletion_asked":true}"#,
-            r#"{"ok":true,"counts":true,"deletion_asked":false,"other":0}"#,
-            r#"{"ok":true,"counts":true}"#,
-            r#"{"ok":true,"counts":"true","deletion_asked":false}"#,
-            r#"{"ok":false,"status":400,"code":"bad_request"}"#,
-            "null",
+        for (reply, expected) in [
+            (
+                r#"{"ok":true,"counts":true,"deletion_asked":false}"#,
+                Standing::Counts,
+            ),
+            (
+                r#"{"ok":true,"counts":false,"deletion_asked":false}"#,
+                Standing::Removed,
+            ),
+            (
+                r#"{"ok":true,"counts":true,"deletion_asked":true}"#,
+                Standing::DeletionAsked,
+            ),
+            (
+                r#"{"ok":false,"counts":true,"deletion_asked":false}"#,
+                Standing::Unknown,
+            ),
+            (
+                r#"{"ok":true,"counts":true,"deletion_asked":false,"other":0}"#,
+                Standing::Unknown,
+            ),
+            (r#"{"ok":true,"counts":true}"#, Standing::Unknown),
+            (
+                r#"{"ok":true,"counts":"true","deletion_asked":false}"#,
+                Standing::Unknown,
+            ),
+            (
+                r#"{"ok":false,"status":400,"code":"bad_request"}"#,
+                Standing::Unknown,
+            ),
+            ("null", Standing::Unknown),
         ] {
-            assert!(!allows(reply), "must not admit {reply}");
+            assert_eq!(standing(reply), expected, "{reply}");
         }
     }
 }

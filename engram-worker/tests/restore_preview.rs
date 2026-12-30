@@ -804,15 +804,33 @@ fn restore_preview_computer_counts_is_fail_closed_and_legacy_switch_cannot_be_fo
     );
 
     let device_ulid = ulid::encode(DEVICE);
-    for (index, rule) in [
-        json!({"reply":{"ok":false,"status":400,"code":"bad_request"}}),
-        json!({"reply":{"ok":true,"counts":false,"deletion_asked":false}}),
-        json!({"reply":{"ok":true,"counts":true,"deletion_asked":true}}),
-        json!({"reply":{"ok":true,"counts":true}}),
-        json!({"reply":{"ok":true,"counts":"true","deletion_asked":false}}),
-        json!({"reply":null}),
-        json!({"throw":true}),
-        json!({"delay":6000,"reply":{"ok":true,"counts":true,"deletion_asked":false}}),
+    let removed = (403, "recovery_key_not_current");
+    let deleting = (403, "account_deletion_pending");
+    let unknown = (503, "account_service_unavailable");
+    for (index, (rule, (status, code))) in [
+        (
+            json!({"reply":{"ok":false,"status":400,"code":"bad_request"}}),
+            unknown,
+        ),
+        (
+            json!({"reply":{"ok":true,"counts":false,"deletion_asked":false}}),
+            removed,
+        ),
+        (
+            json!({"reply":{"ok":true,"counts":true,"deletion_asked":true}}),
+            deleting,
+        ),
+        (json!({"reply":{"ok":true,"counts":true}}), unknown),
+        (
+            json!({"reply":{"ok":true,"counts":"true","deletion_asked":false}}),
+            unknown,
+        ),
+        (json!({"reply":null}), unknown),
+        (json!({"throw":true}), unknown),
+        (
+            json!({"delay":6000,"reply":{"ok":true,"counts":true,"deletion_asked":false}}),
+            unknown,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -820,7 +838,7 @@ fn restore_preview_computer_counts_is_fail_closed_and_legacy_switch_cannot_be_fo
         let mut rule = rule;
         rule["keyId"] = json!(device_ulid);
         stub(&account, "rules", json!({"computerCounts":rule}));
-        refusal(recover(), 403, "recovery_key_not_current");
+        refusal(recover(), status, code);
         assert_eq!(get_head(&account), hex(&account.head));
         let received = stub(&account, "received", json!({}));
         assert_eq!(
@@ -831,7 +849,7 @@ fn restore_preview_computer_counts_is_fail_closed_and_legacy_switch_cannot_be_fo
 
     mark(&h, "usage-ingest-without-computer-counts");
     h.restart().unwrap();
-    refusal(recover(), 403, "recovery_key_not_current");
+    refusal(recover(), 503, "account_service_unavailable");
     assert_eq!(get_head(&account), hex(&account.head));
     std::fs::remove_file(h.persist_dir().join("usage-ingest-without-computer-counts")).unwrap();
     h.restart().unwrap();

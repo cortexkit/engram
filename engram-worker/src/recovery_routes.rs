@@ -11,7 +11,7 @@
 //! account-service check: the computer key may have been removed since issuance.
 
 use super::*;
-use crate::computer_counts::{AccountService, ComputerCounts};
+use crate::computer_counts::{AccountService, ComputerCounts, Standing};
 use crate::restore_preview;
 use crate::typed_error;
 use engram_core::control::{ChainError, RecordBody};
@@ -106,8 +106,11 @@ async fn dispatch_with_account_service<B: rows_sql::SqlBackend + 'static>(
             Err(Ok(refusal)) => return typed_error(refusal.status, refusal.code),
             Err(Err(error)) => return crate::internal_error("recovery", &error),
         }
-        if !service.computer_counts(token).await {
-            return typed_error(403, "recovery_key_not_current");
+        match service.computer_counts(token).await {
+            Standing::Counts => {}
+            Standing::Removed => return typed_error(403, "recovery_key_not_current"),
+            Standing::DeletionAsked => return typed_error(403, "account_deletion_pending"),
+            Standing::Unknown => return typed_error(503, "account_service_unavailable"),
         }
     }
     let test_now = crate::test_clock_value(
