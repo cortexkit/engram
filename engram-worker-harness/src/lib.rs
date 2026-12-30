@@ -627,6 +627,12 @@ fn worker_build() -> Result<&'static WorkerBuild, String> {
         .map_err(|error| format!("Worker build failed, so no Worker was started:\n{error}"))
 }
 
+/// Build the Worker now, for a test whose child process can't reach the
+/// internet: the first build can download tools and crates.
+pub fn prepare_worker_build() -> Result<(), String> {
+    worker_build().map(|_| ())
+}
+
 fn build_worker_once() -> Result<WorkerBuild, String> {
     let invocation = WORKER_BUILD_INVOCATIONS.fetch_add(1, Ordering::SeqCst) + 1;
     let started = Instant::now();
