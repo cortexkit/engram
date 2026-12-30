@@ -1,6 +1,9 @@
 use std::{collections::BTreeMap, ops::Range};
 
-use engram_store::{hub_cuts::HubSourceReadError as Error, EngramStore, HubFrameRange};
+use engram_store::{
+    hub_cuts::{HubSourceCloudMode, HubSourceReadError as Error},
+    EngramStore, HubFrameRange,
+};
 use serde_json::Value;
 
 use crate::{
@@ -59,15 +62,21 @@ impl Reader {
         indexed: HubFrameRange<'_>,
         take: Range<u64>,
     ) -> Result<Vec<u8>, Error> {
-        let frame = store.read_hub_source_frame(session, stream, indexed, take, |missing| {
-            #[cfg(test)]
-            FRAME_FETCHES.with_borrow_mut(|calls| {
-                if let Some(calls) = calls {
-                    calls.push(missing.to_vec());
-                }
-            });
-            self.fetch(state.ok_or(Error::Gone)?, session, stream, missing)
-        });
+        let frame = store.read_hub_source_frame_with_cloud_policy(
+            session,
+            stream,
+            indexed,
+            take,
+            |missing, mode| {
+                #[cfg(test)]
+                FRAME_FETCHES.with_borrow_mut(|calls| {
+                    if let Some(calls) = calls {
+                        calls.push(missing.to_vec());
+                    }
+                });
+                self.fetch(state.ok_or(Error::Gone)?, session, stream, missing, mode)
+            },
+        );
         // The cloud backup can end after the seal, and with it the only copy of
         // the older part. A person can understand that, unlike a missing range.
         if matches!(frame, Err(Error::Gone)) && store.session_history_is_lost(session, stream)? {
@@ -82,23 +91,34 @@ impl Reader {
         session: [u8; 16],
         stream: &str,
         seqs: &[u64],
+        mode: HubSourceCloudMode,
     ) -> Result<BTreeMap<u64, Vec<u8>>, Error> {
         let ks = state
             .enrollment_checked()
             .map_err(|(_, message)| Error::Unavailable(message))?
             .filter(|ks| ks.is_cloud_enrollment() && !ks.cloud_purged)
             .ok_or(Error::Gone)?;
-        self.fetch_as(state, &ks, session, stream, seqs)
-            .map_err(|error| {
-                // A read can also use a sign-in from before the cloud refused
-                // this computer. Then only the note about the refusal says why.
-                match (&error, state.membership.out(ks.device_pseudonym)) {
-                    (Error::Unavailable(_), Some(out)) => refused_for_good(out),
-                    // An account that is gone also looks like missing data.
-                    (Error::Gone, Some(Out::AccountGone)) => refused_for_good(Out::AccountGone),
-                    _ => error,
+        self.fetch_as(
+            state,
+            &ks,
+            session,
+            stream,
+            seqs,
+            mode == HubSourceCloudMode::LiveFloor,
+        )
+        .map_err(|error| {
+            // A read can also use a sign-in from before the cloud refused
+            // this computer. Then only the note about the refusal says why.
+            match (&error, state.membership.out(ks.device_pseudonym)) {
+                (Error::Unavailable(_), Some(out)) => refused_for_good(out),
+                // An account that is gone also looks like missing data.
+                (Error::Gone, Some(Out::AccountGone)) => refused_for_good(Out::AccountGone),
+                (Error::Gone, _) if mode == HubSourceCloudMode::Index => {
+                    Error::Unavailable("the backup could not supply the exact frozen record".into())
                 }
-            })
+                _ => error,
+            }
+        })
     }
 
     fn fetch_as(
@@ -108,9 +128,10 @@ impl Reader {
         session: [u8; 16],
         stream: &str,
         seqs: &[u64],
+        requires_holder: bool,
     ) -> Result<BTreeMap<u64, Vec<u8>>, Error> {
         if self.0.is_none() {
-            self.0 = Some(Cloud::open(state, ks, session, stream)?);
+            self.0 = Some(Cloud::open(state, ks, session, stream, requires_holder)?);
         }
         let cloud = self.0.as_mut().expect("opened on first use");
         if (ks.account_id, ks.device_pseudonym) != (cloud.account, cloud.device) {
@@ -129,6 +150,7 @@ impl Cloud {
         ks: &Keystore,
         session: [u8; 16],
         stream: &str,
+        requires_holder: bool,
     ) -> Result<Self, Error> {
         let target =
             state
@@ -158,7 +180,7 @@ impl Cloud {
             TokenReadError::Unavailable(message) => Error::Unavailable(message),
         })?
         .ok_or(Error::Gone)?;
-        if token.body.holder != ks.device_pseudonym {
+        if requires_holder && token.body.holder != ks.device_pseudonym {
             return Err(Error::Gone);
         }
         let records = FoldedRange::open(

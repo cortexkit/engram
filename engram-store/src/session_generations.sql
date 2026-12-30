@@ -9,6 +9,12 @@ ALTER TABLE session_stream_floors RENAME TO session_original_stream_floors;
 -- applied to a different history. Intents from older binaries are original.
 ALTER TABLE session_cas_intents_v3 ADD COLUMN generation_id INTEGER CHECK(generation_id>0);
 
+-- Accept needs the greatest completed-tail sequence, without walking a long
+-- chain of uploads that have not been folded yet.
+CREATE INDEX completed_tail_uploads_coverage ON completed_tail_uploads(
+    session_ref, json_extract(CAST(binding AS TEXT),'$.claim.last_seq') DESC
+);
+
 CREATE TABLE session_history_generations (
     generation_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(generation_id>0),
     session_ref BLOB NOT NULL CHECK(length(session_ref)=16),
@@ -252,12 +258,18 @@ CREATE TABLE session_held_ranges (
     missing_end INTEGER NOT NULL CHECK(missing_end>arrived_end),
     cut_id BLOB NOT NULL REFERENCES session_cuts(cut_id),
     reason TEXT NOT NULL,
-    payload_present_from INTEGER NOT NULL CHECK(payload_present_from BETWEEN live_floor AND arrived_end),
-    payload_present_count INTEGER NOT NULL CHECK(payload_present_count>=0),
-    payload_present_bytes INTEGER NOT NULL CHECK(payload_present_bytes>=0),
-    PRIMARY KEY(generation_id,session_ref,stream)
+    payload_present_from INTEGER CHECK(payload_present_from BETWEEN live_floor AND arrived_end),
+    payload_present_count INTEGER CHECK(payload_present_count>=0),
+    payload_present_bytes INTEGER CHECK(payload_present_bytes>=0),
+    -- Retired ranges still fence bound reads. Generation cleanup removes the
+    -- tombstone with the generation, once no cut holds it.
+    retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1)),
+    PRIMARY KEY(generation_id,session_ref,stream),
+    CHECK((retired=0 AND payload_present_from IS NOT NULL AND payload_present_count IS NOT NULL AND payload_present_bytes IS NOT NULL)
+       OR (retired=1 AND arrived_digest IS NULL AND payload_present_from IS NULL AND payload_present_count IS NULL AND payload_present_bytes IS NULL))
 ) STRICT;
 CREATE INDEX session_held_ranges_by_session ON session_held_ranges(session_ref,stream);
+CREATE VIEW session_active_held_ranges AS SELECT * FROM session_held_ranges WHERE retired=0;
 
 CREATE TABLE session_container_deletion_numbers (
     number INTEGER PRIMARY KEY AUTOINCREMENT CHECK(number>0)

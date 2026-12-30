@@ -1050,6 +1050,9 @@ report a higher floor. An accepted import that brought back a part below the
 floor of the signed cloud commit drops this computer's cloud records of the
 session, so that the next bind compares the two copies before anything is
 written. Clients reading an older reply with no `floor` treat it as `0`.
+If the floor has already moved past an accepted cut's end, holding that stream in
+a later accept does not make the older `cut.read` readable: it still answers
+`unavailable`.
 Participant reads on the receiver use only imported streams, and even an
 empty stream waits for its imported mark. After staging and activation,
 `cut.accept` lifts the receiver's fence and any old handoff latches, returning

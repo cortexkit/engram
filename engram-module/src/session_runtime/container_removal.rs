@@ -255,7 +255,7 @@ impl EngramState {
                     replacing,
                     "deleted the cloud copy that a session no longer needs"
                 );
-                store.finish_container_removal(session)?;
+                store.confirm_container_removal(session, removal.token_object_id)?;
                 if replacing {
                     SESSION_WRITER_WAKE.notify_one();
                 }
