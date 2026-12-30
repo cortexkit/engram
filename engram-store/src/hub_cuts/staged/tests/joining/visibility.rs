@@ -98,7 +98,15 @@ fn staged_taken_view_survives_cloud_lifecycle_clears_and_restart() {
             .range;
         assert_eq!((empty.floor, empty.tail.as_slice()), (2, &b"ab"[..]));
         assert_eq!(joined_page(&store, 2..6).unwrap().bytes, b"cdef");
-        assert_conflict(store.accept_hub_takeover(CUT), "unavailable");
+        assert!(store.accept_hub_takeover(CUT).unwrap().is_empty());
+        assert_eq!(joined_page(&store, 2..6).unwrap().bytes, b"cdef");
+        assert_eq!(store.hub_receiver_manifest(CUT).unwrap().items[0].1, 2);
+        assert_eq!(
+            store
+                .read_staging(|conn| lost::lost_through(conn, SESSION, STREAM))
+                .unwrap(),
+            Some(2)
+        );
     }
 }
 
@@ -366,7 +374,14 @@ fn staged_clear_during_copy_or_before_publish_retries_from_the_new_floor() {
             })
             .unwrap();
         assert_eq!(lost, page.range.floor);
-        assert_conflict(store.accept_hub_takeover(CUT), "unavailable");
+        assert!(store.accept_hub_takeover(CUT).unwrap().is_empty());
+        assert_eq!(store.hub_receiver_manifest(CUT).unwrap().items[0].1, 1);
+        assert_eq!(
+            store
+                .read_staging(|conn| lost::lost_through(conn, SESSION, STREAM))
+                .unwrap(),
+            None
+        );
     }
 }
 

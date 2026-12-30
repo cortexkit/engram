@@ -5,11 +5,13 @@ use super::{
     *,
 };
 
+mod accept;
 mod baseline;
 mod join;
 mod part;
 mod space;
-pub(super) use baseline::{check_accept_baselines, note_clear_floor, receiver_floor};
+pub(super) use accept::switch_live_generations;
+pub(super) use baseline::{note_clear_floor, receiver_floor};
 #[cfg(test)]
 mod tests;
 
@@ -487,7 +489,8 @@ impl EngramStore {
                     return Ok(None);
                 };
                 live.check_coordinates(conn, item)?;
-                let (rows, next) = join::local_page(conn, item, after, None)?;
+                let (rows, next) =
+                    join::local_page(conn, item.session_ref, item.stream, after, None)?;
                 for mut row in rows {
                     plan.observe(live, item, &row)?;
                     if plan.retain_prefix && row.end <= item.floor {
@@ -525,7 +528,8 @@ impl EngramStore {
                     return Ok(None);
                 };
                 live.check_coordinates(conn, item)?;
-                let (rows, next) = join::local_page(conn, item, after, Some(item.floor))?;
+                let (rows, next) =
+                    join::local_page(conn, item.session_ref, item.stream, after, Some(item.floor))?;
                 let mut high = None;
                 for mut row in rows {
                     prefix.prove(live, item, &mut row)?;

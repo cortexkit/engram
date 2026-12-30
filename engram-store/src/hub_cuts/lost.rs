@@ -56,11 +56,11 @@ pub(super) fn record(
     session: [u8; 16],
     stream: &str,
     through: u64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     if !ready(conn)? {
-        return Ok(());
+        return Ok(false);
     }
-    conn.execute(
+    let changed = conn.execute(
         "INSERT INTO session_lost_prefixes(session_ref,stream,lost_through)
          SELECT ?1,?2,?3 WHERE NOT EXISTS(
              SELECT 1 FROM session_trim_requests
@@ -69,7 +69,7 @@ pub(super) fn record(
              lost_through=MAX(lost_through,excluded.lost_through)",
         params![session, stream, sql_u64(through)?],
     )?;
-    Ok(())
+    Ok(changed != 0)
 }
 
 /// A takeover adopted a cloud floor over records that were held here, although
