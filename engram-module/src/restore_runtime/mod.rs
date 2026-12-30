@@ -1054,6 +1054,20 @@ impl EngramState {
             Err(engram_core::restore::RestoreError::ObjectReadUnavailable(error)) => {
                 return Err(object_read_refusal(&error, "prepare"));
             }
+            Err(engram_core::restore::RestoreError::PackedFileRead {
+                entry_id,
+                path,
+                source,
+            }) => {
+                let (entry, path) = labels.item(&entry_id, &path);
+                let context = format!("prepare: {entry}/{path}");
+                return Err(match *source {
+                    engram_core::restore::RestoreError::ObjectReadUnavailable(error) => {
+                        object_read_refusal(&error, &context)
+                    }
+                    error => ("restore_failed".into(), format!("{context}: {error:?}")),
+                });
+            }
             // Plain I/O errors at this stage come from writing the scratch
             // tree beside the target; reads of backup objects are typed.
             Err(error @ engram_core::restore::RestoreError::Io(_)) => {

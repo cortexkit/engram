@@ -2,7 +2,7 @@ use super::{database_names::DatabaseRestoreNames, restore_plan_error};
 use crate::database_logs::{database_and_log_suffix, logs_of};
 use engram_core::commit::{Entry, ItemKind};
 use engram_core::native_paths::is_link;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -455,13 +455,21 @@ impl RestoreSelection {
                 scoped.push(entry);
                 continue;
             }
-            let mut selected = BTreeMap::new();
+            if request.children.is_empty() {
+                scoped.push(entry);
+                continue;
+            }
+            let items = entry
+                .items
+                .iter()
+                .filter(|item| item.kind != ItemKind::Tombstone);
+            let exact = items
+                .clone()
+                .map(|item| (item.path.as_str(), item))
+                .collect::<HashMap<_, _>>();
+            let mut selected = Vec::new();
             for (child, path) in &request.children {
-                let items = entry
-                    .items
-                    .iter()
-                    .filter(|item| item.kind != ItemKind::Tombstone);
-                if let Some(file) = items.clone().find(|item| &item.path == child) {
+                if let Some(&file) = exact.get(child.as_str()) {
                     if file.kind == ItemKind::Symlink {
                         return Err(("invalid_request".into(), format!("unsafe restore child path: {child:?}; restore the containing folder to restore a symbolic link")));
                     }
@@ -471,9 +479,10 @@ impl RestoreSelection {
                         .next()
                         .expect("nonempty child path")
                         .into();
-                    selected.insert(child, (true, vec![file]));
+                    selected.push((child, path, true, vec![file]));
                 } else {
                     let items = items
+                        .clone()
                         .filter_map(|item| {
                             let relative = beneath(&item.path, child)?;
                             let mut item = item.clone();
@@ -484,7 +493,7 @@ impl RestoreSelection {
                     if items.is_empty() {
                         return Err(unmatched(std::slice::from_ref(path)));
                     }
-                    selected.insert(child, (false, items));
+                    selected.push((child, path, false, items));
                 }
             }
             if request.whole {
@@ -498,12 +507,12 @@ impl RestoreSelection {
             // journaling overlapping independent swaps of the same data.
             let dirs = selected
                 .iter()
-                .filter_map(|(&child, (file, _))| (!file).then_some(child.as_str()))
-                .collect::<BTreeSet<_>>();
+                .filter_map(|(child, _, file, _)| (!file).then_some(child.as_str()))
+                .collect::<HashSet<_>>();
             // A project can have a single file as an entry. Such an entry is
             // that file, wherever it goes.
             let is_one_file = engram_core::repo_backup::file_basename(&entry.entry_id).is_some();
-            for (child, (file, mut items)) in selected {
+            for (child, selector, file, mut items) in selected {
                 if child
                     .match_indices('/')
                     .any(|(end, _)| dirs.contains(&child[..end]))
@@ -519,7 +528,6 @@ impl RestoreSelection {
                     .map_err(|(_, message)| ("restore_failed".into(), message))?;
                 // Reuse the engine's persisted file/directory swap shape;
                 // the key is private to the journal, not a manifest ID.
-                let selector = &request.children[child];
                 let key = blake3::hash(selector.as_bytes()).to_hex();
                 let mut original_leaf = None;
                 let id = if file {

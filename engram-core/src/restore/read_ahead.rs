@@ -303,7 +303,11 @@ impl<I: Iterator<Item = Option<Request>>> ReadAhead<I> {
                 .or(rolling.last.as_ref().map(|(previous, _)| previous));
             let reuse = previous == Some(&request)
                 || (request.1 == ObjectType::Slab
-                    && cache.slabs.iter().any(|cached| cached.slab == request.0));
+                    && (cache.slabs.iter().any(|cached| cached.slab == request.0)
+                        || rolling
+                            .pending
+                            .iter()
+                            .any(|(pending, _)| pending == &request)));
             if !reuse {
                 rolling.reads.submit(request.0.clone(), request.1);
                 rolling.outstanding += 1;
