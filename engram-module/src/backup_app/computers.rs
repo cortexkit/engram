@@ -214,12 +214,19 @@ impl EngramState {
             let mut item =
                 json!({"computer": hex16(&computer), "thisComputer": this, "machine": machine});
             if !this {
-                item["leavesWithAccount"] = json!(record
+                let leaving = record
                     .as_ref()
                     .and_then(|record| record.registration.as_ref())
-                    .is_some_and(|registration| self
-                        .account_removal
-                        .leaves_with_account(&ks, registration)));
+                    .filter(|registration| {
+                        self.account_removal.leaves_with_account(&ks, registration)
+                    });
+                item["leavesWithAccount"] = json!(leaving.is_some());
+                // An app that removes a computer from the account knows it only
+                // by this, and must not go by the name. The enrollment ID isn't
+                // for it: that one proves which joining of the account is meant.
+                if let Some(registration) = leaving {
+                    item["fingerprint"] = json!(registration.fingerprint);
+                }
             }
             if let Some(at) = added_at.get(&computer) {
                 item["addedAt"] = json!(at);

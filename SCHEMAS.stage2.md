@@ -1513,7 +1513,10 @@ without being degraded for it. `git_unavailable` and `repo_git_refused`: a
   has `leavesWithAccount`. It is `true` when this computer knows the other's
   account registration and its pairing, so an account removal also takes it
   out of the backup automatically. `false` means it may have to be removed
-  from the backup separately. The registration is never returned.
+  from the backup separately. A row with `true` also has `fingerprint`, the
+  same 32 lowercase hex characters as in `callosum.devices_read`, so that an app
+  can tell which computer of the account it is; go by it, not by the name. The
+  rest of the registration is never returned.
   `lastBackupAt`, `lastGeneration`, and
   `state` come from local data for this computer and from a bounded cloud read
   for the others. `restorePoints` counts the restore points the cloud keeps,

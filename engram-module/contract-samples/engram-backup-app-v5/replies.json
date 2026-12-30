@@ -232,6 +232,7 @@
             },
             {
               "computer": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "fingerprint": "123456789012345678901234567890ab",
               "lastBackupAt": 1800000000000,
               "lastGeneration": 1,
               "leavesWithAccount": true,

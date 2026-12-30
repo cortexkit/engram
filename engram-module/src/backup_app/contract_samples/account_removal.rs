@@ -68,6 +68,7 @@ pub(super) fn replies(
         .find(|row| row["computer"] == other)
         .unwrap();
     assert_eq!(row["leavesWithAccount"], true);
+    assert_eq!(row["fingerprint"], FINGERPRINT);
 
     account_removal::check(&route.state, identity, Some(account_list(true))).unwrap();
     let lookup = runtime.block_on(route.call(
