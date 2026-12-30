@@ -159,7 +159,7 @@ fn matching_touch_and_overlap_copy_the_prefix_and_keep_the_live_rows() {
 
 #[test]
 fn unproven_prefixes_and_missing_payload_overlap_conflicts_are_refused() {
-    for case in 0..6 {
+    for case in 0..7 {
         let dir = TestStore::new("staged-refuses-unproved-prefix");
         let store = EngramStore::open(&dir.descriptor()).unwrap();
         let incoming = match case {
@@ -182,6 +182,11 @@ fn unproven_prefixes_and_missing_payload_overlap_conflicts_are_refused() {
             4 => {
                 seed(&store, 1, STREAM, 0, Some(b"ax"), Some(b"ax"));
                 seed(&store, 2, STREAM, 2, None, Some(b"axcd"));
+                shortened(STREAM, b"ab", b"cd", &[(2, 4)])
+            }
+            5 => {
+                // The first byte is missing, and only the index is left of the rest.
+                seed(&store, 1, STREAM, 1, None, Some(b"ab"));
                 shortened(STREAM, b"ab", b"cd", &[(2, 4)])
             }
             _ => {
