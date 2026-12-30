@@ -208,6 +208,11 @@ pub(crate) async fn drain_staged_backlog(
                     detail = %message,
                     "could not upload a waiting backup"
                 );
+                if code == "staging_missing" {
+                    // This could be a transient local read failure. Leave the
+                    // row and its files alone and try the other backups.
+                    continue;
+                }
                 // CloudTarget uses reqwest's blocking client. Keep its quota
                 // diagnostic on the blocking pool too; dropping that client's
                 // private runtime on this async task panics and kills the drain.
@@ -490,6 +495,18 @@ impl EngramState {
         }
         let activity = scope.map(|(_, account)| self.backup_activity.start(account, false));
         let mut result = self.backup_publish_inner_observed(params, observation);
+        if caller == engram_store::CaptureCaller::Scheduler
+            && result
+                .as_ref()
+                .is_err_and(|(code, _)| code == "staging_missing")
+        {
+            if let Some(seq) = params["generation"].as_u64() {
+                self.unreadable_waiting_backups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(seq);
+            }
+        }
         if let (Some((store, account)), Some(activity)) = (scope, &activity) {
             if activity.history().1.is_some() {
                 backup_app::history::completed(
@@ -770,6 +787,9 @@ impl EngramState {
         }
         let mut journal = match resume_publication_journal(&ks, &bmk, generation.key_epoch, &staging_dir) {
             Ok(journal) => journal,
+            Err(engram_core::staging::StageError::JournalMissing) => {
+                return self.recover_unusable_staging(params, generation, UnusableStaging::MissingJournal);
+            }
             Err(engram_core::staging::StageError::Envelope(_)) => {
                 return self.recover_unusable_staging(params, generation, UnusableStaging::DamagedJournal);
             }
@@ -874,6 +894,34 @@ impl EngramState {
         }
         let newest = store.newest_publication_head().map_err(store_error)?;
         if Self::base_is_stale(planned_head.as_ref(), newest.as_ref()) {
+            if newest
+                .as_ref()
+                .is_some_and(|head| head.device_seq < generation.device_seq)
+            {
+                if self.keeps_unreadable_waiting_backup(generation.device_seq) {
+                    return Err((
+                        "staging_missing".into(),
+                        "the unreadable backup is kept until a newer full backup is uploaded"
+                            .into(),
+                    ));
+                }
+                if let Some(attempt) = &attempt_before {
+                    // A previous drain may have uploaded an older sibling and
+                    // then restarted. Its unconfirmed pieces still need checking
+                    // before a now-obsolete plan can be removed.
+                    match recovery::read_unconfirmed_pieces(store, attempt.pub_id, &staging_dir)? {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            return self.recover_unusable_staging(
+                                params,
+                                generation,
+                                UnusableStaging::MissingPiece,
+                            );
+                        }
+                        Err(error) => return Err(("staging_missing".into(), error.to_string())),
+                    }
+                }
+            }
             if Self::superseded_only_by_a_partial_backup(store, generation, newest.as_ref()) {
                 return Err(("stale_publication_base".into(), "a partial backup was published after this full one was staged; the full one is kept until a new full backup is published".into()));
             }
@@ -1324,6 +1372,13 @@ impl EngramState {
                 UnusableStaging::MissingManifest,
             );
         }
+        if matches!(result, Err(cloud::CloudError::StagingPieceMissing)) {
+            return self.recover_unusable_staging(
+                params,
+                generation,
+                UnusableStaging::MissingPiece,
+            );
+        }
         if let Err(cloud::CloudError::StagingRootInvalid(detail)) = &result {
             tracing::warn!(
                 generation_ref = generation.device_seq,
@@ -1552,6 +1607,12 @@ impl EngramState {
         // longer matches (head CAS would refuse) and its pins may reference
         // objects that never reached the cloud. Sweep those rows + dirs now.
         self.sweep_stale_generations(store, kf);
+        if generation.full_backup {
+            self.unreadable_waiting_backups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|&seq| seq > generation.device_seq);
+        }
     }
 
     /// The staleness predicate (Bug 1). A staged UNPUBLISHED generation is
@@ -1640,7 +1701,7 @@ fn resume_publication_journal(
         key_epoch,
         dir: dir.to_path_buf(),
     }
-    .resume()
+    .resume_for_publication()
 }
 
 #[cfg(test)]

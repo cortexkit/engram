@@ -831,18 +831,10 @@ fn backlog_keeps_staging_when_journal_read_fails() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
-fn damage_pending_generation(dir: &Path, generation: &engram_store::GenerationRow, journal: bool) {
-    if journal {
-        let path = dir.join("journal.bin");
-        let mut wire = std::fs::read(&path).unwrap();
-        *wire.last_mut().unwrap() ^= 1;
-        std::fs::write(path, wire).unwrap();
-    } else {
-        std::fs::remove_file(dir.join(hex16(&generation.manifest_object_id))).unwrap();
-    }
-}
-
-fn damaged_publication_backlog(marker: [u8; 16], journal: bool) {
+fn damaged_publication_backlog(
+    marker: [u8; 16],
+    damage: impl FnOnce(&EngramState, &engram_store::GenerationRow, &Path, [u8; 16]),
+) {
     use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
 
     let _kdf_slot = crate::test_support::kdf();
@@ -858,7 +850,12 @@ fn damaged_publication_backlog(marker: [u8; 16], journal: bool) {
     let mut stage = params.clone();
     stage["captureOnly"] = json!(true);
     let store = state.store.as_ref().unwrap();
-    for _ in 0..3 {
+    for tick in 0..3 {
+        if tick == 2 {
+            let source = Path::new(stage["sourceRoot"].as_str().unwrap()).join("tree");
+            std::fs::write(source.join("data.bin"), vec![0x31; 96_000]).unwrap();
+            std::fs::write(source.join("new.bin"), vec![0x48; 96_000]).unwrap();
+        }
         state.backup_run_management(&stage).unwrap();
     }
     let rows = store.list_unpublished_generations().unwrap();
@@ -875,7 +872,7 @@ fn damaged_publication_backlog(marker: [u8; 16], journal: bool) {
         .unwrap()
         .is_empty());
     let dir = staging_dir_of(&state, damaged);
-    damage_pending_generation(&dir, damaged, journal);
+    damage(&state, damaged, &dir, attempt.pub_id);
 
     proxy.set_fault(Some(Box::new(|r| {
         r.path
@@ -912,18 +909,42 @@ fn damaged_publication_backlog(marker: [u8; 16], journal: bool) {
         .is_none());
     assert!(!dir.exists());
     assert_eq!(store.unpublished_count().unwrap(), 0);
+    assert_eq!(state.health_report().2["captureBackpressureHalted"], false);
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
 fn damaged_publication_retires_bad_journal_after_head_check() {
-    damaged_publication_backlog([0xb4; 16], true);
+    damaged_publication_backlog([0xb4; 16], |_, _, dir, _| {
+        corrupt_object_file(&dir.join("journal.bin"));
+    });
 }
 
 #[test]
 fn damaged_publication_retires_missing_root_after_head_check() {
-    damaged_publication_backlog([0xb5; 16], false);
+    damaged_publication_backlog([0xb5; 16], |_, row, dir, _| {
+        std::fs::remove_file(dir.join(hex16(&row.manifest_object_id))).unwrap();
+    });
+}
+
+#[test]
+fn damaged_publication_retires_missing_journal_after_head_check() {
+    damaged_publication_backlog([0xb7; 16], |_, _, dir, _| {
+        std::fs::remove_file(dir.join("journal.bin")).unwrap();
+    });
+}
+
+#[test]
+fn damaged_publication_retires_missing_unconfirmed_piece_after_head_check() {
+    damaged_publication_backlog([0xb8; 16], |state, row, dir, attempt| {
+        let piece = super::unconfirmed_piece(
+            state.store.as_ref().unwrap(),
+            row.manifest_object_id,
+            attempt,
+        );
+        std::fs::remove_file(dir.join(hex16(&piece))).unwrap();
+    });
 }
 
 #[test]
@@ -949,8 +970,8 @@ fn damaged_publication_adopts_landed_head_without_local_bytes() {
     assert!(state.backup_publish(&params).is_err());
     db.execute_batch("DROP TRIGGER interrupt_publish").unwrap();
     let dir = staging_dir_of(&state, &generation);
-    damage_pending_generation(&dir, &generation, true);
-    damage_pending_generation(&dir, &generation, false);
+    corrupt_object_file(&dir.join("journal.bin"));
+    std::fs::remove_file(dir.join(hex16(&generation.manifest_object_id))).unwrap();
     proxy.take_requests();
 
     let landed = state.backup_publish(&params).unwrap();

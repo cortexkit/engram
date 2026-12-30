@@ -150,6 +150,76 @@ fn revoke(a: &EngramState, worker: &WorkerHarness, device: &str) -> serde_json::
 }
 
 #[test]
+fn waiting_backup_keeps_its_files_without_renewing_a_retired_key_reservation() {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    let _slot = kdf();
+    let account = [0xD8; 16];
+    let Some((worker, path_a, a, _)) = enrolled_worker(account) else {
+        return;
+    };
+    let (path_b, b) = ceremony_test_state();
+    let b_id = join(&a, &b, &worker, account, SECONDARY);
+    let (source, descriptor) = crate::test_support::backup_test_source(&path_a);
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let params = json!({
+        "workerUrl": proxy.url(),
+        "descriptorPath": descriptor, "sourceRoot": source,
+    });
+    let mut interrupt = params.clone();
+    interrupt["testStopAfterFirstUpload"] = json!(true);
+    a.backup_run_management(&interrupt).unwrap_err();
+    let store = a.store.as_ref().unwrap();
+    let row = store.unpublished_generation(None).unwrap().unwrap();
+    let dir = crate::test_support::staging_dir_of(&a, &row);
+    let waiting = store.waiting_publication_reservations().unwrap();
+    assert_eq!(waiting.len(), 1);
+    let old = &waiting[0].reservation;
+    assert!(!store
+        .publication_upload_receipts(old.pub_id)
+        .unwrap()
+        .is_empty());
+
+    assert_eq!(revoke(&a, &worker, &b_id)["keyEpoch"], 1);
+    let clock = Arc::new(AtomicU64::new(backup_app::now_ms() + 24 * 60 * 60 * 1_000));
+    struct ResetClock;
+    impl Drop for ResetClock {
+        fn drop(&mut self) {
+            cloud::TEST_RESERVATION_CLOCK.set(None);
+        }
+    }
+    let _reset = ResetClock;
+    cloud::TEST_RESERVATION_CLOCK.set(Some(Arc::clone(&clock)));
+    proxy.take_requests();
+    proxy.set_fault(Some(Box::new(move |request| {
+        request
+            .path
+            .ends_with("/publish")
+            .then(|| ProxyFault::ForwardAt(clock.load(Relaxed)))
+    })));
+    a.extend_waiting_reservations(&params);
+
+    assert!(!proxy
+        .take_requests()
+        .iter()
+        .any(|r| r.path.ends_with("/publish")));
+    assert_eq!(
+        store
+            .publication_reservation(old.pub_id)
+            .unwrap()
+            .unwrap()
+            .expires_at,
+        old.expires_at
+    );
+    assert!(dir.join("journal.bin").is_file());
+    assert!(store.generation(Some(row.device_seq)).unwrap().is_some());
+    drop((a, b));
+    std::fs::remove_dir_all(path_a).unwrap();
+    std::fs::remove_dir_all(path_b).unwrap();
+}
+
+#[test]
 fn name_writes_are_own_device_only_and_rotation_requires_the_new_key() {
     let _slot = kdf();
     let account = [0xD7; 16];

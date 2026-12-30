@@ -30,6 +30,16 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "v3_publish_stale_begin_preserves_uploaded_claims",
+        v3_publish_stale_begin_preserves_uploaded_claims,
+        &["publish", "object", "roster"],
+    ),
+    (
+        "v3_publish_stale_begin_after_rotation_expires_claims",
+        v3_publish_stale_begin_after_rotation_expires_claims,
+        &["publish", "object", "roster"],
+    ),
+    (
         "v3_publish_resumes_after_roster_add_without_another_put",
         v3_publish_resumes_after_roster_add_without_another_put,
         &["publish", "object", "roster"],
@@ -520,6 +530,8 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
     match name {
         "account_state_skips_unready_and_inconsistent_v3_counters"
+        | "v3_publish_stale_begin_preserves_uploaded_claims"
+        | "v3_publish_stale_begin_after_rotation_expires_claims"
         | "do_row_cost_measurement"
         | "product_meters_runtime_counts_pins_uploads_and_coverage"
         | "account_state_hourly_rpc_is_separate_and_refusal_leaves_facts_delivered"
@@ -1664,30 +1676,44 @@ fn roster_append(
 fn v3_publish_resumes_after_roster_add_without_another_put(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    v3_publish_control_change(harness, false)
+    v3_publish_control_change(harness, false, false)
 }
 
 fn v3_publish_commit_replay_still_refuses_after_key_rotation(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    v3_publish_control_change(harness, true)
+    v3_publish_control_change(harness, true, false)
+}
+
+fn v3_publish_stale_begin_preserves_uploaded_claims(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    v3_publish_control_change(harness, false, true)
+}
+
+fn v3_publish_stale_begin_after_rotation_expires_claims(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    v3_publish_control_change(harness, true, true)
 }
 
 fn v3_publish_control_change(
     harness: &ScenarioMutex<WorkerHarness>,
     rotate: bool,
+    stale_begin: bool,
 ) -> Result<(), String> {
     use engram_core::cloud::v3::{
         publication::Declaration,
-        publish_wire::{Reply, Request},
+        publish_wire::{Envelope, Reply, Request},
         session::Hex,
     };
     use engram_core::control::{record_hash, sign_record, RecordBody};
 
-    let harness = harness.lock()?;
+    let mut harness = harness.lock()?;
     let mut account_id = [0x51; 16];
     account_id[1] = 0x7d;
     account_id[2] = u8::from(rotate);
+    account_id[3] = u8::from(stale_begin);
     let peer = SigningKey::from_bytes(&[0x59; 32]);
     let mut account = Account::create_with_id(
         &harness,
@@ -1715,12 +1741,14 @@ fn v3_publish_control_change(
     };
     let (begin, page) =
         account.declaration_page(pub_id, 1, manifest_id, None, &declaration, head_hash)?;
-    assert_response(
-        &account.publish_v3(Request::CommitBegin(begin))?,
-        200,
-        "first begin",
-    )?;
-    account.send_declaration_page(page)?;
+    if !stale_begin {
+        assert_response(
+            &account.publish_v3(Request::CommitBegin(begin.clone()))?,
+            200,
+            "first begin",
+        )?;
+        account.send_declaration_page(page)?;
+    }
 
     let mut devices = vec![account.pseudonym];
     let mut copy = vec![0x74; 96];
@@ -1732,6 +1760,8 @@ fn v3_publish_control_change(
             "the rotation's recovery copy",
         )?;
     }
+    let old_control = account.control_head;
+    let peer_id = engram_core::cloud::sync::device_pseudonym(&peer.verifying_key().to_bytes());
     let change = if rotate {
         RecordBody::KeyRotate {
             new_key_epoch: 1,
@@ -1742,11 +1772,10 @@ fn v3_publish_control_change(
             ts: 2,
         }
     } else {
-        let pseudonym = [0x73; 16];
-        devices.push(pseudonym);
+        devices.push(peer_id);
         RecordBody::RosterAdd {
             new_pubkey: peer.verifying_key().to_bytes(),
-            device_pseudonym: pseudonym,
+            device_pseudonym: peer_id,
             ts: 2,
         }
     };
@@ -1756,19 +1785,63 @@ fn v3_publish_control_change(
         200,
         "advance control head",
     )?;
+    if stale_begin {
+        if !rotate {
+            let mut foreign = harness.client_for_account(account.id)?;
+            foreign.mint_worker_token(account.id, &peer, record_hash(&record), 1)?;
+            let mut stolen = begin.clone();
+            stolen.device = Hex(peer_id);
+            let foreign_begin = serde_json::to_value(Envelope {
+                control_head: Hex(old_control),
+                request: Request::CommitBegin(stolen),
+            })
+            .map_err(|error| error.to_string())?;
+            assert_refusal(
+                &foreign.post_v2(
+                    account.id,
+                    "publish",
+                    &foreign_begin,
+                    V2Credential::WorkerToken,
+                )?,
+                409,
+                "head_conflict",
+                "a different device cannot restage the reservation",
+            )?;
+        }
+        let reply = account.publish_v3(Request::CommitBegin(begin.clone()))?;
+        assert_refusal(&reply, 409, "head_conflict", "begin with the old head")?;
+        let decoded: engram_core::cloud::v3::refusal::RefusalReply =
+            serde_json::from_slice(&reply.body).map_err(|error| error.to_string())?;
+        assert_eq!(decoded.code.code(), "head_conflict");
+        let rows = harness.account_rows(
+            account.id,
+            "SELECT state,(SELECT count(*) FROM v3_staging) FROM v3_reservations",
+        )?;
+        assert_eq!(
+            rows,
+            vec![vec![
+                Some(if rotate { "2" } else { "0" }.into()),
+                Some("0".into())
+            ]]
+        );
+    }
     account.control_head = record_hash(&record);
     account
         .client
         .mint_worker_token(account.id, &account.device, account.control_head, 1)?;
 
-    let (begin, page) =
+    let (fresh_begin, page) =
         account.declaration_page(pub_id, 1, manifest_id, None, &declaration, head_hash)?;
-    let reply = account.publish_v3(Request::CommitBegin(begin))?;
+    let reply = account.publish_v3(Request::CommitBegin(fresh_begin))?;
     if rotate {
         return assert_refusal(
             &reply,
             409,
-            "claim_batch_conflict",
+            if stale_begin {
+                "claim_expired"
+            } else {
+                "claim_batch_conflict"
+            },
             "old-key publication after rotation",
         );
     }
@@ -1785,6 +1858,69 @@ fn v3_publish_control_change(
     assert_response(&committed, 200, "commit with the original receipt")?;
     let reply =
         serde_json::from_slice::<Reply>(&committed.body).map_err(|error| error.to_string())?;
+    if stale_begin {
+        let current = account.control_head;
+        let reserve = |pub_id| Request::Reserve {
+            pub_id: Hex([pub_id; 16]),
+            bytes: 1,
+            expires_at: now_ms() + 60_000,
+            sources: vec![],
+        };
+        assert_response(
+            &account.publish_v3(reserve(6))?,
+            200,
+            "reservation with a moved device head",
+        )?;
+        let mut moved = begin.clone();
+        moved.pub_id = Hex([6; 16]);
+        moved.rank = 2;
+        moved.expected_manifest_id = None;
+        account.control_head = old_control;
+        assert_refusal(
+            &account.publish_v3(Request::CommitBegin(moved.clone()))?,
+            409,
+            "head_conflict",
+            "a moved device head cannot restage the reservation",
+        )?;
+        account.control_head = current;
+
+        assert_response(
+            &account.publish_v3(reserve(7))?,
+            200,
+            "reservation before removal",
+        )?;
+        let revoke = sign_record(
+            current,
+            2,
+            &peer,
+            RecordBody::RosterRevoke {
+                revoked_pubkey: account.device.verifying_key().to_bytes(),
+                reason_class: 0,
+                ts: 3,
+            },
+        );
+        assert_response(
+            &roster_append(&account, &revoke, &[peer_id])?,
+            200,
+            "remove the publishing device",
+        )?;
+        moved.pub_id = Hex([7; 16]);
+        moved.expected_manifest_id = Some(Hex(manifest_id));
+        assert_refusal(
+            &account.publish_v3(Request::CommitBegin(moved))?,
+            403,
+            "device_not_enrolled",
+            "a removed device cannot restage the reservation",
+        )?;
+        assert_eq!(
+            harness.account_rows(
+                account.id,
+                "SELECT state,(SELECT count(*) FROM v3_staging) FROM v3_reservations \
+                 WHERE pub_id >= x'06' AND pub_id < x'07'"
+            )?,
+            vec![vec![Some("2".into()), Some("0".into())]]
+        );
+    }
     assert_equal(
         reply,
         Reply::HeadCasCommitted {

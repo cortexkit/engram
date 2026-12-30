@@ -1452,6 +1452,7 @@ mod transport_tests {
             capture_failure_gate: Default::default(),
             in_flight_ops: Default::default(),
             consecutive_stale_dedup_self_heals: Default::default(),
+            unreadable_waiting_backups: Default::default(),
             upload_outage: Default::default(),
             session_lane: Default::default(),
             session_handoff_fence: Default::default(),

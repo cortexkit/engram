@@ -800,6 +800,7 @@ fn current_key_epoch(ks: &keystore::Keystore) -> Option<u32> {
 /// them, so only a new backup gets past them, and its upload clears them away.
 /// They stay here until then.
 pub(crate) fn backlog_holds_captures(
+    state: &EngramState,
     store: &engram_store::EngramStore,
     ks: Option<&keystore::Keystore>,
     waiting: u64,
@@ -810,10 +811,21 @@ pub(crate) fn backlog_holds_captures(
     let Some(epoch) = ks.and_then(current_key_epoch) else {
         return Ok(true);
     };
-    Ok(store
-        .list_unpublished_generations()?
+    let rows = store.list_unpublished_generations()?;
+    let unreadable = state
+        .unreadable_waiting_backups
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let skipped = rows
         .iter()
-        .any(|row| row.key_epoch >= epoch))
+        .filter(|row| unreadable.contains(&row.device_seq))
+        .count() as u64;
+    // Let a fresh full backup replace unreadable staging, without allowing a
+    // failing disk or a permanently unreadable path to grow the queue unchecked.
+    if skipped > 0 && skipped <= 2 && waiting.saturating_sub(skipped) < BACKPRESSURE_CAPTURE_LIMIT {
+        return Ok(false);
+    }
+    Ok(rows.iter().any(|row| row.key_epoch >= epoch))
 }
 
 /// The number of waiting backups and whether they hold back new ones, or `None`
@@ -823,7 +835,7 @@ fn staged_backlog(state: &EngramState) -> Option<(u64, bool)> {
     let Some(store) = &state.store else {
         return Some((waiting, false));
     };
-    match backlog_holds_captures(store, state.enrollment().as_ref(), waiting) {
+    match backlog_holds_captures(state, store, state.enrollment().as_ref(), waiting) {
         Ok(held) => Some((waiting, held)),
         Err(error) => {
             tracing::warn!(error = %error, "could not list the backups that wait to upload");

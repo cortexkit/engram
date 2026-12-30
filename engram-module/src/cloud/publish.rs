@@ -1,5 +1,6 @@
 use super::reservation_extension::{
-    is_head_conflict, receipts_outlast_an_extension, reservation_now_ms, ExtensionTimer,
+    is_head_conflict, receipts_outlast_an_extension, reservation_may_still_be_open,
+    reservation_now_ms, ExtensionTimer,
 };
 use super::upload_lanes::{Pause, PendingUpload, Sent, UploadLanes, UploadPolicy};
 use super::*;
@@ -345,10 +346,13 @@ impl CloudTarget {
                 let at = if p.test_lapse_stored_reservation {
                     r.expires_at
                 } else {
-                    // Ask before judging the time that is left. Even an end that
-                    // has passed can be out of date: if the last answer was lost,
-                    // the cloud holds a later one.
-                    if reserved_before && timer.due() {
+                    // A lost answer may explain a stale local expiry. Once even
+                    // that extension would have expired, Reserve could create an
+                    // empty reservation that knows none of our saved receipts.
+                    if reserved_before
+                        && timer.due()
+                        && reservation_may_still_be_open(r.expires_at, reservation_now_ms())
+                    {
                         let answer = extend(&r);
                         if timer.answered(&answer) {
                             r.expires_at = timer.expires_at();
@@ -665,7 +669,7 @@ impl CloudTarget {
             )
             .map_err(|_| CloudError::Http("invalid commitment".into()))?;
             commit_started.set(true);
-            if post(Request::CommitBegin(Begin {
+            match post(Request::CommitBegin(Begin {
                 pub_id: Hex(p.pub_id),
                 device: Hex(p.device_pseudonym),
                 rank: p.rank,
@@ -678,9 +682,15 @@ impl CloudTarget {
                 page_count: pages.len() as u64,
                 commitment: Hex(commitment),
                 size_bytes: p.size_bytes,
-            }))? != Reply::Staged
-            {
-                return Err(CloudError::Http("invalid begin reply".into()));
+            })) {
+                Ok(Reply::Staged) => {}
+                Ok(_) => return Err(CloudError::Http("invalid begin reply".into())),
+                Err(error) => {
+                    if restage(error)? {
+                        continue 'stage;
+                    }
+                    break 'stage;
+                }
             }
             for page in pages {
                 match retrying("v3 commit page", || once(Bytes::from(page.clone()), true)) {

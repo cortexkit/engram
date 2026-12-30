@@ -194,18 +194,26 @@ fn staged_control_fence<B: SqlBackend>(
     if h.control_head.0 != supplied
         || h.begin.device.0 != device
         || !matches_stage(&h)
-        || store.head(device)? != h.begin.expected_manifest_id.map(|id| id.0)
-        || store
-            .generation_state(GenerationKey {
-                device,
-                rank: h.begin.rank,
-            })?
-            .is_some()
+        || !same_device_head(store, &h.begin, device)?
         || !control_head_can_advance(rows, supplied, current)?
     {
         return Err(Refusal::HeadConflict);
     }
     Err(Refusal::StaleControlHead)
+}
+
+fn same_device_head<B: SqlBackend>(
+    store: &SqlStore<'_, B>,
+    b: &Begin,
+    device: Id,
+) -> Decision<bool> {
+    Ok(store.head(device)? == b.expected_manifest_id.map(|id| id.0)
+        && store
+            .generation_state(GenerationKey {
+                device,
+                rank: b.rank,
+            })?
+            .is_none())
 }
 
 fn begin<B: SqlBackend>(
@@ -216,28 +224,43 @@ fn begin<B: SqlBackend>(
     now: u64,
 ) -> Decision<Reply> {
     store.transaction(|| {
-        fence(rows, h.control_head.0)?;
+        super::admission_fence(rows)?;
+        let current = rows.control_head().map_err(corrupt)?;
         let b = &h.begin;
+        let valid = b.device.0 == device
+            && b.page_count > 0
+            && b.page_count <= publish_wire::MAX_PAGES
+            && b.upload_count <= publish_wire::MAX_CLOSURE
+            && b.entry_count <= publish_wire::MAX_ENTRIES
+            && b.member_count <= publish_wire::MAX_MEMBERSHIPS
+            && b.size_bytes.is_none_or(|size| i64::try_from(size).is_ok());
+        if current != h.control_head.0 {
+            // A newer record need not invalidate these uploads. Refuse to stage
+            // under the old control head, but keep the reservation if a fresh Begin can
+            // still name the same owner, predecessor and backup-key epoch.
+            if !valid || !rows.device_enrolled(&device).map_err(corrupt)? {
+                return Err(Refusal::HeadConflict);
+            }
+            match open(store, b.pub_id.0, device, now) {
+                Ok(_) => {}
+                Err(Refusal::ClaimExpired) => return Err(Refusal::HeadConflict),
+                Err(error) => return Err(error),
+            }
+            return Err(
+                if same_device_head(store, b, device)?
+                    && control_head_can_advance(rows, h.control_head.0, current)?
+                {
+                    Refusal::StaleControlHead
+                } else {
+                    Refusal::HeadConflict
+                },
+            );
+        }
         open(store, b.pub_id.0, device, now)?;
-        if b.device.0 != device
-            || b.page_count == 0
-            || b.page_count > publish_wire::MAX_PAGES
-            || b.upload_count > publish_wire::MAX_CLOSURE
-            || b.entry_count > publish_wire::MAX_ENTRIES
-            || b.member_count > publish_wire::MAX_MEMBERSHIPS
-            || b.size_bytes
-                .is_some_and(|size| i64::try_from(size).is_err())
-        {
+        if !valid {
             return Err(Refusal::InvalidInput);
         }
-        if store.head(device)? != b.expected_manifest_id.map(|id| id.0)
-            || store
-                .generation_state(GenerationKey {
-                    device,
-                    rank: b.rank,
-                })?
-                .is_some()
-        {
+        if !same_device_head(store, b, device)? {
             return Err(Refusal::HeadConflict);
         }
         let existing = query::<_, StageRow>(

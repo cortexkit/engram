@@ -1129,6 +1129,9 @@ pub enum StageError {
     },
     /// Journal missing or its `complete` flag unset — partial staging.
     Incomplete,
+    /// A committed journal component was not found. Only publication needs to
+    /// distinguish this from a journal that exists but is incomplete.
+    JournalMissing,
     GenerationClosureOverCap(GenerationClosureOverCap),
     /// Writing more of a folder that people fill would spend the disk reserve.
     FilledDiskFull {
@@ -2572,77 +2575,6 @@ impl Staging<'_> {
             "saved the backup's working record"
         );
         Ok((wire.len() as u64).saturating_add(20))
-    }
-
-    /// Resume: decrypt + validate the journal. A definitely missing or partial
-    /// journal (or `complete=false`) is `Incomplete`. Other filesystem errors
-    /// remain `Io` so callers can defer destructive cleanup when state is unknown.
-    pub fn resume(&self) -> Result<Journal, StageError> {
-        self.resume_with_sizes().map(|(journal, _)| journal)
-    }
-
-    /// Return the same validated journal as `resume`, with its measured sizes.
-    /// This lets status reuse its journal read instead of re-encoding a mirror.
-    pub fn resume_with_sizes(&self) -> Result<(Journal, JournalSizes), StageError> {
-        let jf = self.dir.join("journal.bin");
-        let idf = self.dir.join("journal.id");
-        let committed = |read: std::io::Result<Vec<u8>>| {
-            read.map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    StageError::Incomplete
-                } else {
-                    StageError::Io(error)
-                }
-            })
-        };
-        let framed = committed(journal_codec::read_journal_file(&jf))?;
-        let compact = framed.starts_with(b"EJ03");
-        let (object_id, wire): ([u8; 16], &[u8]) = if compact || framed.starts_with(b"EJ02") {
-            (
-                framed
-                    .get(4..20)
-                    .ok_or(StageError::Incomplete)?
-                    .try_into()
-                    .map_err(|_| StageError::Incomplete)?,
-                &framed[20..],
-            )
-        } else {
-            // Read-only compatibility with journals committed before framing.
-            (
-                committed(journal_codec::read_id_sidecar(&idf))?
-                    .try_into()
-                    .map_err(|_| StageError::Incomplete)?,
-                &framed,
-            )
-        };
-        let body = open(
-            self.bmk,
-            &self.ctx(object_id, ObjectType::StagingJournal),
-            wire,
-        )?;
-        let journal: Journal = if compact {
-            journal_codec::decode(&body)?
-        } else {
-            serde_json::from_slice(&body).map_err(|error| {
-                StageError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-            })?
-        };
-        if !journal.complete {
-            return Err(StageError::Incomplete);
-        }
-        for items in journal.entries.values() {
-            validate_page_db_closure(items).map_err(StageError::PublicationClosureUnavailable)?;
-        }
-        // A prior writer may have renamed the complete journal but failed its
-        // parent barrier. Reconfirm the name before accepting it for publication.
-        crate::durability::directory_barrier(&self.dir)?;
-        Ok((
-            journal,
-            JournalSizes {
-                plaintext_bytes: body.len() as u64,
-                sealed_bytes: wire.len() as u64,
-            },
-        ))
     }
 
     /// Read one locally staged payload object back, verifying its complete
