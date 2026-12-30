@@ -522,6 +522,34 @@ fn restored_single_file(
     (generation, root, file)
 }
 
+#[test]
+fn restores_long_file_names_individually_without_scratch_collisions() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let tree = home.join("long-names");
+    std::fs::create_dir(&tree).unwrap();
+    let prefix = format!("{}é{}", "a".repeat(188), "b".repeat(49));
+    let files = [format!("{prefix}x"), format!("{prefix}y")];
+    for (name, bytes) in files.iter().zip([b"first!", b"second"]) {
+        std::fs::write(tree.join(name), bytes).unwrap();
+    }
+    let (generation, root, _) = restored_single_file(&home, &state, &tree, "filetree");
+    let folder = root.join("single_data");
+    for name in &files {
+        std::fs::write(folder.join(name), b"changed").unwrap();
+    }
+    state
+        .restore_run(&json!({
+            "generation": generation, "targetRoot": root, "overwrite": true,
+            "paths": files.iter().map(|name| format!("single/data/{name}")).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+    assert_eq!(std::fs::read(folder.join(&files[0])).unwrap(), b"first!");
+    assert_eq!(std::fs::read(folder.join(&files[1])).unwrap(), b"second");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// SQLite replays whatever write-ahead log it finds beside a database file, so
 /// putting a database back must not leave the old log there. Only a restore of
 /// the whole entry takes it away, and the caller has to ask for that.

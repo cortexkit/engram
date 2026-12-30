@@ -163,15 +163,17 @@ pub(crate) fn restore_detail_work_dir(
     if detail.scratch_dirs.is_empty() {
         return Ok(legacy.to_path_buf());
     }
-    let expected = engram_core::restore::target_scratch_dir(
+    let recorded = detail
+        .scratch_dirs
+        .get(&row.entry_id)
+        .ok_or("journal scratch location does not match target sibling")?;
+    engram_core::restore::validate_target_scratch_dir(
         &detail.target(&row.entry_id)?,
         &hex16(&row.restore_id),
+        recorded,
     )
     .map_err(|error| format!("{error:?}"))?;
-    if detail.scratch_dirs.get(&row.entry_id) != Some(&expected) {
-        return Err("journal scratch location does not match target sibling".into());
-    }
-    Ok(expected)
+    Ok(recorded.clone())
 }
 
 /// Keep shared recovery metadata decoded once, even when a run has thousands

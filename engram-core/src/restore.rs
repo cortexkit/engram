@@ -862,28 +862,8 @@ pub fn materialize_selected(
     Ok(copied)
 }
 
-/// Derive a private scratch sibling of a target, keeping both swap renames on
-/// the target's filesystem. The run name must be a single ordinary component.
-pub fn target_scratch_dir(target: &Path, run_name: &str) -> Result<PathBuf, RestoreError> {
-    let parent = target.parent().ok_or_else(|| {
-        RestoreError::ValidationFailed("restore target has no parent for sibling scratch".into())
-    })?;
-    let name = target.file_name().ok_or_else(|| {
-        RestoreError::ValidationFailed("restore target has no name for sibling scratch".into())
-    })?;
-    if one_child_beneath(parent, run_name).is_none() {
-        return Err(RestoreError::ValidationFailed(
-            "unsafe scratch run name".into(),
-        ));
-    }
-    let mut sibling = std::ffi::OsString::from(".");
-    sibling.push(name);
-    sibling.push(".engram-restore-");
-    sibling.push(run_name);
-    let scratch = parent.join(sibling);
-    refuse_symlinks_beneath(parent, &scratch)?;
-    Ok(scratch)
-}
+mod scratch_name;
+pub use scratch_name::{is_target_scratch_name, target_scratch_dir, validate_target_scratch_dir};
 
 /// One restore run over filetree entries.
 pub struct RestoreRun<'a> {
