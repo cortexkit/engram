@@ -30,6 +30,9 @@ const STALE_CAS_CONTEXT: &str = "stale_cas_context";
 
 #[cfg(test)]
 thread_local! {
+    /// Runs once a pass has started and saved its journal.
+    pub(crate) static AFTER_PASS_START: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Runs in a scheduled pass after the signed read that establishes a
     /// foreign takeover and before the loss is recorded, so a test can change
     /// the lease row in between.
@@ -336,6 +339,22 @@ impl EngramState {
             let retrying_old_stop = journal.history_unrepairable.take().is_some();
             journal.writer_stop_version = None;
             journal.cycle_started_unix_ms = Some(session_wall_now_ms());
+            // Only the scheduler's next pass over the same backlog keeps the
+            // flush's end. A call that asks for a pass wants everything
+            // admitted by now.
+            let continues = scheduled_lane.is_some()
+                && journal.flush_backlog
+                && !journal.flush_requested
+                && journal
+                    .flush_through_seq
+                    .is_some_and(|through| through > journal.confirmed_last_seq);
+            if !continues {
+                journal.flush_through_seq = Some(
+                    store
+                        .session_wal_watermark(session_ref)
+                        .map_err(store_error)?,
+                );
+            }
             journal.flush_requested = false;
             write_fold_journal(store, session_ref, &journal)
                 .map_err(|e| ("writer_fold_failed".into(), e))?;
@@ -346,6 +365,12 @@ impl EngramState {
             }
             (journal.stale_cas_header.is_some(), journal.writer_retry)
         };
+        #[cfg(test)]
+        AFTER_PASS_START.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
         let result =
             self.attempt_session_writer_pass(target, ks, session_ref, force_fold, store, stale_cas);
         let mut lease_handover = false;
@@ -582,10 +607,13 @@ impl EngramState {
             .map_err(|e| ("writer_fold_failed".into(), e.to_string()))?;
         let mut journal =
             read_fold_journal(store, session_ref).map_err(|e| ("writer_fold_failed".into(), e))?;
-        journal.flush_backlog = store
-            .session_wal_watermark(session_ref)
-            .map_err(store_error)?
-            > journal.confirmed_last_seq
+        let through = match journal.flush_through_seq {
+            Some(through) => through,
+            None => store
+                .session_wal_watermark(session_ref)
+                .map_err(store_error)?,
+        };
+        journal.flush_backlog = through > journal.confirmed_last_seq
             || session_trim_pending(store, session_ref)
                 .map_err(|e| ("writer_fold_failed".into(), e))?;
         journal.writer_retry = None;

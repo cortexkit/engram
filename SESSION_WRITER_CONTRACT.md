@@ -1369,8 +1369,9 @@ synchronous triggers and back-to-back backlog cycles. It persists retry
 deadlines across reconstruction and restart, and bounds a `batch_floor` wait to
 30 seconds before re-observation. This pacing is separate from the ordinary
 five-minute flush cycle while bytes are pending. Cover, session handoff,
-trim and checkpoint request an immediate cycle; a remaining backlog starts
-another cycle without waiting five minutes.
+trim and checkpoint request an immediate cycle. A cycle ends at the last record
+admitted when it began: if one pass can't upload that far, the next starts
+without waiting five minutes. Records admitted meanwhile wait for the next cycle.
 
 Device-lease renewal runs independently of the capture/publication guard and
 session upload lock. While any container is busy, the daemon renews the

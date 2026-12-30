@@ -43,6 +43,12 @@ pub(crate) struct FoldRecoveryJournal {
     pub(crate) flush_requested: bool,
     #[serde(default)]
     pub(crate) flush_backlog: bool,
+    /// The last record that the running flush has to upload. Records admitted
+    /// after the flush began wait for the next one. Without this limit, a
+    /// conversation that keeps writing would upload without a pause, because
+    /// each pass would find something new. Older binaries ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) flush_through_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) writer_retry: Option<WriterRetry>,
     pub(crate) publications: Vec<FoldPublication>,

@@ -600,7 +600,8 @@ format-2 folds, ESC2 for retention-format writes) stored in a `Slab` envelope.
 A first copy with at least 4 MiB of unbacked WAL and nothing uploaded folds
 directly from the WAL, without uploading tails. Pending bytes normally flush
 on a five-minute cadence; cover, session handoff, trim and checkpoint bypass
-the cadence. A backlog permits back-to-back cycles; an idle released container
+the cadence. What a cycle found at its start may take back-to-back passes, and
+records that arrive meanwhile wait for the next cycle; an idle released container
 makes no requests. An idle container in which every stream was discarded is
 deleted instead of released (`session_runtime/container_removal.rs`). The store
 keeps the offsets and the hash chain, so the stream goes on in a fresh container

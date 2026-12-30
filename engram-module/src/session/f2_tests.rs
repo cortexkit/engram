@@ -673,6 +673,60 @@ mod session_v3_f2 {
     }
 
     #[test]
+    fn f2_a_conversation_that_writes_during_each_upload_keeps_the_cadence_real_worker() {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = [0x99; 16];
+        let Some((worker, _path, state, _, params)) = session_v3_worker(id) else {
+            return;
+        };
+        let (proxy, target) = observe(&worker, &params);
+        let ks = state.enrollment().unwrap();
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        door_admit(&state, id, 0, b"aa").unwrap();
+        let writes = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let (writer, count) = (Arc::clone(&state), std::rc::Rc::clone(&writes));
+        crate::session_runtime::writer::AFTER_PASS_START.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                count.set(count.get() + 1);
+                door_admit(&writer, id, count.get() * 2, b"bb").unwrap();
+            }));
+        });
+        let store = state.store.as_ref().unwrap();
+        let mut scheduler = SessionWriterScheduler::default();
+        let saves = |scheduler: &mut SessionWriterScheduler| {
+            proxy.take_requests();
+            for _ in 0..5 {
+                state.session_writer_scheduler_tick(&target, scheduler);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            proxy
+                .take_requests()
+                .iter()
+                .filter(|r| operation(r, "v3.session_cas"))
+                .count()
+        };
+        assert_eq!(saves(&mut scheduler), 1);
+        assert!(!read_fold_journal(store, id).unwrap().flush_backlog);
+        let mut journal = read_fold_journal(store, id).unwrap();
+        journal.cycle_started_unix_ms = Some(session_wall_now_ms() - 300_001);
+        write_fold_journal(store, id, &journal).unwrap();
+        assert_eq!(saves(&mut scheduler), 1);
+        crate::session_runtime::writer::AFTER_PASS_START.with(|hook| hook.borrow_mut().take());
+        assert_eq!(writes.get(), 2);
+        // A caller that asks for the cloud copy still gets everything at once.
+        state.drive_session_writer(&target, &ks, id, false).unwrap();
+        assert_eq!(
+            read_session_token_fields(&target, &ks, id, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .1,
+            store.session_wal_watermark(id).unwrap()
+        );
+    }
+
+    #[test]
     fn f2_idle_hour_does_not_mint_but_pending_bytes_do_real_worker() {
         let _serial = SESSION_FIX_TESTS
             .lock()
