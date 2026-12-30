@@ -1,8 +1,9 @@
 # Restore preview v1
 
-This contract is available only with `ENGRAM_RESTORE_PREVIEW=1`. Deploys leave
-it at `0`: preview requests, and restore-token requests to the legacy recovery
-routes, receive the same plain `404 not found` as an unknown route. Ordinary
+This contract is available only with `ENGRAM_RESTORE_PREVIEW=1`, which the
+committed configuration sets. With `0`, preview requests, and restore-token
+requests to the legacy recovery routes, receive the same plain `404 not found`
+as an unknown route. Ordinary
 account-JWT behavior is unchanged. Nothing here enrolls a computer before it
 reads a preview. The program, not the Worker, asks for the person's confirmation.
 

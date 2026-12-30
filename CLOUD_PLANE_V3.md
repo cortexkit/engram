@@ -1062,7 +1062,7 @@ enrolls in Engram. The edge verifies an account-issued restore token. The
 account Durable Object checks a current recovery-key signature binding the
 account, control head and token ID on every read, including before the edge
 fetches an object from R2. Erasure, purge, wipe and a moved head refuse reads.
-The feature is off in the deployment configuration.
+The deployment configuration sets it.
 
 Preview does not write the control history, pin backups or report product
 restore bytes. The recovery copy and signed recovery reset can use the same
