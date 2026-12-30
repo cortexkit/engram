@@ -300,7 +300,7 @@ mod session_v3_f2 {
                 .unwrap();
             assert_eq!(response.status, 200, "{}", response.text());
         };
-        alarm("IndexExpiry", expiry + 1);
+        alarm("PublishExpiry", expiry + 1);
         let deadlines = worker
             .account_rows(
                 ks.account_id,
