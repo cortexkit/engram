@@ -137,6 +137,7 @@ impl EngramStore {
         &self,
         session: [u8; 16],
     ) -> Result<SessionCloudRecord, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn(|conn| session_cloud_record(conn, session))
             .map_err(Into::into)

@@ -257,9 +257,11 @@ fn hub_seal_requires_contiguity_from_the_trim_floor_even_with_a_confirmed_fold()
     let store = store.enrollment_scope().unwrap();
     prune_confirmed_prefix(&store);
     let db = raw_db(&dir);
-    let (_, chaining, tail) = retention::indexed_state(&db, SESSION, STREAM, (4 * RECORD) as u64)
+    let tx = db.unchecked_transaction().unwrap();
+    let (_, chaining, tail) = retention::indexed_state(&tx, SESSION, STREAM, (4 * RECORD) as u64)
         .unwrap()
         .unwrap();
+    tx.commit().unwrap();
     db.execute(
         &format!(
             "INSERT INTO {}(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5)",

@@ -283,9 +283,12 @@ fn read_by_replay(
         .copied()
         .unwrap_or(0);
     let mut bytes = Vec::new();
-    let local_end = store.session_wal_watermark(session_ref).map_err(storage)?;
+    let position = store
+        .session_read_position(session_ref, stream)
+        .map_err(storage)?;
+    let local_end = position.through;
     let local = |bytes: &mut Vec<u8>| {
-        copy_held_wal(store, session_ref, local_end, stream, from, limit, bytes)
+        copy_held_wal(store, session_ref, &position, stream, from, limit, bytes)
     };
     local(&mut bytes)?;
     let requested = end.saturating_sub(from).min(limit as u64) as usize;

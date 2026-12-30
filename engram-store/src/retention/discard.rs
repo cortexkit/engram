@@ -112,14 +112,17 @@ pub(crate) fn forget_outrun_discards(
         };
         if let Some(signed) = signed {
             conn.execute(
-                &format!("INSERT INTO {floors}(session_ref,stream,floor,sha_chaining,sha_tail)
-                 VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET
-                 floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail"),
+                &format!("INSERT INTO {insertion} ON CONFLICT({key}) DO UPDATE SET
+                 floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail", insertion = floors.write()?.insert("session_ref,stream,floor,sha_chaining,sha_tail", "?1,?2,?3,?4,?5"), key = floors.write()?.key("stream")),
                 params![session, stream, sql_u64(floor)?, signed.sha_chaining, signed.sha_tail],
             )?;
         } else {
             conn.execute(
-                &format!("DELETE FROM {floors} WHERE session_ref=?1 AND stream=?2"),
+                &format!(
+                    "DELETE FROM {target} WHERE {generation}session_ref=?1 AND stream=?2",
+                    target = floors.write()?.table,
+                    generation = floors.write()?.filter(floors.write()?.table)
+                ),
                 params![session, stream],
             )?;
         }
@@ -279,9 +282,8 @@ impl EngramStore {
             // Removing the highest WAL row must not let an append reuse its sequence.
             hub_cuts::raise_sequence_floor(conn, session, seq)?;
             conn.execute(
-                &format!("INSERT INTO {floors}(session_ref,stream,floor,sha_chaining,sha_tail)
-                 VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET
-                 floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail"),
+                &format!("INSERT INTO {insertion} ON CONFLICT({key}) DO UPDATE SET
+                 floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail", insertion = floors.write()?.insert("session_ref,stream,floor,sha_chaining,sha_tail", "?1,?2,?3,?4,?5"), key = floors.write()?.key("stream")),
                 params![session, stream, sql_u64(end)?, chaining, tail],
             )?;
             conn.execute(
@@ -307,6 +309,7 @@ impl EngramStore {
         session: [u8; 16],
         stream: &str,
     ) -> Result<Option<u64>, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn(|conn| cloud_target(conn, session, stream))
             .map_err(Into::into)
@@ -316,6 +319,7 @@ impl EngramStore {
         &self,
         session: [u8; 16],
     ) -> Result<bool, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn(|conn| {
                 let mut q = conn.prepare(
@@ -397,9 +401,9 @@ impl EngramStore {
                 i64::MAX as u64
             };
             let indexed = conn.execute(
-                &format!("DELETE FROM {index} WHERE session_ref=?1 AND seq IN (
+                &format!("DELETE FROM {target} WHERE {generation}session_ref=?1 AND seq IN (
                      SELECT seq FROM {index} WHERE session_ref=?1 AND stream=?2
-                     AND end_offset<=?3 ORDER BY seq LIMIT ?4)"),
+                     AND end_offset<=?3 ORDER BY seq LIMIT ?4)", target = index.write()?.table, generation = index.write()?.filter(index.write()?.table)),
                 params![session, stream, sql_u64(target)?, PRUNE_BATCH],
             )?;
             let page = {
@@ -413,7 +417,7 @@ impl EngramStore {
                 if engram_core::session_index::parse_record_frame(bytes).is_ok_and(|record| {
                     record.stream == stream && record.offset.checked_add(record.payload.len() as u64).is_some_and(|end| end <= target)
                 }) {
-                    conn.execute(&format!("DELETE FROM {records} WHERE session_ref=?1 AND seq=?2"),
+                    conn.execute(&format!("DELETE FROM {target} WHERE {generation}session_ref=?1 AND seq=?2", target = records.write()?.table, generation = records.write()?.filter(records.write()?.table)),
                         params![session, sql_u64(*seq)?])?;
                 }
             }

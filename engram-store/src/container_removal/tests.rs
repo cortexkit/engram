@@ -450,7 +450,7 @@ fn a_released_container_is_found_and_removed_under_the_same_conditions() {
         .is_empty());
     let plan: Vec<String> = s
         .inner
-        .with_conn(|conn| {
+        .with_conn_snapshot(|conn| {
             let sql = discarded_inactive_sql(conn)?;
             conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
                 .query_map(params![&[][..] as &[u8], 9], |row| row.get(3))?

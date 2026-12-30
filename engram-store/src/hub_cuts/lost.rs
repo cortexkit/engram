@@ -151,11 +151,13 @@ pub(crate) fn reopen_from_start(
     }
     conn.execute(
         &format!(
-            "DELETE FROM {floors} WHERE session_ref=?1
+            "DELETE FROM {target} WHERE {generation}session_ref=?1
          AND EXISTS(SELECT 1 FROM session_lost_prefixes p
-             WHERE p.session_ref={floors}.session_ref
-               AND p.stream={floors}.stream
-               AND p.lost_through={floors}.floor)"
+             WHERE p.session_ref={target}.session_ref
+               AND p.stream={target}.stream
+               AND p.lost_through={target}.floor)",
+            target = floors.write()?.table,
+            generation = floors.write()?.filter(floors.write()?.table)
         ),
         [session],
     )?;
@@ -182,6 +184,7 @@ impl EngramStore {
         session: [u8; 16],
         stream: &str,
     ) -> Result<bool, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn(|conn| lost_through(conn, session, stream))
             .map(|lost| lost.is_some())
@@ -214,7 +217,7 @@ mod tests {
     fn signed(store: &EngramStore, floor: u64) -> SessionConfirmedState {
         let (chaining, tail) = store
             .inner
-            .with_conn(|conn| retention::indexed_state(conn, SESSION, STREAM, floor))
+            .with_conn_snapshot(|conn| retention::indexed_state(conn, SESSION, STREAM, floor))
             .unwrap()
             .map_or_else(
                 || (RunningSha256::new().chaining_value(), Vec::new()),
@@ -236,7 +239,7 @@ mod tests {
     fn confirm(store: &EngramStore, state: &SessionConfirmedState) {
         store
             .inner
-            .with_conn(|conn| retention::write_confirmed_state(conn, SESSION, state))
+            .with_conn_fenced(|conn| retention::write_confirmed_state(conn, SESSION, state))
             .unwrap();
     }
 
@@ -296,6 +299,7 @@ mod tests {
 
     #[test]
     fn a_floor_raised_by_an_earlier_program_is_recognised() {
+        let history = crate::session_history::PRE_GENERATIONS;
         for (change, expected) in [
             ("", Some(FLOOR)),
             // Deleted here; the clean-up hasn't reached the index row.
@@ -303,7 +307,7 @@ mod tests {
                 &format!(
                     "INSERT INTO session_discard_requests(session_ref,stream,target,prune_cursor)
                  SELECT session_ref,stream,floor,1 FROM {floors};",
-                    floors = crate::test_history_tables().floors
+                    floors = history.floors
                 ),
                 None,
             ),
@@ -313,17 +317,33 @@ mod tests {
             (
                 &format!(
                     "DELETE FROM {index} WHERE end_offset<=49152;",
-                    index = crate::test_history_tables().index
+                    index = history.index
                 ),
                 None,
             ),
         ] {
-            let (dir, store, _) = ended("lost-migration");
-            let db = raw_db(&dir);
-            db.execute_batch(&format!("DROP TABLE session_lost_prefixes;{change}"))
-                .unwrap();
-            db.execute_batch(MIGRATION.statements).unwrap();
+            let dir = crate::tests::store_dir();
+            let descriptor = crate::tests::descriptor_at(&dir);
+            let chain = MIGRATIONS
+                .split_at(MIGRATIONS.partition_point(|m| m.version < MIGRATION.version))
+                .0;
+            let old = crate::open_sqlite(&descriptor).unwrap();
+            old.migrate(crate::NS, chain).unwrap();
+            old.with_conn_fenced(|conn| {
+                let mut sha = engram_core::session_index::RunningSha256::new();
+                sha.update(&vec![1; FLOOR as usize]);
+                conn.execute(&format!("INSERT INTO {}(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5)", history.floors),
+                    params![SESSION, STREAM, sql_u64(FLOOR)?, sha.chaining_value(), sha.tail()])?;
+                conn.execute(&format!("INSERT INTO {}(session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail) VALUES(?1,12,?2,?3,?4,?5,?6)", history.index),
+                    params![SESSION, STREAM, sql_u64(FLOOR - RECORD as u64)?, sql_u64(FLOOR)?, sha.chaining_value(), sha.tail()])?;
+                conn.execute("INSERT INTO session_local_only_floors(session_ref,stream) VALUES(?1,?2)", params![SESSION,STREAM])?;
+                conn.execute_batch(change)
+            }).unwrap();
+            drop(old);
+            let store = EngramStore::open(&descriptor).unwrap();
             assert_eq!(lost(&store), expected, "{change}");
+            drop(store);
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -338,7 +358,7 @@ mod tests {
         let (_dir, store, _) = ended("lost-same-account-untrimmed");
         store
             .inner
-            .with_conn(|conn| reopen_from_start(conn, SESSION))
+            .with_conn_fenced(|conn| reopen_from_start(conn, SESSION))
             .unwrap();
         assert_eq!((floor(&store), lost(&store)), (0, None));
         assert!(!store.session_floor_is_local_only(SESSION, STREAM).unwrap());

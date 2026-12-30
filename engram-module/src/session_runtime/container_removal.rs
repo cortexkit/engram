@@ -160,6 +160,26 @@ impl EngramState {
         store: &engram_store::EngramStore,
         session: [u8; 16],
     ) -> Result<Option<bool>, String> {
+        crate::state::with_session_history(store, session, |store| {
+            self.remove_released_container_at(target, ks, store, session)
+                .map_err(|detail| ("container_removal_failed".into(), detail))
+        })
+        .or_else(|(code, detail)| {
+            if code == engram_store::SESSION_HISTORY_CHANGED {
+                Ok(Some(false))
+            } else {
+                Err(detail)
+            }
+        })
+    }
+
+    fn remove_released_container_at(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        store: &engram_store::EngramStore,
+        session: [u8; 16],
+    ) -> Result<Option<bool>, String> {
         let released = || -> Result<Option<u64>, String> {
             let Some(row) = store.get_lease_state(session).map_err(|e| e.to_string())? else {
                 return Ok(None);

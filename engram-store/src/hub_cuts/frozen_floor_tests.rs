@@ -149,7 +149,7 @@ fn assert_refused(db: &rusqlite::Connection, store: &EngramStore, item: &CutItem
     assert!(store.verify_hub_source_range(&row, item).unwrap().is_none());
     assert!(walk_source_range(
         db,
-        &crate::test_history_tables(),
+        &crate::session_history::original_for_test(db),
         item,
         HEAD,
         Some(floor),
@@ -160,7 +160,7 @@ fn assert_refused(db: &rusqlite::Connection, store: &EngramStore, item: &CutItem
     // This page would otherwise skip the first retained record.
     assert!(read_source_range(
         db,
-        &crate::test_history_tables(),
+        &crate::session_history::original_for_test(db),
         item,
         HEAD,
         Some(floor),
@@ -202,7 +202,7 @@ fn sealed_range_recovers_the_indexed_floor_with_interleaved_sibling_records() {
         .expect("the sealed floor is an indexed boundary within the captured head");
     let walked = walk_source_range(
         &db,
-        &crate::test_history_tables(),
+        &crate::session_history::original_for_test(&db),
         &item,
         HEAD,
         Some(FLOOR),
@@ -227,7 +227,7 @@ fn sealed_range_recovers_the_indexed_floor_with_interleaved_sibling_records() {
     assert_eq!(
         read_source_range(
             &db,
-            &crate::test_history_tables(),
+            &crate::session_history::original_for_test(&db),
             &item,
             HEAD,
             Some(FLOOR),
@@ -250,7 +250,7 @@ fn sealed_range_recovers_the_indexed_floor_with_interleaved_sibling_records() {
     assert_eq!(
         read_source_range(
             &db,
-            &crate::test_history_tables(),
+            &crate::session_history::original_for_test(&db),
             &sibling,
             HEAD,
             Some(0),
@@ -323,15 +323,21 @@ fn frozen_checkpoint_must_exist_be_well_formed_and_precede_the_head() {
         db.execute(change, params![SESSION]).unwrap();
         // Use the same connection to observe the uncommitted damaged row.
         assert!(
-            index_source_range(&db, &crate::test_history_tables(), &item, HEAD, Some(FLOOR))
-                .unwrap()
-                .is_none(),
+            index_source_range(
+                &db,
+                &crate::session_history::original_for_test(&db),
+                &item,
+                HEAD,
+                Some(FLOOR)
+            )
+            .unwrap()
+            .is_none(),
             "{change}"
         );
         assert!(
             walk_source_range(
                 &db,
-                &crate::test_history_tables(),
+                &crate::session_history::original_for_test(&db),
                 &item,
                 HEAD,
                 Some(FLOOR),
@@ -406,7 +412,7 @@ fn a_well_formed_but_wrong_floor_midstate_fails_on_the_first_payload() {
     ));
     assert!(read_source_range(
         &db,
-        &crate::test_history_tables(),
+        &crate::session_history::original_for_test(&db),
         &item,
         HEAD,
         Some(FLOOR),
@@ -416,7 +422,7 @@ fn a_well_formed_but_wrong_floor_midstate_fails_on_the_first_payload() {
     .is_none());
     assert!(walk_source_range(
         &db,
-        &crate::test_history_tables(),
+        &crate::session_history::original_for_test(&db),
         &item,
         HEAD,
         Some(FLOOR),
@@ -437,7 +443,7 @@ fn an_empty_frozen_range_checks_its_midstate_against_the_digest() {
     assert!(indexed.records.is_empty());
     assert!(walk_source_range(
         &db,
-        &crate::test_history_tables(),
+        &crate::session_history::original_for_test(&db),
         &item,
         HEAD,
         Some(end),
@@ -447,7 +453,7 @@ fn an_empty_frozen_range_checks_its_midstate_against_the_digest() {
     .is_some());
     assert!(read_source_range(
         &db,
-        &crate::test_history_tables(),
+        &crate::session_history::original_for_test(&db),
         &item,
         HEAD,
         Some(end),
@@ -470,7 +476,7 @@ fn an_empty_frozen_range_checks_its_midstate_against_the_digest() {
         .is_none());
     assert!(walk_source_range(
         &db,
-        &crate::test_history_tables(),
+        &crate::session_history::original_for_test(&db),
         &item,
         HEAD,
         Some(end),
@@ -480,7 +486,7 @@ fn an_empty_frozen_range_checks_its_midstate_against_the_digest() {
     .is_none());
     assert!(read_source_range(
         &db,
-        &crate::test_history_tables(),
+        &crate::session_history::original_for_test(&db),
         &item,
         HEAD,
         Some(end),
@@ -512,7 +518,7 @@ fn damaged_or_missing_retained_payloads_do_not_change_the_frozen_floor() {
     ));
     assert!(read_source_range(
         &db,
-        &crate::test_history_tables(),
+        &crate::session_history::original_for_test(&db),
         &item,
         HEAD,
         Some(FLOOR),
@@ -535,7 +541,7 @@ fn damaged_or_missing_retained_payloads_do_not_change_the_frozen_floor() {
     ));
     assert!(read_source_range(
         &db,
-        &crate::test_history_tables(),
+        &crate::session_history::original_for_test(&db),
         &item,
         HEAD,
         Some(FLOOR),

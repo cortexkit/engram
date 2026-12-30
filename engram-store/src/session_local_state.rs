@@ -176,12 +176,12 @@ impl EngramStore {
         cloud_backup: bool,
         after_lease_read: impl FnOnce(),
     ) -> Result<SessionWatchFence, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner
-            .with_conn(|conn| {
-                let tx = conn.unchecked_transaction()?;
-                let handed_off = cut_fence(&tx, session_ref)?.is_some_and(|(_, moved)| moved);
+            .with_conn_snapshot(|conn| {
+                let handed_off = cut_fence(conn, session_ref)?.is_some_and(|(_, moved)| moved);
                 let inactive_lease = if cloud_backup {
-                    let term = tx
+                    let term = conn
                         .query_row(
                             "SELECT classification_term FROM lease_state
                      WHERE session_ref=?1 AND state='inactive' AND classification_term IS NOT NULL",
@@ -191,7 +191,7 @@ impl EngramStore {
                         .optional()?;
                     after_lease_read();
                     term.map(|term| {
-                        let journal = tx.query_row(
+                        let journal = conn.query_row(
                         "SELECT fold_recovery_journal FROM writer_fold_state WHERE session_ref=?1",
                         [session_ref],
                         |row| row.get::<_, Vec<u8>>(0),
@@ -202,7 +202,6 @@ impl EngramStore {
                 } else {
                     None
                 };
-                tx.commit()?;
                 Ok(SessionWatchFence {
                     handed_off,
                     inactive_lease,
@@ -215,6 +214,7 @@ impl EngramStore {
     /// record alone doesn't count, because this computer can have them without
     /// ever having held a byte of it.
     pub fn session_has_history(&self, session_ref: [u8; 16]) -> Result<bool, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner
             .with_conn_snapshot(|conn| {
                 let HistoryTables { offsets, .. } =
@@ -239,6 +239,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<bool, EngramStoreError> {
+        self.require_session_scope(session_ref)?;
         self.inner
             .with_conn(|conn| {
                 conn.query_row(

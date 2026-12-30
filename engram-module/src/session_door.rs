@@ -736,6 +736,9 @@ fn storage(error: impl std::fmt::Display) -> Value {
     json!({"error":"unavailable","message":error.to_string()})
 }
 fn route_error((code, message): (String, String)) -> Value {
+    if code == engram_store::SESSION_HISTORY_CHANGED {
+        return storage(message);
+    }
     json!({"error":code,"message":message})
 }
 fn number(params: &Value, name: &str) -> Result<u64> {
@@ -864,6 +867,37 @@ fn digest(
         .map(|_| number(params, "end"))
         .transpose()?;
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+    for _ in 0..2 {
+        let scoped = store.session_history_scope(session_ref).map_err(storage)?;
+        let result = digest_at(&scoped, session_ref, stream, requested);
+        if history_scope_is_current(&scoped, session_ref)? {
+            return result;
+        }
+    }
+    Err(refusal("unavailable"))
+}
+
+fn history_scope_is_current(
+    scoped: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+) -> Result<bool> {
+    match scoped.session_history_generation(session_ref) {
+        Ok(_) => Ok(true),
+        Err(engram_store::EngramStoreError::Conflict(conflict))
+            if conflict.reason == engram_store::SESSION_HISTORY_CHANGED =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(storage(error)),
+    }
+}
+
+fn digest_at(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+    stream: &str,
+    requested: Option<u64>,
+) -> Result<Value> {
     let durable = store
         .session_stream_offsets(session_ref)
         .map_err(storage)?
@@ -1002,7 +1036,8 @@ fn checkpoint(
     let start = stored_offset(params, "start")?;
     let end = stored_offset(params, "end")?;
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
-    let plane = retention_plane(state, store, session_ref)?;
+    let store = store.session_history_scope(session_ref).map_err(storage)?;
+    let plane = retention_plane(state, &store, session_ref)?;
     store
         .declare_session_checkpoint(session_ref, stream, start, end, plane)
         .map_err(|e| retention_error(CHECKPOINT, e))?;
@@ -1024,13 +1059,14 @@ fn checkpoint(
 fn trim(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value) -> Result<Value> {
     let floor = stored_offset(params, "floor")?;
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
-    let plane = retention_plane(state, store, session_ref)?;
+    let store = store.session_history_scope(session_ref).map_err(storage)?;
+    let plane = retention_plane(state, &store, session_ref)?;
     // A trim request is applied by the writer, so an idle-released session
     // re-takes its lease first. Any other `Inactive` lease (a handed-off
     // container, for one) goes straight to the store, whose refusal names it.
     // The same goes for a session whose emptied container was removed.
     let asleep = match store.get_lease_state(session_ref).map_err(storage)? {
-        Some(row) => crate::idle_released(store, &row).map_err(storage)?,
+        Some(row) => crate::idle_released(&store, &row).map_err(storage)?,
         None => store.container_given_up(session_ref).map_err(storage)?,
     };
     if asleep {
@@ -1449,6 +1485,36 @@ pub(crate) fn append_admitted_record<T>(
         error.into_inner()
     });
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+    let mut on_append = Some(on_append);
+    for _ in 0..2 {
+        let scoped = store.session_history_scope(session_ref).map_err(storage)?;
+        let result = append_admitted_record_at(
+            state,
+            &scoped,
+            session_ref,
+            stream,
+            from,
+            bytes,
+            &mut on_append,
+        );
+        // A successful append consumes its callback, so it must never be
+        // repeated even if the live copy changes immediately afterwards.
+        if on_append.is_none() || history_scope_is_current(&scoped, session_ref)? {
+            return result;
+        }
+    }
+    Err(refusal("unavailable"))
+}
+
+fn append_admitted_record_at<T>(
+    state: &EngramState,
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+    stream: &str,
+    from: Option<u64>,
+    bytes: &[u8],
+    on_append: &mut Option<impl FnOnce(AdmittedRecord) -> Result<T>>,
+) -> Result<Option<T>> {
     if let Some((id, handed_off)) = store.session_cut_fence(session_ref).map_err(storage)? {
         return Err(
             json!({"error":if handed_off {"container_handed_off"} else {"cut_pending_handoff"},"cutId":crate::hex16(&id)}),
@@ -1517,11 +1583,15 @@ pub(crate) fn append_admitted_record<T>(
     match append.map_err(storage)? {
         DoorAppend::Record(SessionRecordAppend::Appended {
             seq, end_offset, ..
-        }) => on_append(AdmittedRecord {
-            seq,
-            end_offset,
-            cloud_backup,
-        })
+        }) => on_append
+            .take()
+            .expect("only a committed append consumes the callback")(
+            AdmittedRecord {
+                seq,
+                end_offset,
+                cloud_backup,
+            },
+        )
         .map(Some),
         DoorAppend::Record(SessionRecordAppend::OffsetMismatch { expected_offset }) => {
             Err(json!({"error":"offset_mismatch","expectedOffset":expected_offset}))
@@ -1805,7 +1875,7 @@ fn copy_range(
 fn copy_held_wal(
     store: &engram_store::EngramStore,
     session_ref: [u8; 16],
-    through: u64,
+    position: &engram_store::SessionReadPosition,
     stream: &str,
     from: u64,
     limit: usize,
@@ -1813,9 +1883,10 @@ fn copy_held_wal(
 ) -> Result<()> {
     let mut decoded = Ok(());
     let indexed = store
-        .visit_indexed_session_wal_page(
+        .visit_indexed_session_wal_page_at(
             session_ref,
-            through,
+            Some(position.generation),
+            position.through,
             stream,
             from.saturating_add(out.len() as u64)..from.saturating_add(limit as u64),
             |raw| match session::records::decode(&raw) {
@@ -1835,12 +1906,15 @@ fn copy_held_wal(
     if indexed {
         return decoded;
     }
-    let Some((first, last)) = store.session_wal_held_range(session_ref).map_err(storage)? else {
+    let Some((first, last)) = store
+        .session_wal_held_range_at(session_ref, Some(position.generation))
+        .map_err(storage)?
+    else {
         return Ok(());
     };
-    for seq in first..=last.min(through) {
+    for seq in first..=last.min(position.through) {
         let Some(raw) = store
-            .read_held_session_wal(session_ref, seq)
+            .read_held_session_wal_at(session_ref, Some(position.generation), seq)
             .map_err(storage)?
         else {
             continue;
@@ -1996,21 +2070,44 @@ fn read_range(
     limit: usize,
 ) -> Result<Value> {
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+    // A switch during a local page or a cloud fetch invalidates the whole
+    // attempt, including any refusal computed from the old copy's bounds.
+    for _ in 0..2 {
+        let position = store
+            .session_read_position(session_ref, stream)
+            .map_err(storage)?;
+        let result = read_range_at(state, store, session_ref, stream, from, limit, &position);
+        if store
+            .session_history_generation(session_ref)
+            .map_err(storage)?
+            == position.generation
+        {
+            return result;
+        }
+    }
+    Err(refusal("unavailable"))
+}
+
+fn read_range_at(
+    state: &EngramState,
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+    stream: &str,
+    from: u64,
+    limit: usize,
+    position: &engram_store::SessionReadPosition,
+) -> Result<Value> {
     // Even when this device still has the bytes, its local floor bounds reads.
     // A cloud replay also checks the floor signed in the commit it reads.
-    local_floor(store, session_ref, stream)?.refuse_below(from)?;
-    let mut end = store
-        .session_stream_offsets(session_ref)
-        .map_err(storage)?
-        .get(stream)
-        .copied()
-        .unwrap_or(0);
+    if let Some((floor, state)) = &position.floor {
+        Floor::from_parts(*floor, state.sha_chaining, &state.sha_tail)?.refuse_below(from)?;
+    }
+    let mut end = position.end;
     let mut bytes = Vec::new();
-    let local_end = store.session_wal_watermark(session_ref).map_err(storage)?;
     copy_held_wal(
         store,
         session_ref,
-        local_end,
+        position,
         stream,
         from,
         limit,
@@ -2018,7 +2115,7 @@ fn read_range(
     )?;
     let requested = end.saturating_sub(from).min(limit as u64) as usize;
     if bytes.len() != requested
-        || (local_end == 0 && end == 0)
+        || (position.through == 0 && end == 0)
         || (from > end && checked_enrollment(state)?.is_some())
     {
         if let Some(head) = cloud_head(state, session_ref)? {
@@ -2066,7 +2163,7 @@ fn read_range(
             copy_held_wal(
                 store,
                 session_ref,
-                local_end,
+                position,
                 stream,
                 from,
                 limit,
@@ -3475,6 +3572,114 @@ mod tests {
             }))
         });
         CloudGuard
+    }
+
+    #[test]
+    fn interrupted_session_read_restarts_on_the_new_history_generation() {
+        let (dir, state) = local_fixture();
+        let id = [79; 16];
+        let store = state.store.as_ref().unwrap();
+        let append = |bytes: &[u8]| {
+            store
+                .append_session_record(id, S, Some(0), bytes.len() as u64, |offset| {
+                    engram_core::session_index::encode_record_frame(S, offset, bytes)
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap()
+        };
+        append(b"old");
+        store
+            .import_session_stream_offsets(id, &[(S.into(), 6)].into())
+            .unwrap();
+        let conn = rusqlite::Connection::open(dir.0.join("store.db")).unwrap();
+        conn.execute(
+            "INSERT INTO session_history_generations(session_ref) VALUES(?1)",
+            [id],
+        )
+        .unwrap();
+        let new = conn.last_insert_rowid();
+        let activate = move || {
+            conn.execute(
+                "INSERT INTO session_live_generations(session_ref,generation_id) VALUES(?1,?2)",
+                rusqlite::params![id, new],
+            )
+            .unwrap();
+        };
+        activate();
+        append(b"uvwxyz");
+        let reset = rusqlite::Connection::open(dir.0.join("store.db")).unwrap();
+        reset
+            .execute(
+                "DELETE FROM session_live_generations WHERE session_ref=?1",
+                [id],
+            )
+            .unwrap();
+
+        let server = crate::cloud::object_test_server::Server::new();
+        let target = server.target.clone();
+        let _cloud = CloudGuard;
+        TEST_CLOUD.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                // The old copy is missing its suffix. Switch after the local
+                // page, at the cloud probe; the retry needs no cloud at all.
+                activate();
+                (target.clone(), session::state::tests::keystore(), None)
+            }));
+        });
+        let page = read_range(&state, id, S, 0, 6).unwrap();
+        assert_eq!(page["bytes"], crate::hex_bytes(b"uvwxyz"));
+        assert_eq!(page["streamEnd"], 6);
+    }
+
+    #[test]
+    fn original_append_uses_one_extra_pointer_seek_when_scoped() {
+        use rusqlite::trace::TraceEvent;
+        use std::sync::{Arc, Mutex};
+
+        let (_dir, state) = local_fixture();
+        let store = state.store.as_ref().unwrap();
+        let id = [77; 16];
+        let scoped = store.session_history_scope(id).unwrap();
+        let statements = |handle: &engram_store::EngramStore| {
+            let output = Arc::new(Mutex::new(Vec::new()));
+            let trace = Arc::clone(&output);
+            store
+                .with_test_sql_trace(
+                    move |event| {
+                        if let TraceEvent::Stmt(stmt, _) = event {
+                            trace.lock().unwrap().push(stmt.sql().into_owned());
+                        }
+                    },
+                    || {
+                        handle
+                            .append_session_record(id, S, None, 1, |offset| {
+                                engram_core::session_index::encode_record_frame(S, offset, b"a")
+                                    .map_err(|error| error.to_string())
+                            })
+                            .unwrap();
+                    },
+                )
+                .unwrap();
+            Arc::try_unwrap(output).unwrap().into_inner().unwrap()
+        };
+        let unscoped = statements(store);
+        let scoped = statements(&scoped);
+        let pointer_seeks = |queries: &[String]| {
+            queries
+                .iter()
+                .filter(|sql| {
+                    sql.starts_with(
+                        "SELECT generation_id FROM session_live_generations WHERE session_ref=",
+                    )
+                })
+                .count()
+        };
+        assert_eq!(pointer_seeks(&unscoped), 1);
+        assert_eq!(pointer_seeks(&scoped), 2);
+        assert_eq!(scoped.len(), unscoped.len() + 1);
+        assert!(scoped
+            .iter()
+            .all(|sql| !sql.contains("session_generation_wal_records")));
     }
 
     fn report_plane(server: &crate::cloud::object_test_server::Server, version: u64) {

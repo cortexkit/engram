@@ -153,7 +153,9 @@ fn unconfirmed_prepared_tails(
 pub(crate) fn session_uploads_wait(code: &str) -> bool {
     matches!(
         code,
-        crate::backup_app::credit::PAUSED | crate::backup_app::STEPPED_ASIDE_CODE
+        crate::backup_app::credit::PAUSED
+            | crate::backup_app::STEPPED_ASIDE_CODE
+            | engram_store::SESSION_HISTORY_CHANGED
     )
 }
 
@@ -308,6 +310,27 @@ impl EngramState {
         store: &engram_store::EngramStore,
         scheduled_lane: Option<&super::lane::UploadGuard<'_>>,
     ) -> Result<session::WriterOutcome, (String, String)> {
+        crate::state::with_session_history(store, session_ref, |store| {
+            self.run_session_writer_pass_at(
+                target,
+                ks,
+                session_ref,
+                force_fold,
+                store,
+                scheduled_lane,
+            )
+        })
+    }
+
+    fn run_session_writer_pass_at(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        force_fold: bool,
+        store: &engram_store::EngramStore,
+        scheduled_lane: Option<&super::lane::UploadGuard<'_>>,
+    ) -> Result<session::WriterOutcome, (String, String)> {
         // Session uploads wait for an unfinished backup wipe, as publication
         // does: a resumed wipe may still clear this device's session state,
         // and the cloud refuses session writes until the wipe finishes.
@@ -348,6 +371,15 @@ impl EngramState {
         };
         let result =
             self.attempt_session_writer_pass(target, ks, session_ref, force_fold, store, stale_cas);
+        store
+            .session_history_generation(session_ref)
+            .map_err(store_error)?;
+        if result
+            .as_ref()
+            .is_err_and(|(code, _)| code == engram_store::SESSION_HISTORY_CHANGED)
+        {
+            return result;
+        }
         let mut lease_handover = false;
         if let Err((code, reason)) = &result {
             let first_copy_stop = reason.starts_with("first_copy_floor_")
@@ -1066,6 +1098,14 @@ impl EngramState {
         force_fold: bool,
         store: &engram_store::EngramStore,
     ) -> Result<session::WriterOutcome, (String, String)> {
+        let store = &store
+            .session_history_scope(session_ref)
+            .map_err(store_error)?;
+        // A saved compare-and-swap request from a replaced copy must not be
+        // reused by fold recovery or retried as if it covered the live copy.
+        let pending_cas = store
+            .session_cas_intent_v3(session_ref)
+            .map_err(store_error)?;
         if let Some(code) = store
             .session_hub_writer_refusal(session_ref)
             .map_err(store_error)?
@@ -1094,10 +1134,7 @@ impl EngramState {
                     ));
                 }
             }
-            if let Some(encoded) = store
-                .session_cas_intent_v3(session_ref)
-                .map_err(store_error)?
-            {
+            if let Some(encoded) = pending_cas {
                 let pending =
                     engram_core::cloud::session_gateway::TokenCasRequest::decode(&encoded)
                         .map_err(|e| {

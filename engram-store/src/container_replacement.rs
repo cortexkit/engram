@@ -123,18 +123,14 @@ fn holds_all(
     from: u64,
     through: u64,
 ) -> rusqlite::Result<bool> {
-    let HistoryTables {
-        records,
-        index,
-        index_by_stream,
-        ..
-    } = resolve_history(conn, HistoryScope::Live(session))?;
+    let HistoryTables { records, index, .. } = resolve_history(conn, HistoryScope::Live(session))?;
     let mut query = conn.prepare_cached(&format!(
         "SELECT i.start_offset,i.end_offset,EXISTS(SELECT 1 FROM {records} w
              WHERE w.session_ref=i.session_ref AND w.seq=i.seq)
-         FROM {index} i INDEXED BY {index_by_stream}
+         FROM {indexed}
          WHERE i.session_ref=?1 AND i.stream=?2 AND i.end_offset>?3 AND i.end_offset<=?4
-         ORDER BY i.end_offset,i.seq"
+         ORDER BY i.end_offset,i.seq",
+        indexed = index.indexed(" i")
     ))?;
     let mut rows = query.query(params![session, stream, sql_u64(from)?, sql_u64(through)?])?;
     let mut at = from;
@@ -263,6 +259,7 @@ fn apply_trims(conn: &Connection, session: [u8; 16]) -> rusqlite::Result<()> {
     let HistoryTables {
         offsets, floors, ..
     } = resolve_history(conn, HistoryScope::Live(session))?;
+    let floors = floors.write()?;
     let streams: Vec<String> = conn
         .prepare(&format!(
             "SELECT stream FROM {offsets} WHERE session_ref=?1"
@@ -277,9 +274,13 @@ fn apply_trims(conn: &Connection, session: [u8; 16]) -> rusqlite::Result<()> {
             .ok_or_else(|| store_conflict("checkpoint_unindexed"))?;
         conn.execute(
             &format!(
-                "INSERT INTO {floors}(session_ref,stream,floor,sha_chaining,sha_tail)
-             VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET
-             floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail"
+                "INSERT INTO {} ON CONFLICT({}) DO UPDATE SET
+             floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
+                floors.insert(
+                    "session_ref,stream,floor,sha_chaining,sha_tail",
+                    "?1,?2,?3,?4,?5"
+                ),
+                floors.key("stream")
             ),
             params![session, stream, sql_u64(trim)?, chaining, tail],
         )?;
@@ -300,6 +301,7 @@ impl EngramStore {
         cloud: &ComparedCloudCopy<'_>,
         behind: bool,
     ) -> Result<CopyComparison, EngramStoreError> {
+        self.require_session_scope(session)?;
         let stage = if behind {
             Stage::BeforeImport
         } else {
@@ -317,6 +319,7 @@ impl EngramStore {
         session: [u8; 16],
         cloud: &ComparedCloudCopy<'_>,
     ) -> Result<u64, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn_snapshot(|conn| {
                 let HistoryTables { records, .. } =
@@ -367,13 +370,14 @@ impl EngramStore {
                 [session],
             )?;
             retention::forget_outrun_discards(conn, session, Some(cloud.state), cloud.ends)?;
+            let floors = floors.write()?;
+            let offsets = offsets.write()?;
             for stream in cloud.state.streams.iter().filter(|stream| stream.floor > 0) {
                 if local_stream(conn, session, &stream.label)?.known {
                     continue;
                 }
                 conn.execute(
-                    &format!("INSERT INTO {floors}(session_ref,stream,floor,sha_chaining,sha_tail)
-                     VALUES(?1,?2,?3,?4,?5)"),
+                    &format!("INSERT INTO {}", floors.insert("session_ref,stream,floor,sha_chaining,sha_tail", "?1,?2,?3,?4,?5")),
                     params![
                         session,
                         stream.label,
@@ -387,8 +391,8 @@ impl EngramStore {
                     params![session, stream.label],
                 )?;
                 conn.execute(
-                    &format!("INSERT INTO {offsets}(session_ref,stream,end_offset) VALUES(?1,?2,?3)
-                     ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)"),
+                    &format!("INSERT INTO {} ON CONFLICT({}) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)",
+                        offsets.insert("session_ref,stream,end_offset", "?1,?2,?3"), offsets.key("stream")),
                     params![session, stream.label, sql_u64(stream.floor)?],
                 )?;
             }
@@ -444,6 +448,7 @@ impl EngramStore {
         &self,
         session: [u8; 16],
     ) -> Result<bool, EngramStoreError> {
+        self.require_session_scope(session)?;
         self.inner
             .with_conn(|conn| {
                 conn.query_row(
