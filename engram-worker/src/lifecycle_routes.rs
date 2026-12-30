@@ -22,9 +22,11 @@
 //! chain fold checks the signer, the effect is derived from the decoded record
 //! (the request carries no other arguments), and the record becomes the new
 //! head. A record can be applied once: after it lands, its parent is no longer
-//! the head. An exact replay of DeleteGenerations acknowledges that commit.
+//! the head. An exact replay of DeleteGenerations or QuotaRaise acknowledges
+//! that commit without reapplying its effects.
 
 use super::*;
+use crate::account_limits::{self, limit_allowed, QUOTA_ABOVE_ACCOUNT_LIMIT};
 use crate::typed_error;
 use engram_core::control::{ChainError, LifecycleAct, RecordBody, RosterState};
 use rows_sql::{AccountRows, Effect, RowsError};
@@ -147,6 +149,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let Some(account_id) = account_id else {
         return Some(typed_error(400, "bad_account_id"));
     };
+    let account_limit = account_limits::account_limit(&account_do.env, account_id);
     let enable_deadline = match crate::auth::enable_deadline(req) {
         Ok(deadline) => deadline,
         Err(error) => return Some(Err(error)),
@@ -162,10 +165,16 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 LifecycleAct::DeleteGenerations { .. }
             ))
         );
-        // A deletion needs reports from already-bound signing keys. Do not
-        // backfill bindings on a request that may be refused without writes.
-        if let Some(device) = token_device.filter(|_| !is_delete) {
-            if let Err(error) = signer_is_token_device(rows, &record, device, true) {
+        let requested_raise = match &body {
+            Some(RecordBody::Lifecycle(LifecycleAct::QuotaRaise { quota_bytes })) => {
+                Some(*quota_bytes)
+            }
+            _ => None,
+        };
+        // Deletions require already-bound keys; a refused raise must not
+        // backfill bindings on an older account.
+        if let Some(device) = token_device.filter(|_| !is_delete && requested_raise.is_none()) {
+            if let Err(error) = signer_is_token_device(rows, &record, device, true, None) {
                 return Some(refusal(error));
             }
         }
@@ -198,9 +207,20 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 // Re-check inside the transaction: the key binding only changes
                 // with a control append, which this transaction would also see.
                 if let Some(device) = token_device {
-                    signer_is_token_device(write_rows, &record, device, false)?;
+                    signer_is_token_device(
+                        write_rows,
+                        &record,
+                        device,
+                        false,
+                        requested_raise.map(|_| &*cache),
+                    )?;
                 }
-                let plan = match signed_act_effects_cached(&*write_rows, &record, Some(&cache)) {
+                let plan = match signed_act_effects_cached(
+                    &*write_rows,
+                    &record,
+                    Some(&cache),
+                    account_limit,
+                ) {
                     Err(RowsError::Conflict(code)) if code == QUOTA_BELOW_USED_BYTES => {
                         if let Some(RecordBody::Lifecycle(LifecycleAct::QuotaLower {
                             quota_bytes,
@@ -248,7 +268,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 "control_head": hex(&new_head),
             })),
             Ok(Err(refusal)) => Response::from_json(&refusal).map(|r| r.with_status(409)),
-            Err(error) => refusal(error),
+            Err(error) => quota_refusal(error, account_limit, requested_raise),
         });
     }
     if let LifecycleRequest::GenesisCreate { control_record, .. } = &request {
@@ -265,25 +285,42 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 return Some(typed_error(401, "engram_enable_attestation_required"));
             };
             return Some(
-                enable_genesis::apply(rows, account_do, account_id, request, attestation, deadline)
-                    .await,
+                enable_genesis::apply(
+                    rows,
+                    account_do,
+                    account_id,
+                    request,
+                    attestation,
+                    deadline,
+                    account_limit,
+                )
+                .await,
             );
         }
         if let Some(response) = genesis_credit_denial(&account_do.env, account_id).await {
             return Some(response);
         }
     }
-    let LifecycleRequest::GenesisCreate { control_record, .. } = &request else {
-        let applied = apply_quota(rows, account_do, account_id, request).await;
+    if let LifecycleRequest::QuotaSet { quota_bytes } = request {
+        let applied = apply_quota(rows, account_do, account_id, request, account_limit).await;
         return Some(match applied {
             Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
-            Err(error) => refusal(error),
+            Err(error) => quota_refusal(error, account_limit, Some(quota_bytes)),
         });
+    }
+    let LifecycleRequest::GenesisCreate {
+        control_record,
+        quota_bytes,
+        ..
+    } = &request
+    else {
+        unreachable!("handled the other lifecycle requests");
     };
     let bindings = genesis_bindings(control_record);
-    let effects = match lifecycle_effects(rows, account_id, request) {
+    let quota_bytes = *quota_bytes;
+    let effects = match lifecycle_effects(rows, account_id, request, account_limit) {
         Ok(effects) => effects,
-        Err(error) => return Some(refusal(error)),
+        Err(error) => return Some(quota_refusal(error, account_limit, Some(quota_bytes))),
     };
     Some(
         match apply_genesis(rows, account_do, effects, bindings).await {
@@ -318,6 +355,7 @@ async fn apply_quota<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
     account_id: [u8; 16],
     request: LifecycleRequest,
+    account_limit: u64,
 ) -> rows_sql::R<()> {
     if crate::test_hooks_enabled(&account_do.env) {
         account_do
@@ -328,7 +366,7 @@ async fn apply_quota<B: rows_sql::SqlBackend + 'static>(
     }
     account_do
         .in_ownership_transaction(rows, move |write_rows| {
-            let effects = lifecycle_effects(write_rows, account_id, request)?;
+            let effects = lifecycle_effects(write_rows, account_id, request, account_limit)?;
             write_rows.apply(&effects)
         })
         .await
@@ -397,6 +435,16 @@ fn refusal(error: RowsError) -> Result<Response> {
     }
 }
 
+fn quota_refusal(error: RowsError, account_limit: u64, requested: Option<u64>) -> Result<Response> {
+    if let Some(requested) = requested {
+        if matches!(&error, RowsError::Conflict(code) if code == QUOTA_ABOVE_ACCOUNT_LIMIT) {
+            return Response::from_json(&account_limits::refusal_detail(account_limit, requested))
+                .map(|response| response.with_status(409));
+        }
+    }
+    refusal(error)
+}
+
 /// Under a worker token, the record's signer key must be the key the chain
 /// binds to the token's device. `backfill` lets the first check rebuild key
 /// bindings for an account created before they were stored; the check inside
@@ -407,6 +455,7 @@ fn signer_is_token_device<B: rows_sql::SqlBackend>(
     wire: &[u8],
     device: [u8; 16],
     backfill: bool,
+    read_legacy_binding: Option<&VerifiedFoldCache>,
 ) -> std::result::Result<(), RowsError> {
     let Some(record) = engram_core::control::record_from_bytes(wire) else {
         return Ok(());
@@ -415,6 +464,14 @@ fn signer_is_token_device<B: rows_sql::SqlBackend>(
         rows.resolve_bound_device(&record.signer_pubkey)?
     } else {
         rows.bound_device(&record.signer_pubkey)?
+    };
+    let bound = match (bound, read_legacy_binding) {
+        (None, Some(cache)) => verified_fold(rows, Some(cache))?
+            .state()
+            .devices
+            .get(&record.signer_pubkey)
+            .copied(),
+        (bound, _) => bound,
     };
     if bound == Some(device) {
         Ok(())
@@ -433,10 +490,19 @@ fn genesis_bindings(control_record: &[u8]) -> Vec<rows_sql::RosterKeyBinding> {
         .unwrap_or_default()
 }
 
+fn check_genesis_quota(quota_bytes: u64, account_limit: u64) -> rows_sql::R<()> {
+    if limit_allowed(0, rows_sql::effective_quota(quota_bytes), account_limit) {
+        Ok(())
+    } else {
+        Err(RowsError::Conflict(QUOTA_ABOVE_ACCOUNT_LIMIT.into()))
+    }
+}
+
 fn lifecycle_effects(
     rows: &impl AccountRows,
     account_id: [u8; 16],
     request: LifecycleRequest,
+    account_limit: u64,
 ) -> std::result::Result<Vec<Effect>, RowsError> {
     let mut registers = rows.registers()?;
     match request {
@@ -477,6 +543,7 @@ fn lifecycle_effects(
             // a plan allowance; see `rows_sql::STORAGE_CEILING_EXCEEDED`. A
             // stored 0 means the default ceiling, exactly as publish
             // reservations read it; the stored value itself stays 0.
+            check_genesis_quota(quota_bytes, account_limit)?;
             let ceiling = rows_sql::effective_quota(quota_bytes);
             let used_bytes = registers.used_bytes;
             let bootstrap_bytes = rows.wrapper_totals()?.1;
@@ -516,6 +583,13 @@ fn lifecycle_effects(
             if quota_bytes < registers.quota_bytes {
                 return Err(RowsError::Conflict(RECORD_REQUIRED.into()));
             }
+            if !limit_allowed(
+                rows_sql::effective_quota(registers.quota_bytes),
+                rows_sql::effective_quota(quota_bytes),
+                account_limit,
+            ) {
+                return Err(RowsError::Conflict(QUOTA_ABOVE_ACCOUNT_LIMIT.into()));
+            }
             registers.quota_bytes = quota_bytes;
             Ok(vec![Effect::UpdateRegisters(registers)])
         }
@@ -530,7 +604,7 @@ fn lifecycle_effects(
 ///
 /// Refusals: `control_record_malformed`, `lifecycle_record_expected` (a
 /// control record of another type), `control_head_mismatch` (stale parent,
-/// except for exact replays of a committed DeleteGenerations record),
+/// except for exact replays of a committed DeleteGenerations or QuotaRaise),
 /// `control_sequence_conflict`, `control_chain_full`, `lifecycle_signer_unauthorized`,
 /// `control_record_invalid`, and the per-act refusals in `act_effects`.
 #[cfg(test)]
@@ -538,7 +612,7 @@ fn signed_act_effects(
     rows: &impl AccountRows,
     wire: &[u8],
 ) -> std::result::Result<(Vec<Effect>, [u8; 32]), RowsError> {
-    let plan = signed_act_effects_cached(rows, wire, None)?;
+    let plan = signed_act_effects_cached(rows, wire, None, account_limits::ACCOUNT_LIMIT_BYTES)?;
     Ok((plan.effects, plan.head))
 }
 
@@ -552,6 +626,7 @@ fn signed_act_effects_cached(
     rows: &impl AccountRows,
     wire: &[u8],
     cache: Option<&VerifiedFoldCache>,
+    account_limit: u64,
 ) -> rows_sql::R<SignedActPlan> {
     let record = engram_core::control::record_from_bytes(wire)
         .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
@@ -566,12 +641,14 @@ fn signed_act_effects_cached(
     if record.parent != head {
         // Compare the stored wire, not just the current head: other valid
         // appends may have landed while the sender was retrying a lost reply.
-        if matches!(act, LifecycleAct::DeleteGenerations { .. })
-            && rows
-                .chain_page(record.seq, None)?
-                .rows
-                .first()
-                .is_some_and(|row| row.seq == record.seq && row.wire == wire)
+        if matches!(
+            act,
+            LifecycleAct::DeleteGenerations { .. } | LifecycleAct::QuotaRaise { .. }
+        ) && rows
+            .chain_page(record.seq, None)?
+            .rows
+            .first()
+            .is_some_and(|row| row.seq == record.seq && row.wire == wire)
         {
             return Ok(SignedActPlan {
                 effects: Vec::new(),
@@ -600,19 +677,19 @@ fn signed_act_effects_cached(
         _ => RowsError::InvalidInput("control_record_invalid".into()),
     })?;
     let new_head = fold.state().head;
-    if let Some(cache) = cache {
-        cache.remember(rows.registers()?.account_generation, fold);
-    }
     let (mut effects, deletion) = match record.body {
         RecordBody::Lifecycle(LifecycleAct::DeleteGenerations { device, ranks }) => (
             Vec::new(),
             Some(crate::v3::retention::DeleteGenerations { device, ranks }),
         ),
         _ => (
-            act_effects(rows, act, &roster, &record.signer_pubkey)?,
+            act_effects(rows, act, &roster, &record.signer_pubkey, account_limit)?,
             None,
         ),
     };
+    if let Some(cache) = cache {
+        cache.remember(rows.registers()?.account_generation, fold);
+    }
     effects.push(Effect::SetControlHead(new_head));
     effects.push(Effect::InsertChain(rows_sql::ChainRow {
         seq: record.seq,
@@ -635,6 +712,7 @@ fn act_effects(
     act: &LifecycleAct,
     roster: &RosterState,
     signer: &[u8; 32],
+    account_limit: u64,
 ) -> std::result::Result<Vec<Effect>, RowsError> {
     let mut registers = rows.registers()?;
     let current_generation = registers.account_generation;
@@ -743,6 +821,13 @@ fn act_effects(
             if *quota_bytes < registers.quota_bytes {
                 return refuse("quota_raise_must_not_lower");
             }
+            if !limit_allowed(
+                rows_sql::effective_quota(registers.quota_bytes),
+                rows_sql::effective_quota(*quota_bytes),
+                account_limit,
+            ) {
+                return refuse(QUOTA_ABOVE_ACCOUNT_LIMIT);
+            }
             registers.quota_bytes = *quota_bytes;
             Ok(vec![Effect::UpdateRegisters(registers)])
         }
@@ -753,6 +838,7 @@ fn act_effects(
 mod tests {
     use super::rows_sql::{AccountRows, Effect, MemRows, RowsError};
     use super::{genesis_bindings, lifecycle_effects, signed_act_effects, LifecycleRequest};
+    use crate::account_limits;
     use ed25519_dalek::SigningKey;
     use engram_core::control::{
         record_hash, record_to_bytes, sign_record, EntryFloor, LifecycleAct, RecordBody,
@@ -805,6 +891,7 @@ mod tests {
                     control_record: record_to_bytes(&record),
                     device: [1; 16],
                 },
+                account_limits::ACCOUNT_LIMIT_BYTES,
             );
             if generation <= u32::MAX as u64 {
                 assert!(result.is_ok(), "{result:?}");
@@ -867,6 +954,7 @@ mod tests {
                     control_record: record_to_bytes(&record),
                     device: [1; 16],
                 },
+                account_limits::ACCOUNT_LIMIT_BYTES,
             )
         };
         let charged = |result: Result<Vec<Effect>, RowsError>| match result {
@@ -926,6 +1014,7 @@ mod tests {
                     control_record: wire,
                     device: [1; 16],
                 },
+                account_limits::ACCOUNT_LIMIT_BYTES,
             )
             .unwrap();
             rows.apply(&effects).unwrap();
@@ -1118,7 +1207,8 @@ mod tests {
             lifecycle_effects(
                 &fixture.rows,
                 ACCOUNT,
-                LifecycleRequest::QuotaSet { quota_bytes: 50 }
+                LifecycleRequest::QuotaSet { quota_bytes: 50 },
+                account_limits::ACCOUNT_LIMIT_BYTES,
             ),
             Err(RowsError::Conflict(code)) if code == super::RECORD_REQUIRED
         ));
@@ -1126,6 +1216,7 @@ mod tests {
             &fixture.rows,
             ACCOUNT,
             LifecycleRequest::QuotaSet { quota_bytes: 200 },
+            account_limits::ACCOUNT_LIMIT_BYTES,
         )
         .unwrap();
         fixture.rows.apply(&raised).unwrap();
@@ -1534,6 +1625,7 @@ mod bootstrap_usage_tests {
                     control_head: engram_core::control::record_hash(&record),
                     control_record: engram_core::control::record_to_bytes(&record),
                 },
+                account_limits::ACCOUNT_LIMIT_BYTES,
             )
             .unwrap();
             rows.apply(&effects).unwrap();
@@ -1587,6 +1679,7 @@ mod bootstrap_usage_tests {
                 control_head: engram_core::control::record_hash(&record),
                 control_record: engram_core::control::record_to_bytes(&record),
             },
+            account_limits::ACCOUNT_LIMIT_BYTES,
         )
         .unwrap();
         rows.apply(&effects).unwrap();
@@ -1624,6 +1717,7 @@ mod bootstrap_usage_tests {
                 control_head: engram_core::control::record_hash(&record),
                 control_record: engram_core::control::record_to_bytes(&record),
             },
+            account_limits::ACCOUNT_LIMIT_BYTES,
         )
         .unwrap();
         rows.apply(&effects).unwrap();

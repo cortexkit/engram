@@ -14,6 +14,7 @@ use worker::{Env, Error, Method, Request, Response, Result};
 pub enum CrashPoint {
     MirrorPut,
     ResolutionHead,
+    ExpiryPage,
     VerificationHead,
     IntentPut,
     R2Delete,
@@ -24,6 +25,7 @@ impl CrashPoint {
     pub const ALL: &'static [Self] = &[
         Self::MirrorPut,
         Self::ResolutionHead,
+        Self::ExpiryPage,
         Self::VerificationHead,
         Self::IntentPut,
         Self::R2Delete,
@@ -52,6 +54,10 @@ pub struct Controls {
 }
 
 impl Controls {
+    pub(crate) fn has_clock_override(&self) -> bool {
+        self.frozen_clock.is_some() || self.offset_ms != 0
+    }
+
     pub(crate) fn sweep_delete_ack(&mut self) {
         self.offset_ms = self
             .offset_ms

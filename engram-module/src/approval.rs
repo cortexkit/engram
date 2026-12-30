@@ -577,8 +577,11 @@ fn prepare_question(
         });
     }
     let summary = prepare(state, method, params)?;
-    let quota_raise_only =
-        method == QUOTA_SET_OP && summary.is_some() && quota_raises_current_limit(state, params);
+    let quota_raise_only = if method == QUOTA_SET_OP && summary.is_some() {
+        check_quota_raise(state, params)?
+    } else {
+        false
+    };
     Ok(PreparedApproval {
         summary,
         quota_raise_only,
@@ -586,18 +589,24 @@ fn prepare_question(
     })
 }
 
-fn quota_raises_current_limit(state: &EngramState, params: &Value) -> bool {
-    let current = || {
+fn check_quota_raise(state: &EngramState, params: &Value) -> Result<bool, Refusal> {
+    let requested = number(params, "quotaBytes")?;
+    let limits = || {
         let enrollment = state.enrollment_checked().ok()??;
         let target = state.cloud_target(params)?;
         target.ensure_worker_token(&enrollment).ok()?;
-        target.current_quota(&enrollment.account_id).ok()
+        target.quota_limits(&enrollment.account_id).ok()
     };
     // Unknown (including a failed read) and unchanged quotas must still prompt.
-    number(params, "quotaBytes")
-        .ok()
-        .zip(current())
-        .is_some_and(|(requested, current)| requested > current)
+    let Some((current, max)) = limits() else {
+        return Ok(false);
+    };
+    if let Some(max) = max {
+        if requested > engram_core::cloud::rows::effective_quota(current) && requested > max {
+            return Err(crate::cloud::quota::account_limit_refusal(max, requested));
+        }
+    }
+    Ok(requested > current)
 }
 
 fn prepare_unenroll(

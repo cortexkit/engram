@@ -56,7 +56,8 @@ async function main() {
   // from it is removed here: every runtime starts with the meters off unless
   // its scenario asked for them.
   delete worker.bindings.ENGRAM_PRODUCT_METERS;
-  if (fs.existsSync(path.join(persistence, "product-meters-enabled"))) {
+  if (process.env.ENGRAM_MEASURE_CHATS_PRODUCT_METERS === "1" ||
+      fs.existsSync(path.join(persistence, "product-meters-enabled"))) {
     worker.bindings.ENGRAM_PRODUCT_METERS = "1";
   }
   // Exercise deployment ordering with the actual binding, not a Rust test override.

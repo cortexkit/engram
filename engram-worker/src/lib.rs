@@ -32,6 +32,7 @@ use account_do::rows_sql;
 
 mod account_do;
 mod account_erase_rpc;
+mod account_limits;
 mod account_state;
 mod auth;
 mod backup_started;

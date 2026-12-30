@@ -1,6 +1,8 @@
 //! Native v3 session scenarios using real Worker and supervised participants.
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[path = "v3_session_scenarios/cloud_writes.rs"]
+mod cloud_writes;
 const RECOVERY_NOTES: &[u8] = b"native session recovery fixture\n";
 use crate::support;
 
@@ -128,7 +130,7 @@ async fn enroll_and_publish_for_recovery(
     let recovery_code = crate::support::stage_legacy_cloud_enrollment(
         temp_dir,
         account_jwt,
-        96_u64 * 1024 * 1024 * 1024,
+        64_u64 * 1024 * 1024 * 1024,
     );
     let source = temp_dir.join("recovery-src");
     std::fs::create_dir_all(source.join("tree")).unwrap();

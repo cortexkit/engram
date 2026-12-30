@@ -21,6 +21,7 @@ pub const EXPIRY_TASK: i64 = crate::rows_sql::task_kinds::PUBLISH_EXPIRY;
 pub const RESOLUTION_TASK: i64 = crate::rows_sql::task_kinds::RESOLUTION;
 const HEAD_LIMIT: usize = 100;
 const RESERVATION_PRUNE_PAGE: i64 = 100;
+const SESSION_EXPIRY_PAGE: i64 = 32;
 pub(super) const OPEN_RESERVATION_CAP: usize = 32;
 const RESERVATION_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
@@ -171,6 +172,7 @@ pub(super) fn deadline<B: SqlBackend>(rows: &SqlRows<B>, kind: i64) -> rows_sql:
             .into_iter()
             .chain(reservation_expiry(rows, OPEN)?)
             .chain(batch_expiry(rows, OPEN, PUBLISH)?)
+            .chain(batch_expiry(rows, OPEN, SESSION)?)
             .min())
     } else {
         Ok(resolving_expiry(rows)?
@@ -212,9 +214,8 @@ pub(super) fn seed_reservation_pruning<B: SqlBackend>(
     )
 }
 
-/// Persist deadlines alongside admission, even if no client sends another
-/// request. The session task owns Open Session expiry and calls `arm` when it
-/// moves a batch to Resolving, where settlement owns it in either domain.
+/// Persist deadlines alongside publication changes and the transition from
+/// a legacy session expiry task to shared abandoned-upload resolution.
 pub fn arm<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> rows_sql::R<()> {
     for kind in [EXPIRY_TASK, RESOLUTION_TASK] {
         if let Some(at) = deadline(rows, kind)? {
@@ -224,11 +225,17 @@ pub fn arm<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> rows_sql::R<()> {
     Ok(())
 }
 
+/// Persist the expiry with admission, before the client can upload anything.
+pub(super) fn arm_session_expiry<B: SqlBackend>(rows: &SqlRows<B>, at: u64) -> rows_sql::R<()> {
+    arm_task(rows, EXPIRY_TASK, at)
+}
+
 fn arm_task<B: SqlBackend>(rows: &SqlRows<B>, kind: i64, at: u64) -> rows_sql::R<()> {
     exec(
         rows,
         "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(?,'v3','',?)
-        ON CONFLICT(kind,task_key) DO UPDATE SET deadline=MIN(deadline,excluded.deadline)",
+         ON CONFLICT(kind,task_key) DO UPDATE SET deadline=excluded.deadline
+         WHERE excluded.deadline<v2_tasks.deadline",
         &[kind.into(), number(at)?],
     )
 }
@@ -263,9 +270,13 @@ fn prune_reservations<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> rows_sql::R
 
 fn expiry_page<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> rows_sql::R<()> {
     let open = reservation_expiry(rows, OPEN)?.filter(|at| *at <= now);
-    if reservation_prune_deadline(rows)?
-        .is_some_and(|at| at <= now && open.is_none_or(|open| at < open))
+    let prune = reservation_prune_deadline(rows)?.filter(|at| *at <= now);
+    if batch_expiry(rows, OPEN, SESSION)?
+        .is_some_and(|at| at <= now && open.into_iter().chain(prune).all(|other| at < other))
     {
+        return expire_session_page(rows, now);
+    }
+    if prune.is_some_and(|at| open.is_none_or(|open| at < open)) {
         return prune_reservations(rows, now);
     }
     if open.is_none() {
@@ -280,6 +291,35 @@ fn expiry_page<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> rows_sql::R<()> {
             expire(rows,&store,p.pub_id.clone().try_into().map_err(storage)?).map_err(storage)?;
         }
         // Expiring a publication can create work for a different task.
+        if let Some(at) = deadline(rows, RESOLUTION_TASK)? {
+            arm_task(rows, RESOLUTION_TASK, at.max(now))?;
+        }
+        Ok(())
+    })
+}
+
+fn expire_session_page<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> rows_sql::R<()> {
+    let store = SqlStore::existing(rows);
+    rows.atomic(|| {
+        // The first two columns are fixed. Ordering by only the third lets
+        // SQLite stop at the limit even when many claims share a deadline.
+        let keys = batch_keys(
+            rows,
+            "SELECT owner,seq_key FROM v3_claim_batches INDEXED BY v3_claim_batches_state_domain_expires_at
+             WHERE state=? AND domain=? AND expires_at<=? ORDER BY expires_at LIMIT ?",
+            OPEN,
+            SESSION,
+            now,
+            SESSION_EXPIRY_PAGE,
+        )?;
+        for key in keys {
+            store
+                .apply(&decide::expire_session_batch(&store, key, now).map_err(storage)?)
+                .map_err(storage)?;
+        }
+        // Commit the handoff with the state transitions. After a crash the
+        // expiry retry sees no Open rows for these claims, but resolution
+        // must still find them and inspect the uploads.
         if let Some(at) = deadline(rows, RESOLUTION_TASK)? {
             arm_task(rows, RESOLUTION_TASK, at.max(now))?;
         }
@@ -440,6 +480,25 @@ fn resolving_keys<B: SqlBackend>(
     domain: i64,
     cutoff: u64,
 ) -> rows_sql::R<Vec<BatchKey>> {
+    batch_keys(
+        rows,
+        "SELECT owner,seq_key FROM v3_claim_batches INDEXED BY v3_claim_batches_state_domain_expires_at
+         WHERE state=? AND domain=? AND expires_at<=? ORDER BY expires_at,owner,seq_key LIMIT ?",
+        RESOLVING_BATCH,
+        domain,
+        cutoff,
+        HEAD_LIMIT as i64,
+    )
+}
+
+fn batch_keys<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    sql: &str,
+    state: i64,
+    domain: i64,
+    cutoff: u64,
+    limit: i64,
+) -> rows_sql::R<Vec<BatchKey>> {
     #[derive(Deserialize)]
     struct Key {
         #[serde(with = "serde_bytes")]
@@ -447,19 +506,33 @@ fn resolving_keys<B: SqlBackend>(
         #[serde(with = "serde_bytes")]
         seq_key: Vec<u8>,
     }
-    rows.counting().query_typed::<Key>(
-        "SELECT owner,seq_key FROM v3_claim_batches INDEXED BY v3_claim_batches_state_domain_expires_at
-         WHERE state=? AND domain=? AND expires_at<=? ORDER BY expires_at,owner,seq_key LIMIT ?",
-        &[RESOLVING_BATCH.into(),domain.into(),number(cutoff)?,(HEAD_LIMIT as i64).into()],
-    ).map_err(storage)?.into_iter().map(|row| {
-        let owner = row.owner.as_slice().try_into().map_err(storage)?;
-        let (domain, seq_key) = match (domain, row.seq_key.split_first()) {
-            (PUBLISH, Some((0, bytes))) => (Domain::Publish, SeqKey::BatchSeq(u64::from_be_bytes(bytes.try_into().map_err(storage)?))),
-            (SESSION, Some((1, bytes))) => (Domain::Session, SeqKey::ClientKey(bytes.try_into().map_err(storage)?)),
-            _ => return Err(storage("invalid resolving batch key")),
-        };
-        Ok(BatchKey { domain, owner, seq_key })
-    }).collect()
+    rows.counting()
+        .query_typed::<Key>(
+            sql,
+            &[state.into(), domain.into(), number(cutoff)?, limit.into()],
+        )
+        .map_err(storage)?
+        .into_iter()
+        .map(|row| {
+            let owner = row.owner.as_slice().try_into().map_err(storage)?;
+            let (domain, seq_key) = match (domain, row.seq_key.split_first()) {
+                (PUBLISH, Some((0, bytes))) => (
+                    Domain::Publish,
+                    SeqKey::BatchSeq(u64::from_be_bytes(bytes.try_into().map_err(storage)?)),
+                ),
+                (SESSION, Some((1, bytes))) => (
+                    Domain::Session,
+                    SeqKey::ClientKey(bytes.try_into().map_err(storage)?),
+                ),
+                _ => return Err(storage("invalid claim batch key")),
+            };
+            Ok(BatchKey {
+                domain,
+                owner,
+                seq_key,
+            })
+        })
+        .collect()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -470,6 +543,77 @@ mod tests {
         test_sqlite::Sqlite,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn indexed_session_claim_expiry_drains_two_devices_in_bounded_pages() {
+        let counters = RequestCounters::new(Arc::new(InstanceGauge::new("settlement".into())));
+        let rows = SqlRows::new(CountingSql::new(Arc::new(Sqlite::new()), counters));
+        let store = SqlStore::new(&rows).unwrap();
+        store
+            .apply(&[Effect::Registers(Registers::default())])
+            .unwrap();
+        let expires_at = 100;
+        let put = (0..64)
+            .map(|id| Batch {
+                key: BatchKey {
+                    domain: Domain::Session,
+                    owner: [id / 32; 16],
+                    seq_key: SeqKey::ClientKey([id; 16]),
+                },
+                batch_id: [id; 16],
+                device: [id / 32; 16],
+                expires_at: expires_at + u64::from(id == 63),
+                claims: vec![],
+                settlements: vec![],
+                state: BatchState::Open,
+                named_seq: 0,
+            })
+            .collect::<Vec<_>>();
+        let last = put.last().unwrap().key;
+        store
+            .apply(&[Effect::Batches {
+                open: put.iter().map(|b| b.key).collect(),
+                put,
+                remove: vec![],
+            }])
+            .unwrap();
+        // Only the shared task is durable; there are no per-claim rows.
+        arm_session_expiry(&rows, expires_at + 1).unwrap();
+        arm_session_expiry(&rows, expires_at).unwrap();
+        let open = || {
+            rows.counting()
+                .query_typed::<serde_json::Value>(
+                    "SELECT COUNT(*) AS n FROM v3_claim_batches WHERE state=0",
+                    &[],
+                )
+                .unwrap()[0]["n"]
+                .as_u64()
+                .unwrap()
+        };
+
+        assert_eq!(deadline(&rows, EXPIRY_TASK).unwrap(), Some(expires_at));
+        assert_eq!(rows.earliest_alarm_deadline().unwrap(), Some(expires_at));
+        expiry_page(&rows, expires_at - 1).unwrap();
+        assert_eq!(open(), 64);
+        expire_due(&rows, expires_at).unwrap();
+        assert_eq!(open(), 32);
+        assert_eq!(rows.earliest_alarm_deadline().unwrap(), Some(expires_at));
+        expire_due(&rows, expires_at).unwrap();
+        assert_eq!(open(), 1);
+        assert_eq!(
+            rows.earliest_alarm_deadline().unwrap(),
+            Some(expires_at + 1)
+        );
+        expire_due(&rows, expires_at - 1).unwrap();
+        assert_eq!(store.batch(last).unwrap().unwrap().state, BatchState::Open);
+        expire_due(&rows, expires_at + 1).unwrap();
+        assert_eq!(open(), 0);
+        assert_eq!(deadline(&rows, EXPIRY_TASK).unwrap(), None);
+        assert_eq!(
+            rows.earliest_alarm_deadline().unwrap(),
+            Some(expires_at + MAX_EDGE_UPLOAD_MS)
+        );
+    }
 
     #[test]
     fn terminal_reservation_backlog_drains_in_bounded_pages() {

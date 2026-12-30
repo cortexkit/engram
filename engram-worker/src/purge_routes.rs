@@ -52,15 +52,18 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                             r2_class_a_ops: progress.r2_lists,
                             ..Default::default()
                         });
-                    if let Err(error) = rows_sql::usage_rows::flush_request(
-                        rows,
-                        rows_sql::metering::MeterDelta {
-                            do_requests: 1,
-                            worker_requests: 1,
-                            ..Default::default()
-                        },
-                        rows.request_time(),
-                    ) {
+                    if let Err(error) = account_do
+                        .persist_request_usage(
+                            rows,
+                            rows_sql::metering::MeterDelta {
+                                do_requests: 1,
+                                worker_requests: 1,
+                                ..Default::default()
+                            },
+                            rows.request_time(),
+                        )
+                        .await
+                    {
                         return Some(Err(worker::Error::RustError(error.to_string())));
                     }
                     if let Err(error) = account_do.arm_purge_retry().await {
