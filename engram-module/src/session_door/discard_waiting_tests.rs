@@ -11,6 +11,16 @@ pub(super) fn request(id: [u8; 16]) -> Value {
 }
 
 pub(super) fn import_cut(state: &EngramState, id: [u8; 16], cut: [u8; 16], returned: bool) {
+    import_cut_in_mode(state, id, cut, returned, None);
+}
+
+fn import_cut_in_mode(
+    state: &EngramState,
+    id: [u8; 16],
+    cut: [u8; 16],
+    returned: bool,
+    in_place_db: Option<&std::path::Path>,
+) {
     let store = state.store.as_ref().unwrap();
     store
         .start_hub_takeover(
@@ -23,6 +33,10 @@ pub(super) fn import_cut(state: &EngramState, id: [u8; 16], cut: [u8; 16], retur
             [6; 16],
         )
         .unwrap();
+    if let Some(path) = in_place_db {
+        let db = rusqlite::Connection::open(path).unwrap();
+        crate::hub_cut_jobs::receiver_test_fixtures::seed_in_place_job(&db, cut);
+    }
     let (data, records): (&[u8], &[(u64, u64)]) = if returned {
         (b"prefixnew", &[(1, 6), (3, 9)])
     } else {
@@ -123,9 +137,19 @@ fn cut_discard_waiting_refuses_local_writes_even_when_the_stream_was_imported() 
 
 #[test]
 fn cut_discard_waiting_requires_accept_and_preserves_the_cut_reservation() {
-    let (_dir, state) = local_fixture();
+    discard_waiting_preserves_the_cut_reservation(true);
+}
+
+#[test]
+fn staged_cut_discard_waiting_requires_accept_and_preserves_the_cut_reservation() {
+    discard_waiting_preserves_the_cut_reservation(false);
+}
+
+fn discard_waiting_preserves_the_cut_reservation(in_place: bool) {
+    let (dir, state) = local_fixture();
     let (id, cut) = ([1; 16], [2; 16]);
-    import_cut(&state, id, cut, false);
+    let db = dir.0.join("store.db");
+    import_cut_in_mode(&state, id, cut, false, in_place.then_some(db.as_path()));
     assert_eq!(
         discard_waiting(&state, id).unwrap_err()["error"],
         "not_waiting"
@@ -136,16 +160,13 @@ fn cut_discard_waiting_requires_accept_and_preserves_the_cut_reservation() {
         .unwrap()
         .accept_hub_takeover(cut)
         .unwrap();
+    let floor = || state.store.as_ref().unwrap().session_stream_read_floor(id, CEREBELLUM).unwrap();
+    let before = floor();
+    assert_eq!(before.as_ref().map(|(floor, _)| *floor), (!in_place).then_some(0));
     let ordinary_refusal = execute(&state, CEREBELLUM, DISCARD, &request(id)).unwrap_err();
     assert_eq!(ordinary_refusal["error"], "trim_cut_reserved");
     assert_eq!(discard_waiting(&state, id).unwrap_err(), ordinary_refusal);
-    assert!(state
-        .store
-        .as_ref()
-        .unwrap()
-        .session_stream_read_floor(id, CEREBELLUM)
-        .unwrap()
-        .is_none());
+    assert_eq!(floor(), before);
 }
 
 #[test]
