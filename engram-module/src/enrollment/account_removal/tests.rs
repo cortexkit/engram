@@ -34,14 +34,21 @@ fn select(
     first: &BTreeMap<Device, [u8; 32]>,
     account: &ComputerList,
 ) -> Match {
-    match_removal(
-        HERE,
-        None,
-        &BTreeSet::from([HERE, DESK, TRAVEL]),
+    let own_registration = account.self_registration();
+    let Some((digest, registration)) = reported_removals(account, own_registration.as_ref())
+        .and_then(|registrations| registrations.into_iter().next())
+    else {
+        return Match::None;
+    };
+    BackupMembers {
+        own: HERE,
+        own_old: None,
+        own_registration,
+        devices: &[HERE, DESK, TRAVEL],
         metadata,
         first,
-        Some(account),
-    )
+    }
+    .decide(digest, &registration)
 }
 
 #[test]

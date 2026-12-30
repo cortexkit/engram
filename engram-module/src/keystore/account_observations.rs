@@ -55,6 +55,16 @@ impl Observations {
 }
 
 impl PersistedState {
+    /// An attempt based on the verified head cannot be in the history yet.
+    /// Attempts with an older parent should already be confirmed or cleared.
+    pub(crate) fn account_attempts_checked_at_head(&self) -> bool {
+        Observations::read(&self.unknown, self.device_pseudonym)
+            .devices
+            .values()
+            .filter_map(|row| row.receipt.as_ref())
+            .all(|receipt| receipt.landed || receipt.parent == self.control_head)
+    }
+
     pub(crate) fn has_unchecked_account_removal(&self) -> bool {
         Observations::read(&self.unknown, self.device_pseudonym)
             .devices

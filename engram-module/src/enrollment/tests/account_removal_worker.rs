@@ -10,6 +10,8 @@ use engram_worker_harness::{RuntimeAvailability, WorkerHarness};
 use std::path::PathBuf;
 use std::time::Duration;
 
+mod cost;
+
 const VAULT: &[u8] = include_bytes!("recovery-derived-key-v1/success.json");
 const MACHINE: &str = "33333333333333333333333333333333";
 const FP: &str = "648aa5c579fb30f38af744d97d6ec840";
@@ -73,6 +75,12 @@ struct Backup {
 
 impl Backup {
     fn new(account: [u8; 16]) -> Option<Self> {
+        let backup = Self::without_registration(account)?;
+        backup.publish_registration(ID);
+        Some(backup)
+    }
+
+    fn without_registration(account: [u8; 16]) -> Option<Self> {
         let runtime = match engram_worker_harness::runtime_availability() {
             RuntimeAvailability::Available(path) => path,
             RuntimeAvailability::Missing(reason) => {
@@ -113,7 +121,6 @@ impl Backup {
             proxy,
             worker,
         };
-        backup.publish_registration(ID);
         for home in [&backup.a, &backup.b] {
             home.state.settings.test_cloud_url(&backup.proxy.url());
         }
