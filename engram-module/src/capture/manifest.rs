@@ -342,6 +342,21 @@ impl CarryBase {
             self.generation
         ))
     }
+
+    pub(super) fn repo_object_counts(&self) -> std::collections::BTreeMap<String, u64> {
+        self.journal
+            .entries
+            .iter()
+            .filter(|(id, _)| id.starts_with("repo/"))
+            .map(|(id, items)| {
+                let objects = engram_core::staging::entry_closure(items)
+                    .map(|reference| reference.object_id)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len() as u64;
+                (id.clone(), objects)
+            })
+            .collect()
+    }
 }
 
 /// When the data of the entries that a capture takes over from an earlier backup
@@ -779,6 +794,7 @@ pub(crate) fn base_piece_reuse_map(
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_JOURNAL_RESUME_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TEST_JOURNAL_RESUME_ONLY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 impl EngramState {
@@ -810,7 +826,9 @@ impl EngramState {
             dir: kf.data_dir().join("staging").join(hex16(&row.pub_id)),
         };
         #[cfg(test)]
-        TEST_JOURNAL_RESUME_COUNT.with(|count| count.set(count.get() + 1));
+        if TEST_JOURNAL_RESUME_ONLY.with(|seq| seq.get().is_none_or(|seq| seq == row.device_seq)) {
+            TEST_JOURNAL_RESUME_COUNT.with(|count| count.set(count.get() + 1));
+        }
         staging
             .resume_with_sizes()
             .map_err(|error| format!("latest staging journal is unavailable: {error:?}"))
@@ -911,10 +929,12 @@ impl EngramState {
         ks: &keystore::Keystore,
         published: &PublishedBase<'_>,
         roots: &[PathBuf],
+        carry_objects: &mut Option<std::collections::BTreeMap<String, u64>>,
     ) -> Result<CarriedModules, (String, String)> {
         let Some(base) =
             self.carry_base_journal(store, ks, published, &["entries outside the project"])?
         else {
+            carry_objects.get_or_insert_with(Default::default);
             return Ok(CarriedModules::default());
         };
         if let Some((entry_id, why)) = base
@@ -927,6 +947,9 @@ impl EngramState {
                 format!("{entry_id} can't be taken over into the backup of one project: {why}"),
             ));
         }
+        // The object limit can leave out a selected entry but still fit an older copy.
+        // Count those copies before consuming the journal for the unselected entries.
+        carry_objects.get_or_insert_with(|| base.repo_object_counts());
         let selected = roots
             .iter()
             .map(|root| hex_bytes(root.to_string_lossy().as_bytes()))

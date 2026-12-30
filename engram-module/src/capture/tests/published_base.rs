@@ -70,6 +70,7 @@ impl Uploaded {
             &ks,
             &base,
             &[PathBuf::from("/project")],
+            &mut None,
         )
     }
 

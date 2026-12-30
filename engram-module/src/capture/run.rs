@@ -888,6 +888,7 @@ impl EngramState {
                 &ks,
                 &published_base,
                 &repo_discovery.roots,
+                &mut repo_budget.carry_objects,
             )?;
             repo_budget.protected_entries = carried
                 .entries
@@ -1278,21 +1279,7 @@ impl EngramState {
                         });
                     }
                     if wants_carry_sizes {
-                        repo_budget.carry_objects = Some(
-                            base.journal
-                                .entries
-                                .iter()
-                                .filter(|(entry_id, _)| entry_id.starts_with("repo/"))
-                                .map(|(entry_id, items)| {
-                                    let objects = engram_core::staging::entry_closure(items)
-                                        .map(|reference| reference.object_id)
-                                        .collect::<std::collections::BTreeSet<_>>()
-                                        .len()
-                                        as u64;
-                                    (entry_id.clone(), objects)
-                                })
-                                .collect(),
-                        );
+                        repo_budget.carry_objects = Some(base.repo_object_counts());
                     }
                 }
                 Ok(None) => {}
