@@ -216,6 +216,9 @@ impl EngramStore {
         waiting_only: bool,
     ) -> Result<u64, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
+            let isolated = hub_cuts::old_container::exists(conn, session)?;
+            let cloud_backup = cloud_backup && !isolated;
+            let verification_pending = verification_pending && !isolated;
             let history = resolve_history(conn, HistoryScope::Live(session))?;
             let HistoryTables { offsets, floors, .. } = history;
             let end = conn.query_row(

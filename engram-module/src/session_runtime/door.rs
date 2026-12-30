@@ -37,8 +37,14 @@ impl EngramState {
         // under its own code: reading it as "not enrolled" would skip the
         // device-lease check below, admitting bytes to a session another
         // device may hold, and would mark the session `cloud_unconfigured`.
-        let enrollment = self.enrollment_for_writing()?;
-        let target = self.cloud_target(params);
+        let isolated = store
+            .session_has_old_container(session_ref)
+            .map_err(store_error)?;
+        let (enrollment, target) = if isolated {
+            (None, None)
+        } else {
+            (self.enrollment_for_writing()?, self.cloud_target(params))
+        };
         let wal_bytes = params.get("walBytes").and_then(serde_json::Value::as_str);
         match (&enrollment, &target) {
             (Some(ks), Some(target)) => {
@@ -115,7 +121,7 @@ impl EngramState {
                     "a current-term cloud bind is required before admission".into(),
                 )
             };
-            if self.session_verification_pending(session_ref) {
+            if !isolated && self.session_verification_pending(session_ref) {
                 return Err(acquiring());
             }
             let append = || {
@@ -157,6 +163,18 @@ impl EngramState {
         } else {
             (None, offset)
         };
+        if isolated {
+            return Ok(json!({
+                "sessionRef": hex16(&session_ref),
+                "classification": { "term": 0, "baseTokenHash": hex32(&[0; 32]), "cloudDurable": false },
+                "durableWatermark": store.durable_watermark(session_ref).map_err(store_error)?,
+                "tokenSeq": 0,
+                "admittedWalSeq": admitted_wal_seq,
+                "stream": stream,
+                "durableOffset": durable_offset,
+                "writerUpload": { "uploaded": 0, "deferred": "cloud_unconfigured" },
+            }));
+        }
         let row = store.get_lease_state(session_ref).map_err(store_error)?;
         let mut row = match row {
             Some(row) => row,
@@ -322,6 +340,61 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let session_ref = Self::session_ref(params)?;
+        if let Some(store) = self.store.as_ref() {
+            return crate::state::with_session_history(store, session_ref, |store| {
+                if store
+                    .session_has_old_container(session_ref)
+                    .map_err(store_error)?
+                {
+                    self.read_isolated_session(store, session_ref, params)
+                } else {
+                    self.read_cloud_session(session_ref, params)
+                }
+            });
+        }
+        self.read_cloud_session(session_ref, params)
+    }
+
+    fn read_isolated_session(
+        &self,
+        store: &engram_store::EngramStore,
+        session: [u8; 16],
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let offsets = store.session_stream_offsets(session).map_err(store_error)?;
+        let filter = params.get("stream").and_then(serde_json::Value::as_str);
+        let mut records = Vec::new();
+        for (stream, &end) in &offsets {
+            if filter.is_some_and(|filter| stream != filter) {
+                continue;
+            }
+            let position = store
+                .session_read_position(session, stream)
+                .map_err(store_error)?;
+            let mut at = position.floor.as_ref().map_or(0, |(floor, _)| *floor);
+            while at < end {
+                store.visit_isolated_session_range(
+                    session, stream, &position, at..end.min(at + 1024 * 1024),
+                    |seqs| crate::hub_cut_jobs::source::read_old_container_records(self, session, stream, seqs),
+                    |seq, offset, bytes| {
+                        records.push((seq, json!({"stream":stream,"offset":offset,"walBytes":hex_bytes(bytes)})));
+                        at = offset + bytes.len() as u64;
+                    },
+                ).map_err(|error| ("unavailable".into(), error.to_string()))?;
+            }
+        }
+        records.sort_by_key(|(seq, _)| *seq);
+        Ok(
+            json!({"sessionRef":hex16(&session),"durableOffsets":offsets,
+            "records":records.into_iter().map(|(_, record)| record).collect::<Vec<_>>()}),
+        )
+    }
+
+    fn read_cloud_session(
+        &self,
+        session_ref: [u8; 16],
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
         // A keystore or vault failure is passed through under its own code:
         // reading it as `not_enrolled` would tell the operator this device was
         // never set up while its keys are only out of reach for now.
@@ -373,10 +446,22 @@ impl EngramState {
             .and_then(hex_to_16);
         let rows = store.lease_states().map_err(store_error)?;
         let mut sessions = Vec::new();
-        for row in rows
-            .into_iter()
-            .filter(|row| requested.is_none_or(|value| value == row.session_ref))
-        {
+        let isolated = store
+            .session_old_container_statuses()
+            .map_err(store_error)?;
+        for (&session, &older_copy) in &isolated {
+            if requested.is_none_or(|value| value == session) {
+                sessions.push(json!({
+                    "sessionRef": hex16(&session),
+                    "cloudBackup": false,
+                    "olderCopyInBackup": older_copy,
+                }));
+            }
+        }
+        for row in rows.into_iter().filter(|row| {
+            !isolated.contains_key(&row.session_ref)
+                && requested.is_none_or(|value| value == row.session_ref)
+        }) {
             let journal = read_fold_journal(store, row.session_ref)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
             let root = store.session_root(row.session_ref).map_err(store_error)?;

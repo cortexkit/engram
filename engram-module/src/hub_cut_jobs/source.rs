@@ -17,6 +17,15 @@ use crate::{
     session_door, EngramState, TokenReadError,
 };
 
+pub(crate) fn read_old_container_records(
+    state: &EngramState,
+    session: [u8; 16],
+    stream: &str,
+    seqs: &[u64],
+) -> Result<BTreeMap<u64, Vec<u8>>, Error> {
+    Reader::default().fetch(state, session, stream, seqs, HubSourceCloudMode::Index)
+}
+
 pub(crate) fn seal_store(state: &EngramState, store: &EngramStore) -> Result<EngramStore, Value> {
     // Sealing needs the enrollment on disk, not a vault lookup or sign-in.
     let enrolled = state
@@ -98,27 +107,20 @@ impl Reader {
             .map_err(|(_, message)| Error::Unavailable(message))?
             .filter(|ks| ks.is_cloud_enrollment() && !ks.cloud_purged)
             .ok_or(Error::Gone)?;
-        self.fetch_as(
-            state,
-            &ks,
-            session,
-            stream,
-            seqs,
-            mode == HubSourceCloudMode::LiveFloor,
-        )
-        .map_err(|error| {
-            // A read can also use a sign-in from before the cloud refused
-            // this computer. Then only the note about the refusal says why.
-            match (&error, state.membership.out(ks.device_pseudonym)) {
-                (Error::Unavailable(_), Some(out)) => refused_for_good(out),
-                // An account that is gone also looks like missing data.
-                (Error::Gone, Some(Out::AccountGone)) => refused_for_good(Out::AccountGone),
-                (Error::Gone, _) if mode == HubSourceCloudMode::Index => {
-                    Error::Unavailable("the backup could not supply the exact frozen record".into())
+        self.fetch_as(state, &ks, session, stream, seqs, mode)
+            .map_err(|error| {
+                // A read can also use a sign-in from before the cloud refused
+                // this computer. The device's membership status records that refusal.
+                match (&error, state.membership.out(ks.device_pseudonym)) {
+                    (Error::Unavailable(_), Some(out)) => refused_for_good(out),
+                    // An account that is gone also looks like missing data.
+                    (Error::Gone, Some(Out::AccountGone)) => refused_for_good(Out::AccountGone),
+                    (Error::Gone, _) if mode == HubSourceCloudMode::Index => Error::Unavailable(
+                        "the backup could not supply the exact frozen record".into(),
+                    ),
+                    _ => error,
                 }
-                _ => error,
-            }
-        })
+            })
     }
 
     fn fetch_as(
@@ -128,10 +130,10 @@ impl Reader {
         session: [u8; 16],
         stream: &str,
         seqs: &[u64],
-        requires_holder: bool,
+        mode: HubSourceCloudMode,
     ) -> Result<BTreeMap<u64, Vec<u8>>, Error> {
         if self.0.is_none() {
-            self.0 = Some(Cloud::open(state, ks, session, stream, requires_holder)?);
+            self.0 = Some(Cloud::open(state, ks, session, stream, mode)?);
         }
         let cloud = self.0.as_mut().expect("opened on first use");
         if (ks.account_id, ks.device_pseudonym) != (cloud.account, cloud.device) {
@@ -150,7 +152,7 @@ impl Cloud {
         ks: &Keystore,
         session: [u8; 16],
         stream: &str,
-        requires_holder: bool,
+        mode: HubSourceCloudMode,
     ) -> Result<Self, Error> {
         let target =
             state
@@ -180,7 +182,7 @@ impl Cloud {
             TokenReadError::Unavailable(message) => Error::Unavailable(message),
         })?
         .ok_or(Error::Gone)?;
-        if requires_holder && token.body.holder != ks.device_pseudonym {
+        if mode == HubSourceCloudMode::LiveFloor && token.body.holder != ks.device_pseudonym {
             return Err(Error::Gone);
         }
         let records = FoldedRange::open(
@@ -190,6 +192,7 @@ impl Cloud {
             stream,
             Some(&cache),
             crate::ObjectReadCaller::CutMove,
+            mode == HubSourceCloudMode::Index,
         )
         .map_err(fold_error)?;
         Ok(Self {

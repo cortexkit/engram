@@ -81,6 +81,7 @@ pub(crate) struct HistoryFence {
 
 pub struct SessionReadPosition {
     pub generation: SessionHistoryGeneration,
+    pub old_container: bool,
     pub floor: Option<(u64, super::SessionStreamMidstate)>,
     pub end: u64,
     pub through: u64,
@@ -277,6 +278,7 @@ impl EngramStore {
     ) -> Result<(), EngramStoreError> {
         self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
+            crate::hub_cuts::old_container::check_cloud_writer(conn, session)?;
             cas_intent(conn, session)?;
             let changed = if generations_ready(conn)? {
                 let generation = resolve_history(conn, HistoryScope::Live(session))?.generation();

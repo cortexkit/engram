@@ -702,7 +702,10 @@ impl EngramState {
         let Some(term) = runtime.lock().expect("device lease").last_granted_term() else {
             return Outcome::Idle;
         };
-        rows.retain(|row| row.classification_term == Some(term));
+        rows.retain(|row| {
+            row.classification_term == Some(term)
+                && matches!(store.session_has_old_container(row.session_ref), Ok(false))
+        });
         if rows.is_empty() {
             return Outcome::Idle;
         }
@@ -781,7 +784,10 @@ impl EngramState {
                 let Some(granted_term) = lease.last_granted_term() else {
                     return Outcome::Idle;
                 };
-                rows.retain(|row| row.classification_term == Some(granted_term));
+                rows.retain(|row| {
+                    row.classification_term == Some(granted_term)
+                        && matches!(store.session_has_old_container(row.session_ref), Ok(false))
+                });
                 if rows.is_empty() {
                     return Outcome::Idle;
                 }
@@ -813,6 +819,9 @@ impl EngramState {
                     use session::lease_driver::LeaseTransport;
                     for row in &rows {
                         if !matches!(row.state, LeaseState::Active | LeaseState::Uncertain) {
+                            continue;
+                        }
+                        if !matches!(store.session_has_old_container(row.session_ref), Ok(false)) {
                             continue;
                         }
                         let mut transport = session::lease_driver::CloudLeaseTransport {
@@ -1328,6 +1337,14 @@ impl EngramState {
                 scheduler.hub_bind_blocked.insert(session);
                 continue;
             };
+            if store
+                .session_has_old_container(session)
+                .map_err(store_error)?
+            {
+                scheduler.hub_retry_delay_ms.remove(&session);
+                scheduler.foreign_binds.remove(&session);
+                continue;
+            }
             if lane.queued_verification().is_some() {
                 continue;
             }
@@ -1468,7 +1485,7 @@ impl EngramState {
         if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
             return RecoveryAttempt::Deferred(retry_after);
         }
-        match store.session_hub_writer_refusal(session) {
+        match store.session_cloud_writer_refusal(session) {
             Ok(None) => {}
             Ok(Some(_)) => {
                 lane.clear_queued_verification();
@@ -1632,8 +1649,12 @@ impl EngramState {
                 error.into_inner()
             }
         };
+        if matches!(store.session_has_old_container(session), Ok(true)) {
+            lane.clear_queued_verification();
+            return RecoveryAttempt::Ready;
+        }
         if !matches!(store.backup_wipe_unfinished(), Ok(false))
-            || !matches!(store.session_hub_writer_refusal(session), Ok(None))
+            || !matches!(store.session_cloud_writer_refusal(session), Ok(None))
         {
             return retry_soon();
         }
@@ -1871,6 +1892,9 @@ impl EngramState {
             let Ok(_lane) = lane.try_lock() else {
                 continue;
             };
+            if !matches!(store.session_has_old_container(id), Ok(false)) {
+                continue;
+            }
             if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
                 return;
             }
@@ -2064,9 +2088,10 @@ impl EngramState {
                 }))
         });
         let bind_work = || {
-            store
-                .locally_held_containers()
-                .is_ok_and(|held| !held.is_empty())
+            store.locally_held_containers().is_ok_and(|held| {
+                held.into_iter()
+                    .any(|session| matches!(store.session_has_old_container(session), Ok(false)))
+            })
         };
         let release_work = scheduler.pending_binding_repairs(store);
         let removals = super::container_removal::due(store);
@@ -2082,7 +2107,10 @@ impl EngramState {
             self.retain_session_recovery_retries(&[]);
             // Idle sessions still contribute local deferrals and health.
             for row in &rows {
-                if !matches!(store.session_hub_writer_refusal(row.session_ref), Ok(None)) {
+                if !matches!(
+                    store.session_cloud_writer_refusal(row.session_ref),
+                    Ok(None)
+                ) {
                     continue;
                 }
                 if idle_released(store, row).unwrap_or(false) {
@@ -2254,7 +2282,10 @@ impl EngramState {
             if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
                 continue;
             }
-            if !matches!(store.session_hub_writer_refusal(row.session_ref), Ok(None)) {
+            if !matches!(
+                store.session_cloud_writer_refusal(row.session_ref),
+                Ok(None)
+            ) {
                 continue;
             }
             let idle = {
@@ -2399,7 +2430,7 @@ impl EngramState {
         // A `session.cover` pass, a handoff or a backup wipe may have taken the
         // lane first while this pass waited for a slot. Decide against current state under the lane.
         if !matches!(store.backup_wipe_unfinished(), Ok(false))
-            || !matches!(store.session_hub_writer_refusal(session_ref), Ok(None))
+            || !matches!(store.session_cloud_writer_refusal(session_ref), Ok(None))
         {
             return;
         }

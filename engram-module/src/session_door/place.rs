@@ -173,6 +173,20 @@ fn computer_name(ks: &Keystore, target: &CloudTarget, device: [u8; 16]) -> Optio
 pub(super) fn status(state: &EngramState, session: [u8; 16], stream: &str) -> Result<Value> {
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
     let reply = |place: &str| json!({"sessionRef":crate::hex16(&session),"place":place});
+    if let Some(older_copy) = store
+        .session_old_container_status(session)
+        .map_err(storage)?
+    {
+        let place = if matches!(here(store, session)?, Some(Place::MovedAway)) {
+            "moved_away"
+        } else {
+            "this_computer"
+        };
+        let mut reply = reply(place);
+        reply["cloudBackup"] = false.into();
+        reply["olderCopyInBackup"] = older_copy.into();
+        return Ok(reply);
+    }
     match here(store, session)? {
         Some(Place::MovedAway) => return Ok(reply("moved_away")),
         Some(_) => return Ok(reply("this_computer")),

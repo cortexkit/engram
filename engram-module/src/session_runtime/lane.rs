@@ -139,6 +139,14 @@ impl SessionLane {
         self.verification().restart_resume = resuming;
     }
 
+    pub(crate) fn cancel_cloud_work(&self) {
+        let mut verification = self.verification();
+        verification.queued = None;
+        verification.restart_resume = false;
+        verification.parked_under = None;
+        self.changed.notify_all();
+    }
+
     pub(crate) fn parked_under(&self) -> Option<[u8; 32]> {
         self.verification().parked_under
     }

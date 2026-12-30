@@ -286,7 +286,7 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cloud_backup_off",
         methods: &[CHECKPOINT, TRIM],
-        meaning: "This computer has no cloud backup (unenrolled or purged), so nothing is trimmed; keep writing with `session.admit` and skip retention until `session.offsets` reports `cloudBackup: true`.",
+        meaning: "This computer has no cloud backup (unenrolled or purged), or it is not continuing this chat's backup. Nothing is trimmed; keep writing with `session.admit` and skip retention until `session.offsets` reports `cloudBackup: true`.",
         next: RefusalNext::NoOp,
     },
     RetentionRefusal {
@@ -812,7 +812,8 @@ pub(crate) fn read_cache(
 }
 
 fn offsets(state: &EngramState, session_ref: [u8; 16], stream: &str) -> Result<Value> {
-    let cloud_backup = checked_enrollment(state)?.is_some();
+    let cloud_backup =
+        !has_old_container(state, session_ref)? && checked_enrollment(state)?.is_some();
     offset_reply(state, session_ref, stream, cloud_backup)
 }
 
@@ -822,7 +823,8 @@ pub(crate) fn offset_reply(
     stream: &str,
     cloud_backup: bool,
 ) -> Result<Value> {
-    let (end, cloud) = stream_offsets(state, session_ref, stream, cloud_backup)?;
+    let (end, cloud, isolated) = stream_offsets(state, session_ref, stream, cloud_backup)?;
+    let cloud_backup = cloud_backup && !isolated;
     Ok(json!({"durableOffset":end,"cloudOffset":cloud,"cloudBackup":cloud_backup}))
 }
 
@@ -831,7 +833,7 @@ fn stream_offsets(
     session_ref: [u8; 16],
     stream: &str,
     cloud_backup: bool,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, bool)> {
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
     // After a wipe by another computer, the records of what is in the cloud
     // mean nothing until they have been compared with it.
@@ -839,17 +841,13 @@ fn stream_offsets(
         .keystore
         .as_ref()
         .is_some_and(|kf| kf.cloud_wipe_waiting());
-    if !cloud_backup || wiped {
-        let end = store
-            .session_stream_offsets(session_ref)
-            .map_err(storage)?
-            .get(stream)
-            .copied()
-            .unwrap_or(0);
-        return Ok((end, 0));
-    }
     store
-        .session_stream_offset_snapshot(session_ref, stream, confirmed_sequence)
+        .session_stream_offset_view(
+            session_ref,
+            stream,
+            cloud_backup && !wiped,
+            confirmed_sequence,
+        )
         .map_err(storage)
 }
 
@@ -1012,6 +1010,12 @@ fn retention_plane(
     store: &engram_store::EngramStore,
     session_ref: [u8; 16],
 ) -> Result<u64> {
+    if store
+        .session_has_old_container(session_ref)
+        .map_err(storage)?
+    {
+        return Err(refusal("cloud_backup_off"));
+    }
     checked_enrollment(state)?.ok_or_else(|| refusal("cloud_backup_off"))?;
     let version = match plane_target(state).map(|target| probe_retention_plane(&target)) {
         Some(Ok(version)) => version,
@@ -1110,12 +1114,15 @@ fn discard(
     method: &str,
 ) -> Result<Value> {
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
-    let cloud_backup = checked_enrollment(state)?.is_some();
+    let isolated = store
+        .session_has_old_container(session_ref)
+        .map_err(storage)?;
+    let cloud_backup = !isolated && checked_enrollment(state)?.is_some();
     // Serialize the local decision with the final idle-release and handoff
     // checks. No cloud lease work runs on the door's reply path.
     let fence = state.session_handoff_fence_for(session_ref);
     let _fence = fence.lock().map_err(storage)?;
-    let verification_pending = state.session_verification_pending(session_ref);
+    let verification_pending = !isolated && state.session_verification_pending(session_ref);
     let floor = if method == CUT_DISCARD_WAITING {
         store.discard_waiting_session_stream(
             session_ref,
@@ -1189,9 +1196,17 @@ enum LeaseAccess<'a> {
     Bind(crate::cloud::CloudTarget),
 }
 
+#[derive(Clone, Copy)]
 enum WriteAuthority {
     Local,
+    Isolated,
     Lease { account: [u8; 16], holder: [u8; 16] },
+}
+
+fn has_old_container(state: &EngramState, session: [u8; 16]) -> Result<bool> {
+    state.store.as_ref().map_or(Ok(false), |store| {
+        store.session_has_old_container(session).map_err(storage)
+    })
 }
 
 /// Only the slow path may acquire a lease: it holds the upload lane. Local
@@ -1204,6 +1219,9 @@ fn writable_using(
 ) -> Result<Option<WriteAuthority>> {
     use crate::session_runtime::lane::DoorVerification;
     use session::device_lease::{check_door_grant, DoorGrant};
+    if has_old_container(state, session_ref)? {
+        return Ok(Some(WriteAuthority::Isolated));
+    }
     let Some(ks) = checked_enrollment(state)? else {
         return Ok(Some(WriteAuthority::Local));
     };
@@ -1545,7 +1563,8 @@ fn append_admitted_record_at<T>(
         .keystore
         .as_ref()
         .map(crate::keystore::KeystoreFile::subscribe_enrollment_changes);
-    let Some(authority) = writable_using(state, session_ref, LeaseAccess::CheckOnly, None)? else {
+    let Some(mut authority) = writable_using(state, session_ref, LeaseAccess::CheckOnly, None)?
+    else {
         return Ok(None);
     };
     let enrollment_fence = state
@@ -1564,11 +1583,17 @@ fn append_admitted_record_at<T>(
             bytes: bytes.to_vec(),
         })
     };
-    let cloud_backup = matches!(authority, WriteAuthority::Lease { .. });
-    let append = match authority {
+    let append = |authority| match authority {
         WriteAuthority::Local => {
             store.append_session_local_record(session_ref, stream, from, bytes.len() as u64, frame)
         }
+        WriteAuthority::Isolated => store.append_isolated_session_record(
+            session_ref,
+            stream,
+            from,
+            bytes.len() as u64,
+            frame,
+        ),
         // The in-process grant may lapse while the append waits for the
         // store. Recheck it inside the transaction just before appending.
         WriteAuthority::Lease { account, holder } => store.append_session_door_record(
@@ -1585,8 +1610,17 @@ fn append_admitted_record_at<T>(
             frame,
         ),
     };
+    let mut outcome = append(authority).map_err(storage)?;
+    if matches!(authority, WriteAuthority::Isolated) && outcome == DoorAppend::AuthorityLapsed {
+        let Some(current) = writable_using(state, session_ref, LeaseAccess::CheckOnly, None)?
+        else {
+            return Ok(None);
+        };
+        authority = current;
+        outcome = append(authority).map_err(storage)?;
+    }
     drop(enrollment_fence);
-    match append.map_err(storage)? {
+    match outcome {
         DoorAppend::Record(SessionRecordAppend::Appended {
             seq, end_offset, ..
         }) => on_append
@@ -1595,7 +1629,7 @@ fn append_admitted_record_at<T>(
             AdmittedRecord {
                 seq,
                 end_offset,
-                cloud_backup,
+                cloud_backup: matches!(authority, WriteAuthority::Lease { .. }),
             },
         )
         .map(Some),
@@ -1624,7 +1658,7 @@ fn admit_locally(
     bytes: &[u8],
 ) -> Result<Option<Value>> {
     append_admitted_record(state, session_ref, stream, Some(from), bytes, |record| {
-        let (end, cloud) = stream_offsets(state, session_ref, stream, record.cloud_backup)?;
+        let (end, cloud, _) = stream_offsets(state, session_ref, stream, record.cloud_backup)?;
         Ok(json!({"durableOffset":end,"cloudOffset":cloud}))
     })
 }
@@ -1743,7 +1777,9 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
                 return Err(json!({"error":"record_too_large","cap":stored_payload_cap(stream)}));
             }
             let bytes = crate::hex_decode(encoded).ok_or_else(|| invalid_field("bytes"))?;
-            if state.session_verification_pending(session_ref) {
+            if !has_old_container(state, session_ref)?
+                && state.session_verification_pending(session_ref)
+            {
                 return Err(refusal("lease_acquiring"));
             }
             match admit_locally(state, session_ref, stream, from, &bytes) {
@@ -1775,6 +1811,9 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
         "session.digest" => digest(state, session_ref, stream, params),
         "session.cover" => {
             // Local-only coverage never waits for a writer or contacts the cloud.
+            if has_old_container(state, session_ref)? {
+                return offset_reply(state, session_ref, stream, false);
+            }
             let Some(ks) = checked_enrollment(state)? else {
                 return offset_reply(state, session_ref, stream, false);
             };
@@ -1789,6 +1828,9 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
                 .lock_for_door()
                 .map_err(storage)?
                 .ok_or_else(|| refusal("lease_acquiring"))?;
+            if has_old_container(state, session_ref)? {
+                return offset_reply(state, session_ref, stream, false);
+            }
             let Some(ks) = checked_enrollment(state)? else {
                 return offset_reply(state, session_ref, stream, false);
             };
@@ -2107,6 +2149,26 @@ fn read_range_at(
     // A cloud replay also checks the floor signed in the commit it reads.
     if let Some((floor, state)) = &position.floor {
         Floor::from_parts(*floor, state.sha_chaining, &state.sha_tail)?.refuse_below(from)?;
+    }
+    if position.old_container {
+        let end = position.end;
+        if from > end {
+            return Err(json!({"error":"offset_out_of_range","streamEnd":end}));
+        }
+        let to = end.min(from.saturating_add(limit as u64));
+        let bytes = store
+            .read_isolated_session_range(session_ref, stream, position, from..to, |seqs| {
+                crate::hub_cut_jobs::source::read_old_container_records(
+                    state,
+                    session_ref,
+                    stream,
+                    seqs,
+                )
+            })
+            .map_err(|_| refusal("unavailable"))?;
+        return Ok(
+            json!({"bytes":crate::hex_bytes(&bytes),"fromOffset":from,"endOffset":to,"streamEnd":end}),
+        );
     }
     let mut end = position.end;
     let mut bytes = Vec::new();
