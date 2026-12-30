@@ -576,3 +576,42 @@ fn unknowable_account_registration_does_not_undo_the_published_registration() {
     with_test_reply(VAULT, || backup.a.check(Some(account(true)))).unwrap();
     assert_eq!(backup.counts(), (1, 1));
 }
+
+#[test]
+fn a_list_read_for_another_place_and_a_removal_a_person_began_change_nothing() {
+    let _slot = kdf();
+    let Some(backup) = Backup::new([0xd1; 16]) else {
+        return;
+    };
+    let a = &backup.a;
+    let lost = hex16(&backup.lost.id());
+    let leaves = || {
+        a.list()
+            .iter()
+            .any(|row| row["computer"] == lost && row["leavesWithAccount"] == true)
+    };
+    // The list was asked for before this computer got the place it has now.
+    let mut earlier = account_removal::identity(&a.ks());
+    earlier.2 = [9; 16];
+    account_removal::check(&a.state, earlier, Some(account(false))).unwrap();
+    assert!(!leaves(), "a list for another place counted here");
+    a.check(Some(account(false))).unwrap();
+    assert!(leaves());
+
+    let store = a.state.store.as_ref().unwrap();
+    store
+        .put_revoke_journal(&engram_store::RevokeJournal {
+            id: [1; 32],
+            account_id: backup.account,
+            target: backup.b.id(),
+            attempts: vec![vec![1]],
+            derivation_seed: None,
+            seal_format: None,
+            recovery_key_id: None,
+            decline_rotation: true,
+            capacity_blocked: false,
+        })
+        .unwrap();
+    let _ = with_test_reply(VAULT, || a.check(Some(account(true))));
+    assert_eq!(backup.counts(), (0, 0));
+}
