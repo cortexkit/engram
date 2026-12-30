@@ -430,6 +430,122 @@ fn a_backup_that_waits_for_a_week_keeps_what_it_uploaded() {
 }
 
 #[test]
+fn a_long_offline_resume_does_not_reopen_a_pruned_reservation() {
+    use std::sync::atomic::AtomicU64;
+
+    let _guards = serial();
+    let Some(mut f) = Fixture::new(0xd4) else {
+        return;
+    };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    f.state.settings.test_cloud_url(&proxy.url());
+    let params = f.with(json!({"workerUrl": proxy.url()}));
+    proxy.set_refusal(Some(Box::new(|r| {
+        r.json_body
+            .as_ref()
+            .and_then(|b| b["request"]["op"].as_str())
+            == Some("v3.commit_begin")
+    })));
+    f.state.backup_publish(&params).unwrap_err();
+    let rows = f.store().waiting_publication_reservations().unwrap();
+    assert_eq!(rows.len(), 1);
+    let old = &rows[0].reservation;
+    let receipts = f.store().publication_upload_receipts(old.pub_id).unwrap();
+    assert!(!receipts.is_empty());
+    let requests = proxy.take_requests();
+    assert!(requests.iter().any(|r| r.refused));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path.starts_with("/o/"))
+            .count(),
+        receipts.len()
+    );
+    proxy.set_refusal(None);
+
+    let ks = f.state.enrollment().unwrap();
+    let mut client = f.worker.client_for_account(ks.account_id).unwrap();
+    client
+        .mint_worker_token(
+            ks.account_id,
+            &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+            ks.control_head,
+            ks.account_generation,
+        )
+        .unwrap();
+    let http = engram_worker_harness::local_http_client().build().unwrap();
+    let hook = |at, body: Value| {
+        let response = http
+            .post(format!(
+                "{}/a/{}/test-v3",
+                f.worker.base_url(),
+                hex16(&ks.account_id)
+            ))
+            .bearer_auth(client.worker_token().unwrap())
+            .header("x-engram-test-now-ms", at)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    };
+    let offline = old.expires_at + 8 * 24 * 60 * 60 * 1_000;
+    hook(
+        old.expires_at,
+        json!({"operation":"run_alarm", "task":"PublishExpiry"}),
+    );
+    hook(
+        offline,
+        json!({"operation":"run_alarm", "task":"ResolveAbandoned"}),
+    );
+    hook(
+        offline,
+        json!({"operation":"run_alarm", "task":"PublishExpiry"}),
+    );
+    let gone = f
+        .worker
+        .account_rows(
+            ks.account_id,
+            &format!(
+                "SELECT pub_id FROM v3_reservations WHERE pub_id=x'{}'",
+                hex16(&old.pub_id),
+            ),
+        )
+        .unwrap();
+    assert!(
+        gone.is_empty(),
+        "the Worker has pruned the former reservation"
+    );
+
+    struct ResetClock;
+    impl Drop for ResetClock {
+        fn drop(&mut self) {
+            cloud::TEST_RESERVATION_CLOCK.set(None);
+        }
+    }
+    let _reset = ResetClock;
+    cloud::TEST_RESERVATION_CLOCK.set(Some(Arc::new(AtomicU64::new(offline))));
+    proxy.set_fault(Some(Box::new(move |r| {
+        (r.path.ends_with("/publish") || r.path.starts_with("/o/"))
+            .then_some(ProxyFault::ForwardAt(offline))
+    })));
+    let (code, _) = f.state.backup_publish(&params).unwrap_err();
+    assert!(
+        !proxy
+            .take_requests()
+            .iter()
+            .any(|r| r.path.ends_with("/publish")),
+        "resuming a pruned reservation must not ask the Worker to reopen it"
+    );
+    assert_eq!(code, engram_store::RESERVATION_ENDED_CODE);
+    assert_eq!(
+        f.run(json!({"workerUrl": proxy.url()})).unwrap()["published"],
+        true
+    );
+    assert_eq!(f.ledger(), [(1, true), (3, true)]);
+}
+
+#[test]
 fn an_upload_that_ran_out_of_time_never_counts_as_a_stale_dedup_map() {
     let _guards = serial();
     let Some(f) = Fixture::new(0xc9) else { return };
