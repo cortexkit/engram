@@ -325,6 +325,91 @@ async fn overview_causes_watch_ignores_cause_only_changes_then_sends_current_fac
 }
 
 #[tokio::test]
+async fn the_watch_sends_when_a_left_out_folder_was_last_saved_and_every_change_of_it() {
+    let _kdf = crate::test_support::kdf();
+    let (path, state, _) = cloud_fixture();
+    state.record_capture_failure_gate_evaluation(false);
+    let project = std::path::Path::new(if cfg!(windows) {
+        r"C:\w\shop"
+    } else {
+        "/w/shop"
+    });
+    let set = |state: &crate::EngramState, last_saved_at| {
+        state.health_cache.write().unwrap().over_limit = crate::health::OverLimit {
+            skips: vec![engram_store::GenerationCaptureSkip {
+                entry_id: crate::repos::entry_id(project, "docs"),
+                cause: engram_store::GenerationCaptureSkipCause::RepoOverBackupLimit,
+                reason: "as an older build put it".into(),
+                repo_limit: None,
+            }],
+            rest_was_saved: true,
+            last_saved_at,
+        };
+    };
+    set(&state, Some(1_800_000_000_123));
+    let mut route = Route::new(state).await;
+    let reply = route.request(OVERVIEW, FrameType::Response, 91).await;
+    let shown = &reply["result"];
+    assert_eq!(shown["code"], "backup_health_degraded");
+    assert_eq!(
+        shown["sentence"],
+        "The folder docs in shop wasn't in the last backup, because there is more data here than \
+         one backup can hold. Everything else was saved."
+    );
+    assert_eq!(shown["lastSavedAt"], 1_800_000_000_123_u64);
+    let first = route.request(WATCH, FrameType::StreamData, 92).await;
+    assert_eq!(first["lastSavedAt"], 1_800_000_000_123_u64);
+    for (last_saved_at, sent) in [
+        (Some(1_800_000_000_124), Some(json!(1_800_000_000_124_u64))),
+        (None, None),
+    ] {
+        set(&route.state, last_saved_at);
+        route.state.backup_activity.notify();
+        let next = route.next(FrameType::StreamData, 92).await;
+        assert_eq!(next["sentence"], first["sentence"]);
+        assert_eq!(next.get("lastSavedAt"), sent.as_ref());
+    }
+    crate::test_support::close_watched_route(Arc::clone(&route.state), route, &path).await;
+}
+
+#[test]
+fn a_folder_was_not_saved_by_backups_that_are_gone() {
+    let problem = json!({
+        "code": "backup_health_degraded", "sentence": "A folder is missing.", "lastSavedAt": 7,
+    });
+    let status = |state: &str| {
+        serde_json::from_value(json!({
+            "mode": "prepaid", "state": state, "sinceMs": 1, "deleteAfterMs": 1000,
+        }))
+        .unwrap()
+    };
+    for (state, deleted, shown) in [
+        ("ok", None, Some(json!(7))),
+        ("out_of_credit", None, Some(json!(7))),
+        ("ok", Some(5), None),
+        ("out_of_credit", Some(5), None),
+    ] {
+        let reply = OverviewInputs {
+            credit: Some(super::credit::Reading {
+                status: status(state),
+                deleted,
+            }),
+            health_problem: Some(problem.clone()),
+            ..OverviewInputs::default()
+        }
+        .render();
+        assert!(
+            reply["sentence"]
+                .as_str()
+                .unwrap()
+                .contains("A folder is missing."),
+            "{reply}"
+        );
+        assert_eq!(reply.get("lastSavedAt"), shown.as_ref(), "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn overview_causes_on_early_replies_only_explain_the_shown_code() {
     let (path, state) = crate::test_support::ceremony_test_state();
     state.health_cache.write().unwrap().keys_out_of_date = true;

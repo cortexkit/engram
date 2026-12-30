@@ -1030,6 +1030,43 @@
         }
       }
     },
+    "overview-project-folder-did-not-fit": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "backup_health_degraded",
+          "lastBackupAt": 1800000000000,
+          "lastSavedAt": 1799913600000,
+          "limitBytes": 1000000000,
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "The folder docs in shop wasn't in the last backup, because there is more data here than one backup can hold. Everything else was saved.",
+          "state": "failing",
+          "usedBytes": 25019
+        }
+      }
+    },
+    "overview-project-folder-never-saved": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "backup_health_degraded",
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "The folder docs in shop wasn't in the last backup, because there is more data here than one backup can hold. Everything else was saved.",
+          "state": "failing",
+          "usedBytes": 25019
+        }
+      }
+    },
     "overview-project-git-refused": {
       "frame": "response",
       "method": "backup.overview",

@@ -177,6 +177,9 @@ impl Samples<'_> {
                 | "overview-project-git-unavailable"
                 | "overview-project-untracked-list"
                 | "overview-projects-not-listed" => Some(("backup_project_skipped", "other")),
+                "overview-project-folder-did-not-fit" | "overview-project-folder-never-saved" => {
+                    Some(("backup_project_over_limit", "limit"))
+                }
                 "overview-not-enough-disk-space" => Some(("not_enough_disk_space", "disk")),
                 _ => None,
             };
@@ -283,6 +286,7 @@ impl Samples<'_> {
                     "capturedAt" | "lastBackupAt" | "startedAt" => SAMPLE_AT,
                     "endedAt" => SAMPLE_AT + 1_000,
                     "nextBackupAt" => SAMPLE_AT + 86_400_000,
+                    "lastSavedAt" => SAMPLE_AT - 86_400_000,
                     "sinceMs" => credit_sample_at(chrono::Utc) - 30 * 86_400_000,
                     "deleteAfterMs" | "deletedForCreditAtMs" => credit_sample_at(chrono::Utc),
                     _ => return,
@@ -1490,6 +1494,49 @@ async fn left_out_replies(route: &mut Route, samples: &mut Samples<'_>, account:
             .await;
         assert_eq!(reply["result"]["state"], "failing", "{reply}");
         assert_eq!(reply["result"]["code"], "backup_health_degraded");
+    }
+    let earlier = tokio::task::block_in_place(|| store.newest_published_generation())
+        .unwrap()
+        .unwrap();
+    let docs = crate::repos::entry_id(project, "docs");
+    let over_limit = |earlier_copy| {
+        let skips = [engram_store::GenerationCaptureSkip {
+            entry_id: docs.clone(),
+            cause: Cause::RepoOverBackupLimit,
+            reason: crate::repo_budget::left_out_sentence(&docs).unwrap(),
+            repo_limit: Some(engram_store::RepoBackupLimitSkip {
+                checkout_path: "/example/shop".into(),
+                included_path: "docs".into(),
+                projected_objects: 70_000,
+                limit: 65_536,
+                carried: false,
+                earlier_copy: Some(earlier_copy),
+            }),
+        }];
+        Some(serde_json::to_vec(&skips).unwrap())
+    };
+    for (name, copy, has_time) in [
+        (
+            "overview-project-folder-did-not-fit",
+            engram_store::EarlierCopy::InBackup {
+                generation: earlier.device_seq,
+                manifest_object_id: earlier.manifest_object_id,
+                read_at_ms: super::now_ms() - 86_400_000,
+            },
+            true,
+        ),
+        (
+            "overview-project-folder-never-saved",
+            engram_store::EarlierCopy::NoneKnown,
+            false,
+        ),
+    ] {
+        write(SKIPS, over_limit(copy));
+        let reply = route
+            .call(samples, name, "backup.overview", json!({}), None)
+            .await;
+        assert_eq!(reply["result"]["code"], "backup_health_degraded", "{reply}");
+        assert_eq!(reply["result"]["lastSavedAt"].is_u64(), has_time);
     }
     write(SKIPS, Some(b"[]".to_vec()));
 

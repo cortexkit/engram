@@ -142,4 +142,29 @@ pub struct RepoBackupLimitSkip {
     pub projected_objects: u64,
     pub limit: u64,
     pub carried: bool,
+    /// What was known about earlier backups of this path when it was left out.
+    /// `None` in rows of builds that didn't record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_copy: Option<EarlierCopy>,
+}
+
+/// Whether an uploaded backup still has a path that was left out of a later one.
+///
+/// Each capture hands this on, so that the answer never needs a search through
+/// all backups that were made since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum EarlierCopy {
+    /// No backup is known to have it, or the last one that does may go soon.
+    NoneKnown,
+    InBackup {
+        /// The newest uploaded backup that has it.
+        generation: u64,
+        /// Numbers start over after all backups were deleted. This tells whether
+        /// the number still means the same backup.
+        manifest_object_id: [u8; 16],
+        /// When its content was read, in Unix milliseconds. That backup may have
+        /// taken it over from an even earlier one.
+        read_at_ms: u64,
+    },
 }

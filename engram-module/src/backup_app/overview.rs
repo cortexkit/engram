@@ -124,12 +124,19 @@ impl OverviewInputs {
         self.progress = None;
     }
 
-    pub(super) fn render_overview(self) -> OverviewReply {
+    pub(super) fn render_overview(mut self) -> OverviewReply {
         let out_of_credit = self.credit.is_some_and(|credit| credit.status.exhausted());
         // After that day the backups are gone, so no other problem hides it.
         let credit_first = self
             .credit
             .is_some_and(super::credit::Reading::threatens_backups);
+        // The cloud deleted them for lack of credit, so none has the folder either
+        // that the problem names.
+        if self.credit.is_some_and(|credit| credit.deleted.is_some()) {
+            if let Some(problem) = self.health_problem.as_mut().and_then(Value::as_object_mut) {
+                problem.remove("lastSavedAt");
+            }
+        }
         // Such a run stops within a minute, or goes on only because somebody
         // waits for its answer; backups as a whole are paused already.
         let stopping = self.pause.is_some()
@@ -177,17 +184,17 @@ impl OverviewInputs {
         } else if let Some(problem) = self.health_problem.as_ref().filter(|_| !credit_first) {
             reply["code"] = problem["code"].clone();
             reply["sentence"] = problem["sentence"].clone();
+            add_last_saved_at(&mut reply, problem);
             problem_causes = self.health_causes;
         } else if out_of_credit {
             reply["code"] = json!(super::credit::PAUSED);
             standalone_code = Some(super::credit::PAUSED);
             if let Some(mut sentence) = self.credit.and_then(super::credit::Reading::notice) {
-                if let Some(other) = self
-                    .health_problem
-                    .as_ref()
-                    .and_then(|problem| problem["sentence"].as_str())
-                {
-                    sentence = format!("{sentence} {other}");
+                if let Some(problem) = &self.health_problem {
+                    if let Some(other) = problem["sentence"].as_str() {
+                        sentence = format!("{sentence} {other}");
+                        add_last_saved_at(&mut reply, problem);
+                    }
                 }
                 reply["sentence"] = json!(sentence);
             }
@@ -233,6 +240,14 @@ impl OverviewInputs {
             problem_causes.extend(standalone_code.and_then(classified_cause));
         }
         OverviewReply::new(reply, problem_causes)
+    }
+}
+
+/// The problem's sentence names a folder that isn't in the last backup, and an
+/// earlier one still has it.
+fn add_last_saved_at(reply: &mut Value, problem: &Value) {
+    if let Some(at) = problem.get("lastSavedAt") {
+        reply["lastSavedAt"] = at.clone();
     }
 }
 
