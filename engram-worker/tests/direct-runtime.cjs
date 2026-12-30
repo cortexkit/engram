@@ -78,6 +78,7 @@ async function main() {
   if (fs.existsSync(path.join(persistence, "attestation-setting-missing"))) {
     delete worker.bindings.ENGRAM_ENFORCE_ATTESTATION;
   }
+  delete worker.bindings.ENGRAM_RESTORE_PREVIEW;
   if (fs.existsSync(path.join(persistence, "restore-preview-enabled"))) {
     worker.bindings.ENGRAM_RESTORE_PREVIEW = "1";
   }

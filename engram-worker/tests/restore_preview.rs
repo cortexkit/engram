@@ -196,7 +196,7 @@ fn list(h: &WorkerHarness, head: [u8; 32], now: u64) -> RequestBuilder {
 }
 
 #[test]
-fn restore_preview_default_off_before_authentication() {
+fn restore_preview_switched_off_answers_before_authentication() {
     let Some(h) = start(false, false, false) else {
         return;
     };
