@@ -1156,20 +1156,22 @@ async fn password_admission_checks_replay_header_and_tickets_before_open_or_disk
 }
 
 #[tokio::test]
-async fn disk_check_needs_one_copy_of_the_largest_stream_and_restore_writes_no_spool() {
+async fn disk_check_needs_room_for_the_whole_archive_and_restore_writes_no_spool() {
     let (dir, state) = setup();
     let store = store(&state);
     import_copy(&dir.0, ARCHIVE, &password_archive(ARCHIVE), "password");
     let ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
     let params = request(RESTORE, ARCHIVE, Some(&ticket));
-    let frame_overhead = (FRAME_WIRE_LEN - engram_core::hub_cut::FRAME_PLAIN_LEN) as u64;
     // A restore reads frames from the archive file itself, so only the
-    // database grows: one copy of the largest stream plus the margin.
-    let minimum = LONGER.len() as u64 + frame_overhead + 16 * 1024 * 1024;
+    // database grows: by both streams and the rows around them. The rows take
+    // more than 1 KiB for each stream, so 2 KiB are enough for one but not for both.
+    let contents = (LONGER.len() + PAYLOAD.len()) as u64 + 16 * 1024 * 1024;
+    let one_stream = contents + 2 * 1024;
+    let enough = contents + 64 * 1024;
     assert_eq!(
         admit(&state, store, RESTORE, &params, |path| {
-            assert_eq!(path, dir.0);
-            Ok(minimum - 1)
+            assert!(path.starts_with(&dir.0));
+            Ok(one_stream)
         })
         .unwrap_err(),
         json!({"error":"receiver_disk_full"})
@@ -1181,7 +1183,7 @@ async fn disk_check_needs_one_copy_of_the_largest_stream_and_restore_writes_no_s
         .archive_tickets
         .bound_key(ticket_hash(&ticket), RESTORE)
         .is_err());
-    admit(&state, store, RESTORE, &params, |_| Ok(minimum)).unwrap();
+    admit(&state, store, RESTORE, &params, |_| Ok(enough)).unwrap();
     assert!(!dir.0.join("hub-import").exists());
 
     drive(&state, &dir.0, 0).await;
@@ -1207,7 +1209,7 @@ async fn disk_check_needs_one_copy_of_the_largest_stream_and_restore_writes_no_s
         call(&state, "cut.takeover", &params).unwrap()["code"],
         "receiver_disk_full"
     );
-    drive(&state, &dir.0, minimum).await;
+    drive(&state, &dir.0, enough).await;
     assert_eq!(
         call(&state, "cut.status", &params).unwrap()["takeover"]["state"],
         "taken"
