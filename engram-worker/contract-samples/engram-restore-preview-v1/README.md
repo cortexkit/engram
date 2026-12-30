@@ -71,9 +71,17 @@ the available encrypted names of computers on this page, with sealed bytes in
 lowercase hex. `commit_hash` authenticates the signed root manifest, not the
 publish request. Only the metadata shown here is listed, not conversations.
 
-The page has at most 100 rows, sorted newest first (ties: device, then rank,
-both descending). A non-null `next_cursor` is opaque: repeat the same request
-with `?cursor=<next_cursor>`. Pages reflect live state and are not snapshots.
+With no selectors, the page has at most 12 computers, ordered by device ID,
+with the highest currently restorable rank for each. With `?device=<device>`
+it has at most 100 backups from that computer, ordered by descending rank. With
+`?device=<device>&manifest_id=<manifest_id>&commit_hash=<commit_hash>` it returns
+at most one matching backup. A non-null `next_cursor` is opaque: repeat the
+same selectors with `cursor=<next_cursor>`, even if this page was empty. An
+empty exact-selection page is final only when the cursor is null. Unknown or
+repeated members and partial selections are refused. Pages reflect live state
+and are not snapshots. A published backup may carry forward entries from its
+predecessor; those entries keep their own capture times. The program
+authenticates each root before displaying a backup.
 `has_two_control_slots` says whether the observed head has room for a recovery
 reset and its key confirmation; it does not reserve those slots.
 
@@ -92,7 +100,22 @@ object type get the same `404` body `{"code":"not_found"}`. Range and
 `X-Engram-Restore-Pin` headers have no effect. Preview reads do not count as a
 product restore; ordinary read costs still apply.
 
-## Read the recovery copy or enroll
+A Manifest can also carry the existing `X-Engram-Backup-Source` header. The
+Worker forwards these opaque sealed bytes unchanged, and the reader verifies
+them against the signed root before using any computer identity. IndexPiece
+responses do not carry the header.
+
+## Read the history, read the recovery copy or enroll
+
+```http
+GET /a/000102030405060708090a0b0c0d0e0f/chain
+Authorization: Bearer <restore-token>
+```
+
+This returns the same length-prefixed signed records and pagination header as
+the existing account sign-in route, without a recovery signature. The restore
+credential's account must match the path. Restore history reads share the
+preview rate limits and are refused during purges, wipes and account erasure.
 
 ```http
 GET /wrapper/<64 lowercase hex digits>
@@ -107,7 +130,7 @@ Content-Type: application/json
 {"record":[<existing signed RECOVERY_RESET wire bytes as JSON integers>]}
 ```
 
-Neither route takes preview proof headers. The wrapper is returned as sealed
+None of these routes takes preview proof headers. The wrapper is returned as sealed
 bytes or `404`. Recovery uses the signed control record and succeeds with
 `{"applied":true}`. Before a restore-token reset can write, the Worker asks
 `USAGE_INGEST.computerCounts(account, device)` using the two token ULIDs. It
@@ -115,7 +138,8 @@ admits only `{"ok":true,"counts":true,"deletion_asked":false}`, then checks
 the parent again inside the write. No usable answer is a refusal of its own
 (`account_service_unavailable`), not an invitation to retry with the account JWT. Account JWTs are still supported during
 rollout; the runtime-only `ENGRAM_TEST_RESTORE_TOKEN_REQUIRED=1` switch tests
-their future removal from these two routes. `/chain` remains on account sign-in.
+their future removal from those two routes. `/chain` continues to accept account
+sign-in and worker credentials as before.
 
 ## Refusals
 
@@ -130,7 +154,8 @@ their future removal from these two routes. `/chain` remains on account sign-in.
 | 403 | `restore_token_forbidden` | A restore bearer grants nothing on this route or method. |
 | 403 | `recovery_key_not_current` | The account service says that this computer was removed. |
 | 403 | `account_deletion_pending` | Somebody asked for the deletion of this account. |
-| 409 | `control_head_mismatch` | Read the signed chain again on account sign-in and use the new head. |
+| 404 | `no_backup` | The restore history request found no backup account. |
+| 409 | `control_head_mismatch` | Read the signed chain again and use the new head. |
 | 429 | `restore_rate_limited` | Retry after the response's `retry_after_ms` has elapsed. |
 | 503 | `account_service_unavailable` | The account service gave no usable answer about this computer. Nothing was changed; try again later. |
 | 503 | `identity_backend_unavailable` | Account signing keys unavailable. |

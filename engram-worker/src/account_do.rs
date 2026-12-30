@@ -896,6 +896,9 @@ impl EngramAccountDo {
         // The few routes `admitted_during_backup_wipe` names touch only rows
         // the wipe keeps, and a device needs them to outlast a long wipe.
         let backup_wiping = account_state == Some(true);
+        if account_state.is_none() && routes_v2::restore_preview_reads::is_chain(&req) {
+            return crate::typed_error(404, "no_backup");
+        }
         if (preview || restore_recovery) && account_state != Some(false) {
             return crate::typed_error(403, crate::restore_preview::UNAVAILABLE);
         }

@@ -209,6 +209,7 @@ fn restore_preview_default_off_before_authentication() {
             .get(url(&h, "restore-preview/backups"))
             .bearer_auth("broken"),
         http().get(url(&h, "restore-preview/object/not-a-hex-id")),
+        http().get(url(&h, "chain")).bearer_auth(token(now)),
         http().post(url(&h, "recovery")).bearer_auth(token(now)),
         http()
             .get(format!("{}/wrapper/{}", h.base_url(), hex(&LOCATOR)))
@@ -314,15 +315,16 @@ fn restore_preview_credential_method_account_and_header_boundary() {
     for path in [
         "state",
         "roster",
-        "chain",
         "generations",
         "sync-challenge",
         "restore-preview/authorize-object",
+        "restore-preview/chain",
     ] {
         deny(http().get(url(&h, path)));
     }
     for path in [
         "lifecycle",
+        "chain",
         "roster",
         "publish",
         "restore",
@@ -348,6 +350,50 @@ fn restore_preview_credential_method_account_and_header_boundary() {
             .send()
             .unwrap(),
         403,
+    );
+}
+
+fn chain(h: &WorkerHarness, now: u64) -> RequestBuilder {
+    chain_with(h, now, token(now))
+}
+
+fn chain_with(h: &WorkerHarness, now: u64, bearer: String) -> RequestBuilder {
+    http()
+        .get(url(h, "chain"))
+        .bearer_auth(bearer)
+        .header(CLOCK, now)
+}
+
+#[test]
+fn restore_preview_chain_reads_the_same_history_without_recovery_proof() {
+    let Some(h) = start(true, false, false) else {
+        return;
+    };
+    let now = now_ms();
+    refusal(chain(&h, now), 404, "no_backup");
+    let account = enroll(&h);
+    let legacy = check(
+        http()
+            .get(url(&h, "chain"))
+            .bearer_auth(account.client.account_jwt())
+            .send()
+            .unwrap(),
+        200,
+    );
+    let read = check(chain(&h, now).send().unwrap(), 200);
+    private(&read);
+    assert_eq!(read.bytes().unwrap(), legacy.bytes().unwrap());
+    refusal(
+        chain_with(&h, now, token(now - 900_000)),
+        401,
+        "invalid_restore_token",
+    );
+    let mut claims = claims(DEVICE, now);
+    claims["account"] = json!(ulid::encode([0x99; 16]));
+    refusal(
+        chain_with(&h, now, sign_token("ck-worker+jwt", claims)),
+        403,
+        "restore_account_mismatch",
     );
 }
 
@@ -567,6 +613,7 @@ fn restore_preview_pages_newest_restorable_backups_and_sealed_names() {
         db.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS v3_device_names (device BLOB PRIMARY KEY,epoch INTEGER NOT NULL,sealed BLOB NOT NULL,updated_at INTEGER NOT NULL);
              INSERT INTO v3_device_names VALUES(x'{device}',2,x'abcdef',{now});
+             INSERT OR IGNORE INTO v3_floors(device) VALUES(x'{device}');
              WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<101)
              INSERT INTO v3_generations(device,rank,manifest_id,published_at,head_hash,state,quarantined_at,object_count,payload,size_bytes)
              SELECT x'{device}',i,x'{manifest}',{now},x'{commit}',i%2,{now},8,x'',4096 FROM n;
@@ -574,19 +621,31 @@ fn restore_preview_pages_newest_restorable_backups_and_sealed_names() {
              VALUES(x'{device}',102,x'{manifest}',{now},x'{commit}',2,NULL,0,x''),
              (x'{device}',103,x'{manifest}',{now},x'{commit}',3,NULL,0,x''),
              (x'{device}',104,x'{manifest}',{now},x'{commit}',1,0,0,x''),
-             (x'{device}',105,x'{manifest}',0,NULL,0,NULL,0,x'');",
-            device=hex(&account.roster_device), manifest=hex(&ROOT), commit=hex(&[0xaa;32]),
+              (x'{device}',105,x'{manifest}',0,NULL,0,NULL,0,x'');
+              UPDATE v3_generations SET manifest_id=x'{older}' WHERE rank=1;",
+             device=hex(&account.roster_device), manifest=hex(&ROOT), commit=hex(&[0xaa;32]), older=hex(&[0x91;16]),
         )).map_err(|error| error.to_string())
     }).unwrap();
     let response = check(list(&h, account.head, now).send().unwrap(), 200);
     private(&response);
-    let first = response_json(response);
+    let computers = response_json(response);
+    assert_eq!(computers["backups"].as_array().unwrap().len(), 1);
+    assert_eq!(computers["backups"][0]["rank"], 101);
+    assert_eq!(computers["next_cursor"], Value::Null);
+    let device = hex(&account.roster_device);
+    let first = response_json(check(
+        list(&h, account.head, now)
+            .query(&[("device", &device)])
+            .send()
+            .unwrap(),
+        200,
+    ));
     let page = first["backups"].as_array().unwrap();
     assert_eq!(
         page.iter()
             .map(|row| row["rank"].as_u64().unwrap())
             .collect::<Vec<_>>(),
-        (2..=101).rev().collect::<Vec<_>>()
+        (6..=101).rev().collect::<Vec<_>>()
     );
     assert_eq!(page[0]["commit_hash"], hex(&[0xaa; 32]));
     assert_eq!(page[0]["state"], "quarantined");
@@ -602,14 +661,35 @@ fn restore_preview_pages_newest_restorable_backups_and_sealed_names() {
     let cursor = first["next_cursor"].as_str().unwrap();
     let second = response_json(check(
         list(&h, account.head, now)
-            .query(&[("cursor", cursor)])
+            .query(&[("device", device.as_str()), ("cursor", cursor)])
             .send()
             .unwrap(),
         200,
     ));
-    assert_eq!(second["backups"].as_array().unwrap().len(), 1);
-    assert_eq!(second["backups"][0]["rank"], 1);
+    assert_eq!(second["backups"].as_array().unwrap().len(), 5);
+    assert_eq!(second["backups"][4]["rank"], 1);
     assert_eq!(second["next_cursor"], Value::Null);
+    let older = hex(&[0x91; 16]);
+    let hash = hex(&[0xaa; 32]);
+    let exact = || {
+        list(&h, account.head, now).query(&[
+            ("device", &device),
+            ("manifest_id", &older),
+            ("commit_hash", &hash),
+        ])
+    };
+    refusal(exact().query(&[("cursor", cursor)]), 400, "invalid_cursor");
+    let scanning = response_json(check(exact().send().unwrap(), 200));
+    assert_eq!(scanning["backups"], json!([]));
+    let matching = response_json(check(
+        exact()
+            .query(&[("cursor", scanning["next_cursor"].as_str().unwrap())])
+            .send()
+            .unwrap(),
+        200,
+    ));
+    assert_eq!(matching["backups"], json!([second["backups"][4]]));
+    assert_eq!(matching["next_cursor"], Value::Null);
 }
 
 fn lifecycle(account: &Account, act: LifecycleAct) -> [u8; 32] {
@@ -657,6 +737,7 @@ fn restore_preview_objects_recheck_erase_order_purge_and_wipe_between_reads() {
         let now = now_ms();
         check(object(&h, ROOT, account.head, now).send().unwrap(), 200);
         check(list(&h, account.head, now).send().unwrap(), 200);
+        check(chain(&h, now).send().unwrap(), 200);
         let (head, code) = if let Some(act) = stop {
             // Sign the new head: a mere stale-head refusal doesn't prove the
             // object path asked about purge and wipe.
@@ -669,6 +750,7 @@ fn restore_preview_objects_recheck_erase_order_purge_and_wipe_between_reads() {
         };
         refusal(object(&h, ROOT, head, now), 403, code);
         refusal(list(&h, head, now), 403, code);
+        refusal(chain(&h, now), 403, code);
     }
 }
 
