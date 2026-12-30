@@ -41,7 +41,7 @@ fn typed_upload_error(status: u16, code: &str) -> Result<Response> {
     Ok(Response::from_json(&serde_json::json!({ "code": code }))?.with_status(status))
 }
 
-fn attach_edge_operations(
+pub(crate) fn attach_edge_operations(
     response: &mut Response,
     env: &Env,
     operations: crate::metering::MeterDelta,

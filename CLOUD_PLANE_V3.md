@@ -31,6 +31,7 @@ compatibility with the retired cloud plane.
 8. [Clean start and account purge](#clean-start-and-account-purge)
 9. [Metering and operational state](#metering-and-operational-state)
 10. [Implementation boundaries](#implementation-boundaries)
+11. [Restore preview before enrollment](#restore-preview-before-enrollment)
 
 ## Boundaries and storage
 
@@ -1027,3 +1028,23 @@ operation or `/reclamation` route in the served cloud-plane registry. See
 lease reducers and session-format readers are still used by v3; neither is a
 session DO or a second cloud protocol. The set backend is DO-BLOB only; no R2
 SetStore, paged mark or device cross-check audit is claimed here.
+
+## Restore preview before enrollment
+
+With `ENGRAM_RESTORE_PREVIEW=1`, a computer let into the account can list
+restorable backups and fetch encrypted manifests and index pieces before it
+enrolls in Engram. The edge verifies an account-issued restore token. The
+account Durable Object checks a current recovery-key signature binding the
+account, control head and token ID on every read, including before the edge
+fetches an object from R2. Erasure, purge, wipe and a moved head refuse reads.
+The feature is off in the deployment configuration.
+
+Preview does not write the control history, pin backups or report product
+restore bytes. The recovery copy and signed recovery reset can use the same
+token. The reset additionally requires the account service to confirm live
+computer-key status, and checks the parent again in the write. Account JWTs
+remain accepted on those two routes until a client using restore tokens ships;
+that transition precedes the first release of this flow in the CLI (`ck restore`).
+The chain stays available on account sign-in. Confirmation is a decision in the
+local program, not a guarantee imposed by the cloud. See the
+[wire contract and examples](engram-worker/contract-samples/engram-restore-preview-v1/README.md).

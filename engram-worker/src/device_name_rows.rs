@@ -15,10 +15,18 @@ struct NameRow {
 
 impl<B: SqlBackend> SqlRows<B> {
     pub(crate) fn device_names(&self) -> R<Vec<DeviceNameRecord>> {
-        let rows = match self.counting().query_typed::<NameRow>(
+        self.read_device_names(
             "SELECT device,epoch,sealed FROM v3_device_names ORDER BY device",
             &[],
-        ) {
+        )
+    }
+
+    pub(crate) fn read_device_names(
+        &self,
+        query: &str,
+        args: &[SqlParam],
+    ) -> R<Vec<DeviceNameRecord>> {
+        let rows = match self.counting().query_typed::<NameRow>(query, args) {
             Ok(rows) => rows,
             Err(error) if error.contains("no such table: v3_device_names") => return Ok(Vec::new()),
             Err(error) => return Err(RowsError::Storage(error)),
