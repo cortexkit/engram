@@ -686,14 +686,19 @@ mod session_v3_f2 {
         session_fix_acquire(&state, &target, id);
         session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
         door_admit(&state, id, 0, b"aa").unwrap();
-        let writes = std::rc::Rc::new(std::cell::Cell::new(0u64));
-        let count = std::rc::Rc::clone(&writes);
-        crate::session_runtime::writer::AFTER_PASS_START.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move |state| {
-                count.set(count.get() + 1);
-                door_admit(state, id, count.get() * 2, b"bb").unwrap();
-            }));
-        });
+        let hook = |hook: Option<([u8; 16], crate::session_runtime::writer::AfterPassStart)>| {
+            *crate::session_runtime::writer::AFTER_PASS_START
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+        };
+        let mut end = 0;
+        hook(Some((
+            id,
+            Box::new(move |state: &EngramState| {
+                end += 2;
+                door_admit(state, id, end, b"bb").unwrap();
+            }),
+        )));
         let store = state.store.as_ref().unwrap();
         let mut scheduler = SessionWriterScheduler::default();
         let saves = |scheduler: &mut SessionWriterScheduler| {
@@ -714,8 +719,9 @@ mod session_v3_f2 {
         journal.cycle_started_unix_ms = Some(session_wall_now_ms() - 300_001);
         write_fold_journal(store, id, &journal).unwrap();
         assert_eq!(saves(&mut scheduler), 1);
-        crate::session_runtime::writer::AFTER_PASS_START.with(|hook| hook.borrow_mut().take());
-        assert_eq!(writes.get(), 2);
+        hook(None);
+        // One record arrived during each of the two uploads.
+        assert_eq!(store.session_wal_watermark(id).unwrap(), 3);
         // A caller that asks for the cloud copy still gets everything at once.
         state.drive_session_writer(&target, &ks, id, false).unwrap();
         assert_eq!(
