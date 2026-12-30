@@ -367,7 +367,7 @@ pub(super) async fn start(url: &str, jwt: &str) -> [Computer; 3] {
     let enrolled = computers[0]
         .call(
             "engram.enroll",
-            json!({"accountJwt":jwt,"quotaBytes":96_u64 * 1024 * 1024 * 1024}),
+            json!({"accountJwt":jwt,"quotaBytes":64_u64 * 1024 * 1024 * 1024}),
         )
         .await;
     support::assert_vault_enrolled(&json!({"result": enrolled}));

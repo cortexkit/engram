@@ -171,7 +171,7 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
         "engram.enroll",
         serde_json::json!({
             "accountJwt": account_jwt,
-            "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+            "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
         }),
     )
     .await;
@@ -588,7 +588,7 @@ fn pagedb_second_capture_patches_the_published_head(trial: HeadMapTrial) {
             "engram.enroll",
             json!({
                 "accountJwt": worker_client.account_jwt(),
-                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
             }),
         )
         .await;
@@ -801,7 +801,7 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
             "engram.enroll",
             json!({
                 "accountJwt": worker_client.account_jwt(),
-                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
             }),
         )
         .await;
@@ -1199,7 +1199,7 @@ fn carried_entries_of_a_rejected_module_survive_a_real_reclamation_pass() {
             route,
             10,
             "engram.enroll",
-            json!({"accountJwt": jwt, "quotaBytes": 96_u64 * 1024 * 1024 * 1024}),
+            json!({"accountJwt": jwt, "quotaBytes": 64_u64 * 1024 * 1024 * 1024}),
         )
         .await;
         crate::support::assert_vault_enrolled(&enrolled);
@@ -1526,7 +1526,7 @@ async fn enroll_with_many_object_fixture(
         "engram.enroll",
         serde_json::json!({
             "accountJwt": account_jwt,
-            "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+            "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
         }),
     )
     .await;
@@ -2393,7 +2393,7 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
         "engram.enroll",
         serde_json::json!({
             "accountJwt": worker_client.account_jwt(),
-            "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+            "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
         }),
     )
     .await;
@@ -2586,7 +2586,7 @@ fn a_declaration_larger_than_one_request_publishes_and_restores() {
             "engram.enroll",
             serde_json::json!({
                 "accountJwt": account_jwt,
-                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
             }),
         )
         .await;
@@ -2831,7 +2831,7 @@ fn a_packed_filetree_publishes_pins_its_packs_and_restores_from_the_cloud() {
             "engram.enroll",
             serde_json::json!({
                 "accountJwt": account_jwt,
-                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
             }),
         )
         .await;
@@ -3024,7 +3024,7 @@ fn second_device_enrollment(complete: bool) {
             "engram.enroll",
             serde_json::json!({
                 "accountJwt": worker_client.account_jwt(),
-                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
             }),
         )
         .await;
@@ -3232,7 +3232,7 @@ async fn enroll_and_publish_for_recovery(
     account_jwt: &str,
 ) -> (String, Value) {
     let recovery_code =
-        support::stage_legacy_cloud_enrollment(temp_dir, account_jwt, 96_u64 * 1024 * 1024 * 1024);
+        support::stage_legacy_cloud_enrollment(temp_dir, account_jwt, 64_u64 * 1024 * 1024 * 1024);
     let source = temp_dir.join("recovery-src");
     std::fs::create_dir_all(source.join("tree")).unwrap();
     std::fs::write(source.join("tree/notes.txt"), RECOVERY_NOTES).unwrap();
@@ -4982,7 +4982,7 @@ fn a_mostly_reused_generation_publishes_under_a_quota_its_whole_closure_exceeds(
             route,
             10,
             "engram.enroll",
-            json!({ "accountJwt": account_jwt, "quotaBytes": 96_u64 * 1024 * 1024 * 1024 }),
+            json!({ "accountJwt": account_jwt, "quotaBytes": 64_u64 * 1024 * 1024 * 1024 }),
         )
         .await;
         crate::support::assert_vault_enrolled(&enrolled);
@@ -6082,7 +6082,7 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         .unwrap();
     runtime.block_on(async {
         let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
-        let enrolled = rpc(&mut consumer, route, 10, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":96_u64*1024*1024*1024})).await;
+        let enrolled = rpc(&mut consumer, route, 10, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":64_u64*1024*1024*1024})).await;
         crate::support::assert_vault_enrolled(&enrolled);
         let source = daemon.temp_dir.join("data/cortexkit/reuseproof");
         std::fs::create_dir_all(source.join("files")).unwrap();
@@ -6530,7 +6530,7 @@ fn pagedb_excluded_tables_upload_only_kept_churn_and_restore_empty_from_the_clou
             "engram.enroll",
             json!({
                 "accountJwt": worker_client.account_jwt(),
-                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
             }),
         )
         .await;

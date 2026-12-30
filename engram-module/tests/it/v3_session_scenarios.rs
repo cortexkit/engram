@@ -130,7 +130,7 @@ async fn enroll_and_publish_for_recovery(
     let recovery_code = crate::support::stage_legacy_cloud_enrollment(
         temp_dir,
         account_jwt,
-        96_u64 * 1024 * 1024 * 1024,
+        64_u64 * 1024 * 1024 * 1024,
     );
     let source = temp_dir.join("recovery-src");
     std::fs::create_dir_all(source.join("tree")).unwrap();
