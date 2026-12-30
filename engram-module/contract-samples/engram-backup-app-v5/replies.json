@@ -1197,6 +1197,21 @@
         "message": "requestKey was already used with different parameters"
       }
     },
+    "quota-above-account-limit": {
+      "frame": "error",
+      "method": "engram.quota_set",
+      "reply": {
+        "code": "quota_above_account_limit",
+        "detail": {
+          "maxQuotaBytes": 100000000000,
+          "quotaBytes": 100000000001
+        },
+        "message": "One account can store at most 100 GB for now. Write to help@cortexkit.io if you need more."
+      },
+      "request": {
+        "quotaBytes": 100000000001
+      }
+    },
     "quota-below-used": {
       "frame": "error",
       "method": "engram.quota_set",
@@ -1814,6 +1829,7 @@
           "forecastUnavailable": "too_few_samples",
           "limitBytes": 1000000000,
           "liveBytes": 12417,
+          "maxQuotaBytes": 100000000000,
           "recoveryCopyBytes": 185,
           "usedBytes": 12602
         }

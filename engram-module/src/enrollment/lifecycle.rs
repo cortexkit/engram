@@ -587,7 +587,9 @@ impl EngramState {
                     "The backup storage quota is already higher than requested; no quota was lowered. Refresh the current quota and try again.".into(),
                 );
             }
-            quota_below_used_refusal(&error).unwrap_or_else(|| cloud_route_error(error))
+            cloud::quota::quota_above_account_limit(&error)
+                .or_else(|| quota_below_used_refusal(&error))
+                .unwrap_or_else(|| cloud_route_error(error))
         })?;
         // Either act appends a signed record, which moves the cloud's control
         // head; the Worker refuses to mint a worker token for any other head,

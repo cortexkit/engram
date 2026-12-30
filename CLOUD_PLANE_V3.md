@@ -1026,6 +1026,13 @@ health information; it is not a per-object reclamation listing. See
 [`state_fields`](engram-worker/src/v3/sweep.rs#L291-L340) and
 [`rows_sql.rs`](engram-worker/src/rows_sql.rs#L1095-L1117).
 
+`/state` includes `max_quota_bytes` alongside the stored `quota_bytes`. The
+Worker caps a new quota or an increase at 100,000,000,000 bytes by default;
+the `ENGRAM_ACCOUNT_LIMITS` secret can replace that cap per account. A refusal
+is HTTP 409 `quota_above_account_limit`, with `detail.maxQuotaBytes` and the
+requested `detail.quotaBytes`. An existing quota above the cap is unchanged
+and still governs upload admission.
+
 ## Implementation boundaries
 
 The built system does **not** reconstruct an account from generation mirrors,

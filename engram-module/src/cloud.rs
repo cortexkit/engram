@@ -725,7 +725,7 @@ pub enum PublishProgress {
 mod publish;
 pub(crate) use publish::{publish_blocking, PublishArgs};
 mod publication_capacity;
-mod quota;
+pub(crate) mod quota;
 pub(crate) use publication_capacity::LEGACY_BACKUP_OBJECT_LIMIT;
 mod reservation_lifetime;
 use reservation_lifetime::publication_reservation_lifetime_ms;
