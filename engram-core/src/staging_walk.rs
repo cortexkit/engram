@@ -45,6 +45,7 @@ pub struct SettingsExclusions {
     /// them has to stay on this computer, so they aren't read. What an earlier
     /// backup holds of them may stay.
     unread: Vec<PathBuf>,
+    half_placed: Vec<PathBuf>,
 }
 
 impl SettingsExclusions {
@@ -60,6 +61,7 @@ impl SettingsExclusions {
                 .map(|(_, path)| path.to_path_buf())
                 .collect(),
             unread: Vec::new(),
+            half_placed: Vec::new(),
         }
     }
 
@@ -70,6 +72,33 @@ impl SettingsExclusions {
     /// The folders of modules whose list was rejected.
     pub fn unread(&self) -> &[PathBuf] {
         &self.unread
+    }
+
+    pub fn for_backup<'a, 'b>(
+        plans: impl IntoIterator<Item = &'a mut CapturePlan>,
+        rejected: impl IntoIterator<Item = &'b str>,
+        half_placed: &BTreeSet<String>,
+    ) -> Self {
+        let held_paths = half_placed
+            .iter()
+            .flat_map(|id| {
+                [
+                    Path::new(SETTINGS_FOLDER).join(id),
+                    Path::new(SETTINGS_FOLDER).join(format!("{id}.jsonc")),
+                ]
+            })
+            .filter(|path| is_below_settings_folder(path))
+            .collect();
+        share_settings_paths(plans, rejected, held_paths)
+    }
+
+    /// Settings files from an earlier backup that are under a half-placed
+    /// module's settings directory, or are that module's own settings file.
+    pub fn keeps_half_placed_item(&self, item: &super::StagedItem) -> bool {
+        let path = folded_components(&Path::new(SETTINGS_FOLDER).join(&item.path));
+        self.half_placed
+            .iter()
+            .any(|held| path.starts_with(&folded_components(held)))
     }
 
     /// Take them out of an earlier copy of the entry `entry_id`, which can be older
@@ -205,6 +234,14 @@ pub fn share_settings_exclusions<'a, 'b>(
     plans: impl IntoIterator<Item = &'a mut CapturePlan>,
     rejected: impl IntoIterator<Item = &'b str>,
 ) -> SettingsExclusions {
+    share_settings_paths(plans, rejected, Vec::new())
+}
+
+fn share_settings_paths<'a, 'b>(
+    plans: impl IntoIterator<Item = &'a mut CapturePlan>,
+    rejected: impl IntoIterator<Item = &'b str>,
+    half_placed: Vec<PathBuf>,
+) -> SettingsExclusions {
     let plans: Vec<_> = plans.into_iter().collect();
     let all = SettingsExclusions {
         paths: plans
@@ -217,6 +254,7 @@ pub fn share_settings_exclusions<'a, 'b>(
             .map(|module_id| Path::new(SETTINGS_FOLDER).join(module_id))
             .filter(|path| is_below_settings_folder(path))
             .collect(),
+        half_placed,
     };
     for plan in plans {
         if plan
@@ -264,6 +302,7 @@ impl CaptureRoots<'_> {
                     .paths
                     .iter()
                     .chain(&plan.settings_exclusions.unread)
+                    .chain(&plan.settings_exclusions.half_placed)
                     .map(|path| (EntryRoot::ConfigHome, path.as_path())),
             )
             .filter_map(|(base, path)| {
@@ -273,14 +312,36 @@ impl CaptureRoots<'_> {
             .collect()
     }
 
+    /// Half-placed paths are already reported by module, even when absent.
+    pub(super) fn reportable_prunes<'a>(
+        self,
+        plan: &CapturePlan,
+        pruned: &'a [PathBuf],
+    ) -> std::borrow::Cow<'a, [PathBuf]> {
+        if plan.settings_exclusions.half_placed.is_empty() {
+            return std::borrow::Cow::Borrowed(pruned);
+        }
+        let held = self.settings_paths(&plan.settings_exclusions.half_placed);
+        std::borrow::Cow::Owned(
+            pruned
+                .iter()
+                .filter(|path| !is_pruned(path, &held))
+                .cloned()
+                .collect(),
+        )
+    }
+
     /// The part of [`filetree_prunes`](Self::filetree_prunes) that is left out only
     /// because the list of its module was rejected.
     pub(super) fn unread_settings(self, plan: &CapturePlan) -> PrunedPaths {
+        self.settings_paths(&plan.settings_exclusions.unread)
+    }
+
+    fn settings_paths(self, paths: &[PathBuf]) -> PrunedPaths {
         let Ok(base) = self.resolve(EntryRoot::ConfigHome) else {
             return PrunedPaths::new();
         };
-        plan.settings_exclusions
-            .unread
+        paths
             .iter()
             .map(|path| folded_components(&base.join(path)))
             .collect()

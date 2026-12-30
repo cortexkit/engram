@@ -16,6 +16,9 @@ use engram_worker_harness::{
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use subc_protocol::FrameType;
+#[path = "backup_mechanism_switch.rs"]
+mod backup_mechanism_switch;
+use backup_mechanism_switch::entry_objects;
 #[path = "cloud_restore.rs"]
 mod cloud_restore;
 #[path = "computer_names.rs"]
@@ -1037,16 +1040,6 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
         );
         drop(db);
     });
-}
-
-/// Every object id an entry's staged items name, by object type, as hex.
-fn entry_objects(
-    journal: &engram_core::staging::Journal,
-    entry_id: &str,
-) -> std::collections::BTreeMap<String, engram_core::envelope::ObjectType> {
-    engram_core::staging::entry_closure(&journal.entries[entry_id])
-        .map(|reference| (hex(&reference.object_id), reference.object_type))
-        .collect()
 }
 
 /// The staged journal of the only staging directory under `staging_root`.

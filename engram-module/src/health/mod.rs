@@ -1684,7 +1684,11 @@ impl EngramState {
         // Filling the staging queue is expected while cloud uploads cannot run.
         let capture_backpressured = snap.capture_halted && credit_notice.is_none();
         let disk_space_held = waits_for_disk_space(&snap);
+        let half_placed = self.confirmed_restore.half_placed();
+        let restore_unavailable = self.confirmed_restore.restore_unavailable_for_an_hour();
         let composite = [
+            (!half_placed.is_empty(), "restore_unfinished"),
+            (restore_unavailable, "restore_unavailable"),
             (sweep_halted.is_some(), "backup_cleanup_halted"),
             (journal_large, "backup_journal_large"),
             (
@@ -1797,6 +1801,20 @@ impl EngramState {
         let mut summary_reasons = raw_session_problems;
         summary_reasons.extend(session_problems);
         summary_reasons.extend(health_text.summary_reasons);
+        for module in &half_placed {
+            let name = module_names::module_name(module);
+            let name = if name == module { "a module" } else { name };
+            let sentence = format!(
+                "A restore of {name} isn't finished, so its last backup is kept until it is."
+            );
+            detail = format!("{sentence} {detail}");
+            summary_reasons.push(sentence);
+        }
+        if restore_unavailable {
+            let sentence = crate::restore_runtime::confirmed::RESTORE_UNAVAILABLE;
+            detail = format!("{sentence} {detail}");
+            summary_reasons.insert(0, sentence.into());
+        }
         if self.confirmed_restore.active() {
             let sentence = crate::restore_runtime::confirmed::BACKUP_PAUSED;
             detail = format!("{sentence} {detail}");

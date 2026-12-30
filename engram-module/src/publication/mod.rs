@@ -510,7 +510,9 @@ impl EngramState {
                     backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())?;
                 }
             }
-            let environment = capture_environment(self, params);
+            let admission = crate::restore_runtime::confirmed::admit_backup(self)?;
+            admission.check_explicit(params)?;
+            let environment = measure_capture_environment(self, params, &admission);
             // A full backup overtaken by a partial one stays staged until the
             // recapture is published, so the scheduler comes back here on every
             // sample. Repeated failures must stop that as they stop its own
@@ -523,7 +525,7 @@ impl EngramState {
             }
             let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
             let mut cost = None;
-            let mut run = capture::run::RunContext::new(caller);
+            let mut run = capture::run::RunContext::admitted(caller, admission);
             run.recaptured_for_new_base = true;
             result = self.backup_run_in_context(params, &mut cost, &mut run);
             if let (Some((store, account)), Some(activity)) = (scope, &activity) {
