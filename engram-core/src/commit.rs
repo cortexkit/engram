@@ -27,6 +27,8 @@ pub use session_v2::*;
 
 pub const CTX_COMMIT: &str = "engram/v1/commit";
 pub const CTX_ENTRIES: &str = "engram/v1/entries";
+/// Maximum UTF-8 byte length of a string in a manifest body.
+pub const MANIFEST_STRING_BYTES: usize = 4096;
 pub const CTX_ROOT_LEAF: &str = "engram/v1/state-root/leaf";
 pub const CTX_ROOT_NODE: &str = "engram/v1/state-root/node";
 
@@ -499,14 +501,16 @@ pub fn validate_body_limits(entries: &[Entry]) -> Result<(), &'static str> {
         return Err("manifest_entry_count_over_cap");
     }
     for entry in entries {
-        if entry.entry_id.len() > 4096 {
+        if entry.entry_id.len() > MANIFEST_STRING_BYTES {
             return Err("manifest_string_over_cap");
         }
         if entry.items.len() > 1 << 20 {
             return Err("manifest_item_count_over_cap");
         }
         for item in &entry.items {
-            if item.path.len() > 4096 || item.symlink_target.len() > 4096 {
+            if item.path.len() > MANIFEST_STRING_BYTES
+                || item.symlink_target.len() > MANIFEST_STRING_BYTES
+            {
                 return Err("manifest_string_over_cap");
             }
             if item.data.len() > 1 << 16 {
@@ -754,7 +758,7 @@ mod decode {
         }
         pub fn bytes(&mut self) -> Option<&'a [u8]> {
             let len = self.u32()? as usize;
-            if len > 4096 {
+            if len > MANIFEST_STRING_BYTES {
                 return None; // bound: UTF-8 fields ≤ 4 KiB
             }
             let v = self.b.get(self.at..self.at + len)?;

@@ -6,8 +6,10 @@ use engram_store::{
     EarlierCopy, GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip,
 };
 
+mod entries;
 mod exact;
 mod filled;
+pub(crate) use entries::fit_entry_count;
 pub(crate) use exact::{fit_index, PackedCaptureIndex};
 pub(crate) use filled::{leave_out_largest, refresh_skips};
 

@@ -1945,8 +1945,15 @@ impl EngramState {
             &staging_dir,
             |journal| Ok(final_projection(journal).values().sum()),
         )?;
-        let projection = final_projection(&journal);
         let mut omitted_in_place = std::collections::BTreeSet::new();
+        repo_budget::fit_entry_count(
+            &mut journal,
+            repo_budget,
+            capture_set.iter().flat_map(|(_, plan, _)| &plan.include),
+            &staging_dir,
+            &mut omitted_in_place,
+        )?;
+        let projection = final_projection(&journal);
         let repo_payload = projection
             .iter()
             .filter(|(id, _)| repo_budget.may_omit(id))
