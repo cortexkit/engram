@@ -127,6 +127,71 @@ fn one_unreadable_file_costs_a_project_nothing_but_its_newest_version() {
 }
 
 #[test]
+fn one_project_backup_reports_only_files_it_read_in_a_partly_unreadable_folder() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, data_home, state, _)) = fleet_worker_fixture([0xdf; 16]) else {
+        return;
+    };
+    let root = repos::tests::unlinked_dir(&data_home).join("shop");
+    repos::tests::init_repo(&root, "docs/\n");
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    register_test_roots(&state, vec![root.clone()]);
+    let data = root.join("docs/data");
+    std::fs::write(&data, b"readable once").unwrap();
+    std::fs::write(root.join("docs/note"), b"first").unwrap();
+    let state = Arc::new(state);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let project_run = |key| {
+        runtime
+            .block_on(capture::project::handle(
+                &state,
+                json!({"projectId": "shop", "requestKey": key}),
+            ))
+            .unwrap()
+    };
+    project_run("first");
+    std::fs::write(root.join("docs/note"), b"second").unwrap();
+    std::fs::write(&data, b"newer").unwrap();
+    #[cfg(unix)]
+    let guard = UnreadablePathGuard::new(&data);
+    #[cfg(windows)]
+    let guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&data)
+            .unwrap()
+    };
+
+    let result = project_run("second");
+    let folder = &result["folders"][0];
+    assert_eq!(folder["files"], 1, "{result}");
+    assert_eq!(folder["bytes"], 6, "{result}");
+    assert!(folder["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("earlier copies that exist are kept"));
+    assert_eq!(
+        contents(
+            &run_journal(&state, &result),
+            &repos::entry_id(&root, "docs")
+        ),
+        [
+            ("data".into(), digest(b"readable once")),
+            ("note".into(), digest(b"second")),
+        ]
+    );
+    drop(guard);
+    drop(state);
+    drop(worker);
+    std::fs::remove_dir_all(data_home).unwrap();
+}
+
+#[test]
 fn the_publication_entry_limit_trims_the_longer_project_list_not_the_small_project() {
     let _kdf = kdf();
     let f = Fixture::new();

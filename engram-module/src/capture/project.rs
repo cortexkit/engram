@@ -7,7 +7,7 @@ use crate::backup_app::{
 use crate::https::LocalFault;
 use crate::publication::waiting::WAITING_BACKUP_CODE;
 use crate::{hex_bytes, hex_decode, repos, EngramState};
-use engram_core::staging::{FiletreeStatus, StagedItem};
+use engram_core::staging::{FiletreeStatus, Journal};
 use engram_store::{CaptureCaller, GenerationCaptureSkip};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -177,10 +177,29 @@ struct Skipped {
     reason: String,
 }
 
+type FileCounts = BTreeMap<String, (usize, u64)>;
+
+/// Count the files just read, before earlier copies of unreadable files join
+/// their folders. Whole entries dropped later are excluded by `folder_report`.
+pub(super) fn file_counts(journal: &Journal) -> FileCounts {
+    journal
+        .filetree
+        .keys()
+        .filter(|id| id.starts_with("repo/"))
+        .map(|id| {
+            let items = &journal.entries[id];
+            (
+                id.clone(),
+                (items.len(), items.iter().map(|item| item.raw_len).sum()),
+            )
+        })
+        .collect()
+}
+
 pub(super) fn folder_report(
     roots: &[PathBuf],
     unlisted: &[PathBuf],
-    entries: &BTreeMap<String, Vec<StagedItem>>,
+    counts: &FileCounts,
     filetrees: &BTreeMap<String, FiletreeStatus>,
     skips: &[GenerationCaptureSkip],
 ) -> Vec<Folder> {
@@ -204,13 +223,11 @@ pub(super) fn folder_report(
             hex_decode(path.split_once('/')?.1).and_then(|bytes| String::from_utf8(bytes).ok());
         Some((*indices.get(root)?, relative))
     };
-    // A carried object is not newly captured even though it remains in the
-    // generation. Only a filetree that survived budgeting has a run status.
+    // Only a filetree that survived budgeting has a run status.
     for id in filetrees.keys() {
-        if let Some((i, _)) = index(id) {
-            let items = &entries[id];
-            folders[i].files += items.len();
-            folders[i].bytes += items.iter().map(|item| item.raw_len).sum::<u64>();
+        if let (Some((i, _)), Some(&(files, bytes))) = (index(id), counts.get(id)) {
+            folders[i].files += files;
+            folders[i].bytes += bytes;
         }
     }
     for skip in skips {

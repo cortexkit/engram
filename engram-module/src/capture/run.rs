@@ -1789,6 +1789,7 @@ impl EngramState {
                 exclusion_carry.insert(entry_id.clone(), carried);
             }
         }
+        let project_file_counts = project.map(|_| super::project::file_counts(&journal));
         super::set_aside::keep_unreadable_files(&mut journal, &settings_exclusions, |entries| {
             self.carry_base_journal(store, &ks, &published_base, entries)
         });
@@ -2653,11 +2654,11 @@ impl EngramState {
         let page_db_status = std::mem::take(&mut journal.page_db);
         let page_db_exclusions = std::mem::take(&mut journal.page_db_exclusions);
         let filetree_status = std::mem::take(&mut journal.filetree);
-        let project_folders = project.map(|_| {
+        let project_folders = project_file_counts.map(|counts| {
             super::project::folder_report(
                 &repo_discovery.roots,
                 &repo_discovery.unlisted_roots,
-                &journal.entries,
+                &counts,
                 &filetree_status,
                 &capture_skips,
             )
