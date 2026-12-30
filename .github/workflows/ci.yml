@@ -213,6 +213,10 @@ jobs:
       - name: Cached Worker build tools
         if: matrix.runtime == 'true'
         uses: ./engram/.github/actions/setup-worker-tools
+      - name: All locked crates
+        # The local Worker's build reads the metadata of every platform's crates.
+        # A test whose process can't reach the internet may be the first to build it.
+        run: cargo fetch --locked
       - name: Tests
         env:
           SUITE: ${{ matrix.suite }}
