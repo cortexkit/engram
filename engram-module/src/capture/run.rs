@@ -1580,12 +1580,17 @@ impl EngramState {
                             refusal.used = closure_limit
                                 .saturating_add(refusal.used.saturating_sub(refusal.limit));
                             refusal.limit = closure_limit;
-                            repo_budget.refusal(
+                            let needed = refusal.used.saturating_sub(refusal.limit);
+                            let failure = repo_budget.refusal(
                                 repo_budget::RefusalGate::EntryCapture,
                                 &projection,
                                 &captured,
                                 refusal,
-                            )
+                            );
+                            if pass == engram_core::staging::CapturePass::PageDbOnly {
+                                repo_budget.omit_repo_pieces(journal, needed);
+                            }
+                            failure
                         }
                         e => (
                             "capture_failed".to_string(),

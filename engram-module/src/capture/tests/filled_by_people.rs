@@ -118,6 +118,28 @@ fn reason<'r>(run: &'r serde_json::Value, cause: &str) -> &'r str {
 }
 
 #[test]
+fn empty_files_in_a_filled_folder_make_room_in_the_index_before_projects_do() {
+    let _kdf = kdf();
+    let computer = Computer::new();
+    let suffix = "x".repeat(210);
+    for i in 0..7_000 {
+        computer.write(&format!("{i:04}-{suffix}"), b"");
+    }
+    let full = computer.back_up(None);
+    let (all, payload) = computer.objects(&full);
+    assert_eq!(payload, 0);
+    assert_eq!(computer.paths(&full).len(), 7_000);
+
+    let capped = computer.back_up(Some(all - 1));
+    computer.assert_others(&capped);
+    assert!(capped["skipped"].as_array().unwrap().iter().any(|skip| {
+        skip["cause"] == "files_over_backup_limit" || skip["cause"] == "folder_over_backup_limit"
+    }));
+    drop(computer.state);
+    std::fs::remove_dir_all(computer.data_home).unwrap();
+}
+
+#[test]
 fn a_video_that_does_not_fit_costs_nothing_else_its_backup() {
     let _kdf_slot = kdf();
     let computer = Computer::new();

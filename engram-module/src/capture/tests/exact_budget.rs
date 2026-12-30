@@ -96,3 +96,32 @@ fn exact_repo_piece_budget_keeps_shared_group_when_other_piece_can_go() {
 fn exact_repo_piece_budget_omits_group_when_no_entry_alone_saves_a_piece() {
     exact_piece_budget_fixture(false);
 }
+
+#[test]
+fn a_repo_piece_with_no_payload_does_not_cost_a_page_database_its_backup() {
+    let _kdf = kdf();
+    let (path, state) = fleet_backup_test_fixture();
+    drop(write_fleet_sparse_page_db_module(&path, "spending", 20, 20));
+    let root = repos::tests::unlinked_dir(&path).join("project");
+    repos::tests::init_repo(&root, "docs/\n");
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(root.join("docs/empty"), []).unwrap();
+    register_test_roots(&state, vec![root.clone()]);
+    // The database alone needs a manifest root and index piece, an object
+    // locating its pages, and an object holding their bytes.
+    let run = state
+        .backup_run_management(&json!({"captureOnly": true, "testGenerationClosureLimit": 4}))
+        .expect("an index-only project must not block the database backup");
+    let journal = run_journal(&state, &run);
+    let project = repos::entry_id(&root, "docs");
+    assert!(journal.entries.contains_key("spending/store"));
+    assert!(!journal.entries.contains_key(&project));
+    assert!(run["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|skip| { skip["entry"] == project && skip["cause"] == "repo_over_backup_limit" }));
+
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
