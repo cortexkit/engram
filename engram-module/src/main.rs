@@ -512,6 +512,7 @@ where
         backup_join_incoming: Default::default(),
         membership: Default::default(),
         key_change: Default::default(),
+        account_removal: Default::default(),
         key_refresh: Default::default(),
         replacement: Default::default(),
         capture_failure_gate: Default::default(),
@@ -645,6 +646,7 @@ where
                             background_tasks.push(background_task("recovery key check", Arc::clone(&state), enrollment::recovery_renewal::run));
                             if state.store.is_some() {
                                 background_tasks.push(background_task("backup join", Arc::clone(&state), backup_join::run));
+                                background_tasks.push(background_task("account removal check", Arc::clone(&state), enrollment::account_removal::run));
                             }
                             background_tasks.push(background_task("backup key refresh", Arc::clone(&state), backup_enable::refresh_keys));
                         }

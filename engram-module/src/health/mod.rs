@@ -1567,6 +1567,12 @@ impl EngramState {
             .key_change_owed
             .filter(|change| !removed && change.is_news(now_ms));
         let key_change_owed = owed_change.map(|change| change.report());
+        use crate::enrollment::account_removal::{AMBIGUOUS, AMBIGUOUS_SENTENCE};
+        let account_removal_ambiguous = !removed
+            && snap
+                .account_id
+                .zip(snap.device)
+                .is_some_and(|(account, device)| self.account_removal.ambiguous(account, device));
         let mut session_non_recovery_problem = false;
         let mut raw_session_problems = Vec::new();
         if snap.local_sessions_only {
@@ -1781,6 +1787,7 @@ impl EngramState {
             && !removed
             && !snap.account_gone
             && key_change_owed.is_none()
+            && !account_removal_ambiguous
             && key_failure.is_none()
             && snap.session_history_errors.is_empty()
             && !disk_space_held
@@ -1867,6 +1874,10 @@ impl EngramState {
         if let Some((sentence, _)) = &key_change_owed {
             detail = format!("{sentence} {detail}");
             summary_reasons.insert(0, sentence.clone());
+        }
+        if account_removal_ambiguous {
+            detail = format!("{AMBIGUOUS_SENTENCE} {detail}");
+            summary_reasons.insert(0, AMBIGUOUS_SENTENCE.into());
         }
         let missing_keys = self.key_refresh.sentence();
         if snap.keys_out_of_date {
@@ -2097,6 +2108,11 @@ impl EngramState {
                 });
             }
             problems.classified(store_unreadable.then_some(("store_failed", detail)));
+            if account_removal_ambiguous {
+                problems.consider((AMBIGUOUS, AMBIGUOUS_SENTENCE), || {
+                    [specific_cause(AMBIGUOUS, Observations::default())]
+                });
+            }
             if let (Some(change), Some((sentence, name))) = (owed_change, &key_change_owed) {
                 problems.consider(
                     (crate::enrollment::key_change::CODE, sentence.as_str()),

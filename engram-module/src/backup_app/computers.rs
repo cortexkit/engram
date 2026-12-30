@@ -144,6 +144,15 @@ impl EngramState {
             .as_ref()
             .map(|reply| device_name::roster_metadata(&ks, reply))
             .unwrap_or_default();
+        if let Some(kf) = self.keystore.as_ref() {
+            if crate::enrollment::account_removal::remember_registrations(kf, &ks, &metadata)
+                .is_err()
+            {
+                tracing::warn!(
+                    "could not keep the account registrations of other backup computers"
+                );
+            }
+        }
         let roster: BTreeSet<_> = ks
             .roster_devices
             .iter()
@@ -153,8 +162,16 @@ impl EngramState {
             .iter()
             .filter_map(|device| Some((*device, metadata.remove(device)?)))
             .collect();
-        let removed = if include_removed {
-            removed(&roster, names_reply.as_ref(), metadata)
+        let account_removals = ks.persisted().own_account_removals();
+        let removed_rows = if include_removed {
+            let mut rows: BTreeMap<_, _> = removed(&roster, names_reply.as_ref(), metadata)
+                .into_iter()
+                .map(|(id, name)| (id, Some(name)))
+                .collect();
+            for id in account_removals.keys().filter(|id| !roster.contains(*id)) {
+                rows.entry(*id).or_insert_with(|| device_name::known(id));
+            }
+            rows
         } else {
             BTreeMap::new()
         };
@@ -174,7 +191,7 @@ impl EngramState {
                 .ok()
             })
             .map(|page| {
-                let named = roster.iter().chain(removed.keys()).copied().collect();
+                let named = roster.iter().chain(removed_rows.keys()).copied().collect();
                 cloud_summaries(&named, page)
             })
             .unwrap_or_default();
@@ -196,6 +213,14 @@ impl EngramState {
             let machine = record.as_ref().and_then(|record| record.machine.as_deref());
             let mut item =
                 json!({"computer": hex16(&computer), "thisComputer": this, "machine": machine});
+            if !this {
+                item["leavesWithAccount"] = json!(record
+                    .as_ref()
+                    .and_then(|record| record.registration.as_ref())
+                    .is_some_and(|registration| self
+                        .account_removal
+                        .leaves_with_account(&ks, registration)));
+            }
             if let Some(at) = added_at.get(&computer) {
                 item["addedAt"] = json!(at);
             }
@@ -223,11 +248,17 @@ impl EngramState {
         // A person who looks for a backup of a removed computer, or deletes it,
         // has to see whose it is. Such a computer makes no more backups, so it
         // has no `state`, and it needs no `machine`: nothing goes on with it.
-        for (computer, name) in removed {
+        for (computer, name) in removed_rows {
             let mut item = json!({
                 "computer": hex16(&computer), "thisComputer": false, "machine": null,
-                "removed": true, "name": name,
+                "removed": true,
             });
+            if let Some(name) = name {
+                item["name"] = json!(name);
+            }
+            if account_removals.contains_key(&computer) {
+                item["removedBecause"] = json!("account");
+            }
             if let Some(summary) = cloud.get(&computer) {
                 summary.add_to(&mut item);
             }
@@ -249,6 +280,9 @@ impl EngramState {
                 });
                 if let Some(name) = device_name::known(&change.device) {
                     row["name"] = json!(name);
+                }
+                if account_removals.contains_key(&change.device) {
+                    row["removedBecause"] = json!("account");
                 }
                 items.push(row);
             }
@@ -272,6 +306,7 @@ mod tests {
                     ComputerMetadata {
                         name,
                         machine: None,
+                        registration: None,
                     },
                 )
             };

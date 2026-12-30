@@ -17,6 +17,7 @@ use std::{
 use subc_protocol::{session::OperatorConfirmReply, Flags, Frame, FrameType, FLAG_SUBSCRIPTION};
 use tokio::sync::mpsc;
 
+mod account_removal;
 #[cfg(unix)]
 mod project_files;
 mod removal;
@@ -1251,6 +1252,7 @@ fn backup_app_contract_samples_match_production_replies() {
     recovery_move_reply(&worker, &runtime, &mut samples, &params);
     credit_enable_replies(worker_runtime, &runtime, &mut samples, &params);
     removal::replies(&worker, &runtime, &mut samples, &params);
+    account_removal::replies(&worker, &runtime, &mut samples, &params);
     drop(route);
     fs::remove_dir_all(&path).unwrap();
     samples.check(&v4);
