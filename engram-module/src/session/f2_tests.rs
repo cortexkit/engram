@@ -687,11 +687,11 @@ mod session_v3_f2 {
         session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
         door_admit(&state, id, 0, b"aa").unwrap();
         let writes = std::rc::Rc::new(std::cell::Cell::new(0u64));
-        let (writer, count) = (Arc::clone(&state), std::rc::Rc::clone(&writes));
+        let count = std::rc::Rc::clone(&writes);
         crate::session_runtime::writer::AFTER_PASS_START.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
+            *hook.borrow_mut() = Some(Box::new(move |state| {
                 count.set(count.get() + 1);
-                door_admit(&writer, id, count.get() * 2, b"bb").unwrap();
+                door_admit(state, id, count.get() * 2, b"bb").unwrap();
             }));
         });
         let store = state.store.as_ref().unwrap();

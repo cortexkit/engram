@@ -29,9 +29,12 @@ pub(crate) fn has_records_to_upload(store: &engram_store::EngramStore, session: 
 const STALE_CAS_CONTEXT: &str = "stale_cas_context";
 
 #[cfg(test)]
+type AfterPassStart = Box<dyn FnMut(&EngramState)>;
+
+#[cfg(test)]
 thread_local! {
     /// Runs once a pass has started and saved its journal.
-    pub(crate) static AFTER_PASS_START: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+    pub(crate) static AFTER_PASS_START: std::cell::RefCell<Option<AfterPassStart>> =
         const { std::cell::RefCell::new(None) };
     /// Runs in a scheduled pass after the signed read that establishes a
     /// foreign takeover and before the loss is recorded, so a test can change
@@ -368,7 +371,7 @@ impl EngramState {
         #[cfg(test)]
         AFTER_PASS_START.with(|hook| {
             if let Some(hook) = hook.borrow_mut().as_mut() {
-                hook();
+                hook(self);
             }
         });
         let result =
