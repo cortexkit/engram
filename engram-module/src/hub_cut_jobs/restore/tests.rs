@@ -285,13 +285,27 @@ async fn password_restore_imports_without_enrollment_and_replays_after_release()
     let db = database(&dir.0);
     let (author, sealed_key): (Vec<u8>, Vec<u8>) = db
         .query_row(
-            "SELECT author,sealed_key FROM session_hub_takeover_jobs WHERE cut_id=?1",
+            "SELECT author,sealed_key FROM session_staged_takeover_jobs WHERE cut_id=?1",
             params![RESTORE],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
     assert_eq!(author, [0; 16]);
     assert_eq!(sealed_key, [0; 81]);
+    for (table, expected) in [
+        ("session_staged_archive_restore_links", 1),
+        ("session_archive_restore_links", 0),
+        ("session_in_place_takeovers", 0),
+    ] {
+        assert_eq!(
+            count(
+                &db,
+                &format!("SELECT count(*) FROM {table} WHERE cut_id=?1"),
+                RESTORE
+            ),
+            expected,
+        );
+    }
     // Admission has not materialized the manifest's sessions or spool.
     assert!(store(&state)
         .session_wal_page(SESSION, 1, 10)
@@ -843,6 +857,7 @@ fn a_restore_after_a_signed_deletion_stays_whole_real_worker() {
         };
         let restore = request(RESTORE, ARCHIVE, Some(&ticket));
         call(&state, "cut.takeover", &restore).unwrap();
+        crate::hub_cut_jobs::receiver_test_fixtures::seed_in_place_job(&database(&dir.0), RESTORE);
         runtime.block_on(drive(&state, &dir.0, u64::MAX));
         assert_eq!(
             call(&state, "cut.status", &restore).unwrap()["takeover"]["state"],
@@ -943,10 +958,8 @@ async fn password_restore_without_ticket(staged: bool) {
     let ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
     let params = request(RESTORE, ARCHIVE, Some(&ticket));
     call(&state, "cut.takeover", &params).unwrap();
-    if staged {
-        database(&dir.0)
-            .execute("DELETE FROM session_in_place_takeovers", [])
-            .unwrap();
+    if !staged {
+        crate::hub_cut_jobs::receiver_test_fixtures::seed_in_place_job(&database(&dir.0), RESTORE);
     }
     import_first_stream(&state, &dir.0, &params).await;
     assert!(call(&state, "cut.read", &params).is_ok());
@@ -1184,6 +1197,7 @@ async fn disk_check_needs_room_for_the_whole_archive_and_restore_writes_no_spool
         .bound_key(ticket_hash(&ticket), RESTORE)
         .is_err());
     admit(&state, store, RESTORE, &params, |_| Ok(enough)).unwrap();
+    crate::hub_cut_jobs::receiver_test_fixtures::seed_in_place_job(&database(&dir.0), RESTORE);
     assert!(!dir.0.join("hub-import").exists());
 
     drive(&state, &dir.0, 0).await;
@@ -1316,7 +1330,7 @@ async fn stream_damage_is_detected_during_import_and_manifest_hash_is_pinned() {
     call(&state, "cut.takeover", &params).unwrap();
     database(&dir.0)
         .execute(
-            "UPDATE session_hub_takeover_jobs SET manifest_sha256=zeroblob(32) WHERE cut_id=?1",
+            "UPDATE session_staged_takeover_jobs SET manifest_sha256=zeroblob(32) WHERE cut_id=?1",
             params![OTHER],
         )
         .unwrap();
@@ -1333,6 +1347,16 @@ async fn stream_damage_is_detected_during_import_and_manifest_hash_is_pinned() {
 /// gives the restore up. The chat goes on as if nothing had happened.
 #[tokio::test]
 async fn an_aborted_restore_leaves_a_chat_in_use_writable() {
+    aborted_restore(true).await;
+}
+
+#[tokio::test]
+async fn staged_aborted_restore_leaves_a_chat_in_use_writable_and_does_not_latch_an_empty_receiver()
+{
+    aborted_restore(false).await;
+}
+
+async fn aborted_restore(in_place: bool) {
     // Unchanged since the archive, gone on in the second stream, or not here.
     for (here, went_on) in [(true, false), (true, true), (false, false)] {
         let case = format!("here={here} went_on={went_on}");
@@ -1364,6 +1388,12 @@ async fn an_aborted_restore_leaves_a_chat_in_use_writable() {
             let ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
             let params = request(cut_id, ARCHIVE, Some(&ticket));
             call(&state, "cut.takeover", &params).unwrap();
+            if in_place {
+                crate::hub_cut_jobs::receiver_test_fixtures::seed_in_place_job(
+                    &database(&dir.0),
+                    cut_id,
+                );
+            }
             params
         };
         for cut_id in [RESTORE, OTHER] {
@@ -1388,10 +1418,17 @@ async fn an_aborted_restore_leaves_a_chat_in_use_writable() {
             let read = door(A, "session.read", json!({"fromOffset":0,"limit":100})).unwrap();
             let whole = [PAYLOAD, b" goes on"].concat();
             assert_eq!(read["bytes"], crate::hex_bytes(&whole), "{case}");
-        } else {
+        } else if in_place {
             assert_eq!(
                 written.unwrap_err()["error"],
                 "container_handed_off",
+                "{case}"
+            );
+        } else {
+            assert_eq!(written.unwrap_err()["error"], "offset_mismatch", "{case}");
+            assert_eq!(
+                write(A, 0, b"a fresh chat").unwrap()["durableOffset"],
+                12,
                 "{case}"
             );
         }

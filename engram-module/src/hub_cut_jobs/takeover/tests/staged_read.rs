@@ -36,8 +36,6 @@ async fn staged_bound_replies_use_current_progress_even_with_a_preloaded_job() {
     publish(&hub, ID, ObjectIndex::Stream(0), b"cd").await;
     publish(&hub, ID, ObjectIndex::Stream(1), b"").await;
     command(&state, "cut.takeover", &params).unwrap();
-    db.execute("DELETE FROM session_in_place_takeovers", [])
-        .unwrap();
     tick(&state, store, &hub, &dir.0, |_| Ok(0)).await.unwrap();
     let pending = store.hub_takeover(ID).unwrap().unwrap();
     assert_eq!(manifest(store, &pending).unwrap()["items"][0]["floor"], 2);

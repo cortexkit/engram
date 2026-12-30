@@ -1019,11 +1019,12 @@ mod source_tests {
             root: &dir.0,
             free_space: &free_space,
             guard: &guard,
-            staged: false,
+            staged: true,
         };
         import_stream(store, &source, ids, items, 0, &key, &context)
             .await
             .unwrap();
+        store.finish_hub_takeover_parts(ids.job_id).unwrap();
         let job = store.hub_takeover(ids.job_id).unwrap().unwrap();
         assert_eq!(job.phase, HubTakeoverPhase::Taken);
         assert_eq!(job.imported, [true]);

@@ -2,15 +2,14 @@ use super::*;
 
 mod deletion;
 
-fn staged_accept(state: &EngramState, path: &Path, cut: [u8; 16], id: [u8; 16], records: &[&[u8]]) {
-    take_hub_stream(state, cut, id, records, ([1; 16], [4; 16]), || {
-        let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
-        db.execute(
-            "DELETE FROM session_in_place_takeovers WHERE cut_id=?1",
-            [cut],
-        )
-        .unwrap();
-    });
+fn staged_accept(
+    state: &EngramState,
+    _path: &Path,
+    cut: [u8; 16],
+    id: [u8; 16],
+    records: &[&[u8]],
+) {
+    take_hub_stream(state, cut, id, records, ([1; 16], [4; 16]), || {});
     cut_command(state, "cut.accept", cut).unwrap();
     cut_command(state, "cut.release", cut).unwrap();
 }

@@ -58,24 +58,38 @@ fn staged_reads_follow_current_progress_and_refuse_closed_or_missing_rows() {
 
 #[test]
 fn staged_taken_view_survives_cloud_lifecycle_clears_and_restart() {
-    for clear in 0..3 {
+    for (clear, covers_pruned) in [
+        (0, false),
+        (1, false),
+        (2, false),
+        (0, true),
+        (1, true),
+        (2, true),
+    ] {
         let dir = TestStore::new("staged-taken-clear");
         let store = EngramStore::open(&dir.descriptor()).unwrap();
         seed(&store, 1, STREAM, 0, None, Some(b"ab"));
         seed(&store, 2, STREAM, 2, Some(b"cd"), Some(b"abcd"));
         queue(&store, CUT);
-        let manifest = [shortened(STREAM, b"abcd", b"ef", &[(3, 6)])];
+        let (prefix, incoming, records): (&[u8], &[u8], &[(u64, u64)]) = if covers_pruned {
+            (b"", b"abcdef", &[(1, 2), (2, 4), (3, 6)])
+        } else {
+            (b"abcd", b"ef", &[(3, 6)])
+        };
+        let manifest = [shortened(STREAM, prefix, incoming, records)];
         install(&store, CUT, &manifest);
-        import(&store, &manifest[0], b"ef");
+        import(&store, &manifest[0], incoming);
         store.finish_hub_takeover_parts(CUT).unwrap();
         assert_eq!(
             store.hub_takeover(CUT).unwrap().unwrap().phase,
             HubTakeoverPhase::Taken
         );
-        assert_conflict(
-            store.read_hub_receiver_page(CUT, SESSION, STREAM, 0, 6),
-            "unavailable",
-        );
+        if !covers_pruned {
+            assert_conflict(
+                store.read_hub_receiver_page(CUT, SESSION, STREAM, 0, 6),
+                "unavailable",
+            );
+        }
         match clear {
             0 => store.clear_for_unenroll().unwrap(),
             1 => store.wipe_backup_plane().unwrap(),
@@ -90,22 +104,34 @@ fn staged_taken_view_survives_cloud_lifecycle_clears_and_restart() {
         }
         drop(store);
         let store = EngramStore::open(&dir.descriptor()).unwrap();
+        let floor = if covers_pruned { 0 } else { 2 };
+        let expected = &b"abcdef"[floor as usize..];
         let view = store.hub_receiver_manifest(CUT).unwrap();
-        assert_eq!(view.items[0].1, 2);
+        assert_eq!(view.items[0].1, floor);
         let empty = store
             .read_hub_receiver_page(CUT, SESSION, STREAM, 0, 0)
             .unwrap()
             .range;
-        assert_eq!((empty.floor, empty.tail.as_slice()), (2, &b"ab"[..]));
-        assert_eq!(joined_page(&store, 2..6).unwrap().bytes, b"cdef");
+        assert_eq!(
+            (empty.floor, empty.tail.as_slice()),
+            (floor, &b"ab"[..floor as usize])
+        );
+        assert_eq!(joined_page(&store, floor..6).unwrap().bytes, expected);
         assert!(store.accept_hub_takeover(CUT).unwrap().is_empty());
-        assert_eq!(joined_page(&store, 2..6).unwrap().bytes, b"cdef");
-        assert_eq!(store.hub_receiver_manifest(CUT).unwrap().items[0].1, 2);
+        assert_eq!(joined_page(&store, floor..6).unwrap().bytes, expected);
+        assert_eq!(store.hub_receiver_manifest(CUT).unwrap().items[0].1, floor);
+        assert_eq!(
+            store
+                .session_stream_read_floor(SESSION, STREAM)
+                .unwrap()
+                .map_or(0, |(floor, _)| floor),
+            floor
+        );
         assert_eq!(
             store
                 .read_staging(|conn| lost::lost_through(conn, SESSION, STREAM))
                 .unwrap(),
-            Some(2)
+            (!covers_pruned).then_some(2)
         );
     }
 }

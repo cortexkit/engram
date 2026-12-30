@@ -115,7 +115,9 @@ fn install(store: &EngramStore, id: [u8; 16], streams: &[&Sealed]) {
         manifest_sha256: [2; 32],
         sealed_key: vec![3; 80],
     };
-    store.start_hub_takeover(id, &request, [6; 16]).unwrap();
+    store
+        .start_in_place_hub_takeover(id, &request, [6; 16])
+        .unwrap();
     let items: Vec<_> = streams.iter().map(|stream| stream.item()).collect();
     assert_eq!(
         store.install_hub_manifest(id, &items, None).unwrap(),

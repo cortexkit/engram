@@ -61,6 +61,7 @@ pub(super) fn import_cut(state: &EngramState, id: [u8; 16], cut: [u8; 16], retur
             .import_hub_takeover_stream(cut, item, &name, 1024, || Ok(std::io::Cursor::new(bytes)))
             .unwrap());
     }
+    store.finish_hub_takeover_parts(cut).unwrap();
 }
 
 pub(super) fn accepted_and_released(state: &EngramState, cut: [u8; 16]) {

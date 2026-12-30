@@ -189,7 +189,7 @@ fn version_92_history_renames_in_place_and_old_sql_fails_closed() {
 }
 
 #[test]
-fn new_takeover_is_marked_but_unmarked_jobs_install_only_as_staged() {
+fn new_takeover_is_staged_and_unmarked_legacy_jobs_convert_at_install() {
     let dir = crate::tests::store_dir();
     let store = EngramStore::open(&crate::tests::descriptor_at(&dir)).unwrap();
     let request = crate::HubTakeoverRequest {
@@ -199,13 +199,19 @@ fn new_takeover_is_marked_but_unmarked_jobs_install_only_as_staged() {
     };
     let receiver = [6; 16];
     let from_old_program = [4; 16];
+    let marked = [5; 16];
     store.start_hub_takeover(CUT, &request, receiver).unwrap();
+    store
+        .start_in_place_hub_takeover(marked, &request, receiver)
+        .unwrap();
     store
         .with_conn_fenced(|conn| {
             seed_legacy_takeover(conn, from_old_program, &request, receiver)?;
             let marks: Vec<Vec<rusqlite::types::Value>> =
                 table_rows(conn, "session_in_place_takeovers")?;
-            assert_eq!(marks, [vec![rusqlite::types::Value::Blob(CUT.to_vec())]]);
+            assert_eq!(marks, [vec![rusqlite::types::Value::Blob(marked.to_vec())]]);
+            assert_eq!(table_rows(conn, "session_hub_takeover_jobs")?.len(), 2);
+            assert_eq!(table_rows(conn, "session_staged_takeover_jobs")?.len(), 1);
             Ok(())
         })
         .unwrap();
@@ -223,7 +229,7 @@ fn new_takeover_is_marked_but_unmarked_jobs_install_only_as_staged() {
         .inner
         .with_conn(|conn| {
             assert_eq!(table_rows(conn, "session_hub_takeover_jobs")?.len(), 1);
-            assert_eq!(table_rows(conn, "session_staged_takeover_jobs")?.len(), 1);
+            assert_eq!(table_rows(conn, "session_staged_takeover_jobs")?.len(), 2);
             Ok(())
         })
         .unwrap();
@@ -255,12 +261,12 @@ fn new_takeover_is_marked_but_unmarked_jobs_install_only_as_staged() {
         records: &[],
         seq_head: 0,
     };
-    let before = store.hub_takeover(CUT).unwrap();
-    assert!(matches!(store.install_hub_manifest(CUT, &[item], None),
+    let before = store.hub_takeover(marked).unwrap();
+    assert!(matches!(store.install_hub_manifest(marked, &[item], None),
         Err(crate::EngramStoreError::Conflict(conflict)) if conflict.reason == "cut_import_conflict"));
-    assert_eq!(store.hub_takeover(CUT).unwrap(), before);
+    assert_eq!(store.hub_takeover(marked).unwrap(), before);
     assert_eq!(
-        store.install_hub_manifest(CUT, &[], None).unwrap(),
+        store.install_hub_manifest(marked, &[], None).unwrap(),
         HubManifestInstall::Ready
     );
     drop(store);
