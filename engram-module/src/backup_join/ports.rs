@@ -140,6 +140,10 @@ impl ListedComputer {
 }
 
 impl ComputerList {
+    pub(crate) fn self_name(&self) -> Option<String> {
+        clean_name(self.here.name.as_deref())
+    }
+
     pub(crate) fn self_registration(&self) -> Option<Registration> {
         Registration::from_parts(&self.here.fingerprint, self.here.enrollment_id.as_deref()?)
     }

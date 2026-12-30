@@ -282,7 +282,7 @@ impl Plan {
         reply
     }
 
-    pub fn summary(&self, own: [u8; 16]) -> Result<String, Refusal> {
+    pub fn summary(&self, own: [u8; 16], own_name: Option<&str>) -> Result<String, Refusal> {
         if self.removes_last {
             let points = match self.points.len() {
                 1 => "the last restore point".into(),
@@ -302,8 +302,8 @@ impl Plan {
         }
         let device = hex16(&self.device);
         let who = if self.device == own {
-            crate::enrollment::device_name::system_name()
-                .map(|name| crate::operator_confirm::quoted(&name))
+            own_name
+                .map(crate::operator_confirm::quoted)
                 .filter(|name| name.chars().count() <= 38)
                 .map_or_else(|| device.clone(), |name| format!("{name} ({device})"))
         } else {
@@ -439,7 +439,7 @@ mod tests {
                 {"generation":260,"reason":"in_use"}, {"generation":261,"reason":"holds_last_copy"},
             ])
         );
-        let summary = plan.summary([0; 16]).unwrap();
+        let summary = plan.summary([0; 16], None).unwrap();
         assert!(summary.len() <= 200 && summary.contains("Delete 256 restore points"));
         assert!(summary.contains(&"11".repeat(16)) && summary.contains("freeing up to"));
     }
@@ -474,12 +474,12 @@ mod tests {
         let plan = Plan::resolve(&query, 8, rows).unwrap();
         record("Hallway laptop");
         assert_eq!(
-            plan.summary([0; 16]).unwrap(),
+            plan.summary([0; 16], None).unwrap(),
             "Delete 256 restore points of \"Hallway laptop\" from 1970-01-01 to 1970-01-01, \
              freeing up to 768.0 GB?"
         );
         record(&format!("Hallway {}", "x".repeat(56)));
-        let question = plan.summary([0; 16]).unwrap();
+        let question = plan.summary([0; 16], None).unwrap();
         assert!(question.contains("of \"Hallway"), "{question}");
     }
 
@@ -586,21 +586,21 @@ mod tests {
             plan.removes_last = plan.covers(all);
             plan
         };
-        let one_of_two = picked(&[2], &all).summary([0; 16]).unwrap();
+        let one_of_two = picked(&[2], &all).summary([0; 16], None).unwrap();
         assert!(
             one_of_two.starts_with("Delete 1 restore points of"),
             "{one_of_two}"
         );
         assert!(!one_of_two.contains("Nothing"), "{one_of_two}");
         assert_eq!(
-            picked(&[1, 2], &all).summary([0; 16]).unwrap(),
+            picked(&[1, 2], &all).summary([0; 16], None).unwrap(),
             "Delete all 2 restore points of computer 11111111? \
              Nothing of that computer stays in the cloud."
         );
 
         all.get_mut(&1).unwrap().state = GenerationState::Removing;
         assert_eq!(
-            picked(&[2], &all).summary([0; 16]).unwrap(),
+            picked(&[2], &all).summary([0; 16], None).unwrap(),
             "Delete the last restore point of computer 11111111? \
              Nothing of that computer stays in the cloud."
         );

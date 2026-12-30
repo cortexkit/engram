@@ -261,7 +261,7 @@ fn legacy_state_moved_account_can_publish_name_with_a_stale_flag() {
     let target = f.state.cloud_target(&f.params).unwrap();
     target.ensure_worker_token(&ks).unwrap();
     let kf = f.state.keystore.as_ref().unwrap();
-    super::device_names::with_name("Moved computer", || device_name::publish(&target, kf, &ks));
+    device_name::publish_name(&target, kf, &ks, "Moved computer", None);
     let roster = target.get_roster(&ks.account_id).unwrap();
     assert_eq!(
         device_name::roster_names(&ks, &roster)
