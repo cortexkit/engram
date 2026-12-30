@@ -2,7 +2,7 @@ use super::*;
 
 const SIBLING: &str = "reserved:sibling";
 
-fn tail() -> crate::CompletedTailUploadRow {
+pub(super) fn tail() -> crate::CompletedTailUploadRow {
     crate::CompletedTailUploadRow {
         claim: crate::PendingTailClaimRow {
             session_ref: SESSION,
@@ -142,33 +142,8 @@ fn sealed_sources_keep_only_the_first_saved_fold_floor_across_holds() {
             end_offset: 2,
             digest: running.finish(),
         };
-        let items = std::slice::from_ref(&item);
         let id = [10; 16];
-        let outcome = if archive {
-            store
-                .seal_archive_session_cut(
-                    id,
-                    items,
-                    [1; 16],
-                    &crate::archives::ArchiveSealRequest {
-                        protection: crate::archives::ArchiveSealProtection::Password {
-                            ticket_fingerprint: [4; 32],
-                        },
-                        label_json: "{}",
-                        created_at: 20,
-                    },
-                )
-                .unwrap()
-                .outcome
-        } else {
-            store
-                .seal_hub_session_cut(id, items, [1; 16], [2; 16])
-                .unwrap()
-                .outcome
-        };
-        let CutOutcome::Row(row) = outcome else {
-            panic!("initial seal refused: {outcome:?}")
-        };
+        let row = seal_source(&store, id, &item, archive);
         if legacy_binding {
             store
                 .with_conn_fenced(|conn| {
@@ -212,6 +187,41 @@ fn sealed_sources_keep_only_the_first_saved_fold_floor_across_holds() {
             Ok(())
         }).unwrap();
     }
+}
+
+pub(super) fn seal_source(
+    store: &EngramStore,
+    id: [u8; 16],
+    item: &CutItem,
+    archive: bool,
+) -> CutRow {
+    let items = std::slice::from_ref(item);
+    let outcome = if archive {
+        store
+            .seal_archive_session_cut(
+                id,
+                items,
+                [1; 16],
+                &crate::archives::ArchiveSealRequest {
+                    protection: crate::archives::ArchiveSealProtection::Password {
+                        ticket_fingerprint: [4; 32],
+                    },
+                    label_json: "{}",
+                    created_at: 20,
+                },
+            )
+            .unwrap()
+            .outcome
+    } else {
+        store
+            .seal_hub_session_cut(id, items, [1; 16], [2; 16])
+            .unwrap()
+            .outcome
+    };
+    let CutOutcome::Row(row) = outcome else {
+        panic!("initial seal refused: {outcome:?}")
+    };
+    row
 }
 
 fn sealed_frame(
