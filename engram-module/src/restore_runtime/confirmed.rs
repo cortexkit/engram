@@ -51,7 +51,7 @@ pub(crate) struct Runtime {
     jobs: Mutex<BTreeMap<(String, String), Arc<preparation::Job>>>,
     activity_outage_log: Mutex<Option<std::time::Instant>>,
     restore_unavailable_since: Mutex<Option<std::time::Instant>>,
-    half_placed_at_admission: Mutex<Option<BTreeSet<String>>>,
+    half_placed: Mutex<BTreeSet<String>>,
 }
 
 struct Registered {
@@ -94,8 +94,9 @@ impl Runtime {
             .is_some_and(|since| since.elapsed() >= Duration::from_secs(60 * 60))
     }
 
-    pub(crate) fn half_placed_at_admission(&self) -> Option<BTreeSet<String>> {
-        self.half_placed_at_admission
+    /// The modules named by the service's last answer.
+    pub(crate) fn half_placed(&self) -> BTreeSet<String> {
+        self.half_placed
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
@@ -392,8 +393,14 @@ fn read_half_placed(value: &Value) -> Result<BTreeSet<String>, ServiceError> {
 async fn query_activity(state: &EngramState) -> Result<(bool, BackupAdmission), ServiceError> {
     let result = read_activity(state).await;
     let runtime = &state.confirmed_restore;
-    if let Ok((active, _)) = &result {
+    if let Ok((active, admission)) = &result {
         runtime.active.store(*active, Ordering::Release);
+        // Every answer counts, not only the one before a backup, or health would
+        // call a restore unfinished until the next day's backup.
+        *runtime
+            .half_placed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = admission.half_placed.clone();
     }
     let mut since = runtime
         .restore_unavailable_since
@@ -455,14 +462,7 @@ pub(crate) fn admit_backup(state: &EngramState) -> Answer<BackupAdmission> {
         state.refresh_health_cache();
     }
     match answer {
-        Ok((false, admission)) => {
-            *state
-                .confirmed_restore
-                .half_placed_at_admission
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(admission.half_placed.clone());
-            Ok(admission)
-        }
+        Ok((false, admission)) => Ok(admission),
         Ok((true, _)) => Err(refusal("restore_in_progress", BACKUP_PAUSED)),
         Err(error) => Err(service_refusal(error)),
     }

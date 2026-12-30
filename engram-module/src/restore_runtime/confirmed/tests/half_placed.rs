@@ -588,3 +588,21 @@ fn half_placed_keeps_the_failure_ceiling_but_release_rearms_it_and_manual_runs_b
             .contains_key("cingulate/tree"));
     });
 }
+
+#[test]
+fn the_poll_alone_starts_and_ends_the_health_sentence() {
+    let _slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let _cleanup = crate::ProvisionalDirectory::new(home);
+    let core = idle_service();
+    runtime().block_on(async {
+        let state = connect_with_restore_calls(state, Arc::clone(&core), false);
+        report(&core, json!([MODULE_NAME]));
+        query_activity(&state).await.unwrap();
+        assert!(state.health_report().1.contains(HEALTH));
+
+        report(&core, json!([]));
+        query_activity(&state).await.unwrap();
+        assert!(!state.health_report().1.contains(HEALTH));
+    });
+}
