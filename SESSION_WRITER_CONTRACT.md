@@ -1232,6 +1232,7 @@ A hub takeover of an unknown cut without `sealedKey` likewise names
 | `cut_handoff_started` | `cut.handoff`, `cut.abort` | The source handoff already started, so the source cannot abandon it. | Stop |
 | `cut_handoff_required` | `cut.release` | The hub source is sealed and has neither started handoff nor aborted. Call `cut.handoff` for an activated move or `cut.abort` for an abandoned move before releasing. | Stop |
 | `cut_takeover_incomplete` | `cut.accept`, `cut.release` | The receiver has not reached the phase this call requires, including after `receiver_disk_full`. Wait for `taken` before accepting, and accept before releasing. | Retry |
+| `cut_import_conflict` | `cut.accept` | The receiver changed after the cut was staged. Stop and call `cut.abort`. | Stop |
 | `cut_takeover_closed` | `cut.abort`, `cut.accept`, `cut.release` | The receiver phase cannot satisfy this call: accept is closed after abort or a terminal failure, release is closed after a terminal failure, and abort is closed after accept or release. | Stop |
 | `archive_not_found` | `cut.takeover` | The archive has no published record or file, or its local writing cut has not released. | Stop |
 | `archive_unreadable` | `cut.takeover` | The archive cannot be opened; `detail.reason` is `password`, `account` or `damaged`. | Stop |

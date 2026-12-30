@@ -438,8 +438,8 @@ fn promote_pruned_floors(
     }
     for ((session, stream), (end, chaining, tail)) in highest {
         let session = fixed_bytes::<16>(session, "invalid record-index session")?;
-        staged::note_clear_floor(conn, session, &stream, end, &chaining, &tail)?;
-        lost::record(conn, session, &stream, end)?;
+        let recorded_loss = lost::record(conn, session, &stream, end)?;
+        staged::note_clear_floor(conn, session, &stream, end, &chaining, &tail, recorded_loss)?;
         let floors = resolve_history(conn, HistoryScope::Live(session))?.floors;
         conn.execute(
             &format!(
@@ -463,24 +463,66 @@ fn promote_pruned_floors(
 }
 
 /// Containers whose lease is being dropped need a durable local-ownership
-/// marker. Handed-off containers and receiver-fenced containers are excluded:
-/// neither is held by this computer. A clear of one conversation also leaves
+/// marker. Handed-off containers are excluded; a staged receiver fence
+/// defers the grant. A clear of one conversation also leaves
 /// out a lease that another computer took over: that computer has the newer
 /// history, so this one has to ask the cloud before it writes again.
 fn record_dropped_lease_authority(
     conn: &rusqlite::Connection,
     only: Option<[u8; 16]>,
 ) -> rusqlite::Result<()> {
+    grant_or_defer_local_authority(
+        conn,
+        "SELECT l.session_ref FROM lease_state l
+         WHERE (?1 IS NULL OR (l.session_ref=?1 AND l.loss_cause IS NOT 'foreign_holder'))",
+        [only],
+    )
+}
+
+/// A staged receiver fence temporarily hides local authority that a lifecycle
+/// event would otherwise grant. Keep that grant with the cut until it closes.
+pub(crate) fn grant_or_defer_local_authority(
+    conn: &rusqlite::Connection,
+    eligible: &'static str,
+    bindings: impl rusqlite::Params + Copy,
+) -> rusqlite::Result<()> {
+    let eligible = format!(
+        "SELECT e.session_ref FROM ({eligible}) e
+         WHERE NOT EXISTS (SELECT 1 FROM session_handed_off h WHERE h.session_ref=e.session_ref)"
+    );
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO session_local_authority(session_ref)
+         SELECT e.session_ref FROM ({eligible}) e WHERE NOT EXISTS (
+            SELECT 1 FROM session_hub_receiver_fences f WHERE f.session_ref=e.session_ref)"
+        ),
+        bindings,
+    )?;
+    if session_history::generations_ready(conn)? {
+        conn.execute(
+            &format!(
+                "UPDATE session_staged_live_revisions AS r SET authority_owed=1
+             WHERE r.session_ref IN ({eligible}) AND EXISTS (
+                 SELECT 1 FROM session_hub_receiver_fences f
+                 WHERE f.cut_id=r.cut_id AND f.session_ref=r.session_ref)"
+            ),
+            bindings,
+        )?;
+    }
+    Ok(())
+}
+
+fn grant_staged_authority_on_abort(
+    conn: &rusqlite::Connection,
+    cut: [u8; 16],
+) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO session_local_authority(session_ref)
-         SELECT l.session_ref FROM lease_state l
-         WHERE (?1 IS NULL OR (l.session_ref=?1 AND l.loss_cause IS NOT 'foreign_holder'))
-         AND NOT EXISTS(
-             SELECT 1 FROM session_handed_off h WHERE h.session_ref=l.session_ref
-         ) AND NOT EXISTS(
-             SELECT 1 FROM session_hub_receiver_fences f WHERE f.session_ref=l.session_ref
-         )",
-        [only],
+         SELECT r.session_ref FROM session_staged_live_revisions r
+         WHERE r.cut_id=?1 AND r.authority_owed=1
+           AND NOT EXISTS (SELECT 1 FROM session_handed_off h WHERE h.session_ref=r.session_ref)
+           AND NOT EXISTS (SELECT 1 FROM session_hub_latches l WHERE l.session_ref=r.session_ref)",
+        [cut],
     )?;
     Ok(())
 }
@@ -3114,6 +3156,7 @@ impl EngramStore {
                     "UPDATE session_staged_takeover_jobs SET phase='aborted' WHERE cut_id=?1",
                     [id],
                 )?;
+                grant_staged_authority_on_abort(conn, id)?;
                 return drop_receiver_protections(conn, id);
             }
             let imported = import::abort_imported_sessions(conn, &job)?;
@@ -3176,14 +3219,14 @@ impl EngramStore {
                 HubTakeoverPhase::Aborted => return Err(store_conflict("cut_takeover_closed")),
                 HubTakeoverPhase::Taken => {}
             }
-            if mode == ReceiverMode::Staged {
-                staged::check_accept_baselines(conn, id)?;
-                // Until acceptance can switch the whole cut atomically, leave
-                // it taken and retryable without changing the live history.
-                return Err(store_conflict("unavailable"));
-            }
             let sessions = job.items.iter().map(|item| item.session_ref).collect::<BTreeSet<_>>();
             let row = cut_load(conn, id)?.ok_or_else(|| index_error("missing takeover cut"))?;
+            if mode == ReceiverMode::Staged {
+                staged::switch_live_generations(conn, &row, &job.items, &sessions)?;
+                // A staged cloud-state clear belongs here, after the switch. It
+                // must not promote floors or record loss in the new live copy.
+                conn.execute("DELETE FROM session_staged_live_revisions WHERE cut_id=?1", [id])?;
+            }
             let mut lifted = Vec::new();
             for session in sessions {
                 // The import left this out for streams that were whole here.
@@ -3208,7 +3251,7 @@ impl EngramStore {
                 )?;
                 // This computer has to look at the cloud's copy afresh before
                 // it writes, and compare it with what the import brought back.
-                if import::floors_below_cloud(conn, session)? {
+                if mode == ReceiverMode::InPlace && import::floors_below_cloud(conn, session)? {
                     clear_cloud_records_of(conn, session, true)?;
                 }
                 mark_local_authority(conn, session)?;
@@ -3224,7 +3267,7 @@ impl EngramStore {
             conn.execute("DELETE FROM session_hub_receiver_fences WHERE cut_id=?1", params![id])?;
             let saved = serde_json::to_string(&lifted).map_err(|e| index_error(&e.to_string()))?;
             conn.execute(
-                "UPDATE session_hub_takeover_jobs SET phase='accepted',accept_outcome=?2 WHERE cut_id=?1",
+                &format!("UPDATE {jobs} SET phase='accepted',accept_outcome=?2 WHERE cut_id=?1"),
                 params![id, saved],
             )?;
             archives::mark_restore_spent(conn, id)?;
