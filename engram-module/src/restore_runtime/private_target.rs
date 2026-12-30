@@ -302,7 +302,14 @@ fn prepare_files<'a>(
         Some(counter) => run.prepare_with_progress(entries, &mut prepared, counter),
         None => run.prepare(entries, &mut prepared),
     }
-    .map_err(PrepareFilesError::Restore)?;
+    .map_err(|error| {
+        // What a caller does next depends on why the read failed, whether the
+        // file lay alone or in a pack with others.
+        PrepareFilesError::Restore(match error {
+            RestoreError::PackedFileRead { source, .. } => *source,
+            error => error,
+        })
+    })?;
     Ok((scratch, prepared, report))
 }
 
@@ -757,6 +764,69 @@ mod tests {
         assert_eq!(refusal.0, "restore_failed", "{refusal:?}");
         assert!(refusal.1.contains("verified digest"));
         assert!(std::fs::read_dir(root).unwrap().next().is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_selected_file_in_an_unreachable_pack_can_be_tried_again() {
+        use engram_core::commit::{DataRef, Item, ItemKind, ObjRef};
+        use engram_core::envelope::ObjectType;
+        use engram_core::restore::{ObjectReadError, ObjectReadSource};
+
+        struct Unreachable;
+        impl ChunkSource for Unreachable {
+            fn fetch(&self, object: &ObjRef, _: ObjectType) -> Result<Vec<u8>, RestoreError> {
+                Err(RestoreError::ObjectReadUnavailable(ObjectReadError {
+                    from: ObjectReadSource::Cloud,
+                    object_id: object.object_id,
+                    detail: "no answer".into(),
+                }))
+            }
+        }
+
+        let home = crate::test_support::short_test_dir("private-pack");
+        let entry = Entry {
+            entry_id: engram_core::repo_backup::selected_file_id("one", "note.txt"),
+            items: vec![Item {
+                path: "note.txt".into(),
+                kind: ItemKind::File,
+                mode: 0o644,
+                raw_len: 4,
+                digest: [0; 32],
+                data: vec![DataRef::Slice {
+                    slab: ObjRef {
+                        object_id: [7; 16],
+                        digest: [0; 32],
+                        encoding_id: 1,
+                        key_epoch: 0,
+                        raw_len: 4,
+                        wire_len: 4,
+                        wire_b3: [0; 32],
+                    },
+                    offset: 0,
+                    len: 4,
+                }],
+                symlink_target: String::new(),
+            }],
+            adapter_version: 1,
+            class: 2,
+            capture_stamp: 1,
+            cursor_authority: 0,
+        };
+        let failed = prepare_files(
+            &home,
+            &home.join("work"),
+            &[entry],
+            &Unreachable,
+            None,
+            None,
+        );
+        assert!(matches!(
+            failed,
+            Err(PrepareFilesError::Restore(
+                RestoreError::ObjectReadUnavailable(_)
+            ))
+        ));
         std::fs::remove_dir_all(home).unwrap();
     }
 }
