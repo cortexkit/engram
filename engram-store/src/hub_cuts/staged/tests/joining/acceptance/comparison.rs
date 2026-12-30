@@ -77,6 +77,15 @@ fn old_container_comparison_binds_unchanged_prefix_but_not_after_discard() {
         );
         assert_eq!(store.session_has_old_container(SESSION).unwrap(), discard);
         assert_eq!(store.get_lease_state(SESSION).unwrap().is_some(), !discard);
+        if !discard {
+            // Until the first fold, an enrolled seal must use the live index
+            // to verify payloads that have to be fetched from the bound head.
+            assert!(store
+                .read_staging(|conn| crate::hub_cuts::sealed_cloud::uses_index_at_seal(
+                    conn, SESSION
+                ))
+                .unwrap());
+        }
         assert_eq!(
             store.writer_uploaded_through(SESSION).unwrap(),
             (!discard).then_some(1)

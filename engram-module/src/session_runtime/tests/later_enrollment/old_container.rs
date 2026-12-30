@@ -17,6 +17,15 @@ fn session_operation(request: &engram_worker_harness::proxy::ProxiedRequest) -> 
     request.json_body.as_ref()?.get("operation")?.as_str()
 }
 
+fn reacquire_released_source(state: &EngramState, target: &cloud::CloudTarget, id: [u8; 16]) {
+    let store = state.store.as_ref().unwrap();
+    let mut row = store.get_lease_state(id).unwrap().unwrap();
+    row.state = LeaseState::Inactive;
+    store.put_lease_state(&row).unwrap();
+    session_fix_acquire(state, target, id);
+    session_fix_pub(state, id, engram_store::LeasePubOk::Ok);
+}
+
 fn assert_no_lease_request(proxy: &engram_worker_harness::proxy::RecordingProxy) {
     let requests = proxy.take_requests();
     assert!(
@@ -102,6 +111,7 @@ fn staged_old_container_does_not_follow_the_other_holder_through_two_accepts() {
         proxy.take_requests().is_empty(),
         "local reads and appends do not consult the other copy"
     );
+    release(&source, &target, id);
     receiver.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
     assert_no_lease_request(&proxy);
     assert_eq!(
@@ -117,6 +127,7 @@ fn staged_old_container_does_not_follow_the_other_holder_through_two_accepts() {
     drop(receiver);
     (_, receiver) = ceremony_test_state_at(path.clone());
     receiver.settings.test_cloud_url(&proxy.url());
+    reacquire_released_source(&source, &target, id);
     admit(&source, id, A, 4, b" a much longer cloud continuation").unwrap();
     source
         .drive_session_writer(&target, &source_keys, id, false)
@@ -129,6 +140,7 @@ fn staged_old_container_does_not_follow_the_other_holder_through_two_accepts() {
         &[b"received", b" here", b" again"],
     );
     admit(&receiver, id, A, 19, b".").unwrap();
+    release(&source, &target, id);
     let mut scheduler = SessionWriterScheduler::default();
     for _ in 0..3 {
         receiver.session_writer_scheduler_tick(&observed, &mut scheduler);
@@ -153,6 +165,124 @@ fn staged_old_container_does_not_follow_the_other_holder_through_two_accepts() {
             {"stream":A,"offset":4,"walBytes":hex_bytes(b" a much longer cloud continuation")},
         ])
     );
+    close_state_and_remove_dir(receiver, &path);
+    close_state_and_remove_dir(source, &source_path);
+}
+
+#[test]
+fn staged_old_container_defers_live_holder_and_backs_off_failed_walks() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = [0x88; 16];
+    let other = [0x89; 16];
+    let Some((worker, source_path, source, target, _)) = held_fixture(3, id) else {
+        return;
+    };
+    let (path, receiver) = ceremony_test_state();
+    let keys = fold_scale_worker::second_device(&worker, &source);
+    let source_keys = source.enrollment().unwrap();
+    session_fix_acquire(&source, &target, id);
+    session_fix_pub(&source, id, engram_store::LeasePubOk::Ok);
+    admit(&source, id, A, 0, b"agrees").unwrap();
+    source
+        .drive_session_writer(&target, &source_keys, id, false)
+        .unwrap();
+    let (_, signed) = crate::session_runtime::token::read_current_session_token(
+        &target,
+        &source_keys,
+        id,
+        ObjectReadCaller::Other,
+    )
+    .unwrap()
+    .unwrap();
+    let slab = format!(
+        "/o/{}",
+        hex16(&signed.body.tails.first().unwrap().object_id)
+    );
+    let (now, container) =
+        session::device_lease::read(&target, source_keys.account_id, id).unwrap();
+    let container = container.unwrap();
+    assert!(container.holder_lease_unexpired && !container.released);
+    let due = (container.holder_lease_expires_at + 3_000).max(now + 30_000);
+
+    let proxy = engram_worker_harness::proxy::RecordingProxy::start(worker.base_url()).unwrap();
+    receiver.settings.test_cloud_url(&proxy.url());
+    install_enrollment(&receiver, &keys);
+    staged_accept(&receiver, &path, [0x8a; 16], id, &[b"agrees"]);
+    let observed = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+    let failed_slab = slab.clone();
+    proxy.set_refusal(Some(Box::new(move |r| {
+        r.method == "GET" && r.path == failed_slab
+    })));
+    let _clock = super::super::scheduler::RecoveryClock;
+    let mut scheduler = SessionWriterScheduler::default();
+    let mut tick = |at| {
+        cloud::SESSION_TEST_NOW_MS.set(Some(at));
+        receiver.session_writer_scheduler_tick(&observed, &mut scheduler);
+        proxy.take_requests()
+    };
+    let count_slab = |requests: &[engram_worker_harness::proxy::ProxiedRequest]| {
+        requests
+            .iter()
+            .filter(|r| r.method == "GET" && r.path == slab)
+            .count()
+    };
+    let first = tick(now);
+    assert_eq!(
+        first
+            .iter()
+            .filter(|r| session_operation(r) == Some("v3.container_read"))
+            .count(),
+        1,
+        "{first:?}"
+    );
+    assert!(
+        !first.iter().any(|r| r.path.starts_with("/o/")
+            || matches!(
+                session_operation(r),
+                Some("v3.container_take" | "v3.device_lease")
+            )),
+        "{first:?}"
+    );
+    assert!(tick(due - 1).is_empty());
+    assert_eq!(count_slab(&tick(due)), 1);
+
+    // Neither the append nor accepting a different chat spends this chat's
+    // retry slot. The other chat can immediately bind its empty container.
+    admit(&receiver, id, A, 6, b"!").unwrap();
+    staged_accept(&receiver, &path, [0x8b; 16], other, &[b"new chat"]);
+    let parallel = tick(due + 29_999);
+    assert_eq!(count_slab(&parallel), 0);
+    assert!(
+        parallel
+            .iter()
+            .any(|r| session_operation(r) == Some("v3.container_bind")
+                && r.json_body.as_ref().unwrap()["session_ref"] == hex16(&other)),
+        "{parallel:?}"
+    );
+    assert_eq!(count_slab(&tick(due + 30_000)), 1);
+    assert_eq!(count_slab(&tick(due + 89_999)), 0);
+    assert_eq!(count_slab(&tick(due + 90_000)), 1);
+    assert_eq!(count_slab(&tick(due + 90_001)), 0);
+
+    staged_accept(&receiver, &path, [0x8c; 16], id, &[b"agrees", b"!"]);
+    assert_eq!(
+        count_slab(&tick(due + 90_001)),
+        1,
+        "the new cut compares without waiting for the old deadline"
+    );
+    assert_eq!(count_slab(&tick(due + 120_000)), 0);
+    assert_eq!(
+        count_slab(&tick(due + 120_001)),
+        1,
+        "a new cut starts again at 30 seconds"
+    );
+    let store = receiver.store.as_ref().unwrap();
+    assert_eq!(store.session_old_container_status(id).unwrap(), Some(false));
+    assert!(!store.session_has_old_container(other).unwrap());
+    drop(_clock);
     close_state_and_remove_dir(receiver, &path);
     close_state_and_remove_dir(source, &source_path);
 }
@@ -195,6 +325,7 @@ fn staged_old_container_retry_own_replay_and_paused_admission() {
         "/o/{}",
         hex16(&signed.body.tails.first().unwrap().object_id)
     );
+    release(&source, &target, id);
     let failed_slab = slab.clone();
     proxy.set_refusal(Some(Box::new(move |r| {
         r.method == "GET" && r.path == failed_slab
@@ -204,16 +335,6 @@ fn staged_old_container_retry_own_replay_and_paused_admission() {
     assert_eq!(store.session_old_container_status(id).unwrap(), Some(false));
     proxy.set_refusal(None);
 
-    // The authenticated history agrees, but its foreign holder still has a lease.
-    receiver.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
-    let requests = proxy.take_requests();
-    let take = requests
-        .iter()
-        .find(|r| session_operation(r) == Some("v3.container_take"))
-        .expect("matching foreign copy was not taken");
-    assert_eq!(take.json_body.as_ref().unwrap()["force"], false);
-    assert!(store.get_lease_state(id).unwrap().is_none());
-    assert_eq!(store.session_old_container_status(id).unwrap(), Some(false));
     // Both sides append while the old head's slab reply is held. The local
     // append does not wait; the new cloud head must not be used by the take.
     let (arrived, wait_for_walk) = std::sync::mpsc::channel();
@@ -240,6 +361,7 @@ fn staged_old_container_retry_own_replay_and_paused_admission() {
             .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
         admit(&receiver, id, A, 6, b"!").unwrap();
+        reacquire_released_source(&source, &target, id);
         admit(&source, id, A, 6, b"!").unwrap();
         source
             .drive_session_writer(&target, &source_keys, id, false)
@@ -263,16 +385,17 @@ fn staged_old_container_retry_own_replay_and_paused_admission() {
     });
     receiver.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
     let requests = proxy.take_requests();
+    let take = requests
+        .iter()
+        .find(|r| session_operation(r) == Some("v3.container_take"))
+        .expect("matching foreign copy was not taken");
+    assert_eq!(take.json_body.as_ref().unwrap()["force"], false);
     assert!(
-        requests
-            .iter()
-            .any(|r| session_operation(r) == Some("v3.container_take")),
-        "{requests:?}"
-    );
-    assert!(
-        !requests
-            .iter()
-            .any(|r| session_operation(r) == Some("v3.container_release")),
+        !requests.iter().any(|r| r.method == "PUT"
+            || matches!(
+                session_operation(r),
+                Some("v3.container_release" | "v3.session_claim_batch" | "v3.session_cas")
+            )),
         "{requests:?}"
     );
     assert!(store.get_lease_state(id).unwrap().is_none());
