@@ -100,8 +100,8 @@ Current Workers report `backup_object_limit: 131072` in the plane-3 `/health`
 reply. A valid plane-3 reply without that member reports the original limit of
 65,536. A client checks this before uploading a larger staged backup; if the
 service cannot accept it, the backup and its progress stay local under the same
-ordering and supersession rules as an ordinary backup. This is the service
-acceptance limit, not the number of objects capture can stage in a new backup.
+ordering and supersession rules as an ordinary backup. The client uses its own
+object limit during capture; the public cloud must support it before release.
 
 1. **Reserve** (`v3.reserve`) names the publication, byte allotment, expiry and
    source generations. Sources must be `Retained` at admission. A reservation

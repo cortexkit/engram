@@ -1,9 +1,9 @@
 //! Whether a new publication can finish in the time the cloud holds its place.
 //!
 //! The estimate is doubled before a reservation is made, because the speed of
-//! the connection isn't known. Up to 65,536 objects the doubled estimate must fit
-//! in one reservation. Above that it may count on the renewals that a running
-//! upload asks for, but one reservation must still hold the estimate itself.
+//! the connection isn't known. Up to the original 65,536-object limit, the doubled
+//! estimate must fit in one reservation. Above it, the margin may count on
+//! renewals during upload, but one reservation must still hold the estimate.
 //! Nothing guarantees a renewal: an upload that gets none has only that first
 //! reservation, and starts again if it ends too early.
 
@@ -93,10 +93,10 @@ mod tests {
     }
 
     #[test]
-    fn near_cap_all_new_publication_budgets_the_v3_put_loop() {
-        assert_eq!(pages(65_536), 7);
-        let required = publication_replay_required_ms(65_536, 7);
-        let lifetime = publication_reservation_lifetime_ms(65_536, 7).unwrap();
+    fn legacy_cap_all_new_publication_budgets_the_v3_put_loop() {
+        assert_eq!(pages(LEGACY_BACKUP_OBJECT_LIMIT), 7);
+        let required = publication_replay_required_ms(LEGACY_BACKUP_OBJECT_LIMIT, 7);
+        let lifetime = publication_reservation_lifetime_ms(LEGACY_BACKUP_OBJECT_LIMIT, 7).unwrap();
         assert_eq!(required, 59_009_181);
         assert!(lifetime >= required * PUBLICATION_RESERVATION_SAFETY_FACTOR);
     }
@@ -139,8 +139,8 @@ mod tests {
         assert_refused(MAX_CLOSURE + 1, 14);
         assert_refused(MAX_CLOSURE, MAX_PAGES + 1);
         // Enough pages to exceed one reservation, for as many objects as before.
-        assert!(publication_reservation_lifetime_ms(65_536, 1_271).is_ok());
-        assert_refused(65_536, 1_272);
+        assert!(publication_reservation_lifetime_ms(LEGACY_BACKUP_OBJECT_LIMIT, 1_271).is_ok());
+        assert_refused(LEGACY_BACKUP_OBJECT_LIMIT, 1_272);
         assert_refused(1, 4_000);
         assert!(publication_reservation_lifetime_ms(1, 1).is_ok());
     }

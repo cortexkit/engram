@@ -269,12 +269,11 @@ fn generation_closure_status_uses_the_recorded_distinct_total() {
     assert_eq!(rendered["topConsumers"][1]["objects"], 3);
 }
 
-/// Status must show headroom for the next capture, not for the largest backup
-/// that the program can publish or restore.
+/// Status and the capture gate must agree on how much the next backup can hold.
 #[test]
-fn generation_closure_gate_and_status_keep_the_capture_limit_at_65536() {
+fn generation_closure_gate_and_status_use_the_publication_object_cap() {
     let _kdf_slot = crate::test_support::kdf();
-    let limit = 65_536;
+    let limit = 131_072;
     let at_cap = std::collections::BTreeMap::from([
         ("alpha".to_string(), limit - 1_000),
         ("beta".to_string(), 1_000),

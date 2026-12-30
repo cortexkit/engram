@@ -583,18 +583,26 @@ fn a_pagedb_capture_patches_the_published_head_and_caches_only_its_map() {
     let _ = std::fs::remove_dir_all(data_home);
 }
 
-/// A backup of an unchanged database names the same map under a new manifest.
-/// The cached file of a large database has about 90 MB, so it has to stay as it
-/// is, and the next capture has to accept it.
+/// A larger object allowance doesn't invalidate an unchanged database's map.
+/// These cached maps can be large, so neither capture nor landing should rewrite it.
 #[test]
-fn an_unchanged_database_keeps_its_cached_map_under_a_new_head() {
+fn a_larger_object_allowance_keeps_the_unchanged_databases_cached_map() {
     let _kdf_slot = crate::test_support::kdf();
     let (data_home, state) = fleet_backup_test_fixture();
     let (connection, params) = page_db_fixture(&data_home);
-    let (_, first_head) = capture_and_mark_published(&state, &params);
+    let mut smaller = params.clone();
+    smaller["testGenerationClosureLimit"] = json!(128);
+    let (first, first_head) = capture_and_mark_published(&state, &smaller);
     let tip = staged_page_map_tip(&state, &first_head, "page-test/db");
     // This capture caches the first head's map, and nothing changed since.
-    let (_, second_head) = capture_and_mark_published(&state, &params);
+    let (second, second_head) = capture_and_mark_published(&state, &params);
+    let old = &first["pageDb"][0]["capEscalation"];
+    let new = &second["pageDb"][0];
+    // The single database takes all remaining room, apart from the index and manifest.
+    assert_eq!(old["target"], json!(126), "{old}");
+    assert_eq!(new["capEscalation"]["target"], json!(131_070), "{new}");
+    assert_eq!(new["capEscalation"]["fired"], json!(false), "{new}");
+    assert_eq!(new["slabsWritten"], json!(0), "{new}");
     let kept = staged_page_map_tip(&state, &second_head, "page-test/db");
     assert_eq!(kept.object_id, tip.object_id);
     assert_ne!(
