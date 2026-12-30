@@ -9004,6 +9004,11 @@ mod tests {
                 conn.execute("INSERT INTO lease_state(session_ref,state,updated_at) VALUES(zeroblob(16),'inactive',0)", [])?;
                 continue;
             }
+            if table == "completed_tail_uploads" {
+                // An index reads a member of the binding, so it has to be JSON.
+                conn.execute("INSERT INTO completed_tail_uploads(session_ref,object_id,binding) VALUES(zeroblob(16),zeroblob(16),CAST('{}' AS BLOB))", [])?;
+                continue;
+            }
             let mut statement =
                 conn.prepare("SELECT name, type FROM pragma_table_info(?1) ORDER BY cid")?;
             let columns = statement
