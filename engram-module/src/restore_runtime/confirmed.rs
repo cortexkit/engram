@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 use crate::{EngramState, Frame, FrameType};
 use ledger::{Ledger, RunRecord};
 
-const ENABLED: bool = false;
+pub(crate) const ENABLED: bool = false;
 const READY: &str = "engram.restore_ready";
 const PREPARE: &str = "engram.restore_prepare";
 const FINISH: &str = "engram.restore_finish";

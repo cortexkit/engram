@@ -1,0 +1,200 @@
+{
+  "fetch": [
+    {
+      "case": "other_module",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"not_found\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\"}}"
+    },
+    {
+      "case": "wrong_purpose",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"invalid_params\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"other\"}}"
+    },
+    {
+      "case": "backup_and_run",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"invalid_params\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"backup\":{\"commit_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"device\":\"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\",\"manifest_id\":\"acacacacacacacacacacacacacacacac\"},\"purpose\":\"engram/recovery-copy/v1\",\"run\":\"rr_9da95001c17845e88500869270afb3aa\"}}"
+    },
+    {
+      "case": "try_and_run",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"invalid_params\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"run\":\"rr_9da95001c17845e88500869270afb3aa\",\"try\":\"11111111111111111111111111111111\"}}"
+    },
+    {
+      "case": "try_and_backup",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"invalid_params\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"backup\":{\"commit_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"device\":\"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\",\"manifest_id\":\"acacacacacacacacacacacacacacacac\"},\"purpose\":\"engram/recovery-copy/v1\",\"try\":\"11111111111111111111111111111111\"}}"
+    },
+    {
+      "case": "bad_backup",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"invalid_params\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"backup\":{\"commit_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"device\":\"xyz\",\"manifest_id\":\"acacacacacacacacacacacacacacacac\"},\"purpose\":\"engram/recovery-copy/v1\"}}"
+    },
+    {
+      "case": "missing_key_for_list",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"needs_recovery_key\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\"}}"
+    },
+    {
+      "case": "missing_key_for_backup",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"needs_recovery_key\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"backup\":{\"commit_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"device\":\"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\",\"manifest_id\":\"acacacacacacacacacacacacacacacac\"},\"purpose\":\"engram/recovery-copy/v1\"}}"
+    },
+    {
+      "case": "missing_key_for_run",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"needs_recovery_key\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"run\":\"rr_9da95001c17845e88500869270afb3aa\"}}"
+    },
+    {
+      "case": "list_while_try_open",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"needs_recovery_key\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\"}}"
+    },
+    {
+      "case": "unknown_try",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"needs_recovery_key\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"try\":\"ffffffffffffffffffffffffffffffff\"}}"
+    },
+    {
+      "case": "try_audit_failed",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"transient\",\"code\":\"store_error\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"try\":\"00000000000000000000000000000009\"}}"
+    },
+    {
+      "case": "matching_try",
+      "reply_utf8": "{\"result\":{\"key_b64url\":\"lZtIf4oYPXe--k9VYLJPuhqMSYoS363tzOrBQSPJRhE\",\"recovery_key_id\":\"ec6a224f51624fcb0da9f4f8cb2fd9dd\",\"account_id\":\"01JTESTACCT00000000000000Q\",\"forget_at_ms\":1798620060000}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"try\":\"00000000000000000000000000000009\"}}"
+    },
+    {
+      "case": "try_already_fetched",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"needs_recovery_key\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"try\":\"00000000000000000000000000000009\"}}"
+    },
+    {
+      "case": "try_ended",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"needs_recovery_key\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"try\":\"00000000000000000000000000000009\"}}"
+    },
+    {
+      "case": "list_audit_failed",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"transient\",\"code\":\"store_error\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\"}}"
+    },
+    {
+      "case": "backup_audit_failed",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"transient\",\"code\":\"store_error\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"backup\":{\"commit_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"device\":\"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\",\"manifest_id\":\"acacacacacacacacacacacacacacacac\"},\"purpose\":\"engram/recovery-copy/v1\"}}"
+    },
+    {
+      "case": "list",
+      "reply_utf8": "{\"result\":{\"key_b64url\":\"lZtIf4oYPXe--k9VYLJPuhqMSYoS363tzOrBQSPJRhE\",\"recovery_key_id\":\"ec6a224f51624fcb0da9f4f8cb2fd9dd\",\"account_id\":\"01JTESTACCT00000000000000Q\",\"forget_at_ms\":1798621800000}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\"}}"
+    },
+    {
+      "case": "pick",
+      "reply_utf8": "{\"result\":{\"key_b64url\":\"lZtIf4oYPXe--k9VYLJPuhqMSYoS363tzOrBQSPJRhE\",\"recovery_key_id\":\"ec6a224f51624fcb0da9f4f8cb2fd9dd\",\"account_id\":\"01JTESTACCT00000000000000Q\",\"forget_at_ms\":1798621800000}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"backup\":{\"commit_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"device\":\"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\",\"manifest_id\":\"acacacacacacacacacacacacacacacac\"},\"purpose\":\"engram/recovery-copy/v1\"}}"
+    },
+    {
+      "case": "run_no_answer",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"transient\",\"code\":\"restore_service_unavailable\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"run\":\"rr_9da95001c17845e88500869270afb3aa\"}}"
+    },
+    {
+      "case": "run_not_active",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"restore_run_not_active\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"run\":\"rr_9da95001c17845e88500869270afb3aa\"}}"
+    },
+    {
+      "case": "run_other_account",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"plan_changed\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"run\":\"rr_9da95001c17845e88500869270afb3aa\"}}"
+    },
+    {
+      "case": "run_other_backup",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"plan_changed\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"run\":\"rr_9da95001c17845e88500869270afb3aa\"}}"
+    },
+    {
+      "case": "run_audit_failed",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"transient\",\"code\":\"store_error\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"run\":\"rr_9da95001c17845e88500869270afb3aa\"}}"
+    },
+    {
+      "case": "run",
+      "reply_utf8": "{\"result\":{\"key_b64url\":\"lZtIf4oYPXe--k9VYLJPuhqMSYoS363tzOrBQSPJRhE\",\"recovery_key_id\":\"ec6a224f51624fcb0da9f4f8cb2fd9dd\",\"account_id\":\"01JTESTACCT00000000000000Q\",\"run\":\"rr_9da95001c17845e88500869270afb3aa\",\"backup\":{\"device\":\"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\",\"manifest_id\":\"acacacacacacacacacacacacacacacac\",\"commit_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"run\":\"rr_9da95001c17845e88500869270afb3aa\"}}"
+    },
+    {
+      "case": "list_when_bound",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"plan_changed\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\"}}"
+    },
+    {
+      "case": "run_dismissed",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"restore_run_not_active\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"run\":\"rr_9da95001c17845e88500869270afb3aa\"}}"
+    },
+    {
+      "case": "run_key_forgotten",
+      "reply_utf8": "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"needs_recovery_key\"}}}",
+      "request_utf8": "{\"method\":\"recovery.restore_key\",\"params\":{\"purpose\":\"engram/recovery-copy/v1\",\"run\":\"rr_9da95001c17845e88500869270afb3aa\"}}"
+    }
+  ],
+  "try": [
+    {
+      "case": "other_key",
+      "entry_reply_utf8": "{\"result\":{\"code\":\"recovery_other_key\",\"needs_key_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"result\":\"refused\"}}",
+      "reply_utf8": "{\"result\":{\"needs_key_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"other_key\"}}",
+      "request_utf8": "{\"method\":\"engram.restore_key_try\",\"params\":{\"try\":\"00000000000000000000000000000001\"}}"
+    },
+    {
+      "case": "other_key_without_id",
+      "entry_reply_utf8": "{\"result\":{\"code\":\"recovery_other_key\",\"result\":\"refused\"}}",
+      "reply_utf8": "{\"result\":{\"state\":\"other_key\"}}",
+      "request_utf8": "{\"method\":\"engram.restore_key_try\",\"params\":{\"try\":\"00000000000000000000000000000002\"}}"
+    },
+    {
+      "case": "old_form",
+      "entry_reply_utf8": "{\"result\":{\"code\":\"recovery_uses_old_code\",\"result\":\"refused\"}}",
+      "reply_utf8": "{\"result\":{\"state\":\"old_form\"}}",
+      "request_utf8": "{\"method\":\"engram.restore_key_try\",\"params\":{\"try\":\"00000000000000000000000000000003\"}}"
+    },
+    {
+      "case": "not_set_up",
+      "entry_reply_utf8": "{\"result\":{\"code\":\"recovery_not_set_up\",\"result\":\"refused\"}}",
+      "reply_utf8": "{\"result\":{\"state\":\"not_set_up\"}}",
+      "request_utf8": "{\"method\":\"engram.restore_key_try\",\"params\":{\"try\":\"00000000000000000000000000000004\"}}"
+    },
+    {
+      "case": "incomplete",
+      "entry_reply_utf8": "{\"result\":{\"code\":\"recovery_incomplete\",\"result\":\"refused\"}}",
+      "reply_utf8": "{\"result\":{\"state\":\"incomplete\"}}",
+      "request_utf8": "{\"method\":\"engram.restore_key_try\",\"params\":{\"try\":\"00000000000000000000000000000005\"}}"
+    },
+    {
+      "case": "unreachable",
+      "entry_reply_utf8": "{\"result\":{\"code\":\"recovery_unreachable\",\"result\":\"refused\"}}",
+      "reply_utf8": "{\"result\":{\"state\":\"unreachable\"}}",
+      "request_utf8": "{\"method\":\"engram.restore_key_try\",\"params\":{\"try\":\"00000000000000000000000000000006\"}}"
+    },
+    {
+      "case": "unknown",
+      "entry_reply_utf8": "{\"result\":{\"code\":\"recovery_unavailable\",\"result\":\"refused\"}}",
+      "reply_utf8": "{\"result\":{\"state\":\"future_state\"}}",
+      "request_utf8": "{\"method\":\"engram.restore_key_try\",\"params\":{\"try\":\"00000000000000000000000000000007\"}}"
+    },
+    {
+      "case": "no_answer",
+      "entry_reply_utf8": "{\"result\":{\"code\":\"recovery_unavailable\",\"result\":\"refused\"}}",
+      "reply_utf8": null,
+      "request_utf8": "{\"method\":\"engram.restore_key_try\",\"params\":{\"try\":\"00000000000000000000000000000008\"}}"
+    },
+    {
+      "case": "opens",
+      "entry_reply_utf8": "{\"result\":{\"result\":\"accepted\"}}",
+      "reply_utf8": "{\"result\":{\"state\":\"opens\"}}",
+      "request_utf8": "{\"method\":\"engram.restore_key_try\",\"params\":{\"try\":\"00000000000000000000000000000009\"}}"
+    }
+  ]
+}

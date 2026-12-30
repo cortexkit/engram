@@ -2499,6 +2499,7 @@ pub(crate) fn ceremony_test_state_at(
         EngramState {
             operator: Default::default(),
             confirmed_restore: Default::default(),
+            restore_preview: Default::default(),
             settings: Arc::new(settings::Current::for_test(config::EngramConfig::default())),
             signals: Default::default(),
             store: Some(store),

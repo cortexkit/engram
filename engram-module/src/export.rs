@@ -1417,6 +1417,7 @@ mod transport_tests {
         let state = crate::EngramState {
             operator: Default::default(),
             confirmed_restore: Default::default(),
+            restore_preview: Default::default(),
             settings: std::sync::Arc::new(crate::settings::Current::for_test(
                 crate::config::EngramConfig::default(),
             )),

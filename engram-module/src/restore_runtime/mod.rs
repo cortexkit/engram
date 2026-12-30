@@ -6,6 +6,7 @@ mod handoff_source;
 pub(crate) mod identity;
 pub(crate) mod job_plan;
 pub(crate) mod journal;
+pub(crate) mod preview;
 #[cfg(any(unix, windows))]
 pub(crate) mod private_target;
 pub(crate) mod recovery;
