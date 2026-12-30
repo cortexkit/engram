@@ -6,7 +6,7 @@ use crate::backup_app::{
 };
 use crate::https::LocalFault;
 use crate::publication::waiting::WAITING_BACKUP_CODE;
-use crate::{capture_environment_token, hex_bytes, hex_decode, repos, EngramState};
+use crate::{hex_bytes, hex_decode, repos, EngramState};
 use engram_core::staging::{FiletreeStatus, StagedItem};
 use engram_store::{CaptureCaller, GenerationCaptureSkip};
 use serde::Serialize;
@@ -78,12 +78,11 @@ fn run(state: &EngramState, params: &Value, account: [u8; 16]) -> Answer {
     // The request selects a project, not the capture mode, source, or cloud
     // destination. The pipeline reads the computer's own settings.
     let capture_params = json!({});
-    let environment = capture_environment_token(state, &capture_params);
     state
         .backup_run_selected(
             &capture_params,
             &mut RunContext::new(CaptureCaller::Management),
-            environment,
+            None,
             Some(ProjectCapture { id, account }),
         )
         .map(|mut reply| {

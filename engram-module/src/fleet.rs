@@ -139,10 +139,20 @@ fn count_top_level_stores(dir: &Path) -> usize {
 
 /// Walk `<data_home>/cortexkit/*/engram-catalog.json`.
 pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
+    discover_except(cortexkit_data_home, |_| false)
+}
+
+pub(crate) fn discover_except(
+    cortexkit_data_home: &Path,
+    skip: impl Fn(&str) -> bool,
+) -> FleetDiscovery {
     let engram_core::catalog_placement::ModuleDirectories {
         dirs,
         unreadable_links,
-    } = match engram_core::catalog_placement::module_directories(cortexkit_data_home) {
+    } = match engram_core::catalog_placement::module_directories_except(
+        cortexkit_data_home,
+        |name| name.to_str().is_some_and(&skip),
+    ) {
         Ok(found) => found,
         Err(error) => {
             return FleetDiscovery {
@@ -206,6 +216,9 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
                     error: format!("descriptor rejected: {e:?}"),
                 }),
                 Ok(plan) => {
+                    if skip(&plan.module_id) {
+                        continue;
+                    }
                     // The module ID must match the directory name. The verdict
                     // on a mismatch depends on whether the named module turns up
                     // enrolled somewhere else in this same walk, which is not

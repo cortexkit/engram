@@ -730,9 +730,9 @@ pub enum CaptureSkipCause {
     /// b-trees that do not add up). The entry was not captured, rather than
     /// backed up with rows the module declared must never be backed up.
     PageDbExclusionRefused,
-    /// Files in a folder a person fills that this account can't read. The rest
-    /// of the folder was captured.
+    /// Unreadable files in a folder a person fills; the rest was captured.
     FileUnreadable,
+    RestoreUnfinished,
     /// Files in a folder that people fill whose names a computer that ignores
     /// case can't tell from those of other files there. The rest was captured.
     NamePairLeftOut,
@@ -1583,7 +1583,7 @@ impl Staging<'_> {
                         &entry.entry_id,
                         &root,
                         declared_basename.as_deref(),
-                        &walked.pruned,
+                        &roots.reportable_prunes(plan, &walked.pruned),
                         &roots.unread_settings(plan),
                     );
                     if !walked.non_regular.is_empty() {
