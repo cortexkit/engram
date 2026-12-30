@@ -5,6 +5,16 @@ use super::{
 };
 use rusqlite::{params, OptionalExtension};
 
+pub(super) fn restart_generation_numbers(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE generation_seq_watermark SET reserved_through=0, captured_through=0 WHERE id=1",
+        [],
+    )?;
+    conn.execute("DELETE FROM sqlite_sequence WHERE name='generations'", [])?;
+    // No backup of any computer is left under this one's entry.
+    super::newest_backup::end_copied_state(conn)
+}
+
 /// Backup wipe leaves enrollment, restore recovery, and verification state
 /// intact. The generation allocator is reset, not removed; the transaction
 /// separately removes the pending-wipe marker once the wipe lands.
@@ -230,6 +240,7 @@ impl EngramStore {
                     return Err(super::store_conflict("session records changed"));
                 }
                 hub_cuts::clear_cloud_records_of(conn, session, wiped.held_here)?;
+                hub_cuts::old_container::reset_gone(conn, account_id, Some(session))?;
             }
             Ok(true)
         })
@@ -291,6 +302,7 @@ impl EngramStore {
             let changed = advance_credit_marker(conn, account_id, deleted_at_ms)? == 1;
             if changed {
                 wipe_backup_plane_rows(conn)?;
+                hub_cuts::old_container::reset_gone(conn, account_id, None)?;
             }
             Ok(changed)
         })
@@ -333,6 +345,7 @@ impl EngramStore {
             advance_credit_marker(conn, journal.account_id, deleted_at_ms)?;
             if clear {
                 wipe_backup_plane_rows(conn)?;
+                hub_cuts::old_container::reset_gone(conn, journal.account_id, None)?;
             }
             Ok(())
         })

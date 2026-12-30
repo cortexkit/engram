@@ -2654,7 +2654,7 @@ fn wipe_backup_plane_rows(conn: &rusqlite::Connection) -> Result<(), rusqlite::E
     for table in tables {
         conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
     }
-    restart_generation_numbers(conn)?;
+    backup_wipe::restart_generation_numbers(conn)?;
     conn.execute("DELETE FROM backup_plane_wipe_pending", [])?;
     Ok(())
 }
@@ -2668,17 +2668,7 @@ fn wipe_backup_rows(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> 
     {
         conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
     }
-    restart_generation_numbers(conn)
-}
-
-fn restart_generation_numbers(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
-    conn.execute(
-        "UPDATE generation_seq_watermark SET reserved_through=0, captured_through=0 WHERE id=1",
-        [],
-    )?;
-    conn.execute("DELETE FROM sqlite_sequence WHERE name='generations'", [])?;
-    // No backup of any computer is left under this one's entry.
-    newest_backup::end_copied_state(conn)
+    backup_wipe::restart_generation_numbers(conn)
 }
 
 impl EngramStore {
@@ -6157,7 +6147,10 @@ impl EngramStore {
             };
             let changed = conn.execute("UPDATE backup_wipe_journal SET phase=?1,result_json=?2 WHERE id=1 AND account_id=?3 AND record_wire=?4 AND phase=?5", params![next,result,journal.account_id,journal.record_wire,journal.phase])?;
             if changed != 1 { return Err(store_conflict("backup_wipe_journal_changed")); }
-            if next == "local_cleared" { wipe_backup_plane_rows(conn)?; }
+            if next == "local_cleared" {
+                wipe_backup_plane_rows(conn)?;
+                hub_cuts::old_container::reset_gone(conn, journal.account_id, None)?;
+            }
             Ok(())
         })
     }
@@ -6346,6 +6339,7 @@ impl EngramStore {
             }
             hub_cuts::preserve_local_session_state(conn)?;
             hub_cuts::clear_cloud_session_bookkeeping(conn)?;
+            hub_cuts::old_container::reset_gone(conn, account_id, None)?;
             Ok(())
         })?;
         Ok(())

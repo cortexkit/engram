@@ -233,6 +233,7 @@ pub struct CloudTarget {
     account_gone: bool,
     /// What the object reads of one run share.
     read_run: Option<std::sync::Arc<ReadRun>>,
+    comparison_current: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(test)]
     object_read_metrics: Option<std::sync::Arc<object_read_metrics::ObjectReadMetrics>>,
 }
@@ -255,6 +256,7 @@ impl CloudTarget {
             membership: Default::default(),
             account_gone: false,
             read_run: None,
+            comparison_current: None,
             #[cfg(test)]
             object_read_metrics: None,
         }
@@ -272,6 +274,7 @@ impl CloudTarget {
     /// A transport loss stays `AttemptError::Transport`, so the request that
     /// asked for the bearer retries it inside its own bound.
     fn bearer(&self) -> Result<String, AttemptError> {
+        self.check_comparison_request()?;
         if let Some(refusal) = self.known_refusal() {
             return Err(refusal.into());
         }
@@ -1482,14 +1485,6 @@ impl CloudTarget {
             .upload_metadata
             .get(&id)
             .map(|(_, bytes)| bytes.clone())
-    }
-
-    pub fn session_status(
-        &self,
-        account_id: [u8; 16],
-        session_ref: [u8; 16],
-    ) -> Result<serde_json::Value, CloudError> {
-        crate::session::device_lease::status(self, account_id, session_ref)
     }
 }
 

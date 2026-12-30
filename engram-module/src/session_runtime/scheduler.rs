@@ -132,6 +132,7 @@ pub(crate) struct SessionWriterScheduler {
     /// with yet, by `session_wait_now_ms`.
     wipe_recheck_at: Option<u64>,
     released_containers: super::container_removal::ReleasedContainers,
+    old_containers: super::old_container::Comparisons,
     #[cfg(test)]
     pub(crate) before_verification: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -373,6 +374,8 @@ impl SessionWriterScheduler {
                     .chain(self.foreign_binds.values().map(|(deadline, _)| deadline))
                     .filter(|deadline| **deadline > now),
             )
+            .copied()
+            .chain(self.old_containers.next_due(now))
             .min()
             .map(|deadline| {
                 tokio::time::Instant::now()
@@ -2094,6 +2097,7 @@ impl EngramState {
             })
         };
         let release_work = scheduler.pending_binding_repairs(store);
+        let compare_work = scheduler.old_containers.ready(store, &ks);
         let removals = super::container_removal::due(store);
         let released = scheduler
             .released_containers
@@ -2101,6 +2105,7 @@ impl EngramState {
         if !session_work
             && !bind_work()
             && release_work.is_none()
+            && compare_work.is_empty()
             && removals.is_empty()
             && released.is_empty()
         {
@@ -2140,6 +2145,9 @@ impl EngramState {
         ) {
             return;
         }
+        scheduler
+            .old_containers
+            .schedule(target, &ks, compare_work, spawner);
         let handed_to_verification =
             match self.bind_locally_held_sessions(target, &ks, store, scheduler) {
                 Ok(handed) => handed,
