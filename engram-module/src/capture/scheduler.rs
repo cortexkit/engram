@@ -749,8 +749,12 @@ pub(crate) async fn capture_scheduler_tick<F>(
     ));
     let preparing = Arc::clone(&state);
     let inputs = *inputs;
+    // A test collects the log lines of its own thread only.
+    let log = tracing::dispatcher::get_default(Clone::clone);
     let capture = tokio::task::spawn_blocking(move || {
-        prepare_scheduler_capture(&preparing, &inputs, |_| params)
+        tracing::dispatcher::with_default(&log, || {
+            prepare_scheduler_capture(&preparing, &inputs, |_| params)
+        })
     })
     .await
     .unwrap();

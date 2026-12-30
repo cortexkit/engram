@@ -360,34 +360,23 @@ impl BackupAdmission {
     }
 }
 
-// Replace this with RestoreActiveReply::half_placed() once cortexkit-restore 0.1.19 is in use.
-fn read_half_placed(value: &Value) -> Result<BTreeSet<String>, ServiceError> {
+fn read_half_placed(reply: &RestoreActiveReply) -> Result<BTreeSet<String>, ServiceError> {
     const MAX_MODULES: usize = 1024;
-    const UNREADABLE: ServiceError = ServiceError::RestoreUnavailable {
-        blocks_update: true,
+    // The names become parts of paths that a backup leaves out.
+    let is_module_id = |id: &String| {
+        (1..=cortexkit_causes::MAX_MODULE_CHARS).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     };
-    let Some(half_placed) = value.get("half_placed") else {
-        return Ok(BTreeSet::new());
-    };
-    let modules = half_placed
-        .as_array()
-        .filter(|modules| modules.len() <= MAX_MODULES)
-        .ok_or(UNREADABLE)?;
-    modules
-        .iter()
-        .map(|module| {
-            module
-                .as_str()
-                .filter(|id| {
-                    (1..=cortexkit_causes::MAX_MODULE_CHARS).contains(&id.len())
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                })
-                .map(str::to_owned)
-                .ok_or(UNREADABLE)
+    reply
+        .half_placed()
+        .ok()
+        .map(Option::unwrap_or_default)
+        .filter(|modules| modules.len() <= MAX_MODULES && modules.iter().all(is_module_id))
+        .ok_or(ServiceError::RestoreUnavailable {
+            blocks_update: true,
         })
-        .collect()
 }
 
 async fn query_activity(state: &EngramState) -> Result<(bool, BackupAdmission), ServiceError> {
@@ -423,8 +412,8 @@ async fn read_activity(state: &EngramState) -> Result<(bool, BackupAdmission), S
     if supported || runtime.enabled {
         match service(state, RestoreActiveRequest::new()).await {
             Ok(value) => {
-                let reply: RestoreActiveReply = RestoreActiveReply::deserialize(&value)
-                    .map_err(|_| ServiceError::Unavailable)?;
+                let reply: RestoreActiveReply =
+                    serde_json::from_value(value).map_err(|_| ServiceError::Unavailable)?;
                 if reply.op != RestoreActiveReply::OP
                     || reply.active_run().is_some_and(|run| !valid_run(run))
                 {
@@ -433,7 +422,7 @@ async fn read_activity(state: &EngramState) -> Result<(bool, BackupAdmission), S
                 return Ok((
                     reply.active_run().is_some(),
                     BackupAdmission {
-                        half_placed: read_half_placed(&value)?,
+                        half_placed: read_half_placed(&reply)?,
                     },
                 ));
             }

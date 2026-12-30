@@ -476,7 +476,7 @@ fn malformed_activity_and_blocking_refusals_do_not_capture_or_add_a_failure() {
             response(json!("cingulate")),
             response(json!(["../../cingulate"])),
             response(json!([3])),
-            response(json!(vec!["cingulate"; 1025])),
+            response((0..1025).map(|n| format!("module-{n}")).collect()),
             refusal(true),
             (FrameType::Error, json!({"code":"restore_unavailable"})),
         ] {

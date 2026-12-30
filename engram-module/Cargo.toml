@@ -55,7 +55,7 @@ subc-client-rs = { workspace = true }
 cortexkit-claustrum-client = { workspace = true }
 cortexkit-bus-client = { workspace = true }
 cortexkit-bus-naming = { workspace = true }
-cortexkit-restore = "=0.1.17"
+cortexkit-restore = "=0.1.19"
 async-nats = { workspace = true }
 async-trait = "0.1"
 base64 = "0.22"
