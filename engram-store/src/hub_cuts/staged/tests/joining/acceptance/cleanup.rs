@@ -431,6 +431,13 @@ fn cleanup_honors_a_legacy_handoff_after_accept_drops_its_reservation() {
     ));
     assert!(pass(&store).0 >= 3);
     assert!(sequences(&store, None).is_empty());
+    // The old cut's records are gone and its end no longer matches the live
+    // stream. Replaying a handoff must not check or latch the session again.
+    assert!(matches!(
+        store.start_hub_source_handoff(CUT, false).unwrap(),
+        CutOutcome::Row(row) if row.handoff_started
+    ));
+    assert!(store.session_cut_fence(SESSION).unwrap().is_none());
 }
 
 #[test]
