@@ -630,6 +630,45 @@ fn an_upload_that_ran_out_of_time_never_counts_as_a_stale_dedup_map() {
 }
 
 #[test]
+fn failed_waiting_upload_reads_quota_once_without_signing_in_again() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xd6) else { return };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    f.state.settings.test_cloud_url(&proxy.url());
+    proxy.set_refusal(Some(Box::new(|request| {
+        request
+            .json_body
+            .as_ref()
+            .and_then(|b| b["request"]["op"].as_str())
+            == Some("v3.commit_begin")
+    })));
+    let params = f.with(json!({"workerUrl": proxy.url()}));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert!(!runtime.block_on(drain_staged_backlog(Arc::clone(&f.state), params)));
+
+    let failure = f.store().last_publish_failure().unwrap().unwrap();
+    assert_eq!(failure.generation_seq, 2);
+    assert!(failure.used_bytes.is_some() && failure.quota_bytes.is_some());
+    let requests = proxy.take_requests();
+    let refused = requests
+        .iter()
+        .rposition(|request| request.refused)
+        .unwrap();
+    let after_refusal = &requests[refused + 1..];
+    let count = |method, suffix| {
+        after_refusal
+            .iter()
+            .filter(|r| r.method == method && r.path.split('?').next().unwrap().ends_with(suffix))
+            .count()
+    };
+    assert_eq!(
+        (count("GET", "/state"), count("POST", "/auth")),
+        (1, 0),
+        "{after_refusal:?}"
+    );
+}
+
+#[test]
 fn repeated_upload_lapses_report_progress_until_an_upload_finishes() {
     let _guards = serial();
     let Some(f) = Fixture::new(0xd0) else { return };
@@ -668,6 +707,58 @@ fn repeated_upload_lapses_report_progress_until_an_upload_finishes() {
     );
     let (_, detail, _, _) = f.state.health_report_with_summary();
     assert!(!detail.contains(notice), "{detail}");
+}
+
+#[test]
+fn resumed_upload_lapse_notice_counts_already_confirmed_objects_in_the_total() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xd7) else { return };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    let params = f.with(json!({"workerUrl": proxy.url()}));
+    proxy.set_fault(Some(Box::new(|request| {
+        (request.method == "PUT").then_some(ProxyFault::ClaimExpired)
+    })));
+    let (code, _) = f.state.backup_publish(&params).unwrap_err();
+    assert_eq!(code, engram_store::RESERVATION_ENDED_CODE);
+    proxy.set_fault(None);
+    proxy.take_requests();
+
+    f.write_module(200_001);
+    let staged = f.run(json!({"captureOnly": true})).unwrap();
+    let seq = staged["generation"].as_u64().unwrap();
+    let mut stop = params.clone();
+    stop["testStopAfterFirstUpload"] = json!(true);
+    f.state.backup_publish(&stop).unwrap_err();
+    let claims = proxy
+        .take_requests()
+        .into_iter()
+        .filter_map(|request| request.json_body)
+        .filter(|b| b["request"]["op"] == "v3.claim_batch")
+        .map(|b| b["request"]["claims"].as_array().unwrap().len())
+        .sum::<usize>();
+    let attempt = f.store().publication_attempt(seq).unwrap().unwrap();
+    let confirmed = f
+        .store()
+        .publication_upload_receipts(attempt.pub_id)
+        .unwrap()
+        .len();
+    assert_eq!(confirmed, 1);
+    assert!(claims > confirmed);
+
+    let mut resume = params.clone();
+    resume["testLapseStoredReservation"] = json!(true);
+    let (code, _) = f.state.backup_publish(&resume).unwrap_err();
+    assert_eq!(code, engram_store::RESERVATION_ENDED_CODE);
+    assert!(proxy
+        .take_requests()
+        .iter()
+        .all(|request| request.method != "PUT"));
+    let overview = f.state.backup_overview(&f.params).unwrap();
+    let sentence = overview["sentence"].as_str().unwrap();
+    assert!(
+        sentence.contains(&format!("The last upload sent {confirmed} of {claims} ")),
+        "{sentence}"
+    );
 }
 
 #[test]

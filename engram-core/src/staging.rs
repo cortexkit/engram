@@ -888,10 +888,8 @@ pub fn page_db_closure_need(
     }
 }
 
-/// The smallest closure the pages `capture` read could have had: one slot per
-/// distinct page digest under a Base map of every page. The page size is not
-/// in the capture status, but the staged item's length is exactly page count
-/// times page size.
+/// A capture against a head can keep more objects than a fully packed Base.
+/// Its page size is the staged item's length divided by its page count.
 #[cfg(feature = "capture-db")]
 fn captured_content_minimum(entry_id: &str, capture: &crate::capture_db::PageDbCapture) -> u64 {
     let page_count = u64::from(capture.status.page_count);
@@ -1826,11 +1824,12 @@ impl Staging<'_> {
                     head_maps
                         .record_closure(&entry.entry_id, &capture.items)
                         .map_err(StageError::GenerationClosureOverCap)?;
-                    head_maps.record_page_db_minimum(
-                        &entry.entry_id,
-                        closure_objects,
-                        captured_content_minimum(&entry.entry_id, &capture),
+                    // A capture without a head already checked that it emitted the minimum.
+                    let minimum = head.as_ref().map_or_else(
+                        || capture.status.closure_objects,
+                        |_| captured_content_minimum(&entry.entry_id, &capture),
                     );
+                    head_maps.record_page_db_minimum(&entry.entry_id, closure_objects, minimum);
                     journal.capture_cost.merge(capture.capture_cost);
                     let mut status = capture.status;
                     status.head_map_source = head.as_ref().map(|(_, source)| *source);

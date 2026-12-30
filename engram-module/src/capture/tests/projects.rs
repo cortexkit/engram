@@ -127,6 +127,56 @@ fn one_unreadable_file_costs_a_project_nothing_but_its_newest_version() {
 }
 
 #[test]
+fn one_project_capture_decodes_the_previous_journal_once() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, data_home, state, params)) = fleet_worker_fixture([0xde; 16]) else {
+        return;
+    };
+    let f = Fixture { data_home, state };
+    let selected = f.checkout("shop");
+    let other = f.checkout("other");
+    register_test_roots(&f.state, vec![selected.clone(), other.clone()]);
+    let base = f.state.backup_run_management(&params).unwrap();
+    assert_eq!(base["published"], true);
+    let base = base["generation"].as_u64().unwrap();
+    std::fs::write(selected.join("docs/note"), b"new").unwrap();
+    register_test_roots(&f.state, vec![selected.clone()]);
+
+    let account = f.state.enrollment().unwrap().account_id;
+    // The health refresh can read the newly published journal, not just the base.
+    let previous_filter = TEST_JOURNAL_RESUME_ONLY.with(|seq| seq.replace(Some(base)));
+    let before = TEST_JOURNAL_RESUME_COUNT.with(std::cell::Cell::get);
+    let run = f
+        .state
+        .backup_run_selected(
+            &params,
+            &mut capture::run::RunContext::new(engram_store::CaptureCaller::Management),
+            None,
+            Some(capture::project::ProjectCapture {
+                id: "shop",
+                account,
+            }),
+        )
+        .map_err(|error| error.legacy);
+    TEST_JOURNAL_RESUME_ONLY.with(|seq| seq.set(previous_filter));
+    let decodes = TEST_JOURNAL_RESUME_COUNT.with(std::cell::Cell::get) - before;
+    let journal = run_journal(&f.state, &run.unwrap());
+    assert_eq!(
+        contents(&journal, &repos::entry_id(&selected, "docs"))[0].1,
+        digest(b"new")
+    );
+    assert_eq!(
+        contents(&journal, &repos::entry_id(&other, "docs"))[0].1,
+        digest(b"first")
+    );
+    assert_eq!(decodes, 1, "base journal decodes per project capture");
+    drop(worker);
+}
+
+#[test]
 fn one_project_backup_reports_only_files_it_read_in_a_partly_unreadable_folder() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS

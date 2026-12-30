@@ -1538,6 +1538,8 @@ pub fn page_db_geometric_closure(page_count: u64, page_bytes: u32) -> u64 {
 /// It is exact: a capture without a head emits exactly this, and cap
 /// escalation reaches exactly this when it selects every slab.
 pub fn page_db_content_minimum(entry_id: &str, page_digests: &[[u8; 32]], page_bytes: u32) -> u64 {
+    #[cfg(test)]
+    CONTENT_MINIMUM_CALLS.with(|count| count.set(count.get() + 1));
     let slab_pages = slab_pages_for(page_bytes as usize);
     let (slots, map_objects) = map_leaves::consolidated_layout(
         page_digests,
@@ -1545,6 +1547,11 @@ pub fn page_db_content_minimum(entry_id: &str, page_digests: &[[u8; 32]], page_b
         LeafBudget::new(entry_id, page_bytes),
     );
     slots.div_ceil(slab_pages) as u64 + 1 + map_objects
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONTENT_MINIMUM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A floor of [`page_db_content_minimum`] that needs no page read: a Base map
