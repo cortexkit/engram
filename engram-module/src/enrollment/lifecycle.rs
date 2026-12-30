@@ -743,7 +743,7 @@ impl EngramState {
             )
         };
         let ceremony_guard = if restore {
-            crate::keystore::ceremony::try_lock().ok_or_else(busy)?
+            crate::keystore::ceremony::try_lock_for_restore().ok_or_else(busy)?
         } else {
             ceremony_lock()
         };

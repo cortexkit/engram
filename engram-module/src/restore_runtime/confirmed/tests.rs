@@ -173,6 +173,7 @@ struct Core {
     activity_unavailable: bool,
     activity_reply: Option<(FrameType, Value)>,
     activity_replies: std::collections::VecDeque<(FrameType, Value)>,
+    backup_seen_reply: Option<(FrameType, Value)>,
     run_unsupported: bool,
     different_reply_run: bool,
     running_replies_left: Option<usize>,
@@ -195,6 +196,7 @@ impl Core {
             activity_unavailable: false,
             activity_reply: None,
             activity_replies: Default::default(),
+            backup_seen_reply: None,
             run_unsupported: false,
             different_reply_run: false,
             running_replies_left: None,
@@ -211,6 +213,12 @@ impl Core {
     fn reply(&mut self, call: Value) -> (FrameType, Value) {
         self.requests.push(call.clone());
         let op = call["op"].as_str().unwrap();
+        if op == "restore.backup_seen" {
+            return self
+                .backup_seen_reply
+                .take()
+                .unwrap_or_else(|| (FrameType::Response, json!({"op":op})));
+        }
         if op == "restore.active" {
             if let Some(reply) = self
                 .activity_replies
@@ -372,6 +380,45 @@ fn connect_with_restore_calls(
         }
     });
     state
+}
+
+pub(in crate::restore_runtime) struct PreviewService(Arc<Mutex<Core>>);
+
+impl PreviewService {
+    pub fn connect(state: EngramState) -> (Arc<EngramState>, Self) {
+        let core = Arc::new(Mutex::new(Core::new(plan())));
+        (
+            connect_with_restore_calls(state, Arc::clone(&core), false),
+            Self(core),
+        )
+    }
+
+    pub fn reply_to_backup_seen(&self, ty: FrameType, reply: Value) {
+        assert!(self
+            .0
+            .lock()
+            .unwrap()
+            .backup_seen_reply
+            .replace((ty, reply))
+            .is_none());
+    }
+
+    pub fn take_exchanges(&self) -> Vec<Value> {
+        self.0
+            .lock()
+            .unwrap()
+            .exchanges
+            .drain(..)
+            .map(|exchange| {
+                let reply_type = match exchange.ty {
+                    FrameType::Response => "response",
+                    FrameType::Error => "error",
+                    other => panic!("unexpected service frame {other:?}"),
+                };
+                json!({"request":exchange.request,"reply_type":reply_type,"reply":exchange.reply})
+            })
+            .collect()
+    }
 }
 
 async fn invoke(state: &Arc<EngramState>, method: &str, params: Value) -> Result<Value, String> {

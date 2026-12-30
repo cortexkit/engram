@@ -1,3 +1,4 @@
+use super::super::confirmed::tests::PreviewService;
 use super::*;
 use crate::{control_flags, handle_frame, Frame, FrameType};
 use engram_core::{account, commit, control, envelope, jwt, ulid, wrapper};
@@ -9,6 +10,8 @@ use std::{
 };
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
+
+mod backup_seen;
 
 const RECORDINGS: &str =
     include_str!("../../../tests/vectors/claustrum-restore-key-v1-pretag/cases.json");
@@ -338,6 +341,19 @@ fn backup_objects_with_id(
     object: u8,
     damage: Option<&str>,
 ) -> (Backup, Vec<R2Fixture>) {
+    let (backup, fixtures, _) = make_backup(signer, device, head, rank, object, damage, NOW_US);
+    (backup, fixtures)
+}
+
+fn make_backup(
+    signer: &SigningKey,
+    device: [u8; 16],
+    head: [u8; 32],
+    rank: u8,
+    object: u8,
+    damage: Option<&str>,
+    capture_stamp: u64,
+) -> (Backup, Vec<R2Fixture>, commit::SignedCommit) {
     use commit::{CommitHeader, Entry, Item, ItemKind, SignedCommit};
     use envelope::{Encoding, ObjectContext, ObjectType};
     let id = [object; 16];
@@ -346,7 +362,7 @@ fn backup_objects_with_id(
             entry_id: format!("example/unit-{i:02}"),
             adapter_version: 1,
             class: 0,
-            capture_stamp: NOW_US + i * 1_000,
+            capture_stamp: capture_stamp + i * 1_000,
             cursor_authority: 0,
             items: vec![Item {
                 path: "private-name-hidden-from-the-preview".into(),
@@ -439,6 +455,7 @@ fn backup_objects_with_id(
             commit_hash: crate::hex32(&hash),
         },
         fixtures,
+        commit,
     )
 }
 
@@ -932,11 +949,11 @@ fn restore_preview_real_worker_dispatch_reads_without_enrollment_or_writes() {
     state.settings.test_cloud_url(&worker.base_url());
     state.restore_preview.enabled = true;
     state.restore_preview.recorded_vault = Some(recorded.clone());
-    let state = Arc::new(state);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
+    let (state, _service) = rt.block_on(async { PreviewService::connect(state) });
     let log = Log::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()

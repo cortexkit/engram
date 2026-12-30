@@ -744,7 +744,9 @@ fn the_scheduled_first_full_backup_waits_without_staging_on_a_metered_network_or
     use engram_core::scheduler::SchedulerInputs;
     let _slot = kdf();
     let _serial = lock_worker();
-    let f = Fixture::new(0x7c, true);
+    // Removing the first computer here would leave this one without a recovery
+    // key, and that sentence would take the place of the one tested.
+    let f = Fixture::new(0x7c, false);
     f.restore_a();
     let account = f.b.enrollment().unwrap().account_id;
     let store = f.b.store.as_ref().unwrap();

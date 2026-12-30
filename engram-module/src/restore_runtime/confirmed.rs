@@ -6,7 +6,7 @@ mod pin;
 mod preparation;
 pub(crate) mod reuse;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -53,7 +53,7 @@ impl Refusal {
         self
     }
 
-    fn legacy(self) -> (String, String) {
+    pub(super) fn legacy(self) -> (String, String) {
         (self.code, self.message)
     }
 }
@@ -174,11 +174,29 @@ async fn query_run(state: &EngramState, run: &str) -> Result<RestoreRunReply, Se
 }
 
 async fn ack(state: &EngramState, op: &str, body: Value) -> Answer<()> {
-    let reply = service(state, body).await.map_err(service_refusal)?;
+    acknowledge(state, op, body).await.map_err(service_refusal)
+}
+
+async fn acknowledge(state: &EngramState, op: &str, body: Value) -> Result<(), ServiceError> {
+    let reply = service(state, body).await?;
     if reply["op"] != op {
-        return Err(service_refusal(ServiceError::Unavailable));
+        return Err(ServiceError::Unavailable);
     }
     Ok(())
+}
+
+pub(super) async fn backup_seen(state: &EngramState, mut report: Value) -> Answer<()> {
+    const OP: &str = "restore.backup_seen";
+    report["op"] = json!(OP);
+    match acknowledge(state, OP, report).await {
+        // An older service does not need the report to answer a preview.
+        Ok(()) | Err(ServiceError::Older) => Ok(()),
+        Err(error @ ServiceError::RestoreUnavailable { .. }) => Err(service_refusal(error)),
+        Err(ServiceError::Unavailable | ServiceError::UnknownRun) => Err(refusal(
+            "restore_service_unavailable",
+            "CortexKit didn't answer. Try again.",
+        )),
+    }
 }
 
 fn service_refusal(error: ServiceError) -> Refusal {
