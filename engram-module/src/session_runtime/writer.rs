@@ -28,14 +28,15 @@ pub(crate) fn has_records_to_upload(store: &engram_store::EngramStore, session: 
 
 const STALE_CAS_CONTEXT: &str = "stale_cas_context";
 
-/// Runs once a pass over the named session has started and saved its journal.
+/// Runs after a pass over the named session has uploaded, before it decides
+/// whether records are left.
 /// Not thread-local, because the scheduler runs its passes on other threads.
 #[cfg(test)]
-pub(crate) static AFTER_PASS_START: std::sync::Mutex<Option<([u8; 16], AfterPassStart)>> =
+pub(crate) static BEFORE_PASS_ENDS: std::sync::Mutex<Option<([u8; 16], BeforePassEnds)>> =
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
-pub(crate) type AfterPassStart = Box<dyn FnMut(&EngramState) + Send>;
+pub(crate) type BeforePassEnds = Box<dyn FnMut(&EngramState) + Send>;
 
 #[cfg(test)]
 thread_local! {
@@ -371,16 +372,6 @@ impl EngramState {
             }
             (journal.stale_cas_header.is_some(), journal.writer_retry)
         };
-        #[cfg(test)]
-        if let Some((session, hook)) = AFTER_PASS_START
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-        {
-            if *session == session_ref {
-                hook(self);
-            }
-        }
         let result =
             self.attempt_session_writer_pass(target, ks, session_ref, force_fold, store, stale_cas);
         let mut lease_handover = false;
@@ -612,6 +603,16 @@ impl EngramState {
         store: &engram_store::EngramStore,
         session_ref: [u8; 16],
     ) -> Result<(), (String, String)> {
+        #[cfg(test)]
+        if let Some((session, hook)) = BEFORE_PASS_ENDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            if *session == session_ref {
+                hook(self);
+            }
+        }
         let _guard = FOLD_RECOVERY_LANE
             .lock()
             .map_err(|e| ("writer_fold_failed".into(), e.to_string()))?;

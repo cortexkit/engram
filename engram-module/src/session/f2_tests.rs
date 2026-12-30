@@ -677,7 +677,7 @@ mod session_v3_f2 {
         let _serial = SESSION_FIX_TESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let id = [0x99; 16];
+        let id = [0xc9; 16];
         let Some((worker, _path, state, _, params)) = session_v3_worker(id) else {
             return;
         };
@@ -686,8 +686,8 @@ mod session_v3_f2 {
         session_fix_acquire(&state, &target, id);
         session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
         door_admit(&state, id, 0, b"aa").unwrap();
-        let hook = |hook: Option<([u8; 16], crate::session_runtime::writer::AfterPassStart)>| {
-            *crate::session_runtime::writer::AFTER_PASS_START
+        let hook = |hook: Option<([u8; 16], crate::session_runtime::writer::BeforePassEnds)>| {
+            *crate::session_runtime::writer::BEFORE_PASS_ENDS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
         };
