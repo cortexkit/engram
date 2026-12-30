@@ -1,7 +1,11 @@
 //! Windows entry probes and volume identities. Reparse points are opened as
 //! objects, never traversed, so neither operation inspects an external tree.
 
-use std::{fs, io, os::windows::ffi::OsStrExt, path::Path};
+use std::{
+    fs, io,
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
@@ -20,24 +24,24 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
     Ok(value)
 }
 
+/// The verbatim form of `path`, which Windows also takes when it is long. Only
+/// the existing parent is resolved, never a link that `path` itself may be.
+fn verbatim(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a restore needs a path with a name",
+        ));
+    };
+    Ok(parent.canonicalize()?.join(name))
+}
+
 pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
-    fn wide_name(path: &Path) -> io::Result<Vec<u16>> {
-        let path = std::path::absolute(path)?;
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "rename requires a file name",
-            ));
-        };
-        // Canonicalize only the existing parent to obtain a verbatim path for
-        // long names. Neither final component is opened or resolved here.
-        wide(&parent.canonicalize()?.join(name))
-    }
-
-    let from = wide_name(from)?;
-    let to = wide_name(to)?;
+    let from = wide(&verbatim(from)?)?;
+    let to = wide(&verbatim(to)?)?;
     // SAFETY: both arguments are live, NUL-terminated UTF-16 paths. Zero flags
     // requests a same-volume move without replacing any destination.
     if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
@@ -46,7 +50,18 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn probe(path: &Path, single_file: bool) -> Result<(), (std::path::PathBuf, io::Error)> {
+pub(crate) fn probe(path: &Path, single_file: bool) -> Result<(), (PathBuf, io::Error)> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err((path.into(), error)),
+        Ok(_) => {}
+    }
+    let long = verbatim(path).map_err(|error| (path.into(), error))?;
+    probe_at(path, &long, single_file)
+}
+
+/// `path` is the verbatim form of `shown`, which is what a refusal names.
+fn probe_at(shown: &Path, path: &Path, single_file: bool) -> Result<(), (PathBuf, io::Error)> {
     fn visit(path: &Path, share: u32) -> io::Result<()> {
         let name = wide(path)?;
         // SAFETY: name is terminated and live. OPEN_REPARSE_POINT avoids
@@ -73,7 +88,7 @@ pub(crate) fn probe(path: &Path, single_file: bool) -> Result<(), (std::path::Pa
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err((path.into(), error)),
+        Err(error) => return Err((shown.into(), error)),
     };
     // A single-file rename is compatible with readers that grant delete
     // sharing. Moving a tree retains the conservative exclusive checks for
@@ -83,11 +98,11 @@ pub(crate) fn probe(path: &Path, single_file: bool) -> Result<(), (std::path::Pa
     } else {
         0
     };
-    visit(path, share).map_err(|error| (path.into(), error))?;
+    visit(path, share).map_err(|error| (shown.into(), error))?;
     if metadata.is_dir() && !crate::native_paths::is_link(&metadata) {
-        for child in fs::read_dir(path).map_err(|error| (path.into(), error))? {
-            let child = child.map_err(|error| (path.into(), error))?;
-            probe(&child.path(), false)?;
+        for child in fs::read_dir(path).map_err(|error| (shown.into(), error))? {
+            let child = child.map_err(|error| (shown.into(), error))?;
+            probe_at(&shown.join(child.file_name()), &child.path(), false)?;
         }
     }
     Ok(())

@@ -817,7 +817,11 @@ fn local_files(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
             let path = entry.path();
             if entry.file_type().unwrap().is_dir() {
                 walk(root, &path, out);
-            } else if entry.file_type().unwrap().is_file() {
+            } else if entry.file_type().unwrap().is_file()
+                // SQLite's index of its log holds nothing of its own, changes
+                // when somebody reads, and Windows refuses its locked bytes.
+                && !path.to_string_lossy().ends_with("-shm")
+            {
                 out.push((
                     path.strip_prefix(root).unwrap().to_owned(),
                     std::fs::read(path).unwrap(),
