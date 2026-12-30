@@ -462,6 +462,17 @@ both forever.
   verified wire beside the root. A local not-found falls through to the next
   source; any other local error, or a cloud transport or auth failure, is a
   fetch failure, never "missing".
+- *First backup after a restore.* Admission records the verified backup's
+  immutable identity alongside the restore run. Until this computer uploads
+  a full backup, capture can reuse digests, database page maps and index pieces
+  from that source. It reads the signed root and index from the cloud and names
+  the retained source in its reservation, alongside its own head if it has one.
+  The local head alone supplies carried entries and the predecessor for commit.
+  If cloud storage cannot answer whether the source is available, capture retries
+  instead of uploading everything. A missing or damaged source is forgotten; a
+  staged upload that still needs it is captured again.
+  The first full backup waits rather than staging a full copy while the network
+  is metered and uploads are not allowed on it.
 - *Rollback is one-way.* A daemon below the build that introduced
   `PIECED_INDEX` fails closed on a pieced generation, which breaks its dedup
   rebuild and PageDb head-map read, so rolling the daemon back past that build

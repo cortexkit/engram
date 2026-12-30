@@ -15,6 +15,7 @@ use crate::{control_flags, keystore::KeystoreFile, test_support::bind_operator, 
 
 mod half_placed;
 mod join;
+mod restored_reuse;
 mod vectors;
 
 const RUN: &str = "rr_confirmed_fixture";

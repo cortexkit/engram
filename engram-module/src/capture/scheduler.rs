@@ -506,6 +506,18 @@ where
     // cached before arbitration, so neither guard priority nor health needs to
     // repeat the filesystem walk or approximate the environment-sensitive gate.
     let params = capture_params(network_upload);
+    if crate::restore_runtime::confirmed::reuse::awaiting_first_full_account(state).is_some_and(
+        |account| {
+            !network_upload
+                || super::restored_base::stage_only(&params)
+                || state.store.as_ref().is_some_and(|store| {
+                    backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())
+                        .is_err()
+                })
+        },
+    ) {
+        return None;
+    }
     let admission = match admit_backup(state) {
         Ok(admission) => admission,
         Err((code, _)) => {

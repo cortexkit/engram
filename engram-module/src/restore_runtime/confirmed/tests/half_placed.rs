@@ -467,6 +467,7 @@ fn settings_that_are_only_earlier_copies_keep_their_time_and_one_module_alone_is
     let _slot = kdf();
     let (home, state) = fleet_backup_test_fixture();
     let _cleanup = crate::ProvisionalDirectory::new(home.clone());
+    crate::startup::catalog::write_catalog(&home.join("engram")).unwrap();
     write_fleet_module(&home, MODULE_NAME, "cingulate/tree", 0x11);
     let settings = crate::config::config_home().unwrap().join("cortexkit");
     fs::create_dir_all(&settings).unwrap();

@@ -355,6 +355,7 @@ pub(crate) fn handle(
     // The cloud no longer holds anything this device's backup or session state
     // refers to, so that state goes too.
     if journal.phase == "cloud_complete" {
+        crate::restore_runtime::confirmed::reuse::forget(state, None)?;
         // Unless this device already has a head on the wiped account. The wipe
         // removed every head, so a head now can only come from a publish after
         // the wipe, and clearing local state would erase that backup's records
@@ -821,6 +822,7 @@ fn clear_after_credit_deletion(
     ks: &keystore::Keystore,
     clear: impl FnOnce() -> Result<bool, engram_store::EngramStoreError>,
 ) -> Result<bool, (String, String)> {
+    crate::restore_runtime::confirmed::reuse::forget(state, None)?;
     if let Some(kf) = state.keystore.as_ref() {
         crate::publication::newest_backup::forget(kf)?;
     }

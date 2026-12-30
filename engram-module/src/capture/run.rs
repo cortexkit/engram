@@ -1,4 +1,5 @@
 use super::project::ProjectCapture;
+use super::restored_base::{self, RestoredBase};
 use crate::management::{
     app_causes::BackupObservation,
     started::{OperationRefusal, OperationReply},
@@ -73,6 +74,7 @@ pub(crate) struct RunContext {
     /// Already captured again because the cloud no longer had, or no longer
     /// held for this upload, what the staged backup relied on. Once per run.
     recaptured_for_lost_objects: bool,
+    recaptured_without_restore: bool,
     /// This run is on record as one with rejected module lists, so a later
     /// attempt must not count it again.
     rejection_recorded: bool,
@@ -91,6 +93,7 @@ impl RunContext {
             scheduled_upload: None,
             recaptured_for_new_base: false,
             recaptured_for_lost_objects: false,
+            recaptured_without_restore: false,
             rejection_recorded: false,
             carried_times_estimated: Default::default(),
             observation: None,
@@ -200,6 +203,11 @@ impl EngramState {
                 backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())
                     .map_err(OperationRefusal::before)?;
             }
+        }
+        if (restored_base::stage_only(params) || run.scheduled_upload == Some(false))
+            && crate::restore_runtime::confirmed::reuse::awaiting_first_full(self)
+        {
+            return Err(OperationRefusal::before(restored_base::waiting()));
         }
         let environment = if project.is_some() {
             None
@@ -455,7 +463,7 @@ impl EngramState {
         run.observation = None;
         self.backup_activity.reading();
         self.forget_upload_outage();
-        repo_budget::run(&mut repo_budget::DaemonLog, |repo_budget| {
+        let result = repo_budget::run(&mut repo_budget::DaemonLog, |repo_budget| {
             self.backup_run_attempt_selected(
                 params,
                 capture_cost,
@@ -464,7 +472,20 @@ impl EngramState {
                 run,
                 project,
             )
-        })
+        });
+        if matches!(&result, Err((code, _)) if code == restored_base::RECAPTURE)
+            && !run.recaptured_without_restore
+        {
+            run.recaptured_without_restore = true;
+            return self.backup_run_selected_inner(
+                params,
+                capture_cost,
+                manifest_upload_limit,
+                run,
+                project,
+            );
+        }
+        result
     }
 
     #[cfg(test)]
@@ -541,7 +562,8 @@ impl EngramState {
             "keystore disappeared during head reconciliation".into(),
         ))?;
         ks.require_current_bmks()?;
-        // All reuse providers and the immutable CAS base share this selection.
+        // The local head alone supplies carried entries and the immutable
+        // compare-and-swap base for publishing.
         // The rows of uploaded backups outlive a purge, but their data doesn't.
         let published_head = if ks.cloud_purged {
             None
@@ -1026,8 +1048,13 @@ impl EngramState {
         // or corrupt cache costs duplicate uploads, never correctness).
         let mut dedup = engram_core::dedup::DedupMap::default();
         let mut published_tips = HeadMapTips::new();
-        // Capture-time dedup truth: ALWAYS reset the map to the newest
-        // published head's manifest entries before capture. The map is warmed
+        let mut restored = if run.recaptured_without_restore {
+            None
+        } else {
+            RestoredBase::read(self, &ks, store, cloud_factory)?
+        };
+        // Reset the map to a cloud-backed manifest before capture: the restored
+        // one when it applies, otherwise the newest local publication. The map is warmed
         // with this capture's own just-minted object ids and persisted BEFORE
         // the publish runs; if that publish then fails for any reason other
         // than stale_dedup_plan (e.g. a storage ceiling refusal, transient network),
@@ -1038,8 +1065,8 @@ impl EngramState {
         // per capture; the lost cross-unpublished-generation dedup is
         // acceptable (duplicate uploads are waste, never incorrect).
         //
-        // A CLOUD DEVICE WITH NO PUBLISHED HEAD STARTS EMPTY, and that is what
-        // the branches below encode: nothing is cloud-live, so the only rows a
+        // A cloud device with neither a restore base nor a published head
+        // starts empty, so the only rows a
         // stored map could hold are ones an earlier capture warmed and whose
         // publish never landed -- every one of them Pending or DeletePending in
         // the cloud. Reusing one is refused (`object_being_deleted`); the
@@ -1062,7 +1089,10 @@ impl EngramState {
         // None skips both, and the capture proceeds with an empty map against
         // a genesis plan -- the full re-upload the guard was built to prevent,
         // staged in full and then swept when the head CAS refuses it.
-        if let Some(newest) = published_head.as_ref() {
+        if let Some(base) = restored.as_mut() {
+            dedup = std::mem::take(&mut base.map);
+            published_tips = std::mem::take(&mut base.tips);
+        } else if let Some(newest) = published_head.as_ref() {
             // Phase writes bracket the intervals that are otherwise silent. The
             // rebuild's slab fetch is the longest of them and had no surface at
             // all: during one it took a process sample to tell fetching from
@@ -1214,7 +1244,7 @@ impl EngramState {
                     // Database pages are reused from the page list, not from
                     // the map above. Without its list the database is uploaded
                     // whole, once, and leaves the lost pages behind.
-                    if !excluded.is_empty() {
+                    if restored.is_none() && !excluded.is_empty() {
                         published_tips.retain(|entry_id, _| {
                             let lost = base.unreadable.contains_key(entry_id)
                                 || base.journal.entries.get(entry_id).is_some_and(|items| {
@@ -1433,18 +1463,21 @@ impl EngramState {
         // generation sequence does not exist until after the walk.
         let capture_id = hex16(&pub_id);
         let mut hold = capture_hold::wire_capture_hold(&self.connection_file_path);
-        // PageDb entries patch against the PUBLISHED head's page map. The head
-        // is read here, before capture, and is the same one the publish below
-        // names as `expected_head`. With no head every PageDb entry is a Base.
+        // PageDb entries patch against the reuse base's map, which can come
+        // from the restored backup without changing the head publishing compares against.
         let publication_head = published_head.as_ref().map(generation_commit_ref);
+        let reuse_manifest = restored
+            .as_ref()
+            .map(|base| base.manifest_id)
+            .or_else(|| publication_head.as_ref().map(|head| head.object_id));
         let head_map_bmk = ks.bmk_for_epoch(0).ok_or((
             "keystore_corrupt".to_string(),
             "epoch-zero BMK required for the page-map cache".to_string(),
         ))?;
         let mut published_head_maps = None;
         let mut no_published_head = engram_core::staging::NoPublishedHead;
-        let head_maps: &mut dyn engram_core::staging::PageDbHeadMaps = match &publication_head {
-            Some(head) => {
+        let head_maps: &mut dyn engram_core::staging::PageDbHeadMaps = match reuse_manifest {
+            Some(head_manifest_id) => {
                 // Only a lookup hint: without it the reader walks every
                 // staging directory, which finds the same objects.
                 let head_staging_dir = published_head
@@ -1461,10 +1494,12 @@ impl EngramState {
                         cloud: std::cell::OnceCell::new(),
                         used_cloud: std::cell::Cell::new(false),
                         outage: std::cell::Cell::new(false),
+                        cloud_errors_unanswered: restored.is_some(),
                     },
                     cache: page_map_cache(kf, &ks, &head_map_bmk),
-                    head_manifest_id: head.object_id,
+                    head_manifest_id,
                     tips: published_tips,
+                    map_read_failed: false,
                 })
             }
             None => &mut no_published_head,
@@ -1640,7 +1675,20 @@ impl EngramState {
         // PageDb, filetrees that declare `capture=after_databases`, and finally
         // the folders that people fill.
         for pass in fleet_passes {
-            capture_pass(pass, &mut budgeted, &mut journal, repo_budget)?;
+            if let Err(failure) = capture_pass(pass, &mut budgeted, &mut journal, repo_budget) {
+                if let Some(base) = &restored {
+                    if failure.0 == "head_page_map_unavailable" {
+                        drop(budgeted);
+                        return Err(restored_base::page_map_failure(
+                            self,
+                            base,
+                            published_head_maps.as_ref(),
+                            failure,
+                        ));
+                    }
+                }
+                return Err(failure);
+            }
         }
         for (entry_id, (module_id, items)) in copies_for_last {
             use engram_core::staging::PageDbHeadMaps as _;
@@ -2057,7 +2105,7 @@ impl EngramState {
         };
         // Every capture writes the pieced index: a small signed root plus
         // sealed index pieces, at least one per packing group. Pieces reuse
-        // the newest published root's rows by piece digest with unchanged
+        // the reuse base's rows by piece digest with unchanged
         // bindings and no re-seal; an unpieced base seals every piece fresh.
         // Member reuse is capture-only and is not serialized in the dedup map.
         // Release the previous head's per-file rows before index packing.
@@ -2127,13 +2175,16 @@ impl EngramState {
         capture_skips.retain(|skip| !omitted_in_place.contains(&skip.entry_id));
         capture_skips.extend(repo_budget.skips(&journal, closure_limit));
         repo_budget::refresh_skips(&journal, &filled_by_people, &mut capture_skips);
-        let mut base_rows: std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> =
+        let mut base_rows = if let Some(base) = restored.as_mut() {
+            std::mem::take(&mut base.pieces)
+        } else {
             match published_head.as_ref() {
                 Some(base) => {
                     base_piece_reuse_map(kf, &ks, base, capture_cloud(&ks), &capture_verifier)
                 }
                 None => Default::default(),
-            };
+            }
+        };
         // A refused piece must be sealed again, even when its plaintext digest
         // still matches a piece in the previous manifest.
         exclude_refused_piece_rows(&mut base_rows, &replan_exclusions);
@@ -2476,6 +2527,13 @@ impl EngramState {
         let mut barrier_ids: Vec<[u8; 16]> = Vec::with_capacity(new_piece_ids.len() + 1);
         barrier_ids.extend(new_piece_ids.iter().copied());
         barrier_ids.push(manifest_object_id);
+        let sources = restored
+            .as_ref()
+            .map(|base| {
+                let own = store.newest_publication_head().map_err(store_error)?;
+                base.publication_sources(ks.device_pseudonym, own.as_ref())
+            })
+            .transpose()?;
         let (seq, journal_bytes) = commit_generation_after_staging_barrier(
             &staging,
             &journal,
@@ -2483,7 +2541,7 @@ impl EngramState {
             &barrier_ids,
             backup_source.is_some(),
             || {
-                store.record_generation_with_trigger(
+                store.record_generation_with_sources(
                     reservation,
                     pub_id,
                     commit_hash,
@@ -2500,6 +2558,7 @@ impl EngramState {
                         CaptureCaller::Unknown => None,
                     },
                     scope,
+                    sources.as_deref(),
                 )
             },
         )?;

@@ -925,9 +925,8 @@ impl EngramState {
     }
 
     /// The generation a capture carries entries forward from; `None` when
-    /// there is none. `published` is the capture's one selected newest
-    /// published head, the same one every other reuse source uses, so carried
-    /// entries can only come from a generation retention still protects. See
+    /// there is none. `published` is this computer's newest uploaded head.
+    /// Another computer's backup may supply reusable objects, never entries. See
     /// `carry_forward_rejected_modules` for the local-only fallback and why
     /// an unreadable base refuses the capture. `not_captured` names the
     /// modules or entries being carried, for that refusal's message.

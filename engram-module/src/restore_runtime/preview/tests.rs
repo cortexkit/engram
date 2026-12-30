@@ -225,6 +225,9 @@ async fn restore_preview_caller_classes_are_checked_before_vault_access() {
     local_module.local_module = true;
     let reserved =
         binding(serde_json::from_value(json!({"kind":"reserved","module_id":"alfonso"})).unwrap());
+    let mut other_app = binding(Principal::Direct);
+    other_app.principal = None;
+    other_app.operator_app = Some(subc_protocol::peer::OperatorApp::new("another-app", 42));
     for (caller, method) in [
         (binding(Principal::Direct), TRY),
         (binding(claustrum()), SOURCES),
@@ -232,6 +235,7 @@ async fn restore_preview_caller_classes_are_checked_before_vault_access() {
         (paired, SOURCES),
         (local_module, INVENTORY),
         (reserved, TRY),
+        (other_app, SOURCES),
     ] {
         let (ty, value) = dispatch(&state, caller, method, json!({})).await;
         assert_eq!(ty, FrameType::Error);
@@ -815,6 +819,84 @@ impl std::io::Write for Log {
 
 fn try_reply(recorded: &RecordedVault, case: &str) -> Value {
     serde_json::from_str(recorded.recorded("try", case, "reply_utf8")).unwrap()
+}
+
+#[test]
+fn restore_key_try_reopens_copy_when_history_moves_during_download() {
+    let Some(fixture) = JoinFixture::start() else {
+        return;
+    };
+    let proxy = worker::proxy::RecordingProxy::start(fixture.worker.base_url()).unwrap();
+    let target = fixture.target();
+    let account = fixture.account;
+    let recovery = SigningKey::from_bytes(&RECOVERY_SEED);
+    let bootstrap = SigningKey::from_bytes(&[0x76; 32]);
+    let reset = control::sign_record(
+        control::record_hash(&fixture.genesis),
+        1,
+        &recovery,
+        control::RecordBody::RecoveryReset {
+            new_device_pubkey: bootstrap.verifying_key().to_bytes(),
+            device_pseudonym: [0x76; 16],
+            recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+            wrapper_epoch: 0,
+            ts: NOW_US,
+        },
+    );
+    let mut append = Some(Box::new(move || {
+        target
+            .recovery_reset_append(&account, &control::record_to_bytes(&reset))
+            .unwrap();
+    }) as Box<dyn FnOnce() + Send>);
+    proxy.hold_responses(Box::new(move |request| {
+        if request.method == "GET" && request.path.starts_with("/wrapper/") {
+            append.take()
+        } else {
+            None
+        }
+    }));
+    let (home, mut state) = crate::test_support::ceremony_test_state();
+    let _cleanup = crate::ProvisionalDirectory::new(home);
+    fixture.configure(&mut state, "rr_unused", &proxy.url());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    assert_eq!(
+        rt.block_on(JoinFixture::try_key(&Arc::new(state)))["result"]["state"],
+        "opens"
+    );
+    assert_eq!(
+        proxy
+            .take_requests()
+            .iter()
+            .filter(|request| request.path.starts_with("/wrapper/"))
+            .count(),
+        2,
+        "opens must come from a fresh read of the copy after the head changes"
+    );
+}
+
+#[test]
+fn restore_sources_does_not_reuse_preview_opened_with_another_key() {
+    let Some(fixture) = JoinFixture::start() else {
+        return;
+    };
+    let (home, mut state) = crate::test_support::ceremony_test_state();
+    let _cleanup = crate::ProvisionalDirectory::new(home);
+    fixture.configure(&mut state, "rr_unused", &fixture.worker.base_url());
+    let state = Arc::new(state);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    assert!(rt.block_on(JoinFixture::sources(&state))["result"].is_object());
+    assert!(state.restore_preview.slot.lock().unwrap().opened.is_some());
+
+    // The vault now holds a different key, not the one that opened our cache.
+    JoinFixture::key_mode(&state, 1);
+    let reply = rt.block_on(JoinFixture::sources(&state));
+    assert_eq!(reply["code"], "recovery_other_key");
 }
 
 #[test]

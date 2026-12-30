@@ -57,6 +57,8 @@ pub(super) struct Complete {
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Ledger {
     pub runs: BTreeMap<String, RunRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse: Option<super::reuse::RestoreReuse>,
 }
 
 fn storage_error() -> Refusal {

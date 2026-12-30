@@ -5,6 +5,7 @@ pub(crate) mod manifest;
 pub(crate) mod page_maps;
 pub(crate) mod project;
 pub(crate) mod published_base;
+pub(crate) mod restored_base;
 pub(crate) mod run;
 pub(crate) mod scheduler;
 pub(crate) mod set_aside;
