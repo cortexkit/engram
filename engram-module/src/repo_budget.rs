@@ -604,14 +604,14 @@ mod tests {
             .unwrap();
         assert_eq!(omitted, [(large.clone(), false)]);
         assert!(!budget.skipped.contains_key(&small));
-        let skips = budget.skips(&Default::default(), limit);
+        let skips = budget.skips(&Default::default(), limit, |_| None);
         assert_eq!(skips.len(), 1);
         assert_eq!(skips[0].entry_id, large);
         let skip = skip_json(&skips[0]);
         assert_eq!(skip["cause"], "repo_over_backup_limit");
         assert_eq!(skip["projectedObjects"], limit + 100);
         assert_eq!(skip["carried"], false);
-        assert!(skips[0].reason.contains(&crate::format_thousands(limit)));
+        assert_eq!(skip["limit"], limit);
     }
 
     /// A repo the projection charges nothing for (one not captured yet, whose
