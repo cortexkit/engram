@@ -6,12 +6,18 @@ use std::{
 
 use super::{super::tests::TestStore, *};
 
+mod joining;
+
 const CUT: [u8; 16] = [3; 16];
 const NEXT: [u8; 16] = [4; 16];
 const SESSION: [u8; 16] = [5; 16];
 const MIB: usize = 1024 * 1024;
 
 fn queue(store: &EngramStore, id: [u8; 16]) {
+    queue_mode(store, id, ReceiverMode::Staged);
+}
+
+fn queue_mode(store: &EngramStore, id: [u8; 16], mode: ReceiverMode) {
     store
         .with_conn_fenced(|conn| {
             insert_takeover(
@@ -23,7 +29,7 @@ fn queue(store: &EngramStore, id: [u8; 16]) {
                     sealed_key: vec![3; 80],
                 },
                 [6; 16],
-                ReceiverMode::Staged,
+                mode,
             )
         })
         .unwrap();
@@ -322,28 +328,20 @@ fn staged_manifest_saves_latch_and_refuses_a_second_fence_atomically() {
 }
 
 #[test]
-fn staged_nonempty_live_stream_has_no_copy_plan_and_never_uses_in_place() {
+fn staged_matching_nonempty_live_stream_is_copied_without_an_in_place_import() {
     let dir = TestStore::new("staged-does-not-overwrite-live");
     let store = EngramStore::open(&dir.descriptor()).unwrap();
     let stream = "reserved:item";
     let raw = engram_core::session_index::encode_record_frame(stream, 0, b"live").unwrap();
     store.append_session_wal(SESSION, &raw).unwrap();
     let before = store.read_session_wal(SESSION, 1, 1).unwrap();
+    let offsets = store.session_stream_offsets(SESSION).unwrap();
     queue(&store, CUT);
     let first = item(0, stream, &[(1, 4)], b"live");
     install(&store, CUT, &[item(0, stream, &[(1, 4)], b"live")]);
-    let error = store
-        .import_hub_takeover_stream_with_progress(
-            CUT,
-            &first,
-            None,
-            128,
-            || Ok(&b"live"[..]),
-            || panic!("a stream without a copy plan progressed"),
-        )
-        .unwrap_err();
-    assert!(error.to_string().contains("no staged copy plan"), "{error}");
+    import(&store, &first, b"live");
     assert_eq!(store.read_session_wal(SESSION, 1, 1).unwrap(), before);
-    assert_eq!(candidate_count(&store, 0), 0);
+    assert_eq!(candidate_count(&store, 0), 1);
+    assert_eq!(store.session_stream_offsets(SESSION).unwrap(), offsets);
     assert!(store.hub_takeover_running(CUT).unwrap());
 }

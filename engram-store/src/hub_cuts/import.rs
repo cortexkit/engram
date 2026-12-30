@@ -187,6 +187,34 @@ fn is_pending(
     )
 }
 
+fn stream_empty_at_start(
+    conn: &rusqlite::Connection,
+    history: &ResolvedHistory<'_>,
+    item: &HubImportItem<'_>,
+    before: &Fingerprint,
+) -> rusqlite::Result<bool> {
+    if before.end.is_some() || before.floor.is_some() {
+        return Ok(false);
+    }
+    let indexed: bool = conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {} WHERE session_ref=?1 AND stream=?2)",
+            history.index
+        ),
+        params![item.session_ref, item.stream],
+        |r| r.get(0),
+    )?;
+    if indexed {
+        return Ok(false);
+    }
+    let mut empty = true;
+    visit_unindexed_wal(conn, item.session_ref, |_, frame| {
+        empty &= frame.stream != item.stream;
+        Ok(())
+    })?;
+    Ok(empty)
+}
+
 fn overlap_conflict() -> rusqlite::Error {
     store_conflict("cut_import_conflict")
 }
@@ -837,6 +865,11 @@ impl EngramStore {
                     return Err(history_changed());
                 }
                 if first {
+                    let started: bool = conn.query_row(
+                        "SELECT started FROM session_hub_takeover_streams WHERE cut_id=?1 AND object_index=?2",
+                        params![id, sql_u64(item.index)?], |r| r.get(0),
+                    )?;
+                    let empty = !started && stream_empty_at_start(conn, &history, item, &expected)?;
                     overlap.apply_prefix(conn, &history, item, &expected)?;
                     // An import that goes on after an interruption keeps the end from
                     // its first start, because its own records are here by now.
@@ -846,9 +879,10 @@ impl EngramStore {
                         .transpose()?;
                     conn.execute(
                         "UPDATE session_hub_takeover_streams
-                         SET end_before=CASE WHEN started=0 THEN ?3 ELSE end_before END,started=1
+                         SET end_before=CASE WHEN started=0 THEN ?3 ELSE end_before END,
+                             empty_at_start=CASE WHEN started=0 THEN ?4 ELSE empty_at_start END,started=1
                          WHERE cut_id=?1 AND object_index=?2",
-                        params![id, sql_u64(item.index)?, end],
+                        params![id, sql_u64(item.index)?, end, empty],
                     )?;
                 }
                 let floor = overlap.local_floor.min(item.floor);
