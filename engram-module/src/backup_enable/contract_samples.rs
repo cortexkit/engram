@@ -171,9 +171,7 @@ async fn overview_causes_record_setup_update_on_reply_and_watch() {
     let legacy_event: LegacyOverview = serde_json::from_slice(&watch_frame.body).unwrap();
     assert_eq!(legacy_reply.result, expected);
     assert_eq!(legacy_event, expected);
-    app.state.backup_setup.stop();
-    drop(app);
-    std::fs::remove_dir_all(path).unwrap();
+    crate::test_support::close_watched_route(Arc::clone(&app.state), app, &path).await;
 }
 
 #[tokio::test]
