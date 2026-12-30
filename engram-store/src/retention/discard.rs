@@ -243,7 +243,8 @@ impl EngramStore {
         waiting_only: bool,
         enrolled_account: Option<[u8; 16]>,
     ) -> Result<u64, EngramStoreError> {
-        self.with_session_change(Some(session), |conn| {
+        let mut may_reclaim = false;
+        let end = self.with_session_change(Some(session), |conn| {
             let isolated = hub_cuts::old_container::exists(conn, session)?;
             let cloud_backup = cloud_backup && !isolated;
             let verification_pending = verification_pending && !isolated;
@@ -268,6 +269,7 @@ impl EngramStore {
             let prechecked = if !waiting_only && hub_cuts::held::needs_discard_check(conn, session)? {
                 let handed_off = check_cuts(conn, session)?;
                 hub_cuts::held::retire(conn, session, Some(stream))?;
+                may_reclaim = true;
                 Some(handed_off)
             } else {
                 None
@@ -351,7 +353,11 @@ impl EngramStore {
             }
             note_if_empty()?;
             Ok(end)
-        })
+        })?;
+        if may_reclaim {
+            self.wake_history_cleanup();
+        }
+        Ok(end)
     }
 
     pub fn session_cloud_discard_target(

@@ -201,7 +201,7 @@ impl EngramStore {
         &self,
         attempt: &OldContainerDeletion,
     ) -> Result<bool, EngramStoreError> {
-        self.with_session_change(Some(attempt.session), |conn| {
+        self.with_cleanup_change(Some(attempt.session), |conn| {
             if !eligible(conn, attempt)? {
                 return Ok(false);
             }

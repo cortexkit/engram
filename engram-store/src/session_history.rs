@@ -21,6 +21,7 @@ pub(crate) enum HistoryScope {
     AllLive,
     Live([u8; 16]),
     Cut([u8; 16], [u8; 16]),
+    Physical(SessionHistoryGeneration),
 }
 
 /// The four parts of one selection of session history.
@@ -66,6 +67,10 @@ impl HistoryTables {
 pub struct SessionHistoryGeneration(Option<i64>);
 
 impl SessionHistoryGeneration {
+    pub(crate) fn from_sql_id(id: Option<i64>) -> Self {
+        Self(id)
+    }
+
     pub(crate) fn sql_id(self) -> Option<i64> {
         self.0
     }
@@ -330,6 +335,7 @@ pub(crate) fn resolve_history(
             HistoryScope::Cut(session, cut) => conn.query_row(
                 "SELECT generation_id FROM session_cut_generations WHERE cut_id=?1 AND session_ref=?2",
                 params![cut, session], |r| r.get(0)).optional()?.flatten(),
+            HistoryScope::Physical(generation) => generation.sql_id(),
             HistoryScope::AllLive => None,
         };
         let selection = if matches!(scope, HistoryScope::AllLive)
