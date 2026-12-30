@@ -928,14 +928,43 @@ fn a_restore_after_a_signed_deletion_stays_whole_real_worker() {
 
 #[tokio::test(start_paused = true)]
 async fn password_restore_restart_refuses_reads_and_accept_until_abort() {
+    password_restore_without_ticket(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn staged_password_restore_without_ticket_stays_closed_until_abort() {
+    password_restore_without_ticket(true).await;
+}
+
+async fn password_restore_without_ticket(staged: bool) {
     let (dir, state) = setup();
     let bytes = password_archive(ARCHIVE);
     import_copy(&dir.0, ARCHIVE, &bytes, "password");
     let ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
     let params = request(RESTORE, ARCHIVE, Some(&ticket));
     call(&state, "cut.takeover", &params).unwrap();
+    if staged {
+        database(&dir.0)
+            .execute("DELETE FROM session_in_place_takeovers", [])
+            .unwrap();
+    }
     import_first_stream(&state, &dir.0, &params).await;
     assert!(call(&state, "cut.read", &params).is_ok());
+    if staged {
+        let db = database(&dir.0);
+        for (table, count) in [
+            ("session_archive_restore_links", 0),
+            ("session_staged_archive_restore_links", 1),
+            (engram_store::test_history_tables().records, 0),
+        ] {
+            assert_eq!(
+                db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                count
+            );
+        }
+    }
     drop(state);
 
     // A kill can leave ciphertext on disk because the spool guard never drops.

@@ -188,7 +188,7 @@ fn version_92_history_renames_in_place_and_old_sql_fails_closed() {
 }
 
 #[test]
-fn new_takeover_is_marked_but_unmarked_jobs_cannot_install_even_an_empty_manifest() {
+fn new_takeover_is_marked_but_unmarked_jobs_install_only_as_staged() {
     let dir = crate::tests::store_dir();
     let store = EngramStore::open(&crate::tests::descriptor_at(&dir)).unwrap();
     let request = crate::HubTakeoverRequest {
@@ -208,19 +208,24 @@ fn new_takeover_is_marked_but_unmarked_jobs_cannot_install_even_an_empty_manifes
             Ok(())
         })
         .unwrap();
-    let state = store.hub_takeover(from_old_program).unwrap().unwrap();
-    for _ in 0..2 {
-        assert_eq!(
-            store
-                .install_hub_manifest(from_old_program, &[], None)
-                .unwrap(),
-            HubManifestInstall::AwaitingStagedImport
-        );
-        assert_eq!(
-            store.hub_takeover(from_old_program).unwrap().unwrap(),
-            state
-        );
-    }
+    assert_eq!(
+        store
+            .install_hub_manifest(from_old_program, &[], None)
+            .unwrap(),
+        HubManifestInstall::Ready
+    );
+    assert_eq!(
+        store.hub_takeover(from_old_program).unwrap().unwrap().phase,
+        HubTakeoverPhase::Taken
+    );
+    store
+        .inner
+        .with_conn(|conn| {
+            assert_eq!(table_rows(conn, "session_hub_takeover_jobs")?.len(), 1);
+            assert_eq!(table_rows(conn, "session_staged_takeover_jobs")?.len(), 1);
+            Ok(())
+        })
+        .unwrap();
     store.abort_hub_takeover(from_old_program).unwrap();
     assert_eq!(
         store.hub_takeover(from_old_program).unwrap().unwrap().phase,
