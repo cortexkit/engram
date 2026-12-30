@@ -163,15 +163,17 @@ pub(crate) fn restore_detail_work_dir(
     if detail.scratch_dirs.is_empty() {
         return Ok(legacy.to_path_buf());
     }
-    let expected = engram_core::restore::target_scratch_dir(
+    let recorded = detail
+        .scratch_dirs
+        .get(&row.entry_id)
+        .ok_or("journal scratch location does not match target sibling")?;
+    engram_core::restore::validate_target_scratch_dir(
         &detail.target(&row.entry_id)?,
         &hex16(&row.restore_id),
+        recorded,
     )
     .map_err(|error| format!("{error:?}"))?;
-    if detail.scratch_dirs.get(&row.entry_id) != Some(&expected) {
-        return Err("journal scratch location does not match target sibling".into());
-    }
-    Ok(expected)
+    Ok(recorded.clone())
 }
 
 /// Keep shared recovery metadata decoded once, even when a run has thousands
@@ -337,6 +339,13 @@ impl engram_core::restore::ChunkSource for StartupRecoverySource {
 }
 
 impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
+    fn record_preparation_started(
+        &mut self,
+        entry_id: &str,
+    ) -> Result<(), engram_core::restore::RestoreError> {
+        self.record(entry_id, engram_core::restore::RestoreState::Prepared)
+    }
+
     fn preparation(&self, entry_id: &str) -> Option<engram_core::restore::PreparedEntry> {
         self.detail.preparations.get(entry_id).cloned()
     }
@@ -348,7 +357,7 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
         preparation: engram_core::restore::PreparedEntry,
     ) -> Result<(), engram_core::restore::RestoreError> {
         use engram_core::restore::{RestoreError, RestoreState};
-        let state = match state {
+        let state_str = match state {
             RestoreState::Prepared => "prepared",
             RestoreState::Installing => "installing",
             _ => {
@@ -359,11 +368,17 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
         };
         let blob = serde_json::to_vec(&preparation)
             .map_err(|error| RestoreError::JournalWrite(std::io::Error::other(error)))?;
-        self.store
-            .record_restore_preparation(self.restore_id, entry_id, state, &blob, || {
-                serde_json::to_vec(&self.detail)
-            })
-            .map_err(|error| RestoreError::JournalWrite(std::io::Error::other(error)))?;
+        let write = || {
+            self.store
+                .record_restore_preparation(self.restore_id, entry_id, state_str, &blob, || {
+                    serde_json::to_vec(&self.detail)
+                })
+                .map_err(|error| RestoreError::JournalWrite(std::io::Error::other(error)))
+        };
+        match self.job {
+            Some(job) => job.journal_transition(state, write)?,
+            None => write()?,
+        }
         self.detail
             .preparations
             .insert(entry_id.into(), preparation);

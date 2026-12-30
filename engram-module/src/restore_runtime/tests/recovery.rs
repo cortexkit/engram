@@ -3,6 +3,169 @@ use crate::test_support::*;
 use crate::*;
 
 #[test]
+fn boot_reclaims_sibling_scratch_after_process_dies_during_first_write() {
+    const CHILD_FIXTURE: &str = "ENGRAM_TEST_INTERRUPTED_PREPARATION_FIXTURE";
+    const EXIT_WHILE_WRITING: i32 = 85;
+    if let Some(marker) = std::env::var_os(CHILD_FIXTURE) {
+        let _kdf_slot = kdf();
+        let (home, state, generation, root, live) = restore_safety_fixture(false);
+        std::fs::write(marker, serde_json::to_vec(&(&home, &root, &live)).unwrap()).unwrap();
+        std::fs::write(live.join("data.bin"), b"original").unwrap();
+        engram_core::restore::preparation_test_support::after_next_write(|| {
+            // End the process before the restore can clean up its scratch directory.
+            std::process::exit(EXIT_WHILE_WRITING);
+        });
+        let result = state.restore_run(&json!({
+            "generation": generation, "targetRoot": root,
+            "overwrite": true,
+        }));
+        panic!("the first preparation write did not interrupt the restore: {result:?}");
+    }
+
+    let marker = short_test_dir("restore-crash");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "restore_runtime::tests::recovery::boot_reclaims_sibling_scratch_after_process_dies_during_first_write"])
+        .env(CHILD_FIXTURE, &marker)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(EXIT_WHILE_WRITING),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (home, root, live): (PathBuf, PathBuf, PathBuf) =
+        serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    std::fs::remove_file(marker).unwrap();
+    let scratch = journal_failure_scratch(&root);
+    let partial = scratch.join("tmp/configs_tree/data.bin");
+    assert!(std::fs::metadata(partial).unwrap().len() > 0);
+
+    let _kdf_slot = kdf();
+    let (_, state) = ceremony_test_state_at(home.clone());
+    boot_recovery(&state).unwrap();
+    assert!(
+        !scratch.exists(),
+        "interrupted first entry left its scratch behind"
+    );
+    assert_eq!(std::fs::read(live.join("data.bin")).unwrap(), b"original");
+    let store = state.store.as_ref().unwrap();
+    let runs = store.restore_run_summaries().unwrap();
+    assert_eq!(runs.len(), 1);
+    let (rows, _) = store.restore_rows_shared(runs[0].restore_id).unwrap();
+    assert_eq!(rows[0].state, "rolled_back");
+    assert!(
+        rows[0].detail_blob.is_none(),
+        "partial data must not acquire verification evidence"
+    );
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn late_log_rollback_preserves_database_writes_and_parked_original() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    repos::tests::init_repo(&root, "data.db\n");
+    let live = root.join("data.db");
+    let log = root.join("data.db-wal");
+    std::fs::write(&live, b"backup").unwrap();
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    std::fs::write(&live, b"original").unwrap();
+    let entry = repos::file_entry_id(&root, "data.db");
+    let (database, late_log) = (live.clone(), log.clone());
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_, _| {
+            assert_eq!(std::fs::read(&database).unwrap(), b"backup");
+            std::fs::write(&database, b"new database writes").unwrap();
+            std::fs::write(&late_log, b"new log").unwrap();
+            Ok(())
+        }));
+    });
+    let request =
+        json!({"generation": captured["generation"], "paths": [entry], "overwrite": true});
+    let result = state.restore_run(&request);
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+
+    assert_eq!(std::fs::read(&live).unwrap(), b"new database writes");
+    assert_eq!(std::fs::read(&log).unwrap(), b"new log");
+    let (code, detail) = result.unwrap_err();
+    assert_eq!(code, "restore_failed", "{detail}");
+    assert!(detail.contains("AmbiguousRollback"), "{detail}");
+    let scratch = journal_failure_scratch(&root);
+    let key = engram_core::restore::restore_entry_key(&entry).unwrap();
+    let parked = scratch.join("undo").join(key);
+    assert_eq!(std::fs::read(&parked).unwrap(), b"original");
+
+    drop(state);
+    let (_, state) = ceremony_test_state_at(home.join("engram"));
+    boot_recovery(&state).unwrap();
+    let refusal = state.check_restore_recovery_paths([&live]).unwrap_err();
+    assert_eq!(refusal.0, "restore_recovery_pending", "{refusal:?}");
+    assert_eq!(std::fs::read(&live).unwrap(), b"new database writes");
+    assert_eq!(std::fs::read(&parked).unwrap(), b"original");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn boot_accepts_a_manually_restored_empty_original_directory() {
+    let _kdf_slot = kdf();
+    let (home, state, generation, root, live) = restore_safety_fixture(false);
+    std::fs::remove_file(live.join("data.bin")).unwrap();
+    let request = json!({"generation": generation, "targetRoot": root, "overwrite": true});
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|_, _| {
+            std::panic::panic_any("interrupted after swap")
+        }));
+    });
+    let stopped =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.restore_run(&request)));
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+    assert_eq!(
+        stopped.unwrap_err().downcast_ref::<&str>(),
+        Some(&"interrupted after swap")
+    );
+    drop(state);
+
+    let (_, state) = ceremony_test_state_at(home.clone());
+    boot_recovery(&state).unwrap();
+    let refusal = state.restore_run(&request).unwrap_err();
+    assert_eq!(refusal.0, "restore_recovery_pending", "{refusal:?}");
+    drop(state);
+
+    let scratch = journal_failure_scratch(&root);
+    let undo = scratch.join("undo/configs_tree");
+    let saved_original = root.join("saved-original");
+    std::fs::rename(&live, root.join("saved-replacement")).unwrap();
+    std::fs::rename(undo, &saved_original).unwrap();
+    std::fs::remove_dir_all(scratch).unwrap();
+
+    let (_, state) = ceremony_test_state_at(home.clone());
+    boot_recovery(&state).unwrap();
+    let refusal = state.restore_run(&request).unwrap_err();
+    assert_eq!(refusal.0, "restore_recovery_pending", "{refusal:?}");
+    drop(state);
+
+    std::fs::rename(saved_original, &live).unwrap();
+    let (_, state) = ceremony_test_state_at(home.clone());
+    boot_recovery(&state).unwrap();
+    assert_eq!(live.read_dir().unwrap().count(), 0);
+    assert_eq!(
+        latest_restore_state(&rusqlite::Connection::open(home.join("store.db")).unwrap()),
+        "rolled_back"
+    );
+    state.restore_run(&request).unwrap();
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn live_entry_id_shapes_complete_an_ordinary_multi_entry_restore() {
     let _kdf_slot = crate::test_support::kdf();
     let (data_home, state) = fleet_backup_test_fixture();

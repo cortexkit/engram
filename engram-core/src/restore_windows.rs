@@ -20,6 +20,32 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
     Ok(value)
 }
 
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    fn wide_name(path: &Path) -> io::Result<Vec<u16>> {
+        let path = std::path::absolute(path)?;
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rename requires a file name",
+            ));
+        };
+        // Canonicalize only the existing parent to obtain a verbatim path for
+        // long names. Neither final component is opened or resolved here.
+        wide(&parent.canonicalize()?.join(name))
+    }
+
+    let from = wide_name(from)?;
+    let to = wide_name(to)?;
+    // SAFETY: both arguments are live, NUL-terminated UTF-16 paths. Zero flags
+    // requests a same-volume move without replacing any destination.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(crate) fn probe(path: &Path, single_file: bool) -> Result<(), (std::path::PathBuf, io::Error)> {
     fn visit(path: &Path, share: u32) -> io::Result<()> {
         let name = wide(path)?;

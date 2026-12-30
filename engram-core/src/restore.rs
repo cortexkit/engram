@@ -57,6 +57,11 @@ const INCOMPLETE_ABSENT_UNDO_SUFFIX: &str = ".engram-absent-incomplete";
 pub trait RestoreJournal {
     fn record(&mut self, entry_id: &str, state: RestoreState) -> Result<(), RestoreError>;
     fn states(&self) -> BTreeMap<String, RestoreState>;
+    /// Record scratch ownership before creating it when the journal is what
+    /// allows startup to find and reclaim an interrupted preparation.
+    fn record_preparation_started(&mut self, _entry_id: &str) -> Result<(), RestoreError> {
+        Ok(())
+    }
     /// Persist verification evidence atomically with the state transition.
     fn record_preparation(
         &mut self,
@@ -78,6 +83,10 @@ pub struct PreparedEntry {
     /// Set durably only after install observes an absent preimage, before it
     /// publishes the absence marker. Legacy journals have no such proof.
     pub original_absent: bool,
+    /// An empty directory was observed at live before the swap. An unset flag
+    /// (including older journals) proves nothing about the root.
+    #[serde(default)]
+    pub original_empty_dir: bool,
     /// By item path, the databases that SQLite did not call sound although
     /// their bytes are the ones that were backed up. They install like any
     /// other item. The caller names them to the person, and records them
@@ -106,6 +115,8 @@ pub struct PreparedNode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreState {
+    /// Nothing of the entry is installed. Its scratch may still be incomplete;
+    /// only separate preparation evidence proves materialization was verified.
     Prepared,
     /// Durable INTENT recorded before any live-tree mutation
     /// (journal-before-mutation). A crash anywhere in the install
@@ -134,6 +145,9 @@ pub use planning::{plan_restore_preview, validate_entries_for_restore, RestorePr
 #[path = "restore/rollback.rs"]
 mod rollback;
 use rollback::{plan_preimage_matches, record_post_swap_state};
+#[cfg(feature = "test-support")]
+#[path = "restore/preparation_test_support.rs"]
+pub mod preparation_test_support;
 
 #[path = "restore_recovery.rs"]
 mod recovery;
@@ -862,28 +876,8 @@ pub fn materialize_selected(
     Ok(copied)
 }
 
-/// Derive a private scratch sibling of a target, keeping both swap renames on
-/// the target's filesystem. The run name must be a single ordinary component.
-pub fn target_scratch_dir(target: &Path, run_name: &str) -> Result<PathBuf, RestoreError> {
-    let parent = target.parent().ok_or_else(|| {
-        RestoreError::ValidationFailed("restore target has no parent for sibling scratch".into())
-    })?;
-    let name = target.file_name().ok_or_else(|| {
-        RestoreError::ValidationFailed("restore target has no name for sibling scratch".into())
-    })?;
-    if one_child_beneath(parent, run_name).is_none() {
-        return Err(RestoreError::ValidationFailed(
-            "unsafe scratch run name".into(),
-        ));
-    }
-    let mut sibling = std::ffi::OsString::from(".");
-    sibling.push(name);
-    sibling.push(".engram-restore-");
-    sibling.push(run_name);
-    let scratch = parent.join(sibling);
-    refuse_symlinks_beneath(parent, &scratch)?;
-    Ok(scratch)
-}
+mod scratch_name;
+pub use scratch_name::{is_target_scratch_name, target_scratch_dir, validate_target_scratch_dir};
 
 /// One restore run over filetree entries.
 pub struct RestoreRun<'a> {
@@ -1710,6 +1704,7 @@ impl RestoreRun<'_> {
             let mut preparation = PreparedEntry::default();
             let tmp = self.temp_root(&entry.entry_id)?;
             refuse_symlinks_beneath(self.scratch_dir(&entry.entry_id), &tmp)?;
+            journal.record_preparation_started(&entry.entry_id)?;
             let mut changed = ChangedDirectories::default();
             let file_root = crate::repo_backup::file_basename(&entry.entry_id).is_some();
             changed.create_dir_all(if file_root {
@@ -1843,6 +1838,8 @@ impl RestoreRun<'_> {
                         RestoreError::ValidationFailed("restore length overflow".into())
                     })?;
                     fh.write_all(&piece)?;
+                    #[cfg(feature = "test-support")]
+                    preparation_test_support::after_write();
                 }
                 let digest = *hasher.finalize().as_bytes();
                 if raw_len != item.raw_len || digest != item.digest {
@@ -1954,7 +1951,7 @@ impl RestoreRun<'_> {
         // observed and rolled back. Without this the window stays at
         // Prepared — which recover() skips — stranding the parked prior
         // state and leaving the live path empty (data loss).
-        journal.record(entry_id, RestoreState::Installing)?;
+        rollback::record_install_intent(entry_id, &live, consented_plan, &preparation, journal)?;
 
         // If a swap fails, reconcile now while the owner is still stopped;
         // boot recovery is only the fallback for a process crash.
@@ -1986,9 +1983,9 @@ impl RestoreRun<'_> {
                     // (parked_preimage_refuses_nodes_outside_the_consented_plan).
                     let consequences = preimage_mismatches(entry_id, &undo, consented_plan)?;
                     if !consequences.is_empty() {
-                        match fs::metadata(&live) {
+                        match fs::symlink_metadata(&live) {
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                fs::rename(&undo, &live)?;
+                                fs::rename_no_replace(&undo, &live)?;
                                 changed.renamed(&undo, &live);
                                 changed.flush()?;
                                 journal.record(entry_id, RestoreState::RolledBack)?;
@@ -2058,7 +2055,11 @@ impl RestoreRun<'_> {
             if let Some(parent) = live.parent() {
                 changed.create_dir_all(parent)?;
             }
-            fs::rename(&tmp, &live)?;
+            if file_target {
+                fs::rename_no_replace(&tmp, &live)?;
+            } else {
+                fs::rename(&tmp, &live)?;
+            }
             installed = true;
             #[cfg(windows)]
             crate::private_fs::reset_to_inherited(&live, true)?;
@@ -2139,7 +2140,7 @@ impl RestoreRun<'_> {
                     .and_then(|()| journal.record(entry_id, RestoreState::RolledBack));
                 match put_back {
                     Ok(()) => self.discard_rolled_back_temp(entry_id),
-                    // Somebody has already changed the new tree, for example.
+                    // Retry a rollback that may already have moved live to temp.
                     Err(_) => self.rollback_entry_against_plan(
                         entry_id,
                         Some(consented_plan),
@@ -2321,7 +2322,7 @@ impl RestoreRun<'_> {
             // Absence metadata identifies the original, not the current live
             // tree: an owner could have recreated live before Installed. Without
             // proof of swap completion, preserve both rather than erase its work.
-            match fs::metadata(live) {
+            match fs::symlink_metadata(live) {
                 Ok(_) => {
                     return Err(RestoreError::AmbiguousRollback {
                         entry_id: entry_id.to_string(),
@@ -2360,23 +2361,21 @@ impl RestoreRun<'_> {
         }
 
         // The marker or a plan-bound parked tree proves which pre-swap state to
-        // restore. Only after that proof may rollback remove installed content.
-        match fs::metadata(live) {
-            Ok(_) => remove_entry_path(live)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(RestoreError::TargetRead {
-                    path: live.clone(),
-                    source,
-                })
-            }
+        // restore. Before removing installed content, also prove what is live.
+        if installed_state_recorded {
+            rollback::remove_verified_replacement(
+                entry_id,
+                live,
+                &undo,
+                journal.preparation(entry_id).as_ref(),
+            )?;
         }
         if original_was_recorded_absent {
             fs::remove_dir_all(&undo)?;
             sync_rename_parents(&undo, live)?;
             self.clear_absence_marker(entry_id)?;
         } else {
-            crate::restore_fs::rename(&undo, live)?;
+            crate::restore_fs::rename_no_replace(&undo, live)?;
             sync_rename_parents(&undo, live)?;
         }
         journal.record(entry_id, RestoreState::RolledBack)?;

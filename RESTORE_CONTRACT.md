@@ -232,7 +232,10 @@ The log is looked at again once the database is in place. If it has changed, or 
 log has appeared there, the database is put back, and the refusal says so. A single file
 is put back in the same way if a log appears beside it. The log stays. If a program made
 it for the restored database in that moment, it doesn't fit the one that is back, so close
-the program and move such a log away before the database is opened again. Each file is still committed on
+the program and move such a log away before the database is opened again. If the
+installed database itself has changed, Engram refuses the rollback, preserves the
+database, the log, and the parked original, and requires inspection as described below.
+Each file is still committed on
 its own, so a short moment remains between the commit of the database and the swap of
 the log. With `keepBackup: false`, it is longer, because the original database is then
 read again before it is deleted. If the program writes to the log then, or this computer stops, the restored database lies
@@ -258,6 +261,10 @@ are `delete`. After `restore.run` commits an entry, an undo cleanup failure
 does not undo the restore: the optional reply field `cleanupPending` lists its
 entry id alongside the ordinary `restored` list. Boot retries that cleanup.
 
+`Prepared` means nothing of that entry is installed. Engram records its
+scratch location before writing so that boot can reclaim even a partial
+first entry. Only the separate evidence recorded after materialization proves
+the replacement is verified; a `Prepared` row without it cannot be installed.
 A prepared tree matches the journal only when it has exactly the recorded
 files and links, with their kinds, lengths and digests. Link targets are
 checked without following them. Unexpected directories, even empty ones,
@@ -297,7 +304,10 @@ scoped `restore_recovery_pending` refusal name the entry and paths. Keep the own
 stopped, and move any content you want to keep out of
 those paths into safe storage. Put the original, unchanged pre-restore tree
 back at the live path. If the path was absent before the restore, leave it
-absent rather than creating an empty directory. Remove the undo, temp and discarded
+absent rather than creating an empty directory. A new journal records when the
+original was an empty directory; put back a real empty directory, not a link.
+An older journal without that evidence still cannot verify an empty original.
+Remove the undo, temp and discarded
 copies once their contents are safe. Restart Engram. If it can verify the original at
 live, it records `RolledBack` and allows the owner to start. If health still
 reports the entry as ambiguous, leave the owner stopped. Do not edit the journal.
