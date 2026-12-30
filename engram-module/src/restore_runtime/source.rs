@@ -267,7 +267,6 @@ impl StagingSource {
         expected_key_epoch: Option<u32>,
         verifier: Option<&ManifestVerifier>,
     ) -> Result<(AuthenticatedManifest, u64, Option<BackupSource>), ManifestRootReadError> {
-        use engram_core::envelope::{self, Encoding, ObjectContext};
         let (wire, source_header) = read_manifest_wire_pinned(
             &self.staging_dir.join(hex16(&object_id)),
             self.cloud.as_ref(),
@@ -275,6 +274,25 @@ impl StagingSource {
             self.restore_pin.as_ref(),
         )
         .map_err(ManifestRootReadError::Unavailable)?;
+        Self::authenticate_manifest_root(
+            &self.keystore,
+            object_id,
+            commit_hash,
+            expected_key_epoch,
+            verifier,
+            (wire, source_header),
+        )
+    }
+
+    pub(super) fn authenticate_manifest_root(
+        ks: &keystore::Keystore,
+        object_id: [u8; 16],
+        commit_hash: [u8; 32],
+        expected_key_epoch: Option<u32>,
+        verifier: Option<&ManifestVerifier>,
+        (wire, source_header): (Vec<u8>, Option<String>),
+    ) -> Result<(AuthenticatedManifest, u64, Option<BackupSource>), ManifestRootReadError> {
+        use engram_core::envelope::{self, Encoding, ObjectContext};
         let corrupt = ManifestRootReadError::Invalid;
         let header = envelope::parse_header(&wire)
             .map_err(|_| corrupt("manifest envelope header is invalid"))?;
@@ -289,7 +307,6 @@ impl StagingSource {
                 "manifest epoch does not match its generation record",
             ));
         }
-        let ks = &self.keystore;
         let bmk = ks
             .bmk_ref_for_epoch(key_epoch)
             .ok_or(ManifestRootReadError::KeyUnavailable)?;

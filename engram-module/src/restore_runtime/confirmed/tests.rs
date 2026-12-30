@@ -14,6 +14,7 @@ use super::*;
 use crate::{control_flags, keystore::KeystoreFile, test_support::bind_operator, PROTOCOL_VERSION};
 
 mod half_placed;
+mod restored_reuse;
 mod vectors;
 
 const RUN: &str = "rr_confirmed_fixture";

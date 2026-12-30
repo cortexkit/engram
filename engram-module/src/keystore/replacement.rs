@@ -101,6 +101,14 @@ impl KeystoreFile {
         Ok(note[SHARED] == true)
     }
 
+    /// The account that will be installed when a pending replacement finishes.
+    pub(crate) fn replacement_account(&self) -> Result<[u8; 16], KeystoreError> {
+        let note = fs::read(self.replacement_path())?;
+        let note: PersistedState =
+            serde_json::from_slice(&note).map_err(|_| KeystoreError::Malformed)?;
+        Ok(note.account_id)
+    }
+
     pub(crate) fn require_no_replacement(&self) -> Result<(), KeystoreError> {
         if self.replacement_pending()? {
             return Err(KeystoreError::ReplacementPending);
