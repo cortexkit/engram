@@ -411,6 +411,10 @@ fn a_wrong_clock_is_named_and_the_waiting_backup_goes_on_once_it_is_right() {
 
 #[test]
 fn after_a_proxy_refused_the_next_backup_comes_at_its_usual_time() {
+    if engram_worker_harness::runtime_or_skip().is_some() {
+        // The proxy would refuse what the child's own build still has to download.
+        engram_worker_harness::prepare_worker_build().unwrap();
+    }
     let server = test_proxy::server();
     let proxy = test_proxy::refusing_proxy("403 Forbidden");
     let url = proxy.proxy_url("http");
