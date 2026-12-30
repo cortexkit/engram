@@ -542,6 +542,7 @@ impl EngramStore {
                 index_session_record(conn, &history, session_ref, seq, frame)?;
             }
             record_session_activity_v3(conn, session_ref)?;
+            old_container::deletion::cancel_note(conn, session_ref)?;
             Ok(seq)
         })
     }

@@ -233,7 +233,7 @@ pub struct CloudTarget {
     account_gone: bool,
     /// What the object reads of one run share.
     read_run: Option<std::sync::Arc<ReadRun>>,
-    comparison_current: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    container_work_current: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(test)]
     object_read_metrics: Option<std::sync::Arc<object_read_metrics::ObjectReadMetrics>>,
 }
@@ -256,7 +256,7 @@ impl CloudTarget {
             membership: Default::default(),
             account_gone: false,
             read_run: None,
-            comparison_current: None,
+            container_work_current: None,
             #[cfg(test)]
             object_read_metrics: None,
         }
@@ -274,7 +274,7 @@ impl CloudTarget {
     /// A transport loss stays `AttemptError::Transport`, so the request that
     /// asked for the bearer retries it inside its own bound.
     fn bearer(&self) -> Result<String, AttemptError> {
-        self.check_comparison_request()?;
+        self.check_container_work()?;
         if let Some(refusal) = self.known_refusal() {
             return Err(refusal.into());
         }

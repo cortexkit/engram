@@ -875,10 +875,16 @@ impl EngramState {
     ) -> SessionBackupStatus {
         use engram_store::{LeaseLossCause, LeaseState};
         let mut status = SessionBackupStatus::default();
-        match store.session_old_container_statuses() {
-            Ok(sessions) => status.not_backed_up = sessions,
-            Err(_) => status.lease_read_failed = true,
-        }
+        let isolated = store
+            .session_old_container_statuses_for_display()
+            .unwrap_or_else(|_| {
+                status.lease_read_failed = true;
+                Default::default()
+            });
+        status.not_backed_up = isolated
+            .iter()
+            .filter_map(|(&session, &older)| older.map(|older| (session, older)))
+            .collect();
         let observed = self
             .session_progress_health
             .lock()
@@ -887,7 +893,7 @@ impl EngramState {
             .clone();
         for row in rows {
             let session = row.session_ref;
-            if status.not_backed_up.contains_key(&session) {
+            if isolated.contains_key(&session) {
                 continue;
             }
             let handed_off = matches!(

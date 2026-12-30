@@ -519,6 +519,7 @@ pub(super) fn append_record_conn(
         ),
         params![session_ref, stream, sql_u64(end)?],
     )?;
+    crate::hub_cuts::old_container::deletion::cancel_note(conn, session_ref)?;
     Ok(SessionRecordAppend::Appended {
         seq: seq as u64,
         offset,

@@ -1,7 +1,9 @@
 use super::*;
 
 mod comparison;
+pub(crate) mod deletion;
 pub use comparison::{ComparedContainerBinding, ContainerComparison, ContainerComparisonRecord};
+pub use deletion::OldContainerDeletion;
 
 pub(crate) fn reset_after_unenroll(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     if session_history::generations_ready(conn)? {
@@ -116,6 +118,21 @@ pub(super) fn reset(
     Ok(())
 }
 
+fn status_for_display(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    older_copy: bool,
+    has_obligation: bool,
+) -> rusqlite::Result<Option<bool>> {
+    // Keep the isolation row for future appends, but an empty chat with no
+    // note or saved head has nothing left to report in backup status.
+    if has_obligation {
+        return Ok(Some(older_copy));
+    }
+    let history = resolve_history(conn, HistoryScope::Live(session))?;
+    Ok(deletion::has_live_records(conn, &history, session)?.then_some(older_copy))
+}
+
 impl EngramStore {
     pub fn session_cloud_writer_refusal(
         &self,
@@ -183,6 +200,65 @@ impl EngramStore {
                     })?
                     .collect();
                 rows
+            })
+            .map_err(Into::into)
+    }
+
+    /// Just the isolated status to display at the door, not write authority.
+    pub fn session_old_container_status_for_display(
+        &self,
+        session: [u8; 16],
+    ) -> Result<Option<bool>, EngramStoreError> {
+        self.require_session_scope(session)?;
+        self.inner
+            .with_conn_snapshot(|conn| {
+                if !session_history::generations_ready(conn)? {
+                    return Ok(None);
+                }
+                let row = conn
+                    .query_row(
+                        "SELECT state='set_aside' OR deletion_note_number IS NOT NULL,
+                        saved_head IS NOT NULL OR deletion_note_number IS NOT NULL
+                 FROM session_container_records WHERE session_ref=?1",
+                        [session],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                match row {
+                    Some((older_copy, has_obligation)) => {
+                        status_for_display(conn, session, older_copy, has_obligation)
+                    }
+                    None => Ok(None),
+                }
+            })
+            .map_err(Into::into)
+    }
+
+    /// `None` marks an isolated chat that should not be listed, even if an old
+    /// lease row still exists. Scheduling uses the unfiltered records.
+    pub fn session_old_container_statuses_for_display(
+        &self,
+    ) -> Result<BTreeMap<[u8; 16], Option<bool>>, EngramStoreError> {
+        self.inner
+            .with_conn_snapshot(|conn| {
+                if !session_history::generations_ready(conn)? {
+                    return Ok(BTreeMap::new());
+                }
+                let mut query = conn.prepare(
+                    "SELECT session_ref,state='set_aside' OR deletion_note_number IS NOT NULL,
+                        saved_head IS NOT NULL OR deletion_note_number IS NOT NULL
+                 FROM session_container_records",
+                )?;
+                let statuses = query
+                    .query_map([], |r| {
+                        let session = fixed_bytes(r.get(0)?, "invalid container record session")?;
+                        Ok((
+                            session,
+                            status_for_display(conn, session, r.get(1)?, r.get(2)?)?,
+                        ))
+                    })?
+                    .collect();
+                statuses
             })
             .map_err(Into::into)
     }

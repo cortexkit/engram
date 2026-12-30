@@ -186,12 +186,32 @@ impl EngramStore {
         cloud_backup: bool,
         verification_pending: bool,
     ) -> Result<u64, EngramStoreError> {
+        self.discard_session_stream_with_account(
+            session,
+            stream,
+            cloud_backup,
+            verification_pending,
+            None,
+        )
+    }
+
+    /// Keep a deletion note for the old backup account when the last stream
+    /// is discarded. The caller holds its enrollment steady for this write.
+    pub fn discard_session_stream_with_account(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        cloud_backup: bool,
+        verification_pending: bool,
+        enrolled_account: Option<[u8; 16]>,
+    ) -> Result<u64, EngramStoreError> {
         self.discard_session_stream_inner(
             session,
             stream,
             cloud_backup,
             verification_pending,
             false,
+            enrolled_account,
         )
     }
 
@@ -204,7 +224,14 @@ impl EngramStore {
         cloud_backup: bool,
         verification_pending: bool,
     ) -> Result<u64, EngramStoreError> {
-        self.discard_session_stream_inner(session, stream, cloud_backup, verification_pending, true)
+        self.discard_session_stream_inner(
+            session,
+            stream,
+            cloud_backup,
+            verification_pending,
+            true,
+            None,
+        )
     }
 
     fn discard_session_stream_inner(
@@ -214,6 +241,7 @@ impl EngramStore {
         cloud_backup: bool,
         verification_pending: bool,
         waiting_only: bool,
+        enrolled_account: Option<[u8; 16]>,
     ) -> Result<u64, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
             let isolated = hub_cuts::old_container::exists(conn, session)?;
@@ -244,6 +272,12 @@ impl EngramStore {
             } else {
                 None
             };
+            let note_if_empty = || {
+                if let Some(handed_off) = prechecked {
+                    hub_cuts::old_container::deletion::note_if_empty(conn, &history, session, enrolled_account, handed_off)?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            };
             hub_cuts::lost::forget(conn, session, stream)?;
             // Only repair a missing cloud request for a prior discard. A floor
             // can also come from a cloud commit or an imported move or archive.
@@ -258,6 +292,7 @@ impl EngramStore {
                     |r| r.get::<_, bool>(0),
                 )?)
             {
+                note_if_empty()?;
                 return Ok(end);
             }
             if verification_pending {
@@ -287,6 +322,7 @@ impl EngramStore {
                 if queue_cloud {
                     request_floor(conn, session, stream, end)?;
                 }
+                note_if_empty()?;
                 return Ok(end);
             }
             let (_, chaining, tail) = indexed_state(conn, session, stream, end)?
@@ -313,6 +349,7 @@ impl EngramStore {
             if queue_cloud {
                 request_floor(conn, session, stream, end)?;
             }
+            note_if_empty()?;
             Ok(end)
         })
     }
