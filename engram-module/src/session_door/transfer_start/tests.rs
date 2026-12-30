@@ -90,7 +90,7 @@ fn floor(state: &EngramState, id: Id, item: &CutItem) -> u64 {
 fn install_floor(db: &Connection, offset: i64, prefix: &[u8]) {
     let mut sha = engram_core::session_index::RunningSha256::new();
     sha.update(prefix);
-    db.execute("INSERT OR REPLACE INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5)", params![SESSION,A,offset,sha.chaining_value(),sha.tail()]).unwrap();
+    db.execute(&format!("INSERT OR REPLACE INTO {floors}(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5)", floors = engram_store::test_history_tables().floors), params![SESSION,A,offset,sha.chaining_value(),sha.tail()]).unwrap();
 }
 
 #[test]
@@ -813,7 +813,10 @@ fn loss_below_start_refuses_but_a_missing_prefix_payload_without_loss_is_skipped
     sql.execute("DELETE FROM session_lost_prefixes", [])
         .unwrap();
     sql.execute(
-        "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=1",
+        &format!(
+            "DELETE FROM {records} WHERE session_ref=?1 AND seq=1",
+            records = engram_store::test_history_tables().records
+        ),
         [SESSION],
     )
     .unwrap();
@@ -865,7 +868,10 @@ fn missing_selected_payload_needs_owned_fold_coverage_strictly_below_watermark()
         )
         .unwrap();
         sql.execute(
-            "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=2",
+            &format!(
+                "DELETE FROM {records} WHERE session_ref=?1 AND seq=2",
+                records = engram_store::test_history_tables().records
+            ),
             [SESSION],
         )
         .unwrap();
@@ -884,6 +890,7 @@ fn missing_selected_payload_needs_owned_fold_coverage_strictly_below_watermark()
                     SESSION,
                     A,
                     HubFrameRange {
+                        cut_id: saved.cut_id,
                         floor: range.floor,
                         chaining: range.chaining,
                         tail: &range.tail,

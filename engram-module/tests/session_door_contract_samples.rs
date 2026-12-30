@@ -191,7 +191,10 @@ fn seed_cut_reads(data_home: &Path) {
         let seq = i64::try_from(seq).unwrap();
         let changed = match fixture {
             SOURCE_MISMATCH => db.execute(
-                "UPDATE session_wal_records SET bytes=?3 WHERE session_ref=?1 AND seq=?2",
+                &format!(
+                    "UPDATE {records} SET bytes=?3 WHERE session_ref=?1 AND seq=?2",
+                    records = engram_store::test_history_tables().records
+                ),
                 rusqlite::params![
                     session,
                     seq,
@@ -199,7 +202,10 @@ fn seed_cut_reads(data_home: &Path) {
                 ],
             ),
             SOURCE_MISSING => db.execute(
-                "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
+                &format!(
+                    "DELETE FROM {records} WHERE session_ref=?1 AND seq=?2",
+                    records = engram_store::test_history_tables().records
+                ),
                 rusqlite::params![session, seq],
             ),
             _ => continue,

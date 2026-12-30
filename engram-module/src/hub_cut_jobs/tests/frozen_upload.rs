@@ -67,7 +67,7 @@ async fn upload_refuses_unusable_frozen_floors_without_recalculating_them() {
             "past the cut end" => row["hub_floors"][&key] = json!(MAIN.len() * SIZE + 1),
             "below the live floor" => {
                 db.execute(
-                    "INSERT INTO session_stream_floors SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM session_record_index WHERE session_ref=?1 AND seq=6",
+                    &format!("INSERT INTO {floors} SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM {index} WHERE session_ref=?1 AND seq=6", floors = engram_store::test_history_tables().floors, index = engram_store::test_history_tables().index),
                     [SESSION],
                 )
                 .unwrap();
@@ -75,7 +75,10 @@ async fn upload_refuses_unusable_frozen_floors_without_recalculating_them() {
             "inside a record" => row["hub_floors"][&key] = json!(FLOOR + 1),
             "missing boundary checkpoint" => {
                 db.execute(
-                    "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=4",
+                    &format!(
+                        "DELETE FROM {index} WHERE session_ref=?1 AND seq=4",
+                        index = engram_store::test_history_tables().index
+                    ),
                     [SESSION],
                 )
                 .unwrap();
@@ -84,7 +87,10 @@ async fn upload_refuses_unusable_frozen_floors_without_recalculating_them() {
                 db.pragma_update(None, "ignore_check_constraints", true)
                     .unwrap();
                 db.execute(
-                    "UPDATE session_record_index SET sha_tail=x'01' WHERE session_ref=?1 AND seq=4",
+                    &format!(
+                        "UPDATE {index} SET sha_tail=x'01' WHERE session_ref=?1 AND seq=4",
+                        index = engram_store::test_history_tables().index
+                    ),
                     [SESSION],
                 )
                 .unwrap();
@@ -131,21 +137,27 @@ async fn upload_refuses_damaged_or_missing_retained_payloads() {
             "damaged payload" => {
                 let wrong = encode_record_frame(A, FLOOR as u64, &[0; SIZE]).unwrap();
                 db.execute(
-                    "UPDATE session_wal_records SET bytes=?2 WHERE session_ref=?1 AND seq=6",
+                    &format!(
+                        "UPDATE {records} SET bytes=?2 WHERE session_ref=?1 AND seq=6",
+                        records = engram_store::test_history_tables().records
+                    ),
                     params![SESSION, wrong],
                 )
                 .unwrap();
             }
             "missing payload" => {
                 db.execute(
-                    "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=6",
+                    &format!(
+                        "DELETE FROM {records} WHERE session_ref=?1 AND seq=6",
+                        records = engram_store::test_history_tables().records
+                    ),
                     [SESSION],
                 )
                 .unwrap();
             }
             "wrong boundary state" => {
                 db.execute(
-                    "UPDATE session_record_index SET sha_chaining=zeroblob(32) WHERE session_ref=?1 AND seq=4",
+                    &format!("UPDATE {index} SET sha_chaining=zeroblob(32) WHERE session_ref=?1 AND seq=4", index = engram_store::test_history_tables().index),
                     [SESSION],
                 )
                 .unwrap();

@@ -143,6 +143,7 @@ async fn a_move_that_loses_its_history_with_the_cloud_backup_says_so() {
 
         // An upload that was already reading when it happened.
         let range = HubFrameRange {
+            cut_id: ID,
             floor: begun.floor,
             chaining: begun.midstate.chaining,
             tail: &begun.midstate.tail,

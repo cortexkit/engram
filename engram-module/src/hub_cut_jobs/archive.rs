@@ -750,6 +750,7 @@ impl Attempt {
                         item.session_ref,
                         &item.stream,
                         engram_store::HubFrameRange {
+                            cut_id: id,
                             floor: item.floor,
                             chaining: item.midstate.chaining,
                             tail: &item.midstate.tail,

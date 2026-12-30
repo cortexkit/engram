@@ -154,12 +154,18 @@ struct State {
 
 fn state(db: &rusqlite::Connection, session: [u8; 16]) -> State {
     db.query_row(
-        "SELECT
-            (SELECT COUNT(*) FROM session_wal_records WHERE session_ref=?1),
-            (SELECT COUNT(*) FROM session_record_index WHERE session_ref=?1),
-            (SELECT MAX(end_offset) FROM session_record_index WHERE session_ref=?1 AND stream=?2),
-            (SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2),
-            (SELECT floor FROM session_stream_floors WHERE session_ref=?1 AND stream=?2)",
+        &format!(
+            "SELECT
+            (SELECT COUNT(*) FROM {records} WHERE session_ref=?1),
+            (SELECT COUNT(*) FROM {index} WHERE session_ref=?1),
+            (SELECT MAX(end_offset) FROM {index} WHERE session_ref=?1 AND stream=?2),
+            (SELECT end_offset FROM {offsets} WHERE session_ref=?1 AND stream=?2),
+            (SELECT floor FROM {floors} WHERE session_ref=?1 AND stream=?2)",
+            records = crate::test_history_tables().records,
+            index = crate::test_history_tables().index,
+            offsets = crate::test_history_tables().offsets,
+            floors = crate::test_history_tables().floors
+        ),
         params![session, STREAM],
         |r| {
             Ok(State {
@@ -340,7 +346,10 @@ fn a_whole_stream_returns_whole_where_only_its_rest_was_left() {
     append_all(&store);
     // A fold dropped the uploaded payload, and then cloud backup ended.
     db.execute(
-        "DELETE FROM session_wal_records WHERE seq<=?1",
+        &format!(
+            "DELETE FROM {records} WHERE seq<=?1",
+            records = crate::test_history_tables().records
+        ),
         [(RECORDS - KEPT) as i64],
     )
     .unwrap();
@@ -483,8 +492,8 @@ fn a_stream_returns_as_sealed_over_a_floor_that_the_cloud_has_signed() {
                     [SESSION],
                 )?;
                 for sql in [
-                    "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq<=?2",
-                    "DELETE FROM session_record_index WHERE session_ref=?1 AND seq<=?2",
+                    &format!("DELETE FROM {records} WHERE session_ref=?1 AND seq<=?2", records = crate::test_history_tables().records),
+                    &format!("DELETE FROM {index} WHERE session_ref=?1 AND seq<=?2", index = crate::test_history_tables().index),
                 ] {
                     conn.execute(sql, params![SESSION, signed as i64])?;
                 }
@@ -658,13 +667,16 @@ fn seed_conflict(db: &rusqlite::Connection, seq: usize) {
     let raw = encode_record_frame(STREAM, start as u64, &vec![0xa1; MIB]).unwrap();
     let seq = seq as i64;
     db.execute(
-        "INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",
+        &format!(
+            "INSERT INTO {records}(session_ref,seq,bytes) VALUES(?1,?2,?3)",
+            records = crate::test_history_tables().records
+        ),
         params![SESSION, seq, raw],
     )
     .unwrap();
     db.execute(
-        "INSERT INTO session_record_index(session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail)
-         VALUES(?1,?2,?3,?4,?5,zeroblob(32),X'')",
+        &format!("INSERT INTO {index}(session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail)
+         VALUES(?1,?2,?3,?4,?5,zeroblob(32),X'')", index = crate::test_history_tables().index),
         params![SESSION,seq,STREAM,start as i64,(start+MIB) as i64],
     ).unwrap();
 }

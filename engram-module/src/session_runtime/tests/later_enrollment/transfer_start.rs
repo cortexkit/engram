@@ -109,6 +109,7 @@ fn seal_and_accept(
                 item.session_ref,
                 item.stream,
                 HubFrameRange {
+                    cut_id: cut,
                     floor: item.floor,
                     chaining: item.chaining,
                     tail: item.tail,

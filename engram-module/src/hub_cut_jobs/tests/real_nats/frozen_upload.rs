@@ -99,7 +99,7 @@ fn assert_import(store: &EngramStore, db: &Connection) {
     }
     expected.sort_unstable();
     let mut records = db.prepare(
-        "SELECT seq,stream,start_offset,end_offset FROM session_record_index WHERE session_ref=?1 ORDER BY seq",
+        &format!("SELECT seq,stream,start_offset,end_offset FROM {index} WHERE session_ref=?1 ORDER BY seq", index = engram_store::test_history_tables().index),
     ).unwrap();
     let indexed: Vec<(i64, String, i64, i64)> = records
         .query_map([SESSION], |r| {
@@ -110,7 +110,10 @@ fn assert_import(store: &EngramStore, db: &Connection) {
         .unwrap();
     assert_eq!(indexed, expected);
     let mut wal = db
-        .prepare("SELECT seq FROM session_wal_records WHERE session_ref=?1 ORDER BY seq")
+        .prepare(&format!(
+            "SELECT seq FROM {records} WHERE session_ref=?1 ORDER BY seq",
+            records = engram_store::test_history_tables().records
+        ))
         .unwrap();
     let stored: Vec<i64> = wal
         .query_map([SESSION], |r| r.get(0))
@@ -121,7 +124,10 @@ fn assert_import(store: &EngramStore, db: &Connection) {
 
     let (floor, tail): (i64, Vec<u8>) = db
         .query_row(
-            "SELECT floor,sha_tail FROM session_stream_floors WHERE session_ref=?1 AND stream=?2",
+            &format!(
+                "SELECT floor,sha_tail FROM {floors} WHERE session_ref=?1 AND stream=?2",
+                floors = engram_store::test_history_tables().floors
+            ),
             rusqlite::params![SESSION, A],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

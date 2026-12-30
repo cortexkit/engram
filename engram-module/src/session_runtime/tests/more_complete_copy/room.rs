@@ -53,7 +53,10 @@ impl Rig {
         rusqlite::Connection::open(self.path.join("store.db"))
             .unwrap()
             .query_row(
-                "SELECT SUM(length(bytes)) FROM session_wal_records",
+                &format!(
+                    "SELECT SUM(length(bytes)) FROM {records}",
+                    records = engram_store::test_history_tables().records
+                ),
                 [],
                 |row| row.get::<_, i64>(0),
             )

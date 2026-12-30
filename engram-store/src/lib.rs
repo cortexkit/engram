@@ -43,6 +43,13 @@ pub use log_limit::LogLimit;
 mod newest_backup;
 pub use newest_backup::{EarlierWipes, COPIED_COMPUTER_CODE};
 mod retention;
+mod session_history;
+#[doc(hidden)]
+pub use session_history::test_history_tables;
+use session_history::{
+    append_record_conn, index_session_record, insert_session_record_index, resolve_history,
+    session_record_running_state, HistoryScope, HistoryTables,
+};
 mod revoke_journal;
 pub use retention::*;
 pub use revoke_journal::RevokeJournal;
@@ -148,9 +155,6 @@ fn decode_entry_references(bytes: Vec<u8>) -> Result<BTreeMap<String, u64>, rusq
     serde_json::from_slice(&bytes)
         .map_err(|error| rusqlite::Error::FromSqlConversionFailure(14, Type::Blob, Box::new(error)))
 }
-
-// Payload pruning must not rewind either the allocator or the admission head.
-const SESSION_WAL_HEAD_SQL: &str = "SELECT MAX(COALESCE((SELECT MAX(seq) FROM session_wal_records WHERE session_ref=?1),0),COALESCE((SELECT uploaded_through FROM writer_upload_watermarks WHERE session_ref=?1),0),COALESCE((SELECT floor FROM session_sequence_floors WHERE session_ref=?1),0))";
 
 const GENERATION_COLUMNS: &str = "device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy, entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json, created_at, published, generation_closure_objects, generation_closure_entries_json, reused_objects, new_objects, new_bytes, generation_entry_new_json, full_backup";
 
@@ -1571,60 +1575,6 @@ pub enum DoorAppend {
     AuthorityLapsed,
 }
 
-fn append_record_conn(
-    conn: &rusqlite::Connection,
-    session_ref: [u8; 16],
-    stream: &str,
-    from_offset: Option<u64>,
-    payload_len: u64,
-    frame: &impl Fn(u64) -> Result<Vec<u8>, String>,
-) -> rusqlite::Result<SessionRecordAppend> {
-    retention::check_stream_capacity(conn, session_ref, stream)?;
-    let offset = conn
-        .query_row(
-            "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
-            params![session_ref, stream],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-        .unwrap_or(0) as u64;
-    if from_offset.is_some_and(|from| from != offset) {
-        return Ok(SessionRecordAppend::OffsetMismatch {
-            expected_offset: offset,
-        });
-    }
-    let end = offset
-        .checked_add(payload_len)
-        .ok_or_else(|| index_error("session stream offset overflow"))?;
-    let bytes = frame(offset).map_err(|e| index_error(&e))?;
-    let record = engram_core::session_index::parse_record_frame(&bytes)
-        .map_err(|e| index_error(&e.to_string()))?;
-    if record.stream != stream
-        || record.offset != offset
-        || record.payload.len() as u64 != payload_len
-    {
-        return Err(index_error(
-            "session record frame disagrees with its admission",
-        ));
-    }
-    let previous: i64 = conn.query_row(SESSION_WAL_HEAD_SQL, params![session_ref], |r| r.get(0))?;
-    let seq = previous
-        .checked_add(1)
-        .ok_or_else(|| index_error("session sequence overflow"))?;
-    conn.execute(
-        "INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",
-        params![session_ref, seq, bytes],
-    )?;
-    record_session_activity_v3(conn, session_ref)?;
-    index_session_record(conn, session_ref, seq as u64, &record)?;
-    conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset", params![session_ref, stream, sql_u64(end)?])?;
-    Ok(SessionRecordAppend::Appended {
-        seq: seq as u64,
-        offset,
-        end_offset: end,
-    })
-}
-
 fn cut_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1686,104 +1636,6 @@ fn cut_admission_interleave() {
 
 fn index_error(message: &str) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(message.to_owned())))
-}
-
-/// Write one WAL record's index row inside the caller's transaction, carrying
-/// the stream's running SHA-256 state forward from its previous row.
-///
-/// A stream is indexed from offset 0 or its authenticated floor. A record that does not continue
-/// the stream's last indexed end (a stream whose earlier records predate the
-/// index, or whose earlier records were never stored here) gets no row, and
-/// no later record of that stream can chain onto a stale state, because a
-/// stream's offsets only grow. A digest lookup then finds no row and reports
-/// the digest as unknown rather than wrong.
-fn index_session_record(
-    conn: &rusqlite::Connection,
-    session_ref: [u8; 16],
-    seq: u64,
-    frame: &engram_core::session_index::RecordFrame<'_>,
-) -> Result<(), rusqlite::Error> {
-    let Some(running) = session_record_running_state(conn, session_ref, seq, frame)? else {
-        return Ok(());
-    };
-    insert_session_record_index(conn, session_ref, seq, frame, &running)
-}
-
-fn session_record_running_state(
-    conn: &rusqlite::Connection,
-    session_ref: [u8; 16],
-    seq: u64,
-    frame: &engram_core::session_index::RecordFrame<'_>,
-) -> rusqlite::Result<Option<engram_core::session_index::RunningSha256>> {
-    let floor = retention::floor_state(conn, session_ref, frame.stream)?;
-    let floor_offset = floor.as_ref().map_or(0, |(offset, _, _)| *offset);
-    let end = frame
-        .offset
-        .checked_add(frame.payload.len() as u64)
-        .ok_or_else(|| index_error("session stream offset overflow"))?;
-    if frame.offset < floor_offset && end > floor_offset {
-        return Err(store_conflict("record_straddles_floor"));
-    }
-    if floor.is_some() && end <= floor_offset {
-        return Ok(None);
-    }
-    let previous = if frame.offset == floor_offset && floor.is_some() {
-        floor
-    } else {
-        conn
-        .query_row(
-            "SELECT end_offset,sha_chaining,sha_tail FROM session_record_index
-             WHERE session_ref=?1 AND stream=?2 AND end_offset>?3 AND seq<?4 ORDER BY seq DESC LIMIT 1",
-            params![session_ref, frame.stream, if floor.is_some() { sql_u64(floor_offset)? } else { -1 }, sql_u64(seq)?],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)? as u64,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            },
-        )
-        .optional()?
-    };
-    let mut running = match previous {
-        None if frame.offset == 0 => engram_core::session_index::RunningSha256::new(),
-        None => return Ok(None),
-        Some((end, _, _)) if end != frame.offset => return Ok(None),
-        Some((end, chaining, tail)) => {
-            let chaining: [u8; 32] = chaining
-                .try_into()
-                .map_err(|_| index_error("session index chaining value is malformed"))?;
-            engram_core::session_index::RunningSha256::from_parts(chaining, &tail, end)
-                .ok_or_else(|| index_error("session index running state is malformed"))?
-        }
-    };
-    running.update(frame.payload);
-    Ok(Some(running))
-}
-
-fn insert_session_record_index(
-    conn: &rusqlite::Connection,
-    session_ref: [u8; 16],
-    seq: u64,
-    frame: &engram_core::session_index::RecordFrame<'_>,
-    running: &engram_core::session_index::RunningSha256,
-) -> rusqlite::Result<()> {
-    let end_offset =
-        i64::try_from(running.len()).map_err(|_| index_error("session stream offset overflow"))?;
-    conn.execute(
-        "INSERT INTO session_record_index(session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail)
-         VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            session_ref,
-            sql_u64(seq)?,
-            frame.stream,
-            sql_u64(frame.offset)?,
-            end_offset,
-            running.chaining_value(),
-            running.tail()
-        ],
-    )?;
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2750,6 +2602,11 @@ fn has_session_ref_column(
 /// `session_ref` column has to be placed in one of the lists above.
 fn backup_wipe_tables(conn: &rusqlite::Connection) -> Result<Vec<String>, rusqlite::Error> {
     let local_schema = hub_cuts::local_session_schema_ready(conn)?;
+    let history = if local_schema {
+        None
+    } else {
+        Some(resolve_history(conn, HistoryScope::AllLive)?)
+    };
     let mut session_tables = Vec::new();
     let mut backup_app_tables = Vec::new();
     for table in module_tables(conn)? {
@@ -2771,7 +2628,12 @@ fn backup_wipe_tables(conn: &rusqlite::Connection) -> Result<Vec<String>, rusqli
         if !has_session_ref_column(conn, &table)? {
             return Err(store_conflict("backup_wipe_unclassified_table"));
         }
-        session_tables.push(table);
+        // A pre-hub wipe can delete history. Use the same names as other
+        // history statements even when the table was found in the inventory.
+        let history_table = history
+            .as_ref()
+            .and_then(|history| history.names().into_iter().find(|name| *name == table));
+        session_tables.push(history_table.map_or(table, str::to_owned));
     }
     // With hub routes, shared cut tables are cleared row-by-row. An older
     // migration prefix retains the original whole-table wipe, including WAL.
@@ -6845,7 +6707,7 @@ mod tests {
                 signal.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }),
         );
-        s.inner.with_conn(|conn| conn.execute_batch("CREATE TRIGGER fail_offset BEFORE INSERT ON session_stream_offsets BEGIN SELECT RAISE(ABORT,'rollback'); END;")).unwrap();
+        s.inner.with_conn(|conn| conn.execute_batch(&format!("CREATE TRIGGER fail_offset BEFORE INSERT ON {offsets} BEGIN SELECT RAISE(ABORT,'rollback'); END;", offsets = crate::test_history_tables().offsets))).unwrap();
         assert!(s
             .append_session_record(session, "reserved:mc", Some(0), 1, esr("reserved:mc", b"x"))
             .is_err());
@@ -7229,9 +7091,9 @@ mod tests {
     /// tables, keyed by table.
     fn session_door_counts(s: &EngramStore) -> BTreeMap<&'static str, i64> {
         [
-            "session_record_index",
-            "session_wal_records",
-            "session_stream_offsets",
+            crate::test_history_tables().index,
+            crate::test_history_tables().records,
+            crate::test_history_tables().offsets,
             "session_cuts",
             "session_cut_containers",
             "session_handed_off",
@@ -7294,9 +7156,9 @@ mod tests {
             assert_eq!(after[*table], 0, "cloud cut state survived: {table}");
         }
         for table in [
-            "session_record_index",
-            "session_wal_records",
-            "session_stream_offsets",
+            crate::test_history_tables().index,
+            crate::test_history_tables().records,
+            crate::test_history_tables().offsets,
         ] {
             assert_eq!(after[table], before[table], "{table} is local data");
         }
@@ -7353,9 +7215,9 @@ mod tests {
             assert_eq!(after[*table], 0, "{table} survived a completed purge");
         }
         for table in [
-            "session_record_index",
-            "session_wal_records",
-            "session_stream_offsets",
+            crate::test_history_tables().index,
+            crate::test_history_tables().records,
+            crate::test_history_tables().offsets,
         ] {
             assert_eq!(after[table], before[table], "{table} is local data");
         }
@@ -7451,10 +7313,11 @@ mod tests {
     fn session_wal_rows(s: &EngramStore, session_ref: [u8; 16]) -> Vec<(u64, Vec<u8>)> {
         s.inner
             .with_conn(|conn| {
-                let mut statement = conn.prepare(
-                    "SELECT seq,bytes FROM session_wal_records
+                let mut statement = conn.prepare(&format!(
+                    "SELECT seq,bytes FROM {records}
                      WHERE session_ref=?1 ORDER BY seq",
-                )?;
+                    records = crate::test_history_tables().records
+                ))?;
                 let rows = statement
                     .query_map(params![session_ref], |row| {
                         Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Vec<u8>>(1)?))
@@ -10781,7 +10644,7 @@ mod tests {
     fn session_record_and_stream_offset_commit_atomically() {
         let (_dir, s) = store();
         let session = [0xA9; 16];
-        s.inner.with_conn_fenced(|conn| conn.execute_batch("CREATE TRIGGER refuse_stream_offset BEFORE INSERT ON session_stream_offsets BEGIN SELECT RAISE(ABORT, 'injected stream offset failure'); END")).unwrap();
+        s.inner.with_conn_fenced(|conn| conn.execute_batch(&format!("CREATE TRIGGER refuse_stream_offset BEFORE INSERT ON {offsets} BEGIN SELECT RAISE(ABORT, 'injected stream offset failure'); END", offsets = crate::test_history_tables().offsets))).unwrap();
         assert!(s
             .append_session_record(session, "host", Some(0), 3, esr("host", b"one"))
             .is_err());
@@ -10804,10 +10667,11 @@ mod tests {
     fn index_rows(s: &EngramStore, session_ref: [u8; 16]) -> Vec<(u64, String, u64, u64)> {
         s.inner
             .with_conn(|conn| {
-                conn.prepare(
-                    "SELECT seq,stream,start_offset,end_offset FROM session_record_index
+                conn.prepare(&format!(
+                    "SELECT seq,stream,start_offset,end_offset FROM {index}
                      WHERE session_ref=?1 ORDER BY seq",
-                )?
+                    index = crate::test_history_tables().index
+                ))?
                 .query_map(params![session_ref], |row| {
                     Ok((
                         row.get::<_, i64>(0)? as u64,
@@ -11046,10 +10910,11 @@ mod tests {
         let session = [0xB3; 16];
         s.inner
             .with_conn_fenced(|conn| {
-                conn.execute_batch(
-                    "CREATE TRIGGER refuse_index BEFORE INSERT ON session_record_index
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER refuse_index BEFORE INSERT ON {index}
                      BEGIN SELECT RAISE(ABORT, 'injected index failure'); END",
-                )
+                    index = crate::test_history_tables().index
+                ))
             })
             .unwrap();
         assert!(
@@ -11174,7 +11039,10 @@ mod tests {
         s.inner
             .with_conn_fenced(|conn| {
                 conn.execute(
-                    "DELETE FROM session_wal_records WHERE session_ref=?1",
+                    &format!(
+                        "DELETE FROM {records} WHERE session_ref=?1",
+                        records = crate::test_history_tables().records
+                    ),
                     params![session_ref],
                 )?;
                 Ok(())
@@ -11244,7 +11112,7 @@ mod tests {
             older.migrate(NS, migrations_before(46)).unwrap();
             older.with_conn_fenced(|conn| {
                 conn.execute("INSERT INTO writer_fold_state(session_ref,barrier_count,tail_bytes,last_fold_unix_ms,cumulative_archive_index,pending_claim_seq,pending_archive_index) VALUES(?1,64,4096,1234,X'010203',9,X'04FF00800506')", params![[5u8; 16]])?;
-                conn.execute("INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,1,?2),(?1,2,?3)", params![[5u8; 16], b"one".as_slice(), b"two".as_slice()])?;
+                conn.execute(&format!("INSERT INTO {records}(session_ref,seq,bytes) VALUES(?1,1,?2),(?1,2,?3)", records = crate::test_history_tables().records), params![[5u8; 16], b"one".as_slice(), b"two".as_slice()])?;
                 Ok(())
             }).unwrap();
         }
@@ -11490,7 +11358,10 @@ mod tests {
                     store
                         .inner
                         .with_conn(|conn| conn.query_row(
-                            "SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
+                            &format!(
+                                "SELECT bytes FROM {records} WHERE session_ref=?1 AND seq=?2",
+                                records = crate::test_history_tables().records
+                            ),
                             params![session, sql_u64(seq)?],
                             |row| row.get::<_, Vec<u8>>(0)
                         ))
@@ -12994,11 +12865,11 @@ mod tests {
         assert_eq!(
             hub_cuts::KEPT_LOCAL_SESSION_TABLES,
             [
-                "session_wal_records",
-                "session_stream_offsets",
-                "session_stream_floors",
+                crate::test_history_tables().records,
+                crate::test_history_tables().offsets,
+                crate::test_history_tables().floors,
                 "session_discard_requests",
-                "session_record_index",
+                crate::test_history_tables().index,
                 "session_sequence_floors",
                 "session_local_authority",
                 "session_local_only_floors",

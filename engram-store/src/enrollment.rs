@@ -182,6 +182,7 @@ impl EngramStore {
         replacing: Option<Replacing>,
     ) -> Result<(), EngramStoreError> {
         self.with_session_change(None, |conn| {
+            let HistoryTables { records, .. } = resolve_history(conn, HistoryScope::AllLive)?;
             let generation: i64 = conn.query_row(
                 "SELECT enrollment_generation FROM generation_seq_watermark WHERE id=1",
                 [],
@@ -202,11 +203,11 @@ impl EngramStore {
             }
             if let Some(replacing) = &replacing {
                 conn.execute(
-                    "DELETE FROM lease_state WHERE loss_cause IS 'foreign_holder' OR (?1 AND
-                         COALESCE((SELECT MAX(w.seq) FROM session_wal_records w
+                    &format!("DELETE FROM lease_state WHERE loss_cause IS 'foreign_holder' OR (?1 AND
+                         COALESCE((SELECT MAX(w.seq) FROM {records} w
                              WHERE w.session_ref=lease_state.session_ref),0)
                          <= COALESCE((SELECT u.uploaded_through FROM writer_upload_watermarks u
-                             WHERE u.session_ref=lease_state.session_ref),0))",
+                             WHERE u.session_ref=lease_state.session_ref),0))"),
                     [replacing.shared],
                 )?;
             }

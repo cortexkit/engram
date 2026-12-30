@@ -56,10 +56,10 @@ fn writer_reads_payload(store: &EngramStore, run: impl FnOnce()) -> bool {
         .inner
         .with_conn_mut(|conn| {
             conn.authorizer(Some(move |context: AuthContext<'_>| {
-                if let AuthAction::Read {
-                    table_name: "session_wal_records",
+                if matches!(context.action, AuthAction::Read {
+                    table_name,
                     column_name: "bytes",
-                } = context.action
+                } if table_name == crate::test_history_tables().records)
                 {
                     seen.store(true, Ordering::Relaxed);
                 }
@@ -227,7 +227,10 @@ fn hub_seal_refuses_a_missing_payload_without_enrollment() {
     let store = store.enrollment_scope().unwrap();
     raw_db(&dir)
         .execute(
-            "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=13",
+            &format!(
+                "DELETE FROM {} WHERE session_ref=?1 AND seq=13",
+                crate::test_history_tables().records
+            ),
             params![SESSION],
         )
         .unwrap();
@@ -258,12 +261,18 @@ fn hub_seal_requires_contiguity_from_the_trim_floor_even_with_a_confirmed_fold()
         .unwrap()
         .unwrap();
     db.execute(
-        "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5)",
+        &format!(
+            "INSERT INTO {}(session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5)",
+            crate::test_history_tables().floors
+        ),
         params![SESSION, STREAM, (4 * RECORD) as i64, chaining, tail],
     )
     .unwrap();
     db.execute(
-        "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=9",
+        &format!(
+            "DELETE FROM {} WHERE session_ref=?1 AND seq=9",
+            crate::test_history_tables().index
+        ),
         params![SESSION],
     )
     .unwrap();
@@ -283,6 +292,7 @@ fn an_upload_frame_read_rejects_payload_bytes_that_disagree_with_the_index() {
             SESSION,
             STREAM,
             HubFrameRange {
+                cut_id: ID,
                 floor: range.floor,
                 chaining: range.chaining,
                 tail: &range.tail,
@@ -303,7 +313,10 @@ fn an_upload_frame_read_rejects_payload_bytes_that_disagree_with_the_index() {
     let forged = encode_record_frame(STREAM, (6 * RECORD) as u64, &payload(200)).unwrap();
     raw_db(&dir)
         .execute(
-            "UPDATE session_wal_records SET bytes=?2 WHERE session_ref=?1 AND seq=7",
+            &format!(
+                "UPDATE {} SET bytes=?2 WHERE session_ref=?1 AND seq=7",
+                crate::test_history_tables().records
+            ),
             params![SESSION, forged],
         )
         .unwrap();
@@ -324,6 +337,7 @@ fn an_upload_frame_needs_every_frozen_record_and_asks_for_the_pruned_ones() {
             SESSION,
             STREAM,
             HubFrameRange {
+                cut_id: ID,
                 floor: range.floor,
                 chaining: range.chaining,
                 tail: &range.tail,
@@ -365,12 +379,18 @@ fn an_upload_frame_needs_every_frozen_record_and_asks_for_the_pruned_ones() {
 
     let db = raw_db(&dir);
     db.execute(
-        "UPDATE session_record_index SET start_offset=start_offset+1 WHERE session_ref=?1 AND seq=16",
+        &format!(
+            "UPDATE {} SET start_offset=start_offset+1 WHERE session_ref=?1 AND seq=16",
+            crate::test_history_tables().index
+        ),
         params![SESSION],
     )
     .unwrap();
     db.execute(
-        "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=20",
+        &format!(
+            "DELETE FROM {} WHERE session_ref=?1 AND seq=20",
+            crate::test_history_tables().index
+        ),
         params![SESSION],
     )
     .unwrap();

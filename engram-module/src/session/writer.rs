@@ -1260,7 +1260,10 @@ mod tests {
         rusqlite::Connection::open(_dir.0.join("writer.db"))
             .unwrap()
             .execute(
-                "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=2",
+                &format!(
+                    "DELETE FROM {records} WHERE session_ref=?1 AND seq=2",
+                    records = engram_store::test_history_tables().records
+                ),
                 [id],
             )
             .unwrap();

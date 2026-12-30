@@ -1,6 +1,7 @@
 use super::{
-    fixed_bytes, get_unsigned, hub_cuts, restored_authors, retention, sql_u64,
-    wipe_backup_plane_rows, wipe_backup_rows, EngramStore, EngramStoreError, Migration,
+    fixed_bytes, get_unsigned, hub_cuts, resolve_history, restored_authors, retention, sql_u64,
+    wipe_backup_plane_rows, wipe_backup_rows, EngramStore, EngramStoreError, HistoryScope,
+    HistoryTables, Migration,
 };
 use rusqlite::{params, OptionalExtension};
 
@@ -156,15 +157,18 @@ impl EngramStore {
     ) -> Result<Option<u64>, EngramStoreError> {
         let session = record.session;
         self.with_session_change(Some(session), |conn| {
+            let HistoryTables { floors, .. } = resolve_history(conn, HistoryScope::Live(session))?;
             let described =
                 record.confirmed.is_some() || retention::confirmed_state(conn, session)?.is_some();
             if !described || session_cloud_record(conn, session)? != *record {
                 return Ok(None);
             }
             let floors = |conn: &rusqlite::Connection| {
-                conn.prepare("SELECT stream,floor FROM session_stream_floors WHERE session_ref=?1")?
-                    .query_map([session], |row| Ok((row.get(0)?, get_unsigned(row, 1)?)))?
-                    .collect::<rusqlite::Result<std::collections::BTreeMap<String, u64>>>()
+                conn.prepare(&format!(
+                    "SELECT stream,floor FROM {floors} WHERE session_ref=?1"
+                ))?
+                .query_map([session], |row| Ok((row.get(0)?, get_unsigned(row, 1)?)))?
+                .collect::<rusqlite::Result<std::collections::BTreeMap<String, u64>>>()
             };
             let before = floors(conn)?;
             hub_cuts::clear_cloud_records_of(conn, session, true)?;

@@ -3173,7 +3173,14 @@ fn restart_recovery_walks_slabs_when_any_exact_head_condition_fails_real_worker(
                 db.execute("UPDATE session_protected_unions SET token_seq=?1,token_object_id=?2,roots=?3 WHERE session_ref=?4", rusqlite::params![i64::try_from(union.token_seq).unwrap(),union.token_object_id,roots,id]).unwrap();
             }
             "index digest" => {
-                db.execute("UPDATE session_record_index SET sha_chaining=zeroblob(32) WHERE session_ref=?1", [id]).unwrap();
+                db.execute(
+                    &format!(
+                        "UPDATE {index} SET sha_chaining=zeroblob(32) WHERE session_ref=?1",
+                        index = engram_store::test_history_tables().index
+                    ),
+                    [id],
+                )
+                .unwrap();
             }
             "forced" => {}
             _ => unreachable!(),

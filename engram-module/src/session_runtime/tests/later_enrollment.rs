@@ -79,12 +79,18 @@ fn import_floor(
     sha.update(prefix);
     let len = i64::try_from(sha.len()).unwrap();
     db.execute(
-        "INSERT INTO session_stream_floors VALUES(?1,?2,?3,?4,?5)",
+        &format!(
+            "INSERT INTO {floors} VALUES(?1,?2,?3,?4,?5)",
+            floors = engram_store::test_history_tables().floors
+        ),
         rusqlite::params![session, stream, len, sha.chaining_value(), sha.tail()],
     )
     .unwrap();
     db.execute(
-        "INSERT INTO session_stream_offsets VALUES(?1,?2,?3)",
+        &format!(
+            "INSERT INTO {offsets} VALUES(?1,?2,?3)",
+            offsets = engram_store::test_history_tables().offsets
+        ),
         rusqlite::params![session, stream, len],
     )
     .unwrap();
@@ -651,23 +657,27 @@ fn continuation(case: Overlap) {
     // Verify against the index-only entry in the first stream, then either
     // accept the entire extension or find the different last shared record.
     db.execute(
-        "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=5",
+        &format!(
+            "DELETE FROM {records} WHERE session_ref=?1 AND seq=5",
+            records = engram_store::test_history_tables().records
+        ),
         [id],
     )
     .unwrap();
-    db.execute_batch(
+    db.execute_batch(&format!(
         "CREATE TABLE imports_during_verify(seq INTEGER);
-        CREATE TRIGGER observe_imports AFTER INSERT ON session_wal_records
+        CREATE TRIGGER observe_imports AFTER INSERT ON {records}
         WHEN (SELECT state FROM lease_state WHERE session_ref=NEW.session_ref) = 'takeover_verify'
         BEGIN INSERT INTO imports_during_verify VALUES(NEW.seq); END;",
-    )
+        records = engram_store::test_history_tables().records
+    ))
     .unwrap();
     let snapshot = || {
         [
-            "SELECT hex(bytes) FROM session_wal_records WHERE session_ref=?1 ORDER BY seq",
-            "SELECT json_array(stream,seq,start_offset,end_offset,hex(sha_chaining),hex(sha_tail)) FROM session_record_index WHERE session_ref=?1 ORDER BY seq",
-            "SELECT json_array(stream,floor,hex(sha_chaining),hex(sha_tail)) FROM session_stream_floors WHERE session_ref=?1 ORDER BY stream",
-            "SELECT json_array(stream,end_offset) FROM session_stream_offsets WHERE session_ref=?1 ORDER BY stream",
+            &format!("SELECT hex(bytes) FROM {records} WHERE session_ref=?1 ORDER BY seq", records = engram_store::test_history_tables().records),
+            &format!("SELECT json_array(stream,seq,start_offset,end_offset,hex(sha_chaining),hex(sha_tail)) FROM {index} WHERE session_ref=?1 ORDER BY seq", index = engram_store::test_history_tables().index),
+            &format!("SELECT json_array(stream,floor,hex(sha_chaining),hex(sha_tail)) FROM {floors} WHERE session_ref=?1 ORDER BY stream", floors = engram_store::test_history_tables().floors),
+            &format!("SELECT json_array(stream,end_offset) FROM {offsets} WHERE session_ref=?1 ORDER BY stream", offsets = engram_store::test_history_tables().offsets),
         ].map(|sql| {
             let mut q = db.prepare(sql).unwrap();
             let rows = q.query_map([id], |row| row.get::<_, String>(0)).unwrap();

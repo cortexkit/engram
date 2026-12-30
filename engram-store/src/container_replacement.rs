@@ -15,8 +15,9 @@
 //! container, which leaves nothing to upload.
 
 use super::{
-    cut_fence, get_optional_unsigned, get_unsigned, hub_cuts, retention, sql_u64, store_conflict,
-    EngramStore, EngramStoreError, SessionConfirmedState, SESSION_WAL_HEAD_SQL,
+    cut_fence, get_optional_unsigned, get_unsigned, hub_cuts, resolve_history, retention, sql_u64,
+    store_conflict, EngramStore, EngramStoreError, HistoryScope, HistoryTables,
+    SessionConfirmedState,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,10 +68,11 @@ fn local_stream(
     session: [u8; 16],
     stream: &str,
 ) -> rusqlite::Result<LocalStream> {
+    let HistoryTables { offsets, .. } = resolve_history(conn, HistoryScope::Live(session))?;
     let floor = retention::floor_state(conn, session, stream)?.map(|state| state.0);
     let end: Option<u64> = conn
         .query_row(
-            "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
+            &format!("SELECT end_offset FROM {offsets} WHERE session_ref=?1 AND stream=?2"),
             params![session, stream],
             |row| get_unsigned(row, 0),
         )
@@ -100,11 +102,14 @@ fn held_bytes(
     from: u64,
     through: u64,
 ) -> rusqlite::Result<u64> {
+    let HistoryTables { index, records, .. } = resolve_history(conn, HistoryScope::Live(session))?;
     conn.query_row(
-        "SELECT COALESCE(SUM(i.end_offset-i.start_offset),0) FROM session_record_index i
+        &format!(
+            "SELECT COALESCE(SUM(i.end_offset-i.start_offset),0) FROM {index} i
          WHERE i.session_ref=?1 AND i.stream=?2 AND i.end_offset>?3 AND i.end_offset<=?4
-           AND EXISTS(SELECT 1 FROM session_wal_records w
-               WHERE w.session_ref=i.session_ref AND w.seq=i.seq)",
+           AND EXISTS(SELECT 1 FROM {records} w
+               WHERE w.session_ref=i.session_ref AND w.seq=i.seq)"
+        ),
         params![session, stream, sql_u64(from)?, sql_u64(through)?],
         |row| get_unsigned(row, 0),
     )
@@ -118,13 +123,19 @@ fn holds_all(
     from: u64,
     through: u64,
 ) -> rusqlite::Result<bool> {
-    let mut query = conn.prepare_cached(
-        "SELECT i.start_offset,i.end_offset,EXISTS(SELECT 1 FROM session_wal_records w
+    let HistoryTables {
+        records,
+        index,
+        index_by_stream,
+        ..
+    } = resolve_history(conn, HistoryScope::Live(session))?;
+    let mut query = conn.prepare_cached(&format!(
+        "SELECT i.start_offset,i.end_offset,EXISTS(SELECT 1 FROM {records} w
              WHERE w.session_ref=i.session_ref AND w.seq=i.seq)
-         FROM session_record_index i INDEXED BY session_record_index_stream
+         FROM {index} i INDEXED BY {index_by_stream}
          WHERE i.session_ref=?1 AND i.stream=?2 AND i.end_offset>?3 AND i.end_offset<=?4
-         ORDER BY i.end_offset,i.seq",
-    )?;
+         ORDER BY i.end_offset,i.seq"
+    ))?;
     let mut rows = query.query(params![session, stream, sql_u64(from)?, sql_u64(through)?])?;
     let mut at = from;
     while let Some(row) = rows.next()? {
@@ -164,6 +175,7 @@ fn compare(
     cloud: &ComparedCloudCopy<'_>,
     stage: Stage,
 ) -> rusqlite::Result<CopyComparison> {
+    let HistoryTables { offsets, .. } = resolve_history(conn, HistoryScope::Live(session))?;
     let below = held_below(conn, session, cloud.state)?;
     if below.is_empty() {
         return Ok(CopyComparison::Cloud);
@@ -181,7 +193,9 @@ fn compare(
         .map(|stream| (stream.label.as_str(), stream.floor))
         .collect();
     let mut labels: BTreeSet<String> = conn
-        .prepare("SELECT stream FROM session_stream_offsets WHERE session_ref=?1")?
+        .prepare(&format!(
+            "SELECT stream FROM {offsets} WHERE session_ref=?1"
+        ))?
         .query_map([session], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     labels.extend(floors.keys().map(|label| (*label).to_owned()));
@@ -246,8 +260,13 @@ fn holds_verifying_lease(
 /// Trims that a module asked for don't wait for a cloud commit any more. A new
 /// container starts at them, so that no trimmed record comes back.
 fn apply_trims(conn: &Connection, session: [u8; 16]) -> rusqlite::Result<()> {
+    let HistoryTables {
+        offsets, floors, ..
+    } = resolve_history(conn, HistoryScope::Live(session))?;
     let streams: Vec<String> = conn
-        .prepare("SELECT stream FROM session_stream_offsets WHERE session_ref=?1")?
+        .prepare(&format!(
+            "SELECT stream FROM {offsets} WHERE session_ref=?1"
+        ))?
         .query_map([session], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for stream in streams {
@@ -257,9 +276,11 @@ fn apply_trims(conn: &Connection, session: [u8; 16]) -> rusqlite::Result<()> {
         let (_, chaining, tail) = retention::indexed_state(conn, session, &stream, trim)?
             .ok_or_else(|| store_conflict("checkpoint_unindexed"))?;
         conn.execute(
-            "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail)
+            &format!(
+                "INSERT INTO {floors}(session_ref,stream,floor,sha_chaining,sha_tail)
              VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET
-             floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
+             floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail"
+            ),
             params![session, stream, sql_u64(trim)?, chaining, tail],
         )?;
         retention::record_module_trim(conn, session, &stream)?;
@@ -285,7 +306,7 @@ impl EngramStore {
             Stage::Complete
         };
         self.inner
-            .with_conn(|conn| compare(conn, session, cloud, stage))
+            .with_conn_snapshot(|conn| compare(conn, session, cloud, stage))
             .map_err(Into::into)
     }
 
@@ -297,10 +318,14 @@ impl EngramStore {
         cloud: &ComparedCloudCopy<'_>,
     ) -> Result<u64, EngramStoreError> {
         self.inner
-            .with_conn(|conn| {
+            .with_conn_snapshot(|conn| {
+                let HistoryTables { records, .. } =
+                    resolve_history(conn, HistoryScope::Live(session))?;
                 let mut bytes: u64 = conn.query_row(
-                    "SELECT COALESCE(SUM(length(bytes)),0) FROM session_wal_records
-                     WHERE session_ref=?1",
+                    &format!(
+                        "SELECT COALESCE(SUM(length(bytes)),0) FROM {records}
+                     WHERE session_ref=?1"
+                    ),
                     [session],
                     |row| get_unsigned(row, 0),
                 )?;
@@ -331,6 +356,7 @@ impl EngramStore {
         cloud: &ComparedCloudCopy<'_>,
     ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
+            let HistoryTables { floors, offsets, .. } = resolve_history(conn, HistoryScope::Live(session))?;
             if !holds_verifying_lease(conn, session, None)?
                 || compare(conn, session, cloud, Stage::BeforeImport)? != CopyComparison::Here
             {
@@ -346,8 +372,8 @@ impl EngramStore {
                     continue;
                 }
                 conn.execute(
-                    "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail)
-                     VALUES(?1,?2,?3,?4,?5)",
+                    &format!("INSERT INTO {floors}(session_ref,stream,floor,sha_chaining,sha_tail)
+                     VALUES(?1,?2,?3,?4,?5)"),
                     params![
                         session,
                         stream.label,
@@ -361,8 +387,8 @@ impl EngramStore {
                     params![session, stream.label],
                 )?;
                 conn.execute(
-                    "INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3)
-                     ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)",
+                    &format!("INSERT INTO {offsets}(session_ref,stream,end_offset) VALUES(?1,?2,?3)
+                     ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)"),
                     params![session, stream.label, sql_u64(stream.floor)?],
                 )?;
             }
@@ -383,13 +409,15 @@ impl EngramStore {
         cloud: &ComparedCloudCopy<'_>,
     ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
+            let history = resolve_history(conn, HistoryScope::Live(session))?;
             if !holds_verifying_lease(conn, session, Some(term))?
                 || compare(conn, session, cloud, Stage::Complete)? != CopyComparison::Here
             {
                 return Ok(false);
             }
-            let head: u64 =
-                conn.query_row(SESSION_WAL_HEAD_SQL, [session], |row| get_unsigned(row, 0))?;
+            let head: u64 = conn.query_row(&history.wal_head_sql(), [session], |row| {
+                get_unsigned(row, 0)
+            })?;
             hub_cuts::raise_sequence_floor(conn, session, head.max(cloud.last_seq))?;
             apply_trims(conn, session)?;
             hub_cuts::clear_cloud_records_of(conn, session, false)?;

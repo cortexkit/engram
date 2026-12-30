@@ -1356,7 +1356,10 @@ pub(crate) mod fold_scale_worker {
         // verified coverage and imported producer offsets.
         let db = rusqlite::Connection::open(other_path.join("store.db")).unwrap();
         db.execute(
-            "DELETE FROM session_wal_records WHERE session_ref=?1",
+            &format!(
+                "DELETE FROM {records} WHERE session_ref=?1",
+                records = engram_store::test_history_tables().records
+            ),
             rusqlite::params![id.as_slice()],
         )
         .unwrap();

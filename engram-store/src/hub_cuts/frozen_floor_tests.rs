@@ -67,9 +67,12 @@ fn frozen_source_fixture(name: &str, floor: u64) -> (TestStore, EngramStore, [Cu
 fn set_live_floor(db: &rusqlite::Connection, floor: u64, prefix: &[u8]) {
     let midstate = hash(prefix);
     db.execute(
-        "INSERT INTO session_stream_floors(session_ref,stream,floor,sha_chaining,sha_tail)
+        &format!(
+            "INSERT INTO {floors}(session_ref,stream,floor,sha_chaining,sha_tail)
          VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET
          floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
+            floors = crate::test_history_tables().floors
+        ),
         params![
             SESSION,
             MAIN,
@@ -85,15 +88,27 @@ fn assert_refused(db: &rusqlite::Connection, store: &EngramStore, item: &CutItem
     let row = store.hub_source_cut(ID).unwrap().unwrap().row;
     let floor = row.hub_manifest_floor(item).unwrap();
     assert!(store.verify_hub_source_range(&row, item).unwrap().is_none());
-    assert!(walk_source_range(db, item, HEAD, Some(floor), None)
-        .unwrap()
-        .is_none());
+    assert!(walk_source_range(
+        db,
+        &crate::test_history_tables(),
+        item,
+        HEAD,
+        Some(floor),
+        None
+    )
+    .unwrap()
+    .is_none());
     // This page would otherwise skip the first retained record.
-    assert!(
-        read_source_range(db, item, HEAD, Some(floor), 4 * SIZE..item.end_offset)
-            .unwrap()
-            .is_none()
-    );
+    assert!(read_source_range(
+        db,
+        &crate::test_history_tables(),
+        item,
+        HEAD,
+        Some(floor),
+        4 * SIZE..item.end_offset
+    )
+    .unwrap()
+    .is_none());
 }
 
 fn read_frame(
@@ -105,6 +120,7 @@ fn read_frame(
         SESSION,
         MAIN,
         HubFrameRange {
+            cut_id: ID,
             floor: range.floor,
             chaining: range.chaining,
             tail: &range.tail,
@@ -125,9 +141,16 @@ fn sealed_range_recovers_the_indexed_floor_with_interleaved_sibling_records() {
         .verify_hub_source_range(&row, &item)
         .unwrap()
         .expect("the sealed floor is an indexed boundary within the captured head");
-    let walked = walk_source_range(&db, &item, HEAD, Some(FLOOR), None)
-        .unwrap()
-        .unwrap();
+    let walked = walk_source_range(
+        &db,
+        &crate::test_history_tables(),
+        &item,
+        HEAD,
+        Some(FLOOR),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     let prefix = hash(&payloads(&[1, 4]));
     let suffix = payloads(&[6, 8, 9]);
     assert_ne!(hash(&suffix).finish(), item.digest);
@@ -143,10 +166,17 @@ fn sealed_range_recovers_the_indexed_floor_with_interleaved_sibling_records() {
     }
     let page = FLOOR + 1..item.end_offset - 1;
     assert_eq!(
-        read_source_range(&db, &item, HEAD, Some(FLOOR), page)
-            .unwrap()
-            .unwrap()
-            .bytes,
+        read_source_range(
+            &db,
+            &crate::test_history_tables(),
+            &item,
+            HEAD,
+            Some(FLOOR),
+            page
+        )
+        .unwrap()
+        .unwrap()
+        .bytes,
         suffix[1..suffix.len() - 1]
     );
     let unshortened = store
@@ -159,10 +189,17 @@ fn sealed_range_recovers_the_indexed_floor_with_interleaved_sibling_records() {
         [(2, SIZE), (3, 2 * SIZE), (5, 3 * SIZE), (7, 4 * SIZE)]
     );
     assert_eq!(
-        read_source_range(&db, &sibling, HEAD, Some(0), 0..sibling.end_offset)
-            .unwrap()
-            .unwrap()
-            .bytes,
+        read_source_range(
+            &db,
+            &crate::test_history_tables(),
+            &sibling,
+            HEAD,
+            Some(0),
+            0..sibling.end_offset
+        )
+        .unwrap()
+        .unwrap()
+        .bytes,
         payloads(&[2, 3, 5, 7])
     );
 }
@@ -209,24 +246,40 @@ fn frozen_checkpoint_must_exist_be_well_formed_and_precede_the_head() {
     let db = raw_db(&dir);
     // Isolate each damaged checkpoint while the other rows stay intact.
     for change in [
-        "UPDATE session_record_index SET sha_tail=x'01' WHERE session_ref=?1 AND seq=4",
-        "UPDATE session_record_index SET seq=10 WHERE session_ref=?1 AND seq=4",
-        "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=4",
+        &format!(
+            "UPDATE {index} SET sha_tail=x'01' WHERE session_ref=?1 AND seq=4",
+            index = crate::test_history_tables().index
+        ),
+        &format!(
+            "UPDATE {index} SET seq=10 WHERE session_ref=?1 AND seq=4",
+            index = crate::test_history_tables().index
+        ),
+        &format!(
+            "DELETE FROM {index} WHERE session_ref=?1 AND seq=4",
+            index = crate::test_history_tables().index
+        ),
     ] {
         db.execute_batch("PRAGMA ignore_check_constraints=ON; BEGIN")
             .unwrap();
         db.execute(change, params![SESSION]).unwrap();
         // Use the same connection to observe the uncommitted damaged row.
         assert!(
-            index_source_range(&db, &item, HEAD, Some(FLOOR))
+            index_source_range(&db, &crate::test_history_tables(), &item, HEAD, Some(FLOOR))
                 .unwrap()
                 .is_none(),
             "{change}"
         );
         assert!(
-            walk_source_range(&db, &item, HEAD, Some(FLOOR), None)
-                .unwrap()
-                .is_none(),
+            walk_source_range(
+                &db,
+                &crate::test_history_tables(),
+                &item,
+                HEAD,
+                Some(FLOOR),
+                None
+            )
+            .unwrap()
+            .is_none(),
             "{change}"
         );
         db.execute_batch("ROLLBACK").unwrap();
@@ -243,13 +296,19 @@ fn both_walkers_refuse_a_first_retained_record_out_of_order_or_off_boundary() {
     let (dir, store, [item, _]) = frozen_source_fixture("frozen-floor-continuity", FLOOR);
     let db = raw_db(&dir);
     db.execute(
-        "UPDATE session_record_index SET start_offset=start_offset+1 WHERE session_ref=?1 AND seq=6",
+        &format!(
+            "UPDATE {index} SET start_offset=start_offset+1 WHERE session_ref=?1 AND seq=6",
+            index = crate::test_history_tables().index
+        ),
         params![SESSION],
     )
     .unwrap();
     assert_refused(&db, &store, &item);
     db.execute(
-        "UPDATE session_record_index SET start_offset=start_offset-1 WHERE session_ref=?1 AND seq=6",
+        &format!(
+            "UPDATE {index} SET start_offset=start_offset-1 WHERE session_ref=?1 AND seq=6",
+            index = crate::test_history_tables().index
+        ),
         params![SESSION],
     )
     .unwrap();
@@ -257,7 +316,10 @@ fn both_walkers_refuse_a_first_retained_record_out_of_order_or_off_boundary() {
     // themselves, but 6 cannot follow the boundary record at 7.
     for (from, to) in [(7, 10), (4, 7)] {
         db.execute(
-            "UPDATE session_record_index SET seq=?3 WHERE session_ref=?1 AND seq=?2",
+            &format!(
+                "UPDATE {index} SET seq=?3 WHERE session_ref=?1 AND seq=?2",
+                index = crate::test_history_tables().index
+            ),
             params![SESSION, from, to],
         )
         .unwrap();
@@ -270,7 +332,10 @@ fn a_well_formed_but_wrong_floor_midstate_fails_on_the_first_payload() {
     let (dir, store, [item, _]) = frozen_source_fixture("frozen-floor-state", FLOOR);
     let db = raw_db(&dir);
     db.execute(
-        "UPDATE session_record_index SET sha_chaining=zeroblob(32) WHERE session_ref=?1 AND seq=4",
+        &format!(
+            "UPDATE {index} SET sha_chaining=zeroblob(32) WHERE session_ref=?1 AND seq=4",
+            index = crate::test_history_tables().index
+        ),
         params![SESSION],
     )
     .unwrap();
@@ -280,14 +345,26 @@ fn a_well_formed_but_wrong_floor_midstate_fails_on_the_first_payload() {
         read_frame(&store, &range, FLOOR..FLOOR + 1),
         Err(HubSourceReadError::Mismatch)
     ));
-    assert!(
-        read_source_range(&db, &item, HEAD, Some(FLOOR), FLOOR..FLOOR + 1)
-            .unwrap()
-            .is_none()
-    );
-    assert!(walk_source_range(&db, &item, HEAD, Some(FLOOR), None)
-        .unwrap()
-        .is_none());
+    assert!(read_source_range(
+        &db,
+        &crate::test_history_tables(),
+        &item,
+        HEAD,
+        Some(FLOOR),
+        FLOOR..FLOOR + 1
+    )
+    .unwrap()
+    .is_none());
+    assert!(walk_source_range(
+        &db,
+        &crate::test_history_tables(),
+        &item,
+        HEAD,
+        Some(FLOOR),
+        None
+    )
+    .unwrap()
+    .is_none());
 }
 
 #[test]
@@ -299,15 +376,32 @@ fn an_empty_frozen_range_checks_its_midstate_against_the_digest() {
     let indexed = store.verify_hub_source_range(&row, &item).unwrap().unwrap();
     assert_eq!(indexed.floor, end);
     assert!(indexed.records.is_empty());
-    assert!(walk_source_range(&db, &item, HEAD, Some(end), None)
-        .unwrap()
-        .is_some());
-    assert!(read_source_range(&db, &item, HEAD, Some(end), end..end)
-        .unwrap()
-        .is_some());
+    assert!(walk_source_range(
+        &db,
+        &crate::test_history_tables(),
+        &item,
+        HEAD,
+        Some(end),
+        None
+    )
+    .unwrap()
+    .is_some());
+    assert!(read_source_range(
+        &db,
+        &crate::test_history_tables(),
+        &item,
+        HEAD,
+        Some(end),
+        end..end
+    )
+    .unwrap()
+    .is_some());
 
     db.execute(
-        "UPDATE session_record_index SET sha_chaining=zeroblob(32) WHERE session_ref=?1 AND seq=9",
+        &format!(
+            "UPDATE {index} SET sha_chaining=zeroblob(32) WHERE session_ref=?1 AND seq=9",
+            index = crate::test_history_tables().index
+        ),
         params![SESSION],
     )
     .unwrap();
@@ -315,12 +409,26 @@ fn an_empty_frozen_range_checks_its_midstate_against_the_digest() {
         .verify_hub_source_range(&row, &item)
         .unwrap()
         .is_none());
-    assert!(walk_source_range(&db, &item, HEAD, Some(end), None)
-        .unwrap()
-        .is_none());
-    assert!(read_source_range(&db, &item, HEAD, Some(end), end..end)
-        .unwrap()
-        .is_none());
+    assert!(walk_source_range(
+        &db,
+        &crate::test_history_tables(),
+        &item,
+        HEAD,
+        Some(end),
+        None
+    )
+    .unwrap()
+    .is_none());
+    assert!(read_source_range(
+        &db,
+        &crate::test_history_tables(),
+        &item,
+        HEAD,
+        Some(end),
+        end..end
+    )
+    .unwrap()
+    .is_none());
 }
 
 #[test]
@@ -331,7 +439,10 @@ fn damaged_or_missing_retained_payloads_do_not_change_the_frozen_floor() {
     let range = store.verify_hub_source_range(&row, &item).unwrap().unwrap();
     let wrong = encode_record_frame(MAIN, FLOOR, &payloads(&[42])).unwrap();
     db.execute(
-        "UPDATE session_wal_records SET bytes=?2 WHERE session_ref=?1 AND seq=6",
+        &format!(
+            "UPDATE {records} SET bytes=?2 WHERE session_ref=?1 AND seq=6",
+            records = crate::test_history_tables().records
+        ),
         params![SESSION, wrong],
     )
     .unwrap();
@@ -340,14 +451,22 @@ fn damaged_or_missing_retained_payloads_do_not_change_the_frozen_floor() {
         read_frame(&store, &range, take.clone()),
         Err(HubSourceReadError::Mismatch)
     ));
-    assert!(
-        read_source_range(&db, &item, HEAD, Some(FLOOR), take.clone())
-            .unwrap()
-            .is_none()
-    );
+    assert!(read_source_range(
+        &db,
+        &crate::test_history_tables(),
+        &item,
+        HEAD,
+        Some(FLOOR),
+        take.clone()
+    )
+    .unwrap()
+    .is_none());
 
     db.execute(
-        "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=6",
+        &format!(
+            "DELETE FROM {records} WHERE session_ref=?1 AND seq=6",
+            records = crate::test_history_tables().records
+        ),
         params![SESSION],
     )
     .unwrap();
@@ -355,9 +474,16 @@ fn damaged_or_missing_retained_payloads_do_not_change_the_frozen_floor() {
         read_frame(&store, &range, take.clone()),
         Err(HubSourceReadError::Gone)
     ));
-    assert!(read_source_range(&db, &item, HEAD, Some(FLOOR), take)
-        .unwrap()
-        .is_none());
+    assert!(read_source_range(
+        &db,
+        &crate::test_history_tables(),
+        &item,
+        HEAD,
+        Some(FLOOR),
+        take
+    )
+    .unwrap()
+    .is_none());
     let still_frozen = store.verify_hub_source_range(&row, &item).unwrap().unwrap();
     assert_eq!(still_frozen.floor, FLOOR);
     assert_eq!(still_frozen.records, range.records);

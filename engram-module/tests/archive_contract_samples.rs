@@ -1820,9 +1820,13 @@ async fn trimmed_restore_sample(source: &mut Device, samples: &mut Samples) {
     let args = rusqlite::params![[0x0d_u8; 16], STREAM, prefix.len() as i64];
     assert_eq!(
         db.execute(
-            "INSERT INTO session_stream_floors
-             SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM session_record_index
+            &format!(
+                "INSERT INTO {floors}
+             SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM {index}
              WHERE session_ref=?1 AND stream=?2 AND end_offset=?3",
+                floors = engram_store::test_history_tables().floors,
+                index = engram_store::test_history_tables().index
+            ),
             args,
         )
         .unwrap(),
@@ -1830,16 +1834,23 @@ async fn trimmed_restore_sample(source: &mut Device, samples: &mut Samples) {
     );
     assert_eq!(
         db.execute(
-            "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq IN (
-                SELECT seq FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3
+            &format!(
+                "DELETE FROM {records} WHERE session_ref=?1 AND seq IN (
+                SELECT seq FROM {index} WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3
              )",
+                records = engram_store::test_history_tables().records,
+                index = engram_store::test_history_tables().index
+            ),
             args,
         )
         .unwrap(),
         1
     );
     db.execute(
-        "DELETE FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3",
+        &format!(
+            "DELETE FROM {index} WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3",
+            index = engram_store::test_history_tables().index
+        ),
         args,
     )
     .unwrap();

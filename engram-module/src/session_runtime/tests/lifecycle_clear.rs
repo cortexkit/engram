@@ -245,9 +245,9 @@ fn seed_inventory(state: &EngramState, path: &Path) {
     // source latch, a receiver fence and a pending delete.
     let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
     db.execute_batch(
-        "UPDATE session_cuts SET route='hub',receiver=zeroblob(16) WHERE cut_id=X'09090909090909090909090909090909';
-         INSERT INTO session_stream_floors SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM session_record_index WHERE session_ref=X'01010101010101010101010101010101';
-         INSERT INTO session_local_only_floors SELECT session_ref,stream FROM session_stream_floors;
+        &format!("UPDATE session_cuts SET route='hub',receiver=zeroblob(16) WHERE cut_id=X'09090909090909090909090909090909';
+         INSERT INTO {floors} SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM {index} WHERE session_ref=X'01010101010101010101010101010101';
+         INSERT INTO session_local_only_floors SELECT session_ref,stream FROM {floors};
          INSERT INTO session_hub_latches SELECT session_ref,cut_id FROM session_handed_off WHERE cut_id=X'09090909090909090909090909090909';
          INSERT INTO session_hub_upload_jobs(cut_id,state) SELECT cut_id,'uploading' FROM session_cuts WHERE route='hub';
          INSERT INTO session_hub_object_tokens(cut_id,name,chunk_token) SELECT cut_id,'stream','1234567890123456789012' FROM session_hub_upload_jobs;
@@ -259,7 +259,7 @@ fn seed_inventory(state: &EngramState, path: &Path) {
          INSERT INTO session_hub_receiver_reservations SELECT * FROM session_hub_receiver_fences;
          INSERT INTO session_hub_payload_pins SELECT * FROM session_hub_receiver_fences;
          INSERT INTO session_accepted_hub_imports SELECT X'03030303030303030303030303030303',cut_id FROM session_hub_takeover_jobs;
-         INSERT INTO session_hub_outstanding_deletes SELECT cut_id,name,chunk_token,0,1 FROM session_hub_object_receipts;",
+         INSERT INTO session_hub_outstanding_deletes SELECT cut_id,name,chunk_token,0,1 FROM session_hub_object_receipts;", floors = engram_store::test_history_tables().floors, index = engram_store::test_history_tables().index),
     ).unwrap();
 }
 
@@ -268,10 +268,10 @@ type TableRows = Vec<Vec<rusqlite::types::Value>>;
 fn kept_rows(path: &Path) -> Vec<(&'static str, TableRows)> {
     let db = rusqlite::Connection::open(path.join("store.db")).unwrap();
     [
-        "session_wal_records",
-        "session_stream_offsets",
-        "session_stream_floors",
-        "session_record_index",
+        engram_store::test_history_tables().records,
+        engram_store::test_history_tables().offsets,
+        engram_store::test_history_tables().floors,
+        engram_store::test_history_tables().index,
         "session_sequence_floors",
         "session_local_authority",
         "session_local_only_floors",
@@ -335,7 +335,10 @@ fn lifecycle_backup_wipe_reuploads_held_history_with_its_signed_floor_real_worke
     rusqlite::Connection::open(path.join("store.db"))
         .unwrap()
         .execute(
-            "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=1",
+            &format!(
+                "DELETE FROM {records} WHERE session_ref=?1 AND seq=1",
+                records = engram_store::test_history_tables().records
+            ),
             [&trimmed[..]],
         )
         .unwrap();

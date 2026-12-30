@@ -122,9 +122,13 @@ async fn writing_refuses_unusable_frozen_floors_without_recalculating_them() {
             "past the cut end" => row["hub_floors"][&key] = json!(MAIN.len() * SIZE + 1),
             "below the live floor" => {
                 db.execute(
-                    "INSERT INTO session_stream_floors
-                     SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM session_record_index
+                    &format!(
+                        "INSERT INTO {floors}
+                     SELECT session_ref,stream,end_offset,sha_chaining,sha_tail FROM {index}
                      WHERE session_ref=?1 AND seq=6",
+                        floors = engram_store::test_history_tables().floors,
+                        index = engram_store::test_history_tables().index
+                    ),
                     [SESSION],
                 )
                 .unwrap();
@@ -132,7 +136,10 @@ async fn writing_refuses_unusable_frozen_floors_without_recalculating_them() {
             "inside a record" => row["hub_floors"][&key] = json!(FLOOR + 1),
             "missing checkpoint" => {
                 db.execute(
-                    "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=4",
+                    &format!(
+                        "DELETE FROM {index} WHERE session_ref=?1 AND seq=4",
+                        index = engram_store::test_history_tables().index
+                    ),
                     [SESSION],
                 )
                 .unwrap();
@@ -141,7 +148,10 @@ async fn writing_refuses_unusable_frozen_floors_without_recalculating_them() {
                 db.pragma_update(None, "ignore_check_constraints", true)
                     .unwrap();
                 db.execute(
-                    "UPDATE session_record_index SET sha_tail=x'01' WHERE session_ref=?1 AND seq=4",
+                    &format!(
+                        "UPDATE {index} SET sha_tail=x'01' WHERE session_ref=?1 AND seq=4",
+                        index = engram_store::test_history_tables().index
+                    ),
                     [SESSION],
                 )
                 .unwrap();
@@ -199,21 +209,27 @@ async fn writing_refuses_damaged_or_missing_payloads_after_freeze() {
             "damaged payload" => {
                 let wrong = encode_record_frame(A, FLOOR as u64, &[0; SIZE]).unwrap();
                 db.execute(
-                    "UPDATE session_wal_records SET bytes=?2 WHERE session_ref=?1 AND seq=6",
+                    &format!(
+                        "UPDATE {records} SET bytes=?2 WHERE session_ref=?1 AND seq=6",
+                        records = engram_store::test_history_tables().records
+                    ),
                     params![SESSION, wrong],
                 )
                 .unwrap();
             }
             "missing payload" => {
                 db.execute(
-                    "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=6",
+                    &format!(
+                        "DELETE FROM {records} WHERE session_ref=?1 AND seq=6",
+                        records = engram_store::test_history_tables().records
+                    ),
                     [SESSION],
                 )
                 .unwrap();
             }
             "wrong boundary state" => {
                 db.execute(
-                    "UPDATE session_record_index SET sha_chaining=zeroblob(32) WHERE session_ref=?1 AND seq=4",
+                    &format!("UPDATE {index} SET sha_chaining=zeroblob(32) WHERE session_ref=?1 AND seq=4", index = engram_store::test_history_tables().index),
                     [SESSION],
                 )
                 .unwrap();
@@ -293,7 +309,10 @@ fn account_restart_reads_back_a_published_archive_without_its_source_range() {
     let published = fs::read(&path).unwrap();
     // The restart must verify the existing file even when it could not write it again.
     db.execute(
-        "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=4",
+        &format!(
+            "DELETE FROM {index} WHERE session_ref=?1 AND seq=4",
+            index = engram_store::test_history_tables().index
+        ),
         [SESSION],
     )
     .unwrap();
@@ -427,11 +446,14 @@ fn finish_restore(state: &EngramState) {
 }
 
 fn imported_index(db: &Connection) -> Vec<(i64, String, i64, i64)> {
-    db.prepare(
-        "SELECT seq,stream,start_offset,end_offset FROM session_record_index WHERE session_ref=?1 ORDER BY seq",
-    )
+    db.prepare(&format!(
+        "SELECT seq,stream,start_offset,end_offset FROM {index} WHERE session_ref=?1 ORDER BY seq",
+        index = engram_store::test_history_tables().index
+    ))
     .unwrap()
-    .query_map([SESSION], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+    .query_map([SESSION], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })
     .unwrap()
     .collect::<rusqlite::Result<_>>()
     .unwrap()
@@ -498,7 +520,10 @@ async fn frozen_archive_round_trips_into_a_fresh_store_and_re_exports() {
     assert_eq!(store.session_wal_page(SESSION, 1, 10).unwrap(), wal);
     let (floor, tail): (i64, Vec<u8>) = db
         .query_row(
-            "SELECT floor,sha_tail FROM session_stream_floors WHERE session_ref=?1 AND stream=?2",
+            &format!(
+                "SELECT floor,sha_tail FROM {floors} WHERE session_ref=?1 AND stream=?2",
+                floors = engram_store::test_history_tables().floors
+            ),
             params![SESSION, A],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

@@ -1,6 +1,6 @@
 use super::{
-    cut_fence, decode_lease_row, get_unsigned, sql_u64, EngramStore, EngramStoreError, LeaseRow,
-    LEASE_SELECT,
+    cut_fence, decode_lease_row, get_unsigned, resolve_history, sql_u64, EngramStore,
+    EngramStoreError, HistoryScope, HistoryTables, LeaseRow, LEASE_SELECT,
 };
 use rusqlite::OptionalExtension;
 use std::{
@@ -49,7 +49,8 @@ impl EngramStore {
     /// Omit only idle releases with no durable recovery or retention work and
     /// no handoff state to report. Keep unrecognized journals in the scan.
     pub fn session_writer_candidates(&self) -> Result<Vec<LeaseRow>, EngramStoreError> {
-        self.inner.with_conn(|conn| {
+        self.inner.with_conn_snapshot(|conn| {
+            let HistoryTables { records, .. } = resolve_history(conn, HistoryScope::AllLive)?;
             let mut query = conn.prepare(&format!("{LEASE_SELECT}
                 WHERE state <> 'inactive' OR acquire_id IS NOT NULL
                     OR NOT EXISTS (
@@ -67,7 +68,7 @@ impl EngramStore {
                     OR EXISTS (SELECT 1 FROM session_hub_latches h WHERE h.session_ref=lease_state.session_ref)
                     OR EXISTS (SELECT 1 FROM session_hub_receiver_fences h WHERE h.session_ref=lease_state.session_ref)
                     OR MAX(
-                        COALESCE((SELECT MAX(w.seq) FROM session_wal_records w WHERE w.session_ref=lease_state.session_ref),0),
+                        COALESCE((SELECT MAX(w.seq) FROM {records} w WHERE w.session_ref=lease_state.session_ref),0),
                         COALESCE((SELECT f.floor FROM session_sequence_floors f WHERE f.session_ref=lease_state.session_ref),0)
                     ) > COALESCE((SELECT u.uploaded_through FROM writer_upload_watermarks u WHERE u.session_ref=lease_state.session_ref),0)
                 ORDER BY session_ref"))?;
@@ -88,7 +89,8 @@ impl EngramStore {
         if self.renewable_lease_hint.known_empty() {
             return Ok(false);
         }
-        self.inner.with_conn(|conn| {
+        self.inner.with_conn_snapshot(|conn| {
+            let HistoryTables { floors, records, .. } = resolve_history(conn, HistoryScope::AllLive)?;
             let busy: bool = conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM lease_state l
                 WHERE {RENEWABLE_STATES} AND (
                     EXISTS (SELECT 1 FROM session_activity_v3 a WHERE a.session_ref=l.session_ref AND a.written_at_ms > ?1)
@@ -96,7 +98,7 @@ impl EngramStore {
                     OR EXISTS (SELECT 1 FROM session_hub_receiver_fences h WHERE h.session_ref=l.session_ref)
                     OR EXISTS (
                         SELECT 1 FROM session_trim_requests t
-                        LEFT JOIN session_stream_floors f USING(session_ref,stream)
+                        LEFT JOIN {floors} f USING(session_ref,stream)
                         WHERE t.session_ref=l.session_ref AND (
                             t.requested_floor > COALESCE(f.floor,0)
                             OR EXISTS (SELECT 1 FROM session_local_only_floors o WHERE o.session_ref=t.session_ref AND o.stream=t.stream)
@@ -107,7 +109,7 @@ impl EngramStore {
                         WHERE d.session_ref=l.session_ref AND t.requested_floor >= d.target
                     )
                     OR MAX(
-                        COALESCE((SELECT MAX(w.seq) FROM session_wal_records w WHERE w.session_ref=l.session_ref),0),
+                        COALESCE((SELECT MAX(w.seq) FROM {records} w WHERE w.session_ref=l.session_ref),0),
                         COALESCE((SELECT f.floor FROM session_sequence_floors f WHERE f.session_ref=l.session_ref),0),
                         COALESCE((SELECT u.uploaded_through FROM writer_upload_watermarks u WHERE u.session_ref=l.session_ref),0)
                     ) > l.ack_through_seq
@@ -214,12 +216,16 @@ impl EngramStore {
     /// ever having held a byte of it.
     pub fn session_has_history(&self, session_ref: [u8; 16]) -> Result<bool, EngramStoreError> {
         self.inner
-            .with_conn(|conn| {
+            .with_conn_snapshot(|conn| {
+                let HistoryTables { offsets, .. } =
+                    resolve_history(conn, HistoryScope::Live(session_ref))?;
                 conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_stream_offsets
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {offsets}
                              WHERE session_ref=?1 AND end_offset>0)
                          OR EXISTS(SELECT 1 FROM session_accepted_hub_imports
-                             WHERE session_ref=?1)",
+                             WHERE session_ref=?1)"
+                    ),
                     [session_ref],
                     |row| row.get(0),
                 )
@@ -249,18 +255,26 @@ impl EngramStore {
     /// for a session. Pruned WAL payloads alone do not make a session unknown.
     pub fn session_has_local_state(&self, session_ref: [u8; 16]) -> Result<bool, EngramStoreError> {
         self.with_visible_hub_history(session_ref, |conn| {
+            let HistoryTables {
+                records,
+                index,
+                offsets,
+                ..
+            } = resolve_history(conn, HistoryScope::Live(session_ref))?;
             conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM lease_state WHERE session_ref=?1)
-                         OR EXISTS(SELECT 1 FROM session_wal_records WHERE session_ref=?1)
-                         OR EXISTS(SELECT 1 FROM session_record_index WHERE session_ref=?1)
-                         OR EXISTS(SELECT 1 FROM session_stream_offsets WHERE session_ref=?1)
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM lease_state WHERE session_ref=?1)
+                         OR EXISTS(SELECT 1 FROM {records} WHERE session_ref=?1)
+                         OR EXISTS(SELECT 1 FROM {index} WHERE session_ref=?1)
+                         OR EXISTS(SELECT 1 FROM {offsets} WHERE session_ref=?1)
                          OR EXISTS(SELECT 1 FROM session_roots WHERE session_ref=?1)
                          OR EXISTS(SELECT 1 FROM session_protected_unions WHERE session_ref=?1)
                          OR EXISTS(SELECT 1 FROM session_confirmed_state WHERE session_ref=?1)
                          OR EXISTS(SELECT 1 FROM session_watermarks WHERE session_ref=?1)
                          OR EXISTS(SELECT 1 FROM writer_upload_watermarks WHERE session_ref=?1)
                          OR EXISTS(SELECT 1 FROM writer_fold_state WHERE session_ref=?1)
-                         OR EXISTS(SELECT 1 FROM writer_fold_watermarks WHERE session_ref=?1)",
+                         OR EXISTS(SELECT 1 FROM writer_fold_watermarks WHERE session_ref=?1)"
+                ),
                 [session_ref],
                 |row| row.get(0),
             )

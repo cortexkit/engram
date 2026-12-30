@@ -11,13 +11,17 @@ fn session_has_local_state_detects_each_table_independently() {
     assert!(!s.session_has_local_state(SESSION).unwrap());
     for (table, columns, values) in [
         ("lease_state", "state,updated_at", "'inactive',0"),
-        ("session_wal_records", "seq,bytes", "1,X'00'"),
+        (crate::test_history_tables().records, "seq,bytes", "1,X'00'"),
         (
-            "session_record_index",
+            crate::test_history_tables().index,
             "seq,stream,start_offset,end_offset,sha_chaining,sha_tail",
             "1,'S',0,1,zeroblob(32),X'00'",
         ),
-        ("session_stream_offsets", "stream,end_offset", "'S',1"),
+        (
+            crate::test_history_tables().offsets,
+            "stream,end_offset",
+            "'S',1",
+        ),
         (
             "session_roots",
             "last_verified_token_hash,token_seq",
@@ -799,7 +803,10 @@ fn set_local_only_floor(s: &EngramStore) {
     s.inner
         .with_conn(|conn| {
             conn.execute(
-                "INSERT INTO session_stream_floors VALUES(?1,?2,?3,?4,?5)",
+                &format!(
+                    "INSERT INTO {floors} VALUES(?1,?2,?3,?4,?5)",
+                    floors = crate::test_history_tables().floors
+                ),
                 params![
                     SESSION,
                     STREAM,
@@ -993,8 +1000,10 @@ fn cut_code(outcome: CutOutcome, expected: &str) {
 fn held_seqs(s: &EngramStore) -> Vec<u64> {
     s.inner
         .with_conn(|conn| {
-            let mut q = conn
-                .prepare("SELECT seq FROM session_wal_records WHERE session_ref=?1 ORDER BY seq")?;
+            let mut q = conn.prepare(&format!(
+                "SELECT seq FROM {records} WHERE session_ref=?1 ORDER BY seq",
+                records = crate::test_history_tables().records
+            ))?;
             let rows = q
                 .query_map(params![SESSION], |r| Ok(r.get::<_, i64>(0)? as u64))?
                 .collect();
@@ -1234,7 +1243,10 @@ fn checkpoint_validates_boundaries_midstate_and_confirmed_not_durable_coverage()
     s.inner
         .with_conn_fenced(|conn| {
             conn.execute(
-                "DELETE FROM session_record_index WHERE session_ref=?1 AND end_offset=50",
+                &format!(
+                    "DELETE FROM {index} WHERE session_ref=?1 AND end_offset=50",
+                    index = crate::test_history_tables().index
+                ),
                 params![SESSION],
             )?;
             Ok(())
@@ -1462,7 +1474,10 @@ fn import_identical_records_changes_nothing_and_repairs_only_missing_rows() {
     s.inner
         .with_conn(|conn| {
             conn.execute(
-                "DELETE FROM session_wal_records WHERE session_ref=?1 AND seq=5",
+                &format!(
+                    "DELETE FROM {records} WHERE session_ref=?1 AND seq=5",
+                    records = crate::test_history_tables().records
+                ),
                 params![SESSION],
             )
         })
@@ -1479,7 +1494,10 @@ fn import_identical_records_changes_nothing_and_repairs_only_missing_rows() {
     s.inner
         .with_conn(|conn| {
             conn.execute(
-                "DELETE FROM session_record_index WHERE session_ref=?1 AND seq=5",
+                &format!(
+                    "DELETE FROM {index} WHERE session_ref=?1 AND seq=5",
+                    index = crate::test_history_tables().index
+                ),
                 params![SESSION],
             )
         })
@@ -1542,7 +1560,7 @@ fn import_keeps_visited_sequences_and_indexes_in_the_same_transaction() {
         s.import_session_record(SESSION, 8, &frame(STREAM, 3, b"xyz")),
         "import WAL bytes conflict",
     );
-    s.inner.with_conn(|conn|conn.execute_batch("CREATE TRIGGER fail_import BEFORE INSERT ON session_record_index BEGIN SELECT RAISE(ABORT,'index failure'); END;")).unwrap();
+    s.inner.with_conn(|conn|conn.execute_batch(&format!("CREATE TRIGGER fail_import BEFORE INSERT ON {index} BEGIN SELECT RAISE(ABORT,'index failure'); END;", index = crate::test_history_tables().index))).unwrap();
     assert!(s
         .import_session_record(SESSION, 12, &frame(STREAM, 6, b"ghi"))
         .is_err());
@@ -1600,9 +1618,14 @@ fn compaction_completion_preserves_wal_and_index_increments_barriers_and_saves_c
     let count = s
         .inner
         .with_conn(|conn| {
-            conn.query_row("SELECT count(*) FROM session_record_index", [], |r| {
-                r.get::<_, i64>(0)
-            })
+            conn.query_row(
+                &format!(
+                    "SELECT count(*) FROM {index}",
+                    index = crate::test_history_tables().index
+                ),
+                [],
+                |r| r.get::<_, i64>(0),
+            )
         })
         .unwrap();
     assert_eq!(count, 4);
@@ -1907,7 +1930,10 @@ fn prune_below_floor_waits_for_settled_attested_unreserved_head_and_keeps_stradd
             s.inner
                 .with_conn(|conn| {
                     conn.query_row(
-                        "SELECT count(*) FROM session_record_index WHERE session_ref=?1",
+                        &format!(
+                            "SELECT count(*) FROM {index} WHERE session_ref=?1",
+                            index = crate::test_history_tables().index
+                        ),
                         params![SESSION],
                         |r| r.get::<_, i64>(0),
                     )
@@ -2266,7 +2292,13 @@ fn a_clear_takes_no_end_below_a_floor_or_below_records_of_this_computer() {
             .with_conn_fenced(|conn| conn.execute_batch(sql))
             .unwrap();
     };
-    sql(s, "DELETE FROM session_record_index");
+    sql(
+        s,
+        &format!(
+            "DELETE FROM {index}",
+            index = crate::test_history_tables().index
+        ),
+    );
     mirror(s, &state(150, 3));
     assert_eq!(end_after(s), 100);
 
@@ -2280,7 +2312,11 @@ fn a_clear_takes_no_end_below_a_floor_or_below_records_of_this_computer() {
     s.put_writer_uploaded_through(SESSION, 3).unwrap();
     sql(
         s,
-        "DELETE FROM session_record_index; DELETE FROM session_wal_records;",
+        &format!(
+            "DELETE FROM {index}; DELETE FROM {records};",
+            index = crate::test_history_tables().index,
+            records = crate::test_history_tables().records
+        ),
     );
     assert_eq!(end_after(s), 150);
 }
