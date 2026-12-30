@@ -34,6 +34,9 @@ async fn staged_disk_shortfall_and_full_chunk_leave_live_history_untouched() {
             measured.canonicalize().unwrap(),
             measured_database.canonicalize().unwrap()
         );
+        // Check the real API accepts the resolved directory, including Windows
+        // verbatim paths, before simulating a shortfall.
+        fs4::available_space(measured)?;
         Ok(DISK_MARGIN)
     })
     .await

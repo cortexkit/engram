@@ -3185,6 +3185,8 @@ impl EngramStore {
                 HubTakeoverPhase::Taken => {}
             }
             if mode == ReceiverMode::Staged {
+                // Until acceptance can switch the whole cut atomically, leave
+                // it taken and retryable without changing the live history.
                 return Err(store_conflict("unavailable"));
             }
             let sessions = job.items.iter().map(|item| item.session_ref).collect::<BTreeSet<_>>();
