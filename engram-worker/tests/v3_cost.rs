@@ -1993,8 +1993,10 @@ fn shared_session_expiry_retries_after_a_crash_without_per_claim_tasks() {
     };
     let state = || one("SELECT state FROM v3_claim_batches WHERE domain=1")["state"].clone();
     assert_eq!(expiry(), at);
-    // The durable rows now have the same shape as admission without legacy timers.
-    acct.fixture(json!({"action":"sql","sql":"DELETE FROM v2_tasks WHERE kind=120"}));
+    assert_eq!(
+        one("SELECT COUNT(*) AS n FROM v2_tasks WHERE kind=120")["n"],
+        0
+    );
     h.restart().unwrap();
     quiet_alarm_hook(&acct, json!({"operation":"manual_alarms","paused":true}));
 
@@ -2038,6 +2040,35 @@ fn shared_session_expiry_retries_after_a_crash_without_per_claim_tasks() {
     wake_account_alarm(&acct);
     assert_eq!(state(), 3);
     assert_eq!(expiry(), Value::Null);
+}
+
+#[test]
+fn session_save_leaves_shared_and_legacy_expiry_tasks_until_the_alarm() {
+    let h = WorkerHarness::start(runtime_or_skip().expect("alarms require workerd"), &[]).unwrap();
+    let acct = open(&h, [0xaa; 16], [0xaa; 32]);
+    let (_, cas) = session_candidate(&acct, 1);
+    let tasks = || {
+        acct.fixture(json!({"action":"query","sql":
+        "SELECT kind,deadline FROM v2_tasks WHERE kind IN (101,102,120) ORDER BY kind"}))
+    };
+    let at = tasks()[0]["deadline"].as_u64().unwrap();
+    let legacy_key = format!("{}:{}", hex_of(&CANDIDATE_SESSION), hex_of(&[1; 16]));
+    let legacy_cursor =
+        json!({"session_ref":hex_of(&CANDIDATE_SESSION), "client_key":hex_of(&[1; 16])});
+    // This row represents a claim admitted by a Worker that still wrote one timer per claim.
+    acct.fixture(json!({"action":"sql","sql":format!(
+        "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(120,'{legacy_key}','{legacy_cursor}',{at})"
+    )}));
+    let expected = json!([{"kind":101,"deadline":at},{"kind":120,"deadline":at}]);
+    assert_eq!(tasks(), expected);
+    let saved = acct.post_json("session", &cas);
+    assert_eq!(saved.status(), 200, "{}", saved.text().unwrap());
+    assert_eq!(tasks(), expected);
+    freeze_alarm_clock(&acct, at);
+    wake_account_alarm(&acct);
+    assert_eq!(tasks(), json!([{"kind":101,"deadline":at}]));
+    wake_account_alarm(&acct);
+    assert_eq!(tasks(), json!([]));
 }
 
 fn query_alarm_usage(acct: &Acct) -> Value {
@@ -2137,8 +2168,10 @@ fn alarm_session_expiry_precedes_unfinished_sweep() {
         let expiry = sweep.saturating_add_signed(expiry_offset);
         acct.fixture(json!({"action":"sql","sql":"DELETE FROM v2_tasks WHERE kind BETWEEN 100 AND 129 AND kind NOT IN (110,120)"}));
         if batch {
+            let cursor =
+                json!({"session_ref":hex_of(&CANDIDATE_SESSION),"client_key":hex_of(&[1; 16])});
             acct.fixture(json!({"action":"sql","sql":format!(
-                "UPDATE v2_tasks SET deadline={expiry} WHERE kind=120"
+                "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(120,'legacy','{cursor}',{expiry})"
             )}));
         }
         if index {

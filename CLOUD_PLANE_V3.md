@@ -184,9 +184,14 @@ the separate quarantine grace ([constants](engram-core/src/cloud/v3/decide.rs#L1
 
 Settlement also finds due open session claims through the indexed state,
 domain and expiry columns. It moves a bounded page into resolution, then
-rearms for the next expiry if there is one. A legacy per-claim task can
+rearms for the next expiry if there is one. New session claims arm only the
+shared expiry task, and a save does not modify it. A legacy per-claim task can
 still run, but does not settle a batch again if the indexed page got there
 first. Session index declarations keep their own expiry tasks.
+
+Once the Worker admits claims without per-claim tasks, do not roll back past
+the Worker that introduced indexed session expiry. Earlier Workers can run
+the shared publication task but cannot find those open session claims.
 
 Wrapper bytes are a separate register, not backup-object rows. The value
 survives a backup wipe by recomputation from kept rows; metering derives object
