@@ -395,11 +395,17 @@ fn restore_preview_object_reads_only_manifest_and_index_piece_without_ranges_or_
         ObjectType::HeaderArchive,
     ];
     let ids = [ROOT, [1; 16], [2; 16], [3; 16], [4; 16], [5; 16]];
-    let fixtures: Vec<_> = ids
+    let mut fixtures: Vec<_> = ids
         .into_iter()
         .zip(types)
         .map(|(id, kind)| object_fixture(id, kind))
         .collect();
+    // A header that names an allowed type, before more or fewer bytes than it says.
+    let (longer, shorter) = ([6; 16], [7; 16]);
+    fixtures.extend([longer, shorter].map(|id| object_fixture(id, ObjectType::Manifest)));
+    let last = fixtures.len() - 1;
+    fixtures[last - 1].bytes.push(0);
+    fixtures[last].bytes.pop();
     let Some(h) = start_with_objects(true, false, false, &fixtures) else {
         return;
     };
@@ -437,6 +443,10 @@ fn restore_preview_object_reads_only_manifest_and_index_piece_without_ranges_or_
         let response = check(object(&h, id, account.head, now).send().unwrap(), 404);
         private(&response);
         assert_eq!(response.bytes().unwrap(), missing, "{kind:?}");
+    }
+    for id in [longer, shorter] {
+        let response = check(object(&h, id, account.head, now).send().unwrap(), 404);
+        assert_eq!(response.bytes().unwrap(), missing);
     }
 }
 
@@ -866,6 +876,57 @@ fn restore_preview_computer_counts_is_fail_closed_and_legacy_switch_cannot_be_fo
         stub(&account, "received", json!({}))["computerChecks"],
         json!([device_ulid])
     );
+}
+
+#[test]
+fn restore_preview_recovery_refuses_an_account_that_ends_while_the_service_answers() {
+    for purge in [true, false] {
+        let Some(h) = start(true, false, !purge) else {
+            return;
+        };
+        let account = enroll(&h);
+        let now = now_ms();
+        // A purge moves the head as well, so the code shows which check refused.
+        let code = if purge {
+            "restore_unavailable"
+        } else {
+            "account_deleted"
+        };
+        let pending = http()
+            .post(url(&h, "recovery"))
+            .bearer_auth(token(now))
+            .header(CLOCK, now)
+            .with_json(&reset(&account));
+        let key_id = ulid::encode(DEVICE);
+        stub(
+            &account,
+            "rules",
+            json!({"computerCounts":{"keyId":key_id,"delay":1500,"reply":{"ok":true,"counts":true,"deletion_asked":false}}}),
+        );
+        let request = std::thread::spawn(move || refusal(pending, 403, code));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while stub(&account, "received", json!({}))["computerChecks"] != json!([key_id]) {
+            assert!(std::time::Instant::now() < deadline, "RPC was not called");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if purge {
+            lifecycle(&account, LifecycleAct::PurgeRequest);
+        } else {
+            check(
+                http()
+                    .post(format!("{}/__account-erase-test/erase", h.base_url()))
+                    .with_json(&json!({
+                        "account_id":ulid::encode(ID),
+                        "deletion_id":ulid::encode([0x72; 16]),
+                        "started_at_ms":now,
+                    }))
+                    .send()
+                    .unwrap(),
+                200,
+            );
+        }
+        request.join().unwrap();
+    }
 }
 
 #[test]
