@@ -6,8 +6,10 @@ use crate::cloud::CloudTarget;
 use crate::enrollment::device_name;
 use crate::keystore::Keystore;
 use crate::session::device_lease::moved::read_with_moved;
+use crate::session_runtime::background::CloudHistoryRequest;
 use engram_core::cloud::session_lease::LEASE_TTL_MS;
 use engram_core::cloud::v3::session::Container;
+use engram_core::cut::CutItem;
 use engram_store::EngramStore;
 
 /// How far this computer's clock may be behind the cloud's before a computer that
@@ -109,6 +111,110 @@ pub(super) fn require_free(
     }
 }
 
+pub(crate) fn needs_cloud_history(store: &EngramStore, session: [u8; 16]) -> Result<bool> {
+    Ok(here(store, session)?.is_none()
+        && !store.session_has_old_container(session).map_err(storage)?)
+}
+
+fn waiting_for_history(state: &EngramState, session: [u8; 16]) -> bool {
+    state.session_background.cloud_history_pending(session)
+        || state.session_verification_pending(session)
+}
+
+fn recover(
+    state: &EngramState,
+    ks: &Keystore,
+    session: [u8; 16],
+    module: Option<&str>,
+    container: Option<Container>,
+) -> bool {
+    if !container.is_some_and(|found| found.head.token_object_id.is_some()) {
+        return false;
+    }
+    state
+        .session_background
+        .request_cloud_history(CloudHistoryRequest {
+            session,
+            account: ks.account_id,
+            device: ks.device_pseudonym,
+            module: module.map(str::to_owned),
+        });
+    true
+}
+
+/// A zero local end is not a successful deletion until the cloud has said
+/// whether it holds this computer's conversation.
+pub(super) fn prepare_discard(
+    state: &EngramState,
+    store: &EngramStore,
+    session: [u8; 16],
+    stream: &str,
+) -> Result<()> {
+    if !needs_cloud_history(store, session)? {
+        return Ok(());
+    }
+    let Some(ks) = checked_enrollment(state)? else {
+        return Ok(());
+    };
+    let retry = || refusal("lease_acquiring");
+    if waiting_for_history(state, session) {
+        return Err(retry());
+    }
+    let target = state.session_door_cloud_target(&ks).map_err(|_| retry())?;
+    let module = module_of(stream);
+    let (place, container) =
+        in_cloud(state, &ks, store, &target, session, module).map_err(|_| retry())?;
+    if place == Place::Free && recover(state, &ks, session, module, container) {
+        return Err(retry());
+    }
+    Ok(())
+}
+
+/// Look for all the missing containers before starting a seal transaction.
+/// A cloud container with a head token has history, but the container does
+/// not name its streams. The ordinary seal checks each stream after import.
+pub(crate) fn prepare_cut(
+    state: &EngramState,
+    store: &EngramStore,
+    items: &[CutItem],
+) -> Result<()> {
+    let mut missing = Vec::new();
+    for item in items {
+        if needs_cloud_history(store, item.session_ref)? {
+            missing.push(item);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let Some(ks) = checked_enrollment(state)? else {
+        return Ok(());
+    };
+    let mut waiting = false;
+    let mut target = None;
+    for item in missing {
+        let session = item.session_ref;
+        if waiting_for_history(state, session) {
+            waiting = true;
+            continue;
+        }
+        let target = target.get_or_insert_with(|| state.session_door_cloud_target(&ks));
+        let target = target.as_ref().map_err(|_| refusal("unavailable"))?;
+        let module = module_of(&item.stream);
+        match in_cloud(state, &ks, store, target, session, module) {
+            Ok((Place::Free, container)) => {
+                waiting |= recover(state, &ks, session, module, container)
+            }
+            Ok(_) => {}
+            Err(_) => waiting = true,
+        }
+    }
+    if waiting {
+        return Err(refusal("unavailable"));
+    }
+    Ok(())
+}
+
 /// What to answer when a module starts at an offset that isn't the end of the
 /// records here. Without a history here the end is 0, and a module would send
 /// everything again from there. If the conversation lives elsewhere, it has to
@@ -129,10 +235,32 @@ pub(super) fn wrong_offset(
         let Some(ks) = checked_enrollment(state)? else {
             return Ok(());
         };
+        if waiting_for_history(state, session) {
+            return Err(refusal("lease_acquiring"));
+        }
         let target = state
             .session_door_cloud_target(&ks)
             .map_err(|_| refusal("lease_unavailable"))?;
-        require_free(state, &ks, store, &target, session, module_of(stream)).map(drop)
+        let module = module_of(stream);
+        let (place, container) = in_cloud(state, &ks, store, &target, session, module)?;
+        match place {
+            Place::MovedAway | Place::AnotherComputer(_) => Err(refusal("container_handed_off")),
+            Place::Free
+                if container.as_ref().is_some_and(|found| {
+                    found.head.token_object_id.is_some()
+                        && found.holder_device.0 != ks.device_pseudonym
+                        && found.handoff_to.is_none()
+                        && !found.released
+                        && found.holder_lease_unexpired
+                }) =>
+            {
+                Err(refusal("lease_held_elsewhere"))
+            }
+            Place::Free if recover(state, &ks, session, module, container) => {
+                Err(refusal("lease_acquiring"))
+            }
+            _ => Ok(()),
+        }
     };
     check().err().unwrap_or(mismatch)
 }

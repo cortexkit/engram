@@ -172,16 +172,45 @@ pub(crate) fn with_cut_lanes<T>(
     items: &[engram_core::cut::CutItem],
     action: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    with_lanes(state, items, false, action)
+}
+
+pub(crate) fn with_seal_lanes<T>(
+    state: &EngramState,
+    items: &[engram_core::cut::CutItem],
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    with_lanes(state, items, true, action)
+}
+
+fn with_lanes<T>(
+    state: &EngramState,
+    items: &[engram_core::cut::CutItem],
+    seal: bool,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    use crate::session_door::place;
+
     let sessions: std::collections::BTreeSet<_> =
         items.iter().map(|item| item.session_ref).collect();
     let lanes: Vec<_> = sessions
         .into_iter()
-        .map(|id| state.session_lane_for(id))
+        .map(|id| (id, state.session_lane_for(id)))
         .collect();
-    let _guards = lanes
-        .iter()
-        .map(|lane| lane.lock().map_err(storage))
-        .collect::<Result<Vec<_>>>()?;
+    let mut guards = Vec::with_capacity(lanes.len());
+    for (id, lane) in &lanes {
+        if seal && place::needs_cloud_history(store(state)?, *id)? {
+            // A seal must retry, not block behind a whole history download.
+            let Some(guard) = lane.lock_for_door().map_err(storage)? else {
+                drop(guards);
+                place::prepare_cut(state, store(state)?, items)?;
+                return Err(refusal("unavailable"));
+            };
+            guards.push(guard);
+        } else {
+            guards.push(lane.lock().map_err(storage)?);
+        }
+    }
     action()
 }
 
@@ -364,7 +393,7 @@ fn seal(
         return Err(invalid_field("receiver"));
     }
     // Hold the session lanes so idle release cannot race the reservation.
-    with_cut_lanes(state, &items, || {
+    with_seal_lanes(state, &items, || {
         if let Some(reply) = replay()? {
             return Ok(reply);
         }

@@ -20,11 +20,16 @@ where the caller is the reserved `broca` module.
 | [`07-cut-without-stream.json`](07-cut-without-stream.json) | The same cut is still unreleased, but this caller has no stream in the session. Discard is a no-op and succeeds with `floor: 0` before checking the cut. |
 | [`08-lease-acquiring.json`](08-lease-acquiring.json) | The caller has a stream and history verification is pending. Discard returns `lease_acquiring`. |
 | [`09-invalid-session-ref.json`](09-invalid-session-ref.json) | A malformed `sessionRef` is refused as `invalid_request` with `detail.field: "sessionRef"`. |
+| [`10-cloud-unreachable.json`](10-cloud-unreachable.json) | With no local history and an unreachable cloud, discard returns `lease_acquiring` rather than reporting success. |
+| [`11-cloud-only.json`](11-cloud-only.json) | The cloud answers and has the conversation. Discard queues verification and returns `lease_acquiring`. |
+| [`12-cloud-only-imported.json`](12-cloud-only-imported.json) | Once the history is verified and imported, discard succeeds at the recovered end. |
 
-The `session_discard_contract_samples` test sends each request to the
-`session-door` service handler and compares each sample byte for byte. To
+The `session_discard_contract_samples` and
+`cloud_only_discard_retries_offline_and_deletes_when_reachable` tests send the
+requests to the `session-door` service handler and compare the samples byte for byte. To
 intentionally update the files, run from the repository root in a writable checkout:
 
 ```sh
 ENGRAM_UPDATE_SAMPLES=1 cargo test --locked -p engram-module --bin ck-engram session_discard_contract_samples
+ENGRAM_UPDATE_SAMPLES=1 cargo test --locked -p engram-module --bin ck-engram cloud_only_discard_retries_offline_and_deletes_when_reachable
 ```

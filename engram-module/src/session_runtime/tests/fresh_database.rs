@@ -2,9 +2,10 @@ use crate::test_support::*;
 use crate::*;
 use engram_core::cloud::session_lease::LEASE_TTL_MS;
 use engram_store::LeaseState;
-use engram_worker_harness::{proxy::RecordingProxy, WorkerHarness};
+use engram_worker_harness::{proxy::RecordingProxy, HarnessBindings, WorkerHarness};
 use serde_json::Value;
 use sha2::Digest;
+use std::time::Duration;
 
 const CHAT: [u8; 16] = *b"fresh-db-chat!!!";
 const PREFIX: &[u8] = b"first message\n";
@@ -15,7 +16,7 @@ struct Computer {
     _worker: WorkerHarness,
     proxy: RecordingProxy,
     home: PathBuf,
-    running: Option<EngramState>,
+    running: Option<Arc<EngramState>>,
     params: Value,
     published: engram_store::GenerationRow,
     initial_uploads: usize,
@@ -23,7 +24,22 @@ struct Computer {
 
 impl Computer {
     fn new(marker: u8) -> Option<Self> {
-        let (worker, home, state, mut params) = fleet_worker_fixture([marker; 16])?;
+        Self::with_bindings(marker, HarnessBindings::default())
+    }
+
+    fn with_retention(marker: u8) -> Option<Self> {
+        Self::with_bindings(
+            marker,
+            HarnessBindings {
+                cloud_plane_version: 3,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn with_bindings(marker: u8, bindings: HarnessBindings) -> Option<Self> {
+        let (worker, home, state, mut params) =
+            fleet_worker_fixture_with_bindings([marker; 16], bindings)?;
         let proxy = RecordingProxy::start(worker.base_url()).unwrap();
         state.settings.test_cloud_url(&proxy.url());
         params["workerUrl"] = json!(proxy.url());
@@ -52,7 +68,7 @@ impl Computer {
             _worker: worker,
             proxy,
             home,
-            running: Some(state),
+            running: Some(Arc::new(state)),
             params,
             published,
             initial_uploads,
@@ -60,7 +76,7 @@ impl Computer {
     }
 
     fn state(&self) -> &EngramState {
-        self.running.as_ref().unwrap()
+        self.running.as_deref().unwrap()
     }
 
     fn store(&self) -> &engram_store::EngramStore {
@@ -136,7 +152,7 @@ impl Computer {
             &self.data_dir(),
         );
         boot_recovery(&state).unwrap();
-        self.running = Some(state);
+        self.running = Some(Arc::new(state));
         assert!(self.store().get_lease_state(CHAT).unwrap().is_none());
     }
 
@@ -156,6 +172,29 @@ impl Computer {
     fn writer_tick(&self) {
         self.state()
             .session_writer_scheduler_tick(&self.target(), &mut SessionWriterScheduler::default());
+    }
+
+    fn detached_tick(&self, scheduler: &mut SessionWriterScheduler) {
+        self.running
+            .as_ref()
+            .unwrap()
+            .session_writer_scheduler_tick_detached(&self.target(), scheduler);
+    }
+
+    fn finish_discards(&self, sessions: &[[u8; 16]]) {
+        let target = self.target();
+        let ks = self.state().enrollment().unwrap();
+        for &session in sessions {
+            for _ in 0..8 {
+                self.state()
+                    .drive_session_writer(&target, &ks, session, false)
+                    .unwrap();
+                if !session_trim_pending(self.store(), session).unwrap() {
+                    break;
+                }
+            }
+            assert!(!session_trim_pending(self.store(), session).unwrap());
+        }
     }
 }
 
@@ -501,7 +540,6 @@ fn hub_seal_params() -> Value {
 }
 
 #[test]
-#[ignore = "The offset mismatch path does not hydrate a cloud-only stream for a module that trimmed its own prefix."]
 fn trimmed_module_can_continue_without_replaying_the_prefix() {
     let _guards = serial();
     let Some(mut computer) = Computer::new(0x76) else {
@@ -509,19 +547,15 @@ fn trimmed_module_can_continue_without_replaying_the_prefix() {
     };
     computer.stop(true);
     computer.restart_without_database();
-    let reported = computer.offsets();
+    assert_offsets(&computer, 0, 0);
     // The module has no bytes at offset zero. The first record it can send
     // is the new message at its original offset, not relabeled history.
-    let first = computer.admit(uploaded_end(), LATER);
+    let first = computer.admit(uploaded_end(), LATER).unwrap_err();
+    assert_eq!(first["error"], "lease_acquiring", "{first}");
     computer.writer_tick();
-    let retry = if first.is_ok() {
-        first.clone()
-    } else {
-        computer.admit(uploaded_end(), LATER)
-    };
     assert!(
-        retry.is_ok(),
-        "offsets {reported}; first admission {first:?}; retry {retry:?}"
+        computer.admit(uploaded_end(), LATER).is_ok(),
+        "admission must use the imported end"
     );
     session_idle_settle(computer.state(), &computer.target(), CHAT);
     assert_cloud_records(
@@ -535,31 +569,402 @@ fn trimmed_module_can_continue_without_replaying_the_prefix() {
 }
 
 #[test]
-#[ignore = "A quiet cloud-only chat has no local index for a hub move or end offset for discard."]
 fn quiet_chat_can_be_sealed_and_discarded_without_admission() {
     let _guards = serial();
-    let Some(mut computer) = Computer::new(0x77) else {
+    let Some(mut computer) = Computer::with_retention(0x77) else {
         return;
     };
     let seal_params = hub_seal_params();
     computer.stop(true);
     computer.restart_without_database();
-    let seal = hub_call(computer.state(), BOX, "cut.seal", &seal_params);
-    if seal.is_ok() {
-        hub_call(computer.state(), BOX, "cut.abort", &seal_params).unwrap();
-    }
-    let discard = computer.door("session.discard", json!({}));
+    let discard = computer.door("session.discard", json!({})).unwrap_err();
+    assert_eq!(discard["error"], "lease_acquiring", "{discard}");
+    let seal = hub_call(computer.state(), BOX, "cut.seal", &seal_params).unwrap_err();
+    assert_eq!(seal["error"], "unavailable", "{seal}");
+    assert!(computer.store().session_cut(CUT).unwrap().is_none());
+    assert!(computer.cloud_status()["cutId"].is_null());
     computer.writer_tick();
-    let read = computer.door(
+    hub_call(computer.state(), BOX, "cut.seal", &seal_params).unwrap();
+    hub_call(computer.state(), BOX, "cut.abort", &seal_params).unwrap();
+    assert_eq!(
+        computer.door("session.discard", json!({})).unwrap(),
+        json!({"floor":uploaded_end()})
+    );
+    computer.finish_discards(&[CHAT]);
+    assert_cloud_records(&computer, &[]);
+}
+
+#[test]
+fn cloud_only_discard_retries_offline_and_deletes_when_reachable() {
+    use engram_worker_harness::proxy::ProxyFault;
+
+    let _guards = serial();
+    let Some(mut computer) = Computer::with_retention(0x87) else {
+        return;
+    };
+    computer.stop(true);
+    computer.restart_without_database();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pin = |name| {
+        runtime.block_on(session_door::tests::discard_samples::pin_sample(
+            computer.running.as_ref().unwrap(),
+            "reserved:mc",
+            name,
+            "session.discard",
+            json!({"sessionRef":hex16(&CHAT)}),
+        ))
+    };
+    computer
+        .proxy
+        .set_fault(Some(Box::new(|_| Some(ProxyFault::InternalError))));
+    pin("10-cloud-unreachable.json");
+    computer.proxy.set_fault(None);
+    assert_cloud_records(&computer, &[(0, PREFIX), (PREFIX.len() as u64, SECOND)]);
+    pin("11-cloud-only.json");
+    computer.writer_tick();
+    pin("12-cloud-only-imported.json");
+    computer.finish_discards(&[CHAT]);
+    assert_cloud_records(&computer, &[]);
+}
+
+#[test]
+fn absent_or_empty_container_needs_no_history_import() {
+    let _guards = serial();
+    let Some(computer) = Computer::new(0x88) else {
+        return;
+    };
+    let empty = [0x19; 16];
+    session_fix_acquire(computer.state(), &computer.target(), empty);
+    let target = computer.target();
+    let ks = computer.state().enrollment().unwrap();
+    let snapshot = target.session_status(ks.account_id, empty).unwrap();
+    assert!(snapshot["currentObjectId"].is_null());
+    for session in [[0x18; 16], empty] {
+        let params = json!({"sessionRef":hex16(&session)});
+        let call = |method, params: &Value| {
+            session_door::execute(computer.state(), "reserved:mc", method, params)
+        };
+        assert_eq!(
+            call("session.discard", &params).unwrap(),
+            json!({"floor":0})
+        );
+        assert_eq!(
+            door_admit(computer.state(), session, 14, LATER).unwrap_err(),
+            json!({"error":"offset_mismatch","expectedOffset":0})
+        );
+        let mut seal = hub_seal_params();
+        seal["items"][0]["sessionRef"] = json!(hex16(&session));
+        assert_eq!(
+            hub_call(computer.state(), BOX, "cut.seal", &seal).unwrap_err()["error"],
+            "cut_item_unknown"
+        );
+    }
+    assert!(computer
+        .store()
+        .get_lease_state([0x18; 16])
+        .unwrap()
+        .is_none());
+    assert!(computer
+        .state()
+        .session_background
+        .cloud_history()
+        .is_empty());
+}
+
+#[test]
+fn discard_does_not_take_a_conversation_from_another_computer() {
+    use super::container_removal::Rig;
+
+    let _guards = serial();
+    let Some(mut rig) = Rig::new(CHAT) else {
+        return;
+    };
+    rig.said(0, PREFIX);
+    let before = rig.container().unwrap();
+    let mut other = rig.join(0xb7);
+    rig.switch(&mut other);
+    assert_eq!(rig.status()["place"], "another_computer");
+    assert_eq!(rig.door("session.discard", json!({})), json!({"floor":0}));
+    rig.tick();
+    assert!(rig.lease().is_none());
+    assert_eq!(rig.container().unwrap().head, before.head);
+    // Restoring this module's data makes the conversation eligible to be
+    // continued here once the previous holder is no longer writing.
+    rig.restored_from(before.holder_device.0);
+    assert_eq!(rig.status()["place"], "free");
+    assert_eq!(
+        door_admit(&rig.state, CHAT, PREFIX.len() as u64, LATER).unwrap_err()["error"],
+        "lease_held_elsewhere"
+    );
+}
+
+#[test]
+fn discard_waits_for_a_previous_instance_before_it_can_import() {
+    let _guards = serial();
+    let Some(mut computer) = Computer::with_retention(0x8d) else {
+        return;
+    };
+    let lease = computer.cloud_status();
+    let expiry = lease["expiryDoMs"].as_u64().unwrap();
+    computer.stop(false);
+    cloud::SESSION_TEST_NOW_MS.set(Some(expiry - LEASE_TTL_MS / 2));
+    computer.restart_without_database();
+    assert_eq!(
+        computer.door("session.discard", json!({})).unwrap_err()["error"],
+        "lease_acquiring"
+    );
+    let mut scheduler = SessionWriterScheduler::default();
+    computer
+        .state()
+        .session_writer_scheduler_tick(&computer.target(), &mut scheduler);
+    assert!(computer
+        .state()
+        .session_progress_health
+        .lock()
+        .unwrap()
+        .previous_lease_waits
+        .contains(&CHAT));
+    assert_eq!(computer.cloud_status()["term"], lease["term"]);
+    assert_offsets(&computer, 0, 0);
+    cloud::SESSION_TEST_NOW_MS.set(Some(expiry + 6_000));
+    assert_eq!(
+        computer.door("session.discard", json!({})).unwrap_err()["error"],
+        "lease_acquiring"
+    );
+    computer
+        .state()
+        .session_writer_scheduler_tick(&computer.target(), &mut scheduler);
+    assert_eq!(
+        computer.door("session.discard", json!({})).unwrap(),
+        json!({"floor":uploaded_end()})
+    );
+    computer.finish_discards(&[CHAT]);
+    assert_cloud_records(&computer, &[]);
+}
+
+#[test]
+fn cloud_only_discard_preserves_the_other_modules_stream() {
+    let _guards = serial();
+    let Some(mut computer) = Computer::with_retention(0x89) else {
+        return;
+    };
+    let params = json!({"sessionRef":hex16(&CHAT),"fromOffset":0,"bytes":hex_bytes(LATER)});
+    session_door::execute(computer.state(), "reserved:peer", "session.admit", &params).unwrap();
+    session_idle_settle(computer.state(), &computer.target(), CHAT);
+    computer.stop(true);
+    computer.restart_without_database();
+    let waiting = session_door::execute(
+        computer.state(),
+        "reserved:entorhinal",
+        "cut.discard_waiting",
+        &json!({"sessionRef":hex16(&CHAT),"module":"mc"}),
+    )
+    .unwrap_err();
+    assert_eq!(waiting["error"], "not_waiting");
+    let discard =
+        |module| session_door::execute(computer.state(), module, "session.discard", &params);
+    assert_eq!(
+        discard("reserved:absent").unwrap_err()["error"],
+        "lease_acquiring"
+    );
+    assert_eq!(
+        discard("reserved:mc").unwrap_err()["error"],
+        "lease_acquiring"
+    );
+    computer.writer_tick();
+    assert_eq!(discard("reserved:absent").unwrap(), json!({"floor":0}));
+    assert_eq!(
+        discard("reserved:mc").unwrap(),
+        json!({"floor":uploaded_end()})
+    );
+    computer.finish_discards(&[CHAT]);
+    let read = computer.state().session_read(&computer.params).unwrap();
+    assert_eq!(
+        read["records"],
+        json!([{"stream":"reserved:peer","offset":0,"walBytes":hex_bytes(LATER)}])
+    );
+}
+
+#[test]
+fn quiet_move_can_seal_without_waiting_for_a_held_download() {
+    use super::later_enrollment::{record_hub_source_published, take_verified_hub_stream};
+    use std::sync::mpsc;
+
+    let _guards = serial();
+    let Some(mut computer) = Computer::new(0x8a) else {
+        return;
+    };
+    let seal_params = hub_seal_params();
+    computer.stop(true);
+    computer.restart_without_database();
+    let (blocked, download) = mpsc::channel();
+    let (release, resume) = mpsc::channel::<()>();
+    let mut resume = Some(resume);
+    computer.proxy.hold_responses(Box::new(move |request| {
+        if request.method != "GET" || !request.path.starts_with("/o/") {
+            return None;
+        }
+        let resume = resume.take()?;
+        let blocked = blocked.clone();
+        Some(Box::new(move || {
+            blocked.send(()).unwrap();
+            let _ = resume.recv_timeout(Duration::from_secs(30));
+        }))
+    }));
+    let seal = || hub_call(computer.state(), BOX, "cut.seal", &seal_params);
+    assert_eq!(seal().unwrap_err()["error"], "unavailable");
+    computer.detached_tick(&mut SessionWriterScheduler::default());
+    download.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_offsets(&computer, 0, 0);
+    let retry = std::thread::scope(|scope| {
+        let (send, receive) = mpsc::channel();
+        let seal = &seal;
+        scope.spawn(move || send.send(seal()).unwrap());
+        let reply = receive.recv_timeout(Duration::from_secs(2));
+        drop(release);
+        reply
+    });
+    assert_eq!(
+        retry.expect("seal waited for the download").unwrap_err()["error"],
+        "unavailable"
+    );
+    computer
+        .state()
+        .session_background
+        .verification
+        .wait_until_idle();
+    assert!(computer.store().session_cut(CUT).unwrap().is_none());
+    assert!(computer.cloud_status()["cutId"].is_null());
+
+    seal().unwrap();
+    // Model the completed hub transfer at its verified-import boundary.
+    record_hub_source_published(computer.store(), CUT, BOX, PEER);
+    let (_, receiver) = ceremony_test_state_at(computer.home.join("peer"));
+    take_verified_hub_stream(&receiver, CUT, CHAT, &[PREFIX, SECOND], (BOX, PEER));
+    let cut = |method| hub_call(computer.state(), BOX, method, &seal_params);
+    hub_call(&receiver, PEER, "cut.accept", &seal_params).unwrap();
+    assert_eq!(cut("cut.handoff").unwrap()["state"], "in_progress");
+    assert!(hub_cut_jobs::test_handoff_pass(computer.state(), computer.store()).unwrap());
+    assert!(computer.store().pending_hub_handoffs().unwrap().is_empty());
+    cut("cut.release").unwrap();
+    assert_eq!(
+        computer.door("session.status", json!({})).unwrap()["place"],
+        "moved_away"
+    );
+    let read = session_door::execute(
+        &receiver,
+        "reserved:mc",
         "session.read",
-        json!({"fromOffset":0,"limit":uploaded_end()}),
-    );
-    assert!(
-        seal.is_ok()
-            && discard.as_ref().is_ok_and(|d| d["floor"] == uploaded_end())
-            && read.is_err(),
-        "seal {seal:?}; discard {discard:?}; read after discard {read:?}"
-    );
+        &json!({"sessionRef":hex16(&CHAT),"fromOffset":0,"limit":uploaded_end()}),
+    )
+    .unwrap();
+    assert_eq!(read["bytes"], hex_bytes(&[PREFIX, SECOND].concat()));
+}
+
+#[test]
+fn archive_seal_imports_history_before_creating_a_job() {
+    let _guards = serial();
+    let Some(mut computer) = Computer::new(0x8b) else {
+        return;
+    };
+    computer.stop(true);
+    computer.restart_without_database();
+    let mut params = cut_ops::view(BOX, &[chat_item()]);
+    params["cutId"] = json!(hex16(&CUT));
+    params["archive"] = json!({"label":{"agentId":"chat","name":"Chat","computerName":"Desk","participants":[{"module":"mc","format":"chat/1"}]}});
+    let seal = || hub_call(computer.state(), BOX, "cut.seal", &params);
+    let mut absent = params.clone();
+    let mut extra = absent["items"][0].clone();
+    extra["stream"] = json!("reserved:absent");
+    absent["items"].as_array_mut().unwrap().push(extra);
+    let absent = || hub_call(computer.state(), BOX, "cut.seal", &absent);
+    assert_eq!(absent().unwrap_err()["error"], "unavailable");
+    assert!(computer.store().session_cut(CUT).unwrap().is_none());
+    assert!(computer
+        .store()
+        .writing_archive_source(CUT)
+        .unwrap()
+        .is_none());
+    computer.writer_tick();
+    assert_eq!(absent().unwrap_err()["error"], "cut_item_unknown");
+    assert_eq!(seal().unwrap()["archive"]["state"], "writing");
+}
+
+#[test]
+fn simultaneous_discards_share_the_bounded_verification_queue() {
+    use std::sync::{mpsc, Mutex};
+
+    let _guards = serial();
+    let Some(mut computer) = Computer::with_retention(0x8c) else {
+        return;
+    };
+    let width = crate::session_runtime::background::RECOVERY_WIDTH;
+    let sessions: Vec<_> = (1..=9).map(|id| [id; 16]).collect();
+    assert!(sessions.len() > width * 2);
+    {
+        let target = computer.target();
+        for &session in &sessions {
+            session_fix_acquire(computer.state(), &target, session);
+            session_fix_pub(computer.state(), session, engram_store::LeasePubOk::Ok);
+            door_admit(computer.state(), session, 0, PREFIX).unwrap();
+            session_idle_settle(computer.state(), &target, session);
+        }
+    }
+    computer.stop(true);
+    computer.restart_without_database();
+    let discard = |session| {
+        session_door::execute(
+            computer.state(),
+            "reserved:mc",
+            "session.discard",
+            &json!({"sessionRef":hex16(&session)}),
+        )
+    };
+    std::thread::scope(|scope| {
+        for &session in &sessions {
+            let discard = &discard;
+            scope.spawn(move || {
+                assert_eq!(discard(session).unwrap_err()["error"], "lease_acquiring")
+            });
+        }
+    });
+    let (started, running) = mpsc::channel();
+    let (release, resume) = mpsc::channel::<()>();
+    let resume = Mutex::new(resume);
+    let mut scheduler = SessionWriterScheduler::default();
+    scheduler.before_verification = Some(Arc::new(move || {
+        started.send(()).unwrap();
+        let _ = resume.lock().unwrap().recv_timeout(Duration::from_secs(30));
+    }));
+    computer.detached_tick(&mut scheduler);
+    for _ in 0..width {
+        running.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    let jobs = &computer.state().session_background.verification;
+    assert_eq!(jobs.running_count(), width);
+    for &session in &sessions {
+        assert_eq!(discard(session).unwrap_err()["error"], "lease_acquiring");
+        assert!(computer.store().get_lease_state(session).unwrap().is_none());
+    }
+    assert!(running.try_recv().is_err());
+    drop(release);
+    jobs.wait_until_idle();
+    assert_eq!(running.try_iter().count(), sessions.len() - width);
+    for &session in &sessions {
+        assert_eq!(discard(session).unwrap(), json!({"floor":PREFIX.len()}));
+    }
+    computer.finish_discards(&sessions);
+    for session in sessions {
+        let mut read = computer.params.clone();
+        read["sessionRef"] = json!(hex16(&session));
+        assert_eq!(
+            computer.state().session_read(&read).unwrap()["records"],
+            json!([])
+        );
+    }
 }
 
 #[test]

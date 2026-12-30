@@ -170,7 +170,7 @@ pub(crate) fn seal(
 
     // Session lanes keep idle release from racing admission. The file lock
     // keeps the owner stable between the admission checks and the transaction.
-    let floors = cut_ops::with_cut_lanes(state, items, || {
+    let floors = cut_ops::with_seal_lanes(state, items, || {
         let lock = state.hub_cuts.archive_locks.for_id(id);
         let _guard = lock.lock().unwrap();
         match ticket {

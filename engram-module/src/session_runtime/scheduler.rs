@@ -939,6 +939,7 @@ impl EngramState {
             let registered = registry();
             if registered.len() == lanes.len() {
                 let result = clear().map_err(store_error)?;
+                self.session_background.cloud_history().clear();
                 self.session_background.verification.clear_waiting();
                 self.session_background.uploads.clear_waiting();
                 for guard in &guards {
@@ -1618,6 +1619,106 @@ impl EngramState {
         }
     }
 
+    fn schedule_cloud_history(
+        &self,
+        target: &cloud::CloudTarget,
+        spawner: &dyn background::JobSpawner,
+        #[cfg(test)] scheduler: &SessionWriterScheduler,
+    ) {
+        let requests = std::mem::take(&mut *self.session_background.cloud_history());
+        #[cfg(test)]
+        let (clock, instance, history_log) = (
+            cloud::SESSION_TEST_NOW_MS.get(),
+            session::device_lease::TEST_INSTANCE_ID.get(),
+            super::lease::HISTORY_VERIFICATION_LOG.with(|log| log.borrow().clone()),
+        );
+        for request in requests {
+            let target = target.clone();
+            #[cfg(test)]
+            let (before_verification, history_log) =
+                (scheduler.before_verification.clone(), history_log.clone());
+            spawner.schedule(
+                request.session,
+                Box::new(move |state| {
+                    #[cfg(test)]
+                    {
+                        cloud::SESSION_TEST_NOW_MS.set(clock);
+                        session::device_lease::TEST_INSTANCE_ID.set(instance);
+                        super::lease::HISTORY_VERIFICATION_LOG.with(|log| log.replace(history_log));
+                        if let Some(before_verification) = before_verification {
+                            before_verification();
+                        }
+                    }
+                    state.run_cloud_history(&target, request)
+                }),
+            );
+        }
+    }
+
+    /// Fetching a conversation with no local history occupies one regular
+    /// verification slot from lease acquisition through history verification.
+    fn run_cloud_history(
+        &self,
+        target: &cloud::CloudTarget,
+        request: background::CloudHistoryRequest,
+    ) -> RecoveryAttempt {
+        let session = request.session;
+        let lane = self.session_lane_for(session);
+        let plan = {
+            let Ok(lane) = lane.lock() else {
+                return RecoveryAttempt::Deferred(None);
+            };
+            let Some(ks) = self.enrollment().filter(|ks| {
+                !ks.cloud_purged
+                    && (ks.account_id, ks.device_pseudonym) == (request.account, request.device)
+            }) else {
+                return RecoveryAttempt::Ready;
+            };
+            let Some(store) = self.store.as_ref() else {
+                return RecoveryAttempt::Ready;
+            };
+            if !matches!(store.backup_wipe_unfinished(), Ok(false))
+                || !matches!(store.session_cloud_writer_refusal(session), Ok(None))
+                || !matches!(
+                    session_door::place::needs_cloud_history(store, session),
+                    Ok(true)
+                )
+            {
+                return RecoveryAttempt::Ready;
+            }
+            let _verification = lane.begin_verification();
+            let result = {
+                let Ok(_lease) = session_door::VERIFY_LEASE_LANE.lock() else {
+                    return RecoveryAttempt::Deferred(None);
+                };
+                session_door::bind_cloud_history(
+                    self,
+                    session,
+                    target.clone(),
+                    request.module.as_deref(),
+                    &lane,
+                )
+            };
+            if let Err(error) = result {
+                if error["error"] != "lease_acquiring" {
+                    self.log_session_recovery_retry(session, &error.to_string());
+                }
+            }
+            let Some(plan) = lane.queued_verification().and_then(|job| {
+                let row = store.get_lease_state(session).ok().flatten()?;
+                VerificationPlan::read(store, &row, Some(job))
+            }) else {
+                // An ambiguous bind has a persisted lease row and the ordinary
+                // recovery pass can reconcile it, including after a restart.
+                return RecoveryAttempt::Deferred(Some(
+                    session_wait_now_ms().saturating_add(5_000),
+                ));
+            };
+            (plan, (ks.account_id, ks.device_pseudonym, ks.control_head))
+        };
+        self.run_verification_job(target, plan.1, session, plan.0)
+    }
+
     /// Verify a session whose lease this process holds (or, for a foreign
     /// holder, whose cloud history it must check), on a verification job's
     /// thread. The job takes the session's upload lane itself and rechecks the
@@ -2106,6 +2207,7 @@ impl EngramState {
             .released_containers
             .next(target, store, removals.len());
         if !session_work
+            && self.session_background.cloud_history().is_empty()
             && !bind_work()
             && release_work.is_none()
             && compare_work.is_empty()
@@ -2155,6 +2257,12 @@ impl EngramState {
         scheduler
             .old_container_deletions
             .schedule(target, &ks, delete_work, spawner);
+        self.schedule_cloud_history(
+            target,
+            spawner,
+            #[cfg(test)]
+            scheduler,
+        );
         let handed_to_verification =
             match self.bind_locally_held_sessions(target, &ks, store, scheduler) {
                 Ok(handed) => handed,

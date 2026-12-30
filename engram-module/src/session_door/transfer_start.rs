@@ -249,6 +249,7 @@ pub(crate) fn seal(
     mut attempt: impl FnMut(&TransferStarts) -> Result<Option<SealAttempt>>,
     whole: impl FnOnce() -> Result<SealSessionCut>,
 ) -> Result<SealSessionCut> {
+    super::place::prepare_cut(state, store, items)?;
     let registry = &state.hub_cuts.transfer_starts;
     let mut starts = registry.snapshot(id, items);
     let forget_invalid = |starts: &mut TransferStarts, invalid: Vec<usize>| {

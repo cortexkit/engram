@@ -340,7 +340,11 @@ The independent stored-record ceiling remains 3 MiB including engram's framing
 (17 bytes plus the label's length); it does not set the door's wire budget.
 `fromOffset` must equal the stream's durable end; otherwise the admission is
 refused `offset_mismatch` with the current end as `expectedOffset`, and nothing
-is appended.
+is appended. If there is no local history but the conversation is free and has
+cloud history, an admission above zero queues lease acquisition and history
+verification instead of reporting a zero end. Retry `lease_acquiring`; once the
+history is local the ordinary offset check applies. `session.offsets` still
+reads only local offsets and does not start or wait for cloud work.
 After the route binding and session ID are checked, malformed admission fields
 and an oversized payload are refused before checking whether the session is
 verifying history. A valid admission can still get `lease_acquiring` during
@@ -619,6 +623,13 @@ named methods.
 local read floor to its durable end without a checkpoint. The `{floor}` reply
 reports that locally recorded floor, not a cloud confirmation. An empty or
 unknown stream returns floor zero; repeating a discard at the same end succeeds.
+If the computer is in cloud backup but has no local history of the conversation,
+it checks where the conversation lives before reporting success. A conversation
+that has moved away, is on another computer, or has no cloud history returns
+floor zero. If it is free and has cloud history, the writer acquires and verifies
+it in the background and discard returns `lease_acquiring`. Retry to discard
+from the imported end (or receive floor zero if the caller's stream is absent).
+If the cloud cannot answer, discard returns `lease_acquiring`, not floor zero.
 Offsets do not reset: a later `session.admit` continues at the durable end,
 and the running SHA-256 chain resumes from the indexed state saved at the floor.
 No other stream's floor is changed. Pinned requests and replies are in
@@ -647,8 +658,9 @@ A discard without backup or on a closed handed-off source stays local. A
 handed-off source respects its local hub reservations; it does not wait for
 another holder to update its old signed cloud mirror. With backup, an active,
 inactive or parked writer queues a cloud discard. It signs the floor in a
-format-3 retention fold once it holds the lease. The call does not take a lease,
-wait for the cloud or probe its format version. Replaying at the same end
+format-3 retention fold once it holds the lease. If the history is already
+local, the call does not take a lease, wait for the cloud or probe its format
+version. Replaying at the same end
 repairs a missing cloud request for a prior local discard when the lease state
 allows it and no cut reserves the container; it does not reset local pruning.
 A new discard while lease authority is uncertain still refuses `lease_acquiring`.
@@ -957,7 +969,7 @@ both surfaces.
 | `trim_checkpoint_uncovered` | `session.trim` | The checkpoint's `end` is above `cloudOffset`; clears once session.cover reports a `cloudOffset` at or above it. | Retry |
 | `cut_pending_handoff` | `session.trim` | A source cut awaiting handoff or a verified receiver cut awaiting acceptance fences this container; clears on source abort before handoff or on receiver accept or abort. An unreleased reservation may still block trim. | Retry |
 | `container_handed_off` | `session.trim` | This device handed the container to another device; trim on the new holder. | Stop |
-| `lease_acquiring` | `session.checkpoint`, `session.trim`, `session.discard` | History verification is pending; retry after the scheduler finishes. | Retry |
+| `lease_acquiring` | `session.checkpoint`, `session.trim`, `session.discard` | History verification is pending; retry after the scheduler finishes. Discard also retries if it cannot check the cloud for a conversation with no local history. | Retry |
 | `lease_not_active` | `session.trim` | This device's lease for the container is not Active; retry once it becomes Active or call the current lease holder. | Retry |
 | `trim_unavailable_legacy` | `session.trim` | The confirmed head does not carry this stream in a retention-aware commit; can clear after a later fold, but a session whose history predates the record index stays untrimmable. | Retry |
 
@@ -1247,7 +1259,7 @@ A hub takeover of an unknown cut without `sealedKey` likewise names
 | `caller_forbidden` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | The caller must be Agents and Projects (`reserved:entorhinal`) on an unscoped route with a daemon-attested module principal. | Stop |
 | `stream_label_too_long` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | The route's module ID, or `module` on `cut.discard_waiting`, makes a stream label longer than 64 bytes. | Stop |
 | `response_too_large` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check state before resending. | Stop |
-| `unavailable` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | A dependency such as local storage, local box identity, enrollment or the cloud could not serve the call; retry when it recovers. | Retry |
+| `unavailable` | `cut.seal`, `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status`, `cut.discard_waiting` | A dependency such as local storage, local box identity, enrollment or the cloud could not serve the call; retry when it recovers. Seal also retries while cloud-only history is imported. | Retry |
 | `not_waiting` | `cut.discard_waiting` | The stream did not arrive in an accepted receiver import, or its durable end has changed since that import. Leave it to its owning module. | Stop |
 | `trim_cut_reserved` | `cut.discard_waiting` | A cut or an in-progress handoff still protects the container; wait until the protection clears as for `session.discard`. | Retry |
 | `lease_acquiring` | `cut.discard_waiting` | History verification is pending or lease authority is uncertain; retry when authority is established. | Retry |
@@ -1402,9 +1414,12 @@ no such row or floor row exists; it never infers coverage from pruned payloads
 or another stream. Hub and archive `cut.seal` check the indexed digest when
 available and that every record of the retained range is indexed and either in
 the WAL or, on a computer with cloud backup, below its confirmed fold's
-retention floor. They need no lease and make no cloud call: the upload or the
-archive writer reads the pruned records from the cloud afterwards and checks
-each one against the index. A nonzero end on an unknown stream refuses
+retention floor. For conversations with local history, seal needs no lease or
+cloud call: the upload or archive writer reads the pruned records from the cloud
+afterwards and checks each against the index. If a conversation has no local
+history but is free and has a cloud copy, seal queues lease acquisition and
+verification, returning `unavailable` without reserving or marking any item.
+Retry to check the imported index. A nonzero end on an unknown stream refuses
 `cut_item_unknown`; an indexed digest that disagrees refuses
 `cut_digest_mismatch`. A retained range with a record in neither place refuses
 `cut_range_not_local`. A stream whose floor was raised because cloud backup
