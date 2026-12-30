@@ -1440,7 +1440,11 @@ async fn left_out_replies(route: &mut Route, samples: &mut Samples<'_>, account:
     };
     const SKIPS: &str = "UPDATE generations SET capture_skips_json = ?1 WHERE device_seq = \
                          (SELECT MAX(device_seq) FROM generations WHERE full_backup = 1)";
-    let project = Path::new("/example/shop");
+    let project = Path::new(if cfg!(windows) {
+        r"C:\example\shop"
+    } else {
+        "/example/shop"
+    });
     let folder = crate::repos::entry_id(project, "");
     let no_copy = crate::NEVER_BACKED_UP;
     let kept = crate::capture::set_aside::PROJECTS_KEPT;

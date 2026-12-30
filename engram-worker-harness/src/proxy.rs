@@ -74,6 +74,9 @@ pub enum ProxyFault {
     /// Answer as a Worker does that doesn't know a member of the request,
     /// without forwarding.
     UnknownMember,
+    /// Answer a health read as a Worker does that accepts backups of this many
+    /// objects, or as one from before Workers named their limit.
+    ObjectLimit(Option<u64>),
 }
 
 pub type FaultRule = Box<dyn FnMut(&ProxiedRequest) -> Option<ProxyFault> + Send>;
@@ -382,6 +385,16 @@ fn serve_one(
         let body = r#"{"code":"injected_fault"}"#;
         record_response(body.len());
         write_simple(&mut stream, status, "Injected Fault", body);
+        return Ok(());
+    }
+    if let Some(ProxyFault::ObjectLimit(limit)) = record.fault {
+        let mut body = serde_json::json!({"status": "ok", "version": 3});
+        if let Some(limit) = limit {
+            body["backup_object_limit"] = limit.into();
+        }
+        let body = body.to_string();
+        record_response(body.len());
+        write_simple(&mut stream, 200, "OK", &body);
         return Ok(());
     }
     if record.fault == Some(ProxyFault::UnknownMember) {

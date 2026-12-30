@@ -642,6 +642,56 @@ fn largest_backup_reads_verifies_restores_and_exports_locally() {
 }
 
 #[test]
+fn a_backup_over_the_services_limit_waits_before_its_first_upload() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, home, state, mut params)) = plane_three_fixture(0xc5) else {
+        return;
+    };
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    params["workerUrl"] = json!(proxy.url());
+    // The manifest counts: with it, this backup has one object too many.
+    let pending = stage(&state, OLD_LIMIT + 1, false);
+    let store = state.store.as_ref().unwrap();
+    let evidence = progress(store, &pending);
+    for limit in [None, Some(OLD_LIMIT)] {
+        proxy.set_fault(Some(Box::new(move |r| {
+            r.path
+                .ends_with("/health")
+                .then_some(ProxyFault::ObjectLimit(limit))
+        })));
+        let error = state.backup_publish(&params).unwrap_err();
+        assert_eq!(error.0, BACKUP_SERVICE_UPDATE_CODE, "{error:?}");
+        assert!(error.1.contains("65536 objects"), "{error:?}");
+        assert!(proxy
+            .take_requests()
+            .iter()
+            .all(|r| !r.path.starts_with("/o/") && op(r) != Some("v3.reserve")));
+        assert_eq!(progress(store, &pending), evidence);
+        assert!(staging_dir_of(&state, &pending).is_dir());
+    }
+
+    seed_reuse_source(&worker, &state, &pending, OLD_LIMIT + 1);
+    proxy.set_fault(Some(Box::new(|r| {
+        r.path
+            .ends_with("/health")
+            .then_some(ProxyFault::ObjectLimit(Some(OLD_LIMIT + 1)))
+    })));
+    state.backup_publish(&params).unwrap();
+    assert!(
+        store
+            .generation(Some(pending.device_seq))
+            .unwrap()
+            .unwrap()
+            .published
+    );
+    drop(state);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
 #[ignore = "use a v0.1.3 Worker build cache; run cargo test --locked -p engram-module --bin ck-engram larger_backup_waits_on_the_released_worker -- --ignored --nocapture"]
 fn larger_backup_waits_on_the_released_worker() {
     let _kdf = kdf();
