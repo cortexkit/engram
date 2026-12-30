@@ -13,6 +13,8 @@ use engram_core::private_fs;
 use super::*;
 use crate::{control_flags, keystore::KeystoreFile, test_support::bind_operator, PROTOCOL_VERSION};
 
+mod half_placed;
+
 const RUN: &str = "rr_confirmed_fixture";
 const ACCOUNT: &str = "01JTESTACCT00000000000000Q";
 const MODULE: &str = "first";
@@ -135,6 +137,8 @@ struct Core {
     state: &'static str,
     active: bool,
     activity_unavailable: bool,
+    activity_reply: Option<(FrameType, Value)>,
+    activity_replies: std::collections::VecDeque<(FrameType, Value)>,
     running_replies_left: Option<usize>,
     step: Option<Value>,
     requests: Vec<Value>,
@@ -149,6 +153,8 @@ impl Core {
             state: "running",
             active: true,
             activity_unavailable: false,
+            activity_reply: None,
+            activity_replies: Default::default(),
             running_replies_left: None,
             step: None,
             requests: Vec::new(),
@@ -160,6 +166,13 @@ impl Core {
         self.requests.push(call.clone());
         let op = call["op"].as_str().unwrap();
         if op == "restore.active" {
+            if let Some(reply) = self
+                .activity_replies
+                .pop_front()
+                .or_else(|| self.activity_reply.clone())
+            {
+                return reply;
+            }
             if self.activity_unavailable {
                 return (FrameType::Error, json!({"code":"busy"}));
             }
@@ -232,12 +245,20 @@ fn plan() -> Value {
             {"module":"second","how":"copy","version":"1.0.0","entries":["second/store"]}]})
 }
 
-fn connect(mut state: EngramState, core: Arc<Mutex<Core>>) -> Arc<EngramState> {
+fn connect(state: EngramState, core: Arc<Mutex<Core>>) -> Arc<EngramState> {
+    connect_with_restore_calls(state, core, true)
+}
+
+fn connect_with_restore_calls(
+    mut state: EngramState,
+    core: Arc<Mutex<Core>>,
+    enabled: bool,
+) -> Arc<EngramState> {
     let (writer, mut reader) = mpsc::channel::<Frame>(16);
     state.confirmed_restore =
         Runtime::registered(writer, PROTOCOL_VERSION, &["restore.active".into()]);
     assert!(!state.confirmed_restore.handles(READY));
-    state.confirmed_restore.enabled = true;
+    state.confirmed_restore.enabled = enabled;
     bind_operator(&state, 7, 1);
     let state = Arc::new(state);
     let route = Arc::downgrade(&state);
