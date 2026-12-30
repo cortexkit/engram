@@ -1324,8 +1324,11 @@ action result.
   counts as a full backup. `unreadablePortableSources` lists these entries as
   `{entryId, reason, everCaptured}`; `everCaptured:false` means there is no copy
   yet. Health is degraded and names the module, and the overview is `failing`
-  with the same sentence. `file_unreadable`: single files in a project folder or
-  in the CortexKit settings folder, or in a folder that its module declares as
+  with the same sentence. `restore_unfinished`: `entry` names a module whose data
+  and settings weren't read because its restore or undo did not finish. The full
+  backup keeps that module's earlier entries when available; the skip degrades
+  health but is not a capture failure. `file_unreadable`: single files in a project
+  folder or in the CortexKit settings folder, or in a folder that its module declares as
   filled by people, could not be read; the rest of the folder was
   backed up, together with the earlier copies of these files. Health names the
   first ones without being degraded. These causes only occur for a folder that

@@ -329,11 +329,22 @@ pub struct Preflight {
 /// symlinks are supported, but unreadable entries or targets invalidate the walk:
 /// treating an unknown directory as absent would silently omit a module.
 pub fn module_directories(root: &Path) -> Result<ModuleDirectories, String> {
+    module_directories_except(root, |_| false)
+}
+
+/// Skip named entries before following symlinks or opening module directories.
+pub fn module_directories_except(
+    root: &Path,
+    skip: impl Fn(&std::ffi::OsStr) -> bool,
+) -> Result<ModuleDirectories, String> {
     let entries = std::fs::read_dir(root).map_err(|error| error.to_string())?;
     let mut dirs = Vec::new();
     let mut unreadable_links = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| format!("reading module directory entry: {error}"))?;
+        if skip(&entry.file_name()) {
+            continue;
+        }
         let kind = entry
             .file_type()
             .map_err(|error| format!("reading {} type: {error}", entry.path().display()))?;

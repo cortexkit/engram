@@ -168,31 +168,36 @@ impl EngramState {
             .as_ref()
             .is_err_and(|(code, _)| crate::health::needs_fresh_backup(code))
         {
-            tracing::info!(
-                generation_ref = waiting.device_seq,
-                "a waiting full backup can't upload any more; making a new one"
-            );
-            let activity = self.backup_activity.start(account, true);
-            let mut request = params.clone();
-            // A development build can ask for one module; this run covers all.
-            if let Some(request) = request.as_object_mut() {
-                request.remove("descriptorPath");
-                request.remove("sourceRoot");
+            match crate::restore_runtime::confirmed::admit_backup(self) {
+                Ok(admission) => {
+                    tracing::info!(
+                        generation_ref = waiting.device_seq,
+                        "a waiting full backup can't upload any more; making a new one"
+                    );
+                    let activity = self.backup_activity.start(account, true);
+                    let mut request = params.clone();
+                    // A development build can ask for one module; this run covers all.
+                    if let Some(request) = request.as_object_mut() {
+                        request.remove("descriptorPath");
+                        request.remove("sourceRoot");
+                    }
+                    let mut run = capture::run::RunContext::admitted(caller, admission);
+                    result = self
+                        .backup_run_in_context(&request, &mut None, &mut run)
+                        .and_then(uploaded);
+                    observation = run.observation;
+                    backup_app::history::completed(
+                        &activity,
+                        store,
+                        account,
+                        BackupRunTrigger::Capture(crate::capture::run::generation_trigger(caller)),
+                        params,
+                        &result,
+                        false,
+                    );
+                }
+                Err(refusal) => result = Err(refusal),
             }
-            let mut run = capture::run::RunContext::new(caller);
-            result = self
-                .backup_run_in_context(&request, &mut None, &mut run)
-                .and_then(uploaded);
-            observation = run.observation;
-            backup_app::history::completed(
-                &activity,
-                store,
-                account,
-                BackupRunTrigger::Capture(crate::capture::run::generation_trigger(caller)),
-                params,
-                &result,
-                false,
-            );
         }
         self.refresh_health_cache();
         let Err((code, detail)) = result else {

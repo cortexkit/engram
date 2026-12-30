@@ -3,7 +3,10 @@ use crate::management::{
     app_causes::BackupObservation,
     started::{OperationRefusal, OperationReply},
 };
-use crate::*;
+use crate::{
+    restore_runtime::confirmed::{admit_backup, BackupAdmission},
+    *,
+};
 use engram_core::{catalog::EntryRoot, path_identity::filesystem_path_comparison_key};
 use engram_store::{BackupRunTrigger, CaptureCaller, GenerationScope, GenerationTrigger};
 
@@ -58,6 +61,7 @@ fn log_backup_result(
 #[derive(Debug)]
 pub(crate) struct RunContext {
     pub(crate) caller: CaptureCaller,
+    admission: Option<BackupAdmission>,
     /// The scheduler keeps this backup on this computer, because the sign-in
     /// for its upload got no verdict.
     pub(crate) sign_in_unanswered: bool,
@@ -79,9 +83,10 @@ pub(crate) struct RunContext {
 }
 
 impl RunContext {
-    pub(crate) fn new(caller: CaptureCaller) -> Self {
+    pub(super) fn new(caller: CaptureCaller) -> Self {
         Self {
             caller,
+            admission: None,
             sign_in_unanswered: false,
             scheduled_upload: None,
             recaptured_for_new_base: false,
@@ -89,6 +94,13 @@ impl RunContext {
             rejection_recorded: false,
             carried_times_estimated: Default::default(),
             observation: None,
+        }
+    }
+
+    pub(crate) fn admitted(caller: CaptureCaller, admission: BackupAdmission) -> Self {
+        Self {
+            admission: Some(admission),
+            ..Self::new(caller)
         }
     }
 }
@@ -120,8 +132,13 @@ impl EngramState {
         caller: CaptureCaller,
         environment: [u8; 32],
     ) -> Result<serde_json::Value, (String, String)> {
-        self.backup_run_selected(params, &mut RunContext::new(caller), environment, None)
-            .map_err(|error| error.legacy)
+        self.backup_run_selected(
+            params,
+            &mut RunContext::new(caller),
+            Some((BackupAdmission::default(), environment)),
+            None,
+        )
+        .map_err(|error| error.legacy)
     }
 
     /// `backup.run` captures and durably stages one generation before it
@@ -137,20 +154,15 @@ impl EngramState {
     /// request fields downstream would be the same guess the column exists to
     /// remove.
     ///
-    /// `environment` is threaded the same way and for a sharper reason. It is the
-    /// witness the capture ceiling compares against, and there is ONE latch row
-    /// for both entry points. While it was carried in a magic request parameter
-    /// that only the scheduler set, a hand-driven `backup.run` latched a NULL
-    /// witness: the streak kept climbing but the ceiling compared against nothing
-    /// and stopped holding, so an operator investigating a halted capture silently
-    /// released full-cost captures back into the environment that was failing
-    /// them. Every entry point now MEASURES the environment its attempt runs in,
-    /// so no caller can arrive without one and none can state an arbitrary one.
+    /// The scheduler measures the environment for its failure gate. Reuse that
+    /// witness only when admission under the guard agrees with its earlier
+    /// answer. Manual runs measure once under the guard; a project doesn't use
+    /// the fleet's failure latch and doesn't measure its environment at all.
     pub(super) fn backup_run_selected(
         &self,
         params: &serde_json::Value,
         run: &mut RunContext,
-        environment: [u8; 32],
+        prepared: Option<(BackupAdmission, [u8; 32])>,
         project: Option<ProjectCapture<'_>>,
     ) -> Result<serde_json::Value, OperationRefusal> {
         let caller = run.caller;
@@ -166,7 +178,10 @@ impl EngramState {
         // released. A match arm would drop the guard at its own end and leave both
         // unguarded.
         let guard = RunGuard::acquire(self, RunKind::Backup).map_err(OperationRefusal::before)?;
-        crate::restore_runtime::confirmed::admit_backup(self).map_err(OperationRefusal::before)?;
+        let admission = admit_backup(self).map_err(OperationRefusal::before)?;
+        admission
+            .check_explicit(params)
+            .map_err(OperationRefusal::before)?;
         if project.is_some() {
             // Its answer is the finished upload, and a person waits for it.
             guard.keep_slot();
@@ -186,6 +201,27 @@ impl EngramState {
                     .map_err(OperationRefusal::before)?;
             }
         }
+        let environment = if project.is_some() {
+            None
+        } else {
+            Some(match prepared {
+                Some((earlier, token)) if earlier == admission => token,
+                prepared => {
+                    let measured = measure_capture_environment(self, params, &admission);
+                    if prepared.is_some() && caller == CaptureCaller::Scheduler {
+                        let gate = evaluate_capture_failure_gate(self, &measured);
+                        if gate.halted() != Some(false) {
+                            return Err(OperationRefusal::before((
+                                "capture_halted".into(),
+                                "The capture safety gate did not open.".into(),
+                            )));
+                        }
+                    }
+                    measured.token()
+                }
+            })
+        };
+        run.admission = Some(admission);
         let stage_only = run.scheduled_upload.and_then(|network_upload| {
             let (upload, sign_in_outage) =
                 super::scheduler::scheduled_upload(self, params, network_upload);
@@ -288,7 +324,7 @@ impl EngramState {
                 outcome.as_ref().map(|(code, _)| code.as_str()),
                 outcome.as_ref().map(|(_, detail)| detail.as_str()),
                 cost,
-                Some(environment),
+                environment,
                 caller,
             ) {
                 // The attempt outcome is the report; failing to RECORD it must
@@ -338,18 +374,6 @@ impl EngramState {
     /// Entry point for a capture somebody ASKED for: the `backup.run`
     /// management op, and the tests that stand in for an operator typing it.
     ///
-    /// The environment is measured here, at the edge, because this is the lane's
-    /// only chance to observe the conditions the attempt is about to run under.
-    /// The scheduler measures its own at gate-evaluation time and hands that same
-    /// value down, so the two lanes agree on what "this environment" means and
-    /// a hand-driven failure continues the streak it belongs to instead of
-    /// blanking the witness the ceiling compares against.
-    ///
-    /// Cost note: the derivation walks the fleet before the run guard is taken,
-    /// so a `backup.run` that loses the guard race pays one walk for its `busy`
-    /// refusal. That lane is operator-driven and the walk is stats over module
-    /// directories, not a capture; the alternative -- deriving it after the guard
-    /// -- would put the measurement somewhere a future early return could skip.
     pub(crate) fn backup_run_management(
         &self,
         params: &serde_json::Value,
@@ -363,9 +387,8 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<OperationReply, OperationRefusal> {
-        let environment = capture_environment_token(self, params);
         let mut run = RunContext::new(CaptureCaller::Management);
-        let value = self.backup_run_selected(params, &mut run, environment, None)?;
+        let value = self.backup_run_selected(params, &mut run, None, None)?;
         Ok(OperationReply {
             value,
             upload_stop: BackupObservation::upload_stop(run.observation),
@@ -380,7 +403,11 @@ impl EngramState {
         capture_cost: &mut Option<engram_core::staging::CaptureCost>,
         caller: CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.backup_run_in_context(params, capture_cost, &mut RunContext::new(caller))
+        self.backup_run_in_context(
+            params,
+            capture_cost,
+            &mut RunContext::admitted(caller, BackupAdmission::default()),
+        )
     }
 
     /// A run whose caller already keeps other backups and restores from starting
@@ -412,7 +439,7 @@ impl EngramState {
             params,
             capture_cost,
             manifest_upload_limit,
-            &mut RunContext::new(caller),
+            &mut RunContext::admitted(caller, BackupAdmission::default()),
             None,
         )
     }
@@ -454,7 +481,7 @@ impl EngramState {
             capture_cost,
             manifest_upload_limit,
             repo_budget,
-            &mut RunContext::new(caller),
+            &mut RunContext::admitted(caller, BackupAdmission::default()),
             None,
         )
     }
@@ -468,6 +495,7 @@ impl EngramState {
         run: &mut RunContext,
         project: Option<ProjectCapture<'_>>,
     ) -> Result<serde_json::Value, (String, String)> {
+        let admission = run.admission.as_ref().expect("capture has been admitted");
         self.check_global_restore_recovery()?;
         let ks = self
             .enrollment_checked()?
@@ -538,6 +566,12 @@ impl EngramState {
             std::path::PathBuf,
         )> = Vec::new();
         let mut fleet_status: Vec<serde_json::Value> = Vec::new();
+        // A project backup carries its existing non-project entries as before.
+        let half_placed = if project.is_some() {
+            &std::collections::BTreeSet::new()
+        } else {
+            &admission.half_placed
+        };
         // Modules whose descriptor was rejected. They do not stop the capture:
         // each one's last good entries are carried forward below, and the
         // rejection is recorded durably so status and health stay loud.
@@ -583,7 +617,7 @@ impl EngramState {
                         "the data folder is not where this program expects it"
                     );
                 }
-                let discovery = fleet::discover(&data_home);
+                let discovery = super::discover_for_backup(&data_home, admission);
                 if let Some(error) = discovery.error {
                     return Err(("capture_failed".to_string(), error));
                 }
@@ -647,6 +681,20 @@ impl EngramState {
                             }));
                         }
                     }
+                }
+                if half_placed.contains("engram") {
+                    // This built-in entry belongs to every module's settings,
+                    // not to Engram's data folder or its on-disk catalog.
+                    let mut plan = engram_core::catalog::plan(
+                        std::str::from_utf8(crate::startup::catalog::ENGRAM_CATALOG_JSON)
+                            .expect("the built-in catalog is UTF-8"),
+                    )
+                    .expect("the built-in catalog is valid");
+                    plan.include
+                        .retain(|entry| entry.entry_id == super::set_aside::SETTINGS_ENTRY);
+                    plan.excluded.clear();
+                    plan.excluded_filetrees.clear();
+                    capture_set.push(("engram".into(), plan, kf.data_dir().to_path_buf()));
                 }
                 if !invalid_descriptors.is_empty() {
                     // Recorded before anything else can fail, so a capture that
@@ -713,12 +761,13 @@ impl EngramState {
         }
         // The settings folder is backed up for all modules at once, so their lists
         // have to be together before anything measures or reads it.
-        let settings_exclusions = engram_core::staging::share_settings_exclusions(
+        let settings_exclusions = engram_core::staging::SettingsExclusions::for_backup(
             capture_set.iter_mut().map(|(_, plan, _)| plan),
             invalid_descriptors
                 .iter()
                 .map(|(module_id, _)| module_id.as_str())
                 .chain(claimed_modules.values().map(String::as_str)),
+            half_placed,
         );
         // A portable entry whose source is absent is checked here, before any
         // staging exists, with one stat per entry. In fleet mode it no longer
@@ -809,16 +858,20 @@ impl EngramState {
                 .cloned()
                 .collect();
             carried
-        } else if invalid_descriptors.is_empty() && absent_sources.is_empty() {
+        } else if invalid_descriptors.is_empty()
+            && absent_sources.is_empty()
+            && half_placed.is_empty()
+        {
             CarriedModules::default()
         } else {
-            self.carry_forward_rejected_modules(
+            self.carry_forward_set_aside_modules(
                 store,
                 &ks,
                 &published_base,
                 &invalid_descriptors,
                 &claimed_modules,
                 &absent_sources,
+                half_placed,
             )?
         };
         // The settings are carried if Engram's own list was rejected.
@@ -890,6 +943,14 @@ impl EngramState {
                 status["carriedEntries"] = json!(carried.entry_ids_of(&module_id));
             }
         }
+        fleet_status.extend(half_placed.iter().map(|module_id| {
+            json!({
+                "module": module_id,
+                "status": "restore_unfinished",
+                "carriedFromGeneration": carried.from_generation,
+                "carriedEntries": carried.entry_ids_of(module_id),
+            })
+        }));
         if capture_set.is_empty() && carried.entries.is_empty() {
             return Err((engram_store::NOTHING_TO_CAPTURE_CODE.into(), format!("no enrolled module descriptors or declared repo paths found: {fleet_status:?}; repo skips: {:?}", repo_discovery.skips)));
         }
@@ -1334,6 +1395,27 @@ impl EngramState {
                 reason,
             ));
         }
+        for module in half_placed {
+            let earlier_entries = carried.entry_ids_of(module);
+            let reason = if earlier_entries.is_empty() {
+                format!(
+                    "a restore of {module} is unfinished; no earlier module entries were carried"
+                )
+            } else {
+                format!(
+                    "a restore of {module} is unfinished; earlier entries kept: {}",
+                    earlier_entries.join(", ")
+                )
+            };
+            journal
+                .skip_reports
+                .entry(module.clone())
+                .or_default()
+                .push((
+                    engram_core::staging::CaptureSkipCause::RestoreUnfinished,
+                    reason,
+                ));
+        }
         // A rejected module's last good entries join the journal before any
         // capture pass, so the closure budget and the closure gate below count
         // their objects exactly as publication will declare them.
@@ -1657,6 +1739,12 @@ impl EngramState {
         super::set_aside::keep_unreadable_files(&mut journal, &settings_exclusions, |entries| {
             self.carry_base_journal(store, &ks, &published_base, entries)
         });
+        super::set_aside::keep_half_placed_settings(
+            &mut journal,
+            &settings_exclusions,
+            std::mem::take(&mut carried.earlier_settings),
+            &carried_times,
+        );
         // Only a completed fleet walk is a measurement. A partial journal would
         // understate an attempt that failed after writing an unreturned module.
         if let Some(cost) = capture_cost.as_mut() {
@@ -1718,6 +1806,9 @@ impl EngramState {
                     }
                     engram_core::staging::CaptureSkipCause::FileUnreadable => {
                         engram_store::GenerationCaptureSkipCause::FileUnreadable
+                    }
+                    engram_core::staging::CaptureSkipCause::RestoreUnfinished => {
+                        engram_store::GenerationCaptureSkipCause::RestoreUnfinished
                     }
                     engram_core::staging::CaptureSkipCause::NamePairLeftOut => {
                         engram_store::GenerationCaptureSkipCause::NamePairLeftOut

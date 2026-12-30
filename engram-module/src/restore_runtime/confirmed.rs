@@ -7,7 +7,7 @@ mod preparation;
 mod tests;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -33,6 +33,8 @@ const POLL: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const UNKNOWN_GRACE_MS: u64 = 8 * 24 * 60 * 60 * 1_000;
 pub(crate) const BACKUP_PAUSED: &str = "Backups are paused while a restore is in progress.";
+pub(crate) const RESTORE_UNAVAILABLE: &str =
+    "Backups wait because this computer can't tell whether a restore is finished.";
 
 type Refusal = (String, String);
 type Answer<T> = Result<T, Refusal>;
@@ -48,6 +50,8 @@ pub(crate) struct Runtime {
     pins: Mutex<BTreeMap<String, pin::OpenPin>>,
     jobs: Mutex<BTreeMap<(String, String), Arc<preparation::Job>>>,
     activity_outage_log: Mutex<Option<std::time::Instant>>,
+    restore_unavailable_since: Mutex<Option<std::time::Instant>>,
+    half_placed_at_admission: Mutex<Option<BTreeSet<String>>>,
 }
 
 struct Registered {
@@ -82,6 +86,20 @@ impl Runtime {
     pub(crate) fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }
+
+    pub(crate) fn restore_unavailable_for_an_hour(&self) -> bool {
+        self.restore_unavailable_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|since| since.elapsed() >= Duration::from_secs(60 * 60))
+    }
+
+    pub(crate) fn half_placed_at_admission(&self) -> Option<BTreeSet<String>> {
+        self.half_placed_at_admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -89,6 +107,7 @@ enum ServiceError {
     Older,
     UnknownRun,
     Unavailable,
+    RestoreUnavailable { blocks_update: bool },
 }
 
 async fn service<T: serde::Serialize>(
@@ -116,6 +135,9 @@ async fn service<T: serde::Serialize>(
             Err(ServiceError::Older)
         }
         Some("run_unknown") => Err(ServiceError::UnknownRun),
+        Some("restore_unavailable") => Err(ServiceError::RestoreUnavailable {
+            blocks_update: value["detail"]["blocks_update"].as_bool() != Some(false),
+        }),
         _ => Err(ServiceError::Unavailable),
     }
 }
@@ -148,6 +170,9 @@ fn service_refusal(error: ServiceError) -> Refusal {
             "restore_service_unavailable",
             "The service could not verify the restore request.",
         ),
+        ServiceError::RestoreUnavailable { .. } => {
+            refusal("restore_unavailable", RESTORE_UNAVAILABLE)
+        }
     }
 }
 
@@ -314,40 +339,115 @@ fn remember_known(state: &EngramState, run: &str) -> Answer<()> {
     })
 }
 
-async fn query_activity(state: &EngramState) -> Result<bool, ServiceError> {
+/// The service's answer at admission, kept for all capture passes in one backup.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct BackupAdmission {
+    pub(crate) half_placed: BTreeSet<String>,
+}
+
+impl BackupAdmission {
+    pub(crate) fn check_explicit(&self, params: &Value) -> Answer<()> {
+        if !self.half_placed.is_empty()
+            && (!params["descriptorPath"].is_null() || !params["sourceRoot"].is_null())
+        {
+            return Err(refusal(
+                "restore_unfinished",
+                "A restore isn't finished. Back up all modules to keep their last good copies.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// Replace this with RestoreActiveReply::half_placed() once cortexkit-restore 0.1.19 is in use.
+fn read_half_placed(value: &Value) -> Result<BTreeSet<String>, ServiceError> {
+    const MAX_MODULES: usize = 1024;
+    const UNREADABLE: ServiceError = ServiceError::RestoreUnavailable {
+        blocks_update: true,
+    };
+    let Some(half_placed) = value.get("half_placed") else {
+        return Ok(BTreeSet::new());
+    };
+    let modules = half_placed
+        .as_array()
+        .filter(|modules| modules.len() <= MAX_MODULES)
+        .ok_or(UNREADABLE)?;
+    modules
+        .iter()
+        .map(|module| {
+            module
+                .as_str()
+                .filter(|id| {
+                    (1..=cortexkit_causes::MAX_MODULE_CHARS).contains(&id.len())
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                })
+                .map(str::to_owned)
+                .ok_or(UNREADABLE)
+        })
+        .collect()
+}
+
+async fn query_activity(state: &EngramState) -> Result<(bool, BackupAdmission), ServiceError> {
+    let result = read_activity(state).await;
+    let runtime = &state.confirmed_restore;
+    if let Ok((active, _)) = &result {
+        runtime.active.store(*active, Ordering::Release);
+    }
+    let mut since = runtime
+        .restore_unavailable_since
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if matches!(result, Err(ServiceError::RestoreUnavailable { .. })) {
+        since.get_or_insert_with(std::time::Instant::now);
+    } else {
+        *since = None;
+    }
+    result
+}
+
+async fn read_activity(state: &EngramState) -> Result<(bool, BackupAdmission), ServiceError> {
     let runtime = &state.confirmed_restore;
     let supported = runtime
         .connection
         .as_ref()
         .is_some_and(|registered| registered.activity_supported);
-    let active = if supported || runtime.enabled {
+    if supported || runtime.enabled {
         match service(state, RestoreActiveRequest::new()).await {
             Ok(value) => {
-                let reply: RestoreActiveReply =
-                    serde_json::from_value(value).map_err(|_| ServiceError::Unavailable)?;
+                let reply: RestoreActiveReply = RestoreActiveReply::deserialize(&value)
+                    .map_err(|_| ServiceError::Unavailable)?;
                 if reply.op != RestoreActiveReply::OP
                     || reply.active_run().is_some_and(|run| !valid_run(run))
                 {
                     return Err(ServiceError::Unavailable);
                 }
-                reply.active_run().is_some()
+                return Ok((
+                    reply.active_run().is_some(),
+                    BackupAdmission {
+                        half_placed: read_half_placed(&value)?,
+                    },
+                ));
             }
-            Err(ServiceError::Older) => false,
+            Err(
+                ServiceError::Older
+                | ServiceError::RestoreUnavailable {
+                    blocks_update: false,
+                },
+            ) => {}
             Err(error) => return Err(error),
         }
-    } else {
-        false
-    };
-    runtime.active.store(active, Ordering::Release);
-    Ok(active)
+    }
+    Ok((false, BackupAdmission::default()))
 }
 
-pub(crate) fn admit_backup(state: &EngramState) -> Answer<()> {
+pub(crate) fn admit_backup(state: &EngramState) -> Answer<BackupAdmission> {
     let Some(registered) = &state.confirmed_restore.connection else {
-        return Ok(());
+        return Ok(BackupAdmission::default());
     };
     if !registered.activity_supported && !state.confirmed_restore.enabled {
-        return Ok(());
+        return Ok(BackupAdmission::default());
     }
     let was_active = state.confirmed_restore.active();
     let answer = registered.executor.block_on(query_activity(state));
@@ -355,8 +455,15 @@ pub(crate) fn admit_backup(state: &EngramState) -> Answer<()> {
         state.refresh_health_cache();
     }
     match answer {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(refusal("restore_in_progress", BACKUP_PAUSED)),
+        Ok((false, admission)) => {
+            *state
+                .confirmed_restore
+                .half_placed_at_admission
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(admission.half_placed.clone());
+            Ok(admission)
+        }
+        Ok((true, _)) => Err(refusal("restore_in_progress", BACKUP_PAUSED)),
         Err(error) => Err(service_refusal(error)),
     }
 }

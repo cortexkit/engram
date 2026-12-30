@@ -183,6 +183,7 @@ pub(crate) struct CarriedModules {
     pub(crate) claimed: std::collections::BTreeMap<String, String>,
     /// Entry id -> why its copy in that generation can't be taken over.
     pub(crate) unreadable: std::collections::BTreeMap<String, String>,
+    pub(crate) earlier_settings: Vec<engram_core::staging::StagedItem>,
 }
 
 impl CarriedModules {
@@ -784,7 +785,7 @@ impl EngramState {
             .map_err(|error| format!("latest staging journal is unavailable: {error:?}"))
     }
 
-    /// Collect the last good entries of every rejected module, and the last
+    /// Collect the last good entries of every set-aside module, and the last
     /// good copy of every portable entry whose source is absent, from the
     /// generation this capture builds on. `claimed` holds the modules that
     /// rejected lists in other folders name, by folder. Their entries are
@@ -806,7 +807,8 @@ impl EngramState {
     /// Proceeding would publish a generation without the module's data, and
     /// retention would then age out the generations that still hold it while
     /// every surface reported the module as carried.
-    pub(crate) fn carry_forward_rejected_modules(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn carry_forward_set_aside_modules(
         &self,
         store: &engram_store::EngramStore,
         ks: &keystore::Keystore,
@@ -814,16 +816,23 @@ impl EngramState {
         rejected: &[(String, String)],
         claimed: &std::collections::BTreeMap<String, String>,
         absent: &[AbsentPortableSource],
+        half_placed: &std::collections::BTreeSet<String>,
     ) -> Result<CarriedModules, (String, String)> {
         let modules = || {
             rejected
                 .iter()
                 .map(|(module_id, _)| module_id)
                 .chain(claimed.values())
+                .chain(
+                    half_placed
+                        .iter()
+                        .filter(|module| module.as_str() != "repo"),
+                )
         };
         let not_captured = modules()
             .map(String::as_str)
             .chain(absent.iter().map(|source| source.entry_id.as_str()))
+            .chain((!half_placed.is_empty()).then_some(super::set_aside::SETTINGS_ENTRY))
             .collect::<Vec<_>>();
         let Some(base) = self.carry_base_journal(store, ks, published, &not_captured)? else {
             return Ok(CarriedModules::default());
@@ -836,6 +845,9 @@ impl EngramState {
         };
         for module_id in modules() {
             for (entry_id, items) in carried_module_entries(&base.journal, key_epoch, module_id) {
+                if half_placed.contains("engram") && entry_id == super::set_aside::SETTINGS_ENTRY {
+                    continue;
+                }
                 carried.entries.insert(entry_id, (module_id.clone(), items));
             }
             let prefix = format!("{module_id}/");
@@ -850,6 +862,11 @@ impl EngramState {
                     source.entry_id.clone(),
                     (source.module_id.clone(), carried_items(items, key_epoch)),
                 );
+            }
+        }
+        if !half_placed.is_empty() {
+            if let Some(items) = base.journal.entries.get(super::set_aside::SETTINGS_ENTRY) {
+                carried.earlier_settings = carried_items(items, key_epoch);
             }
         }
         Ok(carried)

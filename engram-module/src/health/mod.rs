@@ -229,6 +229,7 @@ pub(crate) struct StoreRefreshFailure {
 /// and on scheduler ticks — all off the probe path.
 #[derive(Default, Clone)]
 pub(crate) struct HealthSnapshot {
+    pub(crate) half_placed_modules: std::collections::BTreeSet<String>,
     pub(crate) account_id: Option<[u8; 16]>,
     pub(crate) device: Option<[u8; 16]>,
     /// The account lists no other computer than this one.
@@ -1684,7 +1685,12 @@ impl EngramState {
         // Filling the staging queue is expected while cloud uploads cannot run.
         let capture_backpressured = snap.capture_halted && credit_notice.is_none();
         let disk_space_held = waits_for_disk_space(&snap);
+        let half_placed = self.confirmed_restore.half_placed_at_admission();
+        let half_placed = half_placed.as_ref().unwrap_or(&snap.half_placed_modules);
+        let restore_unavailable = self.confirmed_restore.restore_unavailable_for_an_hour();
         let composite = [
+            (!half_placed.is_empty(), "restore_unfinished"),
+            (restore_unavailable, "restore_unavailable"),
             (sweep_halted.is_some(), "backup_cleanup_halted"),
             (journal_large, "backup_journal_large"),
             (
@@ -1797,6 +1803,20 @@ impl EngramState {
         let mut summary_reasons = raw_session_problems;
         summary_reasons.extend(session_problems);
         summary_reasons.extend(health_text.summary_reasons);
+        for module in half_placed {
+            let name = module_names::module_name(module);
+            let name = if name == module { "a module" } else { name };
+            let sentence = format!(
+                "A restore of {name} isn't finished, so its last backup is kept until it is."
+            );
+            detail = format!("{sentence} {detail}");
+            summary_reasons.push(sentence);
+        }
+        if restore_unavailable {
+            let sentence = crate::restore_runtime::confirmed::RESTORE_UNAVAILABLE;
+            detail = format!("{sentence} {detail}");
+            summary_reasons.insert(0, sentence.into());
+        }
         if self.confirmed_restore.active() {
             let sentence = crate::restore_runtime::confirmed::BACKUP_PAUSED;
             detail = format!("{sentence} {detail}");
@@ -2722,6 +2742,7 @@ impl EngramState {
             repo_root_skips,
             plain_file_skips,
             left_out,
+            half_placed_modules,
         ) = match self
             .store
             .as_ref()
@@ -2751,6 +2772,14 @@ impl EngramState {
                         engram_store::GenerationCaptureSkipCause::PlainFileOverLimit,
                     ),
                     LeftOut::of(skips),
+                    skips
+                        .iter()
+                        .filter(|skip| {
+                            skip.cause
+                                == engram_store::GenerationCaptureSkipCause::RestoreUnfinished
+                        })
+                        .map(|skip| skip.entry_id.clone())
+                        .collect(),
                 )
             }
             Some(Err(error)) => {
@@ -2769,6 +2798,7 @@ impl EngramState {
                             previous.repo_root_skips.clone(),
                             previous.plain_file_skips.clone(),
                             previous.left_out.clone(),
+                            previous.half_placed_modules.clone(),
                         )
                     })
                     .unwrap_or_default()
@@ -2787,6 +2817,7 @@ impl EngramState {
                     .is_ok_and(|sessions| !sessions.is_empty())
             });
         let snapshot = HealthSnapshot {
+            half_placed_modules,
             account_id: enrollment
                 .as_ref()
                 .map(|enrolled| enrolled.state.account_id),
