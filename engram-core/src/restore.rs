@@ -2620,15 +2620,19 @@ mod tests {
     }
 
     pub(super) fn tempdir(label: &str) -> PathBuf {
+        // The clock alone isn't unique: two tests with one label can read the
+        // same instant, and one would then delete the other's folder.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let d = std::env::temp_dir().join(format!(
-            "engram-restore-{label}-{}-{}",
+            "engram-restore-{label}-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        fs::create_dir_all(&d).unwrap();
+        fs::create_dir(&d).unwrap();
         d
     }
 
