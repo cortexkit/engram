@@ -96,6 +96,67 @@ fn remove(
 }
 
 impl DeviceLease {
+    /// Delete only the last copy this device confirmed. The target checks
+    /// that the deletion note still authorizes each request and its retries.
+    pub(crate) fn remove_noted_container(
+        &mut self,
+        target: &CloudTarget,
+        account: [u8; 16],
+        session: [u8; 16],
+        saved_head: Option<[u8; 16]>,
+    ) -> Result<Removal, CloudError> {
+        let Some(container) = read(target, account, session)?.1 else {
+            return Ok(Removal::Gone);
+        };
+        if self.device() != Some(container.holder_device.0)
+            || container.handoff_to.is_some()
+            || saved_head
+                .map(Hex)
+                .is_none_or(|head| container.head.token_object_id != Some(head))
+        {
+            return Ok(Removal::NotOurs);
+        }
+
+        self.acquire(target, account)?;
+        self.renew(target, account)?;
+        let (term, instance_id) = self.writer()?;
+        let bind_gen = if self.holds_unreleased(&container) {
+            container.bind_gen
+        } else {
+            match send(
+                target,
+                account,
+                SessionRequest::ContainerBind {
+                    session_ref: Hex(session),
+                    term,
+                    instance_id: Hex(instance_id),
+                    expected_head: container.head.clone(),
+                    expected_bind_gen: container.bind_gen,
+                },
+            )? {
+                SessionReply::ContainerBound { head, bind_gen }
+                    if head == container.head
+                        && container.bind_gen.checked_add(1) == Some(bind_gen) =>
+                {
+                    bind_gen
+                }
+                _ => return Err(invalid("unexpected deletion bind reply")),
+            }
+        };
+        // The Worker checks both the exact head and the binding generation,
+        // including when another device took and released it without a write.
+        remove(
+            target,
+            account,
+            session,
+            term,
+            instance_id,
+            container.head,
+            bind_gen,
+        )?;
+        Ok(Removal::Gone)
+    }
+
     /// Delete the container whose head is the token `given_up`. The caller has
     /// recorded that intent, holds the session's upload lane and no longer has
     /// a lease for it, so nothing is written there meanwhile.

@@ -174,7 +174,7 @@ pub(super) fn status(state: &EngramState, session: [u8; 16], stream: &str) -> Re
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
     let reply = |place: &str| json!({"sessionRef":crate::hex16(&session),"place":place});
     if let Some(older_copy) = store
-        .session_old_container_status(session)
+        .session_old_container_status_for_display(session)
         .map_err(storage)?
     {
         let place = if matches!(here(store, session)?, Some(Place::MovedAway)) {

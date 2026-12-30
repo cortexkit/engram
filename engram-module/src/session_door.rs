@@ -1114,14 +1114,15 @@ fn discard(
     method: &str,
 ) -> Result<Value> {
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
-    let isolated = store
-        .session_has_old_container(session_ref)
-        .map_err(storage)?;
-    let cloud_backup = !isolated && checked_enrollment(state)?.is_some();
     // Serialize the local decision with the final idle-release and handoff
     // checks. No cloud lease work runs on the door's reply path.
     let fence = state.session_handoff_fence_for(session_ref);
     let _fence = fence.lock().map_err(storage)?;
+    let isolated = store
+        .session_has_old_container(session_ref)
+        .map_err(storage)?;
+    let cloud_backup = !isolated && checked_enrollment(state)?.is_some();
+    let _enrollment = state.keystore.as_ref().map(|kf| kf.hold_enrollment());
     let verification_pending = !isolated && state.session_verification_pending(session_ref);
     let floor = if method == CUT_DISCARD_WAITING {
         store.discard_waiting_session_stream(
@@ -1131,7 +1132,21 @@ fn discard(
             verification_pending,
         )
     } else {
-        store.discard_session_stream(session_ref, stream, cloud_backup, verification_pending)
+        // A locked vault must not prevent discarding a locally writable chat.
+        // The deletion note needs the enrollment's account, not its keys.
+        let account = state
+            .keystore
+            .as_ref()
+            .and_then(|kf| kf.reporting_enrollment(false).ok().flatten())
+            .filter(|report| !state.account_is_gone(&report.state))
+            .map(|report| report.state.account_id);
+        store.discard_session_stream_with_account(
+            session_ref,
+            stream,
+            cloud_backup,
+            verification_pending,
+            account,
+        )
     }
     .map_err(|e| retention_error(method, e))?;
     crate::SESSION_WRITER_WAKE.notify_one();
