@@ -1,8 +1,7 @@
+pub(crate) mod confirmed;
 pub(crate) mod damaged;
 pub(crate) mod database_names;
-#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod handoff_preparation;
-#[cfg(test)]
 mod handoff_source;
 pub(crate) mod identity;
 pub(crate) mod job_plan;

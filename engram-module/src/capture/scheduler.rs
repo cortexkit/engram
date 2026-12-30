@@ -576,7 +576,7 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     capture: Option<PreparedSchedulerCapture>,
 ) {
     let Some(PreparedSchedulerCapture {
-        mut params,
+        params,
         network_upload,
         gate,
         environment,
@@ -614,60 +614,10 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
         }
         return;
     }
-    // The mint builds a blocking reqwest client whose runtime must be
-    // created and dropped on the blocking pool: on a current-thread
-    // runtime (every #[tokio::test]) doing it here panics, and on the
-    // daemon's multi-thread runtime it merely blocks a worker.
-    // Read the cloud target from the same params the drain's
-    // `can_publish` check reads (the scheduler's), not from an empty
-    // value that silently falls back to the config file: the two
-    // checks must answer about the same cloud.
-    let mint_state = Arc::clone(&state);
-    let mint_params = params.clone();
-    let minted = tokio::task::spawn_blocking(move || {
-        if !network_upload {
-            return (false, false);
-        }
-        // Any failure here stages the capture without uploading;
-        // the generation stays publishable and the drain retries.
-        // The mint error is logged so a stage-only run has a cause.
-        match mint_state
-            .cloud_target(&mint_params)
-            .zip(mint_state.enrollment())
-        {
-            Some((target, ks)) => {
-                match ensure_worker_token_resyncing(&target, &ks, mint_state.keystore.as_ref()) {
-                    Ok(_) => (true, false),
-                    Err(error) => {
-                        tracing::warn!(
-                            error = ?error,
-                            "could not get a cloud access token; this backup stays on \
-                            this computer for now"
-                        );
-                        (false, error.is_outage())
-                    }
-                }
-            }
-            None => (false, false),
-        }
-    })
-    .await
-    .unwrap_or_else(|join| {
-        tracing::warn!(
-            error = %join,
-            "getting a cloud access token stopped unexpectedly; this backup stays on \
-            this computer for now"
-        );
-        (false, false)
-    });
-    let (upload, sign_in_outage) = minted;
-    if !upload {
-        params["stageOnly"] = json!(true);
-    }
     // The scheduler decided this on its own cadence with nobody asking,
     // and it is the only caller the capture ceiling governs.
     let mut run = RunContext::new(engram_store::CaptureCaller::Scheduler);
-    run.sign_in_unanswered = sign_in_outage;
+    run.scheduled_upload = Some(network_upload);
     let run_state = Arc::clone(&state);
     let outcome = backup_thread::spawn(move || {
         run_state
@@ -678,7 +628,13 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     match outcome {
         Ok(Ok(_)) => {}
         // A manual run is in flight; the next tick retries.
-        Ok(Err((code, _))) if code == "busy" || code == backup_app::pause::PAUSED => {}
+        Ok(Err((code, _)))
+            if code == "busy"
+                || code == backup_app::pause::PAUSED
+                || code == "restore_in_progress" => {}
+        Ok(Err((code, _))) if code == "restore_service_unavailable" => {
+            crate::restore_runtime::confirmed::log_activity_outage(&state);
+        }
         // Asked every few minutes until there is room, so no cloud request.
         Ok(Err((code, _))) if code == engram_store::NOT_ENOUGH_DISK_SPACE_CODE => {}
         // The refusal came with the account's state.
@@ -696,6 +652,30 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
             }
         }
         Err(join) => tracing::error!(error = %join, "the scheduled backup stopped unexpectedly"),
+    }
+}
+
+/// This runs on the capture thread only after the restore activity gate.
+/// If minting fails, the generation stays publishable and the drain retries.
+pub(super) fn scheduled_upload(
+    state: &EngramState,
+    params: &serde_json::Value,
+    network_upload: bool,
+) -> (bool, bool) {
+    if !network_upload {
+        return (false, false);
+    }
+    let Some((target, ks)) = state.cloud_target(params).zip(state.enrollment()) else {
+        return (false, false);
+    };
+    match ensure_worker_token_resyncing(&target, &ks, state.keystore.as_ref()) {
+        Ok(_) => (true, false),
+        Err(error) => {
+            tracing::warn!(
+                "could not get a cloud access token; this backup stays on this computer for now"
+            );
+            (false, error.is_outage())
+        }
     }
 }
 

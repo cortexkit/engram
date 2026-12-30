@@ -666,6 +666,35 @@ async fn handle_management_request_with_policy(
     };
     let app = AppContext::for_request(&frame.header, Some(&request.method), binding.as_ref())
         .map(|app| app.before_operation(&request.method, request.params["dryRun"] == true));
+    if state.confirmed_restore.handles(&request.method) {
+        let allowed = binding.as_ref().is_some_and(|binding| {
+            binding.epoch == epoch
+                && !binding.scoped
+                && !binding.paired_desktop
+                && (matches!(binding.principal, Some(subc_protocol::Principal::Direct))
+                    || (binding
+                        .operator_app
+                        .as_ref()
+                        .is_some_and(|app| app.app == "alfonso-desktop")
+                        && !matches!(
+                            binding.principal,
+                            Some(subc_protocol::Principal::Reserved { .. })
+                        )))
+        });
+        if !allowed {
+            return app_causes::refuse(
+                writer,
+                &frame.header,
+                app,
+                "caller_forbidden",
+                "Only a direct local program or the trusted desktop app may continue a restore.",
+            )
+            .await;
+        }
+        let answer =
+            crate::restore_runtime::confirmed::handle(state, &request.method, request.params).await;
+        return send_route_result(writer, ver, channel, epoch, corr, answer).await;
+    }
     let archive_ticket = request.method == archive::tickets::TICKET_OP;
     if request.method == session_door::OFFSETS_WATCH {
         return session_offsets_watch::start(frame, writer, state, request.params).await;

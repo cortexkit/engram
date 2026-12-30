@@ -482,6 +482,11 @@ where
     }
     let state = Arc::new(EngramState {
         operator: operator_confirm::Connection::new(&ack.subc_ops),
+        confirmed_restore: restore_runtime::confirmed::Runtime::registered(
+            writer.clone(),
+            ack.negotiated_ver,
+            &ack.subc_ops,
+        ),
         settings: Default::default(),
         signals: Default::default(),
         store,
@@ -649,6 +654,7 @@ where
                                 background_tasks.push(background_task("backup join", Arc::clone(&state), backup_join::run));
                             }
                             background_tasks.push(background_task("backup key refresh", Arc::clone(&state), backup_enable::refresh_keys));
+                            background_tasks.push(background_task("confirmed restore", Arc::clone(&state), restore_runtime::confirmed::maintain));
                         }
                     }
                     frame = &mut read => break frame,

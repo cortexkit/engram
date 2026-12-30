@@ -25,8 +25,10 @@ mod platform;
 #[cfg(windows)]
 #[path = "handoff_windows.rs"]
 mod platform;
+mod shape;
 #[cfg(test)]
 mod tests;
+pub(in super::super) use shape::FolderShape;
 
 const STAGING_PREFIX: &str = ".engram-handoff-";
 
@@ -58,6 +60,7 @@ pub(in super::super) enum PublicationError<E> {
 
 pub(in super::super) struct ContentRequest<'a> {
     pub progress: &'a engram_core::restore::RestoreCheckProgress,
+    pub done: Option<&'a std::sync::atomic::AtomicU64>,
     pub restore_root: &'a Path,
     pub restore_id: [u8; 16],
     pub entries: &'a [Entry],
@@ -88,6 +91,8 @@ pub(in super::super) enum ContentError {
     EntryDigest,
     #[error("could not encode the restore descriptor within the size limit")]
     EncodeDescriptor,
+    #[error("the confirmed restore did not authorize publication")]
+    Authorization(String, String),
 }
 
 impl From<PrepareFilesError> for ContentError {
@@ -113,6 +118,9 @@ pub(in super::super) struct StagingTarget {
 }
 
 impl StagingTarget {
+    pub(in super::super) fn folder_shape(&self) -> Result<FolderShape, ContentError> {
+        FolderShape::staged(&self.receipt).ok_or(ContentError::EntryDigest)
+    }
     // Keep the private target's creation records until the outer rename is
     // committed. The caller never receives a staging pathname for writing.
     pub(in super::super) fn restore(
@@ -121,6 +129,7 @@ impl StagingTarget {
     ) -> Result<(), ContentError> {
         let ContentRequest {
             progress,
+            done,
             restore_root,
             restore_id,
             entries,
@@ -134,7 +143,7 @@ impl StagingTarget {
         let targets = private_destinations(entries, &work.join("preview-target"))
             .map_err(|_| ContentError::Materialization)?;
         let (_scratch, prepared, _) =
-            prepare_files(restore_root, &work, entries, source, Some(progress))?;
+            prepare_files(restore_root, &work, entries, source, Some(progress), done)?;
         for entry in entries {
             let prep = prepared
                 .0
@@ -320,6 +329,7 @@ thread_local! {
     static FAULT: std::cell::RefCell<Option<Fault>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
 pub(in super::super) fn with_fault<T>(fault: Fault, work: impl FnOnce() -> T) -> T {
     struct Reset(Option<Fault>);
     impl Drop for Reset {
@@ -339,12 +349,46 @@ pub(super) fn checkpoint(point: Point) -> io::Result<()> {
     })
 }
 
+#[cfg(test)]
 pub(in super::super) fn publish<T, E>(
     parent: &Path,
     name: &OsStr,
     content: impl FnOnce(&mut StagingTarget) -> Result<(T, Vec<u8>), E>,
 ) -> Result<(PathBuf, T), PublicationError<E>> {
-    publish_at(parent, name, content, |point, _| checkpoint(point))
+    publish_guarded(parent, name, content, |_| Ok(()))
+}
+
+pub(in super::super) fn publish_guarded<T, E>(
+    parent: &Path,
+    name: &OsStr,
+    content: impl FnOnce(&mut StagingTarget) -> Result<(T, Vec<u8>), E>,
+    authorize: impl FnOnce(&T) -> Result<(), E>,
+) -> Result<(PathBuf, T), PublicationError<E>> {
+    publish_at(
+        parent,
+        name,
+        content,
+        |point, _| checkpoint(point),
+        authorize,
+    )
+}
+
+pub(in super::super) fn check_private_dir(path: &Path) -> bool {
+    platform::Parent::open(path).is_ok()
+}
+
+pub(in super::super) fn inspect_private_dir<T>(
+    path: &Path,
+    inspect: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let directory = platform::Parent::open(path).ok()?;
+    let result = inspect()?;
+    directory.check().ok()?;
+    Some(result)
+}
+
+pub(in super::super) fn flush_private_dir(path: &Path) -> io::Result<()> {
+    platform::Parent::open(path)?.flush()
 }
 
 fn publish_at<T, E>(
@@ -352,6 +396,7 @@ fn publish_at<T, E>(
     name: &OsStr,
     content: impl FnOnce(&mut StagingTarget) -> Result<(T, Vec<u8>), E>,
     mut checkpoint: impl FnMut(Point, &Path) -> io::Result<()>,
+    authorize: impl FnOnce(&T) -> Result<(), E>,
 ) -> Result<(PathBuf, T), PublicationError<E>> {
     use PublicationError::*;
 
@@ -401,6 +446,7 @@ fn publish_at<T, E>(
         check_source()?;
         platform::check_contents(&stage).map_err(|_| StagingChanged)?;
         closed = Some(platform::close(&mut stage).map_err(|_| StagingChanged)?);
+        authorize(&value).map_err(Content)?;
         check_source()?;
         parent
             .rename_exclusive(&stage_name, name, &stage.root)

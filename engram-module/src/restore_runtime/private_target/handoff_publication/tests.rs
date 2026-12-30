@@ -42,6 +42,7 @@ impl Fixture {
             OsStr::new(NAME),
             |stage| self.content(stage),
             checkpoint,
+            |_| Ok(()),
         )
     }
 
@@ -62,6 +63,7 @@ impl Fixture {
         stage
             .restore(ContentRequest {
                 progress: &Default::default(),
+                done: None,
                 restore_root: &self.home.join("scratch"),
                 restore_id: [0; 16],
                 entries: &[entry],

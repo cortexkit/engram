@@ -486,6 +486,7 @@ impl EngramState {
 
 pub(crate) struct EngramState {
     pub(crate) operator: operator_confirm::Connection,
+    pub(crate) confirmed_restore: crate::restore_runtime::confirmed::Runtime,
     pub(crate) settings: Arc<settings::Current>,
     /// The scheduler's most recent power and network-cost sample, reported by
     /// `backup.status`. Shared so a status read never probes: the sample is
@@ -637,6 +638,7 @@ impl Default for EngramState {
     fn default() -> Self {
         Self {
             operator: Default::default(),
+            confirmed_restore: Default::default(),
             settings: Arc::new(settings::Current::for_test(config::EngramConfig::default())),
             signals: Default::default(),
             store: None,

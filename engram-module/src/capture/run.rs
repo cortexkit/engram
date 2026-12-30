@@ -61,6 +61,8 @@ pub(crate) struct RunContext {
     /// The scheduler keeps this backup on this computer, because the sign-in
     /// for its upload got no verdict.
     pub(crate) sign_in_unanswered: bool,
+    /// The scheduler's upload policy, evaluated after backup admission.
+    pub(super) scheduled_upload: Option<bool>,
     /// Already captured again because a newer upload had replaced the backup
     /// that this one builds on. Once per run.
     pub(crate) recaptured_for_new_base: bool,
@@ -81,6 +83,7 @@ impl RunContext {
         Self {
             caller,
             sign_in_unanswered: false,
+            scheduled_upload: None,
             recaptured_for_new_base: false,
             recaptured_for_lost_objects: false,
             rejection_recorded: false,
@@ -163,6 +166,7 @@ impl EngramState {
         // released. A match arm would drop the guard at its own end and leave both
         // unguarded.
         let guard = RunGuard::acquire(self, RunKind::Backup).map_err(OperationRefusal::before)?;
+        crate::restore_runtime::confirmed::admit_backup(self).map_err(OperationRefusal::before)?;
         if project.is_some() {
             // Its answer is the finished upload, and a person waits for it.
             guard.keep_slot();
@@ -182,6 +186,17 @@ impl EngramState {
                     .map_err(OperationRefusal::before)?;
             }
         }
+        let stage_only = run.scheduled_upload.and_then(|network_upload| {
+            let (upload, sign_in_outage) =
+                super::scheduler::scheduled_upload(self, params, network_upload);
+            run.sign_in_unanswered = sign_in_outage;
+            (!upload).then(|| {
+                let mut params = params.clone();
+                params["stageOnly"] = json!(true);
+                params
+            })
+        });
+        let params = stage_only.as_ref().unwrap_or(params);
         if let (Some((store, account)), Some(waiting)) = (
             scope,
             self.full_backup_to_upload_first(params, project)

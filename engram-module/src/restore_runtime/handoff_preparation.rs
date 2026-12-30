@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use cortexkit_restore::{
@@ -10,24 +10,24 @@ use cortexkit_restore::{
     run::restore_document_sha256,
 };
 use engram_core::{
-    commit::{load_entries_batched, ItemKind, ManifestResolveError, PieceLoadOptions, Selection},
-    restore_handoff::HandoffMetadata,
+    commit::{
+        load_entries_batched, AuthenticatedManifest, ItemKind, ManifestResolveError,
+        PieceLoadOptions, Selection,
+    },
+    restore_handoff::{build_handoff_metadata, HandoffMetadata, HandoffRequest},
     restore_inventory::item_bytes,
 };
 
 use super::{
-    handoff_source::{admit_source, AdmissionError, AdmittedSource, TrustedSelection},
+    handoff_source::{AdmissionError, VerifiedManifest},
     private_target::handoff_publication::{
-        publish, ContentError, ContentRequest, PublicationError,
+        publish_guarded, ContentError, ContentRequest, FolderShape, PublicationError,
     },
     source::CLOUD_OBJECT_READS,
 };
-use crate::{
-    capture::pieced_keys_from_keystore,
-    cloud::{CloudRestorePin, CloudTarget},
-    keystore::Keystore,
-};
+use crate::{capture::pieced_keys_from_keystore, keystore::Keystore};
 
+#[cfg(test)]
 mod tests;
 
 pub(super) struct Managed<'a> {
@@ -39,19 +39,21 @@ pub(super) struct Managed<'a> {
     pub destinations: &'a BTreeMap<&'a str, Destination<'a>>,
 }
 
-pub(super) struct Request<'a> {
-    pub selection: &'a TrustedSelection<'a>,
+#[cfg(test)]
+struct Request<'a> {
+    selection: &'a super::handoff_source::TrustedSelection<'a>,
     pub managed: Managed<'a>,
-    pub run_pin: Option<&'a CloudRestorePin>,
-    pub target: Option<&'a CloudTarget>,
-    pub keystore: Arc<Keystore>,
+    pub run_pin: Option<&'a crate::cloud::CloudRestorePin>,
+    pub target: Option<&'a crate::cloud::CloudTarget>,
+    pub keystore: std::sync::Arc<Keystore>,
     pub store: &'a engram_store::EngramStore,
     pub data_dir: &'a Path,
     pub parent: &'a Path,
     pub name: &'a OsStr,
 }
 
-pub(super) struct PreparedHandoff {
+#[cfg(test)]
+struct PreparedHandoff {
     pub destination: PathBuf,
     pub document_sha256: String,
     pub manifest_id: [u8; 16],
@@ -64,15 +66,23 @@ pub(super) struct PreparedHandoff {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Warning {
+struct Warning {
     pub code: WarningCode,
     pub count: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum WarningCode {
+enum WarningCode {
     DroppedPrivilegedModeBits,
 }
+
+pub(super) struct VerifiedContent {
+    pub document_sha256: String,
+    pub bytes: u64,
+    pub shape: FolderShape,
+}
+
+type PublishedContent = (PathBuf, VerifiedContent, Vec<Warning>);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum PrepareError {
@@ -165,7 +175,9 @@ fn managed_document(
 /// budget space for the handoff and a second copy of the selected data in
 /// private scratch on Engram's data volume. Nothing is installed into a live
 /// module or recorded as its restored author here.
-pub(super) fn prepare(request: Request<'_>) -> Result<PreparedHandoff, PrepareError> {
+#[cfg(test)]
+fn prepare(request: Request<'_>) -> Result<PreparedHandoff, PrepareError> {
+    use super::handoff_source::{admit_source, AdmittedSource};
     let Request {
         selection,
         managed,
@@ -191,11 +203,128 @@ pub(super) fn prepare(request: Request<'_>) -> Result<PreparedHandoff, PrepareEr
         store,
         &data_dir.join("staging"),
     )?;
+    let module = metadata.module.clone();
+    let entry_count = metadata.entries.len();
     let progress = managed.progress;
-    let mut document = managed_document(metadata, managed)?;
+    let document = managed_document(metadata, managed)?;
+    let (destination, complete, warnings) = prepare_content(
+        manifest,
+        document,
+        progress,
+        Paths {
+            data_dir,
+            parent,
+            name,
+        },
+        &keystore,
+        &reader,
+        Progress {
+            bytes_total: None,
+            bytes_done: None,
+        },
+        |_| Ok(()),
+    )?;
+    Ok(PreparedHandoff {
+        destination,
+        document_sha256: complete.document_sha256,
+        manifest_id: selection.manifest_id,
+        commit_hash: selection.commit_hash,
+        module,
+        entry_count,
+        item_bytes: complete.bytes,
+        signer,
+        warnings,
+    })
+}
+
+pub(super) struct Paths<'a> {
+    pub data_dir: &'a Path,
+    pub parent: &'a Path,
+    pub name: &'a OsStr,
+}
+
+pub(super) struct Progress<'a> {
+    pub bytes_total: Option<&'a AtomicU64>,
+    pub bytes_done: Option<&'a AtomicU64>,
+}
+
+pub(super) struct VerifiedRequest<'a> {
+    pub managed: Managed<'a>,
+    pub handoff: HandoffRequest<'a>,
+    pub entry_ids: &'a [String],
+    pub paths: Paths<'a>,
+    pub progress: Progress<'a>,
+}
+
+pub(super) fn prepare_verified(
+    source: VerifiedManifest,
+    keys: &Keystore,
+    request: VerifiedRequest<'_>,
+    authorize: impl FnOnce(&VerifiedContent) -> Result<(), ContentError>,
+) -> Result<VerifiedContent, PrepareError> {
+    let progress = request.managed.progress;
+    let document = if request.entry_ids.is_empty() {
+        let mut document = Handoff::new(request.handoff.module, Vec::new())
+            .with_run(request.handoff.run)
+            .with_restore_run(request.managed.restore_run)
+            .with_undo(
+                request
+                    .managed
+                    .undo
+                    .to_str()
+                    .ok_or(PrepareError::InvalidManagedRun)?,
+            )
+            .with_computer(Computer {
+                name: Some(request.handoff.computer_name.to_owned()),
+                machine_id: request.handoff.machine_id.map(str::to_owned),
+                ..Computer::default()
+            });
+        document.made_at_ms = source
+            .manifest
+            .read_times()
+            .values()
+            .max()
+            .map(|time| time / 1_000);
+        document.this_computer = request.handoff.this_computer;
+        document
+    } else {
+        let metadata =
+            build_handoff_metadata(&source.manifest, &request.handoff, request.entry_ids)
+                .map_err(AdmissionError::from)?;
+        managed_document(metadata, request.managed)?
+    };
+    let (_, complete, _) = prepare_content(
+        source.manifest,
+        document,
+        progress,
+        request.paths,
+        keys,
+        &source.reader,
+        request.progress,
+        authorize,
+    )?;
+    Ok(complete)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_content(
+    manifest: AuthenticatedManifest,
+    mut document: Handoff,
+    progress: &engram_core::restore::RestoreCheckProgress,
+    paths: Paths<'_>,
+    keystore: &Keystore,
+    reader: &super::source::StagingSource,
+    counters: Progress<'_>,
+    authorize: impl FnOnce(&VerifiedContent) -> Result<(), ContentError>,
+) -> Result<PublishedContent, PrepareError> {
+    let Paths {
+        data_dir,
+        parent,
+        name,
+    } = paths;
     let selected = load_entries_batched(
         manifest,
-        &pieced_keys_from_keystore(&keystore),
+        &pieced_keys_from_keystore(keystore),
         |ids| reader.find_manifest_pieces(ids),
         Selection::Subset(
             document
@@ -226,35 +355,40 @@ pub(super) fn prepare(request: Request<'_>) -> Result<PreparedHandoff, PrepareEr
         .into_iter()
         .collect();
     let item_bytes = item_bytes(&selected.entries).map_err(|_| PrepareError::ItemBytesOverflow)?;
+    if let Some(total) = counters.bytes_total {
+        total.store(item_bytes, Ordering::Relaxed);
+    }
     let mut restore_id = [0; 16];
     getrandom::getrandom(&mut restore_id).map_err(|_| PrepareError::ScratchId)?;
-    let (destination, document_sha256) = publish(parent, name, |stage| {
-        stage.restore(ContentRequest {
-            progress,
-            restore_root: &data_dir.join("restore"),
-            restore_id,
-            entries: &selected.entries,
-            source: &reader,
-        })?;
-        for entry in &mut document.entries {
-            let to = entry.destination().ok_or(ContentError::EncodeDescriptor)?;
-            entry.digest = Some(stage.entry_digest(&entry.path, to)?);
-        }
-        let bytes = serde_json::to_vec(&document).map_err(|_| ContentError::EncodeDescriptor)?;
-        if bytes.len() > MAX_DOCUMENT_BYTES {
-            return Err(ContentError::EncodeDescriptor);
-        }
-        Ok((restore_document_sha256(&bytes), bytes))
-    })?;
-    Ok(PreparedHandoff {
-        destination,
-        document_sha256,
-        manifest_id: selection.manifest_id,
-        commit_hash: selection.commit_hash,
-        module: document.module,
-        entry_count: selected.entries.len(),
-        item_bytes,
-        signer,
-        warnings,
-    })
+    let (destination, complete) = publish_guarded(
+        parent,
+        name,
+        |stage| {
+            stage.restore(ContentRequest {
+                progress,
+                done: counters.bytes_done,
+                restore_root: &data_dir.join("restore"),
+                restore_id,
+                entries: &selected.entries,
+                source: reader,
+            })?;
+            for entry in &mut document.entries {
+                let to = entry.destination().ok_or(ContentError::EncodeDescriptor)?;
+                entry.digest = Some(stage.entry_digest(&entry.path, to)?);
+            }
+            let bytes =
+                serde_json::to_vec(&document).map_err(|_| ContentError::EncodeDescriptor)?;
+            if bytes.len() > MAX_DOCUMENT_BYTES {
+                return Err(ContentError::EncodeDescriptor);
+            }
+            let complete = VerifiedContent {
+                document_sha256: restore_document_sha256(&bytes),
+                bytes: item_bytes,
+                shape: stage.folder_shape()?,
+            };
+            Ok((complete, bytes))
+        },
+        authorize,
+    )?;
+    Ok((destination, complete, warnings))
 }

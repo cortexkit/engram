@@ -55,6 +55,7 @@ subc-client-rs = { workspace = true }
 cortexkit-claustrum-client = { workspace = true }
 cortexkit-bus-client = { workspace = true }
 cortexkit-bus-naming = { workspace = true }
+cortexkit-restore = "=0.1.17"
 async-nats = { workspace = true }
 async-trait = "0.1"
 base64 = "0.22"
@@ -77,7 +78,6 @@ cortexkit-lease = { version = "=0.1.16", features = ["test-support"] }
 
 [dev-dependencies]
 cortexkit-doctor-conformance = "=0.6.1"
-cortexkit-restore = "=0.1.0"
 engram-core = { workspace = true, features = ["client", "capture-db", "test-support"] }
 engram-store = { path = "../engram-store", features = ["test-sql-trace"] }
 engram-worker-harness = { path = "../engram-worker-harness" }
