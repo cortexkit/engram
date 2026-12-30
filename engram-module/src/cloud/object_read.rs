@@ -223,7 +223,7 @@ impl CloudTarget {
                 request = request.header("x-engram-restore-pin", hex(&pin.pin_id));
             }
             let metrics = self.object_read_metrics();
-            self.check_comparison_request()?;
+            self.check_container_work()?;
             metrics.get_attempt(caller);
             let reply = exchange(request)?;
             self.worker_tokens

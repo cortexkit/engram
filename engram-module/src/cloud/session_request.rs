@@ -12,22 +12,22 @@ impl CloudTarget {
         device_lease::status(self, account_id, session_ref)
     }
 
-    pub(crate) fn for_container_comparison(
+    pub(crate) fn for_container_work(
         mut self,
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
-        self.comparison_current = Some(std::sync::Arc::new(current));
+        self.container_work_current = Some(std::sync::Arc::new(current));
         self
     }
 
-    pub(crate) fn without_comparison_check(mut self) -> Self {
-        self.comparison_current = None;
+    pub(crate) fn without_container_work_check(mut self) -> Self {
+        self.container_work_current = None;
         self
     }
 
-    pub(super) fn check_comparison_request(&self) -> Result<(), CloudError> {
+    pub(super) fn check_container_work(&self) -> Result<(), CloudError> {
         if self
-            .comparison_current
+            .container_work_current
             .as_ref()
             .is_some_and(|current| !current())
         {
@@ -144,7 +144,7 @@ impl CloudTarget {
             None => request,
         });
         let sent = device_lease::GrantTime::now().instant;
-        self.check_comparison_request()?;
+        self.check_container_work()?;
         let reply = exchange(request)?;
         if reply.status != 200 {
             self.worker_tokens
