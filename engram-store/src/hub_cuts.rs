@@ -1667,10 +1667,14 @@ impl EngramStore {
                     let history = resolve_history(conn, HistoryScope::Live(session))?;
                     let seq: u64 = conn.query_row(&history.wal_head_sql(), params![session], |r| get_unsigned(r, 0))?;
                     hub_seq_heads.insert(cut_hex(&session), seq);
-                    if sealed_cloud::uses_index_at_seal(conn, session)? {
-                        index_cloud_reads.insert(session);
-                    } else if self.enrollment_generation.is_some() {
-                        fold_floors.insert(session, owned_fold_floor(conn, session)?);
+                    // Without a cloud backup nothing can bring back a missing
+                    // payload, so the cut has to be refused here.
+                    if self.enrollment_generation.is_some() {
+                        if sealed_cloud::uses_index_at_seal(conn, session)? {
+                            index_cloud_reads.insert(session);
+                        } else {
+                            fold_floors.insert(session, owned_fold_floor(conn, session)?);
+                        }
                     }
                 }
             }

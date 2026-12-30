@@ -328,7 +328,9 @@ fn cut_bound_source_reads_fetch_only_retained_sequences_real_worker() {
             .then_some(ProxyFault::Status(404))
     })));
     let (read, fetched) = observe_fetches(|| page(&state, A, FLOOR, MAIN.len() * SIZE));
-    assert_eq!(read.unwrap_err()["error"], "cut_range_not_local");
+    // The cut was sealed before the first fold, so only its index says which
+    // records the backup must have.
+    assert_eq!(read.unwrap_err()["error"], "unavailable");
     assert_eq!(fetched, [vec![6, 8]]);
     assert!(proxy.take_requests().iter().any(|request| {
         request.fault == Some(ProxyFault::Status(404)) && request.path.contains(&slab_id)
