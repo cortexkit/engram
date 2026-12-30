@@ -232,7 +232,25 @@ fn cloud_fixture() -> (std::path::PathBuf, crate::EngramState, [u8; 16]) {
     let (path, state) = crate::test_support::ceremony_test_state();
     state.keystore.as_ref().unwrap().enroll_for_test();
     crate::test_support::mark_cloud_enrollment(&state);
-    state.settings.test_cloud_url("http://127.0.0.1:9");
+    // Refuse the background membership check explicitly. On Windows a closed
+    // port can keep the database open through several TCP connection retries.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    state
+        .settings
+        .test_cloud_url(&format!("http://{}", listener.local_addr().unwrap()));
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut connection, _)) = listener.accept().await {
+            let mut request = [0; 4096];
+            if connection.read(&mut request).await.is_ok() {
+                let refusal =
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = connection.write_all(refusal).await;
+            }
+        }
+    });
     let account = state.enrollment().unwrap().account_id;
     {
         let mut snap = state.health_cache.write().unwrap();
@@ -303,8 +321,7 @@ async fn overview_causes_watch_ignores_cause_only_changes_then_sends_current_fac
             {"code":"not_enough_disk_space", "group":"disk"},
         ])
     );
-    drop(route);
-    std::fs::remove_dir_all(path).unwrap();
+    crate::test_support::close_watched_route(Arc::clone(&route.state), route, &path).await;
 }
 
 #[tokio::test]
@@ -334,8 +351,7 @@ async fn overview_causes_on_early_replies_only_explain_the_shown_code() {
         unreadable["result"]["causes"],
         json!([{"code":"keystore_unreadable", "group":"disk"}])
     );
-    drop(route);
-    std::fs::remove_dir_all(path).unwrap();
+    crate::test_support::close_watched_route(Arc::clone(&route.state), route, &path).await;
 }
 
 #[tokio::test]
@@ -375,6 +391,5 @@ async fn overview_causes_do_not_report_another_accounts_cached_problems() {
     let reply = route.request(OVERVIEW, FrameType::Response, 73).await;
     assert_eq!(reply["result"]["code"], "paused");
     assert!(reply["result"].get("causes").is_none());
-    drop(route);
-    std::fs::remove_dir_all(path).unwrap();
+    crate::test_support::close_watched_route(Arc::clone(&route.state), route, &path).await;
 }

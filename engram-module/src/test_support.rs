@@ -2578,6 +2578,26 @@ pub(crate) fn close_state_and_remove_dir(
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// Dropping the receiver wakes the watch, but only yielding lets it release
+/// the database on a single-threaded runtime. Windows needs that before unlink.
+pub(crate) async fn close_watched_route(
+    state: std::sync::Arc<EngramState>,
+    route: impl Sized,
+    path: &std::path::Path,
+) {
+    drop(route);
+    // The overview also starts discovery independently of its response channel.
+    state.backup_setup.stop();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while std::sync::Arc::strong_count(&state) != 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("watch did not release its state after the receiver closed");
+    close_state_and_remove_dir(state, path);
+}
+
 /// Copy fixture data into a new owner-only file rather than inheriting permissions.
 pub(crate) fn copy_private_fixture_file(source: &std::path::Path, dest: &std::path::Path) {
     let mut source = std::fs::File::open(source).unwrap();
