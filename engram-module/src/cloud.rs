@@ -1494,10 +1494,10 @@ pub enum CloudError {
     /// head at a value that is neither the commit we published nor the head
     /// we expected. Surface it loudly and never silently continue.
     Equivocation(#[allow(dead_code)] String),
-    /// A staged wire file could not be read at PUT time (deleted under
-    /// us, swept, or never written). Caller maps this to the typed
-    /// `staging_missing` route error so the operator re-runs capture.
+    /// A staged wire file could not be read, but its absence is not known.
     StagingMissing(#[allow(dead_code)] String),
+    /// An unconfirmed upload's staged wire file was not found.
+    StagingPieceMissing,
     /// The staged manifest file does not exist.
     StagingRootMissing,
     StagingRootInvalid(String),

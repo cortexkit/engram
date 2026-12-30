@@ -4,6 +4,8 @@ pub(crate) const STAGED_GENERATION_RETIRED: &str = "staged_generation_retired";
 
 pub(crate) enum UnusableStaging {
     MissingDirectory,
+    MissingJournal,
+    MissingPiece,
     LegacyJournal,
     DamagedJournal,
     MissingManifest,
@@ -16,6 +18,34 @@ pub(crate) struct StagedRetirement {
     pub(crate) reason: &'static str,
 }
 
+pub(super) fn read_unconfirmed_pieces(
+    store: &engram_store::EngramStore,
+    pub_id: [u8; 16],
+    dir: &Path,
+) -> Result<std::io::Result<()>, (String, String)> {
+    let receipts = store
+        .publication_upload_receipts(pub_id)
+        .map_err(store_error)?;
+    for batch in store
+        .publication_claim_batches(pub_id)
+        .map_err(store_error)?
+    {
+        let claims: Vec<engram_core::client_ops::PublishClaim> =
+            serde_json::from_slice(&batch.claims_json)
+                .map_err(|error| ("publication_attempt_failed".into(), error.to_string()))?;
+        for claim in claims {
+            if !receipts.contains_key(&claim.object_id) {
+                let result = std::fs::File::open(dir.join(hex16(&claim.object_id)))
+                    .and_then(|mut file| std::io::copy(&mut file, &mut std::io::sink()));
+                if let Err(error) = result {
+                    return Ok(Err(error));
+                }
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
 impl EngramState {
     pub(crate) fn recover_unusable_staging(
         &self,
@@ -26,6 +56,12 @@ impl EngramState {
         let (code, reason) = match staging {
             UnusableStaging::MissingDirectory => {
                 ("staging_missing", "The staged backup directory is missing")
+            }
+            UnusableStaging::MissingJournal => {
+                ("staging_missing", "The staged backup journal is missing")
+            }
+            UnusableStaging::MissingPiece => {
+                ("staging_missing", "A piece of the staged backup is missing")
             }
             UnusableStaging::LegacyJournal => (
                 "staging_incompatible",
@@ -62,21 +98,52 @@ impl EngramState {
         let pub_id = attempt
             .as_ref()
             .map_or(generation.pub_id, |attempt| attempt.pub_id);
-        if attempt.is_some()
+        let attempted = attempt.is_some()
             || !store
                 .publication_claim_batches(pub_id)
                 .map_err(store_error)?
-                .is_empty()
-        {
-            let ks = self
+                .is_empty();
+        let check_absence = matches!(
+            staging,
+            UnusableStaging::MissingDirectory
+                | UnusableStaging::MissingJournal
+                | UnusableStaging::MissingManifest
+                | UnusableStaging::MissingPiece
+        );
+        if attempted || check_absence {
+            let mut ks = self
                 .enrollment_checked()?
                 .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
             ensure_cloud_plane_version(&target).map_err(|failure| self.upload_failed(failure))?;
-            sync_chain_settling_with_cause(&target, &ks, kf)
-                .map_err(|failure| self.upload_failed(failure))?;
-            let observed = target
-                .read_publish_head(&ks.account_id, &ks.device_pseudonym)
-                .map_err(|error| self.upload_request_failed("cloud_head_read_failed", error))?;
+            let local = store.newest_publication_head().map_err(store_error)?;
+            let observed = match sync_chain_settling_with_cause(&target, &ks, kf) {
+                Ok(_) => {
+                    ks = self.enrollment_checked()?.ok_or((
+                        "keystore_corrupt".into(),
+                        "keystore vanished during cloud sync".into(),
+                    ))?;
+                    target
+                        .read_publish_head(&ks.account_id, &ks.device_pseudonym)
+                        .map_err(|error| {
+                            self.upload_request_failed("cloud_head_read_failed", error)
+                        })?
+                }
+                Err(failure)
+                    if !attempted
+                        && local.is_none()
+                        && super::can_publish_local_genesis(&ks)
+                        && failure.reason.0 == "cloud_sync_failed"
+                        && failure
+                            .cloud
+                            .as_deref()
+                            .is_some_and(cloud::CloudError::is_sync_account_missing) =>
+                {
+                    // This device has not created its cloud account yet, and
+                    // this backup has never asked for a place to upload.
+                    (None, None)
+                }
+                Err(failure) => return Err(self.upload_failed(failure)),
+            };
             if observed
                 == (
                     Some(generation.manifest_object_id),
@@ -85,7 +152,6 @@ impl EngramState {
             {
                 return self.adopt_landed_publication(generation, pub_id, &ks, &target, None);
             }
-            let local = store.newest_publication_head().map_err(store_error)?;
             let expected = (
                 local.as_ref().map(|head| head.object_id),
                 local.as_ref().map(|head| head.commit_hash),

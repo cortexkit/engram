@@ -534,6 +534,8 @@ pub(crate) struct EngramState {
     #[cfg(test)]
     pub(crate) verify_cloud_override: std::sync::Mutex<Option<Arc<dyn CloudObjectReader>>>,
     pub(crate) health_cache: std::sync::RwLock<HealthSnapshot>,
+    /// Waiting generations this process could not read during a scheduled upload.
+    pub(crate) unreadable_waiting_backups: std::sync::Mutex<std::collections::BTreeSet<u64>>,
     pub(crate) backup_usage_cache: crate::backup_app::UsageCache,
     pub(crate) backup_activity: crate::backup_app::progress::BackupActivity,
     pub(crate) backup_browse_cache: crate::backup_app::BrowseCache,
@@ -678,6 +680,7 @@ impl Default for EngramState {
                 CaptureFailureGateEvaluation::NotEvaluated,
             ),
             consecutive_stale_dedup_self_heals: std::sync::atomic::AtomicU32::new(0),
+            unreadable_waiting_backups: Default::default(),
             upload_outage: Default::default(),
             in_flight_ops: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_lane: Default::default(),

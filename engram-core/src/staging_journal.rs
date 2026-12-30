@@ -12,6 +12,93 @@ use crate::client_ops::{
 };
 use serde::{Deserialize, Serialize};
 
+impl Staging<'_> {
+    /// Resume: decrypt + validate the journal. A definitely missing or partial
+    /// journal (or `complete=false`) is `Incomplete`. Other filesystem errors
+    /// remain `Io` so callers can defer destructive cleanup when state is unknown.
+    pub fn resume(&self) -> Result<Journal, StageError> {
+        self.resume_with_sizes().map(|(journal, _)| journal)
+    }
+
+    /// Return the same validated journal as `resume`, with its measured sizes.
+    /// Status can report the plaintext and sealed sizes without encoding the
+    /// journal again just to measure it.
+    pub fn resume_with_sizes(&self) -> Result<(Journal, JournalSizes), StageError> {
+        self.read_committed_journal().map_err(|error| match error {
+            StageError::JournalMissing => StageError::Incomplete,
+            other => other,
+        })
+    }
+
+    /// Resume for upload, distinguishing a missing journal component from an
+    /// incomplete journal or another failure to read it.
+    pub fn resume_for_publication(&self) -> Result<Journal, StageError> {
+        self.read_committed_journal().map(|(journal, _)| journal)
+    }
+
+    fn read_committed_journal(&self) -> Result<(Journal, JournalSizes), StageError> {
+        let jf = self.dir.join("journal.bin");
+        let idf = self.dir.join("journal.id");
+        let committed = |read: std::io::Result<Vec<u8>>| {
+            read.map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    StageError::JournalMissing
+                } else {
+                    StageError::Io(error)
+                }
+            })
+        };
+        let framed = committed(read_journal_file(&jf))?;
+        let compact = framed.starts_with(b"EJ03");
+        let (object_id, wire): ([u8; 16], &[u8]) = if compact || framed.starts_with(b"EJ02") {
+            (
+                framed
+                    .get(4..20)
+                    .ok_or(StageError::Incomplete)?
+                    .try_into()
+                    .map_err(|_| StageError::Incomplete)?,
+                &framed[20..],
+            )
+        } else {
+            // Read-only compatibility with journals committed before framing.
+            (
+                committed(read_id_sidecar(&idf))?
+                    .try_into()
+                    .map_err(|_| StageError::Incomplete)?,
+                &framed,
+            )
+        };
+        let body = open(
+            self.bmk,
+            &self.ctx(object_id, ObjectType::StagingJournal),
+            wire,
+        )?;
+        let journal: Journal = if compact {
+            decode(&body)?
+        } else {
+            serde_json::from_slice(&body).map_err(|error| {
+                StageError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+            })?
+        };
+        if !journal.complete {
+            return Err(StageError::Incomplete);
+        }
+        for items in journal.entries.values() {
+            validate_page_db_closure(items).map_err(StageError::PublicationClosureUnavailable)?;
+        }
+        // A prior writer may have renamed the complete journal but failed to
+        // sync the containing directory. Sync it before accepting the journal.
+        crate::durability::directory_barrier(&self.dir)?;
+        Ok((
+            journal,
+            JournalSizes {
+                plaintext_bytes: body.len() as u64,
+                sealed_bytes: wire.len() as u64,
+            },
+        ))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Bytes<const N: usize>([u8; N]);
 

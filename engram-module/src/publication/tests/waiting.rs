@@ -430,6 +430,69 @@ fn a_backup_that_waits_for_a_week_keeps_what_it_uploaded() {
 }
 
 #[test]
+fn unreadable_pieces_keep_their_backups_without_blocking_a_good_sibling() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xd5) else { return };
+    let stage = json!({"captureOnly": true});
+    for (seq, len) in [(3, 210_000), (4, 220_000)] {
+        f.write_module(len);
+        f.run(stage.clone()).unwrap();
+        let params = f.with(json!({"generation": seq, "testStopAfterFirstUpload": true}));
+        f.state.backup_publish(&params).unwrap_err();
+        let row = f.store().generation(Some(seq)).unwrap().unwrap();
+        let attempt = f.store().publication_attempt(seq).unwrap().unwrap();
+        let piece = super::unconfirmed_piece(f.store(), row.manifest_object_id, attempt.pub_id);
+        let wire = staging_dir_of(&f.state, &row).join(hex16(&piece));
+        std::fs::rename(&wire, wire.with_extension("saved")).unwrap();
+        std::fs::create_dir(wire).unwrap();
+    }
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert!(runtime.block_on(drain_staged_backlog(Arc::clone(&f.state), f.params.clone())));
+    assert_eq!(f.ledger(), [(1, true), (2, true), (3, false), (4, false)]);
+    assert_eq!(
+        f.store()
+            .last_publish_failure()
+            .unwrap()
+            .unwrap()
+            .generation_seq,
+        4
+    );
+
+    // The source is missing now. Carry it from the sibling that actually
+    // published, not a newer waiting backup that could not read its own data.
+    std::fs::remove_dir_all(f.home.join("mod-a/tree")).unwrap();
+    f.run(stage.clone()).unwrap();
+    assert_eq!(f.module_bytes(5), Some(200_000));
+    f.state.refresh_health_cache();
+    assert_eq!(
+        f.state.health_report().2["captureBackpressureHalted"],
+        false
+    );
+    assert_eq!(
+        f.state
+            .backup_publish(&f.with(json!({"generation": 5})))
+            .unwrap()["published"],
+        true
+    );
+    assert_eq!(f.ledger(), [(1, true), (2, true), (5, true)]);
+
+    // Three unreadable rows still close the gate, so disk problems cannot
+    // cause an unbounded queue of captures.
+    for _ in 0..3 {
+        f.run(stage.clone()).unwrap();
+    }
+    for row in f.store().list_unpublished_generations().unwrap() {
+        let journal = staging_dir_of(&f.state, &row).join("journal.bin");
+        std::fs::rename(&journal, journal.with_extension("saved")).unwrap();
+        std::fs::create_dir(journal).unwrap();
+    }
+    assert!(!runtime.block_on(drain_staged_backlog(Arc::clone(&f.state), f.params.clone())));
+    assert_eq!(f.store().unpublished_count().unwrap(), 3);
+    assert_eq!(f.state.health_report().2["captureBackpressureHalted"], true);
+}
+
+#[test]
 fn a_long_offline_resume_does_not_reopen_a_pruned_reservation() {
     use std::sync::atomic::AtomicU64;
 
