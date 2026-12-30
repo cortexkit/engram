@@ -2,6 +2,36 @@ use crate::test_support::*;
 use crate::*;
 
 #[test]
+fn backup_verify_refuses_a_malformed_generation_instead_of_checking_the_latest() {
+    let _kdf_slot = kdf();
+    let (path, state, generation, _) = backup_verification_fixture();
+    for selector in [json!("1"), json!(-1), json!(1.5), json!(0), json!(u64::MAX)] {
+        let refusal = state
+            .backup_verify(&json!({"generation": selector}))
+            .expect_err("a supplied invalid generation must not select a backup");
+        assert_eq!(
+            refusal,
+            (
+                "invalid_request".into(),
+                "generation must be a positive generation number".into()
+            ),
+            "{selector}"
+        );
+    }
+    for params in [
+        json!({}),
+        json!({"generation": null}),
+        json!({"generation": generation}),
+    ] {
+        let report = state.backup_verify(&params).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["generation"], generation, "{report}");
+    }
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn scheduled_verify_cloud_read_errors_are_inconclusive_but_missing_or_corrupt_objects_fail() {
     let _kdf_slot = crate::test_support::kdf();
     let fixture = MixedGeneration::new();

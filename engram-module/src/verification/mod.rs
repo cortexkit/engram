@@ -353,7 +353,7 @@ impl EngramState {
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()).into());
         };
-        let seq = params["generation"].as_u64();
+        let seq = crate::restore_runtime::identity::generation_number(params)?;
         let sample_per_entry = match params.get("sample") {
             None | Some(serde_json::Value::Null) => None,
             Some(value) => Some(value.as_u64().ok_or((
