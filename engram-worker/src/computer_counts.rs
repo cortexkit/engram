@@ -21,14 +21,16 @@ pub(crate) struct AccountService<'a>(pub &'a Env);
 
 impl ComputerCounts for AccountService<'_> {
     async fn computer_counts(&self, token: &RestoreToken) -> Standing {
-        call(self.0, token).await.unwrap_or_else(|error| {
-            worker::console_error!("computerCounts RPC unavailable: {error}");
-            Standing::Unknown
-        })
+        match call(self.0, token).await {
+            Ok(reply) => standing(&reply),
+            Err(error) => {
+                worker::console_error!("computerCounts RPC unavailable: {error}");
+                Standing::Unknown
+            }
+        }
     }
 }
 
-#[cfg(any(test, target_arch = "wasm32"))]
 fn standing(reply: &str) -> Standing {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -45,8 +47,9 @@ fn standing(reply: &str) -> Standing {
     }
 }
 
+/// The account service's answer as JSON text.
 #[cfg(target_arch = "wasm32")]
-async fn call(env: &Env, token: &RestoreToken) -> worker::Result<Standing> {
+async fn call(env: &Env, token: &RestoreToken) -> worker::Result<String> {
     use worker::{
         js_sys::{Array, Function, Promise, Reflect, JSON},
         wasm_bindgen::{JsCast, JsValue},
@@ -73,13 +76,12 @@ async fn call(env: &Env, token: &RestoreToken) -> worker::Result<Standing> {
             ));
         }
     };
-    Ok(JSON::stringify(&reply)?
-        .as_string()
-        .map_or(Standing::Unknown, |text| standing(&text)))
+    // Without text there's nothing to read, which `standing` answers as unknown.
+    Ok(JSON::stringify(&reply)?.as_string().unwrap_or_default())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn call(_: &Env, _: &RestoreToken) -> worker::Result<Standing> {
+async fn call(_: &Env, _: &RestoreToken) -> worker::Result<String> {
     Err(worker::Error::RustError(
         "computerCounts requires the Worker runtime".into(),
     ))
