@@ -6,7 +6,7 @@ use crate::lane::DoorVerification;
 use std::{fs, path::Path, sync::Arc};
 use subc_protocol::{Frame, FrameType};
 
-async fn pin_sample(
+pub(crate) async fn pin_sample(
     state: &Arc<EngramState>,
     caller: &str,
     name: &str,

@@ -1399,6 +1399,15 @@ pub(super) fn sealed_hub_source(
             .outcome,
         engram_store::CutOutcome::Row(_)
     ));
+    record_hub_source_published(store, cut, author, receiver);
+}
+
+pub(super) fn record_hub_source_published(
+    store: &EngramStore,
+    cut: [u8; 16],
+    author: [u8; 16],
+    receiver: [u8; 16],
+) {
     for name in [HUB_STREAM_FILE, HUB_MANIFEST_FILE] {
         assert!(store.record_hub_source_object(cut, name).unwrap());
         assert!(store.record_hub_source_chunk(cut, name, 1).unwrap());

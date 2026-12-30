@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use subc_protocol::Principal;
 
 pub(crate) mod metrics;
-mod place;
+pub(crate) mod place;
 pub(crate) mod transfer_start;
 
 pub const SERVICE_ID: &str = "session-door";
@@ -365,7 +365,7 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "lease_acquiring",
         methods: &[CHECKPOINT, TRIM, DISCARD],
-        meaning: "History verification is pending; retry after the scheduler finishes.",
+        meaning: "History verification is pending; retry after the scheduler finishes. Discard also retries if it cannot check the cloud for a conversation with no local history.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
@@ -435,7 +435,7 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "unavailable",
         methods: CUT_METHODS,
-        meaning: "A dependency such as local storage, local box identity, enrollment or the cloud could not serve the call; retry when it recovers.",
+        meaning: "A dependency such as local storage, local box identity, enrollment or the cloud could not serve the call; retry when it recovers. Seal also retries while cloud-only history is imported.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
@@ -1114,6 +1114,9 @@ fn discard(
     method: &str,
 ) -> Result<Value> {
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+    if method == DISCARD {
+        place::prepare_discard(state, store, session_ref, stream)?;
+    }
     // Serialize the local decision with the final idle-release and handoff
     // checks. No cloud lease work runs on the door's reply path.
     let fence = state.session_handoff_fence_for(session_ref);
@@ -1202,11 +1205,28 @@ pub(crate) fn bind_held_lease(
     require_writable_using(state, session_ref, LeaseAccess::Bind(target), Some(lane))
 }
 
+pub(crate) fn bind_cloud_history(
+    state: &EngramState,
+    session_ref: [u8; 16],
+    target: crate::cloud::CloudTarget,
+    module: Option<&str>,
+    lane: &crate::session_runtime::lane::UploadGuard<'_>,
+) -> Result<()> {
+    writable_using(
+        state,
+        session_ref,
+        LeaseAccess::RecoverCloud(target, module),
+        Some(lane),
+    )
+    .map(drop)
+}
+
 enum LeaseAccess<'a> {
     CheckOnly,
     Acquire(Option<crate::cloud::CloudTarget>),
     /// With the module that writes, if one does.
     Admit(Option<crate::cloud::CloudTarget>, Option<&'a str>),
+    RecoverCloud(crate::cloud::CloudTarget, Option<&'a str>),
     /// See `bind_held_lease`.
     Bind(crate::cloud::CloudTarget),
 }
@@ -1282,10 +1302,12 @@ fn writable_using(
     // A participant's door call answers at once rather than retrying an
     // acquisition; the scheduler's bind has no one waiting on it.
     let retry_acquire = door_lane.is_none() || matches!(access, LeaseAccess::Bind(_));
+    let recover_cloud = matches!(access, LeaseAccess::RecoverCloud(..));
     let (supplied, from_admit, module) = match access {
         LeaseAccess::CheckOnly => return Ok(None),
         LeaseAccess::Acquire(supplied) => (supplied, false, None),
         LeaseAccess::Admit(supplied, module) => (supplied, true, module),
+        LeaseAccess::RecoverCloud(target, module) => (Some(target), true, module),
         LeaseAccess::Bind(target) => (Some(target), false, None),
     };
     if store.backup_wipe_unfinished().map_err(storage)? {
@@ -1357,7 +1379,28 @@ fn writable_using(
     // A conversation has one home. Restored data can name one that lives on
     // another computer now, and writing to it here would split it in two.
     let _approved = if place::here(store, session_ref)?.is_none() {
+        if !recover_cloud && state.session_background.cloud_history_pending(session_ref) {
+            return Err(refusal("lease_acquiring"));
+        }
         let container = place::require_free(state, &ks, store, &target, session_ref, module)?;
+        if recover_cloud {
+            let Some(found) = container
+                .as_ref()
+                .filter(|found| found.head.token_object_id.is_some())
+            else {
+                return Ok(None);
+            };
+            // A live device grant from the previous process cannot be used
+            // by this one. The bind driver's readback can classify a refusal
+            // as ambiguous without preserving why the attempt was refused.
+            if found.holder_device.0 == ks.device_pseudonym
+                && found.holder_lease_unexpired
+                && found.holder_instance_id.0 != session::device_lease::instance_id()
+            {
+                state.log_previous_lease_wait(session_ref);
+                return Err(refusal("lease_acquiring"));
+            }
+        }
         let lease = target
             .session_runtime(ks.account_id)
             .map_err(|error| storage(format!("{error:?}")))?;
@@ -1366,6 +1409,8 @@ fn writable_using(
             session_ref,
             container,
         ))
+    } else if recover_cloud {
+        return Ok(None);
     } else {
         None
     };
@@ -1427,6 +1472,18 @@ fn writable_using(
         acquired = driver.acquire(false);
     }
     if acquired.is_err() {
+        if recover_cloud {
+            match &acquired {
+                Err(session::lease_driver::DriverError::Transport(
+                    session::lease_driver::TransportError::PreviousInstance,
+                )) => {
+                    lane.set_restart_resume(true);
+                    state.log_previous_lease_wait(session_ref);
+                }
+                Err(error) => state.log_session_recovery_failure(session_ref, &error.to_string()),
+                Ok(_) => unreachable!(),
+            }
+        }
         if matches!(
             acquired,
             Err(session::lease_driver::DriverError::Transport(
@@ -1446,7 +1503,9 @@ fn writable_using(
             {
                 return Err(refusal("lease_acquiring"));
             }
-            if let Some(guard) = door_lane {
+            if recover_cloud {
+                return Err(refusal("lease_held_elsewhere"));
+            } else if let Some(guard) = door_lane {
                 guard.queue_verification(DoorVerification::ForeignHolder);
             } else {
                 state
@@ -2365,8 +2424,8 @@ pub async fn serve(
 }
 
 #[cfg(test)]
-mod tests {
-    mod discard_samples {
+pub(crate) mod tests {
+    pub(crate) mod discard_samples {
         include!("session_door/discard_samples.rs");
     }
     mod discard_waiting_tests {

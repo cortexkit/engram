@@ -36,6 +36,7 @@ pub(crate) struct SessionBackground {
     pub(crate) uploads: Arc<SessionJobs>,
     pub(crate) first_copy_room: super::container_replacement::room::FirstCopyRoom,
     worker_tokens: Mutex<Option<(String, Arc<cloud::WorkerTokenCache>)>>,
+    cloud_history: Mutex<VecDeque<CloudHistoryRequest>>,
     /// Idle conversations whose lease can only be given back after one more
     /// upload, which waits. Known here so that they aren't looked up in the
     /// cloud again and again meanwhile.
@@ -49,12 +50,36 @@ impl Default for SessionBackground {
             uploads: Arc::new(SessionJobs::new(JobKind::Upload)),
             first_copy_room: Default::default(),
             worker_tokens: Mutex::new(None),
+            cloud_history: Mutex::default(),
             release_needs_upload: Mutex::default(),
         }
     }
 }
 
 impl SessionBackground {
+    pub(crate) fn request_cloud_history(&self, request: CloudHistoryRequest) {
+        let mut pending = self.cloud_history();
+        if !self.verification.is_scheduled(request.session)
+            && !pending.iter().any(|work| work.session == request.session)
+        {
+            pending.push_back(request);
+            crate::SESSION_WRITER_WAKE.notify_one();
+        }
+    }
+
+    pub(crate) fn cloud_history_pending(&self, session: [u8; 16]) -> bool {
+        self.cloud_history()
+            .iter()
+            .any(|work| work.session == session)
+            || self.verification.is_scheduled(session)
+    }
+
+    pub(super) fn cloud_history(&self) -> std::sync::MutexGuard<'_, VecDeque<CloudHistoryRequest>> {
+        self.cloud_history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(super) fn release_needs_upload(&self) -> std::sync::MutexGuard<'_, HashSet<[u8; 16]>> {
         self.release_needs_upload
             .lock()
@@ -78,6 +103,16 @@ impl SessionBackground {
             }
         }
     }
+}
+
+/// A door found a free conversation with no history in the local store. Keep
+/// only the identity and caller; the job must check the cloud again under the
+/// session's lane before it can bind.
+pub(crate) struct CloudHistoryRequest {
+    pub(crate) session: [u8; 16],
+    pub(crate) account: [u8; 16],
+    pub(crate) device: [u8; 16],
+    pub(crate) module: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
