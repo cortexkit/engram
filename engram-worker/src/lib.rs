@@ -979,6 +979,8 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let restore_type = restore_bearer
         .as_deref()
         .is_some_and(engram_core::restore_preview::has_restore_type);
+    let restore_chain =
+        req.method() == Method::Get && matches!(segments.as_slice(), ["a", _, "chain"]);
     let restore_companion = matches!(
         route,
         EdgeRoute::GetWrapper(_)
@@ -987,10 +989,16 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 ..
             }
     );
-    if !restore_preview::enabled(&env) && (preview_path || restore_type && restore_companion) {
+    if !restore_preview::enabled(&env)
+        && (preview_path || restore_type && (restore_companion || restore_chain))
+    {
         return Response::error("not found", 404);
     }
-    if restore_type && !matches!(route, EdgeRoute::RestorePreview { .. }) && !restore_companion {
+    if restore_type
+        && !matches!(route, EdgeRoute::RestorePreview { .. })
+        && !restore_companion
+        && !restore_chain
+    {
         return typed_error(403, "restore_token_forbidden");
     }
     // Every isolate proves the shared edge/DO receipt authority before serving
@@ -1028,7 +1036,21 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
             req,
             &env,
             account_id,
-            object_id,
+            object_id.map_or(
+                restore_preview::Read::Backups,
+                restore_preview::Read::Object,
+            ),
+            restore_bearer.as_deref(),
+        )
+        .await;
+    }
+    if let (true, ["a", account_id, "chain"]) = (restore_type && restore_chain, segments.as_slice())
+    {
+        return restore_preview::preview(
+            req,
+            &env,
+            account_id,
+            restore_preview::Read::Chain,
             restore_bearer.as_deref(),
         )
         .await;

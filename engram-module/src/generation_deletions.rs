@@ -24,6 +24,10 @@ fn deleted_ranks(chain: &[ControlRecord], device: Id) -> impl Iterator<Item = (u
 pub(crate) struct ReadChain(Vec<ControlRecord>);
 
 impl ReadChain {
+    pub(crate) fn from_verified(records: Vec<ControlRecord>) -> Self {
+        Self(records)
+    }
+
     fn from_wires(ks: &Keystore, wires: &[Vec<u8>]) -> Result<Self, ReadError> {
         let chain = crate::decode_verified_chain(wires)?;
         let hashes: Vec<_> = chain.iter().map(record_hash).collect();

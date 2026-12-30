@@ -2,6 +2,7 @@
 //! wholesale: only this code can stamp the account object's restore marker.
 
 use crate::{auth, typed_error};
+use engram_core::backup_source;
 use engram_core::envelope::{parse_header, wire_cap, ObjectType};
 use engram_core::restore_preview::{RestoreToken, HEAD_HEADER, SIGNATURE_HEADER};
 use futures_util::{stream, StreamExt};
@@ -12,6 +13,7 @@ use worker::{Context, Env, Error, Headers, Method, Request, RequestInit, Respons
 pub(crate) const INTERNAL_TOKEN: &str = "x-engram-internal-restore-token";
 pub(crate) const INTERNAL_SOURCE: &str = "x-engram-internal-restore-source";
 pub(crate) const DO_BACKUPS: &str = "restore-preview/backups";
+pub(crate) const DO_CHAIN: &str = "restore-preview/chain";
 pub(crate) const DO_OBJECT_GATE: &str = "restore-preview/authorize-object";
 pub(crate) const ACCOUNT_MISMATCH: &str = "restore_account_mismatch";
 pub(crate) const INVALID_PROOF: &str = "restore_proof_invalid";
@@ -37,6 +39,11 @@ pub(crate) fn no_store_path(req: &Request) -> bool {
             (req.method(), parts.as_slice()),
             (Method::Get, ["wrapper", _]) | (Method::Post, ["a", _, "recovery"])
         )
+        || (req.method() == Method::Get
+            && matches!(parts.as_slice(), ["a", _, "chain"])
+            && auth::restore_bearer(req)
+                .as_deref()
+                .is_some_and(engram_core::restore_preview::has_restore_type))
 }
 
 pub(crate) fn no_store(response: Result<Response>) -> Result<Response> {
@@ -115,11 +122,18 @@ pub(crate) fn internal_source(req: &Request) -> Result<Option<IpAddr>> {
         .and_then(|ip| ip.parse().ok()))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Read<'a> {
+    Backups,
+    Chain,
+    Object(&'a str),
+}
+
 pub(crate) async fn preview(
     req: Request,
     env: &Env,
     account: &str,
-    object: Option<&str>,
+    read: Read<'_>,
     bearer: Option<&str>,
 ) -> Result<Response> {
     if req.headers().has(auth::ATTESTATION_HEADER)? {
@@ -133,10 +147,10 @@ pub(crate) async fn preview(
     if canonical_hex::<16>(account) != Some(token.account) {
         return typed_error(403, ACCOUNT_MISMATCH);
     }
-    let route = if object.is_some() {
-        DO_OBJECT_GATE
-    } else {
-        DO_BACKUPS
+    let route = match read {
+        Read::Backups => DO_BACKUPS,
+        Read::Chain => DO_CHAIN,
+        Read::Object(_) => DO_OBJECT_GATE,
     };
     let query = req
         .url()?
@@ -154,17 +168,19 @@ pub(crate) async fn preview(
     }
     // Let the account object count even missing/malformed proofs against the
     // signing device's budget, but forward no arbitrary inbound headers.
-    if let Some((head, signature)) = proof_headers(&req)? {
-        headers.set(HEAD_HEADER, &crate::hex(&head))?;
-        headers.set(SIGNATURE_HEADER, &crate::hex(&signature))?;
+    if !matches!(read, Read::Chain) {
+        if let Some((head, signature)) = proof_headers(&req)? {
+            headers.set(HEAD_HEADER, &crate::hex(&head))?;
+            headers.set(SIGNATURE_HEADER, &crate::hex(&signature))?;
+        }
     }
-    if object.is_none() {
+    if !matches!(read, Read::Object(_)) {
         headers.set("x-engram-edge-request", "1")?;
     }
     forward_test_clock(&req, &mut forwarded, env)?;
     let response = call_account(env, account, forwarded).await?;
-    match (object, response.status_code()) {
-        (Some(id), 204) => get_object(env, account, id).await,
+    match (read, response.status_code()) {
+        (Read::Object(id), 204) => get_object(env, account, id).await,
         _ => Ok(response),
     }
 }
@@ -258,7 +274,7 @@ async fn get_object(env: &Env, account: &str, id: &str) -> Result<Response> {
                     };
                     prefix.extend(chunk?);
                 }
-                if parse_header(&prefix).is_ok_and(|header| {
+                if let Some(header) = parse_header(&prefix).ok().filter(|header| {
                     matches!(
                         header.object_type,
                         ObjectType::Manifest | ObjectType::IndexPiece
@@ -266,6 +282,18 @@ async fn get_object(env: &Env, account: &str, id: &str) -> Result<Response> {
                 }) {
                     egress = object.size();
                     response = Response::from_stream(stream::iter([Ok(prefix)]).chain(stream))?;
+                    if header.object_type == ObjectType::Manifest {
+                        if let Some(value) = object
+                            .custom_metadata()
+                            .ok()
+                            .and_then(|mut metadata| metadata.remove(backup_source::METADATA_KEY))
+                            .filter(|value| backup_source::is_valid_transport(value))
+                        {
+                            response
+                                .headers_mut()
+                                .set(backup_source::HEADER_NAME, &value)?;
+                        }
+                    }
                 }
             }
         }

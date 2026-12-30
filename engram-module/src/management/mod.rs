@@ -245,6 +245,17 @@ pub(crate) fn local_project_request(
         && request_matches(frame, local_project_method)
 }
 
+pub(crate) fn restore_key_try_request(
+    state: &EngramState,
+    binding: &session_offsets_watch::Binding,
+    frame: &Frame,
+) -> bool {
+    use crate::restore_runtime::preview;
+    state.restore_preview.handles(preview::TRY)
+        && preview::allowed(preview::TRY, binding, frame.header.epoch)
+        && request_matches(frame, |method| method == preview::TRY)
+}
+
 pub(crate) async fn handle_control_request(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -666,6 +677,17 @@ async fn handle_management_request_with_policy(
     };
     let app = AppContext::for_request(&frame.header, Some(&request.method), binding.as_ref())
         .map(|app| app.before_operation(&request.method, request.params["dryRun"] == true));
+    if state.restore_preview.handles(&request.method) {
+        use crate::restore_runtime::preview;
+        if !binding
+            .as_ref()
+            .is_some_and(|binding| preview::allowed(&request.method, binding, epoch))
+        {
+            return refuse_restricted_caller(writer, &frame, binding.as_ref()).await;
+        }
+        let answer = preview::handle(state, &request.method, request.params).await;
+        return send_route_result(writer, ver, channel, epoch, corr, answer).await;
+    }
     if state.confirmed_restore.handles(&request.method) {
         let allowed = binding.as_ref().is_some_and(|binding| {
             binding.epoch == epoch

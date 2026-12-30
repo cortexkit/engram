@@ -1,0 +1,486 @@
+[
+  {
+    "op": "engram.restore_key_try",
+    "params": {
+      "try": "00000000000000000000000000000009"
+    },
+    "reply": {
+      "result": {
+        "state": "opens"
+      }
+    }
+  },
+  {
+    "op": "engram.restore_sources",
+    "params": {},
+    "reply": {
+      "result": {
+        "can_recover": true,
+        "computers": [
+          {
+            "device": "fef6dfa48b073924c436539010d7812f",
+            "more_backups": true,
+            "name": "Study",
+            "newest": {
+              "account_id": "01JTESTACCT00000000000000Q",
+              "commit_hash": "2655a5f05d0995c12efd390865ccd0a397d1f8773ca28bf9df2f9cf5583cf620",
+              "download_bytes": 4096,
+              "made_at_ms": 1798286400050,
+              "manifest_id": "02020202020202020202020202020202"
+            }
+          }
+        ],
+        "more": false
+      }
+    }
+  },
+  {
+    "op": "engram.restore_sources",
+    "params": {
+      "device": "fef6dfa48b073924c436539010d7812f"
+    },
+    "reply": {
+      "result": {
+        "backups": [
+          {
+            "account_id": "01JTESTACCT00000000000000Q",
+            "commit_hash": "2655a5f05d0995c12efd390865ccd0a397d1f8773ca28bf9df2f9cf5583cf620",
+            "device": "fef6dfa48b073924c436539010d7812f",
+            "download_bytes": 4096,
+            "made_at_ms": 1798286400050,
+            "manifest_id": "02020202020202020202020202020202"
+          },
+          {
+            "account_id": "01JTESTACCT00000000000000Q",
+            "commit_hash": "0fb07f723956843d6945ef02f254f2ff6a8fde3764d44ba91418d40a884b8ac7",
+            "device": "fef6dfa48b073924c436539010d7812f",
+            "download_bytes": 4096,
+            "made_at_ms": 1798286400000,
+            "manifest_id": "01010101010101010101010101010101"
+          }
+        ],
+        "can_recover": true,
+        "more": false
+      }
+    }
+  },
+  {
+    "op": "engram.restore_inventory",
+    "params": {
+      "commit_hash": "2655a5f05d0995c12efd390865ccd0a397d1f8773ca28bf9df2f9cf5583cf620",
+      "device": "fef6dfa48b073924c436539010d7812f",
+      "manifest_id": "02020202020202020202020202020202"
+    },
+    "reply": {
+      "result": {
+        "backup": {
+          "account_id": "01JTESTACCT00000000000000Q",
+          "commit_hash": "2655a5f05d0995c12efd390865ccd0a397d1f8773ca28bf9df2f9cf5583cf620",
+          "device": "fef6dfa48b073924c436539010d7812f",
+          "made_at_ms": 1798286400050,
+          "manifest_id": "02020202020202020202020202020202"
+        },
+        "disk_bytes": 0,
+        "download_bytes": 8278,
+        "entries": [
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-00",
+            "module": "example",
+            "read_at_ms": 1798286400000
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-01",
+            "module": "example",
+            "read_at_ms": 1798286400001
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-02",
+            "module": "example",
+            "read_at_ms": 1798286400002
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-03",
+            "module": "example",
+            "read_at_ms": 1798286400003
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-04",
+            "module": "example",
+            "read_at_ms": 1798286400004
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-05",
+            "module": "example",
+            "read_at_ms": 1798286400005
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-06",
+            "module": "example",
+            "read_at_ms": 1798286400006
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-07",
+            "module": "example",
+            "read_at_ms": 1798286400007
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-08",
+            "module": "example",
+            "read_at_ms": 1798286400008
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-09",
+            "module": "example",
+            "read_at_ms": 1798286400009
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-10",
+            "module": "example",
+            "read_at_ms": 1798286400010
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-11",
+            "module": "example",
+            "read_at_ms": 1798286400011
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-12",
+            "module": "example",
+            "read_at_ms": 1798286400012
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-13",
+            "module": "example",
+            "read_at_ms": 1798286400013
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-14",
+            "module": "example",
+            "read_at_ms": 1798286400014
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-15",
+            "module": "example",
+            "read_at_ms": 1798286400015
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-16",
+            "module": "example",
+            "read_at_ms": 1798286400016
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-17",
+            "module": "example",
+            "read_at_ms": 1798286400017
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-18",
+            "module": "example",
+            "read_at_ms": 1798286400018
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-19",
+            "module": "example",
+            "read_at_ms": 1798286400019
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-20",
+            "module": "example",
+            "read_at_ms": 1798286400020
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-21",
+            "module": "example",
+            "read_at_ms": 1798286400021
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-22",
+            "module": "example",
+            "read_at_ms": 1798286400022
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-23",
+            "module": "example",
+            "read_at_ms": 1798286400023
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-24",
+            "module": "example",
+            "read_at_ms": 1798286400024
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-25",
+            "module": "example",
+            "read_at_ms": 1798286400025
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-26",
+            "module": "example",
+            "read_at_ms": 1798286400026
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-27",
+            "module": "example",
+            "read_at_ms": 1798286400027
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-28",
+            "module": "example",
+            "read_at_ms": 1798286400028
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-29",
+            "module": "example",
+            "read_at_ms": 1798286400029
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-30",
+            "module": "example",
+            "read_at_ms": 1798286400030
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-31",
+            "module": "example",
+            "read_at_ms": 1798286400031
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-32",
+            "module": "example",
+            "read_at_ms": 1798286400032
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-33",
+            "module": "example",
+            "read_at_ms": 1798286400033
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-34",
+            "module": "example",
+            "read_at_ms": 1798286400034
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-35",
+            "module": "example",
+            "read_at_ms": 1798286400035
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-36",
+            "module": "example",
+            "read_at_ms": 1798286400036
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-37",
+            "module": "example",
+            "read_at_ms": 1798286400037
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-38",
+            "module": "example",
+            "read_at_ms": 1798286400038
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-39",
+            "module": "example",
+            "read_at_ms": 1798286400039
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-40",
+            "module": "example",
+            "read_at_ms": 1798286400040
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-41",
+            "module": "example",
+            "read_at_ms": 1798286400041
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-42",
+            "module": "example",
+            "read_at_ms": 1798286400042
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-43",
+            "module": "example",
+            "read_at_ms": 1798286400043
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-44",
+            "module": "example",
+            "read_at_ms": 1798286400044
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-45",
+            "module": "example",
+            "read_at_ms": 1798286400045
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-46",
+            "module": "example",
+            "read_at_ms": 1798286400046
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-47",
+            "module": "example",
+            "read_at_ms": 1798286400047
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-48",
+            "module": "example",
+            "read_at_ms": 1798286400048
+          },
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-49",
+            "module": "example",
+            "read_at_ms": 1798286400049
+          }
+        ],
+        "more": true,
+        "next_cursor": "9cca0bf018d5481b6e2960d348e1bcd7cf08cf5c5f50e7e5c63c9ab8b2b196ab:50"
+      }
+    }
+  },
+  {
+    "op": "engram.restore_inventory",
+    "params": {
+      "commit_hash": "2655a5f05d0995c12efd390865ccd0a397d1f8773ca28bf9df2f9cf5583cf620",
+      "cursor": "9cca0bf018d5481b6e2960d348e1bcd7cf08cf5c5f50e7e5c63c9ab8b2b196ab:50",
+      "device": "fef6dfa48b073924c436539010d7812f",
+      "manifest_id": "02020202020202020202020202020202"
+    },
+    "reply": {
+      "result": {
+        "backup": {
+          "account_id": "01JTESTACCT00000000000000Q",
+          "commit_hash": "2655a5f05d0995c12efd390865ccd0a397d1f8773ca28bf9df2f9cf5583cf620",
+          "device": "fef6dfa48b073924c436539010d7812f",
+          "made_at_ms": 1798286400050,
+          "manifest_id": "02020202020202020202020202020202"
+        },
+        "disk_bytes": 0,
+        "download_bytes": 8278,
+        "entries": [
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-50",
+            "module": "example",
+            "read_at_ms": 1798286400050
+          }
+        ],
+        "more": false
+      }
+    }
+  },
+  {
+    "op": "engram.restore_inventory",
+    "params": {
+      "commit_hash": "2655a5f05d0995c12efd390865ccd0a397d1f8773ca28bf9df2f9cf5583cf620",
+      "device": "fef6dfa48b073924c436539010d7812f",
+      "manifest_id": "11111111111111111111111111111111"
+    },
+    "reply": {
+      "code": "backup_unavailable",
+      "message": "That backup is no longer available."
+    }
+  }
+]

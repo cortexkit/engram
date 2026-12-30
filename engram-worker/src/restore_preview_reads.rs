@@ -1,9 +1,11 @@
 //! Account-local proof admission and restore-preview listing.
 
-use super::{rows_sql, verified_fold, EngramAccountDo};
-use crate::restore_preview::{self, DO_BACKUPS, DO_OBJECT_GATE, INVALID_PROOF, UNAVAILABLE};
+use super::{read_routes, rows_sql, verified_fold, EngramAccountDo};
+use crate::restore_preview::{
+    self, DO_BACKUPS, DO_CHAIN, DO_OBJECT_GATE, INVALID_PROOF, UNAVAILABLE,
+};
 use crate::{hex, typed_error};
-use engram_core::cloud::v3::decide::{quarantine_deadline, QUARANTINE_GRACE_MS};
+use engram_core::cloud::v3::decide::quarantine_deadline;
 use rows_sql::{AccountRows, RowsError, SqlBackend, SqlParam, SqlRows, R};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -11,7 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use worker::{Method, Request, Response, Result};
 
-const PAGE: usize = 100;
+const DEVICE_PAGE: usize = 12;
+const RANK_PAGE: usize = 100;
+const NEWEST_RANK_PAGE: usize = 8;
 const WINDOW_MS: u64 = 60_000;
 const ACCOUNT_PER_MINUTE: u16 = 1200;
 const DEVICE_PER_MINUTE: u16 = 300;
@@ -72,10 +76,14 @@ pub(in crate::account_do) fn is_preview(req: &Request) -> bool {
             .path()
             .splitn(4, '/')
             .nth(3)
-            .is_some_and(|path| matches!(path, DO_BACKUPS | DO_OBJECT_GATE))
+            .is_some_and(|path| matches!(path, DO_BACKUPS | DO_CHAIN | DO_OBJECT_GATE))
 }
 
-pub(super) fn dispatch<B: SqlBackend>(
+pub(in crate::account_do) fn is_chain(req: &Request) -> bool {
+    req.method() == Method::Get && req.path().splitn(4, '/').nth(3) == Some(DO_CHAIN)
+}
+
+pub(super) fn dispatch<B: SqlBackend + 'static>(
     req: &Request,
     rows: &SqlRows<B>,
     account_do: &EngramAccountDo,
@@ -99,6 +107,12 @@ pub(super) fn dispatch<B: SqlBackend>(
     }
     if restore_unavailable(rows).map_err(row_error)? {
         return typed_error(403, UNAVAILABLE);
+    }
+    if is_chain(req) {
+        if let Err(ms) = limits.admitted(now, restore_preview::internal_source(req)?) {
+            return restore_preview::retry_after(ms);
+        }
+        return read_routes::serve(req, rows);
     }
     let Some((head, signature)) = restore_preview::proof_headers(req)? else {
         return typed_error(403, INVALID_PROOF);
@@ -126,16 +140,14 @@ pub(super) fn dispatch<B: SqlBackend>(
     if req.path().ends_with(DO_OBJECT_GATE) {
         return Ok(Response::empty()?.with_status(204));
     }
-    let mut cursor = None;
-    for (name, value) in req.url()?.query_pairs() {
-        let Some(decoded) = Cursor::decode(&value).filter(|_| name == "cursor" && cursor.is_none())
-        else {
-            return typed_error(400, "invalid_cursor");
-        };
-        cursor = Some(decoded);
-    }
+    let url = req.url()?;
+    let Some((selection, cursor)) = Selection::parse(url.query_pairs()) else {
+        return typed_error(400, "invalid_cursor");
+    };
     let has_two_control_slots = roster.head_seq < rows_sql::CONTROL_CHAIN_CAPACITY as u64 - 2;
-    Response::from_json(&backups(rows, cursor, now, has_two_control_slots).map_err(row_error)?)
+    Response::from_json(
+        &backups(rows, selection, cursor, now, has_two_control_slots).map_err(row_error)?,
+    )
 }
 
 pub(super) fn restore_unavailable<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
@@ -146,36 +158,88 @@ fn row_error(error: RowsError) -> worker::Error {
     worker::Error::RustError(error.to_string())
 }
 
+#[derive(Clone, Copy)]
+enum Selection {
+    Computers,
+    Device([u8; 16]),
+    Exact([u8; 16], [u8; 16], [u8; 32]),
+}
+
+impl Selection {
+    fn parse<'a>(
+        pairs: impl Iterator<Item = (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>,
+    ) -> Option<(Self, Option<Cursor>)> {
+        let (mut device, mut manifest, mut hash, mut cursor) = (None, None, None, None);
+        for (name, value) in pairs {
+            match name.as_ref() {
+                "device" if device.is_none() => {
+                    device = Some(restore_preview::canonical_hex(&value)?)
+                }
+                "manifest_id" if manifest.is_none() => {
+                    manifest = Some(restore_preview::canonical_hex(&value)?)
+                }
+                "commit_hash" if hash.is_none() => {
+                    hash = Some(restore_preview::canonical_hex(&value)?)
+                }
+                "cursor" if cursor.is_none() => cursor = Some(value),
+                _ => return None,
+            }
+        }
+        let selection = match (device, manifest, hash) {
+            (None, None, None) => Self::Computers,
+            (Some(device), None, None) => Self::Device(device),
+            (Some(device), Some(manifest), Some(hash)) => Self::Exact(device, manifest, hash),
+            _ => return None,
+        };
+        let cursor = match cursor {
+            Some(cursor) => Some(Cursor::decode(selection, &cursor)?),
+            None => None,
+        };
+        Some((selection, cursor))
+    }
+
+    fn tag(self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new_derive_key("engram/restore-preview-cursor/v1");
+        match self {
+            Self::Computers => h.update(&[0]),
+            Self::Device(device) => h.update(&[1]).update(&device),
+            Self::Exact(device, id, hash) => {
+                h.update(&[2]).update(&device).update(&id).update(&hash)
+            }
+        };
+        *h.finalize().as_bytes()
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Cursor {
-    captured_at: u64,
     device: [u8; 16],
+    // Zero advances to the next device; otherwise resume below this rank.
     rank: u64,
 }
 
 impl Cursor {
-    fn decode(value: &str) -> Option<Self> {
-        let bytes = restore_preview::canonical_hex::<32>(value)?;
-        Self::new(
-            u64::from_be_bytes(bytes[..8].try_into().ok()?),
-            bytes[8..24].try_into().ok()?,
-            u64::from_be_bytes(bytes[24..].try_into().ok()?),
-        )
-    }
-
-    fn new(captured_at: u64, device: [u8; 16], rank: u64) -> Option<Self> {
-        crate::bounded_sql_integer(captured_at).ok()?;
+    fn decode(selection: Selection, value: &str) -> Option<Self> {
+        let bytes = restore_preview::canonical_hex::<56>(value)?;
+        if bytes[..32] != selection.tag() {
+            return None;
+        }
+        let device = bytes[32..48].try_into().ok()?;
+        let rank = u64::from_be_bytes(bytes[48..].try_into().ok()?);
         crate::bounded_sql_integer(rank).ok()?;
-        Some(Self {
-            captured_at,
-            device,
-            rank,
-        })
+        match selection {
+            Selection::Computers => (),
+            Selection::Device(wanted) | Selection::Exact(wanted, ..)
+                if device == wanted && rank > 0 => {}
+            _ => return None,
+        }
+        Some(Self { device, rank })
     }
 
-    fn encode(&self) -> String {
+    fn encode(self, selection: Selection) -> String {
         format!(
-            "{:016x}{}{:016x}",
-            self.captured_at,
+            "{}{}{:016x}",
+            hex(&selection.tag()),
             hex(&self.device),
             self.rank
         )
@@ -187,7 +251,7 @@ struct BackupRow {
     device: serde_bytes::ByteBuf,
     rank: u64,
     manifest_id: serde_bytes::ByteBuf,
-    head_hash: serde_bytes::ByteBuf,
+    head_hash: Option<serde_bytes::ByteBuf>,
     published_at: u64,
     state: u8,
     quarantined_at: Option<u64>,
@@ -196,65 +260,171 @@ struct BackupRow {
     size_bytes: Option<u64>,
 }
 
+impl BackupRow {
+    fn restorable(&self, now: u64) -> bool {
+        self.published_at != 0
+            && self.head_hash.is_some()
+            && (self.state == 0
+                || (self.state == 1
+                    && self
+                        .quarantined_at
+                        .is_some_and(|at| quarantine_deadline(at) > now)))
+    }
+
+    fn device(&self) -> R<[u8; 16]> {
+        self.device.as_ref().try_into().map_err(|_| corrupt())
+    }
+
+    fn into_json(self) -> R<([u8; 16], Value)> {
+        let device = self.device()?;
+        let mut value = json!({
+            "device": hex(&device), "rank": self.rank, "captured_at": self.published_at,
+            "manifest_id": hex(&self.manifest_id), "commit_hash": hex(&self.head_hash.ok_or_else(corrupt)?),
+            "state": if self.state == 0 { "retained" } else { "quarantined" },
+        });
+        if self.state == 1 {
+            value["restorable_until"] =
+                quarantine_deadline(self.quarantined_at.ok_or_else(corrupt)?).into();
+        }
+        if let Some(new_bytes) = self.new_bytes {
+            value["object_count"] = self.object_count.into();
+            value["new_bytes"] = new_bytes.into();
+        }
+        if let Some(size_bytes) = self.size_bytes {
+            value["size_bytes"] = size_bytes.into();
+        }
+        Ok((device, value))
+    }
+}
+
+fn ranks<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    device: [u8; 16],
+    below: u64,
+    limit: usize,
+) -> R<(Vec<BackupRow>, Option<Cursor>)> {
+    let mut args = vec![SqlParam::Blob(device.to_vec())];
+    let bound = if below > 0 {
+        crate::bounded_sql_integer(below).map_err(|_| corrupt())?;
+        args.push(SqlParam::Integer(below as i64));
+        "AND rank<?"
+    } else {
+        ""
+    };
+    // Apply the bound to raw primary-key rows, including expired and
+    // unpublished ones; filtering in SQL before LIMIT can scan all ranks.
+    let result = rows.counting().query_typed::<BackupRow>(&format!(
+        "SELECT device,rank,manifest_id,head_hash,published_at,state,quarantined_at,object_count,new_bytes,size_bytes
+         FROM v3_generations WHERE device=? {bound} ORDER BY rank DESC LIMIT {}", limit + 1), &args).map_err(RowsError::Storage)?;
+    let more = result.len() > limit;
+    let result: Vec<_> = result
+        .into_iter()
+        .take(limit)
+        .map(|row| row.into_inner())
+        .collect();
+    let next = result.last().filter(|_| more).map(|row| Cursor {
+        device,
+        rank: row.rank,
+    });
+    Ok((result, next))
+}
+
+#[derive(Deserialize)]
+struct BackupDevice {
+    device: serde_bytes::ByteBuf,
+}
+
+fn computers<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    cursor: Option<Cursor>,
+    now: u64,
+) -> R<(Vec<BackupRow>, Option<Cursor>)> {
+    let mut args = Vec::new();
+    let bound = if let Some(cursor) = cursor {
+        args.push(SqlParam::Blob(cursor.device.to_vec()));
+        if cursor.rank > 0 {
+            "WHERE device>=?"
+        } else {
+            "WHERE device>?"
+        }
+    } else {
+        ""
+    };
+    // Publishing creates the per-device floor row. The key survives roster
+    // removal, so this walk includes restorable copies of removed computers.
+    let devices = rows
+        .counting()
+        .query_typed::<BackupDevice>(
+            &format!(
+                "SELECT device FROM v3_floors {bound} ORDER BY device LIMIT {}",
+                DEVICE_PAGE + 1
+            ),
+            &args,
+        )
+        .map_err(RowsError::Storage)?;
+    let has_more = devices.len() > DEVICE_PAGE;
+    let mut page = Vec::new();
+    let mut next = None;
+    for row in devices.into_iter().take(DEVICE_PAGE) {
+        let device = row
+            .into_inner()
+            .device
+            .as_ref()
+            .try_into()
+            .map_err(|_| corrupt())?;
+        let below = cursor.filter(|c| c.device == device).map_or(0, |c| c.rank);
+        let (ranks, unfinished) = ranks(rows, device, below, NEWEST_RANK_PAGE)?;
+        if let Some(found) = ranks.into_iter().find(|row| row.restorable(now)) {
+            page.push(found);
+        } else if unfinished.is_some() {
+            return Ok((page, unfinished));
+        }
+        next = has_more.then_some(Cursor { device, rank: 0 });
+    }
+    Ok((page, next))
+}
+
 fn backups<B: SqlBackend>(
     rows: &SqlRows<B>,
+    selection: Selection,
     cursor: Option<Cursor>,
     now: u64,
     has_two_control_slots: bool,
 ) -> R<Value> {
-    let mut page = Vec::new();
-    let mut next_cursor = None;
     // Accounts that predate v3 have no restorable v3 backups.
-    if crate::v3::retention::ready(rows)? {
-        let now_param = SqlParam::Integer(now.min(crate::MAX_SQL_INTEGER) as i64);
-        let mut args = vec![SqlParam::Integer(QUARANTINE_GRACE_MS as i64), now_param];
-        let next_page = if let Some(cursor) = cursor {
-            args.extend([
-                SqlParam::Integer(cursor.captured_at as i64),
-                SqlParam::Blob(cursor.device.to_vec()),
-                SqlParam::Integer(cursor.rank as i64),
-            ]);
-            "AND (published_at,device,rank)<(?,?,?)"
-        } else {
-            ""
-        };
-        // head_hash authenticates the signed root. commit_hash is the replay
-        // identity of the publish request, not the root's hash.
-        let rows = rows.counting().query_typed::<BackupRow>(&format!(
-            "SELECT device,rank,manifest_id,head_hash,published_at,state,quarantined_at,object_count,new_bytes,size_bytes
-             FROM v3_generations WHERE published_at>0 AND head_hash IS NOT NULL
-             AND (state=0 OR (state=1 AND quarantined_at+?>?)) {next_page}
-             ORDER BY published_at DESC,device DESC,rank DESC LIMIT {}", PAGE + 1), &args).map_err(RowsError::Storage)?;
-        let has_next = rows.len() > PAGE;
-        for row in rows.into_iter().take(PAGE) {
-            let row = row.into_inner();
-            let device: [u8; 16] = row.device.as_ref().try_into().map_err(|_| corrupt())?;
-            let mut value = json!({
-                "device": hex(&device), "rank": row.rank, "captured_at": row.published_at,
-                "manifest_id": hex(&row.manifest_id), "commit_hash": hex(&row.head_hash),
-                "state": if row.state == 0 { "retained" } else { "quarantined" },
-            });
-            if row.state == 1 {
-                value["restorable_until"] =
-                    quarantine_deadline(row.quarantined_at.ok_or_else(corrupt)?).into();
-            }
-            if let Some(new_bytes) = row.new_bytes {
-                value["object_count"] = row.object_count.into();
-                value["new_bytes"] = new_bytes.into();
-            }
-            if let Some(size_bytes) = row.size_bytes {
-                value["size_bytes"] = size_bytes.into();
-            }
-            page.push((device, value));
-            if has_next && page.len() == PAGE {
-                next_cursor = Some(
-                    Cursor::new(row.published_at, device, row.rank)
-                        .ok_or_else(corrupt)?
-                        .encode(),
-                );
+    let (page, next) = if crate::v3::retention::ready(rows)? {
+        match selection {
+            Selection::Computers => computers(rows, cursor, now)?,
+            Selection::Device(device) | Selection::Exact(device, ..) => {
+                let (ranks, next) = ranks(rows, device, cursor.map_or(0, |c| c.rank), RANK_PAGE)?;
+                let live = ranks.into_iter().filter(|row| row.restorable(now));
+                if let Selection::Exact(_, id, hash) = selection {
+                    // The stored head hash authenticates the root; the publish
+                    // request's own commit hash is a different field.
+                    let found = live
+                        .filter(|row| {
+                            row.manifest_id.as_ref() == id
+                                && row
+                                    .head_hash
+                                    .as_ref()
+                                    .is_some_and(|stored| stored.as_ref() == hash.as_slice())
+                        })
+                        .take(1)
+                        .collect::<Vec<_>>();
+                    let next = next.filter(|_| found.is_empty());
+                    (found, next)
+                } else {
+                    (live.collect(), next)
+                }
             }
         }
-    }
+    } else {
+        (Vec::new(), None)
+    };
+    let page = page
+        .into_iter()
+        .map(BackupRow::into_json)
+        .collect::<R<Vec<_>>>()?;
     let devices = page
         .iter()
         .map(|(device, _)| *device)
@@ -281,7 +451,7 @@ fn backups<B: SqlBackend>(
     };
     Ok(json!({
         "backups": page.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
-        "device_names": device_names, "next_cursor": next_cursor,
+        "device_names": device_names, "next_cursor": next.map(|cursor| cursor.encode(selection)),
         "has_two_control_slots": has_two_control_slots,
     }))
 }
