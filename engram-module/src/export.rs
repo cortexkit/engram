@@ -799,6 +799,24 @@ impl<T: CloudObjectReader> ExportSource<'_, T> {
 }
 
 impl<T: CloudObjectReader> engram_core::restore::ChunkSource for ExportSource<'_, T> {
+    fn read_ahead_width(&self) -> usize {
+        crate::restore_runtime::source::CLOUD_OBJECT_READS
+    }
+
+    fn fetch_batch(
+        &self,
+        objects: &[(ObjRef, ObjectType)],
+    ) -> Vec<Result<Vec<u8>, engram_core::restore::RestoreError>> {
+        use crate::restore_runtime::source::{ordered_cloud_reads, ObjectRead};
+
+        // A map read also flushes the verified wire. Join the whole batch
+        // before the resolver proceeds or export removes the partial output.
+        ordered_cloud_reads(
+            objects.iter().map(ObjectRead::Cloud).collect(),
+            |(object, kind)| self.fetch(object, *kind),
+        )
+    }
+
     fn fetch(
         &self,
         object: &engram_core::commit::ObjRef,
@@ -1902,7 +1920,7 @@ mod transport_tests {
     }
 
     #[test]
-    fn export_pagedb_patch_on_split_base_restores_from_export_alone() {
+    fn export_pagedb_patch_overlaps_split_map_reads_and_restores_from_export_alone() {
         use engram_core::capture_db::PageMap;
         use engram_core::envelope::{Encoding, ObjectType};
         use engram_core::restore::ChunkSource;
@@ -1954,6 +1972,10 @@ mod transport_tests {
             ));
         }
         assert_eq!(base.header.chunks.len(), 2);
+        let leaves = [
+            base.header.chunks[0].object_id,
+            base.header.chunks[1].object_id,
+        ];
         let base_tip = seal_fixture_object(
             &ks,
             &staging,
@@ -2044,15 +2066,37 @@ mod transport_tests {
         struct CloudObjects {
             objects: std::collections::BTreeMap<String, Vec<u8>>,
             reads: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
+            leaves: [[u8; 16]; 2],
+            leaf_reads: std::sync::Mutex<(usize, usize, usize)>,
+            second_leaf: std::sync::Condvar,
         }
         impl CloudObjectReader for CloudObjects {
             fn get_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
                 let name = hex16(id);
                 *self.reads.lock().unwrap().entry(name.clone()).or_default() += 1;
+                if self.leaves.contains(id) {
+                    // Hold the first request open until its sibling starts. The
+                    // timeout lets a serial reader finish and fail the concurrency check.
+                    let mut reads = self.leaf_reads.lock().unwrap();
+                    reads.0 += 1;
+                    reads.1 += 1;
+                    reads.2 = reads.2.max(reads.1);
+                    if reads.0 == 1 {
+                        (reads, _) = self
+                            .second_leaf
+                            .wait_timeout_while(reads, std::time::Duration::from_secs(2), |reads| {
+                                reads.0 == 1
+                            })
+                            .unwrap();
+                    } else {
+                        self.second_leaf.notify_one();
+                    }
+                    reads.1 -= 1;
+                }
                 Ok(self.objects.get(&name).cloned())
             }
         }
-        let cloud = CloudObjects {
+        let mut cloud = CloudObjects {
             objects: exported_objects(&staging)
                 .into_keys()
                 .map(|name| {
@@ -2061,6 +2105,9 @@ mod transport_tests {
                 })
                 .collect(),
             reads: Default::default(),
+            leaves,
+            leaf_reads: Default::default(),
+            second_leaf: Default::default(),
         };
         drop(db);
         fs::remove_dir_all(path.join("staging")).unwrap();
@@ -2076,6 +2123,7 @@ mod transport_tests {
         )
         .unwrap();
         assert!(result.missing.is_empty(), "{result:?}");
+        assert_eq!(*cloud.leaf_reads.lock().unwrap(), (2, 0, 2));
         let exported = exported_objects(&output);
         assert_eq!(result.objects, exported.len() as u64);
         assert_eq!(result.bytes, exported.values().sum::<u64>());
@@ -2088,6 +2136,18 @@ mod transport_tests {
                 .map(|name| (name.clone(), 1))
                 .collect::<std::collections::BTreeMap<_, usize>>()
         );
+        cloud.objects.get_mut(&hex16(&leaves[0])).unwrap()[0] ^= 1;
+        let stopped = path.join("stopped-export");
+        let failed = export_generation(
+            store,
+            state.keystore.as_ref().unwrap(),
+            &ks,
+            &cloud,
+            seq,
+            &stopped,
+        );
+        assert!(matches!(failed, Err(ExportError::ManifestInvalid { .. })));
+        assert!(!stopped.exists());
         drop(cloud);
 
         // The export directory and the recovery code are all restore reads.
