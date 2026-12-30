@@ -412,6 +412,7 @@ def release_manifest(directory, targets, revision, floor):
     """What CortexKit's installer reads before it installs this release."""
     manifest: dict[str, object] = {
         "binaries": {BINARY: {"reports": reported_commit(revision)}},
+        "restore": {"how": "nothing"},
         "stores": {STORE: store_format(directory, targets)},
     }
     if floor is not None:
