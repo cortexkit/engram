@@ -2123,7 +2123,7 @@ impl RestoreRun<'_> {
                     .and_then(|()| journal.record(entry_id, RestoreState::RolledBack));
                 match put_back {
                     Ok(()) => self.discard_rolled_back_temp(entry_id),
-                    // Somebody has already changed the new tree, for example.
+                    // Retry a rollback that may already have moved live to temp.
                     Err(_) => self.rollback_entry_against_plan(
                         entry_id,
                         Some(consented_plan),
@@ -2344,18 +2344,14 @@ impl RestoreRun<'_> {
         }
 
         // The marker or a plan-bound parked tree proves which pre-swap state to
-        // restore. Only after that proof may rollback remove installed content.
+        // restore. Before removing installed content, also prove what is live.
         if installed_state_recorded {
-            match fs::metadata(live) {
-                Ok(_) => remove_entry_path(live)?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(source) => {
-                    return Err(RestoreError::TargetRead {
-                        path: live.clone(),
-                        source,
-                    });
-                }
-            }
+            rollback::remove_verified_replacement(
+                entry_id,
+                live,
+                &undo,
+                journal.preparation(entry_id).as_ref(),
+            )?;
         }
         if original_was_recorded_absent {
             fs::remove_dir_all(&undo)?;

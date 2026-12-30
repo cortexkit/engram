@@ -3,6 +3,56 @@ use crate::test_support::*;
 use crate::*;
 
 #[test]
+fn late_log_rollback_preserves_database_writes_and_parked_original() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("checkout");
+    repos::tests::init_repo(&root, "data.db\n");
+    let live = root.join("data.db");
+    let log = root.join("data.db-wal");
+    std::fs::write(&live, b"backup").unwrap();
+    register_test_roots(&state, vec![root.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    std::fs::write(&live, b"original").unwrap();
+    let entry = repos::file_entry_id(&root, "data.db");
+    let (database, late_log) = (live.clone(), log.clone());
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_, _| {
+            assert_eq!(std::fs::read(&database).unwrap(), b"backup");
+            std::fs::write(&database, b"new database writes").unwrap();
+            std::fs::write(&late_log, b"new log").unwrap();
+            Ok(())
+        }));
+    });
+    let request =
+        json!({"generation": captured["generation"], "paths": [entry], "overwrite": true});
+    let result = state.restore_run(&request);
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+
+    assert_eq!(std::fs::read(&live).unwrap(), b"new database writes");
+    assert_eq!(std::fs::read(&log).unwrap(), b"new log");
+    let (code, detail) = result.unwrap_err();
+    assert_eq!(code, "restore_failed", "{detail}");
+    assert!(detail.contains("AmbiguousRollback"), "{detail}");
+    let scratch = journal_failure_scratch(&root);
+    let key = engram_core::restore::restore_entry_key(&entry).unwrap();
+    let parked = scratch.join("undo").join(key);
+    assert_eq!(std::fs::read(&parked).unwrap(), b"original");
+
+    drop(state);
+    let (_, state) = ceremony_test_state_at(home.join("engram"));
+    boot_recovery(&state).unwrap();
+    let refusal = state.check_restore_recovery_paths([&live]).unwrap_err();
+    assert_eq!(refusal.0, "restore_recovery_pending", "{refusal:?}");
+    assert_eq!(std::fs::read(&live).unwrap(), b"new database writes");
+    assert_eq!(std::fs::read(&parked).unwrap(), b"original");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn live_entry_id_shapes_complete_an_ordinary_multi_entry_restore() {
     let _kdf_slot = crate::test_support::kdf();
     let (data_home, state) = fleet_backup_test_fixture();

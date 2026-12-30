@@ -228,9 +228,9 @@ fn failed_initial_rename_rolls_back_only_with_matching_live_preimage() {
 
 #[test]
 fn rollback_failures_preserve_original_and_recovery_converges() {
-    for fail_removal in [false, true] {
-        let work = tempdir(if fail_removal {
-            "rollback-remove-fault"
+    for changed_replacement in [false, true] {
+        let work = tempdir(if changed_replacement {
+            "rollback-changed-replacement"
         } else {
             "rollback-rename-fault"
         });
@@ -258,9 +258,7 @@ fn rollback_failures_preserve_original_and_recovery_converges() {
         let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let error = run
             .install_entry("m", &plan, &mut journal, &|_| {
-                if fail_removal {
-                    // Only a replacement that somebody has changed is removed. An
-                    // unchanged one is moved away.
+                if changed_replacement {
                     fs::write(hook_live.join("new"), b"changed").unwrap();
                 }
                 let hook_live = hook_live.clone();
@@ -271,17 +269,10 @@ fn rollback_failures_preserve_original_and_recovery_converges() {
                         if path == hook_live || path == hook_undo {
                             operations.borrow_mut().push(operation.to_owned());
                         }
-                        if (fail_removal && operation == "remove" && path == hook_live)
-                            || (!fail_removal
-                                && operation == "rename"
-                                && path == hook_undo
-                                && destination == Some(hook_live.as_path()))
+                        if operation == "rename"
+                            && path == hook_undo
+                            && destination == Some(hook_live.as_path())
                         {
-                            if fail_removal {
-                                // Simulate removal failing after deleting one
-                                // replacement file, with the original still in undo.
-                                fs::remove_file(path.join("new"))?;
-                            }
                             Err(std::io::Error::from_raw_os_error(5))
                         } else {
                             Ok(())
@@ -294,26 +285,22 @@ fn rollback_failures_preserve_original_and_recovery_converges() {
         crate::restore_fs::set_fault(None);
         assert_eq!(
             *operations.borrow(),
-            if fail_removal {
-                vec!["remove"]
+            if changed_replacement {
+                vec![]
             } else {
                 // The replacement moves away, and the original is tried twice.
                 vec!["rename", "rename", "rename"]
             }
         );
-        assert!(
-            matches!(error, RestoreError::Io(_)),
-            "rollback failure must not become target_in_use: {error:?}"
-        );
         assert_eq!(journal.0["m"], RestoreState::Installed);
         assert_eq!(fs::read(undo.join("nested/original")).unwrap(), original);
-        assert_eq!(run.temp_root("m").unwrap().exists(), !fail_removal);
-        assert_eq!(live.exists(), fail_removal);
-        assert!(!live.join("new").exists());
+        assert_eq!(run.temp_root("m").unwrap().exists(), !changed_replacement);
+        assert_eq!(live.exists(), changed_replacement);
         let recovered = run.recover(&plan, &mut journal).unwrap();
-        if fail_removal {
-            // The interrupted in-run removal left no exact prepared tree in live
-            // or temp, so boot leaves undo parked until the operator restores it.
+        if changed_replacement {
+            assert!(matches!(error, RestoreError::AmbiguousRollback { .. }));
+            assert_eq!(fs::read(live.join("new")).unwrap(), b"changed");
+            // Boot also leaves undo parked until the operator restores it.
             assert_eq!(recovered.ambiguous_entries, ["m"]);
             assert_eq!(journal.0["m"], RestoreState::Installed);
             assert_eq!(fs::read(undo.join("nested/original")).unwrap(), original);
@@ -321,6 +308,10 @@ fn rollback_failures_preserve_original_and_recovery_converges() {
             fs::rename(&undo, &live).unwrap();
             assert_eq!(run.recover(&plan, &mut journal).unwrap().rolled_back, ["m"]);
         } else {
+            assert!(
+                matches!(error, RestoreError::Io(_)),
+                "rollback failure must not become target_in_use: {error:?}"
+            );
             // The replacement in temp proves what happened.
             assert_eq!(recovered.rolled_back, ["m"]);
         }
