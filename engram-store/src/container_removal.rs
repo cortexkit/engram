@@ -421,7 +421,7 @@ impl EngramStore {
         session: [u8; 16],
         token: [u8; 16],
     ) -> Result<(), EngramStoreError> {
-        self.with_session_change(Some(session), |conn| {
+        self.with_cleanup_change(Some(session), |conn| {
             let generations = session_history::generations_ready(conn)?;
             let changed = conn.execute(
                 "UPDATE session_container_removals SET pending=0

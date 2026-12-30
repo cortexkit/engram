@@ -57,6 +57,7 @@ type DoorResult<T> = Result<T, Value>;
 type HandoffDefects = BTreeMap<([u8; 16], [u8; 16]), String>;
 
 pub(crate) mod archive;
+mod cleanup;
 mod handoff;
 pub(crate) mod source;
 
@@ -1092,6 +1093,7 @@ pub(crate) async fn run(state: Arc<EngramState>, data_dir: Option<std::path::Pat
         tokio::join!(
             run_uploads(&state, store),
             run_deletes(&state, store),
+            cleanup::run(store),
             handoff::run(Arc::clone(&state)),
             async {
                 if let Some(dir) = &data_dir {

@@ -5,26 +5,22 @@ use std::sync::{Arc, Mutex, Weak};
 type Signal = dyn Fn() + Send + Sync;
 
 #[derive(Default)]
-pub(crate) struct SessionChanges(Mutex<Vec<([u8; 16], Weak<Signal>)>>);
+pub(crate) struct SessionChanges<K = [u8; 16]>(Mutex<Vec<(K, Weak<Signal>)>>);
 
 /// Keeps a session commit signal registered until the subscription is dropped.
 pub struct SessionChangeSubscription {
     _signal: Arc<Signal>,
 }
 
-impl SessionChanges {
-    pub(crate) fn subscribe(
-        &self,
-        session: [u8; 16],
-        signal: Arc<Signal>,
-    ) -> SessionChangeSubscription {
+impl<K: Copy + PartialEq> SessionChanges<K> {
+    pub(crate) fn subscribe(&self, session: K, signal: Arc<Signal>) -> SessionChangeSubscription {
         let mut entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
         entries.retain(|(_, signal)| signal.strong_count() != 0);
         entries.push((session, Arc::downgrade(&signal)));
         SessionChangeSubscription { _signal: signal }
     }
 
-    pub(crate) fn notify(&self, session: Option<[u8; 16]>) {
+    pub(crate) fn notify(&self, session: Option<K>) {
         let signals = {
             let mut entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
             let mut signals = Vec::new();
