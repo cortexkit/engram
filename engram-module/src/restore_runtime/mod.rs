@@ -834,6 +834,34 @@ impl EngramState {
                 format!("restore entry IDs cannot derive unique filesystem keys: {error:?}"),
             )
         })?;
+        // A legacy empty file entry names no material to install. Discard it
+        // before selecting targets or writing any restore work for the file.
+        let mut skipped = Vec::new();
+        entries.retain(|entry| {
+            let Some(name) = entry.legacy_empty_repo_file() else {
+                return true;
+            };
+            let path = crate::decode_repo_entry_id(&entry.entry_id)
+                .map_or(name, |(checkout, relative, _)| {
+                    Path::new(&checkout).join(relative).display().to_string()
+                });
+            skipped.push(format!(
+                "Skipped '{path}': this file was too large for the backup, so the backup holds no copy of it."
+            ));
+            false
+        });
+        if entries.is_empty() {
+            return Err(("not_found".into(), skipped.join(" ")));
+        }
+        let reply = |mut result: serde_json::Value| {
+            if !skipped.is_empty() {
+                result["report"]
+                    .as_array_mut()
+                    .expect("a restore reports what happened to the selected files")
+                    .extend(skipped.iter().cloned().map(serde_json::Value::String));
+            }
+            reply(result)
+        };
 
         let restore_id = if let Some(job) = job {
             job.id()

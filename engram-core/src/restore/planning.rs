@@ -97,6 +97,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+impl Entry {
+    /// Older capture could leave an oversized standalone project file in the
+    /// entry table without any item to install. It is not a zero-byte file.
+    pub fn legacy_empty_repo_file(&self) -> Option<String> {
+        if !self.items.is_empty() {
+            return None;
+        }
+        crate::repo_backup::file_basename(&self.entry_id)
+    }
+}
+
 /// Validate the full manifest spelling before projecting any child subtree.
 pub fn validate_entries_for_restore(entries: &[Entry]) -> Result<(), RestoreError> {
     validate_restore_entry_ids(entries.iter().map(|entry| entry.entry_id.as_str()))?;

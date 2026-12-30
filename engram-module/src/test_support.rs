@@ -941,6 +941,13 @@ pub(crate) fn stage_historical_colliding_manifest(
         cursor_authority: 0,
         items: vec![],
     });
+    stage_historical_manifest(state, &entries)
+}
+
+pub(crate) fn stage_historical_manifest(
+    state: &EngramState,
+    entries: &[engram_core::commit::Entry],
+) -> engram_store::GenerationRow {
     let ks = state.enrollment().unwrap();
     let store = state.store.as_ref().unwrap();
     let reservation = store.reserve_generation().unwrap();
@@ -960,13 +967,13 @@ pub(crate) fn stage_historical_colliding_manifest(
             checkpoint_anchors: vec![],
             header_archives: vec![],
         },
-        &entries,
+        entries,
         &signer,
     )
     .unwrap();
     let pub_id = [0xb1; 16];
     let manifest_object_id = [0xb2; 16];
-    let plaintext = commit.to_manifest_plaintext(&entries).unwrap();
+    let plaintext = commit.to_manifest_plaintext(entries).unwrap();
     let manifest_context = engram_core::envelope::ObjectContext {
         account_id: ks.account_id,
         keyset_id: ks.keyset_id,

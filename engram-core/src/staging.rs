@@ -1704,7 +1704,9 @@ impl Staging<'_> {
                                 .at_source(&root));
                         }
                     }
-                    let omit_empty = source.approved_digest.is_some() && items.is_empty();
+                    let omit_empty = items.is_empty()
+                        && (source.approved_digest.is_some()
+                            || (expected_file == Some(true) && source.skipped_oversized_file()));
                     source.report_oversized_files(journal, &entry.entry_id);
                     head_maps
                         .record_closure(&entry.entry_id, &items)
