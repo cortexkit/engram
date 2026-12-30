@@ -173,7 +173,20 @@ fn migration_adds_exact_columns_without_rewriting_existing_cuts() {
         manifest_sha256: [7; 32],
         sealed_key: vec![8; 80],
     };
-    let hub = old.start_hub_takeover(RESTORE, &request, [9; 16]).unwrap();
+    old.with_conn_fenced(|conn| {
+        crate::session_history::tests::seed_legacy_takeover(conn, RESTORE, &request, [9; 16])
+    })
+    .unwrap();
+    let hub = crate::HubTakeover {
+        id: RESTORE,
+        request,
+        receiver: [9; 16],
+        phase: crate::HubTakeoverPhase::Importing,
+        manifest_verified: false,
+        items: vec![],
+        imported: vec![],
+        failure: None,
+    };
     let cloud = old.seal_session_cut(ARCHIVE, &[], DEVICE).unwrap();
     assert!(matches!(cloud, CutOutcome::Row(_)));
     drop(old);

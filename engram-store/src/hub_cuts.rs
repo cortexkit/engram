@@ -267,6 +267,22 @@ pub(crate) const KEPT_LOCAL_SESSION_TABLES: &[&str] = &[
     "session_archive_records",
     "session_archive_restore_links",
     "session_archive_import_uploads",
+    "session_history_generations",
+    "session_live_generations",
+    "session_cut_generations",
+    "session_generation_wal_records",
+    "session_generation_record_index",
+    "session_generation_stream_offsets",
+    "session_generation_stream_floors",
+    "session_cut_stream_baselines",
+    "session_cut_parts",
+    "session_held_ranges",
+    "session_container_records",
+    "session_container_deletion_numbers",
+    "session_staged_takeover_jobs",
+    "session_staged_takeover_streams",
+    "session_staged_archive_restore_links",
+    "session_in_place_takeovers",
 ];
 
 /// These tables contain both cloud and hub rows, so deleting the whole table
@@ -289,6 +305,7 @@ pub(crate) fn local_session_schema_ready(conn: &rusqlite::Connection) -> rusqlit
 
 pub(crate) fn is_kept_local_session_table(table: &str) -> bool {
     KEPT_LOCAL_SESSION_TABLES.contains(&table)
+        || session_history::PRE_GENERATIONS.names().contains(&table)
 }
 
 pub(crate) fn is_route_cleared_cut_table(table: &str) -> bool {
@@ -2623,6 +2640,7 @@ pub enum HubManifestInstall {
     Ready,
     Closed,
     CompactionInFlight,
+    AwaitingStagedImport,
 }
 
 /// Local store coordinates from an authenticated hub manifest item.
@@ -2966,6 +2984,10 @@ pub(crate) fn insert_takeover(
     )?;
     conn.execute("INSERT INTO session_hub_takeover_jobs(cut_id,author,manifest_sha256,sealed_key,phase,job_state)
                   VALUES(?1,?2,?3,?4,'importing','running')", params![id, request.author, request.manifest_sha256, request.sealed_key])?;
+    conn.execute(
+        "INSERT INTO session_in_place_takeovers(cut_id) VALUES(?1)",
+        params![id],
+    )?;
     Ok(())
 }
 
@@ -3311,6 +3333,16 @@ impl EngramStore {
                 return Ok(HubManifestInstall::Closed);
             }
             let job = receiver_cut(conn, id, false)?.ok_or_else(|| index_error("missing takeover"))?;
+            let in_place: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_in_place_takeovers WHERE cut_id=?1)",
+                params![id],
+                |r| r.get(0),
+            )?;
+            if !in_place {
+                // An older program can queue jobs here. Once imports can build a
+                // candidate generation, move these jobs there before installing.
+                return Ok(HubManifestInstall::AwaitingStagedImport);
+            }
             if job.manifest_verified {
                 if let Some(name) = name {
                     record_receipt(conn, id, name)?;
@@ -3318,6 +3350,14 @@ impl EngramStore {
                 return Ok(HubManifestInstall::Ready);
             }
             for &session in &sessions {
+                let replaced: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_live_generations WHERE session_ref=?1)",
+                    params![session],
+                    |r| r.get(0),
+                )?;
+                if replaced {
+                    return Err(store_conflict("cut_import_conflict"));
+                }
                 if retention::has_compaction_plan(conn, session)? {
                     return Ok(HubManifestInstall::CompactionInFlight);
                 }
@@ -3522,9 +3562,10 @@ mod tests {
             manifest_sha256: [8; 32],
             sealed_key: vec![9; 80],
         };
-        old.start_hub_takeover(receiver, &legacy, [5; 16]).unwrap();
         old.with_conn_fenced(|conn| {
-            insert_takeover(conn, archive, &HubTakeoverRequest {
+            use crate::session_history::tests::seed_legacy_takeover;
+            seed_legacy_takeover(conn, receiver, &legacy, [5; 16])?;
+            seed_legacy_takeover(conn, archive, &HubTakeoverRequest {
                 author: [0; 16], manifest_sha256: [10; 32], sealed_key: vec![0; 80],
             }, [5; 16])?;
             conn.execute(

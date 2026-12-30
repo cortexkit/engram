@@ -1412,23 +1412,23 @@ const MIGRATIONS: &[Migration] = &[
     retention::MODULE_TRIMS_MIGRATION,
     hub_cuts::IMPORT_START_MIGRATION,
     project_files::KEPT_FILES_MIGRATION,
+    session_history::GENERATIONS_MIGRATION,
 ];
 
 /// The store format that a release declares in `release-manifest.json`. This is
 /// the oldest format whose program can still use this database, not the newest
 /// migration.
 ///
-/// `ck upgrade` copies `store.db` before an update, and `ck upgrade --undo` puts
-/// that copy back, only if this number differs from the installed release's. An old
-/// copy does harm: everything saved since is gone, and after an upload the old
-/// program finds a backup in the cloud that it doesn't know, and stops.
+/// If this number changes, `ck upgrade` copies `store.db` and `ck upgrade --undo`
+/// puts that copy back. New chat history remains only in the newer copy, and
+/// later handoffs are forgotten: a chat handed off since is writable here again.
+/// After an upload the old program finds an unknown backup in the cloud and stops.
 ///
 /// So leave the number alone when you append a migration, as long as the previous
 /// released program can read and write the database as this one leaves it. As soon as
-/// it can't, set this to that migration's version.
-/// `migrations_after_the_declared_format_suit_the_previous_release` checks every
-/// migration after this number.
-pub const RELEASE_STORE_FORMAT: u32 = 91;
+/// it can't, set this to that migration's version. The release-format tests
+/// check the migrations after this number.
+pub const RELEASE_STORE_FORMAT: u32 = session_history::GENERATIONS_MIGRATION.version;
 
 #[cfg(test)]
 #[path = "release_format_tests.rs"]
@@ -9027,10 +9027,14 @@ mod tests {
         conn.execute_batch("PRAGMA ignore_check_constraints=ON;")?;
         let mut tables = module_tables(conn)?;
         // Parents first, so every foreign key in the seeded rows resolves.
-        const PARENTS: [&str; 3] = [
+        const PARENTS: &[&str] = &[
             "session_cuts",
             "session_hub_takeover_jobs",
             "session_archive_jobs",
+            "session_history_generations",
+            "session_cut_generations",
+            "session_container_deletion_numbers",
+            "session_staged_takeover_jobs",
         ];
         tables.sort_by_key(|table| {
             PARENTS
@@ -9076,7 +9080,7 @@ mod tests {
         Ok(())
     }
 
-    fn table_rows(
+    pub(crate) fn table_rows(
         conn: &rusqlite::Connection,
         table: &str,
     ) -> Result<Vec<Vec<rusqlite::types::Value>>, rusqlite::Error> {
@@ -12864,35 +12868,7 @@ mod tests {
         assert_eq!(STORE_OWNED_TABLE_PREFIX, "cortexkit_");
         assert_eq!(
             hub_cuts::KEPT_LOCAL_SESSION_TABLES,
-            [
-                crate::test_history_tables().records,
-                crate::test_history_tables().offsets,
-                crate::test_history_tables().floors,
-                "session_discard_requests",
-                crate::test_history_tables().index,
-                "session_sequence_floors",
-                "session_local_authority",
-                "session_local_only_floors",
-                "session_lost_prefixes",
-                "session_container_removals",
-                "session_module_trims",
-                "session_hub_latches",
-                "session_hub_upload_jobs",
-                "session_hub_object_tokens",
-                "session_hub_handoff_progress",
-                "session_hub_takeover_jobs",
-                "session_hub_takeover_streams",
-                "session_hub_object_receipts",
-                "session_hub_receiver_fences",
-                "session_hub_receiver_reservations",
-                "session_hub_payload_pins",
-                "session_accepted_hub_imports",
-                "session_hub_outstanding_deletes",
-                "session_archive_jobs",
-                "session_archive_records",
-                "session_archive_restore_links",
-                "session_archive_import_uploads",
-            ]
+            session_history::tests::KEPT_LOCAL_TABLES,
         );
 
         let (_dir, s) = store();

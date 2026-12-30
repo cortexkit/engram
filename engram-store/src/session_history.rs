@@ -3,10 +3,18 @@
 use rusqlite::Connection;
 
 use super::{
-    index_error, params, record_session_activity_v3, retention, sql_u64, store_conflict,
+    index_error, params, record_session_activity_v3, retention, sql_u64, store_conflict, Migration,
     SessionRecordAppend,
 };
 use rusqlite::OptionalExtension;
+
+pub(super) const GENERATIONS_MIGRATION: Migration = Migration {
+    version: 93,
+    statements: include_str!("session_generations.sql"),
+};
+
+#[cfg(test)]
+pub(crate) mod tests;
 
 pub(crate) enum HistoryScope {
     AllLive,
@@ -24,11 +32,19 @@ pub struct HistoryTables {
     pub(crate) index_by_stream: &'static str,
 }
 
-pub(crate) const ORIGINAL: HistoryTables = HistoryTables {
+pub(crate) const PRE_GENERATIONS: HistoryTables = HistoryTables {
     records: "session_wal_records",
     index: "session_record_index",
     offsets: "session_stream_offsets",
     floors: "session_stream_floors",
+    index_by_stream: "session_record_index_stream",
+};
+
+pub(crate) const ORIGINAL: HistoryTables = HistoryTables {
+    records: "session_original_wal_records",
+    index: "session_original_record_index",
+    offsets: "session_original_stream_offsets",
+    floors: "session_original_stream_floors",
     index_by_stream: "session_record_index_stream",
 };
 
@@ -48,7 +64,7 @@ impl HistoryTables {
 
 /// Resolve on the connection that will execute the history statements.
 pub(crate) fn resolve_history(
-    _conn: &Connection,
+    conn: &Connection,
     scope: HistoryScope,
 ) -> rusqlite::Result<HistoryTables> {
     match scope {
@@ -56,7 +72,14 @@ pub(crate) fn resolve_history(
         HistoryScope::Live(_session) => (),
         HistoryScope::Cut(_session, _cut) => (),
     }
-    Ok(ORIGINAL)
+    // Lifecycle clears may open an older migration chain. No running transfer
+    // can switch generations yet, so only the original table names differ.
+    let renamed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [ORIGINAL.records],
+        |r| r.get(0),
+    )?;
+    Ok(if renamed { ORIGINAL } else { PRE_GENERATIONS })
 }
 
 /// Table names for raw SQL fixtures against the current store's original history.

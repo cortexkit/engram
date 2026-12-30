@@ -861,12 +861,22 @@ fn takeover_upgrade_defaults_started_to_zero_for_old_streams() {
     let descriptor = dir.descriptor();
     let old_chain = &MIGRATIONS[..MIGRATIONS.iter().position(|m| m.version == 69).unwrap() + 1];
     let old = EngramStore::open_with_chain(&descriptor, old_chain).unwrap();
-    let stream = Stream::new(SESSION, 0, b"", 1, 256);
-    let other = Stream::new(OTHER, 1, b"", 1, 256);
-    install(&old, ID, &[stream.item(), other.item()]);
-    old.with_conn_fenced(|conn| conn.execute(
-        "UPDATE session_hub_takeover_streams SET state='imported' WHERE cut_id=?1 AND object_index=0", params![ID],
-    )).unwrap();
+    old.with_conn_fenced(|conn| {
+        crate::session_history::tests::seed_legacy_takeover(conn, ID, &HubTakeoverRequest {
+            author: [1; 16], manifest_sha256: [2; 32], sealed_key: vec![3; 80],
+        }, [6; 16])?;
+        let streams = [Stream::new(SESSION, 0, b"", 1, 256), Stream::new(OTHER, 1, b"", 1, 256)];
+        let items = streams.iter().map(|stream| {
+            let item = stream.item();
+            CutItem { session_ref: item.session_ref, stream: item.stream.to_owned(), end_offset: item.end_offset, digest: item.digest }
+        }).collect::<Vec<_>>();
+        let digest = serde_json::to_string(&engram_core::cut::items_digest(&items).unwrap()).unwrap();
+        let items = serde_json::to_string(&engram_core::cut::encode_items(&items).unwrap()).unwrap();
+        conn.execute("UPDATE session_cuts SET data=CAST(json_set(CAST(data AS TEXT),'$.state','published','$.items',json(?2),'$.digest',json(?3)) AS BLOB) WHERE cut_id=?1", params![ID, items, digest])?;
+        conn.execute("UPDATE session_hub_takeover_jobs SET manifest_verified=1 WHERE cut_id=?1", params![ID])?;
+        conn.execute("INSERT INTO session_hub_takeover_streams(cut_id,object_index,state) VALUES(?1,0,'imported'),(?1,1,'pending')", params![ID])?;
+        Ok(())
+    }).unwrap();
     drop(old);
     let upgraded = EngramStore::open(&descriptor).unwrap();
     let rows = upgraded.inner.with_conn(|conn| {

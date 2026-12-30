@@ -526,7 +526,9 @@ async fn verify_manifest(
         let name = hub_object.map(|object| object.to_string());
         match store.install_hub_manifest(id, &items, name.as_deref())? {
             HubManifestInstall::Ready => Ok(()),
-            HubManifestInstall::CompactionInFlight => Err(Stop::Deferred),
+            HubManifestInstall::CompactionInFlight | HubManifestInstall::AwaitingStagedImport => {
+                Err(Stop::Deferred)
+            }
             HubManifestInstall::Closed => Err(Stop::Closed),
         }
     })
