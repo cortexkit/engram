@@ -778,7 +778,7 @@ fn later_enrollment_rejects_a_floor_above_the_cloud_head() {
     continuation(Overlap::FloorAboveHead);
 }
 
-fn take_verified_hub_stream(
+pub(super) fn take_verified_hub_stream(
     state: &EngramState,
     cut: [u8; 16],
     id: [u8; 16],
@@ -1385,7 +1385,7 @@ fn token_read_uses_one_snapshot_for_the_signed_head_and_header_interval() {
     close_state_and_remove_dir(state, &path);
 }
 
-fn sealed_hub_source(
+pub(super) fn sealed_hub_source(
     store: &EngramStore,
     cut: [u8; 16],
     item: &engram_core::cut::CutItem,
