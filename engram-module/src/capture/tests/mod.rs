@@ -6,6 +6,7 @@ mod exact_budget;
 mod filled_by_people;
 mod limits;
 mod manifest;
+mod mechanism_switch;
 mod page_maps;
 #[cfg(unix)]
 mod plain_file_limits;
