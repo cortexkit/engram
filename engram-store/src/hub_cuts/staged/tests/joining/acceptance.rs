@@ -4,6 +4,7 @@ mod cleanup;
 mod cloud_clear;
 mod comparison;
 mod deletion;
+mod handoff;
 mod held;
 mod held_guards;
 mod rollback;

@@ -488,14 +488,14 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     },
     RetentionRefusal {
         code: "cut_end_mismatch",
-        methods: &[CUT_SEAL],
-        meaning: "The requested end differs from the local durable end; refresh the item.",
+        methods: &[CUT_SEAL, CUT_HANDOFF, RELEASE],
+        meaning: "The requested end differs from the local durable end; refresh the item before sealing. For handoff or archive release, the live end changed or a live stream is missing from the cut; abort and seal again.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "cut_digest_mismatch",
-        methods: &[CUT_SEAL],
-        meaning: "The digest disagrees with the indexed stream digest at the requested end; do not seal these items.",
+        methods: &[CUT_SEAL, CUT_HANDOFF, RELEASE],
+        meaning: "The digest does not match the live stream state at the requested end. Do not seal these items; for handoff or archive release, abort and seal again.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -512,8 +512,8 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     },
     RetentionRefusal {
         code: "cut_pending_handoff",
-        methods: &[CUT_SEAL],
-        meaning: "A container named in a hub seal is fenced by an incoming hub cut; do not seal it before accepting the incoming cut.",
+        methods: &[CUT_SEAL, CUT_HANDOFF, RELEASE],
+        meaning: "An incoming cut fences a container. Accept or abort that cut before sealing, handing off or releasing the archive.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {

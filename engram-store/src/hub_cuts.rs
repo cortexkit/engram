@@ -12,8 +12,10 @@ use super::{
 };
 
 pub mod cleanup;
+mod handoff;
 pub(crate) mod held;
 mod import;
+pub(crate) use handoff::latch_source;
 pub mod old_container;
 mod receiver_read;
 mod sealed_cloud;
@@ -1410,29 +1412,6 @@ fn frozen_source(row: &CutRow, item: &CutItem) -> Result<(u64, u64), EngramStore
     Ok((seq_head, floor))
 }
 
-fn whole_containers(
-    conn: &rusqlite::Connection,
-    items: &[CutItem],
-    sessions: &std::collections::BTreeSet<[u8; 16]>,
-) -> rusqlite::Result<bool> {
-    for session in sessions {
-        let offsets = resolve_history(conn, HistoryScope::Live(*session))?.offsets;
-        let mut q = conn.prepare_cached(&format!(
-            "SELECT stream FROM {offsets} WHERE session_ref=?1"
-        ))?;
-        for stream in q.query_map(params![session], |r| r.get::<_, String>(0))? {
-            let stream = stream?;
-            if !items
-                .iter()
-                .any(|item| item.session_ref == *session && item.stream == stream)
-            {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
-
 fn stream_end(
     conn: &rusqlite::Connection,
     history: &ResolvedHistory<'_>,
@@ -1489,8 +1468,8 @@ impl EngramStore {
         self.seal_cut_on_route(id, items, author, Some(receiver))
     }
 
-    /// Read each item's source range from the record index, without walking
-    /// retained payloads, so the caller can size a hub move before sealing it.
+    /// Read each item's source range without loading indexed payloads, so the
+    /// caller can size a hub move before sealing it.
     /// One read snapshot covers floors, heads and record boundaries. Items come
     /// back in manifest order (by session, then stream). An incomplete or stale
     /// request yields `None`; the ordinary seal checks report its refusal.
@@ -1509,7 +1488,7 @@ impl EngramStore {
         self.inner
             .with_read_snapshot(|conn| {
                 let sessions: BTreeSet<_> = items.iter().map(|item| item.session_ref).collect();
-                if !whole_containers(conn, items, &sessions)? {
+                if handoff::check_live_seal(conn, items)?.is_some() {
                     return Ok(None);
                 }
                 let mut heads = BTreeMap::new();
@@ -1653,8 +1632,8 @@ impl EngramStore {
                         return refused(CutOutcome::refused("container_handed_off"));
                     }
                 }
-                if !whole_containers(conn, items, &sessions)? {
-                    return refused(CutOutcome::refused("cut_container_incomplete"));
+                if let Some(refusal) = handoff::check_live_seal(conn, items)? {
+                    return refused(refusal);
                 }
             }
             for &session in &sessions {
@@ -2194,54 +2173,6 @@ pub(crate) fn abort_source(
     Ok(())
 }
 
-pub(crate) fn latch_source(
-    conn: &rusqlite::Connection,
-    row: &mut CutRow,
-    check_lease: bool,
-) -> rusqlite::Result<()> {
-    if row.handoff_started {
-        return Ok(());
-    }
-    for session in cut_items(row)?
-        .into_iter()
-        .map(|item| item.session_ref)
-        .collect::<BTreeSet<_>>()
-    {
-        conn.execute(
-            "INSERT INTO session_handed_off(session_ref,cut_id) VALUES(?1,?2)
-             ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id",
-            params![session, row.cut_id],
-        )?;
-        conn.execute(
-            "INSERT INTO session_hub_latches(session_ref,cut_id) VALUES(?1,?2)
-             ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id",
-            params![session, row.cut_id],
-        )?;
-        conn.execute(
-            "DELETE FROM session_accepted_hub_imports WHERE session_ref=?1",
-            params![session],
-        )?;
-        conn.execute(
-            "INSERT INTO session_hub_handoff_progress(cut_id,session_ref,state,lease_term)
-             VALUES(?1,?2,?3,CASE WHEN ?4 THEN
-                (SELECT classification_term FROM lease_state WHERE session_ref=?2) END)",
-            params![
-                row.cut_id,
-                session,
-                if check_lease {
-                    "in_progress"
-                } else {
-                    "released"
-                },
-                check_lease
-            ],
-        )?;
-    }
-    row.handoff_started = true;
-    row.fenced = false;
-    cut_save(conn, row)
-}
-
 /// Queue the release of an ended attempt's files and let a new one start.
 fn requeue_source(conn: &rusqlite::Connection, id: [u8; 16], detail: &str) -> rusqlite::Result<()> {
     queue_source_deletes(conn, id, false)?;
@@ -2431,7 +2362,9 @@ impl EngramStore {
             if row.state != CutState::Published {
                 return Ok(CutOutcome::refused("cut_not_published"));
             }
-            latch_source(conn, &mut row, check_lease)?;
+            if let Some(refusal) = latch_source(conn, &mut row, check_lease)? {
+                return Ok(refusal);
+            }
             Ok(CutOutcome::Row(row))
         })
     }
@@ -2492,7 +2425,8 @@ impl EngramStore {
                     "SELECT l.session_ref,l.cut_id FROM session_handed_off l
                      WHERE l.session_ref > COALESCE(?1, X'')
                       AND NOT EXISTS (SELECT 1 FROM session_hub_takeover_jobs j WHERE j.cut_id=l.cut_id)
-                      AND NOT EXISTS (SELECT 1 FROM session_staged_takeover_jobs j WHERE j.cut_id=l.cut_id)
+                       AND NOT EXISTS (SELECT 1 FROM session_staged_takeover_jobs j WHERE j.cut_id=l.cut_id)
+                       AND NOT EXISTS (SELECT 1 FROM session_container_records c WHERE c.session_ref=l.session_ref)
                      ORDER BY l.session_ref LIMIT ?2",
                 )?;
                 let sessions = query
@@ -3115,11 +3049,12 @@ fn visit_unindexed_wal(
 ) -> rusqlite::Result<()> {
     let HistoryTables { records, index, .. } = resolve_history(conn, HistoryScope::Live(session))?;
     // Unindexed record frames still count as local stream history.
-    let mut q = conn.prepare_cached(
-        &format!("SELECT w.seq,w.bytes FROM {records} w WHERE w.session_ref=?1
-         AND substr(w.bytes,1,4)=?2
-         AND NOT EXISTS (SELECT 1 FROM {index} i WHERE i.session_ref=w.session_ref AND i.seq=w.seq)"),
-    )?;
+    let mut q = conn.prepare_cached(&format!(
+        "SELECT w.seq,w.bytes FROM {records} w WHERE w.session_ref=?1
+         AND CASE WHEN NOT EXISTS (SELECT 1 FROM {index} i WHERE i.session_ref=w.session_ref AND i.seq=w.seq)
+             THEN substr(w.bytes,1,4)=?2 ELSE 0 END
+         ORDER BY w.seq"
+    ))?;
     let mut rows = q.query(params![session, engram_core::session_index::RECORD_MAGIC])?;
     while let Some(row) = rows.next()? {
         let raw: Vec<u8> = row.get(1)?;
@@ -3390,6 +3325,14 @@ impl EngramStore {
                 if conn.execute("DELETE FROM session_handed_off WHERE session_ref=?1", params![session])? != 0 {
                     lifted.push(session);
                 }
+                // Other sealed cuts, and the other sessions in this handoff,
+                // still need their own reservations.
+                conn.execute(
+                    "DELETE FROM session_cut_containers AS r WHERE r.session_ref=?1 AND EXISTS (
+                       SELECT 1 FROM session_hub_latches l JOIN session_hub_handoff_progress h USING(cut_id,session_ref)
+                       WHERE l.cut_id=r.cut_id AND l.session_ref=r.session_ref
+                     )", params![session],
+                )?;
                 conn.execute("DELETE FROM session_hub_latches WHERE session_ref=?1", params![session])?;
                 conn.execute(
                     "INSERT INTO session_accepted_hub_imports(session_ref,cut_id) VALUES(?1,?2)
@@ -3406,14 +3349,6 @@ impl EngramStore {
                     clear_cloud_records_of(conn, session, true)?;
                 }
                 mark_local_authority(conn, session)?;
-                // Drop only the returned container's old hub handoff reservations.
-                // Other containers in the same earlier cut may still need them.
-                conn.execute(
-                    "DELETE FROM session_cut_containers AS r WHERE r.session_ref=?1 AND EXISTS (
-                       SELECT 1 FROM session_hub_handoff_progress h
-                       WHERE h.cut_id=r.cut_id AND h.session_ref=r.session_ref
-                     )", params![session],
-                )?;
             }
             conn.execute("DELETE FROM session_hub_receiver_fences WHERE cut_id=?1", params![id])?;
             let saved = serde_json::to_string(&lifted).map_err(|e| index_error(&e.to_string()))?;
