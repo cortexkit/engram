@@ -212,6 +212,7 @@ impl EngramStore {
                 )?;
             }
             hub_cuts::preserve_local_session_state(conn)?;
+            hub_cuts::old_container::reset_after_unenroll(conn)?;
             hub_cuts::clear_cloud_cut_coordination(conn)?;
             for table in tables {
                 if table.starts_with(STORE_OWNED_TABLE_PREFIX)

@@ -13,7 +13,7 @@ use super::{
 
 pub(crate) mod held;
 mod import;
-pub(crate) mod old_container;
+pub mod old_container;
 mod receiver_read;
 mod sealed_cloud;
 pub use receiver_read::{HubReceiverManifest, HubReceiverPage};
