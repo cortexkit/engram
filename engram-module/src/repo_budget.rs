@@ -585,8 +585,13 @@ mod tests {
     #[test]
     fn a_copy_from_a_larger_backup_cannot_displace_fresh_entries() {
         use engram_core::staging::GENERATION_CLOSURE_LIMIT;
-        let large = crate::repos::entry_id(Path::new("/projects/large"), "data");
-        let small = crate::repos::entry_id(Path::new("/projects/small"), "docs");
+        let projects = Path::new(if cfg!(windows) {
+            r"C:\projects"
+        } else {
+            "/projects"
+        });
+        let large = crate::repos::entry_id(&projects.join("large"), "data");
+        let small = crate::repos::entry_id(&projects.join("small"), "docs");
         let limit = GENERATION_CLOSURE_LIMIT;
         let projection = BTreeMap::from([
             ("module/state".into(), 5),
