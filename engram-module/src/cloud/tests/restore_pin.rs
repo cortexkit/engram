@@ -3,6 +3,31 @@ use std::time::Duration;
 
 const MINUTE: u64 = 60_000;
 
+impl CloudRestorePin {
+    /// Check what the coordinator's pin names without refreshing or replacing it.
+    /// The coordinator is responsible for making sure it is live on the Worker.
+    pub(crate) fn matches_generation(
+        &self,
+        target: &CloudTarget,
+        account_id: [u8; 16],
+        device: [u8; 16],
+        rank: u64,
+    ) -> bool {
+        self.account_id == account_id
+            && self.device == device
+            && self.rank == rank
+            && self
+                .released
+                .target
+                .as_ref()
+                .is_some_and(|pinned| pinned.base_url == target.base_url)
+    }
+
+    pub(crate) fn id_for_test(&self) -> [u8; 16] {
+        self.pin_id
+    }
+}
+
 /// The monotonic clock may stand still during sleep, and a person or a time
 /// server may set the wall clock back. Either of them alone has to be enough.
 #[test]

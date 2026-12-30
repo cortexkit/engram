@@ -10,6 +10,27 @@ use engram_core::staging::{SettingsExclusions, SourceFault, SourceFaults, StageE
 
 /// Why nothing stands in for a folder that people fill, although there is a copy.
 pub(crate) const COPY_WITHOUT_ROOM: &str = "its last copy does not fit into this backup either";
+pub(super) const SETTINGS_ENTRY: &str = "engram/settings";
+
+/// Keep just the unread settings alongside the freshly captured shared tree.
+pub(super) fn keep_half_placed_settings(
+    journal: &mut engram_core::staging::Journal,
+    settings_exclusions: &SettingsExclusions,
+    earlier: Vec<StagedItem>,
+    times: &CarriedTimes<'_>,
+) {
+    let has_fresh_settings = journal
+        .entries
+        .get(SETTINGS_ENTRY)
+        .is_some_and(|items| !items.is_empty());
+    let earlier = earlier
+        .into_iter()
+        .filter(|item| settings_exclusions.keeps_half_placed_item(item))
+        .collect();
+    if journal.keep_earlier_items(SETTINGS_ENTRY, earlier) > 0 && !has_fresh_settings {
+        times.note(journal, SETTINGS_ENTRY);
+    }
+}
 
 struct UnreadableSource {
     module_id: String,

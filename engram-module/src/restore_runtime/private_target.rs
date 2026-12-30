@@ -27,6 +27,7 @@ use {
     },
 };
 
+pub(super) mod handoff_publication;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -125,18 +126,11 @@ impl PrivateTarget {
             allow_damaged,
             refused_damage,
         } = request;
-        let work = restore_root.join(format!("{SCRATCH_PREFIX}{}", hex16(&restore_id)));
+        let work = scratch_path(restore_root, &restore_id);
         // Scope selectors against an absent path in Engram's scratch area, not
         // the caller's pathname, which may no longer name the opened directory.
         let absent = work.join("preview-target");
-        let mut targets = entries
-            .iter()
-            .map(|entry| {
-                let key =
-                    restore::restore_entry_key(&entry.entry_id).map_err(restore_plan_error)?;
-                Ok((entry.entry_id.clone(), absent.join(key)))
-            })
-            .collect::<Result<BTreeMap<_, _>, Refusal>>()?;
+        let mut targets = private_destinations(&entries, &absent).map_err(restore_plan_error)?;
         // Vault recovery can run before the modules are installed. Use the
         // names in the backup rather than depending on a local catalog.
         let (entries, labels) = match requested.filter(RestoreSelection::has_children) {
@@ -166,58 +160,31 @@ impl PrivateTarget {
             }));
         }
 
-        let _scratch = create_scratch(restore_root, &work).map_err(failed)?;
-        let run = RestoreRun {
-            scratch_dirs: BTreeMap::new(),
-            targets: BTreeMap::new(),
-            work_dir: work.clone(),
-            source,
-            retain_backup_dir: None,
-            unconsented_backup_dir: None,
-        };
-        let mut prepared = Preparations::default();
-        let report = run
-            .prepare(&entries, &mut prepared)
-            .map_err(|error| match error {
-                RestoreError::ObjectReadUnavailable(error) => {
-                    object_read_refusal(&error, "prepare")
+        let (_scratch, prepared, report) =
+            prepare_files(restore_root, &work, &entries, source, None, None).map_err(|error| {
+                match error {
+                    PrepareFilesError::Scratch(error) => failed(error),
+                    PrepareFilesError::Restore(RestoreError::ObjectReadUnavailable(error)) => {
+                        object_read_refusal(&error, "prepare")
+                    }
+                    PrepareFilesError::Restore(error) => failed(format!("prepare: {error:?}")),
                 }
-                error => failed(format!("prepare: {error:?}")),
             })?;
 
-        let mut output = Directory::default();
         let mut plan = Vec::new();
         let mut damaged = Vec::new();
-        for entry in &entries {
-            let id = &entry.entry_id;
-            let dest = targets[id].strip_prefix(&absent).map_err(failed)?;
-            let key = restore::restore_entry_key(id).map_err(restore_plan_error)?;
-            let temp = work.join("tmp").join(key);
-            let prep = prepared
-                .0
-                .remove(id)
-                .ok_or_else(|| failed("missing verified preparation"))?;
-            damaged.extend(super::damaged::found(id, &prep, &labels, allow_damaged));
-            let file_root = engram_core::repo_backup::file_basename(id).is_some();
-            if !file_root {
-                output.directory(dest)?;
-            }
-            for (path, node) in prep.nodes {
+        let mut output = output_tree(&work, &entries, &targets, prepared, |id, prep| {
+            damaged.extend(super::damaged::found(id, prep, &labels, allow_damaged));
+            for (path, node) in &prep.nodes {
                 plan.push(PlannedChange {
-                    entry_id: id.clone(),
+                    entry_id: id.to_owned(),
                     path: path.clone(),
                     action: PlannedAction::Add,
                     bytes: node.bytes,
                     target_fingerprint: None,
                 });
-                let (src, dest) = if file_root {
-                    (temp.clone(), dest.to_path_buf())
-                } else {
-                    (temp.join(&path), dest.join(&path))
-                };
-                output.insert(&dest, Payload::File(src, node))?;
             }
-        }
+        })?;
 
         if !allow_damaged && !damaged.is_empty() {
             let refusal = super::damaged::refusal(&damaged);
@@ -291,6 +258,89 @@ fn create_scratch(restore_root: &Path, work: &Path) -> io::Result<ProvisionalDir
     Ok(ProvisionalDirectory::new(work.to_path_buf()))
 }
 
+fn scratch_path(restore_root: &Path, restore_id: &[u8; 16]) -> PathBuf {
+    restore_root.join(format!("{SCRATCH_PREFIX}{}", hex16(restore_id)))
+}
+
+fn private_destinations(
+    entries: &[Entry],
+    absent: &Path,
+) -> Result<BTreeMap<String, PathBuf>, RestoreError> {
+    entries
+        .iter()
+        .map(|entry| {
+            let key = restore::restore_entry_key(&entry.entry_id)?;
+            Ok((entry.entry_id.clone(), absent.join(key)))
+        })
+        .collect()
+}
+
+enum PrepareFilesError {
+    Scratch(io::Error),
+    Restore(RestoreError),
+}
+
+fn prepare_files<'a>(
+    restore_root: &Path,
+    work: &Path,
+    entries: &[Entry],
+    source: &dyn ChunkSource,
+    progress: Option<&engram_core::restore::RestoreCheckProgress>,
+    done: Option<&'a std::sync::atomic::AtomicU64>,
+) -> Result<(ProvisionalDirectory, Preparations<'a>, Vec<String>), PrepareFilesError> {
+    let scratch = create_scratch(restore_root, work).map_err(PrepareFilesError::Scratch)?;
+    let run = RestoreRun {
+        scratch_dirs: BTreeMap::new(),
+        targets: BTreeMap::new(),
+        work_dir: work.to_path_buf(),
+        source,
+        retain_backup_dir: None,
+        unconsented_backup_dir: None,
+    };
+    let mut prepared = Preparations(BTreeMap::new(), done);
+    let report = match progress {
+        Some(counter) => run.prepare_with_progress(entries, &mut prepared, counter),
+        None => run.prepare(entries, &mut prepared),
+    }
+    .map_err(PrepareFilesError::Restore)?;
+    Ok((scratch, prepared, report))
+}
+
+fn output_tree(
+    work: &Path,
+    entries: &[Entry],
+    targets: &BTreeMap<String, PathBuf>,
+    mut prepared: Preparations<'_>,
+    mut observe: impl FnMut(&str, &PreparedEntry),
+) -> Result<Directory, Refusal> {
+    let absent = work.join("preview-target");
+    let mut output = Directory::default();
+    for entry in entries {
+        let id = &entry.entry_id;
+        let dest = targets[id].strip_prefix(&absent).map_err(failed)?;
+        let key = restore::restore_entry_key(id).map_err(restore_plan_error)?;
+        let temp = work.join("tmp").join(key);
+        let prep = prepared
+            .0
+            .remove(id)
+            .ok_or_else(|| failed("missing verified preparation"))?;
+        observe(id, &prep);
+        let file_root = engram_core::repo_backup::file_basename(id).is_some();
+        if !file_root {
+            output.directory(dest)?;
+        }
+        for (path, node) in prep.nodes {
+            let (src, dest) = if file_root {
+                (temp.clone(), dest.to_path_buf())
+            } else {
+                (temp.join(&path), dest.join(&path))
+            };
+            output.insert(&dest, Payload::File(src, node))?;
+        }
+    }
+    Ok(output)
+}
+
 #[cfg(unix)]
 fn check_root(fd: &OwnedFd, owner: u32) -> Result<(), Refusal> {
     let stat = fs::fstat(fd).map_err(|_| unsafe_target())?;
@@ -305,9 +355,12 @@ fn check_root(fd: &OwnedFd, owner: u32) -> Result<(), Refusal> {
 // Preparation is scratch only. Its dedicated directory can be reclaimed at
 // boot without a journal because it can never hold a pre-restore copy.
 #[derive(Default)]
-struct Preparations(BTreeMap<String, PreparedEntry>);
+struct Preparations<'a>(
+    BTreeMap<String, PreparedEntry>,
+    Option<&'a std::sync::atomic::AtomicU64>,
+);
 
-impl RestoreJournal for Preparations {
+impl RestoreJournal for Preparations<'_> {
     fn record(&mut self, _: &str, _: RestoreState) -> Result<(), RestoreError> {
         Err(RestoreError::JournalWrite(io::Error::other(
             "private restore only prepares scratch",
@@ -330,6 +383,14 @@ impl RestoreJournal for Preparations {
         if state != RestoreState::Prepared {
             return self.record(id, state);
         }
+        if let Some(done) = self.1 {
+            let bytes = preparation
+                .nodes
+                .values()
+                .map(|node| node.bytes)
+                .sum::<u64>();
+            done.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
         self.0.insert(id.to_owned(), preparation);
         Ok(())
     }
@@ -345,11 +406,13 @@ struct Directory(BTreeMap<OsString, Node>);
 struct Node {
     payload: Payload,
     created: Option<Created>,
+    sha256: Option<[u8; 32]>,
 }
 
 enum Payload {
     Directory(Directory),
     File(PathBuf, restore::PreparedNode),
+    Descriptor,
 }
 
 impl Directory {
@@ -357,10 +420,11 @@ impl Directory {
         let node = self.0.entry(name.to_owned()).or_insert_with(|| Node {
             payload: Payload::Directory(Self::default()),
             created: None,
+            sha256: None,
         });
         match &mut node.payload {
             Payload::Directory(dir) => Ok(dir),
-            Payload::File(..) => Err(failed("overlapping private restore output paths")),
+            _ => Err(failed("overlapping private restore output paths")),
         }
     }
 
@@ -388,6 +452,7 @@ impl Directory {
                 slot.insert(Node {
                     payload,
                     created: None,
+                    sha256: None,
                 });
                 Ok(())
             }
@@ -424,12 +489,11 @@ impl Directory {
                     check_root(&fd, geteuid().as_raw())?;
                     dir.check_contents(&fd)?;
                 }
-                Payload::File(_, prepared)
-                    if !prepared.symlink && Mode::from_raw_mode(actual.st_mode) != PRIVATE_FILE =>
-                {
+                Payload::File(_, prepared) if prepared.symlink => {}
+                _ if Mode::from_raw_mode(actual.st_mode) != PRIVATE_FILE => {
                     return Err(unsafe_target());
                 }
-                Payload::File(..) => {}
+                _ => {}
             }
         }
         if count != self.0.len() {
@@ -482,21 +546,10 @@ impl Directory {
                     std::fs::set_permissions(&*src, std::fs::Permissions::from_mode(0o600))
                         .map_err(failed)?;
                     let source = File::open(src).map_err(failed)?;
-                    let fd = fs::openat(
-                        parent,
-                        name,
-                        OFlags::RDWR
-                            | OFlags::CREATE
-                            | OFlags::EXCL
-                            | OFlags::NOFOLLOW
-                            | OFlags::CLOEXEC,
-                        PRIVATE_FILE,
-                    )
-                    .map_err(creating)?;
-                    node.created = Some(fs::fstat(&fd).map_err(failed)?);
-                    fs::fchmod(&fd, PRIVATE_FILE).map_err(failed)?;
-                    copy_verified(source, &File::from(fd), prepared)?;
+                    let dest = create_output_file(parent, name, &mut node.created)?;
+                    copy_verified(source, &dest, prepared, node.sha256.as_mut())?;
                 }
+                Payload::Descriptor => return Err(failed("descriptor is written after content")),
             }
         }
         fs::fsync(parent).map_err(failed)
@@ -518,7 +571,7 @@ impl Directory {
                     dir.rollback(&fd);
                     AtFlags::REMOVEDIR
                 }
-                Payload::File(..) => AtFlags::empty(),
+                _ => AtFlags::empty(),
             };
             if let Err(error) = fs::unlinkat(parent, name, flags) {
                 tracing::warn!(
@@ -531,15 +584,39 @@ impl Directory {
     }
 }
 
+#[cfg(unix)]
+fn create_output_file(
+    parent: &OwnedFd,
+    name: &OsStr,
+    created: &mut Option<Created>,
+) -> Result<File, Refusal> {
+    let fd = fs::openat(
+        parent,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        PRIVATE_FILE,
+    )
+    .map_err(creating)?;
+    *created = Some(fs::fstat(&fd).map_err(failed)?);
+    fs::fchmod(&fd, PRIVATE_FILE).map_err(failed)?;
+    Ok(fd.into())
+}
+
 fn copy_verified(
     mut source: File,
     mut dest: &File,
     prepared: &restore::PreparedNode,
+    sha256: Option<&mut [u8; 32]>,
 ) -> Result<(), Refusal> {
     let copied = io::copy(&mut source, &mut dest).map_err(failed)?;
+    handoff_publication::checkpoint(handoff_publication::Point::FileCopied).map_err(failed)?;
     dest.rewind().map_err(failed)?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(&mut dest).map_err(failed)?;
+    if let Some(sha256) = sha256 {
+        handoff_publication::hash_verified_copy(dest, &mut hasher, sha256).map_err(failed)?;
+    } else {
+        hasher.update_reader(&mut dest).map_err(failed)?;
+    }
     if copied != prepared.bytes
         || dest.metadata().map_err(failed)?.len() != prepared.bytes
         || hasher.finalize().as_bytes() != &prepared.digest

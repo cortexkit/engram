@@ -438,7 +438,7 @@ where
         &ack.subc_capabilities,
     );
 
-    let startup = storage::Startup::new(ack, config, process_started_at)?;
+    let startup = storage::Startup::new(ack, config, writer.clone(), process_started_at)?;
     let mut state = startup.warming();
     let mut open = Some(startup.attempt(std::time::Duration::ZERO));
     let mut retries = storage::RetrySchedule::default();
@@ -514,6 +514,7 @@ where
     // its own reference until that call returns (bounded by the vault's
     // call deadline); abort cannot stop it.
     state.backup_setup.stop();
+    state.restore_preview.stop();
     for task in &background_tasks {
         task.abort();
     }
@@ -922,7 +923,10 @@ pub(crate) async fn handle_frame(
                         binding.principal,
                         Some(subc_protocol::Principal::Reserved { .. })
                     );
-                restricted && !admitted_pair && !management::local_project_request(binding, &frame)
+                restricted
+                    && !admitted_pair
+                    && !management::local_project_request(binding, &frame)
+                    && !management::restore_key_try_request(state, binding, &frame)
             });
             if module_management {
                 management::refuse_restricted_caller(
@@ -1247,6 +1251,19 @@ const PAIRED_APP_OPERATIONS: [(&str, &str, &str); 10] = [
 /// state, the restore journal and the dedup map (owns_schema: true —
 /// engram defines those tables; see `ARCHITECTURE.md` "Crates").
 pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
+    manifest_with_restore_preview(module_id, restore_runtime::confirmed::ENABLED)
+}
+
+fn manifest_with_restore_preview(module_id: &str, preview: bool) -> ModuleManifest {
+    let mut grants = vec![
+        json!({"audience":"cortexkit-account:backup-read", "operation":"account_token"}),
+        json!({"audience":"cortexkit-account:backup-enable", "operation":"account_token"}),
+    ];
+    // Older versions of Credential Vault reject the entire declaration if
+    // any audience is unknown, including the two audiences they support.
+    if preview {
+        grants.push(json!({"audience":engram_core::restore_preview::TOKEN_AUD, "operation":"account_token"}));
+    }
     // Built through the builder rather than a struct literal because
     // ModuleManifest is #[non_exhaustive]: builder setters are additive, so a
     // field landing upstream no longer breaks this construction site the way
@@ -1275,10 +1292,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         )}).as_object().expect("static Callosum declaration is an object").clone(),
       ), (
           "claustrum".into(),
-          json!({"v":1,"grants":[
-            {"audience":"cortexkit-account:backup-read", "operation":"account_token"},
-            {"audience":"cortexkit-account:backup-enable", "operation":"account_token"}
-          ]}).as_object().expect("static Credential Vault declaration is an object").clone(),
+          json!({"v":1,"grants":grants}).as_object().expect("static Credential Vault declaration is an object").clone(),
       )])))
     .provides(vec![ProviderRole::InternalService {
         service_id: session_door::SERVICE_ID.into(),
@@ -1645,7 +1659,15 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                     description: Some("Report the storage roots this module reads and writes.".to_string()),
                 },
-            ],
+            ].into_iter().chain(preview.then_some(restore_runtime::preview::OPS).into_iter().flatten().map(|name| ManagementOperation {
+                name: name.into(),
+                kind: ManagementOperationKind::Query,
+                description: None,
+            })).chain(preview.then_some(restore_runtime::confirmed::OPS).into_iter().flatten().map(|name| ManagementOperation {
+                name: name.into(),
+                kind: ManagementOperationKind::Mutate,
+                description: None,
+            })).collect(),
             config_schema: json!({ "type": "object" }),
             observability: Vec::new(),
             identity_scope: vec![IdentityScope::Project],

@@ -38,10 +38,12 @@ mod auth;
 mod backup_started;
 mod bootstrap_wrappers;
 mod cleanup_control_rpc;
+mod computer_counts;
 mod credit;
 mod do_rows;
 mod objects;
 mod read_analytics;
+mod restore_preview;
 pub mod v3;
 mod wrapper_routes;
 
@@ -833,6 +835,10 @@ enum EdgeRoute<'a> {
     GetObject(&'a str),
     PutWrapper(&'a str),
     GetWrapper(&'a str),
+    RestorePreview {
+        account_id: &'a str,
+        object_id: Option<&'a str>,
+    },
     AccountDo {
         account_id: &'a str,
         route: &'a str,
@@ -864,6 +870,7 @@ impl EdgeRoute<'_> {
             | Self::PutObject(_)
             | Self::GetObject(_)
             | Self::GetWrapper(_)
+            | Self::RestorePreview { .. }
             | Self::AccountDo { .. }
             | Self::IndexRegistration { .. }
             | Self::DeviceAuth { .. }
@@ -895,6 +902,18 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         }
         (Method::Get, ["health"]) => EdgeRoute::Health,
         (Method::Get, [".well-known", "jwks.json"]) => EdgeRoute::Jwks,
+        (Method::Get, ["a", account_id, "restore-preview", "backups"]) => {
+            EdgeRoute::RestorePreview {
+                account_id,
+                object_id: None,
+            }
+        }
+        (Method::Get, ["a", account_id, "restore-preview", "object", object_id]) => {
+            EdgeRoute::RestorePreview {
+                account_id,
+                object_id: Some(object_id),
+            }
+        }
         (
             Method::Get,
             ["a", account_id, route @ ("state" | "roster" | "chain" | "generations" | "sync-challenge")],
@@ -950,13 +969,49 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
 async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let method = req.method().to_string();
     let path = req.path();
-    match fetch_inner(req, env, ctx).await {
+    let sensitive = restore_preview::no_store_path(&req);
+    let response = match fetch_inner(req, env, ctx).await {
         Ok(response) => Ok(response),
         Err(error) => internal_error(&format!("edge {method} {path}"), &error),
+    };
+    if sensitive {
+        restore_preview::no_store(response)
+    } else {
+        response
     }
 }
 
 async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
+    let path = req.path();
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let route = classify_edge_route(&req.method(), &segments);
+    let preview_path = matches!(segments.as_slice(), ["a", _, "restore-preview", ..]);
+    let restore_bearer = auth::restore_bearer(&req);
+    let restore_type = restore_bearer
+        .as_deref()
+        .is_some_and(engram_core::restore_preview::has_restore_type);
+    let restore_chain =
+        req.method() == Method::Get && matches!(segments.as_slice(), ["a", _, "chain"]);
+    let restore_companion = matches!(
+        route,
+        EdgeRoute::GetWrapper(_)
+            | EdgeRoute::AccountDo {
+                route: "recovery",
+                ..
+            }
+    );
+    if !restore_preview::enabled(&env)
+        && (preview_path || restore_type && (restore_companion || restore_chain))
+    {
+        return Response::error("not found", 404);
+    }
+    if restore_type
+        && !matches!(route, EdgeRoute::RestorePreview { .. })
+        && !restore_companion
+        && !restore_chain
+    {
+        return typed_error(403, "restore_token_forbidden");
+    }
     // Every isolate proves the shared edge/DO receipt authority before serving
     // even health traffic, so a missing deployment secret never degrades into a
     // partially available upload plane.
@@ -975,10 +1030,6 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
             ),
         );
     }
-    let url = req.url()?;
-    let path = url.path().to_string();
-    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
-
     if let ["a", account_id, ..] = segments.as_slice() {
         if !canonical_account_id(account_id) {
             return Ok(
@@ -987,7 +1038,38 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
             );
         }
     }
-    let route = classify_edge_route(&req.method(), &segments);
+    if let EdgeRoute::RestorePreview {
+        account_id,
+        object_id,
+    } = route
+    {
+        return restore_preview::preview(
+            req,
+            &env,
+            account_id,
+            object_id.map_or(
+                restore_preview::Read::Backups,
+                restore_preview::Read::Object,
+            ),
+            restore_bearer.as_deref(),
+        )
+        .await;
+    }
+    if let (true, ["a", account_id, "chain"]) = (restore_type && restore_chain, segments.as_slice())
+    {
+        return restore_preview::preview(
+            req,
+            &env,
+            account_id,
+            restore_preview::Read::Chain,
+            restore_bearer.as_deref(),
+        )
+        .await;
+    }
+    if restore_type && restore_companion {
+        return restore_preview::recover(req, &env, &ctx, &segments, restore_bearer.as_deref())
+            .await;
+    }
     let enable = match auth::verify_enable_only(&req, &env).await {
         Ok(enable) => enable,
         Err(response) => return response,
@@ -1039,6 +1121,7 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
             forward_to_account_do(req, &env, account_id, "session-index", Some(&suffix), None).await
         }
         EdgeRoute::DeviceAuth { account_id } => forward_device_auth(req, &env, account_id).await,
+        EdgeRoute::RestorePreview { .. } => unreachable!("preview is dispatched separately"),
         // Answer older daemons that still call this URL without forwarding it.
         EdgeRoute::NotFound if matches!(segments.as_slice(), ["a", _, "cut", ..]) => {
             Ok(Response::from_json(&serde_json::json!({"error":"not_found"}))?.with_status(404))
@@ -1055,13 +1138,13 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
 /// level and is narrowed per operation by `lifecycle_operation_credential_denial`
 /// once the body is read.
 ///
-/// After losing every enrolled device, the recovering machine has no device
-/// signing key. It can authenticate only with the account JWT:
+/// A recovering machine has no enrolled-device signing key. Among the ordinary
+/// credential profiles, it uses the account JWT:
 /// - `chain` (GET) is admitted to account JWTs. It is a read of signed control
 ///   records the account owner is entitled to see, and the recovering machine
 ///   needs the current chain head to construct a recovery reset record. It
 ///   derives the key that signs that record from the user's recovery code.
-/// - `recovery` (POST) is admitted only to account JWTs. The account object
+/// - This dispatch path admits only account JWTs to `recovery`. The account object
 ///   separately verifies that the reset record is signed by the recovery
 ///   authority. Enrolled devices append ordinary records through `roster`.
 pub(crate) fn account_route_credential_denial(
@@ -1077,7 +1160,7 @@ pub(crate) fn account_route_credential_denial(
             "publish" | "roster" | "restore" | "session" | "generations" | "purge"
             | "session-index" | "device-name",
         ) => Some("device_token_required"),
-        _ => None,
+        (auth::CredentialProfile::AccountJwt | auth::CredentialProfile::WorkerToken, _) => None,
     }
 }
 
@@ -1375,6 +1458,9 @@ async fn forward_to_account_do(
         }))?
         .with_status(403));
     }
+    if route == "recovery" && restore_preview::requires_restore_token(env) {
+        return typed_error(403, "restore_token_required");
+    }
     if let Some(binary_route) = binary_route {
         if let Some(code) = v3_route_credential_denial(claims.profile, binary_route) {
             return typed_error(403, code);
@@ -1504,12 +1590,13 @@ fn v3_route_credential_denial(
     profile: auth::CredentialProfile,
     route: v3::routes::Route,
 ) -> Option<&'static str> {
+    use auth::CredentialProfile::{AccountJwt, EnableAttestation, WorkerToken};
+    use v3::routes::Credential::{Device, SignedRecord};
+
     match (profile, route.credential()) {
-        (auth::CredentialProfile::EnableAttestation, _) => Some(auth::ENABLE_FORBIDDEN),
-        (auth::CredentialProfile::AccountJwt, v3::routes::Credential::Device) => {
-            Some("device_token_required")
-        }
-        _ => None,
+        (EnableAttestation, Device | SignedRecord) => Some(auth::ENABLE_FORBIDDEN),
+        (AccountJwt, Device) => Some("device_token_required"),
+        (AccountJwt, SignedRecord) | (WorkerToken, Device | SignedRecord) => None,
     }
 }
 

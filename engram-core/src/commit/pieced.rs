@@ -779,6 +779,14 @@ pub struct AuthenticatedRoot {
     pub commit: SignedCommit,
     pub root: PiecedRoot,
     pub references: Vec<ManifestRef>,
+    authentication: RootAuthentication,
+}
+
+impl AuthenticatedRoot {
+    /// The exact key that verified the manifest signature.
+    pub fn signer_key(&self) -> &ed25519_dalek::VerifyingKey {
+        &self.authentication.signer
+    }
 }
 
 /// Authenticate a pieced root (header, signature, expected CommitRef fields,
@@ -790,8 +798,11 @@ pub fn verify_pieced_root_plaintext(
     expected_control_head: Option<[u8; 32]>,
     authorized_keys: &[VerifyingKey],
 ) -> Result<AuthenticatedRoot, ManifestResolveError> {
-    let AuthenticatedParts { header, sig, body } =
-        authenticate_manifest(plaintext, expected, expected_control_head, authorized_keys)?;
+    let AuthenticatedParts {
+        header,
+        authentication,
+        body,
+    } = authenticate_manifest(plaintext, expected, expected_control_head, authorized_keys)?;
     if header.fmt_features & PIECED_INDEX == 0 {
         return Err(ManifestResolveError::Malformed);
     }
@@ -799,7 +810,10 @@ pub fn verify_pieced_root_plaintext(
     if encode_pieced_root(&root).map_err(|_| ManifestResolveError::NonCanonicalBody)? != body {
         return Err(ManifestResolveError::NonCanonicalBody);
     }
-    let commit = SignedCommit { header, sig };
+    let commit = SignedCommit {
+        header,
+        sig: authentication.signature,
+    };
     let mut references = Vec::new();
     visit_refs(&commit, &root.pieces, &[], |reference| {
         references.push(reference)
@@ -809,6 +823,7 @@ pub fn verify_pieced_root_plaintext(
         commit,
         root,
         references,
+        authentication,
     })
 }
 
@@ -898,6 +913,29 @@ impl AuthenticatedManifest {
         }
     }
 
+    /// The exact key that verified this manifest, not just a key authorized
+    /// at the same control head.
+    pub fn signer_key(&self) -> &ed25519_dalek::VerifyingKey {
+        match self {
+            Self::Unpieced(verified) => &verified.authentication.signer,
+            Self::Pieced(authenticated) => authenticated.signer_key(),
+        }
+    }
+
+    /// The source binding uses the verified object reference and signed
+    /// header. Do not bind a source to a commit edited after authentication.
+    #[cfg(feature = "client")]
+    pub(crate) fn source_binding_object_id(&self) -> Option<[u8; 16]> {
+        let authentication = match self {
+            Self::Unpieced(verified) => &verified.authentication,
+            Self::Pieced(authenticated) => &authenticated.authentication,
+        };
+        let commit = self.commit();
+        (commit.sig == authentication.signature
+            && commit.commit_hash() == authentication.commit_hash)
+            .then_some(authentication.object_id)
+    }
+
     /// The piece rows of a pieced root, in packing order. Unpieced roots
     /// have no pieces, so reuse lookup over this slice finds nothing.
     pub fn piece_rows(&self) -> &[ObjRef] {
@@ -969,14 +1007,21 @@ pub fn verify_manifest_root_plaintext(
     expected_control_head: Option<[u8; 32]>,
     authorized_keys: &[ed25519_dalek::VerifyingKey],
 ) -> Result<AuthenticatedManifest, ManifestResolveError> {
-    let AuthenticatedParts { header, sig, body } =
-        authenticate_manifest(plaintext, expected, expected_control_head, authorized_keys)?;
+    let AuthenticatedParts {
+        header,
+        authentication,
+        body,
+    } = authenticate_manifest(plaintext, expected, expected_control_head, authorized_keys)?;
+    let commit = SignedCommit {
+        header,
+        sig: authentication.signature,
+    };
+    let header = &commit.header;
     if header.fmt_features & PIECED_INDEX != 0 {
         let root = decode_pieced_root(body)?;
         if encode_pieced_root(&root).map_err(|_| ManifestResolveError::NonCanonicalBody)? != body {
             return Err(ManifestResolveError::NonCanonicalBody);
         }
-        let commit = SignedCommit { header, sig };
         let mut references = Vec::new();
         visit_refs(&commit, &root.pieces, &[], |reference| {
             references.push(reference);
@@ -986,6 +1031,7 @@ pub fn verify_manifest_root_plaintext(
             commit,
             root,
             references,
+            authentication,
         }))
     } else {
         let entries = decode_body(body).ok_or(ManifestResolveError::Malformed)?;
@@ -1002,7 +1048,6 @@ pub fn verify_manifest_root_plaintext(
         if state_root(&entries) != header.state_root {
             return Err(ManifestResolveError::StateRootMismatch);
         }
-        let commit = SignedCommit { header, sig };
         let mut references = Vec::new();
         visit_refs(&commit, &[], &entries, |reference| {
             references.push(reference);
@@ -1012,6 +1057,7 @@ pub fn verify_manifest_root_plaintext(
             commit,
             entries,
             references,
+            authentication,
         }))
     }
 }
@@ -1150,12 +1196,20 @@ fn piece_key_map_is_wiped_when_loading_entries_returns_an_error() {
         checkpoint_anchors: vec![],
         header_archives: vec![],
     };
-    let commit = SignedCommit::build(header, &[], &SigningKey::from_bytes(&[3; 32])).unwrap();
-    let root = AuthenticatedManifest::Unpieced(VerifiedManifest {
-        commit,
-        entries: Vec::new(),
-        references: Vec::new(),
-    });
+    let key = SigningKey::from_bytes(&[3; 32]);
+    let commit = SignedCommit::build(header, &[], &key).unwrap();
+    let root = verify_manifest_root_plaintext(
+        &commit.to_manifest_plaintext(&[]).unwrap(),
+        &CommitRef {
+            object_id: [0; 16],
+            commit_hash: commit.commit_hash(),
+            key_epoch: commit.header.key_epoch,
+            encoding_id: 0,
+        },
+        None,
+        &[key.verifying_key()],
+    )
+    .unwrap();
     let load = || -> Result<(), ManifestResolveError> {
         fn assert_zeroizes_on_drop<T: ZeroizeOnDrop>(_: &T) {}
         let keys = PieceKeys::from_bmks([4; 16], [5; 16], &[(0, [42; 32]), (1, [43; 32])]);
@@ -1183,6 +1237,17 @@ pub struct LoadedManifest {
     pub entries: Vec<Entry>,
     pub references: Vec<ManifestRef>,
     pub piece_wires: BTreeMap<[u8; 16], Vec<u8>>,
+    #[cfg(feature = "client")]
+    selected_pieces: Vec<([u8; 16], u64)>,
+}
+
+#[cfg(feature = "client")]
+impl LoadedManifest {
+    /// Object IDs and wire lengths of the pieces opened for this selection.
+    /// `references` also lists the other pieces, without their wire lengths.
+    pub fn selected_pieces(&self) -> &[([u8; 16], u64)] {
+        &self.selected_pieces
+    }
 }
 
 #[cfg(feature = "client")]
@@ -1286,12 +1351,14 @@ fn load_unpieced(
             commit,
             entries,
             references,
+            ..
         } = verified.into_owned();
         return Ok(LoadedManifest {
             commit,
             entries,
             references,
             piece_wires: BTreeMap::new(),
+            selected_pieces: Vec::new(),
         });
     }
     let (commit, entries): (SignedCommit, Vec<Entry>) = match verified {
@@ -1322,6 +1389,7 @@ fn load_unpieced(
         entries,
         references,
         piece_wires: BTreeMap::new(),
+        selected_pieces: Vec::new(),
     })
 }
 
@@ -1506,6 +1574,10 @@ pub fn load_entries_batched<'a>(
                 entries,
                 references,
                 piece_wires: wires,
+                selected_pieces: needed
+                    .into_iter()
+                    .map(|index| (root.pieces[index].object_id, root.pieces[index].wire_len))
+                    .collect(),
             })
         }
     }

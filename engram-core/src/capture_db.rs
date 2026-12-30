@@ -33,6 +33,7 @@ use crate::dedup::DedupMap;
 use crate::envelope::{Encoding, ObjectType};
 use crate::private_fs::hex;
 pub use crate::reference_budget::PageDbClosureCap;
+use crate::restore::{DatabaseFinding, RestoreCheckProgress};
 use crate::staging::{
     CapEscalationStatus, CaptureCost, ChunkRef, PageDbExclusionStatus, PageDbStatus, StageError,
     StagedItem, Staging,
@@ -776,21 +777,37 @@ pub(crate) fn integrity_check(db: &Path) -> Result<(), DbCaptureError> {
 /// file alone: a `-wal` already beside it is ignored rather than read.
 ///
 /// `None` means that SQLite calls the database sound.
-pub(crate) fn restored_database_finding(db: &Path) -> Option<crate::restore::DatabaseFinding> {
+pub(crate) fn restored_database_finding(
+    db: &Path,
+    progress: Option<&RestoreCheckProgress>,
+) -> Option<DatabaseFinding> {
     let (checked, detail) = match closed::open_file_alone(db) {
         Err(error) => (false, format!("{error:?}")),
-        Ok(conn) => match conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)) {
-            Ok(result) if result == "ok" => return None,
-            Ok(result) => (true, result),
-            Err(error) => (shows_damage(&error), error.to_string()),
-        },
+        Ok(mut conn) => {
+            if let Some(progress) = progress.cloned() {
+                // This connection only runs integrity_check. A failure to
+                // attach the optional observer must not change its verdict.
+                let _ = conn.progress_handler(
+                    1_000,
+                    Some(move || {
+                        progress.advance();
+                        false
+                    }),
+                );
+            }
+            match conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)) {
+                Ok(result) if result == "ok" => return None,
+                Ok(result) => (true, result),
+                Err(error) => (shows_damage(&error), error.to_string()),
+            }
+        }
     };
     // One line is enough to recognise the problem. The rest can be long.
     let first = detail
         .lines()
         .find(|line| !line.is_empty() && !line.starts_with("***"))
         .unwrap_or("integrity_check gave no answer");
-    Some(crate::restore::DatabaseFinding {
+    Some(DatabaseFinding {
         checked,
         detail: first.chars().take(200).collect(),
     })

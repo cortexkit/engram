@@ -23,6 +23,7 @@ pub enum Role {
     Index,
     Journal,
     DeviceName,
+    BackupSource,
 }
 
 impl Role {
@@ -33,6 +34,7 @@ impl Role {
             Role::Index => "index",
             Role::Journal => "journal",
             Role::DeviceName => "device-name",
+            Role::BackupSource => crate::backup_source::METADATA_KEY,
         }
     }
 }

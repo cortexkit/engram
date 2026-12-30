@@ -172,7 +172,7 @@ pub(super) fn load(
             job_reads: None,
             repeated: None,
         };
-        let (root, _) = source.read_manifest_root(
+        let (root, _, _) = source.read_manifest_root(
             row.manifest_id,
             hash,
             local.as_ref().map(|local| local.key_epoch),

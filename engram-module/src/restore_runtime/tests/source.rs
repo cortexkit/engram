@@ -1,6 +1,8 @@
 use crate::test_support::*;
 use crate::*;
 
+mod backup_source;
+
 #[test]
 fn staging_source_refuses_an_object_epoch_missing_from_the_keyring() {
     let _kdf_slot = crate::test_support::kdf();

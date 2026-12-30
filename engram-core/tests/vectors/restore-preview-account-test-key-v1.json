@@ -1,0 +1,14 @@
+{
+  "clock_ms": 1797930000000,
+  "jwks": {
+    "keys": [{
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+      "kid": "test-key-1",
+      "use": "sig",
+      "alg": "EdDSA"
+    }]
+  },
+  "restore_jwt": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJkZXZpY2UiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxMSIsImlhdCI6MTc5NzkzMDAwMCwiZXhwIjoxNzk3OTMwOTAwLCJhdWQiOiJjb3J0ZXhraXQtZW5ncmFtOnJlc3RvcmUiLCJqdGkiOiIwMU1BRUZON00wUzhXVjExV0IzWTc1NVYxOCJ9.mq0-RNSAuBgR1eWHgdLxkSyITqdoUgT5MK-nP0_S6sphrQVUmBEvs9u5BRvXXaGowSuWUDakBY3iy9NRWw6QAQ"
+}

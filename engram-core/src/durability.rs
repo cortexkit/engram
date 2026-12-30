@@ -69,6 +69,34 @@ pub fn directory_barrier(directory: &Path) -> io::Result<()> {
     result.map_err(|source| unconfirmed(directory, source))
 }
 
+/// Refuse an extended ACL on a directory accessed through an open descriptor.
+/// Darwin ACL grants are independent of POSIX permission bits and may also be inherited.
+#[cfg(target_os = "macos")]
+pub fn require_no_extended_acl(directory: &impl std::os::fd::AsFd) -> io::Result<()> {
+    use std::{ffi::c_void, os::fd::AsRawFd};
+
+    extern "C" {
+        fn acl_get_fd(fd: i32) -> *mut c_void;
+        fn acl_free(acl: *mut c_void) -> i32;
+    }
+
+    // SAFETY: the borrowed descriptor is live; a non-null result is released
+    // exactly once. Darwin's acl_get_fd queries the extended ACL.
+    unsafe {
+        let acl = acl_get_fd(directory.as_fd().as_raw_fd());
+        if !acl.is_null() {
+            acl_free(acl);
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::NotFound {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
 /// Publish a directory mode and make it durable on the same handle. The final
 /// mode may not let us reopen the directory after chmod.
 #[cfg(unix)]

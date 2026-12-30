@@ -47,6 +47,8 @@ pub enum GenerationCaptureSkipCause {
     /// entry was left out; the row says whether its last good copy was carried
     /// forward in its place.
     PortableSourceUnreadable,
+    /// The module was left unread because its restore or undo is unfinished.
+    RestoreUnfinished,
     /// Files in the settings folder or a project that could not be read. The
     /// rest of the folder was backed up; the row names the files.
     FileUnreadable,
@@ -110,6 +112,7 @@ impl GenerationCaptureSkipCause {
             Self::SettingsSourceAbsent => "settings_source_absent",
             Self::PageDbExclusionRefused => "page_db_exclusion_refused",
             Self::PortableSourceUnreadable => "portable_source_unreadable",
+            Self::RestoreUnfinished => "restore_unfinished",
             Self::FileUnreadable => "file_unreadable",
             Self::GitUnavailable => "git_unavailable",
             Self::RepoGitRefused => "repo_git_refused",

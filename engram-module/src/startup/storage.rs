@@ -5,10 +5,12 @@ use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use engram_store::{EngramStore, EngramStoreError, LogLimit};
 use rusqlite::ErrorCode;
 use serde_json::{json, Value};
-use subc_protocol::{session::HealthStatus, ModuleHelloAckBody};
+use subc_protocol::{session::HealthStatus, Frame, ModuleHelloAckBody};
+use tokio::sync::mpsc;
 
 use crate::{
-    backup_wipe, doctor, hub_cut_jobs, keystore, operator_confirm, EngramState, ModuleError,
+    backup_wipe, doctor, hub_cut_jobs, keystore, operator_confirm, restore_runtime, EngramState,
+    ModuleError,
 };
 
 pub(crate) const DAMAGED: &str = "store_damaged";
@@ -263,6 +265,8 @@ pub(crate) struct Startup {
     descriptor: Option<StorageDescriptor>,
     data_dir: Option<PathBuf>,
     connection_file_path: PathBuf,
+    writer: mpsc::Sender<Frame>,
+    negotiated_ver: u8,
     subc_ops: Vec<String>,
     machine: Option<String>,
     started_at: std::time::Instant,
@@ -272,6 +276,7 @@ impl Startup {
     pub(crate) fn new(
         ack: ModuleHelloAckBody,
         config: &super::ModuleConfig,
+        writer: mpsc::Sender<Frame>,
         started_at: std::time::Instant,
     ) -> Result<Self, ModuleError> {
         let descriptor = ack
@@ -284,6 +289,8 @@ impl Startup {
             descriptor,
             data_dir,
             connection_file_path: config.connection_file_path.clone(),
+            writer,
+            negotiated_ver: ack.negotiated_ver,
             subc_ops: ack.subc_ops,
             machine: ack.machine_id,
             started_at,
@@ -331,7 +338,10 @@ impl Startup {
             .as_ref()
             .map(|dir| keystore::KeystoreFile::for_module(dir, &self.connection_file_path));
         if let Some(keystore) = &mut keystore {
-            keystore.machine = self.machine.as_deref().and_then(|id| id.parse().ok());
+            keystore.machine = self
+                .machine
+                .as_deref()
+                .and_then(|id| subc_protocol::machine_id::MachineId::parse(id).ok());
         }
         let store = EngramStore::open(descriptor).and_then(|store| {
             store.recover_hub_source_uploads()?;
@@ -382,6 +392,12 @@ impl Startup {
     ) -> EngramState {
         EngramState {
             operator: operator_confirm::Connection::new(&self.subc_ops),
+            restore_preview: restore_runtime::preview::Runtime::registered(),
+            confirmed_restore: restore_runtime::confirmed::Runtime::registered(
+                self.writer.clone(),
+                self.negotiated_ver,
+                &self.subc_ops,
+            ),
             settings: Default::default(),
             signals: Default::default(),
             store,

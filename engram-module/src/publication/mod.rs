@@ -2,6 +2,7 @@ mod capacity;
 pub(crate) mod newest_backup;
 pub(crate) mod outage;
 pub(crate) mod recovery;
+mod restored_base;
 pub(crate) mod retention;
 pub(crate) mod uploaded_staging;
 pub(crate) mod waiting;
@@ -78,16 +79,20 @@ pub(crate) fn commit_generation_after_staging_barrier(
     journal: &engram_core::staging::Journal,
     mint_object_id: &mut dyn FnMut() -> [u8; 16],
     additional_object_ids: &[[u8; 16]],
+    backup_source_expected: bool,
     record_generation: impl FnOnce() -> Result<u64, engram_store::EngramStoreError>,
 ) -> Result<(u64, u64), (String, String)> {
-    let journal_bytes = staging
-        .write_journal(journal, mint_object_id, additional_object_ids)
-        .map_err(|error| {
-            (
-                "capture_failed".to_string(),
-                format!("staging barrier: {error:?}"),
-            )
-        })?;
+    let journal_bytes = if backup_source_expected {
+        staging.write_journal_with_backup_source(journal, mint_object_id, additional_object_ids)
+    } else {
+        staging.write_journal(journal, mint_object_id, additional_object_ids)
+    }
+    .map_err(|error| {
+        (
+            "capture_failed".to_string(),
+            format!("staging barrier: {error:?}"),
+        )
+    })?;
     let sequence =
         record_generation().map_err(|error| ("store_failed".to_string(), format!("{error}")))?;
     Ok((sequence, journal_bytes))
@@ -508,7 +513,9 @@ impl EngramState {
                     backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())?;
                 }
             }
-            let environment = capture_environment(self, params);
+            let admission = crate::restore_runtime::confirmed::admit_backup(self)?;
+            admission.check_explicit(params)?;
+            let environment = measure_capture_environment(self, params, &admission);
             // A full backup overtaken by a partial one stays staged until the
             // recapture is published, so the scheduler comes back here on every
             // sample. Repeated failures must stop that as they stop its own
@@ -521,7 +528,7 @@ impl EngramState {
             }
             let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
             let mut cost = None;
-            let mut run = capture::run::RunContext::new(caller);
+            let mut run = capture::run::RunContext::admitted(caller, admission);
             run.recaptured_for_new_base = true;
             result = self.backup_run_in_context(params, &mut cost, &mut run);
             if let (Some((store, account)), Some(activity)) = (scope, &activity) {
@@ -1042,6 +1049,15 @@ impl EngramState {
                 attempt
             }
         };
+        let restore_sources = restored_base::CapturedSources::read(store, attempt.pub_id)?;
+        let restore_note = restore_sources
+            .as_ref()
+            .map(|sources| sources.note(self, &ks))
+            .transpose()?
+            .flatten();
+        if restore_sources.is_some() && restore_note.is_none() {
+            return Err(restored_base::retire(store, kf, generation)?);
+        }
         let mut reservation_refreshes = 0u32;
         let refresh_control_head = || {
             let cloud_error =
@@ -1275,7 +1291,14 @@ impl EngramState {
                     ("publication_attempt_failed".to_string(), error.to_string())
                 })?;
                 attempt = store
-                    .rotate_publication_attempt(generation.device_seq, attempt.pub_id, next_pub_id)
+                    .rotate_publication_attempt_with_sources(
+                        generation.device_seq,
+                        attempt.pub_id,
+                        next_pub_id,
+                        restore_sources
+                            .as_ref()
+                            .map(|sources| sources.bytes.as_slice()),
+                    )
                     .map_err(store_error)?;
                 reservation_refreshes = reservation_refreshes.saturating_add(1);
                 continue;
@@ -1283,6 +1306,16 @@ impl EngramState {
             break result;
         };
         drop(uploading);
+
+        if let (Some(note), Err(cloud::CloudError::PublishRefusal(refusal))) =
+            (&restore_note, &result)
+        {
+            if restored_base::is_source_refusal(refusal)
+                && restored_base::source_lost(self, &target, &ks, note)?
+            {
+                return Err(restored_base::retire(store, kf, generation)?);
+            }
+        }
 
         if matches!(result, Err(cloud::CloudError::StagingRootMissing)) {
             return self.recover_unusable_staging(
@@ -1440,6 +1473,9 @@ impl EngramState {
         let Some(store) = self.store.as_ref() else {
             return;
         };
+        if generation.full_backup {
+            let _ = crate::restore_runtime::confirmed::reuse::forget(self, None);
+        }
         self.backup_usage_cache.credit.published(ks.account_id);
         if ks.persisted().unknown.upload_lapses().count != 0 {
             self.update_upload_lapses(kf, ks, |_| keystore::UploadLapses::default());

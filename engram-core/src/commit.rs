@@ -1283,6 +1283,16 @@ pub struct VerifiedManifest {
     pub commit: SignedCommit,
     pub entries: Vec<Entry>,
     pub references: Vec<ManifestRef>,
+    authentication: RootAuthentication,
+}
+
+/// Keep the verifier's evidence separate from the public, mutable root data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RootAuthentication {
+    signer: VerifyingKey,
+    object_id: [u8; 16],
+    commit_hash: [u8; 32],
+    signature: [u8; 64],
 }
 
 /// The authenticated parts of a stored manifest: the header and signature,
@@ -1290,7 +1300,7 @@ pub struct VerifiedManifest {
 /// decoded yet.
 struct AuthenticatedParts<'a> {
     header: CommitHeader,
-    sig: [u8; 64],
+    authentication: RootAuthentication,
     body: &'a [u8],
 }
 
@@ -1339,12 +1349,10 @@ fn authenticate_manifest<'a>(
         return Err(ManifestResolveError::ControlHeadMismatch);
     }
     let signature = Signature::from_bytes(&sig);
-    if !authorized_keys
+    let signer = *authorized_keys
         .iter()
-        .any(|key| key.verify_strict(&digest, &signature).is_ok())
-    {
-        return Err(ManifestResolveError::UnauthorizedSignature);
-    }
+        .find(|key| key.verify_strict(&digest, &signature).is_ok())
+        .ok_or(ManifestResolveError::UnauthorizedSignature)?;
     let body_len_at = sig_at + 64;
     let body_len = u32::from_le_bytes(
         plaintext
@@ -1370,7 +1378,16 @@ fn authenticate_manifest<'a>(
             header.fmt_features,
         ));
     }
-    Ok(AuthenticatedParts { header, sig, body })
+    Ok(AuthenticatedParts {
+        header,
+        authentication: RootAuthentication {
+            signer,
+            object_id: expected.object_id,
+            commit_hash: digest,
+            signature: sig,
+        },
+        body,
+    })
 }
 
 /// Refuse when one object id is referenced with differing metadata.

@@ -976,7 +976,7 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
         .last_publish_failure
         .as_ref()
         .map(|failure| publish_failure_sentence(failure, snapshot.now_unix));
-    health_text_with_publish_reason(snapshot, publish_reason.as_deref(), None, false).detail
+    health_text_with_publish_reason(snapshot, publish_reason.as_deref(), None, false, false).detail
 }
 
 /// A paused backup needs no room now, so the disk is no reason to worry then.
@@ -989,6 +989,7 @@ fn health_text_with_publish_reason(
     publish_reason: Option<&str>,
     pause_sentence: Option<&str>,
     metered_hold: bool,
+    restore_waits_for_network: bool,
 ) -> HealthText {
     use engram_core::scheduler::PublishStaleness;
     let snap = snapshot.backup;
@@ -1022,7 +1023,11 @@ fn health_text_with_publish_reason(
         snapshot.now_unix * 1000,
         snap.last_publish_unix.map(|unix| unix * 1000),
     );
-    if metered_hold {
+    if restore_waits_for_network {
+        conditions.push(HealthReason::informational(
+            crate::capture::restored_base::METERED_WAIT.trim_end_matches('.'),
+        ));
+    } else if metered_hold {
         let sentence = backup_app::METERED_SENTENCE.trim_end_matches('.');
         // One or two backups waiting for another network is a normal state, so
         // the summary doesn't count it as a problem.
@@ -1717,6 +1722,12 @@ impl EngramState {
             && active_run != RunKind::Backup.metric_code()
             && active_run != RunKind::Publish.metric_code()
             && self.metered_network_holds_uploads();
+        let restore_waits_for_network = snap.enrolled
+            && cloud_configured
+            && snap.backup_pause.is_none()
+            && credit_notice.is_none()
+            && self.metered_network_holds_uploads()
+            && crate::restore_runtime::confirmed::reuse::awaiting_first_full(self);
         let sweep_health = cloud::cached_sweep_health(snap.account_id);
         let sweep_halted = sweep_health.halted;
         let recovery_pending = self.restore_recovery_refusal();
@@ -1742,7 +1753,11 @@ impl EngramState {
         // Filling the staging queue is expected while cloud uploads cannot run.
         let capture_backpressured = snap.capture_halted && credit_notice.is_none();
         let disk_space_held = waits_for_disk_space(&snap);
+        let half_placed = self.confirmed_restore.half_placed();
+        let restore_unavailable = self.confirmed_restore.restore_unavailable_for_an_hour();
         let composite = [
+            (!half_placed.is_empty(), "restore_unfinished"),
+            (restore_unavailable, "restore_unavailable"),
             (sweep_halted.is_some(), "backup_cleanup_halted"),
             (journal_large, "backup_journal_large"),
             (
@@ -1850,6 +1865,7 @@ impl EngramState {
             publish_reason.as_deref(),
             pause_health.as_ref().map(|(_, sentence)| sentence.as_str()),
             metered_hold,
+            restore_waits_for_network,
         );
         // A sentence that contains the whole text names the folder, too.
         let folder_text = health_text
@@ -1860,6 +1876,25 @@ impl EngramState {
         let mut summary_reasons = raw_session_problems;
         summary_reasons.extend(session_problems);
         summary_reasons.extend(health_text.summary_reasons);
+        for module in &half_placed {
+            let name = module_names::module_name(module);
+            let name = if name == module { "a module" } else { name };
+            let sentence = format!(
+                "A restore of {name} isn't finished, so its last backup is kept until it is."
+            );
+            detail = format!("{sentence} {detail}");
+            summary_reasons.push(sentence);
+        }
+        if restore_unavailable {
+            let sentence = crate::restore_runtime::confirmed::RESTORE_UNAVAILABLE;
+            detail = format!("{sentence} {detail}");
+            summary_reasons.insert(0, sentence.into());
+        }
+        if self.confirmed_restore.active() {
+            let sentence = crate::restore_runtime::confirmed::BACKUP_PAUSED;
+            detail = format!("{sentence} {detail}");
+            summary_reasons.insert(0, sentence.into());
+        }
         if let Some(notice) = snap.upload_lapses.notice().filter(|_| !snap.account_gone) {
             detail = format!("{detail} {notice}");
             summary_reasons.push(notice);

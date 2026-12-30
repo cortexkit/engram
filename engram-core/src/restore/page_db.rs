@@ -1,7 +1,7 @@
 use super::{
     check_database, check_object_bytes, fetch_verified_object, read_ahead::ReadAhead,
     restore_bytes, set_item_mode, set_private_dir, set_private_file, ChunkSource, DatabaseFinding,
-    PreparedNode, RestoreError, SlabCache,
+    PreparedNode, RestoreCheckProgress, RestoreError, SlabCache,
 };
 use crate::{
     capture_db::{
@@ -126,6 +126,7 @@ pub(super) fn restore_page_db_with_mode(
     tip_ref: &ObjRef,
     dest: &Path,
     mode: Option<u16>,
+    progress: Option<&RestoreCheckProgress>,
 ) -> Result<(PreparedNode, Option<DatabaseFinding>), RestoreError> {
     let map = fetch_page_map(source, tip_ref)?;
     let page_bytes = map.header.page_bytes as usize;
@@ -196,7 +197,7 @@ pub(super) fn restore_page_db_with_mode(
             set_item_mode(dest, mode)?;
         }
         crate::durability::flush_writer(raw)?;
-        let finding = check_database(dest)?;
+        let finding = check_database(dest, progress)?;
         let node = PreparedNode {
             digest: *hasher.finalize().as_bytes(),
             bytes: file_bytes,

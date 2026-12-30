@@ -6,7 +6,7 @@ use std::{
     io,
     mem::{offset_of, size_of},
     os::windows::{
-        ffi::OsStringExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
@@ -21,12 +21,12 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileDispositionInfoEx, FileIdExtdDirectoryInfo,
-    FileIdExtdDirectoryRestartInfo, FileIdInfo, GetFileInformationByHandle,
+    FileIdExtdDirectoryRestartInfo, FileIdInfo, FileRenameInfo, GetFileInformationByHandle,
     GetFileInformationByHandleEx, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
+    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_TRAVERSE,
 };
 
 /// Return the volume serial and file index of the named filesystem object.
@@ -136,6 +136,76 @@ pub fn directory_still_named(file: &File, path: &Path) -> io::Result<bool> {
     let probe = open_attributes(path)?;
     require_plain_directory(&probe)?;
     Ok(handle_full_identity(file)? == handle_full_identity(&probe)?)
+}
+
+/// Move an open directory to a single name under an open parent, refusing
+/// reparse points and existing destinations. The source needs DELETE access.
+/// The caller must keep the parent and its ancestors open without delete sharing.
+pub fn rename_directory_no_replace(
+    source: &File,
+    parent: &File,
+    parent_path: &Path,
+    dest: &OsStr,
+) -> io::Result<()> {
+    if !dest
+        .to_str()
+        .is_some_and(crate::native_paths::windows_component_ok)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    const MAX_NAME: usize = 255;
+    if dest.encode_wide().take(MAX_NAME + 1).count() > MAX_NAME || !parent_path.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    require_plain_directory(source)?;
+    if !directory_still_named(parent, parent_path)? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+
+    // Win32 rejects relative targets with a non-null RootDirectory on some
+    // Windows versions. Use the absolute name under the locked parent instead.
+    const MAX_PATH_UNITS: usize = 32767;
+    let target: Vec<_> = parent_path
+        .join(dest)
+        .as_os_str()
+        .encode_wide()
+        .take(MAX_PATH_UNITS)
+        .collect();
+    if target.len() >= MAX_PATH_UNITS || target.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let name_bytes = std::mem::size_of_val(target.as_slice());
+    let mut info = FILE_RENAME_INFO {
+        FileNameLength: name_bytes as u32,
+        ..Default::default()
+    };
+    info.Anonymous.ReplaceIfExists = false;
+    const _: () =
+        assert!(std::mem::align_of::<FILE_RENAME_INFO>() <= std::mem::align_of::<usize>());
+    let len = size_of::<FILE_RENAME_INFO>() + name_bytes + size_of::<u16>();
+    let mut buffer = vec![0usize; len.div_ceil(size_of::<usize>())];
+    let raw = buffer.as_mut_ptr().cast::<u8>();
+    // SAFETY: the aligned buffer holds the OS header and the full UTF-16 name
+    // with its terminator at FileName. Both handles remain open during the call.
+    let ok = unsafe {
+        raw.cast::<FILE_RENAME_INFO>().write(info);
+        let name = raw
+            .add(offset_of!(FILE_RENAME_INFO, FileName))
+            .cast::<u16>();
+        std::ptr::copy_nonoverlapping(target.as_ptr(), name, target.len());
+        name.add(target.len()).write(0);
+        SetFileInformationByHandle(
+            source.as_raw_handle(),
+            FileRenameInfo,
+            raw.cast(),
+            len as u32,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 /// Read the opaque owner and DACL from a handle with READ_CONTROL access. This

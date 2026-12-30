@@ -280,6 +280,7 @@ fn manifest_barrier_precedes_generation_record_callback() {
         &journal,
         &mut mint,
         &[manifest_id],
+        false,
         || {
             record_called.set(true);
             Ok(1)
@@ -293,11 +294,29 @@ fn manifest_barrier_precedes_generation_record_callback() {
     );
 
     std::fs::write(path.join(hex16(&manifest_id)), b"manifest").unwrap();
+    let error = commit_generation_after_staging_barrier(
+        &staging,
+        &journal,
+        &mut mint,
+        &[manifest_id],
+        true,
+        || panic!("the ledger callback must not run when the expected source is missing"),
+    )
+    .unwrap_err();
+    assert_eq!(error.0, "capture_failed");
+    assert!(!path.join("journal.bin").exists());
+
+    std::fs::write(
+        path.join(engram_core::staging::BACKUP_SOURCE_FILE),
+        [0; engram_core::backup_source::SEALED_LEN],
+    )
+    .unwrap();
     let (sequence, journal_bytes) = commit_generation_after_staging_barrier(
         &staging,
         &journal,
         &mut mint,
         &[manifest_id],
+        true,
         || {
             record_called.set(true);
             Ok(41)

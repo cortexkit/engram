@@ -11,9 +11,9 @@ use std::path::{Component, PathBuf};
 pub(super) type Created = File;
 
 pub(super) struct Pinned {
-    file: File,
-    path: PathBuf,
-    security: Vec<u32>,
+    pub(super) file: File,
+    pub(super) path: PathBuf,
+    pub(super) security: Vec<u32>,
 }
 
 impl Pinned {
@@ -82,7 +82,7 @@ impl PrivateTarget {
 }
 
 impl Directory {
-    fn check_contents(&self, parent: &File) -> io::Result<()> {
+    pub(super) fn check_contents(&self, parent: &File) -> io::Result<()> {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -133,14 +133,15 @@ impl Directory {
                     let dest =
                         cortexkit_lease::create_private_file_at(parent, name).map_err(creating)?;
                     let dest = node.created.insert(dest);
-                    copy_verified(source, dest, prepared)?;
+                    copy_verified(source, dest, prepared, node.sha256.as_mut())?;
                 }
+                Payload::Descriptor => return Err(failed("descriptor is written after content")),
             }
         }
         Ok(())
     }
 
-    fn rollback(&mut self) {
+    pub(super) fn rollback(&mut self) {
         for node in self.0.values_mut() {
             if let Payload::Directory(dir) = &mut node.payload {
                 dir.rollback();

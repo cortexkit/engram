@@ -71,6 +71,8 @@ pub(crate) struct MapObjectReader<'a> {
     /// Whether a read failed only because the cloud gave no verdict or couldn't be
     /// asked.
     pub(crate) outage: std::cell::Cell<bool>,
+    /// An error other than a definitive absence does not disprove a restore source.
+    pub(crate) cloud_errors_unanswered: bool,
 }
 
 impl MapObjectReader<'_> {
@@ -101,7 +103,7 @@ impl MapObjectReader<'_> {
                 "{what} {name} is in neither local staging nor the cloud"
             )),
             Err(error) => {
-                if error.is_outage() {
+                if self.cloud_errors_unanswered || error.is_outage() {
                     self.outage.set(true);
                 }
                 Err(format!("{what} {name}: cloud read failed: {error:?}"))
@@ -264,12 +266,8 @@ pub(crate) fn page_db_head_deaths(
     }
 }
 
-/// Supplies capture with the device's published head maps, entry by entry.
-///
-/// The head is the newest publication head in the local ledger, which is the
-/// head the publish of this capture names as `expected_head`; a Patch's `prev`
-/// is therefore that head's tip, and a head that moved in the meantime is
-/// refused by the cloud's expected-head fence rather than forked.
+/// Supplies published page maps, one database at a time. A Patch points to
+/// the tip in the backup chosen for reuse, not necessarily the device's own head.
 pub(crate) struct PublishedHeadMaps<'a> {
     pub(crate) store: &'a engram_store::EngramStore,
     pub(crate) capture_time_ms: u64,
@@ -277,6 +275,7 @@ pub(crate) struct PublishedHeadMaps<'a> {
     pub(crate) cache: engram_core::capture_db::PageMapCache<'a>,
     pub(crate) head_manifest_id: [u8; 16],
     pub(crate) tips: HeadMapTips,
+    pub(crate) map_read_failed: bool,
 }
 
 impl engram_core::staging::PageDbHeadMaps for PublishedHeadMaps<'_> {
@@ -324,7 +323,8 @@ impl engram_core::staging::PageDbHeadMaps for PublishedHeadMaps<'_> {
             tip_digest: tip.digest,
         };
         self.reader.used_cloud.set(false);
-        let map = materialize_and_cache_head_map(&self.cache, &self.reader, &key, tip, known)?;
+        let map = materialize_and_cache_head_map(&self.cache, &self.reader, &key, tip, known)
+            .inspect_err(|_| self.map_read_failed = true)?;
         let source = if self.reader.used_cloud.get() {
             engram_core::staging::HeadMapSource::Cloud
         } else {
@@ -368,6 +368,7 @@ pub(crate) fn refresh_page_map_cache_after_landing(
         cloud: std::cell::OnceCell::new(),
         used_cloud: std::cell::Cell::new(false),
         outage: std::cell::Cell::new(false),
+        cloud_errors_unanswered: false,
     };
     for (entry_id, tip) in tips {
         let key = engram_core::capture_db::PageMapCacheKey {

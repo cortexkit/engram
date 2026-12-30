@@ -826,6 +826,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-restore"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51e91bde974c9dc425f137b646d2773648d7e1284c29a4de77a2f39a39f7ee46"
+dependencies = [
+ "cortexkit-causes",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2",
+ "subc-os",
+ "tempfile",
+]
+
+[[package]]
 name = "cortexkit-store"
 version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1139,6 +1154,7 @@ dependencies = [
  "cortexkit-doctor-conformance",
  "cortexkit-lease",
  "cortexkit-log",
+ "cortexkit-restore",
  "cortexkit-store",
  "cortexkit-store-types",
  "cortexkit-test-support",

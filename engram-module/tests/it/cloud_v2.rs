@@ -16,6 +16,9 @@ use engram_worker_harness::{
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use subc_protocol::FrameType;
+#[path = "backup_mechanism_switch.rs"]
+mod backup_mechanism_switch;
+use backup_mechanism_switch::entry_objects;
 #[path = "cloud_restore.rs"]
 mod cloud_restore;
 #[path = "computer_names.rs"]
@@ -1037,16 +1040,6 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
         );
         drop(db);
     });
-}
-
-/// Every object id an entry's staged items name, by object type, as hex.
-fn entry_objects(
-    journal: &engram_core::staging::Journal,
-    entry_id: &str,
-) -> std::collections::BTreeMap<String, engram_core::envelope::ObjectType> {
-    engram_core::staging::entry_closure(&journal.entries[entry_id])
-        .map(|reference| (hex(&reference.object_id), reference.object_type))
-        .collect()
 }
 
 /// The staged journal of the only staging directory under `staging_root`.
@@ -3447,37 +3440,33 @@ fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
         )
         .await;
         let a_pseudonym = bytes::<16>(&device_a, "device_pseudonym");
-        let bootstrap = tokio::task::block_in_place(|| {
-            let reader = worker.client_for_account(account_id).unwrap();
-            let (_, chain) = worker_chain(&reader, account_id);
-            let roster = engram_core::control::verify_chain(&chain).unwrap();
-            let copy = reader.get_wrapper(&roster.wrapper_locator, V2Credential::AccountJwt).unwrap();
-            assert_eq!(copy.status, 200, "{}", copy.text());
-            engram_core::account::recover_account(&chain, &copy.body, recovery_code.as_str(), account_id, None, 1).unwrap()
-        });
-        let bootstrap_key = bootstrap.device_key;
-        let recovered_pseudonym = bootstrap.device_pseudonym;
-        assert_ne!(recovered_pseudonym, engram_core::cloud::sync::device_pseudonym(&bootstrap_key.verifying_key().to_bytes()));
+        // The fresh machine starts empty; its nonce prevents another computer
+        // at the same head from independently deriving the bootstrap key.
+        let (fresh, _fresh_module, mut fresh_consumer, fresh_route) =
+            open_engram_route_with_storage().await;
+        let keystore_path = fresh.temp_dir.join("data/cortexkit/engram/keystore.json");
+        assert!(!keystore_path.exists(), "the fresh machine starts empty");
+        let bootstrap = std::sync::Arc::new(std::sync::Mutex::new(None));
         let mut reader = worker_client;
-        let transient_key = bootstrap_key.clone();
+        let observed = bootstrap.clone();
+        let local = keystore_path.clone();
         proxy.set_refusal(Some(Box::new(move |request| {
             if request.method == "POST" && request.path.ends_with("/roster") {
                 // Assert the reset key's chain binding before the one-call
                 // recovery retires that key, not after the RPC has returned.
+                let keys: Value = serde_json::from_slice(&crate::support::keystore_bytes(&local)).unwrap();
+                let transient_key = SigningKey::from_bytes(&bytes::<32>(&keys, "device_seed"));
+                let pseudonym = bytes::<16>(&keys, "device_pseudonym");
                 let (_, chain) = worker_chain(&reader, account_id);
                 let head = engram_core::control::record_hash(chain.last().unwrap());
                 let minted = device_auth(&mut reader, account_id, &transient_key, head, 0x31);
                 assert_eq!(minted.status, 200, "bootstrap key mints: {}", minted.text());
                 assert_eq!(sync_status(&reader, account_id, &transient_key), 200, "bootstrap key syncs");
+                *observed.lock().unwrap() = Some((transient_key, pseudonym));
             }
             false
         })));
 
-        // The fresh machine: its own module and storage, no keystore.
-        let (fresh, _fresh_module, mut fresh_consumer, fresh_route) =
-            open_engram_route_with_storage().await;
-        let keystore_path = fresh.temp_dir.join("data/cortexkit/engram/keystore.json");
-        assert!(!keystore_path.exists(), "the fresh machine starts empty");
         let recovered = rpc(
             &mut fresh_consumer,
             fresh_route,
@@ -3494,6 +3483,9 @@ fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
         assert_eq!(recovered["result"]["complete"], true, "{recovered}");
         assert!(recovered["result"].get("recoveryConfirmationRequired").is_none());
         assert!(proxy.take_requests().iter().any(|request| request.method == "POST" && request.path.ends_with("/roster")));
+        proxy.set_refusal(None);
+        let (bootstrap_key, recovered_pseudonym) = bootstrap.lock().unwrap().take().expect("observed the bootstrap before its rekey");
+        assert_ne!(recovered_pseudonym, engram_core::cloud::sync::device_pseudonym(&bootstrap_key.verifying_key().to_bytes()));
         let operational: Value =
             serde_json::from_slice(&crate::support::keystore_bytes(&keystore_path)).unwrap();
         let operational_key = SigningKey::from_bytes(&bytes::<32>(&operational, "device_seed"));
