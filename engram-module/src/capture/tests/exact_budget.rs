@@ -98,6 +98,48 @@ fn exact_repo_piece_budget_omits_group_when_no_entry_alone_saves_a_piece() {
 }
 
 #[test]
+fn the_exact_index_limit_never_substitutes_an_older_plain_folder_list() {
+    let _kdf = kdf();
+    let (path, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&path).join("plain");
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(root.join(".engram"), []).unwrap();
+    register_test_roots(&state, vec![root.clone()]);
+    let params = json!({"captureOnly": true});
+    let first = state.backup_run_management(&params).unwrap();
+    let list_id = repos::file_entry_id(&root, ".engram");
+    assert_eq!(run_journal(&state, &first).entries[&list_id][0].raw_len, 0);
+
+    write_fleet_module(&path, "critical", "critical/state", 0x42);
+    // The early check counts one index piece per module. These long names
+    // fill two pieces, so only the packed index reveals the extra object.
+    let suffix = "x".repeat(210);
+    for i in 0..7_000 {
+        std::fs::write(path.join(format!("critical/tree/{i:04}-{suffix}")), []).unwrap();
+    }
+    std::fs::write(root.join(".engram"), b"docs/\n").unwrap();
+    std::fs::write(root.join("docs/empty"), []).unwrap();
+    let run = state
+        .backup_run_management(&json!({"captureOnly": true, "testGenerationClosureLimit": 5}))
+        .unwrap();
+    let after = run_journal(&state, &run);
+    assert!(after.entries.contains_key("critical/state"));
+    assert!(after.entries.contains_key(&repos::entry_id(&root, "docs")));
+    assert!(
+        !after.entries.contains_key(&list_id),
+        "the older empty list must not take its place"
+    );
+    assert!(run["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|skip| { skip["entry"] == list_id && skip["cause"] == "repo_over_backup_limit" }));
+
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn a_repo_piece_with_no_payload_does_not_cost_a_page_database_its_backup() {
     let _kdf = kdf();
     let (path, state) = fleet_backup_test_fixture();
