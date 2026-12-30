@@ -43,7 +43,7 @@ pub(super) fn capture(
         n.to_le_bytes()
     };
     let hook_tree = tree.clone();
-    between_filetree_passes::set(move || between(&hook_tree));
+    between_filetree_passes::set(move |_| between(&hook_tree));
     let journal =
         staging.capture_filetrees_uncommitted(&plan, CaptureRoots::data(&root), &mut ids, None);
     between_filetree_passes::clear();
@@ -87,7 +87,7 @@ fn workspace_folder_removed_during_capture_skips_only_that_entry() {
     };
     let removed = root.join("docs");
     let mut once = false;
-    between_filetree_passes::set(move || {
+    between_filetree_passes::set(move |_| {
         if !once {
             fs::remove_dir_all(&removed).unwrap();
             once = true;
@@ -278,7 +278,7 @@ fn a_sealed_filetree_over_its_share_is_refused_after_sealing() {
         dir: root.join("stage"),
     };
     let hook_tree = tree.clone();
-    between_filetree_passes::set(move || {
+    between_filetree_passes::set(move |_| {
         let grown: Vec<u8> = (0..3 * crate::filetree_pack::PACK_MEMBER_MAX)
             .map(|index| (index % 253) as u8)
             .collect();

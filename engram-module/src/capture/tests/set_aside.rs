@@ -32,6 +32,51 @@ fn object_ids(items: &[StagedItem]) -> std::collections::BTreeSet<[u8; 16]> {
         .collect()
 }
 
+#[test]
+fn module_tree_that_vanishes_during_capture_keeps_its_last_copy() {
+    use engram_core::staging::between_filetree_passes;
+
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    let params = json!({"captureOnly": true});
+    write_fleet_module(&data_home, "alpha", "alpha/tree", 0x11);
+    write_fleet_module(&data_home, "beta", "beta/tree", 0x22);
+    let before = run_journal(&state, &state.backup_run_management(&params).unwrap());
+
+    std::fs::write(data_home.join("alpha/tree/new.txt"), b"new data").unwrap();
+    let root = data_home.join("beta/tree");
+    std::fs::write(root.join("data.bin"), b"not fully captured").unwrap();
+    let vanished = root.with_file_name("moved-tree");
+    between_filetree_passes::set(move |entry| {
+        if entry == "beta/tree" {
+            std::fs::rename(&root, &vanished).unwrap();
+        }
+    });
+    let result = state.backup_run_management(&params);
+    between_filetree_passes::clear();
+
+    let after = run_journal(&state, &result.unwrap());
+    assert!(data_home.join("beta/moved-tree/data.bin").exists());
+    assert!(after.entries["alpha/tree"]
+        .iter()
+        .any(|item| item.path == "new.txt"));
+    assert_eq!(
+        after.entries["beta/tree"].len(),
+        1,
+        "the earlier file still exists"
+    );
+    assert_eq!(
+        object_ids(&after.entries["beta/tree"]),
+        object_ids(&before.entries["beta/tree"])
+    );
+    assert!(newest(&state).capture_skips.unwrap().iter().any(|skip| {
+        skip.entry_id == "beta/tree" && skip.reason.contains("last good copy carried unchanged")
+    }));
+
+    drop(state);
+    std::fs::remove_dir_all(data_home).unwrap();
+}
+
 fn attempt(state: &EngramState) -> (Option<String>, u64) {
     let attempt = state
         .store

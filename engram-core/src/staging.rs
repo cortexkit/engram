@@ -1688,24 +1688,20 @@ impl Staging<'_> {
                             std::mem::take(&mut source.without_disk_room),
                         );
                     }
-                    if report_links {
-                        // A vanished root must not become an empty restorable
-                        // entry, even when the walker tolerates disappearing files.
-                        refuse_symlink_root(base, &entry.rel_path)
-                            .map_err(|error| error.at_source(&root))?;
-                        if expected_file.is_some() {
-                            let kind = source
-                                .kind(&root)
-                                .map_err(|error| StageError::Io(error).at_source(&root))?;
-                            check_workspace_root_kind(&root, kind, expected_file)?;
-                            if walked.refused.contains(&root)
-                                || (expected_file == Some(true)
-                                    && items.is_empty()
-                                    && !source.skipped_oversized_file())
-                            {
-                                return Err(StageError::Io(std::io::ErrorKind::NotFound.into())
-                                    .at_source(&root));
-                            }
+                    // The walker tolerates vanishing children, not loss of the declared source.
+                    filetree_source_root(base, &entry.rel_path)?;
+                    if report_links && expected_file.is_some() {
+                        let kind = source
+                            .kind(&root)
+                            .map_err(|error| StageError::Io(error).at_source(&root))?;
+                        check_workspace_root_kind(&root, kind, expected_file)?;
+                        if walked.refused.contains(&root)
+                            || (expected_file == Some(true)
+                                && items.is_empty()
+                                && !source.skipped_oversized_file())
+                        {
+                            return Err(StageError::Io(std::io::ErrorKind::NotFound.into())
+                                .at_source(&root));
                         }
                     }
                     let omit_empty = source.approved_digest.is_some() && items.is_empty();
@@ -2015,8 +2011,8 @@ impl Staging<'_> {
                 None => to_pack.push(member),
             }
         }
-        #[cfg(test)]
-        between_filetree_passes::run();
+        #[cfg(any(test, feature = "test-support"))]
+        between_filetree_passes::run(entry_id);
 
         // Sealing pass, first part: the files that are not pack members by
         // their stat. A large one is chunked now, so its exact chunk count is
@@ -2862,19 +2858,19 @@ fn refuse_symlink_root(base: &Path, declared_rel_path: &Path) -> Result<PathBuf,
     Ok(root)
 }
 
-/// Lets a test change the tree between the hash pass and the sealing pass,
-/// which is the window a live writer can use.
-#[cfg(test)]
-mod between_filetree_passes {
+/// Lets a test change a tree between hashing and sealing, as a live writer can.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
+pub mod between_filetree_passes {
     use std::cell::RefCell;
 
-    type Hook = Box<dyn FnMut()>;
+    type Hook = Box<dyn FnMut(&str)>;
 
     thread_local! {
         static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
     }
 
-    pub fn set(hook: impl FnMut() + 'static) {
+    pub fn set(hook: impl FnMut(&str) + 'static) {
         HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
 
@@ -2882,10 +2878,10 @@ mod between_filetree_passes {
         HOOK.with(|slot| *slot.borrow_mut() = None);
     }
 
-    pub fn run() {
+    pub(super) fn run(entry_id: &str) {
         HOOK.with(|slot| {
             if let Some(hook) = slot.borrow_mut().as_mut() {
-                hook();
+                hook(entry_id);
             }
         });
     }
