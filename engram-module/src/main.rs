@@ -441,6 +441,7 @@ where
     let startup = storage::Startup::new(ack, config, process_started_at)?;
     let mut state = startup.warming();
     let mut open = Some(startup.attempt(std::time::Duration::ZERO));
+    let mut retries = storage::RetrySchedule::default();
     let mut boot_task = None;
     let mut background_tasks = Vec::new();
 
@@ -461,8 +462,8 @@ where
                         // The daemon does not bind routes until we declare readiness,
                         // so this state can be replaced without losing live routes.
                         state = joined.map_err(|error| ModuleError::Message(error.to_string()))??;
-                        if state.store_failure.as_ref().is_some_and(|failure| !failure.damaged()) {
-                            open = Some(startup.attempt(storage::RETRY));
+                        if let Some(delay) = state.store_failure.as_ref().and_then(|failure| retries.after(failure)) {
+                            open = Some(startup.attempt(delay));
                         } else {
                             if state.store.is_some() {
                                 boot_task = Some(start_boot_recovery(&state).await);

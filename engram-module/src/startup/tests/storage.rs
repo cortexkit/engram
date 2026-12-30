@@ -9,6 +9,9 @@ use crate::{test_support, *};
 
 const DAMAGED_SENTENCE: &str = "The database of Backup and Restore is damaged, so nothing is backed up right now. Your backups in the cloud are safe. Run `ck doctor`.";
 const LOCAL_SENTENCE: &str = "The database of Backup and Restore is damaged, so nothing is backed up right now. Run `ck doctor`.";
+const RUNTIME_DAMAGE: &str = "The database of Backup and Restore is damaged. New backups may fail. Your backups in the cloud are safe. Run `ck doctor`.";
+const LOCAL_RUNTIME_DAMAGE: &str =
+    "The database of Backup and Restore is damaged. New backups may fail. Run `ck doctor`.";
 
 struct Fixture {
     dir: session::TestDirectory,
@@ -361,10 +364,9 @@ async fn wait_for_store(wire: &mut Wire, sentence: &str) {
             let health = wire.health().await;
             if health["metrics"]["backupProblem"]["code"] == "store_waiting" {
                 assert_eq!(health["status"], "degraded");
-                assert!(
-                    health["summary"].as_str().unwrap().contains(sentence),
-                    "{health}"
-                );
+                let summary = health["summary"].as_str().unwrap();
+                assert!(summary.contains(sentence), "{health}");
+                assert!(summary.ends_with("It tries again by itself."), "{health}");
                 assert!(health["detail"].as_str().unwrap().contains("store.db"));
                 break;
             }
@@ -376,7 +378,7 @@ async fn wait_for_store(wire: &mut Wire, sentence: &str) {
 }
 
 #[tokio::test]
-async fn a_held_store_accepts_probes_then_becomes_ready_on_its_retry() {
+async fn a_lease_released_after_two_seconds_allows_a_quick_restart() {
     let fixture = Fixture::new();
     fixture.migrated();
     let lock = cortexkit_store::acquire_store_lease(&fixture.descriptor).unwrap();
@@ -384,20 +386,66 @@ async fn a_held_store_accepts_probes_then_becomes_ready_on_its_retry() {
     let mut wire = Wire::start(&fixture).await;
     wait_for_store(&mut wire, "database to become available").await;
     assert_eq!(hashes(&fixture.path), before);
-    drop(lock);
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(29)).await;
-    // An early retry would send the ready notification before this health reply.
+    tokio::time::advance(Duration::from_secs(2)).await;
     let health = wire.health().await;
     assert_eq!(health["status"], "degraded");
     assert_eq!(hashes(&fixture.path), before);
-    tokio::time::advance(Duration::from_secs(1)).await;
-    wire.ready().await;
+    drop(lock);
+    tokio::time::timeout(Duration::from_secs(3), wire.ready())
+        .await
+        .expect("a two-second lease hold must not delay readiness by thirty seconds");
     wire.bind_management().await;
     let (ty, status) = wire.call(9, "backup.status", json!({})).await;
     assert_eq!(ty, FrameType::Response);
     assert_eq!(status["result"]["storeReady"], true);
     wire.stop().await;
+}
+
+#[test]
+fn the_first_open_answers_neutral_health_even_after_a_minute() {
+    let fixture = Fixture::new();
+    fixture.migrated();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            // Hold the only blocking worker so the database open cannot finish
+            // while we advance the clock and probe the frame loop.
+            let (occupied, ready) = tokio::sync::oneshot::channel();
+            let (release, parked) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                occupied.send(()).unwrap();
+                parked.recv_timeout(Duration::from_secs(15)).unwrap();
+            });
+            ready.await.unwrap();
+            let mut wire = Wire::start(&fixture).await;
+            for (seconds, sentence) in [
+                (0, "Starting up."),
+                (59, "Starting up."),
+                (1, "Starting up. A large database can take a few minutes."),
+            ] {
+                tokio::time::advance(Duration::from_secs(seconds)).await;
+                assert_eq!(
+                    wire.health().await,
+                    json!({
+                        "op":"health.check", "status":"ok", "summary":sentence,
+                        "detail":sentence, "metrics":{},
+                    })
+                );
+            }
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            wire.ready().await;
+            assert_ne!(
+                wire.health().await["summary"],
+                "Starting up. A large database can take a few minutes."
+            );
+            wire.stop().await;
+        });
 }
 
 #[cfg(unix)]
@@ -431,6 +479,19 @@ async fn no_write_permission_is_degraded_and_keeps_database_bytes() {
 async fn a_page_first_read_by_the_door_latches_damage_without_closing_the_store() {
     let fixture = Fixture::new();
     fixture.migrated();
+    assert_late_damage(&fixture, RUNTIME_DAMAGE).await;
+}
+
+#[tokio::test]
+async fn late_damage_omits_the_cloud_sentence_for_local_only_backup() {
+    let fixture = Fixture::new();
+    let state = test_support::startup_restore_state(&fixture.dir.0, &fixture.descriptor);
+    test_support::enroll_local_only(&state);
+    drop(state);
+    assert_late_damage(&fixture, LOCAL_RUNTIME_DAMAGE).await;
+}
+
+async fn assert_late_damage(fixture: &Fixture, sentence: &str) {
     let conn = rusqlite::Connection::open(&fixture.path).unwrap();
     let page_size: u32 = conn
         .query_row("PRAGMA page_size", [], |row| row.get(0))
@@ -447,7 +508,7 @@ async fn a_page_first_read_by_the_door_latches_damage_without_closing_the_store(
     let mut bytes = std::fs::read(&fixture.path).unwrap();
     bytes[offset] = 0xff; // Not a legal SQLite b-tree page type.
     std::fs::write(&fixture.path, bytes).unwrap();
-    let mut wire = Wire::start(&fixture).await;
+    let mut wire = Wire::start(fixture).await;
     wire.ready().await;
     wire.bind_management().await;
     wire.bind_door(true).await;
@@ -474,7 +535,7 @@ async fn a_page_first_read_by_the_door_latches_damage_without_closing_the_store(
     );
     let health = wire.health().await;
     assert_eq!(health["status"], "failing", "{health}");
-    assert_eq!(health["summary"], DAMAGED_SENTENCE);
+    assert_eq!(health["summary"], sentence);
     assert_eq!(health["metrics"]["storeReady"], true);
     assert!(cortexkit_store::acquire_store_lease(&fixture.descriptor).is_err());
     let (ty, cut) = wire
@@ -491,6 +552,7 @@ async fn a_page_first_read_by_the_door_latches_damage_without_closing_the_store(
     let (ty, overview) = wire.call(9, "backup.overview", json!({})).await;
     assert_eq!(ty, FrameType::Response);
     assert_eq!(overview["result"]["code"], "store_damaged");
+    assert_eq!(overview["result"]["sentence"], sentence);
     assert_eq!(wire.health().await["status"], "failing");
     assert_eq!(hashes(&fixture.path)[0], before);
     wire.stop().await;

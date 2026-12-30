@@ -488,6 +488,7 @@ pub(crate) struct EngramState {
     pub(crate) operator: operator_confirm::Connection,
     pub(crate) store_failure: Option<crate::startup::storage::StoreFailure>,
     pub(crate) store_path: Option<String>,
+    pub(crate) store_open_started_at: Option<tokio::time::Instant>,
     pub(crate) settings: Arc<settings::Current>,
     /// The scheduler's most recent power and network-cost sample, reported by
     /// `backup.status`. Shared so a status read never probes: the sample is
@@ -691,6 +692,7 @@ impl Default for EngramState {
             readiness_refusal: Default::default(),
             store_failure: None,
             store_path: None,
+            store_open_started_at: None,
             catalog_write_error: None,
             retired_cache_warnings: Default::default(),
         }

@@ -12,7 +12,7 @@ use crate::{
 };
 
 pub(crate) const DAMAGED: &str = "store_damaged";
-pub(crate) const RETRY: Duration = Duration::from_secs(30);
+const RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -21,6 +21,35 @@ enum Kind {
     Full,
     Permission,
     Io,
+}
+
+#[derive(Default)]
+pub(crate) struct RetrySchedule {
+    busy_attempts: usize,
+}
+
+impl RetrySchedule {
+    pub(crate) fn after(&mut self, failure: &StoreFailure) -> Option<Duration> {
+        self.delay(failure.kind)
+    }
+
+    fn delay(&mut self, kind: Kind) -> Option<Duration> {
+        const BUSY_DELAYS: [u64; 7] = [1, 1, 2, 2, 4, 4, 8];
+        match kind {
+            Kind::Damaged => None,
+            Kind::Busy => {
+                // The old process may still hold the database lock as it exits.
+                // Retry quickly so a normal restart doesn't hold off new requests.
+                let delay = BUSY_DELAYS.get(self.busy_attempts).copied();
+                self.busy_attempts += usize::from(delay.is_some());
+                Some(delay.map_or(RETRY, Duration::from_secs))
+            }
+            Kind::Full | Kind::Permission | Kind::Io => {
+                self.busy_attempts = 0;
+                Some(RETRY)
+            }
+        }
+    }
 }
 
 pub(crate) struct StoreFailure {
@@ -73,17 +102,17 @@ impl StoreFailure {
         Self { kind, path, detail }
     }
 
-    pub(crate) fn damaged(&self) -> bool {
+    fn damaged(&self) -> bool {
         self.kind == Kind::Damaged
     }
 
     fn summary(&self, local_only: bool) -> &'static str {
         match self.kind {
-            Kind::Damaged => damage_sentence(local_only),
-            Kind::Busy => "Backup and Restore is waiting for its database to become available. It will try again in 30 seconds.",
-            Kind::Full => "Backup and Restore is waiting for free space on the disk that holds its database. It will try again in 30 seconds.",
-            Kind::Permission => "Backup and Restore is waiting for permission to open its database. It will try again in 30 seconds.",
-            Kind::Io => "Backup and Restore is waiting until its database can be read and written. It will try again in 30 seconds.",
+            Kind::Damaged => open_damage_sentence(local_only),
+            Kind::Busy => "Backup and Restore is waiting for its database to become available. It tries again by itself.",
+            Kind::Full => "Backup and Restore is waiting for free space on the disk that holds its database. It tries again by itself.",
+            Kind::Permission => "Backup and Restore is waiting for permission to open its database. It tries again by itself.",
+            Kind::Io => "Backup and Restore is waiting until its database can be read and written. It tries again by itself.",
         }
     }
 
@@ -100,7 +129,7 @@ impl StoreFailure {
 
 fn wait_named(message: &str) -> Option<Kind> {
     // cortexkit-store preserves corruption and full disk as variants but
-    // erases the other SQLite codes. Match the names only to explain the wait.
+    // erases the other SQLite codes. Recognize which kind of wait SQLite reports.
     let message = message.to_ascii_lowercase();
     if message.contains("no space left") || message.contains("disk is full") {
         Some(Kind::Full)
@@ -122,7 +151,7 @@ fn wait_named(message: &str) -> Option<Kind> {
     }
 }
 
-fn damage_sentence(local_only: bool) -> &'static str {
+fn open_damage_sentence(local_only: bool) -> &'static str {
     if local_only {
         "The database of Backup and Restore is damaged, so nothing is backed up right now. Run `ck doctor`."
     } else {
@@ -130,8 +159,31 @@ fn damage_sentence(local_only: bool) -> &'static str {
     }
 }
 
+fn runtime_damage_sentence(local_only: bool) -> &'static str {
+    if local_only {
+        "The database of Backup and Restore is damaged. New backups may fail. Run `ck doctor`."
+    } else {
+        "The database of Backup and Restore is damaged. New backups may fail. Your backups in the cloud are safe. Run `ck doctor`."
+    }
+}
+
 impl EngramState {
     pub(crate) fn store_health_report(&self) -> Option<crate::health::HealthReport> {
+        if let Some(started) = self.store_open_started_at {
+            let sentence = if started.elapsed() < Duration::from_secs(60) {
+                "Starting up."
+            } else {
+                "Starting up. A large database can take a few minutes."
+            };
+            return Some(crate::health::HealthReport {
+                status: HealthStatus::Ok,
+                detail: sentence.into(),
+                summary: Some(sentence.into()),
+                metrics: json!({}),
+                causes: Vec::new(),
+                last_saved_at: None,
+            });
+        }
         let (damaged, sentence, detail) =
             self.store_health_issue(self.local_only_for_store_health())?;
         let code = if damaged { DAMAGED } else { "store_waiting" };
@@ -157,13 +209,13 @@ impl EngramState {
             .as_ref()
             .filter(|failure| failure.damaged())?;
         debug_assert!(self.store.is_none());
-        Some(damage_sentence(self.local_only_for_store_health()))
+        Some(open_damage_sentence(self.local_only_for_store_health()))
     }
 
     pub(crate) fn store_damage_sentence(&self) -> Option<&'static str> {
         self.absent_store_damage().or_else(|| {
             self.store.as_ref().filter(|store| store.damage_seen())?;
-            Some(damage_sentence(self.local_only_for_store_health()))
+            Some(runtime_damage_sentence(self.local_only_for_store_health()))
         })
     }
 
@@ -185,7 +237,7 @@ impl EngramState {
         let path = self.store_path.as_deref().unwrap_or("store.db");
         Some((
             true,
-            damage_sentence(local_only),
+            runtime_damage_sentence(local_only),
             format!("{path}: SQLite reported database damage"),
         ))
     }
@@ -256,7 +308,9 @@ impl Startup {
     }
 
     pub(crate) fn warming(&self) -> Arc<EngramState> {
-        Arc::new(self.state(None, None, None, None))
+        let mut state = self.state(None, None, None, None);
+        state.store_open_started_at = Some(tokio::time::Instant::now());
+        Arc::new(state)
     }
 
     fn path(&self) -> Option<&str> {
@@ -268,7 +322,7 @@ impl Startup {
 
     fn prepare(&self) -> Arc<EngramState> {
         let Some(descriptor) = &self.descriptor else {
-            let state = self.warming();
+            let state = Arc::new(self.state(None, None, None, None));
             state.refresh_startup_health_cache();
             return state;
         };
@@ -333,6 +387,7 @@ impl Startup {
             store,
             store_failure,
             store_path: self.path().map(str::to_owned),
+            store_open_started_at: None,
             keystore,
             catalog_write_error,
             retired_cache_warnings: Default::default(),
@@ -386,5 +441,36 @@ impl Startup {
             upload_outage: Default::default(),
             readiness_refusal: Default::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_retries_are_fast_then_settle_to_thirty_seconds() {
+        let mut schedule = RetrySchedule::default();
+        for seconds in [1, 1, 2, 2, 4, 4, 8, 30, 30] {
+            assert_eq!(
+                schedule.delay(Kind::Busy),
+                Some(Duration::from_secs(seconds))
+            );
+        }
+    }
+
+    #[test]
+    fn other_waits_keep_the_slow_cadence_and_damage_never_retries() {
+        let mut schedule = RetrySchedule::default();
+        for (kind, sentence) in [
+            (Kind::Full, "Backup and Restore is waiting for free space on the disk that holds its database. It tries again by itself."),
+            (Kind::Permission, "Backup and Restore is waiting for permission to open its database. It tries again by itself."),
+            (Kind::Io, "Backup and Restore is waiting until its database can be read and written. It tries again by itself."),
+        ] {
+            let failure = StoreFailure { kind, path: "store.db".into(), detail: String::new() };
+            assert_eq!(failure.summary(false), sentence);
+            assert_eq!(schedule.after(&failure), Some(Duration::from_secs(30)));
+        }
+        assert_eq!(schedule.delay(Kind::Damaged), None);
     }
 }
