@@ -1407,7 +1407,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         service_id: session_door::SERVICE_ID.into(),
         transport: subc_protocol::manifest::InternalTransport::Bulk,
         agent_facing: false,
-        operations: session_door::METHODS.iter().map(|s| (*s).into()).collect(),
+        operations: session_door::methods().map(str::to_owned).collect(),
     }, ProviderRole::ManagementSurface {
             // Concurrent delivery is load-bearing, not merely tolerated: a
             // wire-driven publish runs for minutes, and serial delivery would

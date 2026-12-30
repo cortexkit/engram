@@ -16,6 +16,7 @@ use subc_protocol::Principal;
 
 pub(crate) mod metrics;
 mod place;
+pub(crate) mod transfer_start;
 
 pub const SERVICE_ID: &str = "session-door";
 // Hex doubles opaque bytes in JSON. Leave room for fields and routing metadata
@@ -27,7 +28,7 @@ const STORED_RECORD_OVERHEAD_BYTES: usize = 17;
 // Serialize the verifier's short lease-row updates with the independent
 // timer's re-acquire, so a newer fencing term is never overwritten.
 pub(crate) static VERIFY_LEASE_LANE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-pub const METHODS: &[&str] = &[
+const METHODS: &[&str] = &[
     "session.admit",
     "session.read",
     "session.cover",
@@ -48,6 +49,13 @@ pub const METHODS: &[&str] = &[
     RELEASE,
     ARCHIVE_PROTECTION,
 ];
+
+pub fn methods() -> impl Iterator<Item = &'static str> {
+    METHODS
+        .iter()
+        .copied()
+        .chain(transfer_start::RELEASE_ENABLED.then_some(TRANSFER_START))
+}
 type Result<T> = std::result::Result<T, Value>;
 
 /// What a participant should do after a classified door refusal.
@@ -88,7 +96,16 @@ const READ: &str = "session.read";
 const OFFSETS: &str = "session.offsets";
 const STATUS: &str = "session.status";
 pub(crate) const OFFSETS_WATCH: &str = "session.offsets_watch";
-const STREAM_METHODS: &[&str] = &[ADMIT, COVER, READ, OFFSETS, OFFSETS_WATCH, STATUS];
+const TRANSFER_START: &str = "session.transfer_start";
+const STREAM_METHODS: &[&str] = &[
+    ADMIT,
+    COVER,
+    READ,
+    OFFSETS,
+    OFFSETS_WATCH,
+    STATUS,
+    TRANSFER_START,
+];
 
 #[cfg(test)]
 mod refusal_tables;
@@ -132,6 +149,12 @@ pub const STREAM_REFUSALS: &[RetentionRefusal] = &[
         code: "response_too_large",
         methods: STREAM_METHODS,
         meaning: "The serialized reply exceeds `detail.cap`; the operation may have completed. Check offsets or state before a narrower request or repairing the oversized error source.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
+        code: "transfer_start_refused",
+        methods: &[TRANSFER_START],
+        meaning: "This start was not accepted; carry on without relying on it. An earlier hint or frozen range is unchanged; use a fresh cut ID for a fresh choice.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -817,15 +840,17 @@ fn stream_offsets(
         return Ok((end, 0));
     }
     store
-        .session_stream_offset_snapshot(session_ref, stream, |journal| {
-            journal
-                .filter(|bytes| !bytes.is_empty())
-                .map(serde_json::from_slice::<crate::FoldRecoveryJournal>)
-                .transpose()
-                .map(|journal| journal.unwrap_or_default().confirmed_last_seq)
-                .map_err(|error| error.to_string())
-        })
+        .session_stream_offset_snapshot(session_ref, stream, confirmed_sequence)
         .map_err(storage)
+}
+
+fn confirmed_sequence(journal: Option<&[u8]>) -> std::result::Result<u64, String> {
+    journal
+        .filter(|bytes| !bytes.is_empty())
+        .map(serde_json::from_slice::<crate::FoldRecoveryJournal>)
+        .transpose()
+        .map(|journal| journal.unwrap_or_default().confirmed_last_seq)
+        .map_err(|error| error.to_string())
 }
 
 fn digest(
@@ -1598,6 +1623,9 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
     // An unknown method is refused before any parameter is read, so a call
     // sent to the wrong service is named as such rather than as a missing
     // parameter of a method this service never had.
+    if method == TRANSFER_START && state.hub_cuts.transfer_starts.enabled() {
+        return transfer_start::register(state, stream, params);
+    }
     if !METHODS.contains(&method) {
         return Err(unknown_method(SERVICE_ID, method));
     }
@@ -2154,7 +2182,7 @@ mod tests {
     }
     mod range_read;
     use super::*;
-    fn local_fixture() -> (session::TestDirectory, EngramState) {
+    pub(super) fn local_fixture() -> (session::TestDirectory, EngramState) {
         let mut id = [0; 16];
         getrandom::getrandom(&mut id).unwrap();
         let unique = crate::hex16(&id);

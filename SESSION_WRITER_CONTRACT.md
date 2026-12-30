@@ -531,9 +531,10 @@ from the frozen cut item, never recomputed from the bytes in the reply.
 running state after `[0, floor)`: `chaining` is the lowercase hex encoding of
 the 32-byte chaining value (eight big-endian 32-bit words), and `tail` is the
 lowercase hex encoding of the unprocessed bytes after the last full 64-byte
-block (fewer than 64 bytes). For an untrimmed stream, `floor` is `0` and
-`midstate` is the fresh SHA-256 state (the initial chaining value and an empty
-`tail`). These fields are present even on empty cut-bound pages.
+block (fewer than 64 bytes). A cut can have a nonzero floor even for an
+untrimmed stream if the cut was shortened. At floor `0`, `midstate` is the fresh
+SHA-256 state (the initial chaining value and an empty `tail`). These fields are
+present even on empty cut-bound pages.
 
 A restore-cut reply also carries `sourceCutId`, the 32-digit lowercase hex ID
 from the verified archive header. It is not the fresh restore `cutId` sent in
@@ -807,6 +808,57 @@ with the last fold it needs. Only an idle release that would need another
 upload first waits as well. After a refusal for lack of credit, one session at
 a time finds out whether there is credit again.
 
+### Private shortened transfers
+
+`session.transfer_start {cutId, sessionRef, start, end, digest}` is available
+only in private trial builds. Released builds do not advertise it and refuse it
+as an unknown method. A daemon-attested participant on an unscoped route may
+register only for its own stream; do not send `stream`. `cutId` and `sessionRef`
+are 32 lowercase hex digits. The byte offsets satisfy `0 < start < end`, and
+`digest` is the 64-digit lowercase hex SHA-256 of `[0, end)`. `end` must be the
+exact durable end, and `start` the beginning of a retained record, at or above
+the live floor. Registration answers `{"registered":true}` without acquiring a
+lease, calling the cloud, changing the live stream, or granting a right to seal.
+A busy session lane or a full hint registry answers `unavailable`.
+
+Before registering, the participant must have checked with its own importer
+that `[start, end)` is an independent whole snapshot. The participant and move
+driver must also establish that the reader supports that snapshot format and
+a nonzero floor. If either is unknown or unsupported, do not register. Engram
+adds no format field or cloud-format condition to the method. Roll out support
+for reading shortened cuts everywhere before enabling registration.
+Do not open a store with an unfinished or readable shortened cut using a
+build without that reader support: it refuses the shortened floor.
+
+Each hint is local to the daemon, expires one hour after first registration,
+and is lost on restart. A repeat does not renew it. Even after a successful
+registration, `cut.seal` can fall back to the whole retained range, for
+example after a newer append, expiry, loss of eligibility, or a daemon restart.
+The participant must support both ranges. `transfer_start_refused` means only
+that this request was not accepted. It does not cancel an earlier hint or
+promise the whole range; any already frozen range stays in force. Use a fresh
+cut ID for a fresh choice, never `session.trim` or `session.discard`. The first
+successful seal commit freezes the floor; replay, upload, archive writing,
+restart and abort cannot recalculate it.
+
+With backup on, a start above the live floor needs a locally known
+`cloudOffset >= start` at registration and at seal. If coverage is missing,
+the move can still use the whole retained range without waiting for backup.
+With backup off, the source cannot know whether the receiver's backup account
+already has a copy ending below `start`. If it does, takeover verification
+refuses writing and backup there without changing the local history. If the
+account has no copy, its first backup of a shortened stream keeps the original
+sequence numbers and signs the nonzero floor; it waits for cloud format 3.
+
+The omitted prefix is not sent to the receiver. A completed shortened import
+can make matching older history unreadable below its new floor. A failed or
+aborted move need not undo effects on streams already imported. The existing
+receiver can also replace older records when its history ends at or before
+the incoming floor; protecting that older history, including when there is a
+gap, is separate receiver work that must be in place before shortening is
+activated. No participant should rely on a shortened transfer to preserve
+the receiver's only copy of older history.
+
 ### Shared pre-dispatch refusals
 
 Restore recovery can refuse any participant-door call, including cut methods,
@@ -832,12 +884,13 @@ both surfaces.
 
 | code | methods | meaning | next |
 | --- | --- | --- | --- |
-| `invalid_request` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status` | A parameter is missing, malformed or out of range; fix `detail.field` before resending. | Stop |
-| `caller_forbidden` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status` | The caller needs a current, unscoped route binding with a daemon-attested module principal. | Stop |
-| `stream_label_too_long` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status` | The caller's module ID makes a stream label longer than 64 bytes; use a shorter module ID. | Stop |
-| `unavailable` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status` | Storage, cloud access, authentication or complete range verification failed; retry after service or verified data is available. | Retry |
+| `invalid_request` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status`, `session.transfer_start` | A parameter is missing, malformed or out of range; fix `detail.field` before resending. | Stop |
+| `caller_forbidden` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status`, `session.transfer_start` | The caller needs a current, unscoped route binding with a daemon-attested module principal. | Stop |
+| `stream_label_too_long` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status`, `session.transfer_start` | The caller's module ID makes a stream label longer than 64 bytes; use a shorter module ID. | Stop |
+| `unavailable` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status`, `session.transfer_start` | Storage, cloud access, authentication or complete range verification failed; retry after service or verified data is available. | Retry |
 | `record_too_large` | `session.admit`, `session.read` | The payload or read limit exceeds `detail.cap`; send a smaller admission or page. | Stop |
-| `response_too_large` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check offsets or state before a narrower request or repairing the oversized error source. | Stop |
+| `response_too_large` | `session.admit`, `session.cover`, `session.read`, `session.offsets`, `session.offsets_watch`, `session.status`, `session.transfer_start` | The serialized reply exceeds `detail.cap`; the operation may have completed. Check offsets or state before a narrower request or repairing the oversized error source. | Stop |
+| `transfer_start_refused` | `session.transfer_start` | This start was not accepted; carry on without relying on it. An earlier hint or frozen range is unchanged; use a fresh cut ID for a fresh choice. | Stop |
 | `offset_mismatch` | `session.admit` | The admission does not start at the current durable end; resend from `detail.expectedOffset`. | Stop |
 | `lease_acquiring` | `session.admit`, `session.cover` | A valid lease grant is not yet available, or takeover verification is pending. For admission, an expired or missing persisted deadline or a clock step can also invalidate the grant; retry to start recovery. | Retry |
 | `lease_unavailable` | `session.admit`, `session.cover`, `session.read` | Cloud work needs enrollment, a cloud target or a successful cloud exchange; retry once those are available (reads do not acquire a lease). | Retry |

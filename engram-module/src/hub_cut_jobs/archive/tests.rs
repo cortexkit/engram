@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::io::{Read, SeekFrom, Write};
 
 mod frozen_floor;
+mod transfer_start;
 
 const ID: Id = [0x73; 16];
 const OTHER: Id = [0x74; 16];

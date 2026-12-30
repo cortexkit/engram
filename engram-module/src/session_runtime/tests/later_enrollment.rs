@@ -5,6 +5,8 @@ use engram_core::session_index::RunningSha256;
 use engram_store::{EngramStore, LeaseState};
 use std::path::Path;
 
+mod transfer_start;
+
 const A: &str = "reserved:mc";
 const B: &str = "reserved:other";
 const HUB_MANIFEST_FILE: &str =

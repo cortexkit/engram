@@ -13,7 +13,11 @@ use super::{
 
 mod import;
 pub(crate) mod lost;
+mod transfer_start;
 mod visibility;
+
+use transfer_start::TransferSelection;
+pub use transfer_start::{RetrySeal, SealAttempt, TransferCoverage, TransferStart, TransferStarts};
 
 pub(crate) const MIGRATION_61: &str = r#"
     ALTER TABLE session_cuts ADD COLUMN route TEXT NOT NULL DEFAULT 'cloud'
@@ -1350,6 +1354,14 @@ impl EngramStore {
         &self,
         items: &[CutItem],
     ) -> Result<Option<Vec<(CutItem, HubSourceRange)>>, EngramStoreError> {
+        self.hub_move_source_ranges_at(items, &TransferStarts::new())
+    }
+
+    pub fn hub_move_source_ranges_at(
+        &self,
+        items: &[CutItem],
+        starts: &TransferStarts,
+    ) -> Result<Option<Vec<(CutItem, HubSourceRange)>>, EngramStoreError> {
         self.inner
             .with_read(|conn| {
                 let sessions: BTreeSet<_> = items.iter().map(|item| item.session_ref).collect();
@@ -1364,15 +1376,21 @@ impl EngramStore {
                         })?;
                     heads.insert(session, head);
                 }
-                let mut sorted: Vec<_> = items.iter().collect();
-                sorted.sort_by(|a, b| (a.session_ref, &a.stream).cmp(&(b.session_ref, &b.stream)));
+                let mut sorted: Vec<_> = items.iter().enumerate().collect();
+                sorted.sort_by(|(_, a), (_, b)| {
+                    (a.session_ref, &a.stream).cmp(&(b.session_ref, &b.stream))
+                });
                 let mut ranges = Vec::with_capacity(items.len());
-                for item in sorted {
+                for (index, item) in sorted {
                     if stream_end(conn, item)?.unwrap_or(0) != item.end_offset {
                         return Ok(None);
                     }
-                    let Some(range) =
-                        index_source_range(conn, item, heads[&item.session_ref], None)?
+                    let Some(range) = index_source_range(
+                        conn,
+                        item,
+                        heads[&item.session_ref],
+                        starts.get(&index).map(|start| start.floor),
+                    )?
                     else {
                         return Ok(None);
                     };
@@ -1395,7 +1413,9 @@ impl EngramStore {
             items,
             author,
             receiver.map_or(SealDestination::Cloud, SealDestination::Hub),
+            None,
         )
+        .map(|attempt| attempt.expect("an unhinted seal does not retry"))
     }
 
     /// Check an archive request against an existing cut before ticket lookup.
@@ -1430,7 +1450,8 @@ impl EngramStore {
         author: [u8; 16],
         request: &ArchiveSealRequest<'_>,
     ) -> Result<SealSessionCut, EngramStoreError> {
-        self.seal_cut(id, items, author, SealDestination::Archive(request))
+        self.seal_cut(id, items, author, SealDestination::Archive(request), None)
+            .map(|attempt| attempt.expect("an unhinted seal does not retry"))
     }
 
     fn seal_cut(
@@ -1439,14 +1460,15 @@ impl EngramStore {
         items: &[CutItem],
         author: [u8; 16],
         destination: SealDestination<'_>,
-    ) -> Result<SealSessionCut, EngramStoreError> {
+        selection: Option<TransferSelection<'_>>,
+    ) -> Result<SealAttempt, EngramStoreError> {
         let encoded = engram_core::cut::encode_items(items)
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         let digest = engram_core::cut::items_digest(items)
             .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         let hub_route = !matches!(destination, SealDestination::Cloud);
         self.with_conn_fenced(|conn| {
-            let refused = |outcome| Ok(SealSessionCut { outcome, cancelled_floors: Vec::new() });
+            let refused = |outcome| Ok(Ok(SealSessionCut { outcome, cancelled_floors: Vec::new() }));
             let replay = match destination {
                 SealDestination::Cloud => seal_replay(conn, id, digest, None)?,
                 SealDestination::Hub(receiver) => {
@@ -1458,10 +1480,16 @@ impl EngramStore {
                 SealDestination::Archive(request) => archive_seal_replay(conn, id, digest, request.label_json, request.protection.ticket_fingerprint())?,
             };
             if let Some(outcome) = replay {
-                return sealed_reply(conn, id, outcome);
+                return sealed_reply(conn, id, outcome).map(Ok);
             }
             if matches!(destination, SealDestination::Archive(_)) && archives::archive_id_owner(conn, id)?.is_some() {
                 return refused(CutOutcome::refused("id_reused"));
+            }
+            if let Some(selected) = &selection {
+                let invalid = selected.invalid(conn, items)?;
+                if !invalid.is_empty() {
+                    return Ok(Err(RetrySeal(invalid)));
+                }
             }
             let sessions: std::collections::BTreeSet<_> = items.iter().map(|item| item.session_ref).collect();
             let mut hub_seq_heads = BTreeMap::new();
@@ -1496,7 +1524,7 @@ impl EngramStore {
                     }
                 }
             }
-            for item in items {
+            for (index, item) in items.iter().enumerate() {
                 let end = stream_end(conn, item)?;
                 let fail = |code: &str| refused(CutOutcome::Refused { code: code.into(), session_ref: Some(item.session_ref), stream: Some(item.stream.clone()), end });
                 if end.is_none() && (!hub_route || item.end_offset != 0) {
@@ -1520,9 +1548,13 @@ impl EngramStore {
                     }
                     let seq_head = hub_seq_heads[&cut_hex(&item.session_ref)];
                     let key = hub_floor_key(item);
-                    let Some(range) = index_source_range(conn, item, seq_head, None)? else {
+                    let start = selection.as_ref().and_then(|selected| selected.starts.get(&index).map(|start| start.floor));
+                    let Some(range) = index_source_range(conn, item, seq_head, start)? else {
                         return fail("cut_range_not_local");
                     };
+                    if selection.as_ref().is_some_and(|selected| !selected.matches_size(item, &range)) {
+                        return Ok(Err(RetrySeal(Vec::new())));
+                    }
                     if !payloads_available(conn, item, &range, fold_floors.get(&item.session_ref).copied().unwrap_or(0))? {
                         return fail("cut_range_not_local");
                     }
@@ -1554,7 +1586,7 @@ impl EngramStore {
             }
             let cancelled_floors = retention::cancel_unplanned_floors(conn, items)?;
             conn.execute("INSERT INTO session_cut_cancelled_floors(cut_id,data) VALUES(?1,?2)", params![id,serde_json::to_vec(&cancelled_floors).map_err(|e| index_error(&e.to_string()))?])?;
-            Ok(SealSessionCut { outcome: CutOutcome::Row(row), cancelled_floors })
+            Ok(Ok(SealSessionCut { outcome: CutOutcome::Row(row), cancelled_floors }))
         })
     }
 

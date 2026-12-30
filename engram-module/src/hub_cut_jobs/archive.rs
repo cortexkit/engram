@@ -208,12 +208,38 @@ pub(crate) fn seal(
                 label_json: &label_json,
                 created_at: crate::session_wall_now_ms(),
             };
+            use session_door::transfer_start;
             let SealSessionCut {
                 outcome,
                 cancelled_floors,
-            } = super::source::seal_store(state, store)?
-                .seal_archive_session_cut(id, items, ARCHIVE_NO_SENDING_BOX, &request)
-                .map_err(door_store)?;
+            } = transfer_start::seal(
+                state,
+                store,
+                id,
+                items,
+                |starts| {
+                    #[cfg(test)]
+                    transfer_start::before_commit_test_hook(starts);
+                    transfer_start::with_coverage(state, |coverage| {
+                        super::source::seal_store(state, store)?
+                            .seal_archive_transfer(
+                                id,
+                                items,
+                                ARCHIVE_NO_SENDING_BOX,
+                                &request,
+                                starts,
+                                coverage,
+                            )
+                            .map(Some)
+                            .map_err(door_store)
+                    })
+                },
+                || {
+                    super::source::seal_store(state, store)?
+                        .seal_archive_session_cut(id, items, ARCHIVE_NO_SENDING_BOX, &request)
+                        .map_err(door_store)
+                },
+            )?;
             cut_ops::row(outcome)?;
             Ok(cancelled_floors)
         };

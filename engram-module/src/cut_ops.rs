@@ -1,5 +1,6 @@
 //! Seal and move agent cuts through the shared hub.
 
+use crate::session_door::transfer_start;
 use crate::session_door::{invalid_field, require_entorhinal, unknown_method};
 use crate::{hub_cut_jobs, EngramState};
 use engram_core::{
@@ -347,15 +348,21 @@ fn seal(
         .ok_or_else(|| invalid_field("receiver"))?;
     let items = parse_items(params)?;
     let store = store(state)?;
-    if let Some(sealed) = store
-        .replay_session_seal(id, &items, Some(receiver))
-        .map_err(storage)?
-    {
+    let replay = || -> Result<Option<Value>> {
+        let Some(sealed) = store
+            .replay_session_seal(id, &items, Some(receiver))
+            .map_err(storage)?
+        else {
+            return Ok(None);
+        };
         if matches!(&sealed.outcome, CutOutcome::Row(row) if row.state == engram_store::CutState::Pending)
         {
             state.hub_cuts.retry_upload_now(id);
         }
-        return seal_reply(store, sealed);
+        seal_reply(store, sealed).map(Some)
+    };
+    if let Some(reply) = replay()? {
+        return Ok(reply);
     }
     let author = own_box_id()?;
     if receiver == author {
@@ -363,19 +370,57 @@ fn seal(
     }
     // Hold the session lanes so idle release cannot race the reservation.
     with_cut_lanes(state, &items, || {
+        if let Some(reply) = replay()? {
+            return Ok(reply);
+        }
         let identity = CutIdentity {
             author_box: author,
             cut_id: id,
             receiver_box: receiver,
         };
         let limit = state.hub_cuts.seal_size_limit();
-        if let Some(size) = estimate_hub_move(store, identity, &items)?.filter(|&size| size > limit)
-        {
-            return Err(move_too_large(size, limit));
-        }
-        let sealed = hub_cut_jobs::source::seal_store(state, store)?
-            .seal_hub_session_cut(id, &items, author, receiver)
-            .map_err(storage)?;
+        let check_size = |size| {
+            if size > limit {
+                Err(move_too_large(size, limit))
+            } else {
+                Ok(())
+            }
+        };
+        let sealed = transfer_start::seal(
+            state,
+            store,
+            id,
+            &items,
+            |starts| {
+                let Some(ranges) = store
+                    .hub_move_source_ranges_at(&items, starts)
+                    .map_err(storage)?
+                else {
+                    return Ok(None);
+                };
+                let manifest = move_manifest(identity, ranges);
+                let Some(size) = manifest_size(&manifest) else {
+                    return Ok(None);
+                };
+                check_size(size)?;
+                #[cfg(test)]
+                transfer_start::before_commit_test_hook(starts);
+                transfer_start::with_coverage(state, |coverage| {
+                    hub_cut_jobs::source::seal_store(state, store)?
+                        .seal_hub_transfer(identity, &items, starts, &manifest.items, coverage)
+                        .map(Some)
+                        .map_err(storage)
+                })
+            },
+            || {
+                if let Some(size) = estimate_hub_move(store, identity, &items)? {
+                    check_size(size)?;
+                }
+                hub_cut_jobs::source::seal_store(state, store)?
+                    .seal_hub_session_cut(id, &items, author, receiver)
+                    .map_err(storage)
+            },
+        )?;
         if matches!(sealed.outcome, CutOutcome::Row(_)) {
             state.hub_cuts.wake_uploads();
         }
@@ -393,16 +438,26 @@ fn estimate_hub_move(
     let Some(ranges) = store.hub_move_source_ranges(items).map_err(storage)? else {
         return Ok(None);
     };
+    Ok(manifest_size(&move_manifest(identity, ranges)))
+}
+
+fn move_manifest(
+    identity: CutIdentity,
+    ranges: Vec<(engram_core::cut::CutItem, engram_store::HubSourceRange)>,
+) -> engram_core::hub_cut::Manifest {
     let indexed = ranges
         .into_iter()
         .enumerate()
         .map(|(index, (item, range))| crate::hub_cut_jobs::manifest_item(range, index, &item))
         .collect();
-    let manifest = engram_core::hub_cut::Manifest::new(identity, indexed);
-    Ok(manifest
+    engram_core::hub_cut::Manifest::new(identity, indexed)
+}
+
+fn manifest_size(manifest: &engram_core::hub_cut::Manifest) -> Option<u64> {
+    manifest
         .encode()
         .ok()
-        .map(|encoded| manifest.estimated_store_bytes(encoded.len() as u64)))
+        .map(|encoded| manifest.estimated_store_bytes(encoded.len() as u64))
 }
 
 fn move_too_large(size: u64, limit: u64) -> Value {

@@ -69,6 +69,7 @@ mod upload_retry;
 pub(crate) struct Runtime {
     #[cfg(test)]
     pub(crate) seal_size_limit: Option<u64>,
+    pub(crate) transfer_starts: crate::session_door::transfer_start::Hints,
     // Closing a cut must know whether the uploader can still publish to it.
     // Neither holds this lock while waiting on the network.
     uploading: Mutex<Option<[u8; 16]>>,

@@ -1,5 +1,25 @@
 use super::*;
 
+pub(super) fn known_cloud_offset(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+    confirmed_seq: impl FnOnce(Option<&[u8]>) -> Result<u64, String>,
+) -> rusqlite::Result<u64> {
+    let journal: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT fold_recovery_journal FROM writer_fold_state WHERE session_ref=?1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let seq = confirmed_seq(journal.as_deref()).map_err(|error| index_error(&error))?;
+    Ok(retention::covered_offset(conn, session, stream, seq)?
+        .max(container_removal::covered_floor(conn, session, stream)?)
+        .unwrap_or(0))
+}
+
 impl EngramStore {
     pub(crate) fn with_visible_hub_history<T>(
         &self,
@@ -92,16 +112,10 @@ impl EngramStore {
         confirmed_seq: impl FnOnce(Option<&[u8]>) -> Result<u64, String>,
     ) -> Result<(u64, u64), EngramStoreError> {
         self.with_visible_hub_history(session, |conn| {
-            let journal: Option<Vec<u8>> = conn.query_row(
-                "SELECT fold_recovery_journal FROM writer_fold_state WHERE session_ref=?1",
-                params![session], |row| row.get(0)).optional()?.flatten();
-            let seq = confirmed_seq(journal.as_deref()).map_err(|error| index_error(&error))?;
             let end = conn.query_row(
                 "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
                 params![session, stream], |row| row.get::<_, i64>(0)).optional()?.unwrap_or(0) as u64;
-            let cloud = retention::covered_offset(conn, session, stream, seq)?
-                .max(container_removal::covered_floor(conn, session, stream)?)
-                .unwrap_or(0);
+            let cloud = known_cloud_offset(conn, session, stream, confirmed_seq)?;
             Ok((end, cloud))
         })
     }
