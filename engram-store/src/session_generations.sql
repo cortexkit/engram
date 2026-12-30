@@ -98,6 +98,13 @@ CREATE TABLE session_cut_stream_baselines (
     payload_present_bytes INTEGER NOT NULL CHECK(payload_present_bytes>=0),
     retirement_proof TEXT CHECK(retirement_proof IN ('superseded_transfer','aborted_empty_import')),
     retirement_cut_id BLOB CHECK(length(retirement_cut_id)=16),
+    history_revision INTEGER NOT NULL CHECK(history_revision>=0),
+    floor_present INTEGER NOT NULL CHECK(floor_present IN (0,1)),
+    lowest_new_seq INTEGER CHECK(lowest_new_seq>0),
+    clear_floor INTEGER CHECK(clear_floor>live_floor),
+    clear_chaining BLOB CHECK(length(clear_chaining)=32),
+    clear_tail BLOB CHECK(length(clear_tail)=clear_floor%64),
+    CHECK((clear_floor IS NULL)=(clear_chaining IS NULL) AND (clear_floor IS NULL)=(clear_tail IS NULL)),
     CHECK((arrived_sha_chaining IS NULL)=(arrived_sha_tail IS NULL)),
     CHECK((retirement_proof IS NULL)=(retirement_cut_id IS NULL)),
     PRIMARY KEY(cut_id,session_ref,stream),
@@ -112,9 +119,126 @@ CREATE TABLE session_cut_parts (
     unstreamed_state BLOB,
     lowest_new_seq INTEGER CHECK(lowest_new_seq>0),
     progress_seq INTEGER,
+    history_revision INTEGER CHECK(history_revision>=0),
+    rebuild INTEGER NOT NULL DEFAULT 0 CHECK(rebuild IN (0,1)),
     PRIMARY KEY(cut_id,session_ref),
     FOREIGN KEY(cut_id,session_ref) REFERENCES session_cut_generations(cut_id,session_ref)
 ) STRICT;
+
+-- There is at most one importing or taken staged cut per session. A history
+-- write normally only probes this key; writes to the candidate never count.
+CREATE TABLE session_staged_live_revisions (
+    session_ref BLOB PRIMARY KEY CHECK(length(session_ref)=16),
+    cut_id BLOB NOT NULL,
+    live_generation INTEGER CHECK(live_generation>0),
+    revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0),
+    latch_changed INTEGER NOT NULL DEFAULT 0 CHECK(latch_changed IN (0,1)),
+    FOREIGN KEY(cut_id,session_ref) REFERENCES session_cut_generations(cut_id,session_ref)
+) STRICT;
+CREATE INDEX session_staged_live_revisions_cut ON session_staged_live_revisions(cut_id);
+
+-- A later latch cannot become a proof for a cut, even if it is removed again
+-- before the next import attempt. Current handoff checks normally prevent this.
+CREATE TRIGGER session_stage_latch_insert AFTER INSERT ON session_hub_latches
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=NEW.session_ref)
+BEGIN
+    UPDATE session_staged_live_revisions SET latch_changed=1 WHERE session_ref=NEW.session_ref;
+END;
+CREATE TRIGGER session_stage_latch_change AFTER UPDATE ON session_hub_latches
+WHEN NEW.cut_id<>OLD.cut_id OR NEW.session_ref<>OLD.session_ref
+BEGIN
+    UPDATE session_staged_live_revisions SET latch_changed=1 WHERE session_ref IN (OLD.session_ref,NEW.session_ref);
+END;
+CREATE TRIGGER session_stage_latch_delete AFTER DELETE ON session_hub_latches
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=OLD.session_ref)
+BEGIN
+    UPDATE session_staged_live_revisions SET latch_changed=1 WHERE session_ref=OLD.session_ref;
+END;
+
+CREATE TRIGGER session_stage_original_wal_records_insert AFTER INSERT ON session_original_wal_records
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=NEW.session_ref AND live_generation IS NULL)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=NEW.session_ref;
+END;
+CREATE TRIGGER session_stage_original_wal_records_update AFTER UPDATE ON session_original_wal_records
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=OLD.session_ref AND live_generation IS NULL)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=OLD.session_ref;
+END;
+CREATE TRIGGER session_stage_original_wal_records_delete AFTER DELETE ON session_original_wal_records
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=OLD.session_ref AND live_generation IS NULL)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=OLD.session_ref;
+END;
+CREATE TRIGGER session_stage_original_wal_records_update_move AFTER UPDATE ON session_original_wal_records
+WHEN (NEW.session_ref IS NOT OLD.session_ref)
+    AND EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=NEW.session_ref AND live_generation IS NULL)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=NEW.session_ref;
+END;
+CREATE TRIGGER session_stage_original_record_index_insert AFTER INSERT ON session_original_record_index
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=NEW.session_ref AND live_generation IS NULL)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=NEW.session_ref;
+END;
+CREATE TRIGGER session_stage_original_record_index_update AFTER UPDATE ON session_original_record_index
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=OLD.session_ref AND live_generation IS NULL)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=OLD.session_ref;
+END;
+CREATE TRIGGER session_stage_original_record_index_delete AFTER DELETE ON session_original_record_index
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=OLD.session_ref AND live_generation IS NULL)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=OLD.session_ref;
+END;
+CREATE TRIGGER session_stage_original_record_index_update_move AFTER UPDATE ON session_original_record_index
+WHEN (NEW.session_ref IS NOT OLD.session_ref)
+    AND EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=NEW.session_ref AND live_generation IS NULL)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=NEW.session_ref;
+END;
+CREATE TRIGGER session_stage_generation_wal_records_insert AFTER INSERT ON session_generation_wal_records
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=NEW.session_ref AND live_generation=NEW.generation_id)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=NEW.session_ref;
+END;
+CREATE TRIGGER session_stage_generation_wal_records_update AFTER UPDATE ON session_generation_wal_records
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=OLD.session_ref AND live_generation=OLD.generation_id)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=OLD.session_ref;
+END;
+CREATE TRIGGER session_stage_generation_wal_records_delete AFTER DELETE ON session_generation_wal_records
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=OLD.session_ref AND live_generation=OLD.generation_id)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=OLD.session_ref;
+END;
+CREATE TRIGGER session_stage_generation_wal_records_update_move AFTER UPDATE ON session_generation_wal_records
+WHEN (NEW.session_ref IS NOT OLD.session_ref OR NEW.generation_id<>OLD.generation_id)
+    AND EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=NEW.session_ref AND live_generation=NEW.generation_id)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=NEW.session_ref;
+END;
+CREATE TRIGGER session_stage_generation_record_index_insert AFTER INSERT ON session_generation_record_index
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=NEW.session_ref AND live_generation=NEW.generation_id)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=NEW.session_ref;
+END;
+CREATE TRIGGER session_stage_generation_record_index_update AFTER UPDATE ON session_generation_record_index
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=OLD.session_ref AND live_generation=OLD.generation_id)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=OLD.session_ref;
+END;
+CREATE TRIGGER session_stage_generation_record_index_delete AFTER DELETE ON session_generation_record_index
+WHEN EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=OLD.session_ref AND live_generation=OLD.generation_id)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=OLD.session_ref;
+END;
+CREATE TRIGGER session_stage_generation_record_index_update_move AFTER UPDATE ON session_generation_record_index
+WHEN (NEW.session_ref IS NOT OLD.session_ref OR NEW.generation_id<>OLD.generation_id)
+    AND EXISTS (SELECT 1 FROM session_staged_live_revisions WHERE session_ref=NEW.session_ref AND live_generation=NEW.generation_id)
+BEGIN
+    UPDATE session_staged_live_revisions SET revision=revision+1 WHERE session_ref=NEW.session_ref;
+END;
 
 CREATE TABLE session_held_ranges (
     generation_id INTEGER NOT NULL CHECK(generation_id>=0),
@@ -169,6 +293,7 @@ CREATE TABLE session_staged_takeover_streams (
     state TEXT NOT NULL CHECK(state IN ('pending','imported')),
     progress_seq INTEGER,
     local_progress_seq INTEGER,
+    rebuild INTEGER NOT NULL DEFAULT 0 CHECK(rebuild IN (0,1)),
     PRIMARY KEY(cut_id,object_index)
 ) STRICT;
 CREATE TABLE session_staged_archive_restore_links (

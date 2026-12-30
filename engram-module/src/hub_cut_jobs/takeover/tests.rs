@@ -203,6 +203,7 @@ mod continuation;
 mod disk_full;
 mod import_chunks;
 mod retry;
+mod staged_read;
 
 #[tokio::test]
 async fn hub_seal_refuses_a_container_while_the_receiver_import_is_in_progress() {

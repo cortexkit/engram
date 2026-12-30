@@ -55,12 +55,91 @@ fn empty_streams(
         let floor = get_optional_unsigned(row, 2)?
             .map(|floor| Ok::<_, rusqlite::Error>((floor, row.get(3)?, row.get(4)?)))
             .transpose()?;
-        if end.unwrap_or(0) != 0 || floor.as_ref().is_some_and(|f| f.0 != 0) {
-            return Err(store_conflict("cut_import_conflict"));
-        }
         empty.push((stream, end, floor));
     }
     Ok(empty)
+}
+
+pub(super) fn baseline_matches(
+    conn: &rusqlite::Connection,
+    cut: [u8; 16],
+    session: [u8; 16],
+    named: &BTreeSet<String>,
+) -> rusqlite::Result<bool> {
+    let (inventory, same): (Vec<u8>, bool) = conn.query_row(
+        "SELECT p.stream_inventory, p.history_revision=r.revision AND r.live_generation IS
+            (SELECT generation_id FROM session_live_generations WHERE session_ref=?2)
+         FROM session_cut_parts p JOIN session_staged_live_revisions r USING(cut_id,session_ref)
+         WHERE cut_id=?1 AND session_ref=?2 AND p.state='complete'",
+        params![cut, session],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if !same {
+        return Ok(false);
+    }
+    let raw = serde_json::from_slice::<Vec<EmptyStream>>(&inventory)
+        .map_err(|e| index_error(&e.to_string()))?;
+    let current = empty_streams(conn, session, named)?;
+    // Lifecycle maintenance may remove an empty stream. It cannot create
+    // one, or change the state of one that still exists.
+    Ok(current.iter().all(|row| {
+        raw.binary_search_by(|old| old.0.cmp(&row.0))
+            .is_ok_and(|idx| raw[idx] == *row)
+    }))
+}
+
+struct PartBaseline {
+    generation: SessionHistoryGeneration,
+    attempt: baseline::AttemptStamp,
+    named: BTreeSet<String>,
+    empty: Vec<EmptyStream>,
+}
+
+impl PartBaseline {
+    fn read(
+        conn: &rusqlite::Connection,
+        cut: [u8; 16],
+        session: [u8; 16],
+    ) -> rusqlite::Result<Self> {
+        let history = resolve_history(conn, HistoryScope::Live(session))?;
+        let named = manifest_streams(conn, cut, session)?;
+        let streams = serde_json::to_string(&named).map_err(|e| index_error(&e.to_string()))?;
+        let other: bool = conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {} WHERE session_ref=?1 AND stream NOT IN (SELECT value FROM json_each(?2)))", history.index),
+            params![session, streams], |r| r.get(0),
+        )?;
+        if other {
+            return Err(store_conflict("cut_import_conflict"));
+        }
+        visit_unindexed_wal(conn, session, |_, frame| {
+            if !named.contains(frame.stream) {
+                return Err(store_conflict("cut_import_conflict"));
+            }
+            Ok(())
+        })?;
+        let empty = empty_streams(conn, session, &named)?;
+        if empty.iter().any(|(_, end, floor)| {
+            end.unwrap_or(0) != 0 || floor.as_ref().is_some_and(|f| f.0 != 0)
+        }) {
+            return Err(store_conflict("cut_import_conflict"));
+        }
+        Ok(Self {
+            generation: history.generation(),
+            attempt: baseline::AttemptStamp::read(conn, session)?,
+            empty,
+            named,
+        })
+    }
+
+    fn check(&self, conn: &rusqlite::Connection, session: [u8; 16]) -> rusqlite::Result<()> {
+        if !self.attempt.matches(conn, session)?
+            || self.generation != resolve_history(conn, HistoryScope::Live(session))?.generation()
+            || self.empty != empty_streams(conn, session, &self.named)?
+        {
+            return Err(index_error("live session part changed during copy"));
+        }
+        Ok(())
+    }
 }
 
 type PartRows = Vec<(i64, Vec<u8>)>;
@@ -181,6 +260,15 @@ impl EngramStore {
         session: [u8; 16],
         mut on_progress: impl FnMut(),
     ) -> Result<(), EngramStoreError> {
+        self.repair_invalidated(cut, session)?;
+        let Some(baseline) = self.read_staging(|conn| {
+            pending_part(conn, cut, session)?
+                .map(|_| PartBaseline::read(conn, cut, session))
+                .transpose()
+        })?
+        else {
+            return Ok(());
+        };
         let mut after = None;
         let (mut verified, mut missing, mut repair) = (0, false, false);
         loop {
@@ -188,6 +276,7 @@ impl EngramStore {
                 let Some(generation) = pending_part(conn, cut, session)? else {
                     return Ok(None);
                 };
+                baseline.check(conn, session)?;
                 let page = local_page(conn, session, after)?;
                 for (seq, raw) in &page {
                     match part_record(conn, generation, *seq, raw)? {
@@ -217,9 +306,11 @@ impl EngramStore {
         }
         while repair {
             let removed = self.with_conn_fenced(|conn| {
-                pending_part(conn, cut, session)?
-                    .map(|generation| delete_owned_batch(conn, generation, PART_OWNER))
-                    .transpose()
+                let Some(generation) = pending_part(conn, cut, session)? else {
+                    return Ok(None);
+                };
+                baseline.check(conn, session)?;
+                delete_owned_batch(conn, generation, PART_OWNER).map(Some)
             })?;
             let Some(removed) = removed else {
                 return Ok(());
@@ -231,6 +322,7 @@ impl EngramStore {
         loop {
             let result = self.with_conn_fenced(|conn| {
                 let Some(generation) = pending_part(conn, cut, session)? else { return Ok(None); };
+                baseline.check(conn, session)?;
                 let page = local_page(conn, session, after)?;
                 let mut high = None;
                 for (seq, raw) in &page {
@@ -262,26 +354,23 @@ impl EngramStore {
             };
             after = Some(next);
         }
-        self.complete_session_part(cut, session, count, bytes, after)
+        self.complete_session_part(cut, session, &baseline, count, bytes, after)
     }
 
     fn complete_session_part(
         &self,
         cut: [u8; 16],
         session: [u8; 16],
+        baseline: &PartBaseline,
         count: usize,
         bytes: u64,
         last_seq: Option<i64>,
     ) -> Result<(), EngramStoreError> {
-        let (named, empty) = self.read_staging(|conn| {
-            let named = manifest_streams(conn, cut, session)?;
-            let empty = empty_streams(conn, session, &named)?;
-            Ok((named, empty))
-        })?;
-        let allowed: Vec<_> = named
+        let allowed: Vec<_> = baseline
+            .named
             .iter()
             .map(String::as_str)
-            .chain(empty.iter().map(|row| row.0.as_str()))
+            .chain(baseline.empty.iter().map(|row| row.0.as_str()))
             .collect();
         let allowed = serde_json::to_string(&allowed).map_err(|e| index_error(&e.to_string()))?;
         // A clear can remove an empty stream between attempts. Repair only
@@ -293,6 +382,7 @@ impl EngramStore {
             loop {
                 let removed = self.with_conn_fenced(|conn| {
                     let Some(generation) = pending_part(conn, cut, session)? else {return Ok(None);};
+                    baseline.check(conn, session)?;
                     conn.execute(&format!("DELETE FROM {table} WHERE generation_id=?1 AND stream IN (
                         SELECT stream FROM {table} WHERE generation_id=?1 AND stream NOT IN (SELECT value FROM json_each(?2)) ORDER BY stream LIMIT 256)"),
                         params![generation, allowed]).map(Some)
@@ -304,11 +394,12 @@ impl EngramStore {
                 }
             }
         }
-        for page in empty.chunks(256) {
+        for page in baseline.empty.chunks(256) {
             let active = self.with_conn_fenced(|conn| {
                 let Some(generation) = pending_part(conn, cut, session)? else {
                     return Ok(false);
                 };
+                baseline.check(conn, session)?;
                 copy_empty(conn, generation, session, page)?;
                 Ok(true)
             })?;
@@ -318,12 +409,13 @@ impl EngramStore {
         }
         self.with_conn_fenced(|conn| {
             let Some(generation) = pending_part(conn, cut, session)? else {return Ok(());};
-            if staged_counts(conn, generation, PART_OWNER)? != (count, 0) || empty_streams(conn, session, &named)? != empty {
+            baseline.check(conn, session)?;
+            if staged_counts(conn, generation, PART_OWNER)? != (count, 0) {
                 return Err(index_error("session part changed during copy"));
             }
-            let inventory = serde_json::to_vec(&empty).map_err(|e| index_error(&e.to_string()))?;
+            let inventory = serde_json::to_vec(&baseline.empty).map_err(|e| index_error(&e.to_string()))?;
             let state = serde_json::to_vec(&(count, bytes, last_seq)).map_err(|e| index_error(&e.to_string()))?;
-            conn.execute("UPDATE session_cut_parts SET state='complete',stream_inventory=?3,unstreamed_state=?4 WHERE cut_id=?1 AND session_ref=?2", params![cut, session, inventory, state])?;
+            conn.execute("UPDATE session_cut_parts SET state='complete',stream_inventory=?3,unstreamed_state=?4,history_revision=?5 WHERE cut_id=?1 AND session_ref=?2", params![cut, session, inventory, state, baseline.attempt.revision])?;
             maybe_taken(conn, cut)
         })
     }

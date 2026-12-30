@@ -295,7 +295,7 @@ impl JoinPlan {
         let floor = live.floor_state()?;
         let (proof, proving_cut) =
             if live.floor_offset() < live.arrived_end && live.arrived_end < item.floor {
-                retirement_proof(conn, item, live, self.arrived.as_ref())?
+                retirement_proof(conn, cut, item, live, self.arrived.as_ref())?
                     .map_or((None, None), |(proof, id)| (Some(proof), Some(id)))
             } else {
                 (None, None)
@@ -308,18 +308,21 @@ impl JoinPlan {
         conn.execute(
             "INSERT INTO session_cut_stream_baselines(cut_id,session_ref,stream,live_floor,floor_sha_chaining,floor_sha_tail,stored_end,
                 arrived_end,arrived_sha_chaining,arrived_sha_tail,highest_local_seq,payload_present_from,payload_present_count,payload_present_bytes,
-                retirement_proof,retirement_cut_id)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+                 retirement_proof,retirement_cut_id,history_revision,floor_present,lowest_new_seq)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
              ON CONFLICT(cut_id,session_ref,stream) DO UPDATE SET live_floor=excluded.live_floor,
                 floor_sha_chaining=excluded.floor_sha_chaining,floor_sha_tail=excluded.floor_sha_tail,stored_end=excluded.stored_end,
                 arrived_end=excluded.arrived_end,arrived_sha_chaining=excluded.arrived_sha_chaining,arrived_sha_tail=excluded.arrived_sha_tail,
                 highest_local_seq=excluded.highest_local_seq,payload_present_from=excluded.payload_present_from,
                 payload_present_count=excluded.payload_present_count,payload_present_bytes=excluded.payload_present_bytes,
-                retirement_proof=excluded.retirement_proof,retirement_cut_id=excluded.retirement_cut_id",
+                 retirement_proof=excluded.retirement_proof,retirement_cut_id=excluded.retirement_cut_id,
+                 history_revision=excluded.history_revision,floor_present=excluded.floor_present,
+                 lowest_new_seq=excluded.lowest_new_seq,clear_floor=NULL,clear_chaining=NULL,clear_tail=NULL",
             params![cut, item.session_ref, item.stream, sql_u64(floor.len())?, floor.chaining_value(), floor.tail(),
                 live.stored_end.map(sql_u64).transpose()?, sql_u64(live.arrived_end)?,
                 self.arrived.as_ref().map(RunningSha256::chaining_value), self.arrived.as_ref().map(RunningSha256::tail),
-                sql_u64(live.highest_seq)?, sql_u64(present_from)?, sql_u64(self.present_count)?, sql_u64(self.present_bytes)?, proof, proving_cut],
+                sql_u64(live.highest_seq)?, sql_u64(present_from)?, sql_u64(self.present_count)?, sql_u64(self.present_bytes)?, proof, proving_cut,
+                live.attempt()?.revision, live.floor.is_some(), self.lowest_new_seq.map(sql_u64).transpose()?],
         )?;
         Ok(())
     }
@@ -367,26 +370,29 @@ type RetirementProof = (&'static str, [u8; 16]);
 
 fn retirement_proof(
     conn: &rusqlite::Connection,
+    cut: [u8; 16],
     item: &HubImportItem<'_>,
     live: &LiveExtent,
     arrived: Option<&RunningSha256>,
 ) -> rusqlite::Result<Option<RetirementProof>> {
-    let latch = conn
-        .query_row(
-            "SELECT cut_id FROM session_hub_latches WHERE session_ref=?1",
-            [item.session_ref],
-            |r| fixed_bytes(r.get(0)?, "invalid hub latch"),
-        )
-        .optional()?;
+    let latch = baseline::saved_latch(conn, cut, item.session_ref)?;
     if let Some(id) = latch {
         if let Some(row) = cut_load(conn, id)? {
             if row.local
                 && (row.handoff_started || !row.handoff.is_empty())
-                && snapshot_matches(&row, item, live, arrived)?
+                && snapshot_matches(
+                    &row,
+                    item.session_ref,
+                    item.stream,
+                    live.floor_offset(),
+                    arrived,
+                )?
             {
                 return Ok(Some(("superseded_transfer", id)));
             }
-            if live.generation.sql_id().is_none() && aborted_empty_import(conn, &row, item)? {
+            if live.generation.sql_id().is_none()
+                && aborted_empty_import(conn, &row, item.session_ref, item.stream)?
+            {
                 return Ok(Some(("aborted_empty_import", id)));
             }
         }
@@ -408,7 +414,13 @@ fn retirement_proof(
     while let Some(id) = ids.next()? {
         let id = fixed_bytes(id.get(0)?, "invalid accepted cut id")?;
         if let Some(row) = cut_load(conn, id)? {
-            if snapshot_matches(&row, item, live, arrived)? {
+            if snapshot_matches(
+                &row,
+                item.session_ref,
+                item.stream,
+                live.floor_offset(),
+                arrived,
+            )? {
                 return Ok(Some(("superseded_transfer", id)));
             }
         }
@@ -418,8 +430,9 @@ fn retirement_proof(
 
 fn snapshot_matches(
     row: &CutRow,
-    item: &HubImportItem<'_>,
-    live: &LiveExtent,
+    session: [u8; 16],
+    stream: &str,
+    floor: u64,
     arrived: Option<&RunningSha256>,
 ) -> rusqlite::Result<bool> {
     let Some(state) = arrived else {
@@ -427,24 +440,25 @@ fn snapshot_matches(
     };
     let digest = state.finish();
     Ok(cut_items(row)?.iter().any(|old| {
-        old.session_ref == item.session_ref
-            && old.stream == item.stream
-            && old.end_offset == live.arrived_end
+        old.session_ref == session
+            && old.stream == stream
+            && old.end_offset == state.len()
             && old.digest == digest
             && row
                 .hub_manifest_floor(old)
-                .is_ok_and(|start| start <= live.floor_offset())
+                .is_ok_and(|start| start <= floor)
     }))
 }
 
 fn aborted_empty_import(
     conn: &rusqlite::Connection,
     row: &CutRow,
-    item: &HubImportItem<'_>,
+    session: [u8; 16],
+    stream: &str,
 ) -> rusqlite::Result<bool> {
     let Some(old) = cut_items(row)?
         .into_iter()
-        .find(|old| old.session_ref == item.session_ref && old.stream == item.stream)
+        .find(|old| old.session_ref == session && old.stream == stream)
     else {
         return Ok(false);
     };
@@ -459,4 +473,35 @@ fn aborted_empty_import(
          WHERE s.cut_id=?1 AND s.object_index=?2 AND s.empty_at_start=1 AND j.phase='aborted')",
         params![row.cut_id, sql_u64(*index)?], |r| r.get(0),
     )
+}
+
+pub(super) fn recheck_retirement(
+    conn: &rusqlite::Connection,
+    item: &CutItem,
+    latch: Option<[u8; 16]>,
+    proof: (&str, [u8; 16]),
+    floor: u64,
+    arrived: Option<&RunningSha256>,
+) -> rusqlite::Result<bool> {
+    let (kind, id) = proof;
+    let Some(row) = cut_load(conn, id)? else {
+        return Ok(false);
+    };
+    if kind == "aborted_empty_import" {
+        return Ok(
+            latch == Some(id) && aborted_empty_import(conn, &row, item.session_ref, &item.stream)?
+        );
+    }
+    if row.local {
+        if latch != Some(id) || (!row.handoff_started && row.handoff.is_empty()) {
+            return Ok(false);
+        }
+    } else {
+        let jobs = ReceiverMode::for_cut(conn, id)?.jobs();
+        let accepted: bool = conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {jobs} WHERE cut_id=?1 AND phase IN ('accepted','released'))"), [id], |r| r.get(0))?;
+        if !accepted {
+            return Ok(false);
+        }
+    }
+    snapshot_matches(&row, item.session_ref, &item.stream, floor, arrived)
 }

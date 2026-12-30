@@ -12,6 +12,8 @@ use super::{
 };
 
 mod import;
+mod receiver_read;
+pub use receiver_read::{HubReceiverManifest, HubReceiverPage};
 pub(crate) mod receiver_mode;
 mod staged;
 use receiver_mode::{receiver_jobs, ReceiverMode};
@@ -279,6 +281,7 @@ pub(crate) const KEPT_LOCAL_SESSION_TABLES: &[&str] = &[
     "session_generation_stream_floors",
     "session_cut_stream_baselines",
     "session_cut_parts",
+    "session_staged_live_revisions",
     "session_held_ranges",
     "session_container_records",
     "session_container_deletion_numbers",
@@ -435,6 +438,7 @@ fn promote_pruned_floors(
     }
     for ((session, stream), (end, chaining, tail)) in highest {
         let session = fixed_bytes::<16>(session, "invalid record-index session")?;
+        staged::note_clear_floor(conn, session, &stream, end, &chaining, &tail)?;
         lost::record(conn, session, &stream, end)?;
         let floors = resolve_history(conn, HistoryScope::Live(session))?.floors;
         conn.execute(
@@ -923,28 +927,6 @@ fn read_source_range(
     take: std::ops::Range<u64>,
 ) -> rusqlite::Result<Option<HubSourceRange>> {
     walk_source_range(conn, history, item, seq_head, frozen_floor, Some(take))
-}
-
-fn read_receiver_range(
-    conn: &rusqlite::Connection,
-    row: &CutRow,
-    item: &CutItem,
-    take: std::ops::Range<u64>,
-) -> rusqlite::Result<Option<HubSourceRange>> {
-    let seq_head = row
-        .hub_seq_heads
-        .get(&cut_hex(&item.session_ref))
-        .copied()
-        .ok_or_else(|| index_error("missing takeover sequence head"))?;
-    // An import that an earlier version finished can have kept a local floor
-    // above the manifest's, so the floor is not compared with it.
-    let history = resolve_history(conn, HistoryScope::Cut(item.session_ref, row.cut_id))?;
-    if ReceiverMode::for_cut(conn, row.cut_id)? == ReceiverMode::Staged
-        && history.generation().sql_id().is_none()
-    {
-        return Err(index_error("staged range has no candidate generation"));
-    }
-    read_source_range(conn, &history, item, seq_head, None, take)
 }
 
 /// A stream's floor, with the SHA-256 state of its bytes `[0, floor)`.
@@ -2629,8 +2611,12 @@ pub struct HubTakeoverFailure {
 
 impl HubTakeoverFailure {
     pub fn retryable(&self) -> bool {
+        Self::retryable_code(&self.code)
+    }
+
+    fn retryable_code(code: &str) -> bool {
         matches!(
-            self.code.as_str(),
+            code,
             "unavailable" | "hub_unavailable" | "receiver_disk_full"
         )
     }
@@ -2914,6 +2900,12 @@ fn record_receipt(conn: &rusqlite::Connection, id: [u8; 16], name: &str) -> rusq
 }
 
 fn drop_receiver_protections(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<()> {
+    if session_history::generations_ready(conn)? {
+        conn.execute(
+            "DELETE FROM session_staged_live_revisions WHERE cut_id=?1",
+            [id],
+        )?;
+    }
     for table in [
         "session_hub_receiver_fences",
         "session_hub_receiver_reservations",
@@ -3185,6 +3177,7 @@ impl EngramStore {
                 HubTakeoverPhase::Taken => {}
             }
             if mode == ReceiverMode::Staged {
+                staged::check_accept_baselines(conn, id)?;
                 // Until acceptance can switch the whole cut atomically, leave
                 // it taken and retryable without changing the live history.
                 return Err(store_conflict("unavailable"));
@@ -3266,64 +3259,6 @@ impl EngramStore {
             )?;
             Ok(ReleasedCutOutcome::Published)
         })
-    }
-
-    pub fn read_hub_receiver_range(
-        &self,
-        id: [u8; 16],
-        item: &CutItem,
-        take: std::ops::Range<u64>,
-    ) -> Result<Option<HubSourceRange>, EngramStoreError> {
-        self.require_session_scope(item.session_ref)?;
-        self.inner
-            .with_conn_snapshot(|conn| {
-                let row = cut_load(conn, id)?.ok_or_else(|| index_error("missing takeover cut"))?;
-                let Some(canonical_index) = cut_items(&row)?.iter().position(|stored| stored == item) else {
-                    return Ok(None);
-                };
-                // Earlier manifests used the canonical cut item order.
-                let index = row.hub_stream_indexes.get(&hub_floor_key(item)).copied().unwrap_or(canonical_index);
-                let streams = ReceiverMode::for_cut(conn, id)?.streams();
-                let imported = conn.query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM {streams} WHERE cut_id=?1 AND object_index=?2 AND state='imported')"),
-                    params![id, sql_u64(index)?], |r| r.get::<_, bool>(0),
-                )?;
-                if !imported {
-                    return Ok(None);
-                }
-                read_receiver_range(conn, &row, item, take)
-            })
-            .map_err(Into::into)
-    }
-
-    /// Floors in verified manifest order. Pending streams use the manifest;
-    /// imported streams use the same local range check as a cut-bound read.
-    pub fn hub_receiver_read_floors(
-        &self,
-        job: &HubTakeover,
-    ) -> Result<Vec<u64>, EngramStoreError> {
-        self.inner
-            .with_conn_snapshot(|conn| {
-                let row =
-                    cut_load(conn, job.id)?.ok_or_else(|| index_error("missing takeover cut"))?;
-                job.items
-                    .iter()
-                    .zip(&job.imported)
-                    .map(|(item, imported)| {
-                        let manifest_floor = row
-                            .hub_manifest_floor(item)
-                            .map_err(|e| index_error(&e.to_string()))?;
-                        if !imported || item.end_offset == 0 {
-                            return Ok(manifest_floor);
-                        }
-                        // An empty page checks the end digest without loading payload bytes.
-                        read_receiver_range(conn, &row, item, item.end_offset..item.end_offset)?
-                            .map(|range| range.floor)
-                            .ok_or_else(|| index_error("missing imported cut range"))
-                    })
-                    .collect()
-            })
-            .map_err(Into::into)
     }
 
     pub fn running_hub_takeovers(&self) -> Result<Vec<[u8; 16]>, EngramStoreError> {
