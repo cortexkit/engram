@@ -339,6 +339,13 @@ impl engram_core::restore::ChunkSource for StartupRecoverySource {
 }
 
 impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
+    fn record_preparation_started(
+        &mut self,
+        entry_id: &str,
+    ) -> Result<(), engram_core::restore::RestoreError> {
+        self.record(entry_id, engram_core::restore::RestoreState::Prepared)
+    }
+
     fn preparation(&self, entry_id: &str) -> Option<engram_core::restore::PreparedEntry> {
         self.detail.preparations.get(entry_id).cloned()
     }

@@ -261,6 +261,10 @@ are `delete`. After `restore.run` commits an entry, an undo cleanup failure
 does not undo the restore: the optional reply field `cleanupPending` lists its
 entry id alongside the ordinary `restored` list. Boot retries that cleanup.
 
+`Prepared` means nothing of that entry is installed. Engram records its
+scratch location before writing so that boot can reclaim even a partial
+first entry. Only the separate evidence recorded after materialization proves
+the replacement is verified; a `Prepared` row without it cannot be installed.
 A prepared tree matches the journal only when it has exactly the recorded
 files and links, with their kinds, lengths and digests. Link targets are
 checked without following them. Unexpected directories, even empty ones,

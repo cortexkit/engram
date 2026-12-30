@@ -57,6 +57,11 @@ const INCOMPLETE_ABSENT_UNDO_SUFFIX: &str = ".engram-absent-incomplete";
 pub trait RestoreJournal {
     fn record(&mut self, entry_id: &str, state: RestoreState) -> Result<(), RestoreError>;
     fn states(&self) -> BTreeMap<String, RestoreState>;
+    /// Record scratch ownership before creating it when the journal is what
+    /// allows startup to find and reclaim an interrupted preparation.
+    fn record_preparation_started(&mut self, _entry_id: &str) -> Result<(), RestoreError> {
+        Ok(())
+    }
     /// Persist verification evidence atomically with the state transition.
     fn record_preparation(
         &mut self,
@@ -106,6 +111,8 @@ pub struct PreparedNode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreState {
+    /// Nothing of the entry is installed. Its scratch may still be incomplete;
+    /// only separate preparation evidence proves materialization was verified.
     Prepared,
     /// Durable INTENT recorded before any live-tree mutation
     /// (journal-before-mutation). A crash anywhere in the install
@@ -134,6 +141,9 @@ pub use planning::{plan_restore_preview, validate_entries_for_restore, RestorePr
 #[path = "restore/rollback.rs"]
 mod rollback;
 use rollback::{plan_preimage_matches, record_post_swap_state};
+#[cfg(feature = "test-support")]
+#[path = "restore/preparation_test_support.rs"]
+pub mod preparation_test_support;
 
 #[path = "restore_recovery.rs"]
 mod recovery;
@@ -1690,6 +1700,7 @@ impl RestoreRun<'_> {
             let mut preparation = PreparedEntry::default();
             let tmp = self.temp_root(&entry.entry_id)?;
             refuse_symlinks_beneath(self.scratch_dir(&entry.entry_id), &tmp)?;
+            journal.record_preparation_started(&entry.entry_id)?;
             let mut changed = ChangedDirectories::default();
             let file_root = crate::repo_backup::file_basename(&entry.entry_id).is_some();
             changed.create_dir_all(if file_root {
@@ -1823,6 +1834,8 @@ impl RestoreRun<'_> {
                         RestoreError::ValidationFailed("restore length overflow".into())
                     })?;
                     fh.write_all(&piece)?;
+                    #[cfg(feature = "test-support")]
+                    preparation_test_support::after_write();
                 }
                 let digest = *hasher.finalize().as_bytes();
                 if raw_len != item.raw_len || digest != item.digest {
