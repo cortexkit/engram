@@ -4,18 +4,65 @@ use serde::{Deserialize, Serialize};
 
 use super::{Directory, Payload, DESCRIPTOR};
 
-/// A metadata-only receipt for the tree whose bytes were verified when written.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(in crate::restore_runtime) struct FolderShape(BTreeMap<String, Child>);
-
+/// A metadata-only receipt for the tree whose bytes were verified when written:
+/// one digest over every name, kind and file size. A folder can hold hundreds of
+/// thousands of files, and the record with the receipts is read every few
+/// seconds during a restore, so it doesn't list them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::restore_runtime) struct FolderShape(String);
+
+#[derive(Default)]
+struct Tree(BTreeMap<String, Child>);
+
 enum Child {
-    Directory(FolderShape),
+    Directory(Tree),
     File(u64),
 }
 
 impl FolderShape {
     pub(super) fn staged(dir: &Directory) -> Option<Self> {
+        Tree::staged(dir).map(|tree| tree.shape())
+    }
+
+    pub(in crate::restore_runtime) fn matches(&self, root: &Path) -> bool {
+        Self::read_verified(root).is_some_and(|found| found == *self)
+    }
+
+    /// The shape of a published folder, or `None` if it holds anything but plain
+    /// files and folders, or no document.
+    pub(in crate::restore_runtime) fn read_verified(root: &Path) -> Option<Self> {
+        plain_metadata(&root.join(DESCRIPTOR)).filter(fs::Metadata::is_file)?;
+        Tree::read(root, true).map(|tree| tree.shape())
+    }
+}
+
+impl Tree {
+    fn shape(&self) -> FolderShape {
+        let mut hash = blake3::Hasher::new_derive_key("engram/restore-folder-shape/v1");
+        self.hash(&mut hash);
+        FolderShape(hash.finalize().to_hex().to_string())
+    }
+
+    /// Every field has a length or a fixed width, so two trees can't read alike.
+    fn hash(&self, hash: &mut blake3::Hasher) {
+        hash.update(&(self.0.len() as u64).to_le_bytes());
+        for (name, child) in &self.0 {
+            hash.update(&(name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            match child {
+                Child::Directory(inner) => {
+                    hash.update(&[0]);
+                    inner.hash(hash);
+                }
+                Child::File(bytes) => {
+                    hash.update(&[1]);
+                    hash.update(&bytes.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    fn staged(dir: &Directory) -> Option<Self> {
         let entries = dir
             .0
             .iter()
@@ -31,42 +78,8 @@ impl FolderShape {
         Some(Self(entries))
     }
 
-    pub(in crate::restore_runtime) fn matches(&self, root: &Path) -> bool {
-        self.inspect(root, true).is_some()
-    }
-
-    fn inspect(&self, dir: &Path, root: bool) -> Option<()> {
-        let mut matched = 0;
-        let mut descriptor = false;
-        for entry in fs::read_dir(dir).ok()? {
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            let metadata = plain_metadata(&entry.path())?;
-            if root && name == DESCRIPTOR {
-                if !metadata.is_file() || descriptor {
-                    return None;
-                }
-                descriptor = true;
-                continue;
-            }
-            match self.0.get(name.to_str()?)? {
-                Child::Directory(inner) if metadata.is_dir() => {
-                    inner.inspect(&entry.path(), false)?
-                }
-                Child::File(bytes) if metadata.is_file() && metadata.len() == *bytes => (),
-                _ => return None,
-            }
-            matched += 1;
-        }
-        (matched == self.0.len() && (!root || descriptor)).then_some(())
-    }
-
-    pub(in crate::restore_runtime) fn read_verified(root: &Path) -> Option<Self> {
-        Self::read(root, true)
-    }
-
     fn read(dir: &Path, root: bool) -> Option<Self> {
-        let mut shape = BTreeMap::new();
+        let mut tree = Self::default();
         for entry in fs::read_dir(dir).ok()? {
             let entry = entry.ok()?;
             let name = entry.file_name().into_string().ok()?;
@@ -81,9 +94,9 @@ impl FolderShape {
             } else {
                 return None;
             };
-            shape.insert(name, child);
+            tree.0.insert(name, child);
         }
-        Some(Self(shape))
+        Some(tree)
     }
 }
 
@@ -99,4 +112,40 @@ fn plain_metadata(path: &Path) -> Option<fs::Metadata> {
         }
     }
     Some(metadata)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shape_changes_with_every_name_kind_and_size_and_stays_small() {
+        let root = std::env::temp_dir().join(format!("engram-shape-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join(DESCRIPTOR), b"{}").unwrap();
+        fs::write(root.join("a/one"), b"12").unwrap();
+        fs::write(root.join("two"), b"3").unwrap();
+        let shape = FolderShape::read_verified(&root).unwrap();
+        assert!(shape.matches(&root));
+        assert_eq!(serde_json::to_vec(&shape).unwrap().len(), 66);
+
+        fs::write(root.join("two"), b"33").unwrap();
+        assert!(!shape.matches(&root));
+        fs::write(root.join("two"), b"4").unwrap();
+        // Only sizes are compared; a real preparation checks the contents.
+        assert!(shape.matches(&root));
+        fs::rename(root.join("a/one"), root.join("a/b/one")).unwrap();
+        assert!(!shape.matches(&root));
+        fs::rename(root.join("a/b/one"), root.join("a/one")).unwrap();
+        fs::remove_dir(root.join("a/b")).unwrap();
+        fs::write(root.join("a/b"), b"").unwrap();
+        assert!(!shape.matches(&root));
+        fs::remove_file(root.join("a/b")).unwrap();
+        fs::create_dir(root.join("a/b")).unwrap();
+        assert!(shape.matches(&root));
+        fs::remove_file(root.join(DESCRIPTOR)).unwrap();
+        assert!(!shape.matches(&root));
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

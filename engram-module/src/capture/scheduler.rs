@@ -672,7 +672,9 @@ pub(super) fn scheduled_upload(
         Ok(_) => (true, false),
         Err(error) => {
             tracing::warn!(
-                "could not get a cloud access token; this backup stays on this computer for now"
+                error = ?error,
+                "could not get a cloud access token; this backup stays on \
+                this computer for now"
             );
             (false, error.is_outage())
         }
