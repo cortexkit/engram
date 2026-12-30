@@ -5,7 +5,7 @@ pub(crate) use super::super::handoff_source::ReuseReadError as ReadError;
 use super::super::handoff_source::{
     check_reuse_generation, verify_manifest_for_reuse, BackupIdentity,
 };
-use super::{Answer, EngramState, Ledger, RunRecord};
+use super::{Answer, EngramState, Ledger, Refusal, RunRecord};
 use crate::{cloud::CloudTarget, keystore::Keystore};
 
 /// Identifies the verified backup; unlike a restore run, this does not hold a pin.
@@ -81,10 +81,10 @@ pub(super) fn remember_at_admission(
             "The backup history could not be opened.",
         )
     })?;
-    if !store
-        .has_published_full_backup()
-        .map_err(crate::store_error)?
-    {
+    if !store.has_published_full_backup().map_err(|error| {
+        let (code, message) = crate::store_error(error);
+        super::refusal(&code, &message)
+    })? {
         ledger.reuse = Some(RestoreReuse {
             account: run.account.clone(),
             device: run.device.clone(),
@@ -101,12 +101,15 @@ pub(super) fn remember_at_admission(
     Ok(())
 }
 
-pub(crate) fn read(state: &EngramState) -> Answer<Option<RestoreReuse>> {
+/// What the backup and account code answers with: a code and a sentence.
+type Failure = (String, String);
+
+pub(crate) fn read(state: &EngramState) -> Result<Option<RestoreReuse>, Failure> {
     if state.keystore.is_none() {
         return Ok(None);
     }
     let mut reuse = None;
-    Ledger::inspect(state, |ledger| reuse = ledger.reuse)?;
+    Ledger::inspect(state, |ledger| reuse = ledger.reuse).map_err(Refusal::legacy)?;
     Ok(reuse)
 }
 
@@ -126,18 +129,24 @@ pub(crate) fn awaiting_first_full_account(state: &EngramState) -> Option<[u8; 16
 }
 
 /// A report about an older base must not forget a newer restore.
-pub(crate) fn forget(state: &EngramState, expected: Option<&RestoreReuse>) -> Answer<()> {
+pub(crate) fn forget(state: &EngramState, expected: Option<&RestoreReuse>) -> Result<(), Failure> {
     forget_if(state, |note| {
         expected.is_none_or(|expected| note == expected)
     })
 }
 
-pub(crate) fn forget_other_account(state: &EngramState, account_id: [u8; 16]) -> Answer<()> {
+pub(crate) fn forget_other_account(
+    state: &EngramState,
+    account_id: [u8; 16],
+) -> Result<(), Failure> {
     let account = engram_core::ulid::encode(account_id);
     forget_if(state, |note| note.account != account)
 }
 
-fn forget_if(state: &EngramState, forget: impl FnOnce(&RestoreReuse) -> bool) -> Answer<()> {
+fn forget_if(
+    state: &EngramState,
+    forget: impl FnOnce(&RestoreReuse) -> bool,
+) -> Result<(), Failure> {
     if state.keystore.is_none() {
         return Ok(());
     }
@@ -148,6 +157,7 @@ fn forget_if(state: &EngramState, forget: impl FnOnce(&RestoreReuse) -> bool) ->
         }
         Ok(remove)
     })
+    .map_err(Refusal::legacy)
 }
 
 #[cfg(test)]
