@@ -212,7 +212,7 @@ fn database_mechanism_switches_restore_every_published_generation() {
             10,
             "engram.enroll",
             json!({
-                "accountJwt": client.account_jwt(), "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                "accountJwt": client.account_jwt(), "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
             }),
         )
         .await;
