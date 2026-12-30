@@ -182,6 +182,12 @@ longer than that grace; its objects are protected by the open claim batches,
 which every mark and every deletion claim reads. This invariant does not apply to
 the separate quarantine grace ([constants](engram-core/src/cloud/v3/decide.rs#L17-L20)).
 
+Settlement also finds due open session claims through the indexed state,
+domain and expiry columns. It moves a bounded page into resolution, then
+rearms for the next expiry if there is one. A legacy per-claim task can
+still run, but does not settle a batch again if the indexed page got there
+first. Session index declarations keep their own expiry tasks.
+
 Wrapper bytes are a separate register, not backup-object rows. The value
 survives a backup wipe by recomputation from kept rows; metering derives object
 Live totals from registers rather than walking objects. When a `KEY_ROTATE`

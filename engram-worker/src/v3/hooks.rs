@@ -14,6 +14,7 @@ use worker::{Env, Error, Method, Request, Response, Result};
 pub enum CrashPoint {
     MirrorPut,
     ResolutionHead,
+    ExpiryPage,
     VerificationHead,
     IntentPut,
     R2Delete,
@@ -24,6 +25,7 @@ impl CrashPoint {
     pub const ALL: &'static [Self] = &[
         Self::MirrorPut,
         Self::ResolutionHead,
+        Self::ExpiryPage,
         Self::VerificationHead,
         Self::IntentPut,
         Self::R2Delete,

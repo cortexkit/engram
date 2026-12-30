@@ -651,6 +651,7 @@ fn mutate<B: SqlBackend>(
                 b.expires_at,
                 serde_json::json!({"session_ref":Hex(owner),"client_key":client_key}),
             )?;
+            super::settlement::arm_session_expiry(rows, b.expires_at).map_err(storage_error)?;
             Ok(Reply::Claimed {
                 batch_id: Hex(b.batch_id),
                 expires_at: b.expires_at,

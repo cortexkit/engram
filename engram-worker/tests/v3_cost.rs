@@ -1977,6 +1977,69 @@ fn freeze_alarm_clock(acct: &Acct, now: u64) {
     quiet_alarm_hook(acct, json!({"operation":"freeze_clock","now":now}));
 }
 
+#[test]
+fn shared_session_expiry_retries_after_a_crash_without_per_claim_tasks() {
+    let mut h =
+        WorkerHarness::start(runtime_or_skip().expect("alarms require workerd"), &[]).unwrap();
+    let acct = open(&h, [0xa9; 16], [0xa9; 32]);
+    let _ = session_candidate(&acct, 1);
+    let one = |sql: &str| acct.fixture(json!({"action":"query","sql":sql}))[0].clone();
+    let at = one("SELECT expires_at AS at FROM v3_claim_batches WHERE domain=1")["at"]
+        .as_u64()
+        .unwrap();
+    let expiry = || {
+        one("SELECT MIN(deadline) AS at FROM v2_tasks WHERE kind=101 AND task_key='v3'")["at"]
+            .clone()
+    };
+    let state = || one("SELECT state FROM v3_claim_batches WHERE domain=1")["state"].clone();
+    assert_eq!(expiry(), at);
+    // The durable rows now have the same shape as admission without legacy timers.
+    acct.fixture(json!({"action":"sql","sql":"DELETE FROM v2_tasks WHERE kind=120"}));
+    h.restart().unwrap();
+    quiet_alarm_hook(&acct, json!({"operation":"manual_alarms","paused":true}));
+
+    freeze_alarm_clock(&acct, at - 1);
+    wake_account_alarm(&acct);
+    assert_eq!(expiry(), at);
+    assert_eq!(state(), 0);
+
+    freeze_alarm_clock(&acct, at);
+    quiet_alarm_hook(
+        &acct,
+        json!({"operation":"crash_after","point":"ExpiryPage"}),
+    );
+    let failed = acct.post_json(
+        "test-v3?quiet_wipe=1",
+        &json!({"operation":"wipe_fixture","data":{"action":"alarm"}}),
+    );
+    assert_eq!(failed.status(), 500);
+    assert!(failed
+        .text()
+        .unwrap()
+        .contains("injected v3 crash after ExpiryPage"));
+    assert_eq!(state(), 2);
+    assert_eq!(expiry(), at + 60_000);
+
+    h.restart().unwrap();
+    quiet_alarm_hook(&acct, json!({"operation":"manual_alarms","paused":true}));
+    freeze_alarm_clock(&acct, at - 2);
+    wake_account_alarm(&acct);
+    assert_eq!(state(), 2);
+    assert_eq!(expiry(), at + 60_000);
+    freeze_alarm_clock(&acct, at + 60_000);
+    wake_account_alarm(&acct);
+    assert_eq!(expiry(), Value::Null);
+    let resolve_at = at + engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS;
+    assert_eq!(
+        one("SELECT deadline AS at FROM v2_tasks WHERE kind=102")["at"],
+        resolve_at
+    );
+    freeze_alarm_clock(&acct, resolve_at);
+    wake_account_alarm(&acct);
+    assert_eq!(state(), 3);
+    assert_eq!(expiry(), Value::Null);
+}
+
 fn query_alarm_usage(acct: &Acct) -> Value {
     let body = quiet_alarm_hook(
         acct,

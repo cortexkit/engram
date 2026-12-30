@@ -259,6 +259,10 @@ pub(crate) async fn run_due<B: SqlBackend + 'static>(
                 AlarmTask::ResolveAbandoned
             };
             let response = settlement::page(task, rows, account, now).await?;
+            #[cfg(feature = "test-hooks")]
+            if task == AlarmTask::PublishExpiry {
+                super::hooks::after_await(account, super::hooks::CrashPoint::ExpiryPage)?;
+            }
             let next = if current(rows, incarnation).map_err(worker_error)? {
                 settlement::deadline(rows, kind).map_err(worker_error)?
             } else {
