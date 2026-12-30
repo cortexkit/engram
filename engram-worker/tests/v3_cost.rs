@@ -27,6 +27,8 @@ use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "v3_cost/cloud_writes.rs"]
+mod cloud_writes;
 #[path = "v3_cost/cold_activation.rs"]
 mod cold_activation;
 #[path = "v3_cost/generation_sizes.rs"]
@@ -2207,6 +2209,18 @@ const CANDIDATE_INSTANCE: [u8; 16] = [0x44; 16];
 const CANDIDATE_SESSION: [u8; 16] = [0x33; 16];
 
 fn session_candidate(acct: &Acct, live: u32) -> (Vec<Cell>, Value) {
+    session_candidate_observed(acct, live, |request| {
+        measure(acct, &format!("session claim/{live}"), || {
+            acct.post_json("session", request)
+        })
+    })
+}
+
+fn session_candidate_observed(
+    acct: &Acct,
+    live: u32,
+    observe_claim: impl FnOnce(&Value) -> Cell,
+) -> (Vec<Cell>, Value) {
     acct.fixture(json!({"action":"init"}));
     acct.fixture(json!({"action":"seed_retained","device":hex_of(&acct.device),"rank":1,"start":1_000_000,"count":live}));
     let instance = CANDIDATE_INSTANCE;
@@ -2250,9 +2264,7 @@ fn session_candidate(acct: &Acct, live: u32) -> (Vec<Cell>, Value) {
     })
     .unwrap();
     let before = acct.audit_sequence();
-    let claim = measure(acct, &format!("session claim/{live}"), || {
-        acct.post_json("session", &request)
-    });
+    let claim = observe_claim(&request);
     assert_eq!(acct.audit_sequence() - before, 1);
     let session_wire::Reply::Claimed {
         batch_id,

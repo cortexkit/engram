@@ -44,6 +44,10 @@ pub struct ProxiedRequest {
     /// errors and upstream responses even when delivery is dropped or delayed.
     /// None means no response body has been obtained (or the request was dropped).
     pub response_body_bytes: Option<u64>,
+    /// Upstream status, even if a transport fault prevents delivery.
+    pub upstream_status: Option<u16>,
+    /// Test-only SQL headers returned by the real Worker: (reads, writes, trace ID).
+    pub upstream_sql: Option<(u64, u64, u64)>,
     /// True when the refusal rule answered this request instead of the Worker.
     pub refused: bool,
     /// Transport fault selected for this request, if any.
@@ -194,6 +198,16 @@ impl RecordingProxy {
             .map(|record| record.lock().expect("proxy record lock").clone())
             .collect()
     }
+
+    /// Observe responses without discarding in-flight entries from the log.
+    pub fn snapshot_requests(&self) -> Vec<ProxiedRequest> {
+        self.log
+            .lock()
+            .expect("proxy log lock")
+            .iter()
+            .map(|record| record.lock().expect("proxy record lock").clone())
+            .collect()
+    }
 }
 
 impl Drop for RecordingProxy {
@@ -306,6 +320,8 @@ fn serve_one(
         path,
         request_body_bytes: body.len() as u64,
         response_body_bytes: None,
+        upstream_status: None,
+        upstream_sql: None,
         refused: false,
         fault: None,
     };
@@ -412,6 +428,19 @@ fn serve_one(
         }
     };
     let status = response.status();
+    {
+        let counter = |name| response.headers().get(name)?.to_str().ok()?.parse().ok();
+        let sql = || {
+            Some((
+                counter("x-engram-rows-read")?,
+                counter("x-engram-rows-written")?,
+                counter("x-engram-v3-trace-id")?,
+            ))
+        };
+        let mut record = logged_record.lock().expect("proxy record lock");
+        record.upstream_status = Some(status.as_u16());
+        record.upstream_sql = sql();
+    }
     let mut out = format!(
         "HTTP/1.1 {} {}\r\n",
         status.as_u16(),

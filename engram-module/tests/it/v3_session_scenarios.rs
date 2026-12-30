@@ -1,6 +1,8 @@
 //! Native v3 session scenarios using real Worker and supervised participants.
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[path = "v3_session_scenarios/cloud_writes.rs"]
+mod cloud_writes;
 const RECOVERY_NOTES: &[u8] = b"native session recovery fixture\n";
 use crate::support;
 
