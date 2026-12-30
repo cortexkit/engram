@@ -11,7 +11,9 @@ A record has `name`, `call: {op, params}`, and exactly one of `answer` or
 `result` object; for a service exchange it is the full service answer,
 including `op`. A service request's `op` is lifted out of its frame body and
 the remaining members are `params`. The record omits the transport header
-and the refusal's human-readable `message`. `detail: null` denotes no detail
+and normally the refusal's human-readable `message`. `ready_needs_recovery_key`
+and `ready_other_key` record the complete refusal, including that message.
+`detail: null` denotes no detail
 in the recorded refusal; do not require a null member in the wire response.
 Missing detail means the reason is not known, not that the run doesn't exist.
 
@@ -25,11 +27,17 @@ Missing detail means the reason is not known, not that the run doesn't exist.
   ownership of the folder (`prepare_foreign_folder`), `reason: "changed"`
   when a published folder's contents no longer verify (`prepare_failed_once`),
   or `reason: "io"` when the folder cannot be read (`prepare_folder_io`).
+- `ready_needs_recovery_key` records the refusal when the Vault forgot the
+  entered words after confirmation and the run's key request needs them again.
+  `ready_other_key` records that the entered key differs from the one that
+  opens the recovery copy; its detail names the required key's public ID.
 - The fresh-computer readiness cases refuse when the Vault lost the key,
   replies for a different selection or run, or cannot supply credentials;
   when the selected backup is gone or its recovery copy cannot be opened;
   when the computer belongs to another account; and when the history is full
-  or changes on every attempt. None reports `backup_ready` before the pin.
+  or changes on every attempt. They also cover an unavailable cloud and a
+  restore read that hits the cloud's rate limit. None reports `backup_ready`
+  before the pin.
 
 Compare operation names, member names and types, phases, refusal codes and
 which optional members are present. `check_only` is optional (false when

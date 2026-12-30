@@ -83,6 +83,7 @@ pub(super) async fn record_refusals(samples: &mut vectors::Samples) {
             .await,
         Err("needs_recovery_key".into())
     );
+    samples.expect_detail("ready_needs_recovery_key", Value::Null);
     no_join(&fixture, &state, 1);
     JoinFixture::forget_key(&state, false);
 
@@ -126,28 +127,33 @@ pub(super) async fn record_refusals(samples: &mut vectors::Samples) {
         Err("restore_vault_unavailable".into())
     );
     JoinFixture::key_mode(&state, 0);
-    for (field, wrong, name, code) in [
-        (
-            "recovery_key_id",
-            json!("fe".repeat(16)),
-            "ready_recovery_other_key",
-            "recovery_other_key",
-        ),
-        (
-            "key_b64url",
-            json!(engram_core::jwt::b64url_encode(&[0x54; 32])),
-            "ready_recovery_incomplete",
-            "recovery_incomplete",
-        ),
-    ] {
-        let old = JoinFixture::change_vault(&state, field, wrong);
-        assert_eq!(
-            samples.invoke(name, &state, READY, ready()).await,
-            Err(code.into())
-        );
-        JoinFixture::change_vault(&state, field, old);
-        no_join(&fixture, &state, 1);
-    }
+    let old_id = JoinFixture::change_vault(&state, "recovery_key_id", json!("fe".repeat(16)));
+    let old_key = JoinFixture::change_vault(
+        &state,
+        "key_b64url",
+        json!(engram_core::jwt::b64url_encode(&[0x54; 32])),
+    );
+    assert_eq!(
+        samples
+            .invoke("ready_other_key", &state, READY, ready())
+            .await,
+        Err("recovery_other_key".into())
+    );
+    samples.expect_detail(
+        "ready_other_key",
+        json!({"needs_key_id":"ec6a224f51624fcb0da9f4f8cb2fd9dd"}),
+    );
+    no_join(&fixture, &state, 1);
+
+    JoinFixture::change_vault(&state, "recovery_key_id", old_id);
+    assert_eq!(
+        samples
+            .invoke("ready_recovery_incomplete", &state, READY, ready())
+            .await,
+        Err("recovery_incomplete".into())
+    );
+    JoinFixture::change_vault(&state, "key_b64url", old_key);
+    no_join(&fixture, &state, 1);
 
     tokio::task::block_in_place(|| fixture.set_backup_removed(true));
     assert_eq!(
@@ -216,11 +222,29 @@ pub(super) async fn record_refusals(samples: &mut vectors::Samples) {
         .any(|call| call["op"] == "restore.backup_ready"));
 
     let proxy = tokio::task::block_in_place(|| RecordingProxy::start(url.clone()).unwrap());
+    let (_raced_cleanup, raced) = fresh(&fixture, &proxy.url());
+    let raced = connect(raced, Arc::new(Mutex::new(Core::new(planned(&fixture)))));
+    for (status, name, code) in [
+        (429, "ready_restore_rate_limited", "restore_rate_limited"),
+        (503, "ready_cloud_unavailable", "restore_cloud_unavailable"),
+    ] {
+        proxy.set_fault(Some(Box::new(move |request| {
+            request
+                .path
+                .split('?')
+                .next()
+                .is_some_and(|path| path.ends_with("/chain"))
+                .then_some(ProxyFault::Status(status))
+        })));
+        assert_eq!(
+            samples.invoke(name, &raced, READY, ready()).await,
+            Err(code.into())
+        );
+        no_join(&fixture, &raced, 3);
+    }
     proxy.set_fault(Some(tokio::task::block_in_place(|| {
         fixture.contend_at_reset(3)
     })));
-    let (_raced_cleanup, raced) = fresh(&fixture, &proxy.url());
-    let raced = connect(raced, Arc::new(Mutex::new(Core::new(planned(&fixture)))));
     assert_eq!(
         samples
             .invoke("ready_account_busy", &raced, READY, ready())

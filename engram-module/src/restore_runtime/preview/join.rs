@@ -7,7 +7,21 @@ use cortexkit_restore::plan::Plan;
 use std::sync::Arc;
 use tokio::time::Instant;
 
-type Answer<T> = Result<T, (String, String)>;
+type Answer<T> = Result<T, ProofRefusal>;
+
+pub(in crate::restore_runtime) struct ProofRefusal {
+    pub error: (String, String),
+    pub needs_key_id: Option<[u8; 16]>,
+}
+
+impl From<(String, String)> for ProofRefusal {
+    fn from(error: (String, String)) -> Self {
+        Self {
+            error,
+            needs_key_id: None,
+        }
+    }
+}
 
 /// Verify the run's selection afresh. A preview session may still hold a
 /// usable copy of an earlier history, even after the selected backup is gone.
@@ -58,7 +72,7 @@ async fn prove_with_vault(
     .map_err(vault_refusal)?;
     if token.account != key.account {
         state.restore_preview.history.clear();
-        return Err(changed());
+        return Err(changed().into());
     }
     let base = state.cloud_address().ok_or_else(cloud_unavailable)?;
     let gateway = Gateway::new(
@@ -117,7 +131,7 @@ fn vault_refusal(failure: Failure) -> (String, String) {
             "Enter the recovery key again.".into(),
         ),
         Failure::PlanChanged => changed(),
-        Failure::RateLimited(ms) => crate::enrollment::lifecycle::restore_rate_limited(Some(ms)),
+        Failure::RateLimited(ms) => crate::enrollment::lifecycle::restore_rate_limited(ms),
         Failure::RunNotActive => failure.answer(),
         _ => (
             "restore_vault_unavailable".into(),
@@ -133,15 +147,22 @@ fn cloud_unavailable() -> (String, String) {
     )
 }
 
-fn cloud_refusal(failure: Failure) -> (String, String) {
+fn cloud_refusal(failure: Failure) -> ProofRefusal {
     match failure {
         Failure::Head => restore_recovery_raced(),
-        Failure::RateLimited(ms) => crate::enrollment::lifecycle::restore_rate_limited(Some(ms)),
-        Failure::OldForm | Failure::OtherKey(_) | Failure::Incomplete => failure.answer(),
+        Failure::RateLimited(ms) => crate::enrollment::lifecycle::restore_rate_limited(ms),
+        Failure::OtherKey(id) => {
+            return ProofRefusal {
+                error: failure.answer(),
+                needs_key_id: Some(id),
+            }
+        }
+        Failure::OldForm | Failure::Incomplete => failure.answer(),
         Failure::BackupUnavailable | Failure::Corrupt => (
             "restore_backup_unavailable".into(),
             "The selected backup could not be verified and held for restoration.".into(),
         ),
         _ => cloud_unavailable(),
     }
+    .into()
 }

@@ -219,7 +219,12 @@ impl Samples {
             FrameType::Response => json!({"name":name,"call":call,"answer":value}),
             FrameType::Error => {
                 assert!(value["code"].is_string());
-                json!({"name":name,"call":call,"refusal":{"code":value["code"], "detail":value["detail"]}})
+                let mut refusal = json!({"code":value["code"], "detail":value["detail"]});
+                if matches!(name, "ready_needs_recovery_key" | "ready_other_key") {
+                    assert!(value["message"].is_string());
+                    refusal["message"] = value["message"].clone();
+                }
+                json!({"name":name,"call":call,"refusal":refusal})
             }
             _ => panic!("unexpected frame in {name}: {ty:?}"),
         };

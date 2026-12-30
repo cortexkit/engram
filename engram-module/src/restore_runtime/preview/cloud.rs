@@ -132,7 +132,7 @@ impl Gateway {
             (StatusCode::FORBIDDEN, Some("account_deletion_pending")) => Failure::DeletionPending,
             (StatusCode::FORBIDDEN, Some("recovery_key_not_current")) => Failure::Removed,
             (StatusCode::TOO_MANY_REQUESTS, _) => {
-                Failure::RateLimited(error.and_then(|e| e.retry_after_ms).unwrap_or(60_000))
+                Failure::RateLimited(error.and_then(|e| e.retry_after_ms))
             }
             _ => Failure::Unreachable,
         }

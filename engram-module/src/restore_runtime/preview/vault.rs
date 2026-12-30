@@ -256,9 +256,7 @@ fn refusal(code: &str, retry_after_ms: Option<u64>) -> Failure {
         "account_deleted" => Failure::Deleted,
         "account_deletion_pending" | "account_deletion_requested" => Failure::DeletionPending,
         "not_found" | "unknown_method" => Failure::OldVault,
-        "rate_limited" | "account_rate_limited" => {
-            Failure::RateLimited(retry_after_ms.unwrap_or(60_000))
-        }
+        "rate_limited" | "account_rate_limited" => Failure::RateLimited(retry_after_ms),
         _ => Failure::Unreachable,
     }
 }

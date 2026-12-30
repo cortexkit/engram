@@ -24,26 +24,36 @@ pub(super) async fn ensure_enrollment(
         let plan = plan.clone();
         move || {
             tracing::dispatcher::with_default(&subscriber, || {
-                state.recover_for_restore(account, || {
+                let mut needs_key_id = None;
+                let result = state.recover_for_restore(account, || {
                     executor.block_on(async {
-                        let proof = preview::prove_join(&state, &run, &plan).await?;
+                        let proof =
+                            preview::prove_join(&state, &run, &plan)
+                                .await
+                                .map_err(|failure| {
+                                    needs_key_id = failure.needs_key_id;
+                                    failure.error
+                                })?;
                         verify_same_plan(&state, &run, &digest, &plan)
                             .await
                             .map_err(Refusal::legacy)?;
                         Ok(proof)
                     })
-                })
+                });
+                (result, needs_key_id)
             })
         }
     })
     .await
     .map_err(|_| pin::cloud_unavailable())?;
     match reply {
-        Err((code, _)) if code == "run_unknown" => {
+        (Err((code, _)), _) if code == "run_unknown" => {
             verify_same_plan(state, run, digest, plan).await?;
             Err(run_unknown())
         }
-        result => result.map_err(join_refusal),
+        (Err(failure), Some(id)) if failure.0 == "recovery_other_key" => Err(join_refusal(failure)
+            .with_detail(serde_json::json!({"needs_key_id":crate::hex16(&id)}))),
+        (result, _) => result.map_err(join_refusal),
     }
 }
 

@@ -55,7 +55,7 @@ enum Failure {
     Corrupt,
     Head,
     Token,
-    RateLimited(u64),
+    RateLimited(Option<u64>),
 }
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -301,7 +301,7 @@ impl Runtime {
         if let Some((id, until)) = *retry {
             let now = Instant::now();
             if id == account && until > now {
-                return Err(Failure::RateLimited((until - now).as_millis() as u64));
+                return Err(Failure::RateLimited(Some((until - now).as_millis() as u64)));
             }
         }
         Ok(())
@@ -309,7 +309,9 @@ impl Runtime {
 
     fn remember_rate<T>(&self, account: [u8; 16], answer: Result<T>) -> Result<T> {
         if let Err(Failure::RateLimited(ms)) = &answer {
-            if let Some(until) = Instant::now().checked_add(Duration::from_millis(*ms)) {
+            if let Some(until) =
+                Instant::now().checked_add(Duration::from_millis(ms.unwrap_or(60_000)))
+            {
                 *self.retry.lock().unwrap() = Some((account, until));
             }
         }

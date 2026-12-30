@@ -926,7 +926,8 @@ account (also refused by `restore_sources`), `restore_account_full` when the
 history cannot hold another device, or `restore_account_busy` after repeated
 concurrent history changes. A different run or backup in the Vault answer
 is `plan_changed`. Recovery-copy and availability refusals keep the preview's
-`recovery_uses_old_code`, `recovery_other_key` and `recovery_incomplete`, or
+`recovery_uses_old_code`, `recovery_other_key` (with the required public key ID
+in `detail.needs_key_id`) and `recovery_incomplete`, or
 return `restore_cloud_unavailable` or `restore_vault_unavailable`.
 `folder_unreadable` carries `detail.reason`: `not_ours` if Engram cannot
 establish that this run published the folder, `changed` if the published

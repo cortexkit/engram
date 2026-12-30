@@ -96,6 +96,12 @@ impl RecordedVault {
             expected["params"]["run"] = request["params"]["run"].clone();
         }
         assert_eq!(request, expected);
+        if mode == 4 && case == "run" {
+            return Ok(self
+                .recorded("fetch", "missing_key_for_run", "reply_utf8")
+                .as_bytes()
+                .to_vec());
+        }
         if mode == 0 {
             if case == "run" {
                 if let Some(reply) = self.run_reply.lock().unwrap().as_ref() {
