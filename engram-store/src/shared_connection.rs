@@ -13,19 +13,28 @@ use std::sync::Arc;
 
 use super::{
     find_conflict,
+    session_changes::{SessionChangeSubscription, SessionChanges},
     session_history::{check_live_generation, HistoryFence},
     store_conflict, EngramStoreError, StoreConflict,
 };
 
-pub(crate) struct SharedConnection(Arc<SqliteStore>, Option<HistoryFence>);
+pub(crate) struct SharedConnection(
+    Arc<SqliteStore>,
+    Option<HistoryFence>,
+    Arc<SessionChanges<()>>,
+);
 
 impl SharedConnection {
     pub(crate) fn new(store: SqliteStore) -> Self {
-        Self(Arc::new(store), None)
+        Self(Arc::new(store), None, Arc::default())
     }
 
     pub(crate) fn history_scope(&self, fence: HistoryFence) -> Self {
-        Self(Arc::clone(&self.0), self.1.or(Some(fence)))
+        Self(
+            Arc::clone(&self.0),
+            self.1.or(Some(fence)),
+            Arc::clone(&self.2),
+        )
     }
 
     pub(crate) fn scoped_session(&self) -> Option<[u8; 16]> {
@@ -136,6 +145,28 @@ fn history_conflict(conflict: StoreConflict) -> StoreError {
 }
 
 impl super::EngramStore {
+    /// Subscribe to commits that may make session history reclaimable.
+    pub fn subscribe_history_cleanup(
+        &self,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> SessionChangeSubscription {
+        self.inner.2.subscribe((), Arc::new(wake))
+    }
+
+    pub(crate) fn wake_history_cleanup(&self) {
+        self.inner.2.notify(Some(()));
+    }
+
+    pub(crate) fn with_cleanup_change<T>(
+        &self,
+        session: Option<[u8; 16]>,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, EngramStoreError> {
+        let value = self.with_session_change(session, f)?;
+        self.wake_history_cleanup();
+        Ok(value)
+    }
+
     pub(super) fn with_session_change<T>(
         &self,
         session: Option<[u8; 16]>,
