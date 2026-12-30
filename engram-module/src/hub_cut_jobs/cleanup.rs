@@ -9,6 +9,8 @@ use engram_store::{
 };
 use tokio::sync::Notify;
 
+const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+
 #[derive(Default)]
 struct StopOnDrop(Arc<AtomicBool>);
 
@@ -63,8 +65,11 @@ fn sweep(store: &EngramStore, stop: &AtomicBool) -> Result<(), EngramStoreError>
             };
             removed |= deleted != 0;
             unexplained_copies += usize::from(unexplained);
-            // Each step drops the database lock before yielding to the writer.
-            std::thread::yield_now();
+            // The database lock is not fair: without a pause, the next step can
+            // take it again before a chat that waits to write gets its turn.
+            if deleted != 0 {
+                std::thread::sleep(BATCH_PAUSE);
+            }
         }
         if !removed {
             if unexplained_copies != 0 {
