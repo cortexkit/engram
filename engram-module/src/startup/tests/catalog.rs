@@ -1,3 +1,4 @@
+use crate::startup::catalog::*;
 use crate::test_support::*;
 use crate::*;
 

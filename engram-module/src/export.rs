@@ -1466,6 +1466,9 @@ mod transport_tests {
             journal_summaries: Default::default(),
             repo_piece_decode_count: Default::default(),
             readiness_refusal: Default::default(),
+            store_failure: None,
+            store_path: None,
+            store_open_started_at: None,
             catalog_write_error: None,
             retired_cache_warnings: Default::default(),
         };

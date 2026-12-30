@@ -1219,14 +1219,26 @@ pub(crate) async fn production_startup_result(
     .unwrap();
     let (mut module_side, mut subc_side) = tokio::io::duplex(64 * 1024);
     write_frame(&mut subc_side, &ack).await.unwrap();
-    subc_side.shutdown().await.unwrap();
-    let (writer, _reader) = mpsc::channel(EGRESS_BUFFER);
+    let (writer, mut reader) = mpsc::channel(EGRESS_BUFFER);
     let config = ModuleConfig {
         connection_file_path: std::path::PathBuf::from("unused-in-startup-test"),
         module_id: DEFAULT_MODULE_ID.into(),
     };
 
-    module_loop(&mut module_side, writer, &config, std::time::Instant::now()).await
+    let (result, ()) = tokio::join!(
+        module_loop(&mut module_side, writer, &config, std::time::Instant::now()),
+        async {
+            // Hold the connection until the asynchronous store open has
+            // completed and boot recovery has claimed its guard.
+            while let Some(frame) = reader.recv().await {
+                if frame.header.ty == FrameType::Request && frame.header.corr == READY_CORR {
+                    subc_side.shutdown().await.unwrap();
+                    break;
+                }
+            }
+        },
+    );
+    result
 }
 
 pub(crate) async fn drive_production_startup(
@@ -2544,6 +2556,9 @@ pub(crate) fn ceremony_test_state_at(
             consecutive_stale_dedup_self_heals: Default::default(),
             upload_outage: Default::default(),
             readiness_refusal: Default::default(),
+            store_failure: None,
+            store_path: None,
+            store_open_started_at: None,
             catalog_write_error: None,
             retired_cache_warnings: Default::default(),
         },

@@ -615,7 +615,7 @@ impl EngramStore {
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Result<T, EngramStoreError> {
         // Keep the typed refusal across the store's backend-error conversion.
-        Ok(self.inner.with_read(|conn| Ok(f(conn)))??)
+        self.inner.with_read_typed(f)
     }
 
     fn authenticate_and_check_overlap(

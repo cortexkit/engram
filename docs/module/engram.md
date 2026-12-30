@@ -245,6 +245,8 @@ Backup and Restore keeps its data in one folder by default:
 
 The folder holds the local database (`store.db`), the setup file (`keystore.json`), a note about the newest uploaded backup (`newest-backup.json`), the `archives` folder for Fonso archive files and the `logs` folder. The setup file must stay readable only by you. If it isn't, Backup and Restore refuses to load it.
 
+If Backup and Restore cannot open its damaged database, it stays running and reports the damage. It leaves the refused database in place and releases it so `ck doctor` can check it. SQLite still replays a pending `-journal` or `-wal` as usual after an interruption; replay can change the files before SQLite reports any remaining damage. Restart Backup and Restore after replacing the database with a sound copy. If the database is busy, Backup and Restore retries quickly at first and then every 30 seconds. Other temporary problems, such as a full disk or missing permission, are retried every 30 seconds.
+
 ### The log
 
 Backup and Restore writes down what it does and what goes wrong: when it starts, each backup and its result, uploads, restores, moves, deletions and changed settings. There is one file for each day, in the `logs` folder inside the data folder:

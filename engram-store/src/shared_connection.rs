@@ -6,15 +6,69 @@
 //! being saved, so each closure below runs at normal priority where the system
 //! allows it. The closures must stay short all the same.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use cortexkit_store::{Migration, MigrationOutcome, SqliteStore, StoreError};
 use engram_core::low_priority::normal_while_locked;
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, ErrorCode, Transaction};
 
-pub(crate) struct SharedConnection(SqliteStore);
+use crate::EngramStoreError;
+
+pub(crate) struct SharedConnection {
+    store: SqliteStore,
+    damaged: AtomicBool,
+}
 
 impl SharedConnection {
     pub(crate) fn new(store: SqliteStore) -> Self {
-        Self(store)
+        Self {
+            store,
+            damaged: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn damage_seen(&self) -> bool {
+        self.damaged.load(Ordering::Relaxed)
+    }
+
+    fn remember_damage<T>(&self, result: Result<T, StoreError>) -> Result<T, StoreError> {
+        if result.as_ref().is_err_and(|error| error.is_damaged()) {
+            self.mark_damaged();
+        }
+        result
+    }
+
+    fn mark_damaged(&self) {
+        // Health must not forget a corrupt page just because the next query
+        // reads from a different table, connection, or enrollment scope.
+        self.damaged.store(true, Ordering::Relaxed);
+    }
+
+    /// Keep a typed error when a reader needs more than StoreError preserves.
+    pub(crate) fn with_conn_typed<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, EngramStoreError> {
+        self.unwrap_typed(self.with_conn(|conn| Ok(f(conn)))?)
+    }
+
+    pub(crate) fn with_read_typed<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, EngramStoreError> {
+        self.unwrap_typed(self.with_read(|conn| Ok(f(conn)))?)
+    }
+
+    fn unwrap_typed<T>(&self, result: rusqlite::Result<T>) -> Result<T, EngramStoreError> {
+        if result.as_ref().is_err_and(|error| {
+            matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            )
+        }) {
+            self.mark_damaged();
+        }
+        result.map_err(Into::into)
     }
 
     pub(crate) fn with_conn<T>(
@@ -22,7 +76,7 @@ impl SharedConnection {
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
         let _normal = normal_while_locked();
-        self.0.with_conn(f)
+        self.remember_damage(self.store.with_conn(f))
     }
 
     pub(crate) fn with_conn_mut<T>(
@@ -30,7 +84,7 @@ impl SharedConnection {
         f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
         let _normal = normal_while_locked();
-        self.0.with_conn_mut(f)
+        self.remember_damage(self.store.with_conn_mut(f))
     }
 
     pub(crate) fn with_conn_fenced<T>(
@@ -38,7 +92,7 @@ impl SharedConnection {
         f: impl FnOnce(&Transaction) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
         let _normal = normal_while_locked();
-        self.0.with_conn_fenced(f)
+        self.remember_damage(self.store.with_conn_fenced(f))
     }
 
     /// Reads through one of a few pooled connections, which others may wait for
@@ -48,7 +102,7 @@ impl SharedConnection {
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
         let _normal = normal_while_locked();
-        self.0.with_read(f)
+        self.remember_damage(self.store.with_read(f))
     }
 
     pub(crate) fn migrate(
@@ -56,7 +110,7 @@ impl SharedConnection {
         namespace: &str,
         migrations: &[Migration],
     ) -> Result<MigrationOutcome, StoreError> {
-        self.0.migrate(namespace, migrations)
+        self.remember_damage(self.store.migrate(namespace, migrations))
     }
 }
 

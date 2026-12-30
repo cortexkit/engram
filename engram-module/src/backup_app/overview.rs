@@ -362,6 +362,12 @@ impl EngramState {
         usage_wait: Option<std::time::Duration>,
         transition: Option<super::progress::Transition>,
     ) -> Result<(Option<[u8; 16]>, OverviewReply), Refusal> {
+        if let Some(sentence) = self.store_damage_sentence() {
+            return Ok((
+                None,
+                OverviewReply::failing(crate::startup::storage::DAMAGED, sentence),
+            ));
+        }
         let recovery_problem = self.restore_recovery_refusal();
         if matches!(self.reporting_enrollment(false), Ok(None)) {
             return Ok((None, self.overview_without_enrollment(recovery_problem)));

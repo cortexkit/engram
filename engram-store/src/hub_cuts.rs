@@ -2006,8 +2006,21 @@ impl EngramStore {
     /// the next attempt makes new ones. An upload that had not begun, or that
     /// was waiting for its next attempt, stays as it is.
     pub fn recover_hub_source_uploads(&self) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            for row in cut_rows(conn, HUB_UPLOADS_SQL)? {
+        // Keep decode errors typed before the database wrapper turns them
+        // into text. Returning the error still rolls back the fence and any
+        // recovery changes in the transaction.
+        let mut invalid = None;
+        let result = self.with_conn_fenced(|conn| {
+            let rows = cut_rows(conn, HUB_UPLOADS_SQL).inspect_err(|error| {
+                if matches!(
+                    error,
+                    rusqlite::Error::ToSqlConversionFailure(_)
+                        | rusqlite::Error::InvalidColumnType(..)
+                ) {
+                    invalid = Some(EngramStoreError::InvalidData(error.to_string()));
+                }
+            })?;
+            for row in rows {
                 let id = row.cut_id;
                 let begun: bool = conn.query_row(
                     "SELECT EXISTS (SELECT 1 FROM session_hub_object_tokens WHERE cut_id=?1)",
@@ -2023,7 +2036,8 @@ impl EngramStore {
                 [],
             )?;
             Ok(())
-        })
+        });
+        invalid.map_or(result, Err)
     }
 
     pub fn fail_hub_source_upload(

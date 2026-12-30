@@ -242,6 +242,7 @@ pub(crate) struct HealthSnapshot {
     /// from the cloud.
     pub(crate) session_upload_fault: Option<crate::https::LocalFault>,
     pub(crate) local_sessions_only: bool,
+    pub(crate) local_only_enrollment: bool,
     pub(crate) enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
     /// refresh. `enrolled` is then false only because no enrollment could be
@@ -1474,6 +1475,9 @@ impl EngramState {
     }
 
     pub(crate) fn current_health_report(&self) -> HealthReport {
+        if let Some(report) = self.store_health_report() {
+            return report;
+        }
         self.health_report_at(backup_app::now_ms(), None)
     }
 
@@ -2878,6 +2882,9 @@ impl EngramState {
             session_phases: Default::default(),
             session_upload_fault: None,
             local_sessions_only,
+            local_only_enrollment: enrollment.as_ref().is_some_and(|enrolled| {
+                !enrolled.state.cloud_account && enrolled.state.cloud_quota_bytes.is_none()
+            }),
             enrolled: enrollment.is_some(),
             keystore_error,
             missing_recovery_key: enrollment.as_ref().is_some_and(|enrollment| {

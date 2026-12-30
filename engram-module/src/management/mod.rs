@@ -691,6 +691,16 @@ async fn handle_management_request_with_policy(
             )
             .await;
         };
+        if let Some(sentence) = state.absent_store_damage() {
+            return app_causes::refuse(
+                writer,
+                &frame.header,
+                None,
+                crate::startup::storage::DAMAGED,
+                sentence,
+            )
+            .await;
+        }
         let operation = logged_operation(&request.method);
         let started = std::time::Instant::now();
         let answer = backup_join::handle(state, computer, &request.method, request.params).await;
@@ -803,6 +813,27 @@ async fn handle_management_request_with_policy(
         )
         .await;
     }
+    if let Some(sentence) = state.absent_store_damage() {
+        match method {
+            BACKUP_OVERVIEW_OP => (),
+            backup_app::watch::WATCH => {
+                return backup_app::watch::start(frame, writer, state, app, project_desktop).await;
+            }
+            _ if MANAGEMENT_OPS.contains(&method) => {
+                // Refuse before any of the sensitive operation handlers can
+                // ask the daemon to confirm work that cannot be recorded.
+                return app_causes::refuse(
+                    writer,
+                    &frame.header,
+                    app,
+                    crate::startup::storage::DAMAGED,
+                    sentence,
+                )
+                .await;
+            }
+            _ => (),
+        }
+    }
     let backup_app_read = matches!(
         method,
         BACKUP_USAGE_OP
@@ -875,7 +906,7 @@ async fn handle_management_request_with_policy(
             Err(error) => jobs::refuse(writer, &frame.header, error, app).await,
         };
     }
-    if method == BACKUP_OVERVIEW_OP {
+    if method == BACKUP_OVERVIEW_OP && state.store_damage_sentence().is_none() {
         let _ = jobs::blocking(state, crate::backup_enable::observe).await;
         crate::enrollment::membership::look(state);
     }
@@ -1388,7 +1419,7 @@ fn dispatch_management_op_staged(
         return state
             .backup_overview_reply(params)
             .map(|mut reply| {
-                if desktop {
+                if desktop && state.store_damage_sentence().is_none() {
                     crate::backup_enable::show_invitation(state, &mut reply.value);
                 }
                 reply
