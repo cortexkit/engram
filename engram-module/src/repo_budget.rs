@@ -562,6 +562,38 @@ mod tests {
         assert!(engram_core::staging::generation_closure_within(&next, 150).is_ok());
     }
 
+    #[test]
+    fn a_copy_from_a_larger_backup_cannot_displace_fresh_entries() {
+        use engram_core::staging::GENERATION_CLOSURE_LIMIT;
+        let large = crate::repos::entry_id(Path::new("/projects/large"), "data");
+        let small = crate::repos::entry_id(Path::new("/projects/small"), "docs");
+        let limit = GENERATION_CLOSURE_LIMIT;
+        let projection = BTreeMap::from([
+            ("module/state".into(), 5),
+            (large.clone(), limit + 100),
+            (small.clone(), 10),
+        ]);
+        let mut budget = RepoBudget {
+            // This copy fitted in a generation the service accepts. Adding it
+            // to the current backup would take one too many objects.
+            carry_objects: Some(BTreeMap::from([(large.clone(), limit - 14)])),
+            ..Default::default()
+        };
+        let omitted = budget
+            .evict_in_place(&projection, over(&projection, limit), 0)
+            .unwrap();
+        assert_eq!(omitted, [(large.clone(), false)]);
+        assert!(!budget.skipped.contains_key(&small));
+        let skips = budget.skips(&Default::default(), limit);
+        assert_eq!(skips.len(), 1);
+        assert_eq!(skips[0].entry_id, large);
+        let skip = skip_json(&skips[0]);
+        assert_eq!(skip["cause"], "repo_over_backup_limit");
+        assert_eq!(skip["projectedObjects"], limit + 100);
+        assert_eq!(skip["carried"], false);
+        assert!(skips[0].reason.contains(&crate::format_thousands(limit)));
+    }
+
     /// A repo the projection charges nothing for (one not captured yet, whose
     /// floor is zero) cannot make room, so a module-only overflow omits no
     /// repo and asks for no restart.

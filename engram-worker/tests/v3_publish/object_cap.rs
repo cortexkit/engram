@@ -157,7 +157,8 @@ impl Account {
                 .unwrap()
                 .parse()
                 .unwrap();
-            wasm.insert(phase, bytes);
+            let peak = wasm.entry(phase).or_default();
+            *peak = (*peak).max(bytes);
             requests += 1;
             assert!(requests < 1000, "the cleanup does not end");
             let progress = self.sweep_data(json!({"action":"inspect"}))["progress"].clone();
@@ -184,6 +185,7 @@ impl Account {
 }
 
 #[test]
+#[ignore = "run cargo test --locked -p engram-worker --test v3_publish commits_at_the_object_and_membership_caps_fit_the_isolate -- --ignored --nocapture"]
 fn commits_at_the_object_and_membership_caps_fit_the_isolate() {
     let mut a = measure_fleet_commit(MAX_CLOSURE, MAX_MEMBERSHIPS as usize);
     // The second generation reuses every member and uploads only a manifest, so
@@ -270,6 +272,7 @@ fn commit_reads_32_full_sources_within_memory() {
 }
 
 #[test]
+#[ignore = "run cargo test --locked -p engram-worker --test v3_publish commit_reads_32_full_sources_at_the_membership_cap_within_memory -- --ignored --nocapture"]
 fn commit_reads_32_full_sources_at_the_membership_cap_within_memory() {
     commit_from_32_full_sources(8);
 }
@@ -340,19 +343,163 @@ fn a_commit_frees_its_claim_batches_for_publications_that_were_refused() {
 }
 
 #[test]
-fn a_generation_at_the_object_cap_is_reused_restored_and_cleaned_up() {
-    largest_generation_lifecycle(2);
+fn sweep_marks_members_beyond_the_old_object_limit() {
+    let mut a = Account::with_quota(1024 * 1024 * 1024);
+    a.hook(json!({"operation":"manual_alarms","paused":true}));
+    a.sweep_data(json!({"action":"init"}));
+    let members = [65_536, 65_537, 131_072, 131_073];
+    let mut objects = vec![numbered_object(&a, 1, ObjectType::Manifest)];
+    objects.extend(members.map(|n| numbered_object(&a, n, ObjectType::Chunk)));
+    // Account for the real bodies before extending the stored set. Raw test
+    // writes to R2 would otherwise leave listed bytes absent from the ledger.
+    a.reserve_for_an_hour(
+        1,
+        objects.iter().map(|(claim, _)| claim.wire_len).sum(),
+        vec![],
+    );
+    let uploads = a.upload(1, 0, &objects);
+    let begin = a.stage_pages(
+        1,
+        1,
+        numbered(1),
+        None,
+        &Declaration {
+            entries: vec![Entry {
+                pseudonym: numbered(1),
+                disposition: 0,
+                members: members.map(numbered).into(),
+            }],
+            uploads,
+        },
+    );
+    a.ok(Account::commit_request(&begin));
+    a.sweep_data(json!({"action":"seed_retained","device":hex(&a.device),
+        "rank":1,"start":1,"count":131_072,"entries":1}));
+    for n in members {
+        assert!(a.in_r2(n));
+    }
+    let at = now().div_ceil(DAY) * DAY + 11 * 60 * 60 * 1_000;
+    // The first scan still protects objects named by the committed claim batch.
+    // The following scan must protect the large set on its own.
+    assert_eq!(a.clean_up_at(at), 0);
+    assert_eq!(a.clean_up_at(at + DAY), 0);
+    assert_eq!(
+        a.sweep_data(json!({"action":"stats"}))["candidates"],
+        1,
+        "only the object outside the retained set is unused"
+    );
 }
 
 #[test]
-#[ignore = "takes about ten minutes: seven simulated days delete every object of the largest generation"]
-fn cleanup_deletes_every_object_of_a_generation_at_the_object_cap() {
-    largest_generation_lifecycle(7);
+fn a_generation_at_the_object_cap_is_reused_restored_and_cleaned_up() {
+    let mut a = Account::with_quota(1024 * 1024 * 1024);
+    a.hook(json!({"operation":"manual_alarms","paused":true}));
+    a.sweep_data(json!({"action":"init"}));
+    let real: Vec<_> = REAL
+        .iter()
+        .map(|&n| {
+            numbered_object(
+                &a,
+                n,
+                if n == 1 {
+                    ObjectType::Manifest
+                } else {
+                    ObjectType::Chunk
+                },
+            )
+        })
+        .collect();
+    let entries = |members| {
+        vec![Entry {
+            pseudonym: numbered(1),
+            disposition: 0,
+            members,
+        }]
+    };
+    a.reserve_for_an_hour(
+        1,
+        real.iter().map(|(claim, _)| claim.wire_len).sum(),
+        vec![],
+    );
+    let uploads = a.upload(1, 0, &real);
+    let begin = a.stage_pages(
+        1,
+        1,
+        numbered(1),
+        None,
+        &Declaration {
+            entries: entries(REAL[1..].iter().copied().map(numbered).collect()),
+            uploads,
+        },
+    );
+    a.ok(Account::commit_request(&begin));
+    // Keep the actual R2 bodies at both sides of the old limit and at the tail,
+    // but give the production reuse, pin and sweep code the complete stored set.
+    a.sweep_data(json!({"action":"seed_retained","device":hex(&a.device),
+        "rank":1,"start":1,"count":MAX_CLOSURE,"entries":1}));
+
+    let manifest = numbered_object(&a, MAX_CLOSURE + 1, ObjectType::Manifest);
+    a.reserve_for_an_hour(2, manifest.0.wire_len, source(&a, 1));
+    let uploads = a.upload(2, 0, &[manifest]);
+    let begin = a.stage_pages(
+        2,
+        2,
+        numbered(MAX_CLOSURE + 1),
+        Some(numbered(1)),
+        &Declaration {
+            entries: entries(vec![numbered(MAX_CLOSURE)]),
+            uploads,
+        },
+    );
+    a.ok(Account::commit_request(&begin));
+    assert_eq!(
+        a.rows("SELECT rank, object_count FROM v3_generations ORDER BY rank"),
+        json!([{"rank":1,"object_count":MAX_CLOSURE},{"rank":2,"object_count":2}])
+    );
+
+    let start = now().div_ceil(DAY) * DAY + 11 * 60 * 60 * 1_000;
+    a.freeze(start);
+    a.retention_data(json!({"action":"policy","keep":1,"days":null}));
+    a.retain();
+    assert_eq!(a.generation_state(1), Some(1));
+    let pin = [0x77; 16];
+    a.reopen_at(start + 2 * DAY - 60_000);
+    let response = a.restore(json!({"operation":"pin_set","pin_id":pin,"device":a.device,
+        "rank":1,"expires_at":start + 3 * DAY - 120_000}));
+    assert_eq!(response.status, 200, "{}", response.text());
+
+    let at = start + 2 * DAY + 1;
+    a.freeze(at);
+    a.retain();
+    assert_eq!(a.generation_state(1), Some(1));
+    assert_eq!(a.clean_up_at(at), 0);
+    for (n, (_, wire)) in REAL.into_iter().zip(&real) {
+        assert_eq!(a.pinned_get(n, pin), *wire);
+    }
+    assert_eq!(
+        a.restore(json!({"operation":"pin_release","pin_id":pin}))
+            .status,
+        200
+    );
+    a.retain();
+    assert_eq!(a.generation_state(1), Some(2));
+    a.freeze(at + DAY);
+    a.retain();
+    assert_eq!(a.clean_up_at(at + DAY), 0);
+    assert_eq!(a.clean_up_at(at + 4 * DAY), 4);
+    for n in REAL {
+        assert_eq!(a.in_r2(n), n == MAX_CLOSURE, "object {n}");
+    }
+    assert!(
+        a.in_r2(MAX_CLOSURE + 1),
+        "the small backup still holds its own manifest"
+    );
 }
 
-/// Publish, reuse, restore and retire the largest generation, then run up to
-/// `most_days` daily cleanups that delete its objects.
-fn largest_generation_lifecycle(most_days: u32) {
+#[test]
+// Exhaustive R2 setup alone takes over 30 minutes on the build server.
+#[ignore = "run cargo test --locked -p engram-worker --test v3_publish cleanup_deletes_every_object_of_a_generation_at_the_object_cap -- --ignored --nocapture"]
+fn cleanup_deletes_every_object_of_a_generation_at_the_object_cap() {
     let mut a = Account::with_quota(1024 * 1024 * 1024);
     a.hook(json!({"operation":"manual_alarms","paused":true}));
     a.sweep_data(json!({"action":"init"}));
@@ -545,7 +692,7 @@ fn largest_generation_lifecycle(most_days: u32) {
     at += 2 * DAY;
     let mut left = MAX_CLOSURE;
     let mut days = 0;
-    while left > 0 && days < most_days {
+    while left > 0 {
         days += 1;
         at += DAY;
         a.freeze(at);

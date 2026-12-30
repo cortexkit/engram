@@ -1,3 +1,4 @@
+mod large_backup;
 mod manifest_integrity;
 mod newest_backup;
 mod progress;

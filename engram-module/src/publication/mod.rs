@@ -215,10 +215,7 @@ pub(crate) async fn drain_staged_backlog(
                         "reading the cloud storage use stopped unexpectedly"
                     );
                 }
-                if code != "stale_dedup_plan"
-                    && code != engram_store::RESERVATION_ENDED_CODE
-                    && code != BACKUP_SERVICE_UPDATE_CODE
-                {
+                if code != "stale_dedup_plan" && code != engram_store::RESERVATION_ENDED_CODE {
                     break;
                 }
             }
