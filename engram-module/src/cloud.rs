@@ -722,7 +722,9 @@ pub enum PublishProgress {
 
 mod publish;
 pub(crate) use publish::{publish_blocking, PublishArgs};
+mod publication_capacity;
 mod quota;
+pub(crate) use publication_capacity::LEGACY_BACKUP_OBJECT_LIMIT;
 mod reservation_lifetime;
 use reservation_lifetime::publication_reservation_lifetime_ms;
 mod read_run;
@@ -3208,7 +3210,7 @@ mod tests {
             },
             cloud::v3::publish_wire::{MAX_CLOSURE, MAX_ENTRIES, MAX_MEMBERSHIPS},
         };
-        assert_eq!(engram_core::staging::GENERATION_CLOSURE_LIMIT, MAX_CLOSURE);
+        assert_eq!(client_ops::PUBLICATION_OBJECT_CAP as u64, MAX_CLOSURE);
         assert_eq!(client_ops::PUBLICATION_ENTRY_CAP as u64, MAX_ENTRIES);
         assert_eq!(client_ops::PUBLICATION_SUPPORT_CAP as u64, MAX_MEMBERSHIPS);
         let mut declaration = PublicationDeclaration {

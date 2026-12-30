@@ -12,6 +12,8 @@ pub const PAGE_OPERATION: &str = "v3.commit_page";
 pub const MAX_SOURCES: usize = 32;
 pub const MAX_ENTRIES: u64 = 4_096;
 pub const MAX_CLOSURE: u64 = PUBLICATION_OBJECT_CAP as u64;
+/// Optional plane-3 health member. Its absence describes the original limit.
+pub const HEALTH_BACKUP_OBJECT_LIMIT: &str = "backup_object_limit";
 pub const MAX_MEMBERSHIPS: u64 = 1 << 20;
 /// Declaration framing: two u32 counts (8), entry descriptors (21 each), member ids
 /// (16 each), and upload tuples (89 each). Every upload is a member of the

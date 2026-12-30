@@ -246,7 +246,7 @@ fn generation_closure_status_projects_legacy_rows_without_a_recorded_total() {
     );
     assert_eq!(
         rendered["limit"],
-        engram_core::client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT as u64
+        engram_core::reference_budget::GENERATION_CLOSURE_LIMIT
     );
     assert_eq!(rendered["topConsumers"].as_array().unwrap().len(), 5);
 }
@@ -269,28 +269,19 @@ fn generation_closure_status_uses_the_recorded_distinct_total() {
     assert_eq!(rendered["topConsumers"][1]["objects"], 3);
 }
 
-/// The declaration travels in pages, so no request body bounds the
-/// closure and the limit is the declaration's object cap itself. The
-/// capture gate must admit a closure at the cap and refuse one past it,
-/// and `backup.status.generationClosure` must report the same limit, so
-/// the status never shows headroom the gate will not grant.
+/// Status must show headroom for the next capture, not for the largest backup
+/// that the program can publish or restore.
 #[test]
-fn generation_closure_gate_and_status_use_the_declaration_object_cap() {
+fn generation_closure_gate_and_status_keep_the_capture_limit_at_65536() {
     let _kdf_slot = crate::test_support::kdf();
-    use engram_core::client_ops::{PUBLICATION_EFFECTIVE_OBJECT_LIMIT, PUBLICATION_OBJECT_CAP};
-    const {
-        assert!(
-            PUBLICATION_EFFECTIVE_OBJECT_LIMIT == PUBLICATION_OBJECT_CAP,
-            "paged declarations leave the object cap as the only limit"
-        )
-    };
+    let limit = 65_536;
     let at_cap = std::collections::BTreeMap::from([
-        ("alpha".to_string(), PUBLICATION_OBJECT_CAP as u64 - 1_000),
+        ("alpha".to_string(), limit - 1_000),
         ("beta".to_string(), 1_000),
     ]);
     engram_core::staging::generation_closure_over_cap(&at_cap)
         .expect("a closure at the object cap must be admitted by the gate");
-    let between = PUBLICATION_OBJECT_CAP as u64 + 1;
+    let between = limit + 1;
     let entries = std::collections::BTreeMap::from([
         ("alpha".to_string(), between - 1_000),
         ("beta".to_string(), 1_000),
@@ -298,11 +289,11 @@ fn generation_closure_gate_and_status_use_the_declaration_object_cap() {
     let refusal = engram_core::staging::generation_closure_over_cap(&entries)
         .expect_err("a closure past the object cap must be refused by the gate");
     assert_eq!(refusal.used, between);
-    assert_eq!(refusal.limit, PUBLICATION_EFFECTIVE_OBJECT_LIMIT as u64);
+    assert_eq!(refusal.limit, limit);
 
     let rendered =
         generation_closure_status(&[budget_row(1, 0, Some(between), Some(entries))], None);
-    assert_eq!(rendered["limit"], PUBLICATION_EFFECTIVE_OBJECT_LIMIT as u64);
+    assert_eq!(rendered["limit"], limit);
     assert_eq!(rendered["used"], between);
 
     // The horizon counts down to the same limit: a closure growing by
@@ -331,7 +322,7 @@ fn generation_closure_gate_and_status_use_the_declaration_object_cap() {
     let days = rendered["horizon"]["countingDown"]["days"]
         .as_f64()
         .expect("a growing closure counts down");
-    let expected = (PUBLICATION_EFFECTIVE_OBJECT_LIMIT as f64 - 51_000.0) / 1_000.0;
+    let expected = (limit as f64 - 51_000.0) / 1_000.0;
     assert!(
         (days - expected).abs() < 1e-6,
         "horizon {days} days must count down to the effective limit ({expected} days)"

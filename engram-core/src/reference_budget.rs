@@ -211,13 +211,10 @@ pub fn classify_generation_closure(
         top_consumers,
     }
 }
-/// The fleet-wide admission limit on total closure objects per generation
-/// (131,072 objects; see `ARCHITECTURE.md` "Capture" — Object cap): the limit
-/// a generation can actually publish (`client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT`).
-/// The capture gate and `backup.status.generationClosure` both read it,
-/// so a generation the gate admits is one the Worker accepts.
-pub const GENERATION_CLOSURE_LIMIT: u64 =
-    crate::client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT as u64;
+/// Fleet-wide object budget when creating a backup, including the manifest.
+/// Backup status uses the same limit to estimate headroom for the next capture.
+/// Do not apply it to a backup that was already staged or published.
+pub const GENERATION_CLOSURE_LIMIT: u64 = 65_536;
 
 /// How many top consumers `backup.status.generationClosure` and the refusal render.
 pub const GENERATION_CLOSURE_TOP_CONSUMERS: usize = 5;

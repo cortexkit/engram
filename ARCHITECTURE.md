@@ -336,8 +336,10 @@ may not overtake a staged full generation, which uploads first (`publication/wai
 extended attributes and alternate data streams are not captured on any OS;
 Windows lists its own gaps in `SCHEMAS.stage2.md`.
 
-**Object cap.** A generation's closure may hold at most 131,072 objects. The
-capture budgets page-db entries to fit and, when repo entries push it over,
+**Object cap.** Capture creates generations of at most 65,536 objects. The
+publication, read and cleanup paths also accept existing generations of up to
+131,072 objects so a downgrade can finish or restore a backup from a newer
+program. Capture budgets page-db entries to fit and, when repo entries push it over,
 leaves out repo entries largest first (ties by entry id), carrying each one's
 newest published copy if that still fits. It records `repo_over_backup_limit`
 skips, names them in health, and publishes the rest. Module entries are never

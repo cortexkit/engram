@@ -278,7 +278,7 @@ A backup that a restore is using can't be deleted until the restore is done. The
 - If backups can't upload, at most three wait on this computer. After that, new backups pause until those upload.
 - After three failed backups in a row, Backup and Restore tries once a day at the usual time. It tries again at once when something changes, such as an update, a setting or a module's data.
 - A full backup is only started when the disk has room for it and at least 1 GB more. Until then, Backup and Restore looks again every five minutes.
-- One backup holds at most 131,072 pieces of data. When project files push it over, the largest project entries are left out first, and the health summary names them. Module data is never left out. If module data alone is over the limit, the backup fails.
+- One backup holds at most 65,536 pieces of data. When project files push it over, the largest project entries are left out first, and the health summary names them. Module data is never left out. If module data alone is over the limit, the backup fails.
 - Archive files are not part of the cloud backup.
 
 ## Settings

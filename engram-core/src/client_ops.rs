@@ -34,9 +34,8 @@ pub struct PublishClaim {
 }
 
 pub const PUBLICATION_ENTRY_CAP: usize = 4_096;
-/// Most objects one generation may reference, counting its manifest. Capture
-/// planning, the declaration format, commit admission and the number of claim
-/// batches a reservation may hold all take their limit from here.
+/// Most objects a publication may reference, counting its manifest. This is
+/// the acceptance limit; creating a new backup has a separate capture budget.
 pub const PUBLICATION_OBJECT_CAP: usize = 131_072;
 /// Most objects one claim batch may name.
 pub const CLAIM_BATCH_OBJECT_CAP: usize = 4_096;
@@ -48,9 +47,6 @@ pub const PUBLICATION_REASON_CAP: usize = 32 * 1024;
 /// publish routes: 16 MiB plus 64 bytes, the same as the largest object PUT.
 /// The Worker rejects anything larger with HTTP 413 before reading it.
 pub const MAX_SIGNED_OP_BYTES: u64 = 16 * 1024 * 1024 + 64;
-
-/// Maximum closure occupancy accepted by capture planning and v3 publication.
-pub const PUBLICATION_EFFECTIVE_OBJECT_LIMIT: usize = PUBLICATION_OBJECT_CAP;
 
 /// Capture metadata for one pseudonymous entry. Membership is declared separately
 /// so a page of support edges has a bound independent of an entry's object count.

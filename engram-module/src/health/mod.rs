@@ -875,6 +875,9 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
             wipe_draining_sentence(failure.ready_at_ms, now_unix.saturating_mul(1000))
         }
         engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => WIPE_PENDING_SENTENCE.into(),
+        crate::publication::BACKUP_SERVICE_UPDATE_CODE => {
+            crate::publication::BACKUP_SERVICE_UPDATE_SENTENCE.into()
+        }
         engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => {
             "Cloud backup retrying after an upload failed".into()
         }

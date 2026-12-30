@@ -4,7 +4,7 @@ Small files of a filetree entry are packed into shared slab objects instead of c
 
 ## Problem
 
-A filetree entry costs one closure object per small file: `capture_filetree_candidates` (engram-core `staging.rs`) stages each file separately, and the chunker (`chunker.rs`) emits a file of at most `MIN_CHUNK` (256 KiB) as one Chunk, and usually one of at most `TARGET_CHUNK` (1 MiB) too. Every object costs a claim, Durable Object rows and R2 operations each generation, and counts against the 131,072-object generation limit.
+A filetree entry costs one closure object per small file: `capture_filetree_candidates` (engram-core `staging.rs`) stages each file separately, and the chunker (`chunker.rs`) emits a file of at most `MIN_CHUNK` (256 KiB) as one Chunk, and usually one of at most `TARGET_CHUNK` (1 MiB) too. Every object costs a claim, Durable Object rows and R2 operations each generation, and counts against the 65,536-object generation limit.
 
 An entry with many small files can consume a large share of the generation limit even when its byte count is modest.
 
@@ -75,7 +75,7 @@ Only the pack part of a filetree entry is budgeted; its large-file chunks are ch
 - A pre-scan of filetree entries (`filetree_pack_reserves` in engram-core `staging.rs`) gives each entry its pack reserve `C`. Page-db reserves come from the PageDb budget preflight (`PageDbClosureBudget`).
 - Fleet captures walk `FLEET_CAPTURE_PASSES` (`staging.rs`, `ARCHITECTURE.md` "Capture"): unbudgeted entries, then filetree entries without `after_databases`, then PageDb entries, then `after_databases` filetrees, then folders that people fill (`filled_by_people`), which have no reserve and take what is left. Each other budgeted entry fits its share of the remaining budget (`PageDbClosureCap`): a filetree entry repacks more packs than the under-half rule selects, and a PageDb capture extends its repack selection or takes a new Base.
 
-The reserves are conservative, not mathematical minima, so a refusal means no consolidation within those reserves fits, not that none could. The generation-wide hard limit is 131,072 closure objects (`ARCHITECTURE.md` "Capture", Object cap): repo entries that push a generation over the cap are left out largest first with `repo_over_backup_limit` skips, module entries are never left out (except for files in folders that people fill), and if module entries alone exceed the cap the capture refuses `generation_closure_over_cap`.
+The reserves are conservative, not mathematical minima, so a refusal means no consolidation within those reserves fits, not that none could. The generation-wide hard limit is 65,536 closure objects (`ARCHITECTURE.md` "Capture", Object cap): repo entries that push a generation over the cap are left out largest first with `repo_over_backup_limit` skips, module entries are never left out (except for files in folders that people fill), and if module entries alone exceed the cap the capture refuses `generation_closure_over_cap`.
 
 ### Verify and restore
 

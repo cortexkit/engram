@@ -15,10 +15,6 @@ use engram_core::cloud::v3::publish_wire::{MAX_CLOSURE, MAX_PAGES};
 /// throughput without making the resume admission estimate optimistic.
 pub(super) const PUBLICATION_RESERVATION_SAFETY_FACTOR: u64 = 2;
 
-/// Largest publication whose doubled estimate must fit in one reservation. A
-/// publication of this many objects or fewer never counts on a renewal.
-const ONE_RESERVATION_OBJECTS: u64 = 65_536;
-
 /// Renewals that an upload of `needed_ms` relies on.
 ///
 /// Each one sets the end to a whole reservation from the time it is asked for.
@@ -50,7 +46,7 @@ pub(super) fn publication_reservation_lifetime_ms(
     let estimate_ms = publication_replay_required_ms(objects, pages);
     let needed_ms = estimate_ms.saturating_mul(PUBLICATION_RESERVATION_SAFETY_FACTOR);
     let renewals = renewals_needed(needed_ms);
-    let may_count_on_renewals = objects > ONE_RESERVATION_OBJECTS
+    let may_count_on_renewals = objects > LEGACY_BACKUP_OBJECT_LIMIT
         && objects <= MAX_CLOSURE
         && pages <= MAX_PAGES
         && estimate_ms <= PUBLICATION_RESERVATION_TTL_MS;
