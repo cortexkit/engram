@@ -126,7 +126,7 @@ fn second_device_quota_raise(
     )
 }
 
-fn scenario(mode: &str) {
+fn scenario(mode: &'static str) {
     if support::run_as_ckdev_test() {
         return;
     }
@@ -252,12 +252,16 @@ fn scenario(mode: &str) {
             return;
         }
         if mode == "resume" { second_params["testStopAfterFirstUpload"] = json!(true); }
-        let quota_head = if matches!(mode, "control_commit" | "control_page") {
+        let quota_head = if matches!(mode, "control_begin" | "control_commit" | "control_page") {
             let (other, request, new_head) = tokio::task::block_in_place(|| second_device_quota_raise(&worker, &client, account, &ks));
-            let at_page = mode == "control_page";
             proxy.set_fault(Some(Box::new({ let mut changed = false; move |r| {
                 let page = r.method=="POST" && r.path.ends_with("/publish") && r.json_body.is_none();
-                if !changed && (if at_page { page } else { op(r)==Some("v3.commit") }) {
+                let at_boundary = match mode {
+                    "control_begin" => op(r)==Some("v3.commit_begin"),
+                    "control_page" => page,
+                    _ => op(r)==Some("v3.commit"),
+                };
+                if !changed && at_boundary {
                     changed = true;
                     let reply = other.post_v2(account, "lifecycle", &request, V2Credential::WorkerToken).unwrap();
                     assert_eq!(reply.status, 200, "{}", reply.text());
@@ -319,7 +323,7 @@ fn scenario(mode: &str) {
                 assert_ne!(first["control_head"], second_begin["control_head"]);
                 assert_eq!(second_begin["control_head"], engram_worker_harness::hex(&new_head));
                 assert!(!requests[begins[0].0..].iter().any(|r| r.method=="PUT" || op(r)==Some("v3.claim_batch")), "restaging must not upload or claim objects again");
-                assert_eq!(requests.iter().filter(|r| op(r)==Some("v3.commit")).count(), if mode=="control_page" {1} else {2});
+                assert_eq!(requests.iter().filter(|r| op(r)==Some("v3.commit")).count(), if mode=="control_commit" {2} else {1});
             }
             if mode=="commit_retry" { assert_eq!(requests.iter().filter(|r|op(r)==Some("v3.commit")).count(),2,"only proven not-landed commit is replayed"); }
             assert!(!requests.iter().any(|r| r.method == "PUT" && first_puts.contains(&r.path)), "unchanged objects must be reused without PUT");
@@ -402,6 +406,10 @@ fn v3_repeat_claim_refusal_stops_after_one_recapture() {
 #[test]
 fn v3_commit_not_landed_is_replayed_after_head_readback() {
     scenario("commit_retry");
+}
+#[test]
+fn v3_begin_restages_after_the_other_device_changes_quota() {
+    scenario("control_begin");
 }
 #[test]
 fn v3_commit_restages_after_the_other_device_changes_quota() {

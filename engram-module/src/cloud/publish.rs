@@ -665,7 +665,7 @@ impl CloudTarget {
             )
             .map_err(|_| CloudError::Http("invalid commitment".into()))?;
             commit_started.set(true);
-            if post(Request::CommitBegin(Begin {
+            match post(Request::CommitBegin(Begin {
                 pub_id: Hex(p.pub_id),
                 device: Hex(p.device_pseudonym),
                 rank: p.rank,
@@ -678,9 +678,15 @@ impl CloudTarget {
                 page_count: pages.len() as u64,
                 commitment: Hex(commitment),
                 size_bytes: p.size_bytes,
-            }))? != Reply::Staged
-            {
-                return Err(CloudError::Http("invalid begin reply".into()));
+            })) {
+                Ok(Reply::Staged) => {}
+                Ok(_) => return Err(CloudError::Http("invalid begin reply".into())),
+                Err(error) => {
+                    if restage(error)? {
+                        continue 'stage;
+                    }
+                    break 'stage;
+                }
             }
             for page in pages {
                 match retrying("v3 commit page", || once(Bytes::from(page.clone()), true)) {
