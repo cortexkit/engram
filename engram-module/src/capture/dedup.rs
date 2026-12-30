@@ -446,14 +446,22 @@ impl EngramState {
                 }
             }
         };
-        // Once the root verifies, its piece rows are fixed by the ledger's
-        // CommitRef. Each piece already gets its own staging/cloud fallback.
+        // The signed piece rows let us reject a damaged staged copy before it
+        // can mask the uploaded one. The loader still verifies the chosen copy.
+        let piece_digests: std::collections::BTreeMap<_, _> = authenticated
+            .piece_rows()
+            .iter()
+            .map(|piece| (piece.object_id, piece.wire_b3))
+            .collect();
         let mut cloud_unavailable = false;
         let mut fetch_piece = |object_id| {
-            if let Some(wire) =
-                siblings.read_optional(Some(&generation_staging_dir), &hex16(&object_id))?
-            {
-                return Ok(Some(wire));
+            let staged = siblings
+                .read_optional(Some(&generation_staging_dir), &hex16(&object_id))?
+                .filter(|wire| {
+                    piece_digests.get(&object_id) == Some(blake3::hash(wire).as_bytes())
+                });
+            if staged.is_some() {
+                return Ok(staged);
             }
             match target {
                 Some(cloud) => cloud
@@ -467,7 +475,7 @@ impl EngramState {
                     }),
                 None if ks.is_cloud_enrollment() => {
                     cloud_unavailable = true;
-                    Err("no cloud target while the piece is absent from staging".into())
+                    Err("no cloud target while the piece has no usable copy in staging".into())
                 }
                 None => Ok(None),
             }
