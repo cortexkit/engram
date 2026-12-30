@@ -311,6 +311,60 @@ fn takeover_move_back_retries_after_discarding_stale_prefix() {
     assert_eq!(state(&db, SESSION).floor, partial.floor);
 }
 
+#[test]
+fn staged_move_back_retries_without_exposing_or_deleting_the_stale_prefix() {
+    let (dir, store, db) = fixture("staged-retry-stale-prefix");
+    let stale = encode_record_frame(STREAM, 0, b"stale").unwrap();
+    store
+        .append_session_record(SESSION, STREAM, Some(0), 5, |_| Ok(stale.clone()))
+        .unwrap();
+    let stream = Stream::new(SESSION, 0, b"longer signed sender prefix", 17, MIB);
+    store
+        .with_conn_fenced(|conn| {
+            insert_takeover(
+                conn,
+                ID,
+                &HubTakeoverRequest {
+                    author: [1; 16],
+                    manifest_sha256: [2; 32],
+                    sealed_key: vec![3; 80],
+                },
+                [6; 16],
+                ReceiverMode::Staged,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .install_hub_manifest(ID, &[stream.item()], MANIFEST_FILE)
+            .unwrap(),
+        HubManifestInstall::Ready
+    );
+    stop_after_first_chunk(&stream, &store, ID);
+    assert_eq!(store.read_session_wal(SESSION, 1, 1).unwrap(), stale);
+    drop(store);
+    let store = EngramStore::open(&dir.descriptor()).unwrap();
+    assert!(stream.import(&store, ID, |_, _| Ok(())).unwrap());
+    store.finish_hub_takeover_parts(ID).unwrap();
+    store.accept_hub_takeover(ID).unwrap();
+    drop(store);
+    let store = EngramStore::open(&dir.descriptor()).unwrap();
+    let floor = stream.item_floor.len();
+    let page = store
+        .read_hub_receiver_page(ID, SESSION, STREAM, floor, MIB)
+        .unwrap();
+    assert_eq!(
+        (page.range.floor, page.range.bytes),
+        (floor, vec![0x91; MIB])
+    );
+    assert_eq!(page.item.digest, stream.digest);
+    let incoming = encode_record_frame(STREAM, floor, &vec![0x91; MIB]).unwrap();
+    assert_eq!(store.read_session_wal(SESSION, 1, 1).unwrap(), incoming);
+    assert_eq!(state(&db, SESSION).wal, 1);
+    assert_eq!(db.query_row("SELECT live_floor,arrived_end,missing_end,payload_present_bytes FROM session_active_held_ranges WHERE session_ref=?1 AND stream=?2",
+        params![SESSION, STREAM], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))).unwrap(), (0, 5, floor as i64, 5));
+}
+
 fn append_all(store: &EngramStore) {
     let payload = vec![0x91; MIB];
     for record in 0..RECORDS {

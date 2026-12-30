@@ -234,6 +234,13 @@ impl EngramStore {
             if end == 0 {
                 return Ok(end);
             }
+            let prechecked = if !waiting_only && hub_cuts::held::needs_discard_check(conn, session)? {
+                let handed_off = check_cuts(conn, session)?;
+                hub_cuts::held::retire(conn, session, Some(stream))?;
+                Some(handed_off)
+            } else {
+                None
+            };
             hub_cuts::lost::forget(conn, session, stream)?;
             // Only repair a missing cloud request for a prior discard. A floor
             // can also come from a cloud commit or an imported move or archive.
@@ -253,7 +260,10 @@ impl EngramStore {
             if verification_pending {
                 return Err(store_conflict("lease_acquiring"));
             }
-            let handed_off = check_cuts(conn, session)?;
+            let handed_off = match prechecked {
+                Some(handed_off) => handed_off,
+                None => check_cuts(conn, session)?,
+            };
             let lease = conn.query_row(
                 "SELECT state FROM lease_state WHERE session_ref=?1",
                 params![session],
