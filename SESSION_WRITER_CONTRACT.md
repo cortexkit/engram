@@ -103,6 +103,12 @@ malformed and becomes `Rejected`; the writer never guesses a delay. The
 Local `lease_not_writable` remains the refusal for a non-writable terminal lease
 state; the v3 wire vocabulary adds no new participant-door refusal.
 
+If Backup and Restore cannot open its damaged local database, session-door and
+`cut.*` methods still refuse with `unavailable`. The wire error has
+`detail.cause: "store_damaged"` for diagnosis, not a new refusal code: installed
+chat modules treat an unknown refusal as final and would stop saving until they
+restart. Management operations can use the separate `store_damaged` code.
+
 ### Other v3 operation refusals
 
 The closed v3 operation vocabulary in `engram-core/src/cloud/v3/refusal.rs`

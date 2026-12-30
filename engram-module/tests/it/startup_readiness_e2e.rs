@@ -1,8 +1,8 @@
 //! Engram is registered with the daemon before it can answer a route.bind:
 //! the daemon registers it on its HELLO, and only then does engram open and
-//! migrate its managed store from the descriptor in the HELLO_ACK. Its frame
-//! loop reads nothing until that work is done. Engram therefore registers as
-//! not ready and declares itself ready once its frame loop runs, and the test
+//! migrate its managed store from the descriptor in the HELLO_ACK. Engram
+//! answers health probes but does not accept routes while opening the store.
+//! It registers as not ready and declares readiness when it can answer calls, and the test
 //! harness waits for that declaration rather than for registration alone.
 //!
 //! The first test below holds engram inside that window on purpose by holding
@@ -140,6 +140,58 @@ async fn route_open_waits_for_engram_to_declare_ready_after_opening_its_store() 
     };
     let ((), route) = tokio::join!(release_store, harness_setup);
     assert_ne!(route.0, 0, "route.open after readiness must bind a channel");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damaged_store_registers_ready_and_refuses_work_through_the_daemon() {
+    if support::run_as_ckdev_test() {
+        return;
+    }
+    let daemon = support::start_daemon_with_storage().await;
+    let dir = daemon.temp_dir.join("data/cortexkit").join(MODULE_ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("store.db");
+    let bytes = [0x6d; 4096];
+    std::fs::write(&path, bytes).unwrap();
+    let module = support::spawn_supervised_engram(&daemon);
+    support::wait_for_registration(&daemon.registry, MODULE_ID, Duration::from_secs(60)).await;
+    let registration = daemon.registry.get_module(MODULE_ID).unwrap().unwrap();
+    assert!(registration.ready);
+    let mut client = support::connect_consumer(&daemon.connection_file_path).await;
+    let route = support::route_open(&mut client, 1).await;
+    let response = support::route_request(
+        &mut client,
+        route,
+        2,
+        json!({"method":"backup.overview","params":{}}),
+    )
+    .await;
+    assert_eq!(response.header.ty, FrameType::Response);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    let sentence = "The database of Backup and Restore is damaged, so nothing is backed up right now. Your backups in the cloud are safe. Run `ck doctor`.";
+    assert_eq!(
+        body["result"],
+        json!({"state":"failing","code":"store_damaged","sentence":sentence})
+    );
+    let response = support::route_request(
+        &mut client,
+        route,
+        3,
+        json!({"method":"backup.status","params":{}}),
+    )
+    .await;
+    assert_eq!(response.header.ty, FrameType::Error);
+    let error: ErrorBody = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(error.code, "store_damaged");
+    assert_eq!(error.message, sentence);
+    assert_eq!(error.detail.unwrap()["retryable"], false);
+    drop(module);
+    assert_eq!(
+        blake3::hash(&std::fs::read(path).unwrap()),
+        blake3::hash(&bytes)
+    );
+    assert!(!dir.join("store.db-wal").exists());
+    assert!(!dir.join("store.db-shm").exists());
 }
 
 /// How the stand-in daemon answers engram's readiness declaration.

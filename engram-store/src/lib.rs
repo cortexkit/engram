@@ -28,7 +28,9 @@
 //!   module-level reasons. (Created as `capture_refusal_*` by migration 22,
 //!   when a rejected descriptor refused the whole capture; renamed by 52.)
 
-use cortexkit_store::{open_sqlite, Migration, StoreError};
+#[cfg(test)]
+use cortexkit_store::open_sqlite;
+use cortexkit_store::{Migration, StoreError};
 use cortexkit_store_types::StorageDescriptor;
 use rusqlite::{params, types::Type, OptionalExtension};
 use std::collections::BTreeMap;
@@ -41,6 +43,7 @@ pub use generation_capture::{FullBackupSize, GenerationScope, GenerationTrigger}
 mod log_limit;
 pub use log_limit::LogLimit;
 mod newest_backup;
+mod open_check;
 pub use newest_backup::{EarlierWipes, COPIED_COMPUTER_CODE};
 mod retention;
 mod revoke_journal;
@@ -2912,23 +2915,13 @@ impl EngramStore {
         descriptor: &StorageDescriptor,
         chain: &'static [Migration],
     ) -> Result<Self, EngramStoreError> {
-        let inner = SharedConnection::new(open_sqlite(descriptor)?);
-        // Migration 36 removed the generic append journal. An unfinished old
-        // operation must be recovered by its original binary before that journal
-        // can be dropped; a later migration cannot rescue already-deleted bytes.
-        let pending_legacy = inner.with_conn(|conn| {
-            let exists = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_control_appends')", [], |row| row.get::<_, bool>(0))?;
-            if exists { conn.query_row("SELECT EXISTS(SELECT 1 FROM pending_control_appends)", [], |row| row.get::<_, bool>(0)) } else { Ok(false) }
-        })?;
-        if pending_legacy {
-            return Err(EngramStoreError::PendingLegacyControlAppends);
-        }
+        let inner = open_check::open(descriptor, chain)?;
         let outcome = inner.migrate(NS, chain)?;
         ceremony_scrub::finish(&inner)?;
         // Migration 58 schedules the one-time wipe of the old backup plane;
         // it runs here, in one transaction with the removal of its marker.
-        inner.with_conn_fenced(|conn| {
-            let scheduled = conn
+        let scheduled = inner.with_conn(|conn| {
+            conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='backup_plane_wipe_pending')",
                     [],
@@ -2943,12 +2936,11 @@ impl EngramStore {
                         [],
                         |row| row.get::<_, bool>(0),
                     )
-                })?;
-            if scheduled {
-                wipe_backup_plane_rows(conn)?;
-            }
-            Ok(())
+                })
         })?;
+        if scheduled {
+            inner.with_conn_fenced(|conn| wipe_backup_plane_rows(conn))?;
+        }
         // Schema 47 removes obsolete tables and columns, so older binaries
         // cannot safely query this store. A later schema can also introduce
         // serialized values this binary cannot decode.
@@ -2966,6 +2958,11 @@ impl EngramStore {
             session_changes: Default::default(),
             renewable_lease_hint: Default::default(),
         })
+    }
+
+    /// True once any connection has reported SQLite corruption in this store.
+    pub fn damage_seen(&self) -> bool {
+        self.inner.damage_seen()
     }
 
     /// Bind background work to the current enrolment without holding a lock

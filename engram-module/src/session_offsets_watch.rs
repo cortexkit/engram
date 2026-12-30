@@ -264,6 +264,9 @@ pub(crate) async fn start(
         .await;
     }
     let admitted = stream.and_then(|stream| {
+        if let Some(refusal) = state.absent_store_door_refusal() {
+            return Err(refusal);
+        }
         if !header.flags.is_subscription() {
             return Err(crate::session_door::invalid_field("subscription"));
         }

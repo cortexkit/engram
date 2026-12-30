@@ -1608,6 +1608,9 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
     }
     if method == ARCHIVE_PROTECTION {
         require_entorhinal(stream)?;
+        if let Some(refusal) = state.absent_store_door_refusal() {
+            return Err(refusal);
+        }
         if !params.as_object().is_some_and(serde_json::Map::is_empty) {
             return Err(invalid_field("params"));
         }
@@ -1619,6 +1622,9 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
             "password_required"
         };
         return Ok(json!({"protection":protection}));
+    }
+    if let Some(refusal) = state.absent_store_door_refusal() {
+        return Err(refusal);
     }
     let session_ref = EngramState::session_ref(params).map_err(|_| invalid_field("sessionRef"))?;
     if matches!(method, COVER | CHECKPOINT | TRIM)

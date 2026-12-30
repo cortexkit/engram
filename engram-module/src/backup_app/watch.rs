@@ -76,6 +76,13 @@ async fn stream(
     app: Option<AppContext>,
     desktop: bool,
 ) -> Result<(), Refusal> {
+    if state.absent_store_damage().is_some() {
+        let (_, reply) = snapshot(state, None, None, false).await?;
+        deliver(writer, header, &reply, app).await?;
+        // A refused open is not retried until the module restarts. Keep the
+        // subscription open for cancellation without polling setup or usage.
+        return std::future::pending().await;
+    }
     let mut changes = state.backup_activity.subscribe();
     let mut transitions = state.backup_activity.transitions();
     let mut setup = state.backup_setup.subscribe();

@@ -56,7 +56,9 @@ fn doctor_header_findings_and_wal_never_open_sqlite() {
     assert!(has(&env.check(Mode::Quick), "store.missing"));
     fs::write(env.db(), b"not SQLite").unwrap();
     assert!(!has(&env.check(Mode::Quick), "store.missing"));
-    assert!(has(&env.check(Mode::Quick), "store.not_sqlite"));
+    let finding = env.finding("store.not_sqlite");
+    assert!(finding.summary().contains("can't back up"));
+    assert_eq!(fs::read(env.db()).unwrap(), b"not SQLite");
 
     fixtures::sparse_freelist(&env.db()).unwrap();
     let quick = env.check(Mode::Quick);
