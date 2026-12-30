@@ -5,6 +5,7 @@ use super::{
     *,
 };
 
+mod join;
 mod part;
 mod space;
 #[cfg(test)]
@@ -141,32 +142,19 @@ impl LiveExtent {
         })
     }
 
-    fn store(
-        &self,
-        conn: &rusqlite::Connection,
-        cut: [u8; 16],
-        item: &HubImportItem<'_>,
-    ) -> rusqlite::Result<()> {
-        let (floor, chaining, tail) = self.floor.clone().unwrap_or_else(|| {
-            (
-                0,
-                RunningSha256::new().chaining_value().to_vec(),
-                Vec::new(),
-            )
-        });
-        // The empty live extent has the same state at its floor and arrived end.
-        conn.execute(
-            "INSERT INTO session_cut_stream_baselines(cut_id,session_ref,stream,live_floor,floor_sha_chaining,floor_sha_tail,stored_end,
-                arrived_end,arrived_sha_chaining,arrived_sha_tail,highest_local_seq,payload_present_from,payload_present_count,payload_present_bytes)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?5,?6,?9,?4,0,0)
-             ON CONFLICT(cut_id,session_ref,stream) DO UPDATE SET live_floor=excluded.live_floor,
-                floor_sha_chaining=excluded.floor_sha_chaining,floor_sha_tail=excluded.floor_sha_tail,stored_end=excluded.stored_end,
-                arrived_end=excluded.arrived_end,arrived_sha_chaining=excluded.arrived_sha_chaining,arrived_sha_tail=excluded.arrived_sha_tail,
-                highest_local_seq=excluded.highest_local_seq,payload_present_from=excluded.payload_present_from,
-                payload_present_count=0,payload_present_bytes=0",
-            params![cut, item.session_ref, item.stream, sql_u64(floor)?, chaining, tail, self.stored_end.map(sql_u64).transpose()?, sql_u64(self.arrived_end)?, sql_u64(self.highest_seq)?],
-        )?;
-        Ok(())
+    fn floor_offset(&self) -> u64 {
+        self.floor.as_ref().map_or(0, |f| f.0)
+    }
+
+    fn floor_state(&self) -> rusqlite::Result<RunningSha256> {
+        match &self.floor {
+            None => Ok(RunningSha256::new()),
+            Some((end, chaining, tail)) => join::state_at(*end, chaining, tail),
+        }
+    }
+
+    fn retains_prefix(&self, item: &HubImportItem<'_>) -> bool {
+        self.arrived_end != 0 && self.arrived_end >= item.floor && self.floor_offset() <= item.floor
     }
 
     fn check_coordinates(
@@ -194,26 +182,6 @@ impl LiveExtent {
         }
         Ok(())
     }
-}
-
-struct StreamPlan {
-    floor: u64,
-}
-
-fn plan_stream(live: &LiveExtent, incoming: &HubImportItem<'_>) -> rusqlite::Result<StreamPlan> {
-    if live.arrived_end != 0 || live.highest_seq != 0 {
-        // Until the incoming stream is proved compatible with the live copy,
-        // retry without modifying or discarding live history.
-        return Err(index_error(
-            "no staged copy plan for a nonempty local stream",
-        ));
-    }
-    if live.stored_end.is_some_and(|end| end > incoming.end_offset) {
-        return Err(store_conflict("cut_import_conflict"));
-    }
-    Ok(StreamPlan {
-        floor: incoming.floor,
-    })
 }
 
 fn delete_owned_batch(
@@ -256,28 +224,57 @@ enum StagedRecord {
     Collision,
 }
 
+struct StageRow<'a> {
+    seq: u64,
+    raw: Option<&'a [u8]>,
+    index: Option<(u64, u64, [u8; 32], &'a [u8])>,
+}
+
+impl<'a> From<&'a Record> for StageRow<'a> {
+    fn from(record: &'a Record) -> Self {
+        Self {
+            seq: record.seq,
+            raw: Some(&record.raw),
+            index: Some((record.start, record.end, record.chaining, &record.tail)),
+        }
+    }
+}
+
 fn staged_record(
     conn: &rusqlite::Connection,
     generation: i64,
     item: &HubImportItem<'_>,
-    record: &Record,
+    record: &StageRow<'_>,
 ) -> rusqlite::Result<StagedRecord> {
     let owner = sql_u64(item.index)?;
     let seq = sql_u64(record.seq)?;
     let wal = conn.query_row(
-        "SELECT stage_owner IS ?3,bytes=?4 FROM session_generation_wal_records WHERE generation_id=?1 AND seq=?2",
+        "SELECT stage_owner IS ?3,bytes IS ?4 FROM session_generation_wal_records WHERE generation_id=?1 AND seq=?2",
         params![generation, seq, owner, record.raw], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
     ).optional()?;
+    let (start, end, chaining, tail) = match record.index {
+        Some((start, end, chaining, tail)) => (
+            Some(sql_u64(start)?),
+            Some(sql_u64(end)?),
+            Some(chaining),
+            Some(tail),
+        ),
+        None => (None, None, None, None),
+    };
     let index = conn.query_row(
-        "SELECT stage_owner IS ?3,stream=?4 AND start_offset=?5 AND end_offset=?6 AND sha_chaining=?7 AND sha_tail=?8
+        "SELECT stage_owner IS ?3,stream=?4 AND start_offset IS ?5 AND end_offset IS ?6 AND sha_chaining IS ?7 AND sha_tail IS ?8
          FROM session_generation_record_index WHERE generation_id=?1 AND seq=?2",
-        params![generation, seq, owner, item.stream, sql_u64(record.start)?, sql_u64(record.end)?, record.chaining, record.tail],
+        params![generation, seq, owner, item.stream, start, end, chaining, tail],
         |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
     ).optional()?;
     Ok(match (wal, index) {
         (None, None) => StagedRecord::Missing,
         (Some((false, _)), _) | (_, Some((false, _))) => StagedRecord::Collision,
-        (Some((true, true)), Some((true, true))) => StagedRecord::Equal,
+        _ if wal == record.raw.map(|_| (true, true))
+            && index == record.index.map(|_| (true, true)) =>
+        {
+            StagedRecord::Equal
+        }
         _ => StagedRecord::Damaged,
     })
 }
@@ -286,16 +283,48 @@ fn insert_record(
     conn: &rusqlite::Connection,
     generation: i64,
     item: &HubImportItem<'_>,
-    record: &Record,
+    record: &StageRow<'_>,
 ) -> rusqlite::Result<()> {
     let owner = sql_u64(item.index)?;
     let seq = sql_u64(record.seq)?;
-    conn.execute("INSERT INTO session_generation_wal_records(generation_id,session_ref,seq,bytes,stage_owner) VALUES(?1,?2,?3,?4,?5)",
-        params![generation, item.session_ref, seq, record.raw, owner])?;
-    conn.execute("INSERT INTO session_generation_record_index(generation_id,session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail,stage_owner)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        params![generation, item.session_ref, seq, item.stream, sql_u64(record.start)?, sql_u64(record.end)?, record.chaining, record.tail, owner])?;
+    if let Some(raw) = record.raw {
+        conn.execute("INSERT INTO session_generation_wal_records(generation_id,session_ref,seq,bytes,stage_owner) VALUES(?1,?2,?3,?4,?5)",
+            params![generation, item.session_ref, seq, raw, owner])?;
+    }
+    if let Some((start, end, chaining, tail)) = record.index {
+        conn.execute("INSERT INTO session_generation_record_index(generation_id,session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail,stage_owner)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![generation, item.session_ref, seq, item.stream, sql_u64(start)?, sql_u64(end)?, chaining, tail, owner])?;
+    }
     Ok(())
+}
+
+#[derive(Default)]
+struct StageCheck {
+    matched: (usize, usize),
+    expected: (usize, usize),
+    missing: bool,
+    repair: bool,
+    collision: bool,
+}
+
+impl StageCheck {
+    fn observe(&mut self, found: StagedRecord, row: &StageRow<'_>) {
+        let wal = usize::from(row.raw.is_some());
+        let index = usize::from(row.index.is_some());
+        self.expected.0 += wal;
+        self.expected.1 += index;
+        match found {
+            StagedRecord::Equal => {
+                self.matched.0 += wal;
+                self.matched.1 += index;
+                self.repair |= self.missing;
+            }
+            StagedRecord::Missing => self.missing = true,
+            StagedRecord::Damaged => self.repair = true,
+            StagedRecord::Collision => self.collision = true,
+        }
+    }
 }
 
 fn staged_counts(
@@ -314,26 +343,70 @@ fn publish(
     cut: [u8; 16],
     generation: i64,
     item: &HubImportItem<'_>,
-    plan: &StreamPlan,
+    plan: &join::JoinPlan,
+    expected: (usize, usize),
     name: Option<&str>,
 ) -> rusqlite::Result<()> {
     let owner = sql_u64(item.index)?;
-    if staged_counts(conn, generation, owner)? != (item.records.len(), item.records.len()) {
+    if staged_counts(conn, generation, owner)? != expected {
         return Err(index_error("staged stream changed during copy"));
     }
-    conn.execute("INSERT INTO session_generation_stream_floors(generation_id,session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![generation, item.session_ref, item.stream, sql_u64(plan.floor)?, item.chaining, item.tail])?;
-    conn.execute("INSERT INTO session_generation_stream_offsets(generation_id,session_ref,stream,end_offset) VALUES(?1,?2,?3,?4)",
+    conn.execute("INSERT INTO session_generation_stream_floors(generation_id,session_ref,stream,floor,sha_chaining,sha_tail) VALUES(?1,?2,?3,?4,?5,?6)
+        ON CONFLICT(generation_id,stream) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
+        params![generation, item.session_ref, item.stream, sql_u64(plan.floor.len())?, plan.floor.chaining_value(), plan.floor.tail()])?;
+    conn.execute("INSERT INTO session_generation_stream_offsets(generation_id,session_ref,stream,end_offset) VALUES(?1,?2,?3,?4)
+        ON CONFLICT(generation_id,stream) DO UPDATE SET end_offset=excluded.end_offset",
         params![generation, item.session_ref, item.stream, sql_u64(item.end_offset)?])?;
     if let Some(name) = name {
         record_receipt(conn, cut, name)?;
     }
     conn.execute("UPDATE session_staged_takeover_streams SET state='imported' WHERE cut_id=?1 AND object_index=?2", params![cut, owner])?;
-    if let Some((seq, _)) = item.records.first() {
+    if let Some(seq) = plan.lowest_new_seq {
         conn.execute("UPDATE session_cut_parts SET lowest_new_seq=min(COALESCE(lowest_new_seq,?3),?3) WHERE cut_id=?1 AND session_ref=?2",
-            params![cut, item.session_ref, sql_u64(*seq)?])?;
+            params![cut, item.session_ref, sql_u64(seq)?])?;
     }
     maybe_taken(conn, cut)
+}
+
+fn write_stage_row(
+    conn: &rusqlite::Connection,
+    generation: i64,
+    item: &HubImportItem<'_>,
+    row: &StageRow<'_>,
+) -> rusqlite::Result<bool> {
+    match staged_record(conn, generation, item, row)? {
+        StagedRecord::Equal => Ok(false),
+        StagedRecord::Missing => {
+            insert_record(conn, generation, item, row)?;
+            Ok(true)
+        }
+        StagedRecord::Collision => Err(store_conflict("cut_import_conflict")),
+        StagedRecord::Damaged => Err(index_error("staged stream changed during copy")),
+    }
+}
+
+fn advance_stage(
+    conn: &rusqlite::Connection,
+    cut: [u8; 16],
+    owner: i64,
+    high: Option<u64>,
+    local: bool,
+) -> rusqlite::Result<bool> {
+    let Some(high) = high else {
+        return Ok(false);
+    };
+    let column = if local {
+        "local_progress_seq"
+    } else {
+        "progress_seq"
+    };
+    Ok(conn.execute(
+        &format!(
+            "UPDATE session_staged_takeover_streams SET {column}=?3
+        WHERE cut_id=?1 AND object_index=?2 AND ({column} IS NULL OR {column}<?3)"
+        ),
+        params![cut, owner, sql_u64(high)?],
+    )? != 0)
 }
 
 fn maybe_taken(conn: &rusqlite::Connection, cut: [u8; 16]) -> rusqlite::Result<()> {
@@ -350,6 +423,82 @@ impl EngramStore {
         read: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Result<T, EngramStoreError> {
         Ok(self.inner.with_read_snapshot(|conn| Ok(read(conn)))??)
+    }
+
+    fn check_local_join(
+        &self,
+        cut: [u8; 16],
+        item: &HubImportItem<'_>,
+        live: &LiveExtent,
+        check: &mut StageCheck,
+    ) -> Result<Option<join::JoinPlan>, EngramStoreError> {
+        let mut plan = join::JoinPlan::new(live, item)?;
+        let mut prefix = join::Prefix::new(live)?;
+        let mut cursor = Some(0);
+        while let Some(after) = cursor {
+            let page = self.read_staging(|conn| {
+                let Some(generation) = pending_stream(conn, cut, item)? else {
+                    return Ok(None);
+                };
+                live.check_coordinates(conn, item)?;
+                let (rows, next) = join::local_page(conn, item, after, None)?;
+                for mut row in rows {
+                    plan.observe(live, item, &row)?;
+                    if plan.retain_prefix && row.end <= item.floor {
+                        prefix.prove(live, item, &mut row)?;
+                        let record = row.staged();
+                        check.observe(staged_record(conn, generation, item, &record)?, &record);
+                    }
+                }
+                Ok(Some(next))
+            })?;
+            let Some(next) = page else {
+                return Ok(None);
+            };
+            cursor = next;
+        }
+        if plan.retain_prefix {
+            prefix.finish(item)?;
+        }
+        Ok(Some(plan))
+    }
+
+    fn copy_join_prefix(
+        &self,
+        cut: [u8; 16],
+        item: &HubImportItem<'_>,
+        live: &LiveExtent,
+        on_progress: &mut impl FnMut(),
+    ) -> Result<bool, EngramStoreError> {
+        let mut prefix = join::Prefix::new(live)?;
+        let owner = sql_u64(item.index)?;
+        let mut cursor = Some(0);
+        while let Some(after) = cursor {
+            let page = self.with_conn_fenced(|conn| {
+                let Some(generation) = pending_stream(conn, cut, item)? else {
+                    return Ok(None);
+                };
+                live.check_coordinates(conn, item)?;
+                let (rows, next) = join::local_page(conn, item, after, Some(item.floor))?;
+                let mut high = None;
+                for mut row in rows {
+                    prefix.prove(live, item, &mut row)?;
+                    if write_stage_row(conn, generation, item, &row.staged())? {
+                        high = Some(row.seq);
+                    }
+                }
+                Ok(Some((next, advance_stage(conn, cut, owner, high, true)?)))
+            })?;
+            let Some((next, advanced)) = page else {
+                return Ok(false);
+            };
+            if advanced {
+                on_progress();
+            }
+            cursor = next;
+        }
+        prefix.finish(item)?;
+        Ok(true)
     }
 
     pub(super) fn import_staged_stream<'a, 'b, R: Read>(
@@ -369,79 +518,102 @@ impl EngramStore {
             return Ok(false);
         };
         let owner = sql_u64(item.index)?;
+        let mut check = StageCheck::default();
+        let mut plan = self.check_local_join(cut, item, &extent, &mut check);
         let mut spool = open()?;
-        let (mut verified, mut missing, mut repair, mut collision) = (0, false, false, false);
+        let mut matched = 0;
+        let mut found_floor = false;
         loop {
             let (records, last) = spool.staged_chunk()?;
-            let active = self.read_staging(|conn| {
-                let Some(generation) = pending_stream(conn, cut, item)? else {
-                    return Ok(false);
-                };
-                for record in &records {
-                    match staged_record(conn, generation, item, record)? {
-                        StagedRecord::Equal => {
-                            verified += 1;
-                            repair |= missing;
+            // Finish authenticating even when the local copy disagrees with
+            // the manifest. An unauthentic stream is not a history conflict.
+            if let Ok(Some(ref mut join)) = plan {
+                match self.read_staging(|conn| {
+                    let Some(generation) = pending_stream(conn, cut, item)? else {
+                        return Ok(false);
+                    };
+                    extent.check_coordinates(conn, item)?;
+                    for record in &records {
+                        if join::live_match(conn, item, record)? {
+                            matched += usize::from(record.end > item.floor);
+                        } else if join.lowest_new_seq.is_none() {
+                            join.lowest_new_seq = Some(record.seq);
                         }
-                        StagedRecord::Missing => missing = true,
-                        StagedRecord::Damaged => repair = true,
-                        StagedRecord::Collision => collision = true,
+                        if join.reopen && record.end == extent.floor_offset() {
+                            let floor = extent.floor_state()?;
+                            found_floor |= record.chaining == floor.chaining_value()
+                                && record.tail == floor.tail();
+                        }
+                        let row = StageRow::from(record);
+                        check.observe(staged_record(conn, generation, item, &row)?, &row);
                     }
+                    if last {
+                        check.repair |= staged_counts(conn, generation, owner)? != check.matched;
+                    }
+                    Ok(true)
+                }) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(false),
+                    Err(error) => plan = Err(error),
                 }
-                if last {
-                    repair |= staged_counts(conn, generation, owner)? != (verified, verified);
-                }
-                Ok(true)
-            })?;
-            if !active {
-                return Ok(false);
             }
             if last {
                 break;
             }
         }
-        if collision {
+        let Some(plan) = plan? else {
+            return Ok(false);
+        };
+        if check.collision || matched != plan.overlap_rows || (plan.reopen && !found_floor) {
             return Err(store_conflict("cut_import_conflict").into());
         }
-        let plan = plan_stream(&extent, item)?;
-        while repair {
+        let active = self.with_conn_fenced(|conn| {
+            if pending_stream(conn, cut, item)?.is_none() {
+                return Ok(false);
+            }
+            extent.check_coordinates(conn, item)?;
+            plan.store(conn, cut, &extent, item)?;
+            Ok(true)
+        })?;
+        if !active {
+            return Ok(false);
+        }
+        while check.repair {
             let removed = self.with_conn_fenced(|conn| {
-                pending_stream(conn, cut, item)?
-                    .map(|generation| delete_owned_batch(conn, generation, owner))
-                    .transpose()
+                let Some(generation) = pending_stream(conn, cut, item)? else {
+                    return Ok(None);
+                };
+                extent.check_coordinates(conn, item)?;
+                delete_owned_batch(conn, generation, owner).map(Some)
             })?;
             let Some(removed) = removed else {
                 return Ok(false);
             };
-            repair = removed;
+            check.repair = removed;
+        }
+        if plan.retain_prefix && !self.copy_join_prefix(cut, item, &extent, &mut on_progress)? {
+            return Ok(false);
         }
 
         let mut spool = open()?;
-        let mut first = true;
         loop {
             let (records, last) = spool.staged_chunk()?;
             let committed = self.with_conn_fenced(|conn| {
-                let Some(generation) = pending_stream(conn, cut, item)? else { return Ok(None); };
+                let Some(generation) = pending_stream(conn, cut, item)? else {
+                    return Ok(None);
+                };
                 extent.check_coordinates(conn, item)?;
-                if first {
-                    extent.store(conn, cut, item)?;
-                }
                 let mut high = None;
                 for record in &records {
-                    match staged_record(conn, generation, item, record)? {
-                        StagedRecord::Equal => {}
-                        StagedRecord::Missing => {
-                            insert_record(conn, generation, item, record)?;
-                            high = Some(sql_u64(record.seq)?);
-                        }
-                        StagedRecord::Collision => return Err(store_conflict("cut_import_conflict")),
-                        StagedRecord::Damaged => return Err(index_error("staged stream changed during copy")),
+                    let row = StageRow::from(record);
+                    if write_stage_row(conn, generation, item, &row)? {
+                        high = Some(row.seq);
                     }
                 }
-                let advanced = if let Some(high) = high {
-                    conn.execute("UPDATE session_staged_takeover_streams SET progress_seq=?3 WHERE cut_id=?1 AND object_index=?2 AND (progress_seq IS NULL OR progress_seq<?3)", params![cut, owner, high])? != 0
-                } else { false };
-                if last { publish(conn, cut, generation, item, &plan, name)?; }
+                let advanced = advance_stage(conn, cut, owner, high, false)?;
+                if last {
+                    publish(conn, cut, generation, item, &plan, check.expected, name)?;
+                }
                 Ok(Some(advanced || last))
             })?;
             let Some(progressed) = committed else {
@@ -453,7 +625,6 @@ impl EngramStore {
             if last {
                 return Ok(true);
             }
-            first = false;
         }
     }
 }
