@@ -693,7 +693,16 @@ async fn handle_management_request_with_policy(
         }
         let answer =
             crate::restore_runtime::confirmed::handle(state, &request.method, request.params).await;
-        return send_route_result(writer, ver, channel, epoch, corr, answer).await;
+        return match answer {
+            Ok(value) => send_route_result(writer, ver, channel, epoch, corr, Ok(value)).await,
+            Err(error) => {
+                let mut body = crate::route_error_body(&error.code, &error.message)?;
+                if let Some(detail) = error.detail {
+                    body["detail"] = detail;
+                }
+                crate::send_route_error_body(writer, ver, channel, epoch, corr, body, None).await
+            }
+        };
     }
     let archive_ticket = request.method == archive::tickets::TICKET_OP;
     if request.method == session_door::OFFSETS_WATCH {

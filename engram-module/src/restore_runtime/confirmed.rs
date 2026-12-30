@@ -34,7 +34,24 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const UNKNOWN_GRACE_MS: u64 = 8 * 24 * 60 * 60 * 1_000;
 pub(crate) const BACKUP_PAUSED: &str = "Backups are paused while a restore is in progress.";
 
-type Refusal = (String, String);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub code: String,
+    pub message: String,
+    pub detail: Option<Value>,
+}
+
+impl Refusal {
+    fn with_detail(mut self, detail: Value) -> Self {
+        self.detail = Some(detail);
+        self
+    }
+
+    fn legacy(self) -> (String, String) {
+        (self.code, self.message)
+    }
+}
+
 type Answer<T> = Result<T, Refusal>;
 
 #[derive(Default)]
@@ -143,7 +160,7 @@ fn service_refusal(error: ServiceError) -> Refusal {
             "run_unknown",
             "The service does not support confirmed restore runs.",
         ),
-        ServiceError::UnknownRun => run_unknown(),
+        ServiceError::UnknownRun => no_such_run(),
         ServiceError::Unavailable => refusal(
             "restore_service_unavailable",
             "The service could not verify the restore request.",
@@ -152,7 +169,11 @@ fn service_refusal(error: ServiceError) -> Refusal {
 }
 
 fn refusal(code: &str, text: &str) -> Refusal {
-    (code.into(), text.into())
+    Refusal {
+        code: code.into(),
+        message: text.into(),
+        detail: None,
+    }
 }
 
 fn run_unknown() -> Refusal {
@@ -160,6 +181,18 @@ fn run_unknown() -> Refusal {
         "run_unknown",
         "The requested restore run is not confirmed and running.",
     )
+}
+
+fn no_such_run() -> Refusal {
+    run_unknown().with_detail(json!({"reason":"no_such_run"}))
+}
+
+fn run_verification_failed(state: RunState) -> Refusal {
+    if state == RunState::Running {
+        run_unknown()
+    } else {
+        run_unknown().with_detail(json!({"reason":"not_running", "state":state}))
+    }
 }
 
 fn plan_changed() -> Refusal {
@@ -211,7 +244,7 @@ pub(crate) async fn handle(state: &Arc<EngramState>, method: &str, params: Value
         (parse::<RunParams>(params)?.restore_run, None)
     };
     if !valid_run(&run) {
-        return Err(run_unknown());
+        return Err(no_such_run());
     }
     let _operation = if prepare.as_ref().is_some_and(|(_, check_only)| *check_only) {
         None
@@ -238,7 +271,9 @@ pub(crate) async fn handle(state: &Arc<EngramState>, method: &str, params: Value
         pin::release_existing(state, run).await?;
         return Ok(json!({"released": true}));
     }
-    let (plan, step) = reply.verify_running(&run).map_err(|_| run_unknown())?;
+    let (plan, step) = reply
+        .verify_running(&run)
+        .map_err(|_| run_verification_failed(reply.state))?;
     let digest = reply.plan_sha256.as_deref().ok_or_else(run_unknown)?;
     let selected = &plan.backup;
     let record = ledger::lookup(state, &run)?;
@@ -342,7 +377,7 @@ async fn query_activity(state: &EngramState) -> Result<bool, ServiceError> {
     Ok(active)
 }
 
-pub(crate) fn admit_backup(state: &EngramState) -> Answer<()> {
+pub(crate) fn admit_backup(state: &EngramState) -> Result<(), (String, String)> {
     let Some(registered) = &state.confirmed_restore.connection else {
         return Ok(());
     };
@@ -356,8 +391,8 @@ pub(crate) fn admit_backup(state: &EngramState) -> Answer<()> {
     }
     match answer {
         Ok(false) => Ok(()),
-        Ok(true) => Err(refusal("restore_in_progress", BACKUP_PAUSED)),
-        Err(error) => Err(service_refusal(error)),
+        Ok(true) => Err(refusal("restore_in_progress", BACKUP_PAUSED).legacy()),
+        Err(error) => Err(service_refusal(error).legacy()),
     }
 }
 

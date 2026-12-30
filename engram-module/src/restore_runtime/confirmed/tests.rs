@@ -13,6 +13,8 @@ use engram_core::private_fs;
 use super::*;
 use crate::{control_flags, keystore::KeystoreFile, test_support::bind_operator, PROTOCOL_VERSION};
 
+mod vectors;
+
 const RUN: &str = "rr_confirmed_fixture";
 const ACCOUNT: &str = "01JTESTACCT00000000000000Q";
 const MODULE: &str = "first";
@@ -87,10 +89,41 @@ fn ready_retry_cannot_use_the_surviving_subset_of_a_retired_backup() {
     let refusal = pin::find_backup(&target, &[0x35; 16], &backup)
         .err()
         .unwrap();
-    assert_eq!(refusal.0, "restore_backup_unavailable");
+    assert_eq!(refusal.code, "restore_backup_unavailable");
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].0, "GET");
+}
+
+#[test]
+fn ready_lookup_requires_the_same_device_manifest_and_commit() {
+    use crate::cloud::tests::{json_step, scripted_server, with_cached_worker_token};
+
+    let backup = Plan::from_value(plan()).unwrap().backup;
+    let selected = json!({"device":backup.device,"rank":1,"manifest_id":backup.manifest_id,
+        "commit_hash":backup.commit_hash,"state":"retained"});
+    for (field, wrong) in [
+        ("device", "fe".repeat(16)),
+        ("manifest_id", "fe".repeat(16)),
+        ("commit_hash", "fe".repeat(32)),
+    ] {
+        let mut row = selected.clone();
+        row[field] = json!(wrong);
+        let (target, server) =
+            scripted_server(vec![json_step(200, json!({"rows":[row],"next":null}))]);
+        with_cached_worker_token(&target);
+        assert_eq!(
+            pin::find_backup(&target, &[0x35; 16], &backup)
+                .err()
+                .unwrap()
+                .code,
+            "restore_backup_unavailable",
+            "{field}"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "GET");
+    }
 }
 
 #[test]
@@ -115,7 +148,7 @@ fn lost_renewal_reply_and_busy_worker_keep_the_durable_pin() {
     with_cached_worker_token(&target);
     let pin = CloudRestorePin::from_run(target, [1; 16], [2; 16], record.rank, record.pin_id);
     let error = pin::check_pin(&pin).unwrap_err();
-    assert_eq!(error.0, "restore_cloud_unavailable");
+    assert_eq!(error.code, "restore_cloud_unavailable");
     pin::remember_loss(&state, RUN, &record, &error);
     let saved = ledger::lookup(&state, RUN).unwrap().unwrap();
     assert_eq!(saved.pin_id, record.pin_id);
@@ -135,9 +168,15 @@ struct Core {
     state: &'static str,
     active: bool,
     activity_unavailable: bool,
+    run_unsupported: bool,
+    different_reply_run: bool,
     running_replies_left: Option<usize>,
     step: Option<Value>,
+    replace_step_on_recheck: Option<Value>,
+    replace_plan_on_recheck: Option<Value>,
     requests: Vec<Value>,
+    exchanges: Vec<vectors::Exchange>,
+    pause_prepared: Option<vectors::PausePrepared>,
     ready_probe: Option<Box<dyn Fn() + Send>>,
 }
 
@@ -149,9 +188,15 @@ impl Core {
             state: "running",
             active: true,
             activity_unavailable: false,
+            run_unsupported: false,
+            different_reply_run: false,
             running_replies_left: None,
             step: None,
+            replace_step_on_recheck: None,
+            replace_plan_on_recheck: None,
             requests: Vec::new(),
+            exchanges: Vec::new(),
+            pause_prepared: None,
             ready_probe: None,
         }
     }
@@ -170,6 +215,14 @@ impl Core {
             };
             return (FrameType::Response, value);
         }
+        if op == "restore.run" {
+            if self.run_unsupported {
+                return (FrameType::Error, json!({"code":"unknown_control_op"}));
+            }
+            if call["run"] != RUN {
+                return (FrameType::Error, json!({"code":"run_unknown"}));
+            }
+        }
         assert_eq!(call["run"], RUN);
         let response = match op {
             "restore.run" => {
@@ -180,10 +233,24 @@ impl Core {
                         *left -= 1;
                     }
                 }
-                let mut reply = json!({"op":op,"run":RUN,"state":self.state,
+                let run = if self.different_reply_run {
+                    "rr_confirmed_other"
+                } else {
+                    RUN
+                };
+                let mut reply = json!({"op":op,"run":run,"state":self.state,
                     "confirmed_at_ms":1, "plan_sha256":self.digest,"plan":self.plan});
                 if let Some(step) = &self.step {
                     reply["step"] = step.clone();
+                }
+                if let Some(next) = self.replace_step_on_recheck.take() {
+                    // This answer authorizes only the first step. The next
+                    // query, after materialization, sees the replacement.
+                    self.step = Some(next);
+                }
+                if let Some(plan) = self.replace_plan_on_recheck.take() {
+                    self.digest = plan_digest(&plan);
+                    self.plan = plan;
                 }
                 reply
             }
@@ -245,10 +312,22 @@ fn connect(mut state: EngramState, core: Arc<Mutex<Core>>) -> Arc<EngramState> {
         while let Some(frame) = reader.recv().await {
             assert_eq!(frame.header.channel, 0);
             assert_eq!(frame.header.ty, FrameType::Request);
-            let (ty, reply) = core
-                .lock()
-                .unwrap()
-                .reply(serde_json::from_slice(&frame.body).unwrap());
+            let request: Value = serde_json::from_slice(&frame.body).unwrap();
+            let (ty, reply, pause) = {
+                let mut core = core.lock().unwrap();
+                let (ty, reply) = core.reply(request.clone());
+                let pause = if request["op"] == "restore.prepared" {
+                    core.pause_prepared.take()
+                } else {
+                    None
+                };
+                core.exchanges.push(vectors::Exchange {
+                    request,
+                    ty,
+                    reply: reply.clone(),
+                });
+                (ty, reply, pause)
+            };
             let reply = Frame::build_with_version(
                 PROTOCOL_VERSION,
                 ty,
@@ -259,13 +338,34 @@ fn connect(mut state: EngramState, core: Arc<Mutex<Core>>) -> Arc<EngramState> {
                 serde_json::to_vec(&reply).unwrap(),
             )
             .unwrap();
-            assert!(route.upgrade().unwrap().operator.reply(&reply));
+            if let Some(pause) = pause {
+                let route = route.clone();
+                tokio::spawn(async move {
+                    pause.wait().await;
+                    assert!(route.upgrade().unwrap().operator.reply(&reply));
+                });
+            } else {
+                assert!(route.upgrade().unwrap().operator.reply(&reply));
+            }
         }
     });
     state
 }
 
 async fn invoke(state: &Arc<EngramState>, method: &str, params: Value) -> Result<Value, String> {
+    let (ty, value) = dispatch(state, method, params).await;
+    dispatch_result(ty, &value)
+}
+
+fn dispatch_result(ty: FrameType, value: &Value) -> Result<Value, String> {
+    match ty {
+        FrameType::Response => Ok(value["result"].clone()),
+        FrameType::Error => Err(value["code"].as_str().unwrap().to_owned()),
+        unexpected => panic!("unexpected management frame {unexpected:?}"),
+    }
+}
+
+async fn dispatch(state: &Arc<EngramState>, method: &str, params: Value) -> (FrameType, Value) {
     let (writer, mut reader) = mpsc::channel(4);
     let request = Frame::build_with_version(
         PROTOCOL_VERSION,
@@ -281,12 +381,10 @@ async fn invoke(state: &Arc<EngramState>, method: &str, params: Value) -> Result
         .await
         .unwrap();
     let frame = reader.try_recv().unwrap();
-    let value: Value = serde_json::from_slice(&frame.body).unwrap();
-    match frame.header.ty {
-        FrameType::Response => Ok(value["result"].clone()),
-        FrameType::Error => Err(value["code"].as_str().unwrap().to_owned()),
-        unexpected => panic!("unexpected management frame {unexpected:?}"),
-    }
+    (
+        frame.header.ty,
+        serde_json::from_slice(&frame.body).unwrap(),
+    )
 }
 
 fn prepare_params(module: &str, check_only: bool) -> Value {
@@ -430,6 +528,123 @@ async fn finish_does_not_release_on_a_resumable_stop() {
 }
 
 #[tokio::test]
+async fn ready_rejects_a_reply_about_a_different_run_before_loading_keys() {
+    let core = Arc::new(Mutex::new(Core {
+        different_reply_run: true,
+        ..Core::new(plan())
+    }));
+    let state = connect(EngramState::default(), Arc::clone(&core));
+    assert_eq!(
+        invoke(&state, READY, json!({"restore_run":RUN})).await,
+        Err("restore_service_unavailable".into())
+    );
+    assert_eq!(core.lock().unwrap().requests.len(), 1);
+}
+
+#[tokio::test]
+async fn ready_prepare_and_finish_refuse_a_different_plan_for_the_same_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(Mutex::new(Core::new(plan())));
+    let state = connect(local_state(dir.path()), Arc::clone(&core));
+    let original = record(&core.lock().unwrap());
+    Ledger::edit(&state, |ledger| {
+        ledger.runs.insert(RUN.into(), original.clone());
+        Ok(true)
+    })
+    .unwrap();
+    {
+        let mut core = core.lock().unwrap();
+        // Keep the selected backup, but change the authenticated plan.
+        core.plan["this_computer"] = json!(true);
+        core.digest = plan_digest(&core.plan);
+    }
+    for (op, params) in [
+        (READY, json!({"restore_run":RUN})),
+        (PREPARE, prepare_params(MODULE, true)),
+    ] {
+        assert_eq!(
+            invoke(&state, op, params).await,
+            Err("plan_changed".into()),
+            "{op}"
+        );
+    }
+    core.lock().unwrap().state = "finished";
+    assert_eq!(
+        invoke(&state, FINISH, json!({"restore_run":RUN})).await,
+        Err("plan_changed".into())
+    );
+    assert_eq!(
+        ledger::lookup(&state, RUN).unwrap().unwrap().pin_id,
+        original.pin_id
+    );
+    assert!(core
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .all(|request| request["op"] == "restore.run"));
+}
+
+#[tokio::test]
+async fn real_prepare_requires_the_requested_modules_open_prepare_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (_, _, mut opened) = step(&root, "second");
+    let core = Arc::new(Mutex::new(Core::new(plan())));
+    let state = connect(local_state(&root), Arc::clone(&core));
+    core.lock().unwrap().step = Some(opened.clone());
+    assert_eq!(
+        invoke(&state, PREPARE, prepare_params(MODULE, false)).await,
+        Err("restore_wrong_step".into())
+    );
+    opened["module"] = json!(MODULE);
+    opened["phase"] = json!("place");
+    core.lock().unwrap().step = Some(opened);
+    assert_eq!(
+        invoke(&state, PREPARE, prepare_params(MODULE, false)).await,
+        Err("restore_wrong_step".into())
+    );
+    assert!(ledger::lookup(&state, RUN).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn real_prepare_refuses_a_service_path_disagreeing_with_its_saved_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (folder, undo, opened) = step(&root, MODULE);
+    let core = Arc::new(Mutex::new(Core::new(plan())));
+    let state = connect(local_state(&root), Arc::clone(&core));
+    Ledger::edit(&state, |ledger| {
+        let mut record = record(&core.lock().unwrap());
+        record.modules.insert(
+            MODULE.into(),
+            ledger::ModuleRecord {
+                folder,
+                undo,
+                complete: None,
+            },
+        );
+        ledger.runs.insert(RUN.into(), record);
+        Ok(true)
+    })
+    .unwrap();
+    for (field, path) in [
+        ("folder", root.join("new-folder")),
+        ("undo", root.join("new-undo")),
+    ] {
+        let mut changed = opened.clone();
+        changed[field] = json!(path);
+        core.lock().unwrap().step = Some(changed);
+        assert_eq!(
+            invoke(&state, PREPARE, prepare_params(MODULE, false)).await,
+            Err("plan_changed".into()),
+            "{field}"
+        );
+        assert!(!path.exists());
+    }
+}
+
+#[tokio::test]
 async fn terminal_finish_forgets_the_record_after_unenrollment() {
     let dir = tempfile::tempdir().unwrap();
     let core = Arc::new(Mutex::new(Core {
@@ -472,7 +687,8 @@ fn write_verified(folder: &Path, undo: &Path, module: &str, plan: &Value) -> led
         shape:
             crate::restore_runtime::private_target::handoff_publication::FolderShape::read_verified(
                 folder,
-            ),
+            )
+            .unwrap(),
     }
 }
 
@@ -720,17 +936,55 @@ fn pin_operation(request: &engram_worker_harness::proxy::ProxiedRequest, op: &st
 }
 
 async fn wait_for_publication(state: &Arc<EngramState>, module: &str) -> Result<Value, String> {
+    let (ty, response) = wait_for_publication_frame(state, module).await;
+    dispatch_result(ty, &response)
+}
+
+async fn wait_for_publication_frame(state: &Arc<EngramState>, module: &str) -> (FrameType, Value) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let reply = invoke(state, PREPARE, prepare_params(module, false)).await?;
-            if reply["phase"] == "prepared" {
-                return Ok(reply);
+            let (ty, reply) = dispatch(state, PREPARE, prepare_params(module, false)).await;
+            if ty != FrameType::Response || reply["result"]["phase"] == "prepared" {
+                return (ty, reply);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("preparation did not finish")
+}
+
+fn write_sample_database(home: &Path) {
+    let root = home.join("second");
+    fs::create_dir(root.join("db")).unwrap();
+    fs::create_dir(root.join("legacy")).unwrap();
+    let db = rusqlite::Connection::open(root.join("db/restore.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA page_size=4096;
+         PRAGMA journal_mode=WAL;
+         CREATE TABLE records(id INTEGER PRIMARY KEY, payload BLOB NOT NULL);
+         WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id < 4096)
+         INSERT INTO records SELECT id, zeroblob(512) FROM ids;
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+    drop(db);
+    fs::copy(
+        root.join("db/restore.db"),
+        root.join("legacy/another.sqlite"),
+    )
+    .unwrap();
+    let catalog = root.join("engram-catalog.json");
+    let mut value: Value = serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap();
+    value["entries"].as_array_mut().unwrap().push(json!({
+        "entry_id":"second/db/main","class":"portable","mechanism":"page-db",
+        "path":"db/restore.db","writer_interaction":"read-transaction-live"
+    }));
+    value["entries"].as_array_mut().unwrap().push(json!({
+        "entry_id":"second/legacy","class":"portable","mechanism":"whole-db",
+        "path":"legacy/another.sqlite","writer_interaction":"backup-api-live"
+    }));
+    fs::write(catalog, value.to_string()).unwrap();
 }
 
 async fn wait_for_unobserved_failure(state: &EngramState, module: &str) {
@@ -754,6 +1008,80 @@ async fn wait_for_unobserved_failure(state: &EngramState, module: &str) {
     .expect("preparation did not refuse");
 }
 
+async fn refuses_changed_open_step(
+    state: &Arc<EngramState>,
+    core: &Arc<Mutex<Core>>,
+    folder: &Path,
+    original: &Value,
+    field: &str,
+    replacement: Value,
+) {
+    let unchanged = core.lock().unwrap().requests.len();
+    let mut next = original.clone();
+    let original_plan = {
+        let mut core = core.lock().unwrap();
+        core.step = Some(original.clone());
+        if field == "plan" {
+            core.replace_plan_on_recheck = Some(replacement);
+        } else {
+            next[field] = replacement;
+            core.replace_step_on_recheck = Some(next.clone());
+        }
+        core.plan.clone()
+    };
+    assert_eq!(
+        invoke(state, PREPARE, prepare_params(MODULE, false))
+            .await
+            .unwrap()["phase"],
+        "preparing"
+    );
+    let key = (RUN.to_owned(), MODULE.to_owned());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if state
+                .confirmed_restore
+                .jobs
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|job| job.settled())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("preparation did not finish its final step check");
+    assert!(
+        !folder.exists(),
+        "{field} changed but the original folder was published"
+    );
+    assert!(
+        !Path::new(next["folder"].as_str().unwrap()).exists(),
+        "{field} changed but the new folder was published"
+    );
+    {
+        let mut core = core.lock().unwrap();
+        assert!(
+            core.requests[unchanged..]
+                .iter()
+                .all(|request| request["op"] == "restore.run"),
+            "{field} changed but Engram acknowledged preparation"
+        );
+        // Poll the completed job only once the original prepare step opens
+        // again; otherwise the dispatcher refuses the new step directly.
+        core.step = Some(original.clone());
+        core.digest = plan_digest(&original_plan);
+        core.plan = original_plan;
+    }
+    assert_eq!(
+        invoke(state, PREPARE, prepare_params(MODULE, false)).await,
+        Err("plan_changed".into()),
+        "{field}"
+    );
+}
+
 #[test]
 fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_and_finishes_two_modules(
 ) {
@@ -767,11 +1095,13 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some((worker, home, state, params)) = fleet_worker_fixture([0x61; 16]) else {
+        vectors::check_without_worker();
         return;
     };
     let _cleanup = crate::ProvisionalDirectory::new(home.clone());
     write_fleet_module_entries(&home, MODULE, &[("first/store", "store", 0x11)]);
     write_fleet_module_entries(&home, "second", &[("second/store", "store", 0x22)]);
+    write_sample_database(&home);
     assert_eq!(
         state.backup_run_management(&params).unwrap()["published"],
         true
@@ -783,7 +1113,7 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
         pin::load_keys(&state, &spelling.to_ascii_lowercase(), None)
             .err()
             .unwrap()
-            .0,
+            .code,
         "restore_keys_missing"
     );
     let backup = state
@@ -804,6 +1134,10 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
     plan["backup"]["device"] = json!(crate::hex16(&ks.device_pseudonym));
     plan["backup"]["manifest_id"] = json!(crate::hex16(&backup.manifest_object_id));
     plan["backup"]["commit_hash"] = json!(crate::hex32(&backup.commit_hash));
+    plan["modules"][1]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!("second/db/main"), json!("second/legacy")]);
     let proxy = Arc::new(RecordingProxy::start(worker.base_url()).unwrap());
     state.settings.test_cloud_url(&proxy.url());
     let core = Arc::new(Mutex::new(Core::new(plan)));
@@ -824,6 +1158,7 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
     }));
     let root = tempfile::tempdir().unwrap();
     let root_path = root.path().canonicalize().unwrap();
+    let mut samples = vectors::Samples::new(&root_path, &core.lock().unwrap().plan);
     let (first, first_undo, first_step) = step(&root_path, MODULE);
     let (second, second_undo, second_step) = step(&root_path, "second");
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -835,9 +1170,32 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
         let unkeyed = connect(EngramState::default(), Arc::clone(&core));
         let ready = json!({"restore_run":RUN});
         assert_eq!(
-            invoke(&unkeyed, READY, ready.clone()).await,
+            samples
+                .invoke("ready_keys_missing", &unkeyed, READY, ready.clone())
+                .await,
             Err("restore_keys_missing".into())
         );
+        assert_eq!(
+            samples
+                .invoke(
+                    "ready_wrong_run",
+                    &unkeyed,
+                    READY,
+                    json!({"restore_run":"rr_confirmed_absent"})
+                )
+                .await,
+            Err("run_unknown".into())
+        );
+        samples.expect_detail("ready_wrong_run", json!({"reason":"no_such_run"}));
+        core.lock().unwrap().run_unsupported = true;
+        assert_eq!(
+            samples
+                .invoke("ready_service_unsupported", &unkeyed, READY, ready.clone())
+                .await,
+            Err("run_unknown".into())
+        );
+        samples.expect_detail("ready_service_unsupported", Value::Null);
+        core.lock().unwrap().run_unsupported = false;
         assert!(core
             .lock()
             .unwrap()
@@ -848,10 +1206,61 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
         drop(unkeyed);
 
         let state = connect(state, Arc::clone(&core));
+        let selected = {
+            let mut core = core.lock().unwrap();
+            let selected = core.plan.clone();
+            core.plan["backup"]["manifest_id"] = json!("fe".repeat(16));
+            core.digest = plan_digest(&core.plan);
+            selected
+        };
+        assert_eq!(
+            samples
+                .invoke("ready_backup_gone", &state, READY, ready.clone())
+                .await,
+            Err("restore_backup_unavailable".into())
+        );
+        {
+            let mut core = core.lock().unwrap();
+            core.plan = selected.clone();
+            core.plan["backup"]["commit_hash"] = json!("fe".repeat(32));
+            core.digest = plan_digest(&core.plan);
+        }
+        assert_eq!(
+            samples
+                .invoke("ready_wrong_commit", &state, READY, ready.clone())
+                .await,
+            Err("restore_backup_unavailable".into())
+        );
+        assert!(proxy
+            .take_requests()
+            .iter()
+            .all(|request| !pin_operation(request, "pin_set")));
+        assert!(core
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|request| request["op"] == "restore.run"));
+        {
+            let mut core = core.lock().unwrap();
+            core.plan = selected;
+            core.digest = plan_digest(&core.plan);
+        }
         core.lock().unwrap().running_replies_left = Some(1);
         assert_eq!(
-            invoke(&state, READY, ready.clone()).await,
+            samples
+                .invoke(
+                    "ready_run_stopped_while_pinning",
+                    &state,
+                    READY,
+                    ready.clone()
+                )
+                .await,
             Err("run_unknown".into())
+        );
+        samples.expect_detail(
+            "ready_run_stopped_while_pinning",
+            json!({"reason":"not_running", "state":"stopped"}),
         );
         assert!(ledger::lookup(&state, RUN).unwrap().is_none());
         let abandoned = proxy.take_requests();
@@ -874,7 +1283,10 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
             core.state = "running";
         }
         assert_eq!(
-            invoke(&state, READY, ready.clone()).await.unwrap(),
+            samples
+                .invoke("ready_first", &state, READY, ready.clone())
+                .await
+                .unwrap(),
             json!({"ready":true})
         );
         let identity = ledger::lookup(&state, RUN).unwrap().unwrap().pin_id;
@@ -883,6 +1295,26 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
             json!(identity)
         );
         core.lock().unwrap().ready_probe = None;
+        let fresh = ledger::lookup(&state, RUN).unwrap().unwrap();
+        for _ in 0..3 {
+            assert!(
+                !pin::OpenPin::cached_renewal_due(&state, RUN, &fresh),
+                "a recently acquired pin is not due"
+            );
+            assert_eq!(
+                invoke(&state, READY, ready.clone()).await.unwrap()["ready"],
+                true
+            );
+            pin::maintain(&state).await;
+        }
+        assert_eq!(
+            proxy
+                .take_requests()
+                .iter()
+                .filter(|request| pin_operation(request, "pin_renew"))
+                .count(),
+            0
+        );
         core.lock().unwrap().state = "stopped";
         pin::maintain(&state).await;
         pin::maintain(&state).await;
@@ -890,20 +1322,83 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
             proxy.take_requests().is_empty(),
             "maintenance contacted cloud before the held pin was due"
         );
+        assert_eq!(
+            samples
+                .invoke(
+                    "prepare_run_not_running",
+                    &state,
+                    PREPARE,
+                    prepare_params(MODULE, false)
+                )
+                .await,
+            Err("run_unknown".into())
+        );
+        samples.expect_detail(
+            "prepare_run_not_running",
+            json!({"reason":"not_running", "state":"stopped"}),
+        );
         core.lock().unwrap().state = "running";
         assert_eq!(
-            invoke(&state, READY, ready.clone()).await.unwrap()["ready"],
+            samples
+                .invoke("ready_repeated", &state, READY, ready.clone())
+                .await
+                .unwrap()["ready"],
             true
         );
         assert!(proxy
             .take_requests()
             .iter()
             .all(|request| !pin_operation(request, "pin_set")));
+        assert_eq!(
+            samples
+                .invoke(
+                    "check_only_nothing",
+                    &state,
+                    PREPARE,
+                    prepare_params(MODULE, true)
+                )
+                .await
+                .unwrap()["prepared_bytes"],
+            0
+        );
         core.lock().unwrap().step = Some(first_step.clone());
+
+        let parent = first.parent().unwrap();
+        fs::remove_dir(parent).unwrap();
+        fs::write(parent, b"not a readable folder").unwrap();
+        assert_eq!(
+            samples.finished("prepare_folder_io", &state, MODULE).await,
+            Err("folder_unreadable".into())
+        );
+        samples.expect_detail("prepare_folder_io", json!({"reason":"io"}));
+        fs::remove_file(parent).unwrap();
+        private_fs::create_dir(parent).unwrap();
+
+        let alternate = root_path.join("alternate");
+        let alternate_undo = root_path.join("alternate-undo");
+        private_fs::create_dir(&alternate_undo).unwrap();
+        let mut alternate_plan = core.lock().unwrap().plan.clone();
+        alternate_plan["modules"][0]["version"] = json!("1.0.1");
+        for (field, replacement) in [
+            ("folder", json!(alternate)),
+            ("undo", json!(alternate_undo)),
+            ("phase", json!("place")),
+            ("document_sha256", json!("fe".repeat(32))),
+            ("plan", alternate_plan),
+        ] {
+            refuses_changed_open_step(&state, &core, &first, &first_step, field, replacement).await;
+        }
+        assert_eq!(fs::read_dir(alternate_undo).unwrap().count(), 0);
 
         fs::remove_dir(&first_undo).unwrap();
         assert_eq!(
-            invoke(&state, PREPARE, prepare_params(MODULE, false))
+            samples
+                .invoke(
+                    "prepare_started",
+                    &state,
+                    PREPARE,
+                    json!({"restore_run":RUN,"module":MODULE})
+                )
                 .await
                 .unwrap()["phase"],
             "preparing"
@@ -915,13 +1410,30 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
             true
         );
 
+        let (held, resume) = vectors::PausePrepared::hold(&mut core.lock().unwrap());
         assert_eq!(
             invoke(&state, PREPARE, prepare_params(MODULE, false))
                 .await
                 .unwrap()["phase"],
             "preparing"
         );
-        let first_reply = wait_for_publication(&state, MODULE).await.unwrap();
+        vectors::PausePrepared::until_held(&state, MODULE, held).await;
+        let running = samples
+            .invoke(
+                "prepare_running_bytes",
+                &state,
+                PREPARE,
+                prepare_params(MODULE, false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(running["phase"], "preparing");
+        assert_eq!(running["bytes_done"], 96_000);
+        resume.send(()).unwrap();
+        let first_reply = samples
+            .finished("prepare_prepared", &state, MODULE)
+            .await
+            .unwrap();
         assert_eq!(first_reply["bytes_total"], 96_000);
         assert_eq!(
             fs::read(first.join("first_store/data.bin")).unwrap(),
@@ -931,12 +1443,42 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
         assert!(readings
             .iter()
             .any(|request| request.path.starts_with("/o/")));
+        assert_eq!(
+            samples
+                .invoke(
+                    "check_only_partial_plan_prepared_module",
+                    &state,
+                    PREPARE,
+                    prepare_params(MODULE, true)
+                )
+                .await
+                .unwrap()["prepared_bytes"],
+            96_000
+        );
+        assert_eq!(
+            samples
+                .invoke(
+                    "check_only_partial_plan_missing_module",
+                    &state,
+                    PREPARE,
+                    prepare_params("second", true)
+                )
+                .await
+                .unwrap()["prepared_bytes"],
+            0
+        );
         // A cheap replay checks the name, kind and length, not payload. A
         // real preparation in a new runtime will reject these altered bytes.
         let first_payload = first.join("first_store/data.bin");
         fs::write(&first_payload, vec![0x33; 96_000]).unwrap();
         assert_eq!(
-            invoke(&state, PREPARE, prepare_params(MODULE, false))
+            samples
+                .invoke(
+                    "prepare_repeated_after_prepared",
+                    &state,
+                    PREPARE,
+                    prepare_params(MODULE, false)
+                )
                 .await
                 .unwrap(),
             first_reply
@@ -970,10 +1512,25 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
         // from the durable receipt and the contents of the old folder.
         core.lock().unwrap().step = Some(first_step);
         assert_eq!(
-            wait_for_publication(&state, MODULE).await,
+            samples
+                .finished("prepare_failed_once", &state, MODULE)
+                .await,
             Err("folder_unreadable".into())
         );
+        samples.expect_detail("prepare_failed_once", json!({"reason":"changed"}));
         fs::write(&first_payload, vec![0x11; 96_000]).unwrap();
+        assert_eq!(
+            samples
+                .invoke(
+                    "prepare_started_again",
+                    &state,
+                    PREPARE,
+                    prepare_params(MODULE, false)
+                )
+                .await
+                .unwrap()["phase"],
+            "preparing"
+        );
         assert_eq!(
             wait_for_publication(&state, MODULE).await.unwrap(),
             first_reply
@@ -988,6 +1545,33 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
                 && request.json_body.as_ref().unwrap()["pin_id"] == json!(identity)));
 
         core.lock().unwrap().step = Some(second_step);
+        private_fs::create_dir(&second).unwrap();
+        fs::write(second.join("foreign.bin"), b"not a restore folder").unwrap();
+        assert_eq!(
+            samples
+                .invoke(
+                    "prepare_foreign_folder",
+                    &state,
+                    PREPARE,
+                    prepare_params("second", false)
+                )
+                .await,
+            Err("folder_unreadable".into())
+        );
+        samples.expect_detail("prepare_foreign_folder", json!({"reason":"not_ours"}));
+        assert_eq!(
+            samples
+                .invoke(
+                    "check_only_incomplete_folder",
+                    &state,
+                    PREPARE,
+                    prepare_params("second", true)
+                )
+                .await
+                .unwrap()["prepared_bytes"],
+            0
+        );
+        fs::remove_dir_all(&second).unwrap();
         // Drop the in-memory lease state to make the next call confirm a
         // renewal on the cloud, as it would immediately after a restart.
         state.confirmed_restore.pins.lock().unwrap().clear();
@@ -1022,7 +1606,14 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
             pin_operation(request, "pin_renew").then_some(ProxyFault::ForwardAt(renewed_expiry))
         })));
         assert_eq!(
-            invoke(&state, PREPARE, prepare_params("second", false)).await,
+            samples
+                .invoke(
+                    "prepare_pin_lost",
+                    &state,
+                    PREPARE,
+                    prepare_params("second", false)
+                )
+                .await,
             Err("restore_pin_lost".into())
         );
         proxy.set_fault(None);
@@ -1033,7 +1624,10 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
             .iter()
             .all(|request| !request.path.starts_with("/o/") && !pin_operation(request, "pin_set")));
         assert_eq!(
-            invoke(&state, READY, ready.clone()).await.unwrap()["ready"],
+            samples
+                .invoke("ready_reacquired_pin", &state, READY, ready.clone())
+                .await
+                .unwrap()["ready"],
             true
         );
         let newly_held = ledger::lookup(&state, RUN).unwrap().unwrap();
@@ -1041,6 +1635,29 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
         assert!(!newly_held.pin_lost);
         assert!(newly_held.modules.contains_key(MODULE));
 
+        let (held, resume) = vectors::PausePrepared::hold(&mut core.lock().unwrap());
+        assert_eq!(
+            invoke(&state, PREPARE, prepare_params("second", false))
+                .await
+                .unwrap()["phase"],
+            "preparing"
+        );
+        vectors::PausePrepared::until_held(&state, "second", held).await;
+        let checking = samples
+            .invoke(
+                "prepare_running_sqlite_check",
+                &state,
+                PREPARE,
+                prepare_params("second", false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(checking["phase"], "preparing");
+        assert!(
+            checking["progress"].is_object(),
+            "SQLite integrity progress did not advance"
+        );
+        resume.send(()).unwrap();
         let second_reply = wait_for_publication(&state, "second").await.unwrap();
         assert_ne!(
             second_reply["document_sha256"],
@@ -1050,21 +1667,104 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
             fs::read(second.join("second_store/data.bin")).unwrap(),
             vec![0x22; 96_000]
         );
+        let shared = Handoff::open(&second, "second").unwrap();
+        shared.verify_with(|_| ()).unwrap();
+        for (id, destination, basename) in [
+            ("second/db/main", "db/restore.db", "restore.db"),
+            ("second/legacy", "legacy/another.sqlite", "another.sqlite"),
+        ] {
+            let entry = shared.entries.iter().find(|entry| entry.id == id).unwrap();
+            assert_eq!(entry.to.as_deref(), Some(destination));
+            assert_eq!(entry.to_is.as_deref(), Some("file"));
+            let files = fs::read_dir(second.join(&entry.path))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].file_name(), basename);
+            assert!(files[0].file_type().unwrap().is_file());
+        }
         assert_eq!(
-            invoke(&state, FINISH, ready.clone()).await,
+            samples
+                .invoke(
+                    "check_only_all_first_module",
+                    &state,
+                    PREPARE,
+                    prepare_params(MODULE, true)
+                )
+                .await
+                .unwrap()["prepared_bytes"],
+            first_reply["bytes_total"]
+        );
+        assert_eq!(
+            samples
+                .invoke(
+                    "check_only_all_second_module",
+                    &state,
+                    PREPARE,
+                    prepare_params("second", true)
+                )
+                .await
+                .unwrap()["prepared_bytes"],
+            second_reply["bytes_total"]
+        );
+        assert!(query_activity(&state).await.unwrap());
+        core.lock().unwrap().active = false;
+        assert!(!query_activity(&state).await.unwrap());
+        core.lock().unwrap().state = "stopped";
+        assert_eq!(
+            samples
+                .invoke(
+                    "finish_refused_resumable_stop",
+                    &state,
+                    FINISH,
+                    ready.clone()
+                )
+                .await,
             Err("restore_not_terminal".into())
         );
         assert!(!proxy
             .take_requests()
             .iter()
             .any(|request| pin_operation(request, "pin_release")));
-        core.lock().unwrap().state = "finished";
+        {
+            let mut core = core.lock().unwrap();
+            core.state = "finished";
+            core.step = None;
+        }
+        let keys = state.keystore.as_ref().unwrap();
+        keys.forget_cached_keys();
+        let vault = keys.test_vault();
+        vault.state().unreachable = Some(crate::keystore::vault::VaultError::Unavailable(
+            "temporary test outage".into(),
+        ));
         assert_eq!(
-            invoke(&state, FINISH, ready.clone()).await.unwrap(),
+            samples
+                .invoke("finish_vault_unavailable", &state, FINISH, ready.clone())
+                .await,
+            Err("restore_keys_missing".into())
+        );
+        assert_eq!(
+            ledger::lookup(&state, RUN).unwrap().unwrap().pin_id,
+            newly_held.pin_id
+        );
+        assert!(proxy.take_requests().is_empty());
+        vault.state().unreachable = None;
+        tokio::time::timeout(Duration::from_secs(5), keys.wait_for_key_retry())
+            .await
+            .expect("the vault retry cooldown did not elapse");
+        assert_eq!(
+            samples
+                .invoke("finish_finished", &state, FINISH, ready.clone())
+                .await
+                .unwrap(),
             json!({"released":true})
         );
         assert_eq!(
-            invoke(&state, FINISH, ready).await.unwrap(),
+            samples
+                .invoke("finish_repeated", &state, FINISH, ready)
+                .await
+                .unwrap(),
             json!({"released":true})
         );
         assert!(proxy
@@ -1074,5 +1774,7 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
                 && request.json_body.as_ref().unwrap()["pin_id"] == json!(newly_held.pin_id)));
         assert!(ledger::lookup(&state, RUN).unwrap().is_none());
         assert!(first.is_dir() && second.is_dir() && first_undo.is_dir() && second_undo.is_dir());
+        samples.service_examples(&core.lock().unwrap());
+        samples.check();
     });
 }

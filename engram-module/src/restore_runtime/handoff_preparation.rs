@@ -364,6 +364,14 @@ fn prepare_content(
         parent,
         name,
         |stage| {
+            let file_destinations = document
+                .entries
+                .iter()
+                .filter_map(|entry| match entry.destination() {
+                    Some(Destination::File(path)) => Some((entry.path.as_str(), path)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
             stage.restore(ContentRequest {
                 progress,
                 done: counters.bytes_done,
@@ -371,6 +379,7 @@ fn prepare_content(
                 restore_id,
                 entries: &selected.entries,
                 source: reader,
+                file_destinations: &file_destinations,
             })?;
             for entry in &mut document.entries {
                 let to = entry.destination().ok_or(ContentError::EncodeDescriptor)?;

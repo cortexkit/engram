@@ -85,7 +85,7 @@ fn published_module_handoffs_roundtrip_through_shared_codec() {
             let folder = doc.entry(id).unwrap();
             if matches!(to, Destination::File(_)) {
                 assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
-                assert_eq!(fs::read(folder.join("old-location.db")).unwrap(), bytes);
+                assert_eq!(fs::read(folder.join("store.db")).unwrap(), bytes);
             } else {
                 assert_eq!(
                     fs::read(folder.join("nested/file.txt")).unwrap(),
@@ -98,7 +98,7 @@ fn published_module_handoffs_roundtrip_through_shared_codec() {
             }
         }
 
-        let file = doc.entry(ids[0]).unwrap().join("old-location.db");
+        let file = doc.entry(ids[0]).unwrap().join("store.db");
         fs::write(file, b"modified after publication").unwrap();
         assert!(matches!(
             doc.verify(),
