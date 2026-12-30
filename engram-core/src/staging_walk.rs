@@ -455,12 +455,16 @@ impl CaptureRoots<'_> {
             .fold(0, u64::saturating_add)
     }
 
-    /// The bytes of the largest database that capture first copies whole into
-    /// staging.
-    pub fn largest_snapshot_bytes(self, plan: &CapturePlan) -> u64 {
+    /// Room for the largest temporary SQLite snapshot or file holding database
+    /// pages before sealing. Only one exists at a time; a first PageDb capture can
+    /// hold the whole database while it writes the sealed copy.
+    pub fn largest_snapshot_bytes(self, plan: &CapturePlan, first_backup: bool) -> u64 {
         plan.include
             .iter()
-            .filter(|entry| entry.mechanism == CaptureMechanism::WholeDb)
+            .filter(|entry| {
+                entry.mechanism == CaptureMechanism::WholeDb
+                    || (first_backup && entry.mechanism == CaptureMechanism::PageDb)
+            })
             .map(|entry| self.database_bytes(entry))
             .max()
             .unwrap_or(0)

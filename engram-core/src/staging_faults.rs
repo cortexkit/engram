@@ -507,7 +507,7 @@ mod tests {
         .unwrap();
         let roots = CaptureRoots::new(&home, None);
         assert_eq!(roots.source_bytes(&plan), 12 + 120 + 41);
-        assert_eq!(roots.largest_snapshot_bytes(&plan), 41);
+        assert_eq!(roots.largest_snapshot_bytes(&plan, false), 41);
         std::fs::remove_dir_all(home).unwrap();
     }
 
