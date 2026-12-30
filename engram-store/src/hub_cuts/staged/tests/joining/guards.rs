@@ -431,3 +431,54 @@ fn staged_rebuild_releases_a_stale_stream_record_before_copying_the_session_part
     );
     assert_eq!(joined_page(&store, 2..4).unwrap().bytes, b"cd");
 }
+
+/// Nothing here calls for clearing the old cloud notes, so accept has to drop
+/// unfinished work on the old copy by itself.
+#[test]
+fn staged_accept_calls_off_unfinished_work_on_the_old_copy_when_its_notes_stay() {
+    let dir = TestStore::new("staged-accept-calls-off");
+    let store = EngramStore::open(&dir.descriptor()).unwrap();
+    seed(&store, 1, STREAM, 0, Some(b"ab"), Some(b"ab"));
+    stored_end(&store, STREAM, 2);
+    store.put_writer_uploaded_through(SESSION, 1).unwrap();
+    store
+        .put_pending_tail_claim(&crate::PendingTailClaimRow {
+            session_ref: SESSION,
+            claim_seq: 1,
+            first_seq: 1,
+            last_seq: 1,
+            object_id: [31; 16],
+            wire_len: 1,
+            wire_b3: [32; 32],
+            account_generation: 1,
+            key_epoch: 1,
+        })
+        .unwrap();
+    store
+        .with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO session_container_removals(session_ref,pending,token_object_id,floors)
+                 VALUES(?1,1,?2,'{}')",
+                params![SESSION, [33u8; 16]],
+            )
+        })
+        .unwrap();
+
+    queue(&store, CUT);
+    let incoming = [item(0, STREAM, &[(1, 2), (2, 4)], b"abcd")];
+    taken(&store, CUT, &incoming, &[b"abcd"]);
+    store.accept_hub_takeover(CUT).unwrap();
+
+    assert_eq!(store.writer_uploaded_through(SESSION).unwrap(), Some(1));
+    assert!(store.pending_tail_claim(SESSION).unwrap().is_none());
+    let removals: i64 = store
+        .read_staging(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM session_container_removals WHERE session_ref=?1",
+                [SESSION],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(removals, 0);
+}
