@@ -534,6 +534,7 @@ impl EngramState {
         let mut checked = 0u64;
         let mut skipped = 0u64;
         let mut map_objects = 0u64;
+        let mut incomplete_plan = false;
         let mut encodings = std::collections::BTreeMap::<String, u64>::new();
         let mut failures: Vec<serde_json::Value> = Vec::new();
         let mut entry_reports = Vec::with_capacity(entries.len());
@@ -543,6 +544,7 @@ impl EngramState {
                 .is_none()
                 .then(|| plan.sequential_reassembly(entry));
             map_objects += plan.map_objects_checked;
+            incomplete_plan |= !plan.failures.is_empty();
             let mut failed_objects = std::collections::BTreeSet::new();
             for planned in plan.failures {
                 failed_objects.insert(planned.object_id);
@@ -630,6 +632,11 @@ impl EngramState {
                 "INCONCLUSIVE: {}: could not read {} objects",
                 kinds.into_iter().collect::<Vec<_>>().join(", "),
                 failures.len()
+            )
+        } else if incomplete_plan {
+            format!(
+                "INCOMPLETE: not all referenced objects could be found and checked \
+                 ({checked} data objects checked, plus {map_objects} page-map objects)"
             )
         } else if referenced == 0 && failures.is_empty() {
             "EMPTY: generation contains no data references".to_string()

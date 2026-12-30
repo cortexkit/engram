@@ -180,6 +180,55 @@ fn staged_slab_io_failure_is_inconclusive_not_integrity_damage() {
 }
 
 #[test]
+fn backup_verify_names_the_missing_page_map_predecessor_and_reports_incomplete_coverage() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let (database, params) = page_db_fixture(&home);
+    let (_, base) = capture_and_mark_published(&state, &params);
+    let base_map = staged_page_map_tip(&state, &base, "page-test/db").object_id;
+    touch_a_few_pages(&database, 0xC7);
+    let (run, patch) = capture_and_mark_published(&state, &params);
+    assert_eq!(run["pageDb"][0]["capture"], "patch", "{run}");
+    let tip = staged_page_map_tip(&state, &patch, "page-test/db").object_id;
+    assert_ne!(tip, base_map);
+
+    let verify = || {
+        state
+            .backup_verify(&json!({"generation": patch.device_seq}))
+            .unwrap()
+    };
+    let healthy = verify();
+    assert_eq!(healthy["ok"], true, "{healthy}");
+    assert!(healthy["chunksChecked"].as_u64().unwrap() > 0);
+    assert!(healthy["scope"].as_str().unwrap().starts_with("FULL:"));
+    std::fs::remove_file(staging_dir_of(&state, &base).join(hex16(&base_map))).unwrap();
+    // A published object missing from staging alone is not proof of damage.
+    let cloud_dir = home.join("cloud-objects");
+    std::fs::create_dir(&cloud_dir).unwrap();
+    *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(DirectoryCloud {
+        dir: cloud_dir,
+        reads: Default::default(),
+    }));
+
+    let failed = verify();
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["chunksChecked"], 0, "{failed}");
+    assert_eq!(failed["failures"].as_array().unwrap().len(), 1, "{failed}");
+    assert_eq!(failed["failures"][0]["kind"], "integrity", "{failed}");
+    assert_eq!(
+        failed["failures"][0]["object"],
+        hex16(&base_map),
+        "{failed}"
+    );
+    assert!(
+        failed["scope"].as_str().unwrap().starts_with("INCOMPLETE:"),
+        "{failed}"
+    );
+    drop((database, state));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn a_scheduled_verify_with_no_cloud_is_skipped_with_a_reason() {
     let _kdf_slot = crate::test_support::kdf();
     let fixture = MixedGeneration::new();
