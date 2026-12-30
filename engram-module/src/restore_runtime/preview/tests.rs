@@ -214,6 +214,9 @@ async fn restore_preview_caller_classes_are_checked_before_vault_access() {
     local_module.local_module = true;
     let reserved =
         binding(serde_json::from_value(json!({"kind":"reserved","module_id":"alfonso"})).unwrap());
+    let mut other_app = binding(Principal::Direct);
+    other_app.principal = None;
+    other_app.operator_app = Some(subc_protocol::peer::OperatorApp::new("another-app", 42));
     for (caller, method) in [
         (binding(Principal::Direct), TRY),
         (binding(claustrum()), SOURCES),
@@ -221,6 +224,7 @@ async fn restore_preview_caller_classes_are_checked_before_vault_access() {
         (paired, SOURCES),
         (local_module, INVENTORY),
         (reserved, TRY),
+        (other_app, SOURCES),
     ] {
         let (ty, value) = dispatch(&state, caller, method, json!({})).await;
         assert_eq!(ty, FrameType::Error);
