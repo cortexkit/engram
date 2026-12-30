@@ -87,8 +87,8 @@ mod session_v3_f2 {
             .collect();
         assert_eq!(
             sizes,
-            vec![2, 1],
-            "one batch of pending tails, then the signed token"
+            vec![3],
+            "pending tails and the signed token share one batch"
         );
         assert_eq!(
             requests
