@@ -1078,8 +1078,15 @@ before handoff; once latched, the source remains handed off.
 
 Source `cut.handoff` durably latches the containers before returning the
 `handoff` object. On a hub receiver row it refuses `hub_cut_step_unavailable`.
-Handoff releases only the recorded cloud lease, if any, without
-a fold or coverage check. `handoff.state` is `not_started`, `in_progress`,
+Before a new handoff, the cut must still name every nonempty live stream with
+its current end and digest. A staged incoming cut on any of its sessions
+blocks the entire handoff until that cut is accepted or aborted. A refusal
+does not latch any session or change its write authority.
+Handoff releases only the recorded cloud lease, if any, without publishing
+another folded checkpoint or checking cloud coverage. A session with a record
+of an old container reports `released` immediately without sending a cloud
+request for that container.
+`handoff.state` is `not_started`, `in_progress`,
 `released`, `taken_over`, `expiring`, or `failed` with `sessionRef` and `code`.
 `taken_over` records another device holding the lease; it does not identify
 that device as the receiver. `expiring` is terminal for handoff: unenroll,
@@ -1163,9 +1170,12 @@ its key was only in memory.
 | `cut_history_untrusted` | The signed cloud history that holds part of the frozen range failed its check; `message` is the sentence to show the person. Abort the cut. |
 | `cut_digest_mismatch` | A source record disagrees with the verified index for the frozen range. Abort the cut. |
 
-Release a `written` archive directly with `cut.release {cutId}`. It blocks
-further source writes to the archived containers, drops the reservation and
-queues release of any recorded cloud leases while keeping the file. The reply is `{outcome: "published",
+Release a `written` archive directly with `cut.release {cutId}`. It applies
+the same whole-cut checks as a hub handoff. A staged incoming cut can block
+release but does not stop the archive file from being written. A successful
+release blocks further source writes to the archived containers, drops the
+reservation and queues any cloud lease releases that are needed while keeping
+the file. The reply is `{outcome: "published",
 reservationDropped: true}` and repeats on replay. Before `written`, release
 refuses `archive_not_written`. `cut.abort` before release unfreezes the cut
 and removes its file and record; after release the source stays handed off.
@@ -1225,11 +1235,11 @@ A hub takeover of an unknown cut without `sealedKey` likewise names
 | `cut_item_duplicate` | `cut.seal` | The items repeat a container and stream pair; list each pair once. | Stop |
 | `id_reused` | `cut.seal`, `cut.takeover` | This ID already identifies a different request. Reuse the original request or choose a new cut ID. | Stop |
 | `cut_item_unknown` | `cut.seal` | The item names an unknown stream. | Stop |
-| `cut_end_mismatch` | `cut.seal` | The requested end differs from the local durable end; refresh the item. | Stop |
-| `cut_digest_mismatch` | `cut.seal` | The digest disagrees with the indexed stream digest at the requested end; do not seal these items. | Stop |
+| `cut_end_mismatch` | `cut.seal`, `cut.handoff`, `cut.release` | The requested end differs from the local durable end; refresh the item before sealing. For handoff or archive release, the live end changed or a live stream is missing from the cut; abort and seal again. | Stop |
+| `cut_digest_mismatch` | `cut.seal`, `cut.handoff`, `cut.release` | The digest does not match the live stream state at the requested end. Do not seal these items; for handoff or archive release, abort and seal again. | Stop |
 | `cut_container_incomplete` | `cut.seal` | A container has a stream not listed in the hub cut's `items`; include every stream. | Stop |
 | `container_handed_off` | `cut.seal` | A container named in a hub seal is latched or handed off on this device; do not seal it here. | Stop |
-| `cut_pending_handoff` | `cut.seal` | A container named in a hub seal is fenced by an incoming hub cut; do not seal it before accepting the incoming cut. | Stop |
+| `cut_pending_handoff` | `cut.seal`, `cut.handoff`, `cut.release` | An incoming cut fences a container. Accept or abort that cut before sealing, handing off or releasing the archive. | Stop |
 | `cut_range_not_local` | `cut.seal` | The source lacks the frozen range in both its WAL and eligible confirmed cloud history. | Stop |
 | `cut_history_lost` | `cut.seal` | The older part of a stream was only in the cloud backup, and that has ended on this computer. Nothing was sealed, and the session goes on here. `message` is the sentence to show the person. | Stop |
 | `cut_trim_in_flight` | `cut.seal` | A persisted compaction plan has frozen a new floor for a named container; retry after the plan clears. | Retry |
