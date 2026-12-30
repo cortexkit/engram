@@ -3,8 +3,8 @@
 `cases.json` and `unreadable.json` record actual management replies, with the `result` envelope on
 success and the error body on refusal. The fixtures use a synthetic account,
 signed roots and encrypted test objects. No words, bearer tokens, recovery
-keys, seeds or backup contents are recorded here. The test only replaces the
-credential service and publishes synthetic fixtures; the cloud reads go to a
+keys, seeds or backup contents are recorded here. The tests replace the
+credential service and publish synthetic fixtures; the cloud reads go to a
 real local Worker.
 
 The list has one row per computer by default. `{device}` lists that device's
@@ -25,13 +25,22 @@ show its sealed name and `more_backups: true`. Exact inventory for the affected
 backup still refuses. A refusal that affects the whole read, such as a rate
 limit or account erasure, is not an unreadable row.
 
+`backup-seen.json` records `restore.backup_seen` on the registered CortexKit
+connection. Each `service` exchange has a request and a typed reply. The
+successful reports show both optional source values, only a machine ID, and
+neither value. Where an exchange includes an outer `reply`, it is the resulting
+inventory management reply: success for an older service that doesn't know the
+operation, or refusal for an unexpected acknowledgement, a busy service, or
+an explicit `restore_unavailable` error. A refusal never includes the inventory.
+
 To regenerate against the local Worker on the build server:
 
 ```sh
 ENGRAM_TEST_WORKER_BUILD_CACHE=$(mktemp -d) ENGRAM_RECORD_RESTORE_PREVIEW=1 \
   cargo test --locked -p engram-module --bin ck-engram -- \
-  restore_runtime::preview::tests::restore_preview_
+  restore_runtime::preview::tests
 ```
 
-Take `cases.received.json` and `unreadable.received.json` from that run, review
-them, remove `.received` from the names, and refresh `SHA256SUMS` for both files.
+Take `backup-seen.received.json`, `cases.received.json` and
+`unreadable.received.json` from that run, review them, remove `.received` from
+the names, and refresh `SHA256SUMS`.

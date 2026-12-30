@@ -325,6 +325,11 @@ enum Request {
     Inventory(inventory::Params),
 }
 
+enum Read {
+    Preview(Value),
+    Inventory(inventory::Page),
+}
+
 impl Request {
     fn parse(method: &str, params: Value) -> Result<Self> {
         #[derive(Deserialize)]
@@ -372,14 +377,20 @@ pub(crate) async fn handle(
         () = runtime.stopped.cancelled() => Err(Failure::Unreachable),
         answer = tokio::time::timeout_at(deadline, read(state, &request, deadline)) => answer.unwrap_or(Err(Failure::Unreachable)),
     };
-    if method == TRY {
-        Ok(answer.unwrap_or_else(Failure::try_reply))
-    } else {
-        answer.map_err(Failure::answer)
+    match answer {
+        Ok(Read::Preview(value)) => Ok(value),
+        // Release the preview lane before waiting on a reply from CortexKit.
+        Ok(Read::Inventory(page)) => tokio::select! {
+            biased;
+            () = runtime.stopped.cancelled() => Err(Failure::Unreachable.answer()),
+            answer = page.answer(state) => answer.map_err(super::confirmed::Refusal::legacy),
+        },
+        Err(error) if method == TRY => Ok(error.try_reply()),
+        Err(error) => Err(error.answer()),
     }
 }
 
-async fn read(state: &EngramState, request: &Request, deadline: Instant) -> Result<Value> {
+async fn read(state: &EngramState, request: &Request, deadline: Instant) -> Result<Read> {
     let runtime = &state.restore_preview;
     let _lane = runtime.lane.lock().await;
     let vault = connect_vault(state).await?;
@@ -421,7 +432,7 @@ async fn read_with_vault(
     request: &Request,
     vault: &vault::Vault,
     deadline: Instant,
-) -> Result<Value> {
+) -> Result<Read> {
     let runtime = &state.restore_preview;
     let key = vault::key(vault, request.key_request()).await?;
     runtime.history.retain_account(key.account);
@@ -486,14 +497,14 @@ async fn read_cloud(
     gateway: &cloud::Gateway,
     key: &vault::Key,
     token: &vault::Token,
-) -> Result<Value> {
+) -> Result<Read> {
     let runtime = &state.restore_preview;
     if matches!(request, Request::Try(_)) {
         // A candidate never borrows the session or the local enrollment.
         // The chain is checked again after the copy download so a concurrent
         // rotation can't turn an answer about yesterday's copy into a verdict.
         open_current(runtime, gateway, key).await?;
-        return Ok(json!({"state": "opens"}));
+        return Ok(Read::Preview(json!({"state": "opens"})));
     }
     let cached = {
         let mut slot = runtime.slot.lock().unwrap();
@@ -522,10 +533,12 @@ async fn read_cloud(
     };
     let proof = opened.proof(token);
     let result = match request {
-        Request::Sources(params) => sources::read(state, gateway, &opened, &proof, params).await,
-        Request::Inventory(params) => {
-            inventory::read(gateway, Arc::clone(&opened), &proof, params).await
-        }
+        Request::Sources(params) => sources::read(state, gateway, &opened, &proof, params)
+            .await
+            .map(Read::Preview),
+        Request::Inventory(params) => inventory::read(gateway, Arc::clone(&opened), &proof, params)
+            .await
+            .map(Read::Inventory),
         Request::Try(_) => unreachable!("candidate handled without a preview session"),
     };
     if !matches!(

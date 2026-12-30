@@ -88,7 +88,7 @@ pub(super) struct Root {
     pub(super) manifest: AuthenticatedManifest,
     pub(super) id: [u8; 16],
     pub(super) len: u64,
-    source: Option<BackupSource>,
+    pub(super) source: Option<BackupSource>,
 }
 
 impl CloudBackup {

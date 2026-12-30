@@ -1,0 +1,152 @@
+[
+  {
+    "service": {
+      "reply": {
+        "op": "restore.backup_seen"
+      },
+      "reply_type": "response",
+      "request": {
+        "account_id": "01JTESTACCT00000000000000Q",
+        "commit_hash": "2655a5f05d0995c12efd390865ccd0a397d1f8773ca28bf9df2f9cf5583cf620",
+        "device": "fef6dfa48b073924c436539010d7812f",
+        "fingerprint": "dededededededededededededededede",
+        "machine_id": "bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc",
+        "made_at_ms": 1798286400050,
+        "manifest_id": "02020202020202020202020202020202",
+        "op": "restore.backup_seen"
+      }
+    }
+  },
+  {
+    "service": {
+      "reply": {
+        "op": "restore.backup_seen"
+      },
+      "reply_type": "response",
+      "request": {
+        "account_id": "01JTESTACCT00000000000000Q",
+        "commit_hash": "3615081dd21738379dfb284c02b052f05cafdf2e3e8aa1f09eb6f7ccdce9eb79",
+        "device": "fef6dfa48b073924c436539010d7812f",
+        "machine_id": "bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc",
+        "made_at_ms": 1798286400000,
+        "manifest_id": "03030303030303030303030303030303",
+        "op": "restore.backup_seen"
+      }
+    }
+  },
+  {
+    "service": {
+      "reply": {
+        "op": "restore.backup_seen"
+      },
+      "reply_type": "response",
+      "request": {
+        "account_id": "01JTESTACCT00000000000000Q",
+        "commit_hash": "0fb07f723956843d6945ef02f254f2ff6a8fde3764d44ba91418d40a884b8ac7",
+        "device": "fef6dfa48b073924c436539010d7812f",
+        "made_at_ms": 1798286400000,
+        "manifest_id": "01010101010101010101010101010101",
+        "op": "restore.backup_seen"
+      }
+    }
+  },
+  {
+    "reply": {
+      "result": {
+        "backup": {
+          "account_id": "01JTESTACCT00000000000000Q",
+          "commit_hash": "0fb07f723956843d6945ef02f254f2ff6a8fde3764d44ba91418d40a884b8ac7",
+          "device": "fef6dfa48b073924c436539010d7812f",
+          "made_at_ms": 1798286400000,
+          "manifest_id": "01010101010101010101010101010101"
+        },
+        "disk_bytes": 0,
+        "download_bytes": 8278,
+        "entries": [
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-00",
+            "module": "example",
+            "read_at_ms": 1798286400000
+          }
+        ],
+        "more": false
+      }
+    },
+    "service": {
+      "reply": {
+        "code": "unknown_control_op"
+      },
+      "reply_type": "error",
+      "request": {
+        "account_id": "01JTESTACCT00000000000000Q",
+        "commit_hash": "0fb07f723956843d6945ef02f254f2ff6a8fde3764d44ba91418d40a884b8ac7",
+        "device": "fef6dfa48b073924c436539010d7812f",
+        "made_at_ms": 1798286400000,
+        "manifest_id": "01010101010101010101010101010101",
+        "op": "restore.backup_seen"
+      }
+    }
+  },
+  {
+    "reply": {
+      "code": "restore_service_unavailable",
+      "message": "CortexKit didn't answer. Try again."
+    },
+    "service": {
+      "reply": {
+        "op": "restore.active"
+      },
+      "reply_type": "response",
+      "request": {
+        "account_id": "01JTESTACCT00000000000000Q",
+        "commit_hash": "0fb07f723956843d6945ef02f254f2ff6a8fde3764d44ba91418d40a884b8ac7",
+        "device": "fef6dfa48b073924c436539010d7812f",
+        "made_at_ms": 1798286400000,
+        "manifest_id": "01010101010101010101010101010101",
+        "op": "restore.backup_seen"
+      }
+    }
+  },
+  {
+    "reply": {
+      "code": "restore_service_unavailable",
+      "message": "CortexKit didn't answer. Try again."
+    },
+    "service": {
+      "reply": {
+        "code": "busy"
+      },
+      "reply_type": "error",
+      "request": {
+        "account_id": "01JTESTACCT00000000000000Q",
+        "commit_hash": "0fb07f723956843d6945ef02f254f2ff6a8fde3764d44ba91418d40a884b8ac7",
+        "device": "fef6dfa48b073924c436539010d7812f",
+        "made_at_ms": 1798286400000,
+        "manifest_id": "01010101010101010101010101010101",
+        "op": "restore.backup_seen"
+      }
+    }
+  },
+  {
+    "reply": {
+      "code": "restore_unavailable",
+      "message": "Backups wait because this computer can't tell whether a restore is finished."
+    },
+    "service": {
+      "reply": {
+        "code": "restore_unavailable"
+      },
+      "reply_type": "error",
+      "request": {
+        "account_id": "01JTESTACCT00000000000000Q",
+        "commit_hash": "0fb07f723956843d6945ef02f254f2ff6a8fde3764d44ba91418d40a884b8ac7",
+        "device": "fef6dfa48b073924c436539010d7812f",
+        "made_at_ms": 1798286400000,
+        "manifest_id": "01010101010101010101010101010101",
+        "op": "restore.backup_seen"
+      }
+    }
+  }
+]
