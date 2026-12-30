@@ -2,6 +2,43 @@ use crate::test_support::*;
 use crate::*;
 
 #[test]
+fn quota_raise_explains_the_workers_refusal_using_its_limit() {
+    let _slot = kdf();
+    let Some((mut worker, path, state, _target, _params)) = session_worker_fixture_with_quota(
+        [0xD4; 16],
+        engram_worker_harness::HarnessBindings::default(),
+        1_000_000,
+    ) else {
+        return;
+    };
+    let ks = state.enrollment().unwrap();
+    worker
+        .restart_with_account_limits(Some(format!(
+            "{}:200000000000",
+            engram_core::ulid::encode(ks.account_id),
+        )))
+        .unwrap();
+    // Call the post-confirmation operation directly: the Worker still decides
+    // if the limit was unknown or changed when the question was asked.
+    let (code, message) = state
+        .quota_set(
+            &json!({
+                "quotaBytes": 200_000_000_001u64, "workerUrl": worker.base_url(),
+            }),
+            true,
+        )
+        .unwrap_err();
+    assert_eq!(code, "quota_above_account_limit");
+    let reply = route_error_body(&code, &message).unwrap();
+    assert_eq!(reply["message"], "One account can store at most 200 GB for now. Write to help@cortexkit.io if you need more.");
+    assert_eq!(
+        reply["detail"],
+        json!({"maxQuotaBytes":200_000_000_000u64,"quotaBytes":200_000_000_001u64})
+    );
+    close_state_and_remove_dir(state, &path);
+}
+
+#[test]
 fn retention_policy_params_accept_worker_range_and_reject_zero_by_field() {
     let _kdf_slot = crate::test_support::kdf();
     assert_eq!(

@@ -1157,6 +1157,7 @@ pub struct WorkerHarness {
     test_clock: bool,
     credit: bool,
     bindings: HarnessBindings,
+    account_limits: Option<String>,
     /// Script Wrangler runs as `workerd` so its own output is kept (see
     /// `evidence`); `None` when it could not be written, with the reason in
     /// the log.
@@ -1284,6 +1285,7 @@ impl WorkerHarness {
             test_clock,
             credit,
             bindings,
+            account_limits: None,
             workerd_wrapper,
         };
         for fixture in fixtures {
@@ -1343,6 +1345,13 @@ impl WorkerHarness {
     pub fn restart(&mut self) -> Result<(), String> {
         self.stop_worker();
         self.spawn_worker()
+    }
+
+    /// Simulate a deployment with a changed account-limits secret without
+    /// changing the accounts or their committed storage quotas.
+    pub fn restart_with_account_limits(&mut self, limits: Option<String>) -> Result<(), String> {
+        self.account_limits = limits;
+        self.restart()
     }
 
     #[allow(dead_code)]
@@ -1562,6 +1571,9 @@ impl WorkerHarness {
         }
         if self.credit {
             bindings["ENGRAM_CREDIT"] = "1".into();
+        }
+        if let Some(limits) = &self.account_limits {
+            bindings["ENGRAM_ACCOUNT_LIMITS"] = limits.as_str().into();
         }
         command
             .current_dir(&build.dir)
@@ -3366,6 +3378,7 @@ mod runtime_gate_tests {
             test_clock: true,
             credit: false,
             bindings: HarnessBindings::default(),
+            account_limits: None,
             workerd_wrapper: None,
         };
         let gate = harness.runtime_gate();

@@ -17,7 +17,12 @@ use reqwest::blocking::{RequestBuilder, Response};
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "v3_quota/account_limits.rs"]
+mod account_limits;
+
 const DAY: u64 = 86_400_000;
+const ACCOUNT_ID: [u8; 16] = [150; 16];
+const DEVICE_SEED: [u8; 32] = [42; 32];
 fn hex(b: &[u8]) -> String {
     runtime::hex(b)
 }
@@ -151,13 +156,17 @@ struct Account {
 }
 impl Account {
     fn new() -> Self {
-        let h = WorkerHarness::start(
-            runtime::runtime_or_skip().expect("quota test requires workerd"),
-            &[],
+        Self::with_harness(
+            WorkerHarness::start(
+                runtime::runtime_or_skip().expect("quota test requires workerd"),
+                &[],
+            )
+            .unwrap(),
         )
-        .unwrap();
-        let id = [150; 16];
-        let key = SigningKey::from_bytes(&[42; 32]);
+    }
+    fn with_harness(h: WorkerHarness) -> Self {
+        let id = ACCOUNT_ID;
+        let key = SigningKey::from_bytes(&DEVICE_SEED);
         let device = engram_core::cloud::sync::device_pseudonym(&key.verifying_key().to_bytes());
         let record = control::sign_record(
             [0; 32],
