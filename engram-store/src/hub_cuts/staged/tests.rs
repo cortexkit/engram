@@ -184,9 +184,10 @@ fn staged_stream_repairs_after_restart_without_recounting_or_touching_siblings()
         store.hub_takeover(CUT).unwrap().unwrap().phase,
         HubTakeoverPhase::Taken
     );
-    assert_conflict(store.accept_hub_takeover(CUT), "unavailable");
     assert_eq!(store.session_wal_watermark(SESSION).unwrap(), 0);
     assert!(store.session_stream_offsets(SESSION).unwrap().is_empty());
+    assert!(store.accept_hub_takeover(CUT).unwrap().is_empty());
+    assert_eq!(store.session_wal_watermark(SESSION).unwrap(), 200);
 }
 
 #[test]

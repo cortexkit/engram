@@ -104,6 +104,7 @@ CREATE TABLE session_cut_stream_baselines (
     clear_floor INTEGER CHECK(clear_floor>live_floor),
     clear_chaining BLOB CHECK(length(clear_chaining)=32),
     clear_tail BLOB CHECK(length(clear_tail)=clear_floor%64),
+    clear_lost INTEGER NOT NULL DEFAULT 0 CHECK(clear_lost IN (0,1)),
     CHECK((clear_floor IS NULL)=(clear_chaining IS NULL) AND (clear_floor IS NULL)=(clear_tail IS NULL)),
     CHECK((arrived_sha_chaining IS NULL)=(arrived_sha_tail IS NULL)),
     CHECK((retirement_proof IS NULL)=(retirement_cut_id IS NULL)),
@@ -133,6 +134,7 @@ CREATE TABLE session_staged_live_revisions (
     live_generation INTEGER CHECK(live_generation>0),
     revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0),
     latch_changed INTEGER NOT NULL DEFAULT 0 CHECK(latch_changed IN (0,1)),
+    authority_owed INTEGER NOT NULL DEFAULT 0 CHECK(authority_owed IN (0,1)),
     FOREIGN KEY(cut_id,session_ref) REFERENCES session_cut_generations(cut_id,session_ref)
 ) STRICT;
 CREATE INDEX session_staged_live_revisions_cut ON session_staged_live_revisions(cut_id);

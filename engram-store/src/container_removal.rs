@@ -225,12 +225,9 @@ pub(crate) fn hold_unfinished(conn: &Connection) -> rusqlite::Result<()> {
     if !ready(conn)? {
         return Ok(());
     }
-    conn.execute(
-        "INSERT OR IGNORE INTO session_local_authority(session_ref)
-         SELECT r.session_ref FROM session_container_removals r WHERE r.pending=1
-           AND NOT EXISTS(SELECT 1 FROM session_handed_off h WHERE h.session_ref=r.session_ref)
-           AND NOT EXISTS(SELECT 1 FROM session_hub_receiver_fences f
-               WHERE f.session_ref=r.session_ref)",
+    hub_cuts::grant_or_defer_local_authority(
+        conn,
+        "SELECT session_ref FROM session_container_removals WHERE pending=1",
         [],
     )?;
     conn.execute(

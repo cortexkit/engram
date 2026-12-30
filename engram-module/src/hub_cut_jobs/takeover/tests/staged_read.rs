@@ -1,5 +1,14 @@
 use super::*;
 
+#[test]
+fn staged_accept_reports_sqlite_full_as_unavailable() {
+    let error = engram_store::EngramStoreError::Db(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+        None,
+    ));
+    assert_eq!(call_error(error)["error"], "unavailable");
+}
+
 #[tokio::test]
 async fn staged_bound_replies_use_current_progress_even_with_a_preloaded_job() {
     let (dir, descriptor, state) = setup();

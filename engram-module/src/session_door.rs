@@ -577,6 +577,12 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
+        code: "cut_import_conflict",
+        methods: &[CUT_ACCEPT],
+        meaning: "The receiver changed after the cut was staged. Stop and call `cut.abort`.",
+        next: RefusalNext::Stop,
+    },
+    RetentionRefusal {
         code: "cut_takeover_closed",
         methods: &[CUT_ABORT, CUT_ACCEPT, RELEASE],
         meaning: "The receiver phase cannot satisfy this call: accept is closed after abort or a terminal failure, release is closed after a terminal failure, and abort is closed after accept or release.",

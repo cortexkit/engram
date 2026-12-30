@@ -80,6 +80,7 @@ pub(super) fn live_end(
 struct StreamBaseline {
     floor: Option<Floor>,
     clear: Option<Floor>,
+    clear_lost: bool,
     stored_end: Option<u64>,
     arrived_end: u64,
     revision: i64,
@@ -91,7 +92,7 @@ impl StreamBaseline {
     fn load(conn: &rusqlite::Connection, cut: [u8; 16], item: &CutItem) -> rusqlite::Result<Self> {
         conn.query_row(
             "SELECT floor_present,live_floor,floor_sha_chaining,floor_sha_tail,clear_floor,clear_chaining,clear_tail,
-                    stored_end,arrived_end,history_revision,retirement_proof,retirement_cut_id,arrived_sha_chaining,arrived_sha_tail
+                    stored_end,arrived_end,history_revision,retirement_proof,retirement_cut_id,arrived_sha_chaining,arrived_sha_tail,clear_lost
              FROM session_cut_stream_baselines WHERE cut_id=?1 AND session_ref=?2 AND stream=?3",
             params![cut, item.session_ref, item.stream], |r| {
                 let floor = if r.get(0)? { Some((get_unsigned(r, 1)?, r.get(2)?, r.get(3)?)) } else { None };
@@ -102,7 +103,7 @@ impl StreamBaseline {
                     .map(|kind| Ok::<_, rusqlite::Error>((kind, fixed_bytes(r.get(11)?, "invalid retirement proof cut")?))).transpose()?;
                 let arrived = r.get::<_, Option<Vec<u8>>>(12)?
                     .map(|state| join::state_at(arrived_end, &state, &r.get::<_, Vec<u8>>(13)?)).transpose()?;
-                Ok(Self { floor, clear, stored_end: get_optional_unsigned(r, 7)?, arrived_end, revision: r.get(9)?, retirement, arrived })
+                Ok(Self { floor, clear, stored_end: get_optional_unsigned(r, 7)?, arrived_end, revision: r.get(9)?, retirement, arrived, clear_lost: r.get(14)? })
             },
         )
     }
@@ -137,7 +138,17 @@ impl StreamBaseline {
             || empty_removed
             || (end == Some(self.arrived_end)
                 && self.stored_end.is_some_and(|old| old > self.arrived_end));
-        if !end_ok || !(floor == self.floor || empty_removed || self.cleared_to(&floor).is_some()) {
+        // A signed state can materialize the implicit floor at zero without
+        // moving it. Its state must still be the initial running state.
+        let is_zero = |f: &Option<Floor>| {
+            f.as_ref().is_none_or(|(offset, chaining, tail)| {
+                *offset == 0
+                    && *chaining == RunningSha256::new().chaining_value()
+                    && tail.is_empty()
+            })
+        };
+        let same_floor = floor == self.floor || (is_zero(&floor) && is_zero(&self.floor));
+        if !end_ok || !(same_floor || empty_removed || self.cleared_to(&floor).is_some()) {
             return Ok(false);
         }
         if let Some((kind, proving_cut)) = &self.retirement {
@@ -161,6 +172,7 @@ pub(in crate::hub_cuts) fn note_clear_floor(
     end: u64,
     chaining: &[u8],
     tail: &[u8],
+    recorded_loss: bool,
 ) -> rusqlite::Result<()> {
     if !session_history::generations_ready(conn)? {
         return Ok(());
@@ -184,16 +196,102 @@ pub(in crate::hub_cuts) fn note_clear_floor(
         });
     // A clear may extend an earlier clear, but cannot bless a floor that was
     // already changed by a different writer.
-    conn.execute(
-        "UPDATE session_cut_stream_baselines SET clear_floor=?4,clear_chaining=?5,clear_tail=?6
+    let updated = conn.execute(
+        "UPDATE session_cut_stream_baselines SET clear_floor=?4,clear_chaining=?5,clear_tail=?6,
+                clear_lost=(clear_lost OR ?10)
          WHERE cut_id=?1 AND session_ref=?2 AND stream=?3 AND ?4>live_floor
          AND history_revision=(SELECT revision FROM session_staged_live_revisions WHERE session_ref=?2)
          AND ((?7 IS NULL AND floor_present=0)
              OR (live_floor=?7 AND floor_present=1 AND floor_sha_chaining=?8 AND floor_sha_tail=?9)
              OR (clear_floor=?7 AND clear_chaining=?8 AND clear_tail=?9))",
-        params![cut, session, stream, sql_u64(end)?, chaining, tail, p.map(sql_u64).transpose()?, state, old_tail],
+        params![cut, session, stream, sql_u64(end)?, chaining, tail, p.map(sql_u64).transpose()?, state, old_tail, recorded_loss],
+    )?;
+    if updated != 0 {
+        refresh_held_presence(conn, cut, session, stream, end)?;
+    }
+    Ok(())
+}
+
+// Promotion can cross present records as well as missing ones. Update the
+// held-range receipt at the clear, not at accept, which never reads payloads.
+fn refresh_held_presence(
+    conn: &rusqlite::Connection,
+    cut: [u8; 16],
+    session: [u8; 16],
+    stream: &str,
+    floor: u64,
+) -> rusqlite::Result<()> {
+    let row = cut_load(conn, cut)?.ok_or_else(|| index_error("missing takeover cut"))?;
+    let item = cut_items(&row)?
+        .into_iter()
+        .find(|i| i.session_ref == session && i.stream == stream)
+        .ok_or_else(|| index_error("missing takeover stream"))?;
+    let manifest = row
+        .hub_manifest_floor(&item)
+        .map_err(|e| index_error(&e.to_string()))?;
+    let saved = StreamBaseline::load(conn, cut, &item)?;
+    if saved.retirement.is_some() || !(floor < saved.arrived_end && saved.arrived_end < manifest) {
+        return Ok(());
+    }
+    let (mut cursor, mut end, mut from, mut count, mut bytes) = (0, floor, floor, 0, 0);
+    let mut ordered = true;
+    loop {
+        let (rows, next) = join::local_page(conn, session, stream, cursor, None)?;
+        for r in rows.into_iter().filter(|r| r.end > floor) {
+            let payload = r.payload(stream).ok().flatten();
+            if let Some(payload) = payload {
+                count += 1;
+                bytes += payload.len() as u64;
+            }
+            ordered &= r.end >= end && r.start >= end;
+            if r.end >= end {
+                if payload.is_none() {
+                    from = r.end;
+                } else if r.start != end {
+                    from = r.start.max(floor);
+                }
+                end = r.end;
+            }
+        }
+        let Some(next) = next else { break };
+        cursor = next;
+    }
+    conn.execute(
+        "UPDATE session_cut_stream_baselines SET payload_present_from=?4,payload_present_count=?5,payload_present_bytes=?6
+         WHERE cut_id=?1 AND session_ref=?2 AND stream=?3",
+        params![cut, session, stream, sql_u64(if ordered { from } else { saved.arrived_end })?, count, sql_u64(bytes)?],
     )?;
     Ok(())
+}
+
+pub(super) fn commit_held_range(
+    conn: &rusqlite::Connection,
+    cut: [u8; 16],
+    item: &CutItem,
+    live: &ResolvedHistory<'_>,
+    manifest_floor: u64,
+) -> rusqlite::Result<(u64, bool)> {
+    let saved = StreamBaseline::load(conn, cut, item)?;
+    let current = retention::floor_state_in(conn, live, item.session_ref, &item.stream)?;
+    let live_floor = current.as_ref().map_or(0, |f| f.0);
+    if saved.retirement.is_none()
+        && live_floor < saved.arrived_end
+        && saved.arrived_end < manifest_floor
+    {
+        conn.execute(
+            "INSERT INTO session_held_ranges(generation_id,session_ref,stream,live_floor,arrived_end,arrived_digest,
+                 missing_end,cut_id,reason,payload_present_from,payload_present_count,payload_present_bytes)
+             SELECT ?4,session_ref,stream,?5,arrived_end,?6,?7,cut_id,'unproven_gap',
+                 payload_present_from,payload_present_count,payload_present_bytes
+             FROM session_cut_stream_baselines WHERE cut_id=?1 AND session_ref=?2 AND stream=?3",
+            params![cut, item.session_ref, item.stream, live.generation().sql_id().unwrap_or(0), sql_u64(live_floor)?,
+                saved.arrived.as_ref().map(RunningSha256::finish), sql_u64(manifest_floor)?],
+        )?;
+    }
+    Ok((
+        saved.floor.as_ref().map_or(0, |f| f.0),
+        saved.clear_lost && saved.cleared_to(&current).is_some(),
+    ))
 }
 
 // Used both for the bound view and for the pointer switch at acceptance.
@@ -274,7 +372,7 @@ pub(super) fn requeue_changed(
     Ok(ready)
 }
 
-pub(in crate::hub_cuts) fn check_accept_baselines(
+pub(super) fn check_accept_baselines(
     conn: &rusqlite::Connection,
     cut: [u8; 16],
 ) -> rusqlite::Result<()> {
