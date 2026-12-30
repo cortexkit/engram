@@ -2,7 +2,7 @@ use super::*;
 
 const SIBLING: &str = "reserved:sibling";
 
-fn tail() -> crate::CompletedTailUploadRow {
+pub(super) fn tail() -> crate::CompletedTailUploadRow {
     crate::CompletedTailUploadRow {
         claim: crate::PendingTailClaimRow {
             session_ref: SESSION,
@@ -142,33 +142,8 @@ fn sealed_sources_keep_only_the_first_saved_fold_floor_across_holds() {
             end_offset: 2,
             digest: running.finish(),
         };
-        let items = std::slice::from_ref(&item);
         let id = [10; 16];
-        let outcome = if archive {
-            store
-                .seal_archive_session_cut(
-                    id,
-                    items,
-                    [1; 16],
-                    &crate::archives::ArchiveSealRequest {
-                        protection: crate::archives::ArchiveSealProtection::Password {
-                            ticket_fingerprint: [4; 32],
-                        },
-                        label_json: "{}",
-                        created_at: 20,
-                    },
-                )
-                .unwrap()
-                .outcome
-        } else {
-            store
-                .seal_hub_session_cut(id, items, [1; 16], [2; 16])
-                .unwrap()
-                .outcome
-        };
-        let CutOutcome::Row(row) = outcome else {
-            panic!("initial seal refused: {outcome:?}")
-        };
+        let row = seal_source(&store, id, &item, archive);
         if legacy_binding {
             store
                 .with_conn_fenced(|conn| {
@@ -214,6 +189,41 @@ fn sealed_sources_keep_only_the_first_saved_fold_floor_across_holds() {
     }
 }
 
+pub(super) fn seal_source(
+    store: &EngramStore,
+    id: [u8; 16],
+    item: &CutItem,
+    archive: bool,
+) -> CutRow {
+    let items = std::slice::from_ref(item);
+    let outcome = if archive {
+        store
+            .seal_archive_session_cut(
+                id,
+                items,
+                [1; 16],
+                &crate::archives::ArchiveSealRequest {
+                    protection: crate::archives::ArchiveSealProtection::Password {
+                        ticket_fingerprint: [4; 32],
+                    },
+                    label_json: "{}",
+                    created_at: 20,
+                },
+            )
+            .unwrap()
+            .outcome
+    } else {
+        store
+            .seal_hub_session_cut(id, items, [1; 16], [2; 16])
+            .unwrap()
+            .outcome
+    };
+    let CutOutcome::Row(row) = outcome else {
+        panic!("initial seal refused: {outcome:?}")
+    };
+    row
+}
+
 fn sealed_frame(
     store: &EngramStore,
     row: &CutRow,
@@ -245,7 +255,8 @@ fn sealed_frame(
 #[test]
 fn staged_accept_clear_for_signed_floor_preserves_cloud_only_sibling() {
     let dir = TestStore::new("clear-with-cloud-only-sibling");
-    let store = EngramStore::open(&dir.descriptor()).unwrap();
+    let without_backup = EngramStore::open(&dir.descriptor()).unwrap();
+    let store = without_backup.enrollment_scope().unwrap();
     seed(&store, 1, SIBLING, 0, None, Some(b"a"));
     seed(&store, 2, STREAM, 0, Some(b"b"), Some(b"b"));
     let head = [22; 16];
@@ -348,6 +359,14 @@ fn staged_accept_clear_for_signed_floor_preserves_cloud_only_sibling() {
     );
     let items = store.hub_takeover(CUT).unwrap().unwrap().items;
     let sibling = items.iter().find(|item| item.stream == SIBLING).unwrap();
+    // Without a cloud backup, nobody could bring back the sibling's prefix.
+    assert!(matches!(
+        without_backup
+            .seal_hub_session_cut([18; 16], &items, [1; 16], [2; 16])
+            .unwrap()
+            .outcome,
+        CutOutcome::Refused { code, .. } if code == "cut_range_not_local"
+    ));
     let CutOutcome::Row(with_record) = store
         .seal_hub_session_cut([19; 16], &items, [1; 16], [2; 16])
         .unwrap()
@@ -372,7 +391,7 @@ fn staged_accept_clear_for_signed_floor_preserves_cloud_only_sibling() {
     else {
         panic!("the fold floor has not been reinstalled")
     };
-    drop(store);
+    drop((store, without_backup));
     let store = EngramStore::open(&dir.descriptor()).unwrap();
     for row in [with_record, after_record] {
         let frame =

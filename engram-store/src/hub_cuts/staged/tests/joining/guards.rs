@@ -74,12 +74,14 @@ fn staged_accept_does_not_run_the_old_discard_on_reopened_records() {
             .0,
         0
     );
+    assert_eq!(joined_page(&store, 0..4).unwrap().bytes, b"abcd");
+    // An unreleased cut holds back every deletion.
+    store.release_hub_takeover(CUT).unwrap();
     store.prune_session_discard_batch(SESSION, STREAM).unwrap();
     assert_eq!(
         store.read_session_wal(SESSION, 1, 1).unwrap(),
         engram_core::session_index::encode_record_frame(STREAM, 0, b"ab").unwrap()
     );
-    assert_eq!(joined_page(&store, 0..4).unwrap().bytes, b"abcd");
 }
 
 #[test]

@@ -1,19 +1,19 @@
 use super::*;
 
-const SIBLING: &str = "reserved:sibling";
+pub(super) const SIBLING: &str = "reserved:sibling";
 const THIRD: [u8; 16] = [22; 16];
 
-fn append(store: &EngramStore, stream: &str, at: u64, payload: &[u8]) {
+pub(super) fn append(store: &EngramStore, stream: &str, at: u64, payload: &[u8]) -> u64 {
     let reply = store
         .append_session_local_record(SESSION, stream, at, payload.len() as u64, |_| {
             engram_core::session_index::encode_record_frame(stream, at, payload)
                 .map_err(|e| e.to_string())
         })
         .unwrap();
-    assert!(matches!(
-        reply,
-        DoorAppend::Record(SessionRecordAppend::Appended { .. })
-    ));
+    let DoorAppend::Record(SessionRecordAppend::Appended { seq, .. }) = reply else {
+        panic!("expected a new record: {reply:?}");
+    };
+    seq
 }
 
 #[test]
@@ -254,16 +254,7 @@ fn a_later_hold_keeps_an_index_only_hold_and_removal_retires_both() {
         Ok(())
     }).unwrap();
     let token = [14; 16];
-    store.with_conn_fenced(|conn| {
-        // Restore ordinary cloud authority by removing the container
-        // record. The removal reply must still match the pending token.
-        conn.execute("DELETE FROM session_container_records WHERE session_ref=?1", [SESSION])?;
-        conn.execute(
-            "INSERT INTO session_container_removals(session_ref,pending,token_object_id,floors) VALUES(?1,1,?2,'{}')",
-            params![SESSION, token],
-        )?;
-        Ok(())
-    }).unwrap();
+    pending_removal(&store, token);
     store.confirm_container_removal(SESSION, [15; 16]).unwrap();
     assert_eq!(
         store
@@ -284,4 +275,17 @@ fn a_later_hold_keeps_an_index_only_hold_and_removal_retires_both() {
             .unwrap(),
         2
     );
+}
+
+pub(super) fn pending_removal(store: &EngramStore, token: [u8; 16]) {
+    store.with_conn_fenced(|conn| {
+        // Model a container back under ordinary cloud authority with a deletion
+        // already in flight, so the removal reply must match the pending token.
+        conn.execute("DELETE FROM session_container_records WHERE session_ref=?1", [SESSION])?;
+        conn.execute(
+            "INSERT INTO session_container_removals(session_ref,pending,token_object_id,floors) VALUES(?1,1,?2,'{}')",
+            params![SESSION, token],
+        )?;
+        Ok(())
+    }).unwrap();
 }
