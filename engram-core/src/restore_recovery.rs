@@ -321,7 +321,15 @@ impl RestoreRun<'_> {
         };
         let temp_present = metadata(&temp)?.is_some();
         let live_absent = metadata(live)?.is_none();
-        let preimage = || plan_preimage_matches(entry_id, live, Some(plan), original_absent);
+        let preimage = || {
+            // Only use empty-root evidence to recognize a repaired live path
+            // once undo is gone. It is not proof for moving a parked tree.
+            if prep.as_ref().is_some_and(|prep| prep.original_empty_dir) {
+                !original_absent && rollback::is_real_empty_dir(live)
+            } else {
+                plan_preimage_matches(entry_id, live, Some(plan), original_absent)
+            }
+        };
         let prepared = |path: &Path| {
             prep.as_ref()
                 .is_some_and(|prep| verify_prepared_tree(entry_id, path, prep).is_ok())

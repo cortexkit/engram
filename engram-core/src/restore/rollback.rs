@@ -100,6 +100,37 @@ pub(super) fn remove_verified_replacement(
     }
 }
 
+pub(super) fn record_install_intent(
+    entry_id: &str,
+    live: &Path,
+    plan: &[PlannedChange],
+    preparation: &PreparedEntry,
+    journal: &mut dyn RestoreJournal,
+) -> Result<(), RestoreError> {
+    // The leaf plan alone cannot distinguish an empty directory from no
+    // directory. Record positive root evidence before parking the original.
+    if crate::repo_backup::file_basename(entry_id).is_none()
+        && !plan
+            .iter()
+            .any(|change| change.entry_id == entry_id && change.target_fingerprint.is_some())
+        && is_real_empty_dir(live)
+    {
+        let mut preparation = preparation.clone();
+        preparation.original_empty_dir = true;
+        journal.record_preparation(entry_id, RestoreState::Installing, preparation)
+    } else {
+        journal.record(entry_id, RestoreState::Installing)
+    }
+}
+
+pub(super) fn is_real_empty_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_dir()
+            && target_is_link(path, &metadata).is_ok_and(|link| !link)
+            && fs::read_dir(path).is_ok_and(|mut children| children.next().is_none())
+    })
+}
+
 pub(super) fn record_post_swap_state(
     entry_id: &str,
     state: RestoreState,

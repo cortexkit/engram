@@ -83,6 +83,10 @@ pub struct PreparedEntry {
     /// Set durably only after install observes an absent preimage, before it
     /// publishes the absence marker. Legacy journals have no such proof.
     pub original_absent: bool,
+    /// An empty directory was observed at live before the swap. An unset flag
+    /// (including older journals) proves nothing about the root.
+    #[serde(default)]
+    pub original_empty_dir: bool,
     /// By item path, the databases that SQLite did not call sound although
     /// their bytes are the ones that were backed up. They install like any
     /// other item. The caller names them to the person, and records them
@@ -1947,7 +1951,7 @@ impl RestoreRun<'_> {
         // observed and rolled back. Without this the window stays at
         // Prepared — which recover() skips — stranding the parked prior
         // state and leaving the live path empty (data loss).
-        journal.record(entry_id, RestoreState::Installing)?;
+        rollback::record_install_intent(entry_id, &live, consented_plan, &preparation, journal)?;
 
         // If a swap fails, reconcile now while the owner is still stopped;
         // boot recovery is only the fallback for a process crash.

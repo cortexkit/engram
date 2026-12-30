@@ -304,7 +304,10 @@ scoped `restore_recovery_pending` refusal name the entry and paths. Keep the own
 stopped, and move any content you want to keep out of
 those paths into safe storage. Put the original, unchanged pre-restore tree
 back at the live path. If the path was absent before the restore, leave it
-absent rather than creating an empty directory. Remove the undo, temp and discarded
+absent rather than creating an empty directory. A new journal records when the
+original was an empty directory; put back a real empty directory, not a link.
+An older journal without that evidence still cannot verify an empty original.
+Remove the undo, temp and discarded
 copies once their contents are safe. Restart Engram. If it can verify the original at
 live, it records `RolledBack` and allows the owner to start. If health still
 reports the entry as ambiguous, leave the owner stopped. Do not edit the journal.

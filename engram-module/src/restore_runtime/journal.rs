@@ -357,7 +357,7 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
         preparation: engram_core::restore::PreparedEntry,
     ) -> Result<(), engram_core::restore::RestoreError> {
         use engram_core::restore::{RestoreError, RestoreState};
-        let state = match state {
+        let state_str = match state {
             RestoreState::Prepared => "prepared",
             RestoreState::Installing => "installing",
             _ => {
@@ -368,11 +368,17 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
         };
         let blob = serde_json::to_vec(&preparation)
             .map_err(|error| RestoreError::JournalWrite(std::io::Error::other(error)))?;
-        self.store
-            .record_restore_preparation(self.restore_id, entry_id, state, &blob, || {
-                serde_json::to_vec(&self.detail)
-            })
-            .map_err(|error| RestoreError::JournalWrite(std::io::Error::other(error)))?;
+        let write = || {
+            self.store
+                .record_restore_preparation(self.restore_id, entry_id, state_str, &blob, || {
+                    serde_json::to_vec(&self.detail)
+                })
+                .map_err(|error| RestoreError::JournalWrite(std::io::Error::other(error)))
+        };
+        match self.job {
+            Some(job) => job.journal_transition(state, write)?,
+            None => write()?,
+        }
         self.detail
             .preparations
             .insert(entry_id.into(), preparation);

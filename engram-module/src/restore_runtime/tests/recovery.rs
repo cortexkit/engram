@@ -114,6 +114,58 @@ fn late_log_rollback_preserves_database_writes_and_parked_original() {
 }
 
 #[test]
+fn boot_accepts_a_manually_restored_empty_original_directory() {
+    let _kdf_slot = kdf();
+    let (home, state, generation, root, live) = restore_safety_fixture(false);
+    std::fs::remove_file(live.join("data.bin")).unwrap();
+    let request = json!({"generation": generation, "targetRoot": root, "overwrite": true});
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|_, _| {
+            std::panic::panic_any("interrupted after swap")
+        }));
+    });
+    let stopped =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.restore_run(&request)));
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+    assert_eq!(
+        stopped.unwrap_err().downcast_ref::<&str>(),
+        Some(&"interrupted after swap")
+    );
+    drop(state);
+
+    let (_, state) = ceremony_test_state_at(home.clone());
+    boot_recovery(&state).unwrap();
+    let refusal = state.restore_run(&request).unwrap_err();
+    assert_eq!(refusal.0, "restore_recovery_pending", "{refusal:?}");
+    drop(state);
+
+    let scratch = journal_failure_scratch(&root);
+    let undo = scratch.join("undo/configs_tree");
+    let saved_original = root.join("saved-original");
+    std::fs::rename(&live, root.join("saved-replacement")).unwrap();
+    std::fs::rename(undo, &saved_original).unwrap();
+    std::fs::remove_dir_all(scratch).unwrap();
+
+    let (_, state) = ceremony_test_state_at(home.clone());
+    boot_recovery(&state).unwrap();
+    let refusal = state.restore_run(&request).unwrap_err();
+    assert_eq!(refusal.0, "restore_recovery_pending", "{refusal:?}");
+    drop(state);
+
+    std::fs::rename(saved_original, &live).unwrap();
+    let (_, state) = ceremony_test_state_at(home.clone());
+    boot_recovery(&state).unwrap();
+    assert_eq!(live.read_dir().unwrap().count(), 0);
+    assert_eq!(
+        latest_restore_state(&rusqlite::Connection::open(home.join("store.db")).unwrap()),
+        "rolled_back"
+    );
+    state.restore_run(&request).unwrap();
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn live_entry_id_shapes_complete_an_ordinary_multi_entry_restore() {
     let _kdf_slot = crate::test_support::kdf();
     let (data_home, state) = fleet_backup_test_fixture();
