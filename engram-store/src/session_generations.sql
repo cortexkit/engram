@@ -168,6 +168,7 @@ CREATE TABLE session_staged_takeover_streams (
     object_index INTEGER NOT NULL CHECK(object_index>=0),
     state TEXT NOT NULL CHECK(state IN ('pending','imported')),
     progress_seq INTEGER,
+    local_progress_seq INTEGER,
     PRIMARY KEY(cut_id,object_index)
 ) STRICT;
 CREATE TABLE session_staged_archive_restore_links (
@@ -184,6 +185,10 @@ CREATE TABLE session_in_place_takeovers (
     cut_id BLOB PRIMARY KEY REFERENCES session_hub_takeover_jobs(cut_id)
 ) STRICT;
 INSERT INTO session_in_place_takeovers(cut_id) SELECT cut_id FROM session_hub_takeover_jobs;
+
+-- Zero means there is no proof, including for imports begun before this migration.
+ALTER TABLE session_hub_takeover_streams ADD COLUMN empty_at_start INTEGER NOT NULL DEFAULT 0
+    CHECK(empty_at_start IN (0,1));
 
 -- Installing a staged manifest leaves the old live history and its receipt
 -- intact. Acceptance needs the receipt to identify the old cloud copy.
