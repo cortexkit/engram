@@ -600,6 +600,10 @@ struct Label {
 }
 
 impl ScopedPaths {
+    pub(super) fn original_entry<'a>(&'a self, id: &'a str) -> &'a str {
+        self.0.get(id).map_or(id, |label| &label.entry)
+    }
+
     pub(super) fn selector<'a>(&'a self, id: &'a str) -> &'a str {
         self.0.get(id).map_or(id, |label| &label.selector)
     }

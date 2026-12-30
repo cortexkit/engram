@@ -1111,6 +1111,43 @@ fn restored_authors_follow_only_the_committed_entries_in_a_partial_restore() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[test]
+fn a_selected_module_file_records_its_original_module_only_after_commit() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    write_fleet_module(&home, "mod-a", "mod-a/tree", 1);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let target = home.join("restored");
+    let params = json!({
+        "generation": captured["generation"], "paths": ["mod-a/tree/data.bin"],
+        "targetRoot": target,
+    });
+    let store = state.store.as_ref().unwrap();
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|_, _| {
+            Err("injected: replacement failed validation".into())
+        }));
+    });
+    let failed = state.restore_run(&params);
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+    assert_eq!(failed.unwrap_err().0, "restore_failed");
+    assert!(store.restored_authors("mod-a").unwrap().is_empty());
+
+    let restored = state.restore_run(&params).unwrap();
+    assert_eq!(restored["restored"], json!(["mod-a/tree/data.bin"]));
+    assert_eq!(
+        std::fs::read(target.join("mod-a_tree/data.bin")).unwrap(),
+        vec![1; 96_000]
+    );
+    let own = state.enrollment().unwrap().device_pseudonym;
+    assert_eq!(store.restored_authors("mod-a").unwrap(), [own].into());
+    assert!(store.restored_authors("repo").unwrap().is_empty());
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// Replacing a large database takes a while. A log that is written or appears then
 /// must not end up beside the database of the backup.
 #[test]

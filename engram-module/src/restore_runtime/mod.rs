@@ -1026,7 +1026,7 @@ impl EngramState {
             store,
             restore_id,
             job: job.map(Arc::as_ref),
-            origin: Some(origin),
+            origin: Some((origin, &labels)),
             detail: RestoreJournalDetail {
                 paths: requested_paths.clone(),
                 target_root: target_root.map(PathBuf::from).unwrap_or_default(),
