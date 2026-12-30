@@ -913,7 +913,11 @@ impl EngramState {
                 target_root.map(std::path::Path::new),
                 &database_names,
             )?,
-            None => (entries, ScopedPaths::default()),
+            None => {
+                // Whole entries can still name nested targets in separate projects.
+                selection::refuse_overlapping_targets(targets.values())?;
+                (entries, ScopedPaths::default())
+            }
         };
         for entry in &entries {
             refuse_mixed_database(&entry.entry_id, &targets, &labels)?;

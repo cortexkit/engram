@@ -735,6 +735,50 @@ fn a_file_out_of_a_folder_is_not_put_beside_an_old_log() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[test]
+fn original_restore_refuses_whole_entries_with_overlapping_nested_project_targets() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let outer = repos::tests::unlinked_dir(&home).join("outer");
+    repos::tests::init_repo(&outer, "project/\n");
+    let inner = outer.join("project");
+    repos::tests::init_repo(&inner, "note.txt\n");
+    let note = inner.join("note.txt");
+    std::fs::write(&note, "backed up").unwrap();
+    register_test_roots(&state, vec![outer.clone(), inner.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    std::fs::write(&note, "live edit").unwrap();
+    let paths = [
+        repos::entry_id(&outer, "project"),
+        repos::file_entry_id(&inner, "note.txt"),
+    ];
+
+    for dry_run in [false, true] {
+        let refusal = state
+            .restore_run(&json!({
+                "generation": captured["generation"], "paths": paths,
+                "overwrite": true, "dryRun": dry_run,
+            }))
+            .expect_err("the targets overlap");
+        assert_eq!(
+            refusal,
+            ("invalid_request".into(), "restore targets overlap".into())
+        );
+        assert_eq!(std::fs::read(&note).unwrap(), b"live edit");
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .restore_run_summaries()
+            .unwrap()
+            .is_empty());
+    }
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// A project can list a single file. A restore replaces only that file, so
 /// nothing would move the log of an old database away from beside it.
 #[test]
