@@ -415,7 +415,7 @@ fn same_waiting_order_and_restart_recovery_on_both_sides_of_the_old_limit() {
         assert!(proxy
             .take_requests()
             .iter()
-            .any(|r| op(r) == Some("v3.commit") && r.refused));
+            .any(|r| op(r) == Some("v3.commit") && r.fault == Some(ProxyFault::InternalError)));
         assert_eq!(progress(store, &pending), evidence);
         assert!(staging_dir_of(&state, &pending).is_dir());
         proxy.set_fault(None);
