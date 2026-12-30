@@ -36,6 +36,12 @@ const FIRST_ASKED_AFTER_MS: u64 = SHOWN_AFTER_MS / 2;
 /// are the waits of the other clean-up work that nobody stands by for.
 const FIRST_WAIT_MS: u64 = 30_000;
 const LAST_WAIT_MS: u64 = 6 * 60 * 60 * 1_000;
+
+pub(super) fn cleanup_wait_ms(failures: u32) -> u64 {
+    FIRST_WAIT_MS
+        .saturating_mul(2u64.saturating_pow(failures))
+        .min(LAST_WAIT_MS)
+}
 /// The history can't grow beyond this. Its last places, from
 /// `ORDINARY_CONTROL_LIMIT` on, are kept for recoveries and for a key change by
 /// the same computer that signed the removal.
@@ -85,6 +91,11 @@ pub(super) fn observe(kf: &KeystoreFile, account_id: [u8; 16], chain: &[ControlR
         return;
     };
     let noted = report.state.owed_removals();
+    if report.state.has_unchecked_account_removal()
+        && kf.confirm_account_attempts(account_id, chain).is_err()
+    {
+        tracing::warn!("could not save whether a computer was removed from the backup");
+    }
     let owed: Vec<_> = owed_removals(chain)
         .filter_map(|removal| {
             let record = digest(removal);
@@ -240,9 +251,7 @@ impl Retry {
     }
 
     fn failed(&mut self, now_ms: u64) {
-        let wait = FIRST_WAIT_MS
-            .saturating_mul(2u64.saturating_pow(self.failures))
-            .min(LAST_WAIT_MS);
+        let wait = cleanup_wait_ms(self.failures);
         self.failures = self.failures.saturating_add(1);
         self.not_before_ms = now_ms.saturating_add(wait);
     }
@@ -265,8 +274,8 @@ enum Step {
     /// owes the key change isn't known before it is read again if `owed` is
     /// false.
     Resume { removal: [u8; 32], owed: bool },
-    /// Change the keys for the computer that doesn't come back.
-    ForAnother([u8; 32]),
+    /// Begin a change that has no journal yet.
+    StartChange([u8; 32]),
 }
 
 /// An owed key change, as health and the overview tell it.
@@ -283,15 +292,18 @@ impl OwedKeyChange {
         now_ms.saturating_sub(self.since_ms) >= SHOWN_AFTER_MS
     }
 
-    pub(crate) fn sentence(&self) -> String {
+    pub(crate) fn report(&self) -> (String, Option<String>) {
         const WHAT: &str =
             "A computer was removed from the backup, but the backup keys haven't changed yet.";
         if !self.needs_person {
-            return format!("{WHAT} This finishes by itself.");
+            return (format!("{WHAT} This finishes by itself."), None);
         }
-        let computer =
-            device_name::known_in_words(&self.device, 40).unwrap_or_else(|| "that computer".into());
-        format!("{WHAT} Remove {computer} once more to finish it.")
+        let name = device_name::known_in_words(&self.device, 40);
+        let computer = name.as_deref().unwrap_or("that computer");
+        (
+            format!("{WHAT} Remove {computer} once more to finish it."),
+            name,
+        )
     }
 }
 
@@ -404,14 +416,14 @@ impl EngramState {
                 *retry = Retry::default();
                 true
             }
-            Step::Resume { removal, .. } | Step::ForAnother(removal) => {
+            Step::Resume { removal, .. } | Step::StartChange(removal) => {
                 if !retry.is_due(removal, now_ms) {
                     self.ask_how_it_goes(now_ms);
                     return;
                 }
                 let finished = match step {
                     Step::Resume { owed, .. } => self.resume_removal(owed).map(|_| ()),
-                    _ => self.change_keys_for_another(now_ms),
+                    _ => self.begin_owed_key_change(now_ms),
                 };
                 let owed = !matches!(step, Step::Resume { owed: false, .. });
                 self.key_change_attempted(finished, owed, &mut retry, now_ms)
@@ -421,7 +433,7 @@ impl EngramState {
             .key_change
             .needs_person
             .swap(needs_person, Ordering::AcqRel);
-        if before != needs_person || matches!(step, Step::Resume { .. } | Step::ForAnother(_)) {
+        if before != needs_person || matches!(step, Step::Resume { .. } | Step::StartChange(_)) {
             self.refresh_health_cache();
             self.backup_activity.notify();
         }
@@ -590,7 +602,7 @@ impl EngramState {
         })
     }
 
-    /// Whether this computer could make the key change that another one owes.
+    /// Whether this computer could start the owed key change.
     fn step_without_journal(
         &self,
         store: &EngramStore,
@@ -616,9 +628,12 @@ impl EngramState {
         if lacks_keys {
             return Ok(Step::Watch);
         }
-        // A computer that just joined reads the copy at its next check.
+        // A computer that just joined hasn't read the recovery copy yet. If
+        // it made the removal itself, read the copy now instead of waiting
+        // for its next scheduled check.
         let Some(copy) = state.cached_recovery_frame() else {
-            return Ok(Step::Watch);
+            return Ok(own_removal(state, owed)
+                .map_or(Step::Watch, |removal| Step::StartChange(removal.record)));
         };
         let Some(copy_key) = copy.recovery_key_id else {
             return Ok(Step::Person);
@@ -632,13 +647,8 @@ impl EngramState {
             Some(false) => return Ok(Step::Person),
             None => return Ok(Step::Unknown),
         }
-        let since = owed.iter().map(|removal| removal.since_ms).min();
-        Ok(match (since, owed.first()) {
-            (Some(since), Some(removal)) if now_ms.saturating_sub(since) >= LEFT_TO_OTHERS_MS => {
-                Step::ForAnother(removal.record)
-            }
-            _ => Step::Watch,
-        })
+        Ok(due_removal(state, owed, now_ms)
+            .map_or(Step::Watch, |removal| Step::StartChange(removal.record)))
     }
 
     /// Whether the vault's recovery key is `id`. `None` if it doesn't say.
@@ -650,9 +660,8 @@ impl EngramState {
         }
     }
 
-    /// Change the keys after a removal that another computer signed and didn't
-    /// finish.
-    fn change_keys_for_another(&self, now_ms: u64) -> Result<(), Refusal> {
+    /// Begin the journal for a key change that is already owed in the history.
+    fn begin_owed_key_change(&self, now_ms: u64) -> Result<(), Refusal> {
         let _guard = RunGuard::acquire_over_upload(self, RunKind::Lifecycle)?;
         let (store, kf) = self.store_and_keystore()?;
         if store.revoke_journal().map_err(store_error)?.is_some() {
@@ -664,11 +673,9 @@ impl EngramState {
         // This also notes what the history says now.
         let ks = sync_cloud(self, &target, kf)?;
         let (chain, roster) = read_revoke_chain(&target, &ks)?;
-        let owed = self.undeclined(store, None, &ks.persisted())?;
-        let Some(due) = owed
-            .iter()
-            .find(|removal| now_ms.saturating_sub(removal.since_ms) >= LEFT_TO_OTHERS_MS)
-        else {
+        let persisted = ks.persisted();
+        let owed = self.undeclined(store, None, &persisted)?;
+        let Some(due) = due_removal(&persisted, &owed, now_ms) else {
             return Ok(());
         };
         let Some(removal) = owed_removals(&chain).find(|record| digest(record) == due.record)
@@ -676,8 +683,13 @@ impl EngramState {
             return Ok(());
         };
         require_bmks(&ks, &roster)?;
+        let frame = if persisted.cached_recovery_frame().is_none() {
+            super::recovery_renewal::cache_copy(&target, kf, store, &ks, &chain, &roster)?
+        } else {
+            current_frame(&target, &chain, &roster)?
+        };
         let key = self.recovery_seal_key()?;
-        if current_frame(&target, &chain, &roster)?.recovery_key_id != Some(key.id) {
+        if frame.recovery_key_id != Some(key.id) {
             return Err((
                 NEEDS_PERSON.into(),
                 "this vault's recovery key doesn't open the account's recovery copy".into(),
@@ -700,9 +712,26 @@ impl EngramState {
             ((chain, roster), Some(key), None),
         )
         .map(|_| {
-            tracing::info!("changed the backup keys after a removal by another computer");
+            tracing::info!("changed the backup keys after a computer was removed");
         })
     }
+}
+
+fn due_removal<'a>(
+    state: &PersistedState,
+    owed: &'a [OwedRemoval],
+    now_ms: u64,
+) -> Option<&'a OwedRemoval> {
+    own_removal(state, owed).or_else(|| {
+        owed.iter()
+            .find(|row| now_ms.saturating_sub(row.since_ms) >= LEFT_TO_OTHERS_MS)
+    })
+}
+
+fn own_removal<'a>(state: &PersistedState, owed: &'a [OwedRemoval]) -> Option<&'a OwedRemoval> {
+    let own = state.own_account_removals();
+    owed.iter()
+        .find(|row| own.get(&row.device) == Some(&row.record))
 }
 
 /// How far a journaled removal got, as the account's history says.

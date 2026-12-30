@@ -193,6 +193,9 @@ pub(crate) fn execute_with_identity(
     own_box_id: impl FnOnce() -> Result<[u8; 16]>,
 ) -> Result<Value> {
     require_entorhinal(stream)?;
+    if let Some(refusal) = state.absent_store_door_refusal() {
+        return Err(refusal);
+    }
     let id = id(params)?;
     if matches!(method, "cut.seal" | "cut.takeover")
         && params.get("archive").is_some()

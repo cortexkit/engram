@@ -24,6 +24,10 @@ fn deleted_ranks(chain: &[ControlRecord], device: Id) -> impl Iterator<Item = (u
 pub(crate) struct ReadChain(Vec<ControlRecord>);
 
 impl ReadChain {
+    pub(crate) fn from_verified(records: Vec<ControlRecord>) -> Self {
+        Self(records)
+    }
+
     fn from_wires(ks: &Keystore, wires: &[Vec<u8>]) -> Result<Self, ReadError> {
         let chain = crate::decode_verified_chain(wires)?;
         let hashes: Vec<_> = chain.iter().map(record_hash).collect();
@@ -125,6 +129,16 @@ pub(crate) fn generation_manifest_id(row: &serde_json::Value) -> Result<Id, Read
         ))
 }
 
+pub(crate) fn generation_commit_hash(row: &serde_json::Value) -> Result<[u8; 32], ReadError> {
+    row["commit_hash"]
+        .as_str()
+        .and_then(crate::hex_to_32)
+        .ok_or((
+            "cloud_unreachable".into(),
+            "generation commit_hash is malformed".into(),
+        ))
+}
+
 pub(crate) fn cloud_read_error(error: crate::cloud::CloudError) -> ReadError {
     match error {
         crate::cloud::CloudError::CertificateUnverified => crate::https::certificate_refusal(),
@@ -205,6 +219,9 @@ impl EngramState {
             }
         };
         let chain = ReadChain::from_wires(ks, &wires)?;
+        if let Some(store) = &self.store {
+            crate::last_copy::forget_released_in_history(store, ks, &chain.0);
+        }
         let own: Vec<_> = deleted_ranks(&chain.0, ks.device_pseudonym).collect();
         if !own.is_empty() {
             if let Err(error) = self.forget_deleted_ranks(ks.account_id, ks.device_pseudonym, &own)
@@ -246,6 +263,7 @@ impl SyncCleanup {
     }
 
     pub(crate) fn apply_deletions(&self, ks: &Keystore, chain: &[ControlRecord]) {
+        crate::last_copy::forget_released_in_history(&self.store, ks, chain);
         let mut own = deleted_ranks(chain, ks.device_pseudonym).peekable();
         if own.peek().is_none() {
             return;

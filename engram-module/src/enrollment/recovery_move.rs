@@ -29,14 +29,8 @@ type Refusal = (String, String);
 
 #[derive(Debug)]
 pub(crate) enum MoveRefusal {
-    Operation(Refusal),
+    Operation(crate::management::started::OperationRefusal),
     Confirmation(crate::operator_confirm::Refusal),
-}
-
-impl From<Refusal> for MoveRefusal {
-    fn from(refusal: Refusal) -> Self {
-        Self::Operation(refusal)
-    }
 }
 
 pub(crate) const READY_LINE: &str =
@@ -409,12 +403,14 @@ async fn blocking<T: Send + 'static>(
     let state = Arc::clone(state);
     tokio::task::spawn_blocking(move || run(&state))
         .await
-        .unwrap_or_else(|error| {
-            Err((
-                "internal_error".into(),
-                format!("the recovery move stopped on an internal failure: {error}"),
-            ))
-        })
+        .unwrap_or_else(|error| Err(blocking_failure(error)))
+}
+
+fn blocking_failure(error: tokio::task::JoinError) -> Refusal {
+    (
+        "internal_error".into(),
+        format!("the recovery move stopped on an internal failure: {error}"),
+    )
 }
 
 /// `engram.recovery_move`: check the gate, ask the computer's check with
@@ -430,8 +426,12 @@ where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Result<(), crate::operator_confirm::Refusal>>,
 {
+    use crate::management::started::OperationRefusal;
+
+    let before = |refusal| MoveRefusal::Operation(OperationRefusal::before(refusal));
+    let uncertain = |refusal| MoveRefusal::Operation(OperationRefusal::uncertain(refusal));
     let Ok(_lock) = MOVE_LOCK.try_lock() else {
-        return Err(MoveRefusal::Operation((
+        return Err(before((
             "recovery_move_in_progress".into(),
             "Backup recovery is already being moved on this computer".into(),
         )));
@@ -441,7 +441,7 @@ where
         let account = crate::approval::account_of(state);
         prepare(state, &check_params, get_key).map(|prepared| (account, prepared))
     });
-    let (account, prepared) = prepared.await?;
+    let (account, prepared) = prepared.await.map_err(before)?;
     let key = match prepared {
         Prepared::Moved => return Ok(moved_reply()),
         Prepared::Confirm(key) => key,
@@ -449,16 +449,19 @@ where
     if let Err(refusal) = confirm(crate::approval::recovery_move_summary()).await {
         drop(key);
         if refusal.code == "operator_declined" {
-            blocking(state, record_decline).await?;
+            blocking(state, record_decline).await.map_err(before)?;
         }
         return Err(MoveRefusal::Confirmation(refusal));
     }
-    let moved = blocking(state, move |state| {
+    let state = Arc::clone(state);
+    let moved = tokio::task::spawn_blocking(move || {
         // The question can be open for minutes, and this account's key is moved.
-        if crate::approval::account_of(state) != account {
-            return Err(crate::approval::account_changed());
+        if crate::approval::account_of(&state) != account {
+            return Err(before(crate::approval::account_changed()));
         }
-        execute(state, &params, key)
+        execute(&state, &params, key).map_err(uncertain)
     });
-    moved.await.map_err(Into::into)
+    moved
+        .await
+        .unwrap_or_else(|error| Err(uncertain(blocking_failure(error))))
 }

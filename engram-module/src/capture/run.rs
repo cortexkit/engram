@@ -1,5 +1,14 @@
 use super::project::ProjectCapture;
-use crate::*;
+use super::restored_base::{self, RestoredBase};
+use crate::management::{
+    app_causes::BackupObservation,
+    started::{OperationRefusal, OperationReply},
+};
+use crate::{
+    restore_runtime::confirmed::{admit_backup, BackupAdmission},
+    *,
+};
+use engram_core::{catalog::EntryRoot, path_identity::filesystem_path_comparison_key};
 use engram_store::{BackupRunTrigger, CaptureCaller, GenerationScope, GenerationTrigger};
 
 /// Record which phase a running capture is in. The phase is a progress
@@ -53,32 +62,48 @@ fn log_backup_result(
 #[derive(Debug)]
 pub(crate) struct RunContext {
     pub(crate) caller: CaptureCaller,
+    admission: Option<BackupAdmission>,
     /// The scheduler keeps this backup on this computer, because the sign-in
     /// for its upload got no verdict.
     pub(crate) sign_in_unanswered: bool,
+    /// The scheduler's upload policy, evaluated after backup admission.
+    pub(super) scheduled_upload: Option<bool>,
     /// Already captured again because a newer upload had replaced the backup
     /// that this one builds on. Once per run.
     pub(crate) recaptured_for_new_base: bool,
     /// Already captured again because the cloud no longer had, or no longer
     /// held for this upload, what the staged backup relied on. Once per run.
     recaptured_for_lost_objects: bool,
+    recaptured_without_restore: bool,
     /// This run is on record as one with rejected module lists, so a later
     /// attempt must not count it again.
     rejection_recorded: bool,
     /// The log already says that this run only knows roughly how old the entries
     /// are that it takes over. Once per run.
     carried_times_estimated: std::cell::Cell<bool>,
+    pub(crate) observation: Option<BackupObservation>,
 }
 
 impl RunContext {
-    pub(crate) fn new(caller: CaptureCaller) -> Self {
+    pub(super) fn new(caller: CaptureCaller) -> Self {
         Self {
             caller,
+            admission: None,
             sign_in_unanswered: false,
+            scheduled_upload: None,
             recaptured_for_new_base: false,
             recaptured_for_lost_objects: false,
+            recaptured_without_restore: false,
             rejection_recorded: false,
             carried_times_estimated: Default::default(),
+            observation: None,
+        }
+    }
+
+    pub(crate) fn admitted(caller: CaptureCaller, admission: BackupAdmission) -> Self {
+        Self {
+            admission: Some(admission),
+            ..Self::new(caller)
         }
     }
 }
@@ -103,6 +128,22 @@ pub(crate) fn manifest_seal_refusal(
 }
 
 impl EngramState {
+    #[cfg(test)]
+    pub(crate) fn backup_run(
+        &self,
+        params: &serde_json::Value,
+        caller: CaptureCaller,
+        environment: [u8; 32],
+    ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_run_selected(
+            params,
+            &mut RunContext::new(caller),
+            Some((BackupAdmission::default(), environment)),
+            None,
+        )
+        .map_err(|error| error.legacy)
+    }
+
     /// `backup.run` captures and durably stages one generation before it
     /// considers cloud publication. `captureOnly:true` stops at that barrier;
     /// otherwise a configured cloud target is read fresh and the shared
@@ -116,31 +157,17 @@ impl EngramState {
     /// request fields downstream would be the same guess the column exists to
     /// remove.
     ///
-    /// `environment` is threaded the same way and for a sharper reason. It is the
-    /// witness the capture ceiling compares against, and there is ONE latch row
-    /// for both entry points. While it was carried in a magic request parameter
-    /// that only the scheduler set, a hand-driven `backup.run` latched a NULL
-    /// witness: the streak kept climbing but the ceiling compared against nothing
-    /// and stopped holding, so an operator investigating a halted capture silently
-    /// released full-cost captures back into the environment that was failing
-    /// them. Every entry point now MEASURES the environment its attempt runs in,
-    /// so no caller can arrive without one and none can state an arbitrary one.
-    pub(crate) fn backup_run(
-        &self,
-        params: &serde_json::Value,
-        caller: CaptureCaller,
-        environment: [u8; 32],
-    ) -> Result<serde_json::Value, (String, String)> {
-        self.backup_run_selected(params, RunContext::new(caller), environment, None)
-    }
-
+    /// The scheduler measures the environment for its failure gate. Reuse that
+    /// witness only when admission under the guard agrees with its earlier
+    /// answer. Manual runs measure once under the guard; a project doesn't use
+    /// the fleet's failure latch and doesn't measure its environment at all.
     pub(super) fn backup_run_selected(
         &self,
         params: &serde_json::Value,
-        mut run: RunContext,
-        environment: [u8; 32],
+        run: &mut RunContext,
+        prepared: Option<(BackupAdmission, [u8; 32])>,
         project: Option<ProjectCapture<'_>>,
-    ) -> Result<serde_json::Value, (String, String)> {
+    ) -> Result<serde_json::Value, OperationRefusal> {
         let caller = run.caller;
         // Keep acquisition and execution converged on the terminal funnel below.
         // Only the guard holder has a capture outcome to report: a `busy` caller
@@ -153,7 +180,11 @@ impl EngramState {
         // latch write and health refresh must happen before a successful claim is
         // released. A match arm would drop the guard at its own end and leave both
         // unguarded.
-        let guard = RunGuard::acquire(self, RunKind::Backup)?;
+        let guard = RunGuard::acquire(self, RunKind::Backup).map_err(OperationRefusal::before)?;
+        let admission = admit_backup(self).map_err(OperationRefusal::before)?;
+        admission
+            .check_explicit(params)
+            .map_err(OperationRefusal::before)?;
         if project.is_some() {
             // Its answer is the finished upload, and a person waits for it.
             guard.keep_slot();
@@ -169,14 +200,55 @@ impl EngramState {
         );
         if caller == CaptureCaller::Scheduler {
             if let Some((store, account)) = scope {
-                backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())?;
+                backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())
+                    .map_err(OperationRefusal::before)?;
             }
         }
-        if let (Some((store, account)), Some(waiting)) =
-            (scope, self.full_backup_to_upload_first(params, project)?)
+        if (restored_base::stage_only(params) || run.scheduled_upload == Some(false))
+            && crate::restore_runtime::confirmed::reuse::awaiting_first_full(self)
         {
+            return Err(OperationRefusal::before(restored_base::waiting()));
+        }
+        let environment = if project.is_some() {
+            None
+        } else {
+            Some(match prepared {
+                Some((earlier, token)) if earlier == admission => token,
+                prepared => {
+                    let measured = measure_capture_environment(self, params, &admission);
+                    if prepared.is_some() && caller == CaptureCaller::Scheduler {
+                        let gate = evaluate_capture_failure_gate(self, &measured);
+                        if gate.halted() != Some(false) {
+                            return Err(OperationRefusal::before((
+                                "capture_halted".into(),
+                                "The capture safety gate did not open.".into(),
+                            )));
+                        }
+                    }
+                    measured.token()
+                }
+            })
+        };
+        run.admission = Some(admission);
+        let stage_only = run.scheduled_upload.and_then(|network_upload| {
+            let (upload, sign_in_outage) =
+                super::scheduler::scheduled_upload(self, params, network_upload);
+            run.sign_in_unanswered = sign_in_outage;
+            (!upload).then(|| {
+                let mut params = params.clone();
+                params["stageOnly"] = json!(true);
+                params
+            })
+        });
+        let params = stage_only.as_ref().unwrap_or(params);
+        if let (Some((store, account)), Some(waiting)) = (
+            scope,
+            self.full_backup_to_upload_first(params, project)
+                .map_err(OperationRefusal::before)?,
+        ) {
+            let mut stop = None;
             if let Err((code, sentence)) =
-                self.upload_waiting_full_backup(store, account, params, &waiting, caller)
+                self.upload_waiting_full_backup(store, account, params, &waiting, caller, &mut stop)
             {
                 // Nothing was captured, so neither the capture latch nor the
                 // nightly clock moves.
@@ -187,7 +259,9 @@ impl EngramState {
                     &code,
                     &sentence,
                 );
-                return Err((code, sentence));
+                let mut refusal = OperationRefusal::uncertain((code, sentence));
+                refusal.backup_observation = stop.map(BackupObservation::UploadStopped);
+                return Err(refusal);
             }
         }
         let activity = scope.map(|(_, account)| self.backup_activity.start(account, true));
@@ -205,7 +279,7 @@ impl EngramState {
             params,
             &mut capture_cost,
             capture_manifest::UPLOAD_LIMIT,
-            &mut run,
+            run,
             project,
         );
         log_backup_result(kind, started.elapsed(), &result);
@@ -243,7 +317,7 @@ impl EngramState {
                 tracing::warn!(error = %error, "could not clear the phase of a finished backup");
             }
         } else if let Some(store) = self.store.as_ref() {
-            let outcome = self.outcome_for_the_count(&run, &result);
+            let outcome = self.outcome_for_the_count(run, &result);
             let cost = capture_cost.map(|cost: engram_core::staging::CaptureCost| {
                 engram_store::CaptureAttemptCost {
                     bytes_read: cost.source_bytes_read,
@@ -258,7 +332,7 @@ impl EngramState {
                 outcome.as_ref().map(|(code, _)| code.as_str()),
                 outcome.as_ref().map(|(_, detail)| detail.as_str()),
                 cost,
-                Some(environment),
+                environment,
                 caller,
             ) {
                 // The attempt outcome is the report; failing to RECORD it must
@@ -272,7 +346,11 @@ impl EngramState {
         self.refresh_health_cache();
         drop(activity);
         drop(guard);
-        result
+        result.map_err(|legacy| {
+            let mut refusal = OperationRefusal::uncertain(legacy);
+            refusal.backup_observation = run.observation;
+            refusal
+        })
     }
 
     /// The full backup that must upload before this run, if the run publishes
@@ -304,33 +382,40 @@ impl EngramState {
     /// Entry point for a capture somebody ASKED for: the `backup.run`
     /// management op, and the tests that stand in for an operator typing it.
     ///
-    /// The environment is measured here, at the edge, because this is the lane's
-    /// only chance to observe the conditions the attempt is about to run under.
-    /// The scheduler measures its own at gate-evaluation time and hands that same
-    /// value down, so the two lanes agree on what "this environment" means and
-    /// a hand-driven failure continues the streak it belongs to instead of
-    /// blanking the witness the ceiling compares against.
-    ///
-    /// Cost note: the derivation walks the fleet before the run guard is taken,
-    /// so a `backup.run` that loses the guard race pays one walk for its `busy`
-    /// refusal. That lane is operator-driven and the walk is stats over module
-    /// directories, not a capture; the alternative -- deriving it after the guard
-    /// -- would put the measurement somewhere a future early return could skip.
     pub(crate) fn backup_run_management(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let environment = capture_environment_token(self, params);
-        self.backup_run(params, CaptureCaller::Management, environment)
+        self.backup_run_management_staged(params)
+            .map(|reply| reply.value)
+            .map_err(|error| error.legacy)
     }
 
+    pub(crate) fn backup_run_management_staged(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<OperationReply, OperationRefusal> {
+        let mut run = RunContext::new(CaptureCaller::Management);
+        let value = self.backup_run_selected(params, &mut run, None, None)?;
+        Ok(OperationReply {
+            value,
+            upload_stop: BackupObservation::upload_stop(run.observation),
+            overview_causes: None,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn backup_run_inner(
         &self,
         params: &serde_json::Value,
         capture_cost: &mut Option<engram_core::staging::CaptureCost>,
         caller: CaptureCaller,
     ) -> Result<serde_json::Value, (String, String)> {
-        self.backup_run_in_context(params, capture_cost, &mut RunContext::new(caller))
+        self.backup_run_in_context(
+            params,
+            capture_cost,
+            &mut RunContext::admitted(caller, BackupAdmission::default()),
+        )
     }
 
     /// A run whose caller already keeps other backups and restores from starting
@@ -362,7 +447,7 @@ impl EngramState {
             params,
             capture_cost,
             manifest_upload_limit,
-            &mut RunContext::new(caller),
+            &mut RunContext::admitted(caller, BackupAdmission::default()),
             None,
         )
     }
@@ -375,9 +460,10 @@ impl EngramState {
         run: &mut RunContext,
         project: Option<ProjectCapture<'_>>,
     ) -> Result<serde_json::Value, (String, String)> {
+        run.observation = None;
         self.backup_activity.reading();
         self.forget_upload_outage();
-        repo_budget::run(&mut repo_budget::DaemonLog, |repo_budget| {
+        let result = repo_budget::run(&mut repo_budget::DaemonLog, |repo_budget| {
             self.backup_run_attempt_selected(
                 params,
                 capture_cost,
@@ -386,7 +472,20 @@ impl EngramState {
                 run,
                 project,
             )
-        })
+        });
+        if matches!(&result, Err((code, _)) if code == restored_base::RECAPTURE)
+            && !run.recaptured_without_restore
+        {
+            run.recaptured_without_restore = true;
+            return self.backup_run_selected_inner(
+                params,
+                capture_cost,
+                manifest_upload_limit,
+                run,
+                project,
+            );
+        }
+        result
     }
 
     #[cfg(test)]
@@ -403,7 +502,7 @@ impl EngramState {
             capture_cost,
             manifest_upload_limit,
             repo_budget,
-            &mut RunContext::new(caller),
+            &mut RunContext::admitted(caller, BackupAdmission::default()),
             None,
         )
     }
@@ -417,6 +516,7 @@ impl EngramState {
         run: &mut RunContext,
         project: Option<ProjectCapture<'_>>,
     ) -> Result<serde_json::Value, (String, String)> {
+        let admission = run.admission.as_ref().expect("capture has been admitted");
         self.check_global_restore_recovery()?;
         let ks = self
             .enrollment_checked()?
@@ -462,7 +562,8 @@ impl EngramState {
             "keystore disappeared during head reconciliation".into(),
         ))?;
         ks.require_current_bmks()?;
-        // All reuse providers and the immutable CAS base share this selection.
+        // The local head alone supplies carried entries and the immutable
+        // compare-and-swap base for publishing.
         // The rows of uploaded backups outlive a purge, but their data doesn't.
         let published_head = if ks.cloud_purged {
             None
@@ -487,6 +588,12 @@ impl EngramState {
             std::path::PathBuf,
         )> = Vec::new();
         let mut fleet_status: Vec<serde_json::Value> = Vec::new();
+        // A project backup carries its existing non-project entries as before.
+        let half_placed = if project.is_some() {
+            &std::collections::BTreeSet::new()
+        } else {
+            &admission.half_placed
+        };
         // Modules whose descriptor was rejected. They do not stop the capture:
         // each one's last good entries are carried forward below, and the
         // rejection is recorded durably so status and health stay loud.
@@ -532,7 +639,7 @@ impl EngramState {
                         "the data folder is not where this program expects it"
                     );
                 }
-                let discovery = fleet::discover(&data_home);
+                let discovery = super::discover_for_backup(&data_home, admission);
                 if let Some(error) = discovery.error {
                     return Err(("capture_failed".to_string(), error));
                 }
@@ -596,6 +703,20 @@ impl EngramState {
                             }));
                         }
                     }
+                }
+                if half_placed.contains("engram") {
+                    // This built-in entry belongs to every module's settings,
+                    // not to Engram's data folder or its on-disk catalog.
+                    let mut plan = engram_core::catalog::plan(
+                        std::str::from_utf8(crate::startup::catalog::ENGRAM_CATALOG_JSON)
+                            .expect("the built-in catalog is UTF-8"),
+                    )
+                    .expect("the built-in catalog is valid");
+                    plan.include
+                        .retain(|entry| entry.entry_id == super::set_aside::SETTINGS_ENTRY);
+                    plan.excluded.clear();
+                    plan.excluded_filetrees.clear();
+                    capture_set.push(("engram".into(), plan, kf.data_dir().to_path_buf()));
                 }
                 if !invalid_descriptors.is_empty() {
                     // Recorded before anything else can fail, so a capture that
@@ -662,12 +783,13 @@ impl EngramState {
         }
         // The settings folder is backed up for all modules at once, so their lists
         // have to be together before anything measures or reads it.
-        let settings_exclusions = engram_core::staging::share_settings_exclusions(
+        let settings_exclusions = engram_core::staging::SettingsExclusions::for_backup(
             capture_set.iter_mut().map(|(_, plan, _)| plan),
             invalid_descriptors
                 .iter()
                 .map(|(module_id, _)| module_id.as_str())
                 .chain(claimed_modules.values().map(String::as_str)),
+            half_placed,
         );
         // A portable entry whose source is absent is checked here, before any
         // staging exists, with one stat per entry. In fleet mode it no longer
@@ -686,6 +808,17 @@ impl EngramState {
         };
         let mut absent_sources: Vec<AbsentPortableSource> = Vec::new();
         for (module_id, plan, source_root) in &mut capture_set {
+            // A restore marker is local to the module's data root. Omit it before
+            // preflight so an absent or unreadable marker can't trigger carry.
+            // Earlier backups don't record source placement; an item with this
+            // name in a carried entry may be ordinary data from another path.
+            plan.include.retain(|entry| {
+                entry.root != EntryRoot::Data
+                    || !entry
+                        .rel_path
+                        .to_str()
+                        .is_some_and(|path| filesystem_path_comparison_key(path) == "restored.json")
+            });
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
                     .with_workspaces(&repo_discovery.roots);
@@ -747,16 +880,20 @@ impl EngramState {
                 .cloned()
                 .collect();
             carried
-        } else if invalid_descriptors.is_empty() && absent_sources.is_empty() {
+        } else if invalid_descriptors.is_empty()
+            && absent_sources.is_empty()
+            && half_placed.is_empty()
+        {
             CarriedModules::default()
         } else {
-            self.carry_forward_rejected_modules(
+            self.carry_forward_set_aside_modules(
                 store,
                 &ks,
                 &published_base,
                 &invalid_descriptors,
                 &claimed_modules,
                 &absent_sources,
+                half_placed,
             )?
         };
         // The settings are carried if Engram's own list was rejected.
@@ -828,6 +965,14 @@ impl EngramState {
                 status["carriedEntries"] = json!(carried.entry_ids_of(&module_id));
             }
         }
+        fleet_status.extend(half_placed.iter().map(|module_id| {
+            json!({
+                "module": module_id,
+                "status": "restore_unfinished",
+                "carriedFromGeneration": carried.from_generation,
+                "carriedEntries": carried.entry_ids_of(module_id),
+            })
+        }));
         if capture_set.is_empty() && carried.entries.is_empty() {
             return Err((engram_store::NOTHING_TO_CAPTURE_CODE.into(), format!("no enrolled module descriptors or declared repo paths found: {fleet_status:?}; repo skips: {:?}", repo_discovery.skips)));
         }
@@ -876,7 +1021,7 @@ impl EngramState {
                         .map(|source| source.entry_id.as_str()),
                 )
                 .collect();
-            super::space::check(
+            if let Some(shortfall) = super::space::check(
                 store,
                 &capture_set,
                 config_home.as_deref(),
@@ -884,7 +1029,14 @@ impl EngramState {
                 &filled,
                 &kf.data_dir(),
                 params,
-            )?;
+            )? {
+                let super::space::Shortfall { free, needed } = shortfall;
+                run.observation = Some(BackupObservation::DiskSpace { free, needed });
+                return Err((
+                    engram_store::NOT_ENOUGH_DISK_SPACE_CODE.into(),
+                    super::space::sentence(needed, free),
+                ));
+            }
         }
 
         // This legacy generation column records the stream-chunk boundary policy:
@@ -896,8 +1048,13 @@ impl EngramState {
         // or corrupt cache costs duplicate uploads, never correctness).
         let mut dedup = engram_core::dedup::DedupMap::default();
         let mut published_tips = HeadMapTips::new();
-        // Capture-time dedup truth: ALWAYS reset the map to the newest
-        // published head's manifest entries before capture. The map is warmed
+        let mut restored = if run.recaptured_without_restore {
+            None
+        } else {
+            RestoredBase::read(self, &ks, store, cloud_factory)?
+        };
+        // Reset the map to a cloud-backed manifest before capture: the restored
+        // one when it applies, otherwise the newest local publication. The map is warmed
         // with this capture's own just-minted object ids and persisted BEFORE
         // the publish runs; if that publish then fails for any reason other
         // than stale_dedup_plan (e.g. a storage ceiling refusal, transient network),
@@ -908,8 +1065,8 @@ impl EngramState {
         // per capture; the lost cross-unpublished-generation dedup is
         // acceptable (duplicate uploads are waste, never incorrect).
         //
-        // A CLOUD DEVICE WITH NO PUBLISHED HEAD STARTS EMPTY, and that is what
-        // the branches below encode: nothing is cloud-live, so the only rows a
+        // A cloud device with neither a restore base nor a published head
+        // starts empty, so the only rows a
         // stored map could hold are ones an earlier capture warmed and whose
         // publish never landed -- every one of them Pending or DeletePending in
         // the cloud. Reusing one is refused (`object_being_deleted`); the
@@ -932,7 +1089,10 @@ impl EngramState {
         // None skips both, and the capture proceeds with an empty map against
         // a genesis plan -- the full re-upload the guard was built to prevent,
         // staged in full and then swept when the head CAS refuses it.
-        if let Some(newest) = published_head.as_ref() {
+        if let Some(base) = restored.as_mut() {
+            dedup = std::mem::take(&mut base.map);
+            published_tips = std::mem::take(&mut base.tips);
+        } else if let Some(newest) = published_head.as_ref() {
             // Phase writes bracket the intervals that are otherwise silent. The
             // rebuild's slab fetch is the longest of them and had no surface at
             // all: during one it took a process sample to tell fetching from
@@ -1084,7 +1244,7 @@ impl EngramState {
                     // Database pages are reused from the page list, not from
                     // the map above. Without its list the database is uploaded
                     // whole, once, and leaves the lost pages behind.
-                    if !excluded.is_empty() {
+                    if restored.is_none() && !excluded.is_empty() {
                         published_tips.retain(|entry_id, _| {
                             let lost = base.unreadable.contains_key(entry_id)
                                 || base.journal.entries.get(entry_id).is_some_and(|items| {
@@ -1265,6 +1425,27 @@ impl EngramState {
                 reason,
             ));
         }
+        for module in half_placed {
+            let earlier_entries = carried.entry_ids_of(module);
+            let reason = if earlier_entries.is_empty() {
+                format!(
+                    "a restore of {module} is unfinished; no earlier module entries were carried"
+                )
+            } else {
+                format!(
+                    "a restore of {module} is unfinished; earlier entries kept: {}",
+                    earlier_entries.join(", ")
+                )
+            };
+            journal
+                .skip_reports
+                .entry(module.clone())
+                .or_default()
+                .push((
+                    engram_core::staging::CaptureSkipCause::RestoreUnfinished,
+                    reason,
+                ));
+        }
         // A rejected module's last good entries join the journal before any
         // capture pass, so the closure budget and the closure gate below count
         // their objects exactly as publication will declare them.
@@ -1282,18 +1463,21 @@ impl EngramState {
         // generation sequence does not exist until after the walk.
         let capture_id = hex16(&pub_id);
         let mut hold = capture_hold::wire_capture_hold(&self.connection_file_path);
-        // PageDb entries patch against the PUBLISHED head's page map. The head
-        // is read here, before capture, and is the same one the publish below
-        // names as `expected_head`. With no head every PageDb entry is a Base.
+        // PageDb entries patch against the reuse base's map, which can come
+        // from the restored backup without changing the head publishing compares against.
         let publication_head = published_head.as_ref().map(generation_commit_ref);
+        let reuse_manifest = restored
+            .as_ref()
+            .map(|base| base.manifest_id)
+            .or_else(|| publication_head.as_ref().map(|head| head.object_id));
         let head_map_bmk = ks.bmk_for_epoch(0).ok_or((
             "keystore_corrupt".to_string(),
             "epoch-zero BMK required for the page-map cache".to_string(),
         ))?;
         let mut published_head_maps = None;
         let mut no_published_head = engram_core::staging::NoPublishedHead;
-        let head_maps: &mut dyn engram_core::staging::PageDbHeadMaps = match &publication_head {
-            Some(head) => {
+        let head_maps: &mut dyn engram_core::staging::PageDbHeadMaps = match reuse_manifest {
+            Some(head_manifest_id) => {
                 // Only a lookup hint: without it the reader walks every
                 // staging directory, which finds the same objects.
                 let head_staging_dir = published_head
@@ -1310,10 +1494,12 @@ impl EngramState {
                         cloud: std::cell::OnceCell::new(),
                         used_cloud: std::cell::Cell::new(false),
                         outage: std::cell::Cell::new(false),
+                        cloud_errors_unanswered: restored.is_some(),
                     },
                     cache: page_map_cache(kf, &ks, &head_map_bmk),
-                    head_manifest_id: head.object_id,
+                    head_manifest_id,
                     tips: published_tips,
+                    map_read_failed: false,
                 })
             }
             None => &mut no_published_head,
@@ -1489,7 +1675,20 @@ impl EngramState {
         // PageDb, filetrees that declare `capture=after_databases`, and finally
         // the folders that people fill.
         for pass in fleet_passes {
-            capture_pass(pass, &mut budgeted, &mut journal, repo_budget)?;
+            if let Err(failure) = capture_pass(pass, &mut budgeted, &mut journal, repo_budget) {
+                if let Some(base) = &restored {
+                    if failure.0 == "head_page_map_unavailable" {
+                        drop(budgeted);
+                        return Err(restored_base::page_map_failure(
+                            self,
+                            base,
+                            published_head_maps.as_ref(),
+                            failure,
+                        ));
+                    }
+                }
+                return Err(failure);
+            }
         }
         for (entry_id, (module_id, items)) in copies_for_last {
             use engram_core::staging::PageDbHeadMaps as _;
@@ -1588,6 +1787,12 @@ impl EngramState {
         super::set_aside::keep_unreadable_files(&mut journal, &settings_exclusions, |entries| {
             self.carry_base_journal(store, &ks, &published_base, entries)
         });
+        super::set_aside::keep_half_placed_settings(
+            &mut journal,
+            &settings_exclusions,
+            std::mem::take(&mut carried.earlier_settings),
+            &carried_times,
+        );
         // Only a completed fleet walk is a measurement. A partial journal would
         // understate an attempt that failed after writing an unreturned module.
         if let Some(cost) = capture_cost.as_mut() {
@@ -1649,6 +1854,9 @@ impl EngramState {
                     }
                     engram_core::staging::CaptureSkipCause::FileUnreadable => {
                         engram_store::GenerationCaptureSkipCause::FileUnreadable
+                    }
+                    engram_core::staging::CaptureSkipCause::RestoreUnfinished => {
+                        engram_store::GenerationCaptureSkipCause::RestoreUnfinished
                     }
                     engram_core::staging::CaptureSkipCause::NamePairLeftOut => {
                         engram_store::GenerationCaptureSkipCause::NamePairLeftOut
@@ -1897,7 +2105,7 @@ impl EngramState {
         };
         // Every capture writes the pieced index: a small signed root plus
         // sealed index pieces, at least one per packing group. Pieces reuse
-        // the newest published root's rows by piece digest with unchanged
+        // the reuse base's rows by piece digest with unchanged
         // bindings and no re-seal; an unpieced base seals every piece fresh.
         // Member reuse is capture-only and is not serialized in the dedup map.
         // Release the previous head's per-file rows before index packing.
@@ -1965,15 +2173,31 @@ impl EngramState {
         )?;
         // An omitted entry's object-limit skip replaces its capture-time skips.
         capture_skips.retain(|skip| !omitted_in_place.contains(&skip.entry_id));
-        capture_skips.extend(repo_budget.skips(&journal, closure_limit));
+        let earlier_copy = |entry_id: &str| {
+            last_copy::find(store, entry_id, |row| {
+                carried_times.signed_time(row, entry_id)
+            })
+            // Only a note about the past, so it doesn't stop a backup.
+            .inspect_err(|error| {
+                tracing::warn!(
+                    error = %error,
+                    "could not note when a folder that is left out of the backup was last saved"
+                );
+            })
+            .ok()
+        };
+        capture_skips.extend(repo_budget.skips(&journal, closure_limit, earlier_copy));
         repo_budget::refresh_skips(&journal, &filled_by_people, &mut capture_skips);
-        let mut base_rows: std::collections::BTreeMap<[u8; 32], engram_core::commit::ObjRef> =
+        let mut base_rows = if let Some(base) = restored.as_mut() {
+            std::mem::take(&mut base.pieces)
+        } else {
             match published_head.as_ref() {
                 Some(base) => {
                     base_piece_reuse_map(kf, &ks, base, capture_cloud(&ks), &capture_verifier)
                 }
                 None => Default::default(),
-            };
+            }
+        };
         // A refused piece must be sealed again, even when its plaintext digest
         // still matches a piece in the previous manifest.
         exclude_refused_piece_rows(&mut base_rows, &replan_exclusions);
@@ -2042,6 +2266,9 @@ impl EngramState {
             &device_key,
         )
         .map_err(|error| ("publication_invalid".to_string(), error.to_string()))?;
+        // Ask once for each new signed root, even if it stays local. A
+        // recapture makes its own observation rather than reusing the old one.
+        let backup_source = super::backup_source::observe(self, kf.machine.as_ref());
         {
             let new_set: std::collections::BTreeSet<[u8; 16]> =
                 new_piece_ids.iter().copied().collect();
@@ -2278,6 +2505,16 @@ impl EngramState {
                 )
             })?;
         }
+        if let Some(source) = backup_source.as_ref() {
+            super::backup_source::stage(
+                &staging_dir,
+                &write_bmk,
+                &manifest_ctx,
+                &commit,
+                &device_key,
+                source,
+            )?;
+        }
         // The manifest is part of the generation's staged wire inventory;
         // including it keeps the numerator and denominator on the same wire
         // byte basis when the publication is fully novel. An incomplete
@@ -2295,23 +2532,29 @@ impl EngramState {
         }
         journal.complete = true;
         // Durable local commit order (completing the staged-object barrier):
-        // 1. every locally staged chunk, every new piece and the manifest are
-        //    synced as one batch; reused pieces are not copied at capture time;
+        // 1. every locally staged chunk, every new piece, the manifest and any
+        //    sealed backup source are synced as one batch;
         // 2. the final journal bytes and id are written and synced;
         // 3. the staging directory is synced so every new name is durable;
         // 4. only then may the SQLite row make this generation selectable.
-        // Future staged artifacts must join the additional-object list below,
-        // before the shared barrier, rather than adding another fsync sequence.
         let mut barrier_ids: Vec<[u8; 16]> = Vec::with_capacity(new_piece_ids.len() + 1);
         barrier_ids.extend(new_piece_ids.iter().copied());
         barrier_ids.push(manifest_object_id);
+        let sources = restored
+            .as_ref()
+            .map(|base| {
+                let own = store.newest_publication_head().map_err(store_error)?;
+                base.publication_sources(ks.device_pseudonym, own.as_ref())
+            })
+            .transpose()?;
         let (seq, journal_bytes) = commit_generation_after_staging_barrier(
             &staging,
             &journal,
             &mut mint,
             &barrier_ids,
+            backup_source.is_some(),
             || {
-                store.record_generation_with_trigger(
+                store.record_generation_with_sources(
                     reservation,
                     pub_id,
                     commit_hash,
@@ -2328,6 +2571,7 @@ impl EngramState {
                         CaptureCaller::Unknown => None,
                     },
                     scope,
+                    sources.as_deref(),
                 )
             },
         )?;
@@ -2439,7 +2683,11 @@ impl EngramState {
         note_capture_phase(store, "publishing");
         let mut credit_pause = None;
         let mut stepped_aside = None;
-        let cloud_result = match self.publish_generation(params, &generation) {
+        let cloud_result = match self.publish_generation_observed(
+            params,
+            &generation,
+            &mut run.observation,
+        ) {
             Ok(result) => result,
             Err((code, sentence)) if code == crate::backup_app::credit::PAUSED => {
                 credit_pause = Some(sentence);

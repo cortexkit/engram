@@ -283,6 +283,7 @@ fn windows_flush_sites_require_writable_handles() {
     for (name, source) in [
         ("restore", include_str!("restore.rs")),
         ("staging", include_str!("staging.rs")),
+        ("staging_barrier", include_str!("staging_barrier.rs")),
         ("capture_db", include_str!("capture_db.rs")),
     ] {
         assert!(
@@ -294,13 +295,9 @@ fn windows_flush_sites_require_writable_handles() {
             "{name} bypasses the writable-handle helper"
         );
     }
-    let staging = include_str!("staging.rs");
-    let opener = staging
-        .split("fn open_staged_object_for_sync")
+    let opener = include_str!("staging_barrier.rs")
+        .split("fn open_staged_file_for_sync")
         .nth(1)
-        .unwrap()
-        .split("fn fresh_nonce")
-        .next()
         .unwrap();
     assert!(opener.contains(".write(true).open(path)"));
     let helper = include_str!("durability.rs");

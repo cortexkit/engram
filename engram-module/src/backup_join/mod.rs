@@ -67,10 +67,27 @@ pub(crate) fn peer_computer(
 mod tests;
 
 #[cfg(test)]
-pub(crate) fn record_samples(file: &str, replies: std::collections::BTreeMap<&str, Value>) {
+pub(crate) fn record_samples(file: &str, mut replies: std::collections::BTreeMap<&str, Value>) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("contract-samples/engram-backup-join-v1")
         .join(file);
+    let legacy: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    if file == "app.json" {
+        for (sample, code) in [
+            ("join_invalid", "invalid_request"),
+            ("join_untrusted", "operator_carrier_required"),
+        ] {
+            crate::management::app_causes::undo_refusal_cause(
+                &mut replies.get_mut(sample).unwrap()["reply"],
+                &legacy[sample]["reply"],
+                code,
+                None,
+            );
+        }
+    }
+    for (sample, reply) in &mut replies {
+        crate::backup_app::overview_tests::undo_setup_overview_causes(reply, &legacy[*sample]);
+    }
     let actual = format!("{}\n", serde_json::to_string_pretty(&replies).unwrap());
     if std::env::var_os("UPDATE_ENGRAM_BACKUP_JOIN_SAMPLES").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

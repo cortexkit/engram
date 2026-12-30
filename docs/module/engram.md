@@ -88,7 +88,7 @@ Sign in to CortexKit on the computer you want to back up. Open its Backup and Re
 
 If the page asks for a recovery key, create one in the Credential Vault first. That key protects the recovery copy; Backup and Restore does not issue separate recovery words. Keep your recovery words somewhere safe: you will need them if you lose every enrolled computer.
 
-The storage limit is a ceiling, not a bill. The page shows the current storage price when available; requests cost extra and depend on use. If backup is already on for your account, add the new computer by approval. If you no longer have the first computer, see [Recover after losing every computer](#recover-after-losing-every-computer).
+The storage limit is a ceiling, not a bill. You can raise it to 100 GB per account unless CortexKit has set a different maximum for your account. The page shows the current storage price when available; requests cost extra and depend on use. If backup is already on for your account, add the new computer by approval. If you no longer have the first computer, see [Recover after losing every computer](#recover-after-losing-every-computer).
 
 ### Add a second computer
 
@@ -245,6 +245,8 @@ Backup and Restore keeps its data in one folder by default:
 
 The folder holds the local database (`store.db`), the setup file (`keystore.json`), a note about the newest uploaded backup (`newest-backup.json`), the `archives` folder for Fonso archive files and the `logs` folder. The setup file must stay readable only by you. If it isn't, Backup and Restore refuses to load it.
 
+If Backup and Restore cannot open its damaged database, it stays running and reports the damage. It leaves the refused database in place and releases it so `ck doctor` can check it. SQLite still replays a pending `-journal` or `-wal` as usual after an interruption; replay can change the files before SQLite reports any remaining damage. Restart Backup and Restore after replacing the database with a sound copy. If the database is busy, Backup and Restore retries quickly at first and then every 30 seconds. Other temporary problems, such as a full disk or missing permission, are retried every 30 seconds.
+
 ### The log
 
 Backup and Restore writes down what it does and what goes wrong: when it starts, each backup and its result, uploads, restores, moves, deletions and changed settings. There is one file for each day, in the `logs` folder inside the data folder:
@@ -278,7 +280,9 @@ A backup that a restore is using can't be deleted until the restore is done. The
 - If backups can't upload, at most three wait on this computer. After that, new backups pause until those upload.
 - After three failed backups in a row, Backup and Restore tries once a day at the usual time. It tries again at once when something changes, such as an update, a setting or a module's data.
 - A full backup is only started when the disk has room for it and at least 1 GB more. Until then, Backup and Restore looks again every five minutes.
-- One backup holds at most 65,536 pieces of data. When project files push it over, the largest project entries are left out first, and the health summary names them. Module data is never left out. If module data alone is over the limit, the backup fails.
+- One backup can hold up to 131,072 pieces of data. Raising your storage limit doesn't change this. If everything doesn't fit, the backup leaves out the largest project folders and files. The backup page and health summary name what was left out. If module data alone doesn't fit, the backup fails.
+  - **Earlier backups keep the folder.** The cloud keeps the newest backup that has it, also when other backups of that age are deleted, until you release that copy yourself. You can restore the folder from there, as it was then. Newer changes in it are only on this computer.
+  - **To make room, back up less of a project.** Each line in its [`.engram` file](#project-folders-you-opt-in) names a folder or file to back up. Remove the lines you can do without. To leave out only a part of a folder, replace its line with lines for the subfolders and files you want to keep. For example, replace `docs/` with `docs/plans/` and `docs/notes.md`. In a plain folder, a new `.engram` file has the same effect.
 - Archive files are not part of the cloud backup.
 
 ## Settings
@@ -370,7 +374,8 @@ The health summary is one line. It may show these sentences:
 - **"This computer's disk has no room for a folder in …"** Nothing new of a folder that you or your Fonsos fill was backed up. The rest of the sentence says whether its last copy is kept. Free some disk space.
 - **"The backup has no room for a folder in …"** Not even the small files of a folder that you or your Fonsos fill fit into the backup, so nothing new of it is backed up. The rest of the sentence says whether its last copy is kept. Remove files from that folder.
 - **"Table exclusions were refused."** A module asked to leave some tables out, and they couldn't be left out safely. That module's earlier copy is kept, so its newer data is not backed up.
-- **"The project … wasn't backed up: …"** The reason follows the colon. For a project that would put the backup over its limit, narrow its `.engram` file. If `.engram` isn't added to Git, add it, or delete it to stop backing up the project. If Git isn't installed, install it; on a Mac, run `xcode-select --install`. With more than two projects, health shows how many there are and the first one.
+- **"The folder … in … wasn't in the last backup, because there is more data here than one backup can hold."** The same sentence can name a single file or a whole project. Your storage limit is not the reason. Earlier backups still have the folder if it ever fitted, and the backup page says when it was last saved. Leave something out of the project's `.engram` file to make room; [Known limits](#known-limits) says how. If the sentence goes on with "Everything else was saved", nothing else is missing.
+- **"The project … wasn't backed up: …"** The reason follows the colon. If `.engram` isn't added to Git, add it, or delete it to stop backing up the project. If Git isn't installed, install it; on a Mac, run `xcode-select --install`. With more than two projects, health shows how many there are and the first one.
 - **"Projects weren't backed up: Fonsos and Projects didn't answer, and their last copies are kept."** Without that module's list, Backup and Restore doesn't know which projects to back up. The new backup keeps the projects as they were in the last one. Turn on or restart Fonsos and Projects.
 - **"1 file over 2 GB was not backed up: …"** Files larger than 2 GiB are left out; the rest of the folder or project is backed up as usual.
 - **"The backup catalog could not be written."** Backup and Restore couldn't write its own backup list in the data folder.

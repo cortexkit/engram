@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::{self, Instant};
 use zeroize::Zeroizing;
 
-use crate::EngramState;
+use crate::{management::started::OperationRefusal, EngramState};
 
 pub(crate) const TICKET_OP: &str = "archive.ticket";
 const UNUSED_LIFETIME: Duration = Duration::from_secs(15 * 60);
@@ -284,42 +284,50 @@ pub(crate) async fn handle(
     state: Arc<EngramState>,
     params: Value,
     password: Option<Zeroizing<String>>,
-) -> std::result::Result<Value, (String, String)> {
-    super::require_cleanup(&state, TICKET_OP)?;
-    let result = match Request::parse(params, password) {
-        Err(refusal) => Err(refusal),
-        Ok(request) => tokio::task::spawn_blocking(move || {
-            let purpose = request.purpose;
-            let (key, label) = prepare(
-                request,
-                || super::new_archives_use_account_keys(&state).map_err(|_| Refusal::Unavailable),
-                || {
-                    super::cloud_backup_account(&state)
-                        .map(|account| account.is_some())
-                        .map_err(|_| Refusal::Unavailable)
-                },
-                |id| open_restore_file(&state, id),
-            )?;
-            let mut reply = state.archive_tickets.issue(purpose, key)?;
-            if let Some(label) = label {
-                reply["label"] = json!(label);
-            }
-            Ok(reply)
-        })
-        .await
-        .unwrap_or(Err(Refusal::Unavailable)),
-    };
-    result.map_err(|refusal| {
-        let message = match refusal {
-            Refusal::Invalid(field) => format!("invalid archive ticket field: {field}"),
-            Refusal::NotFound => "archive not found".into(),
-            Refusal::Unreadable(reason) => reason.into(),
-            Refusal::ProtectionUnavailable => "archive protection unavailable".into(),
-            Refusal::Unavailable => "could not issue archive ticket".into(),
-            _ => refusal.code().into(),
-        };
-        (refusal.code().into(), message)
+) -> std::result::Result<Value, OperationRefusal> {
+    super::require_cleanup(&state, TICKET_OP).map_err(OperationRefusal::before)?;
+    let request = Request::parse(params, password)
+        .map_err(|refusal| OperationRefusal::before(route_refusal(refusal)))?;
+    tokio::task::spawn_blocking(move || {
+        let purpose = request.purpose;
+        let (key, label) = prepare(
+            request,
+            || super::new_archives_use_account_keys(&state).map_err(|_| Refusal::Unavailable),
+            || {
+                super::cloud_backup_account(&state)
+                    .map(|account| account.is_some())
+                    .map_err(|_| Refusal::Unavailable)
+            },
+            |id| open_restore_file(&state, id),
+        )
+        .map_err(|refusal| OperationRefusal::before(route_refusal(refusal)))?;
+        let mut reply = state
+            .archive_tickets
+            .issue(purpose, key)
+            .map_err(|refusal| OperationRefusal::before(route_refusal(refusal)))?;
+        if let Some(label) = label {
+            reply["label"] = json!(label);
+        }
+        Ok(reply)
     })
+    .await
+    .unwrap_or_else(|_| {
+        Err(OperationRefusal::uncertain(route_refusal(
+            Refusal::Unavailable,
+        )))
+    })
+}
+
+fn route_refusal(refusal: Refusal) -> (String, String) {
+    let message = match refusal {
+        Refusal::Invalid(field) => format!("invalid archive ticket field: {field}"),
+        Refusal::NotFound => "archive not found".into(),
+        Refusal::Unreadable(reason) => reason.into(),
+        Refusal::ProtectionUnavailable => "archive protection unavailable".into(),
+        Refusal::Unavailable => "could not issue archive ticket".into(),
+        _ => refusal.code().into(),
+    };
+    (refusal.code().into(), message)
 }
 
 #[cfg(test)]

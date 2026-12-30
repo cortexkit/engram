@@ -16,6 +16,9 @@ use engram_worker_harness::{
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use subc_protocol::FrameType;
+#[path = "backup_mechanism_switch.rs"]
+mod backup_mechanism_switch;
+use backup_mechanism_switch::entry_objects;
 #[path = "cloud_restore.rs"]
 mod cloud_restore;
 #[path = "computer_names.rs"]
@@ -171,7 +174,7 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
         "engram.enroll",
         serde_json::json!({
             "accountJwt": account_jwt,
-            "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+            "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
         }),
     )
     .await;
@@ -588,7 +591,7 @@ fn pagedb_second_capture_patches_the_published_head(trial: HeadMapTrial) {
             "engram.enroll",
             json!({
                 "accountJwt": worker_client.account_jwt(),
-                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
             }),
         )
         .await;
@@ -801,7 +804,7 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
             "engram.enroll",
             json!({
                 "accountJwt": worker_client.account_jwt(),
-                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
             }),
         )
         .await;
@@ -1039,16 +1042,6 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
     });
 }
 
-/// Every object id an entry's staged items name, by object type, as hex.
-fn entry_objects(
-    journal: &engram_core::staging::Journal,
-    entry_id: &str,
-) -> std::collections::BTreeMap<String, engram_core::envelope::ObjectType> {
-    engram_core::staging::entry_closure(&journal.entries[entry_id])
-        .map(|reference| (hex(&reference.object_id), reference.object_type))
-        .collect()
-}
-
 /// The staged journal of the only staging directory under `staging_root`.
 /// After a cloud publish, the post-publish sweep keeps exactly the newest
 /// published generation's directory.
@@ -1199,7 +1192,7 @@ fn carried_entries_of_a_rejected_module_survive_a_real_reclamation_pass() {
             route,
             10,
             "engram.enroll",
-            json!({"accountJwt": jwt, "quotaBytes": 96_u64 * 1024 * 1024 * 1024}),
+            json!({"accountJwt": jwt, "quotaBytes": 64_u64 * 1024 * 1024 * 1024}),
         )
         .await;
         crate::support::assert_vault_enrolled(&enrolled);
@@ -1526,7 +1519,7 @@ async fn enroll_with_many_object_fixture(
         "engram.enroll",
         serde_json::json!({
             "accountJwt": account_jwt,
-            "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+            "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
         }),
     )
     .await;
@@ -2393,7 +2386,7 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
         "engram.enroll",
         serde_json::json!({
             "accountJwt": worker_client.account_jwt(),
-            "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+            "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
         }),
     )
     .await;
@@ -2586,7 +2579,7 @@ fn a_declaration_larger_than_one_request_publishes_and_restores() {
             "engram.enroll",
             serde_json::json!({
                 "accountJwt": account_jwt,
-                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
             }),
         )
         .await;
@@ -2831,7 +2824,7 @@ fn a_packed_filetree_publishes_pins_its_packs_and_restores_from_the_cloud() {
             "engram.enroll",
             serde_json::json!({
                 "accountJwt": account_jwt,
-                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
             }),
         )
         .await;
@@ -3024,7 +3017,7 @@ fn second_device_enrollment(complete: bool) {
             "engram.enroll",
             serde_json::json!({
                 "accountJwt": worker_client.account_jwt(),
-                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
             }),
         )
         .await;
@@ -3232,7 +3225,7 @@ async fn enroll_and_publish_for_recovery(
     account_jwt: &str,
 ) -> (String, Value) {
     let recovery_code =
-        support::stage_legacy_cloud_enrollment(temp_dir, account_jwt, 96_u64 * 1024 * 1024 * 1024);
+        support::stage_legacy_cloud_enrollment(temp_dir, account_jwt, 64_u64 * 1024 * 1024 * 1024);
     let source = temp_dir.join("recovery-src");
     std::fs::create_dir_all(source.join("tree")).unwrap();
     std::fs::write(source.join("tree/notes.txt"), RECOVERY_NOTES).unwrap();
@@ -3447,37 +3440,33 @@ fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
         )
         .await;
         let a_pseudonym = bytes::<16>(&device_a, "device_pseudonym");
-        let bootstrap = tokio::task::block_in_place(|| {
-            let reader = worker.client_for_account(account_id).unwrap();
-            let (_, chain) = worker_chain(&reader, account_id);
-            let roster = engram_core::control::verify_chain(&chain).unwrap();
-            let copy = reader.get_wrapper(&roster.wrapper_locator, V2Credential::AccountJwt).unwrap();
-            assert_eq!(copy.status, 200, "{}", copy.text());
-            engram_core::account::recover_account(&chain, &copy.body, recovery_code.as_str(), account_id, None, 1).unwrap()
-        });
-        let bootstrap_key = bootstrap.device_key;
-        let recovered_pseudonym = bootstrap.device_pseudonym;
-        assert_ne!(recovered_pseudonym, engram_core::cloud::sync::device_pseudonym(&bootstrap_key.verifying_key().to_bytes()));
+        // The fresh machine starts empty; its nonce prevents another computer
+        // at the same head from independently deriving the bootstrap key.
+        let (fresh, _fresh_module, mut fresh_consumer, fresh_route) =
+            open_engram_route_with_storage().await;
+        let keystore_path = fresh.temp_dir.join("data/cortexkit/engram/keystore.json");
+        assert!(!keystore_path.exists(), "the fresh machine starts empty");
+        let bootstrap = std::sync::Arc::new(std::sync::Mutex::new(None));
         let mut reader = worker_client;
-        let transient_key = bootstrap_key.clone();
+        let observed = bootstrap.clone();
+        let local = keystore_path.clone();
         proxy.set_refusal(Some(Box::new(move |request| {
             if request.method == "POST" && request.path.ends_with("/roster") {
                 // Assert the reset key's chain binding before the one-call
                 // recovery retires that key, not after the RPC has returned.
+                let keys: Value = serde_json::from_slice(&crate::support::keystore_bytes(&local)).unwrap();
+                let transient_key = SigningKey::from_bytes(&bytes::<32>(&keys, "device_seed"));
+                let pseudonym = bytes::<16>(&keys, "device_pseudonym");
                 let (_, chain) = worker_chain(&reader, account_id);
                 let head = engram_core::control::record_hash(chain.last().unwrap());
                 let minted = device_auth(&mut reader, account_id, &transient_key, head, 0x31);
                 assert_eq!(minted.status, 200, "bootstrap key mints: {}", minted.text());
                 assert_eq!(sync_status(&reader, account_id, &transient_key), 200, "bootstrap key syncs");
+                *observed.lock().unwrap() = Some((transient_key, pseudonym));
             }
             false
         })));
 
-        // The fresh machine: its own module and storage, no keystore.
-        let (fresh, _fresh_module, mut fresh_consumer, fresh_route) =
-            open_engram_route_with_storage().await;
-        let keystore_path = fresh.temp_dir.join("data/cortexkit/engram/keystore.json");
-        assert!(!keystore_path.exists(), "the fresh machine starts empty");
         let recovered = rpc(
             &mut fresh_consumer,
             fresh_route,
@@ -3494,6 +3483,9 @@ fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
         assert_eq!(recovered["result"]["complete"], true, "{recovered}");
         assert!(recovered["result"].get("recoveryConfirmationRequired").is_none());
         assert!(proxy.take_requests().iter().any(|request| request.method == "POST" && request.path.ends_with("/roster")));
+        proxy.set_refusal(None);
+        let (bootstrap_key, recovered_pseudonym) = bootstrap.lock().unwrap().take().expect("observed the bootstrap before its rekey");
+        assert_ne!(recovered_pseudonym, engram_core::cloud::sync::device_pseudonym(&bootstrap_key.verifying_key().to_bytes()));
         let operational: Value =
             serde_json::from_slice(&crate::support::keystore_bytes(&keystore_path)).unwrap();
         let operational_key = SigningKey::from_bytes(&bytes::<32>(&operational, "device_seed"));
@@ -3802,6 +3794,7 @@ fn restore_run_resolves_the_generation_number_against_the_named_device() {
                         json!({
                             "code": "restore_from_another_machine",
                             "author": hex(&a_pseudonym),
+                            "causes": [{"code":"restore_from_another_machine","group":"other"}],
                         }),
                         "{planned}"
                     );
@@ -4981,7 +4974,7 @@ fn a_mostly_reused_generation_publishes_under_a_quota_its_whole_closure_exceeds(
             route,
             10,
             "engram.enroll",
-            json!({ "accountJwt": account_jwt, "quotaBytes": 96_u64 * 1024 * 1024 * 1024 }),
+            json!({ "accountJwt": account_jwt, "quotaBytes": 64_u64 * 1024 * 1024 * 1024 }),
         )
         .await;
         crate::support::assert_vault_enrolled(&enrolled);
@@ -6081,7 +6074,7 @@ fn obsolete_staged_base_recaptures_once_after_real_reclamation() {
         .unwrap();
     runtime.block_on(async {
         let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
-        let enrolled = rpc(&mut consumer, route, 10, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":96_u64*1024*1024*1024})).await;
+        let enrolled = rpc(&mut consumer, route, 10, "engram.enroll", json!({"accountJwt":jwt,"quotaBytes":64_u64*1024*1024*1024})).await;
         crate::support::assert_vault_enrolled(&enrolled);
         let source = daemon.temp_dir.join("data/cortexkit/reuseproof");
         std::fs::create_dir_all(source.join("files")).unwrap();
@@ -6529,7 +6522,7 @@ fn pagedb_excluded_tables_upload_only_kept_churn_and_restore_empty_from_the_clou
             "engram.enroll",
             json!({
                 "accountJwt": worker_client.account_jwt(),
-                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
             }),
         )
         .await;

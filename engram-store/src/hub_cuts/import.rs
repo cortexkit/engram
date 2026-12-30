@@ -732,10 +732,10 @@ impl EngramStore {
         f: impl FnOnce(&rusqlite::Connection, &ResolvedHistory<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, EngramStoreError> {
         // Keep the typed refusal across the store's backend-error conversion.
-        Ok(self.inner.with_read_snapshot(|conn| {
-            Ok(resolve_history(conn, HistoryScope::Cut(session, id))
-                .and_then(|history| f(conn, &history)))
-        })??)
+        self.inner.with_read_snapshot_typed(|conn| {
+            let history = resolve_history(conn, HistoryScope::Cut(session, id))?;
+            f(conn, &history)
+        })
     }
 
     fn authenticate_and_check_overlap(

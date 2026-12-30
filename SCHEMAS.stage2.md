@@ -864,6 +864,99 @@ reported as damage: `object_corrupt` for index pieces and `restore_failed`
 from `restore.run` for data objects. `restore_failed` mentions the target parent only when writing the
 scratch tree beside the target failed.
 
+### Restore preview (not enabled)
+
+`engram.restore_sources` lists computers or, with a `device` selector, that
+device's backup history. It does not choose a backup. `engram.restore_inventory`
+reads the exact `device`, `manifest_id` and `commit_hash`, and takes an optional
+`cursor` from the last page for that selection.
+
+Before answering each dated inventory page, Backup and Restore verifies the
+signed root and its index pieces, then tells CortexKit `restore.backup_seen`
+over its registered connection. The report carries the same account, device,
+manifest, commit hash and date as the page. It includes `machine_id` and
+`fingerprint` only when the authenticated backup's source record supplies
+them. Both are 32 lowercase hexadecimal characters. Lists, undated inventories
+and `engram.restore_ready` do not send this report.
+
+An older CortexKit that doesn't know the report still gets an inventory. If
+CortexKit is unavailable or answers unexpectedly, inventory refuses with
+`restore_service_unavailable`. If CortexKit answers `restore_unavailable`,
+inventory refuses with that code. Neither refusal returns contents or clears
+the preview session. See the [recorded preview calls](engram-module/tests/vectors/engram-restore-preview-calls-v1/README.md).
+
+### Confirmed restore run (not enabled)
+
+These calls are not advertised. Only a direct local program of the account or
+the trusted local desktop app can use them when enabled. The service owns the
+person's confirmation; Backup and Restore never asks again. Requests cannot
+supply an account, a backup selection, a path, a digest, or key material.
+
+The [recorded restore run answers](engram-module/tests/vectors/engram-restore-run-v1/README.md)
+include management replies and the service exchanges from the local Worker
+test. The fixture IDs, paths and sizes are not inputs for a real restore.
+
+- `engram.restore_ready {restore_run}` returns `{"ready":true}` after the
+  service verifies the running plan and acknowledges `restore.backup_ready`.
+  Readiness proves the exact backup's structure (its signed root, index pieces
+  and page maps for the plan), that removal is blocked for all data the plan
+  needs, and that the required local keys are available. It does not prove
+  that every stored payload byte is readable.
+  An enrolled computer uses its own keys and token. If this computer must
+  join the backup or recover changed keys, the Vault supplies a restore token
+  and a key bound to this run and its exact backup. Before enrollment, Engram
+  opens the selected root and index pieces and checks room for the reset and
+  rekey. Only then does it join and acquire the hold with its new device key.
+  A caller that stops waiting does not cancel the operation. If the run ends
+  after enrollment but before pinning, the computer stays enrolled and the
+  call refuses with `run_unknown`.
+- `engram.restore_prepare {restore_run,module,check_only?}` starts or returns
+  the job for the service's current prepare step. It verifies payloads and
+  publishes to the service's path without replacing an existing folder.
+  For a file destination, it puts one verified file directly in the handoff
+  entry directory under the destination's basename. Folder destinations keep
+  their nested paths. It replies with `phase`, `bytes_done` and `bytes_total`
+  and adds `document_sha256` when prepared. A preparing reply can include SQLite
+  `progress` once SQLite has reported a check callback; this count is not a
+  completion fraction. A read or
+  integrity failure is a refusal for that module, not a lost run pin.
+  `check_only:true` starts no job and returns `prepared_bytes` for this
+  module's complete, verified folder, including after a restart. It counts
+  zero when there is no verified folder, including an incomplete folder, and
+  does not change it. It reports `phase:"prepared"` and `document_sha256`
+  for a reusable folder or `phase:"preparing"` otherwise. With a saved
+  receipt, checking space or polling a completed job rechecks the document,
+  names, types and sizes without rereading payload bytes. A new preparation
+  job after a restart still verifies the payload before reusing a folder.
+- `engram.restore_finish {restore_run}` returns `{"released":true}` on a
+  service-confirmed terminal run. It releases the run pin and forgets the
+  local record, but removes no prepared, installed, or undo folders. A
+  stopped run retains its pin. A lost pin stops preparation with
+  `restore_pin_lost`; only an explicit ready retry can reverify and hold the
+  exact same backup again.
+  Background cleanup also releases a forgotten run's pin if the service
+  explicitly answers `run_unknown` more than eight days after it last knew
+  the run. An unanswered request does not count.
+
+`run_unknown` may carry `detail: {reason:"no_such_run"}` or
+`detail: {reason:"not_running", state}` with the service's state word.
+Missing detail means the reason is not known, not that the run does not exist.
+`restore_ready` can also refuse `needs_recovery_key` when the recovery key
+must be re-entered, `restore_other_backup` for an enrollment in another
+account (also refused by `restore_sources`), `restore_account_full` when the
+history cannot hold another device, or `restore_account_busy` after repeated
+concurrent history changes. A different run or backup in the Vault answer
+is `plan_changed`. Recovery-copy and availability refusals keep the preview's
+`recovery_uses_old_code`, `recovery_other_key` (with the required public key ID
+in `detail.needs_key_id`) and `recovery_incomplete`, or
+return `restore_cloud_unavailable` or `restore_vault_unavailable`.
+`folder_unreadable` carries `detail.reason`: `not_ours` if Engram cannot
+establish that this run published the folder, `changed` if the published
+contents no longer verify, or `io` if the folder cannot be read.
+
+Neither the schedule nor `backup.run` starts a capture during an active run.
+An older service without the restore activity query behaves as before.
+
 ## What capture does not record
 
 Capture does not record every kind of file metadata on any OS:
@@ -1196,6 +1289,13 @@ action result.
   and the same sentence. While a backup wipe is finishing, the account has no
   backup: the state is `behind` with `code: "publish_backup_wipe_draining"` and
   a sentence that says when backups resume, without `lastBackupAt`.
+  `lastSavedAt` accompanies a `sentence` that names exactly one project folder,
+  file or project and says that it didn't fit into the last backup: the time at
+  which it was last read for a published backup that can still be restored. A
+  backup that took it over from an earlier one doesn't move the time. The member
+  is missing when no such backup is known, when somebody
+  [gave up the last copy](#retired-entry-floors), so that the cloud may delete it
+  at any time, or when this computer can't tell the time.
   `paused: {until?}`
   can also accompany other states. `lastBackupAt` is this computer's latest
   published full backup, if any. A full backup covers every module and every
@@ -1242,7 +1342,9 @@ action result.
   read per event. Send `Cancel` on the subscription correlation to end it
   with `StreamEnd {}`. The watch does not keep sending an old account's data
   when enrollment changes.
-- **`backup.usage {}`** returns `usedBytes`, `limitBytes`, plus the available
+- **`backup.usage {}`** returns `usedBytes`, `limitBytes`, `maxQuotaBytes`
+  (the account's maximum for new quotas, omitted when the cloud doesn't
+  report it), plus the available
   top-level registers `liveBytes`, `deletingBytes`, `claimedBytes` (pending
   claim bytes), `abandonedKeptBytes`, and `recoveryCopyBytes` (wrapper bytes).
   The registers need not sum to `usedBytes`. `forecast` has signed
@@ -1283,8 +1385,11 @@ action result.
   counts as a full backup. `unreadablePortableSources` lists these entries as
   `{entryId, reason, everCaptured}`; `everCaptured:false` means there is no copy
   yet. Health is degraded and names the module, and the overview is `failing`
-  with the same sentence. `file_unreadable`: single files in a project folder or
-  in the CortexKit settings folder, or in a folder that its module declares as
+  with the same sentence. `restore_unfinished`: `entry` names a module whose data
+  and settings weren't read because its restore or undo did not finish. The full
+  backup keeps that module's earlier entries when available; the skip degrades
+  health but is not a capture failure. `file_unreadable`: single files in a project
+  folder or in the CortexKit settings folder, or in a folder that its module declares as
   filled by people, could not be read; the rest of the folder was
   backed up, together with the earlier copies of these files. Health names the
   first ones without being degraded. These causes only occur for a folder that
@@ -1352,6 +1457,10 @@ without being degraded for it. `git_unavailable` and `repo_git_refused`: a
   for files. `modifiedAt` is omitted because the signed index does not carry
   modification times.
   Browsing uses the published index, not staging or file content.
+  To group rows by module, use `entry`, not `kind`: `repo/…` is part of a
+  project, `engram/settings` is the CortexKit settings, and every other entry
+  belongs to the module named before its first slash. A database that is copied
+  whole has `kind: folder`.
 - **`restoreOptions`** refer to the entry or child in the row.
   Each is `{kind, title, overwrites, operation, params}`. The `to_folder`
   recipe calls `restore.start` with `{device: computer, generation, manifestId,
@@ -1398,7 +1507,12 @@ without being degraded for it. `git_unavailable` and `repo_git_refused`: a
   machine ID or `null` when unknown. Each enrolled computer seals its own OS name and machine ID with a key
   derived from the account backup key. Other computers open it locally when
   they hold that key epoch. When no name is available, `name` is omitted and
-  the app can fall back to `addedAt`. `lastBackupAt`, `lastGeneration`, and
+  the app can fall back to `addedAt`. Each other computer still in the backup
+  has `leavesWithAccount`. It is `true` when this computer knows the other's
+  account registration and its pairing, so an account removal also takes it
+  out of the backup automatically. `false` means it may have to be removed
+  from the backup separately. The registration is never returned.
+  `lastBackupAt`, `lastGeneration`, and
   `state` come from local data for this computer and from a bounded cloud read
   for the others. `restorePoints` counts the restore points the cloud keeps,
   without those being deleted or about to expire. It always comes from the
@@ -1410,7 +1524,10 @@ without being degraded for it. `git_unavailable` and `repo_git_refused`: a
   summary members except `state`. Its restore points are in `backup.list`, whose
   rows carry the same `computer`. The row goes with its last backup. The cloud
   deleted the names of computers that were removed before it could keep them, so
-  such a computer has no row. An older Worker keeps no name either. `replacedBy`,
+  such a computer ordinarily has no row. The computer that took it out of the
+  backup because of an account removal keeps a row and marks it
+  `removedBecause:"account"`; a missing mark means the reason is not known
+  here. An older Worker keeps no name either. `replacedBy`,
   with the ID of this computer's own row, marks the earlier entry of this computer,
   which lost its keys and got a new entry. A page can say: "Old entry of this
   computer, goes away by itself". Only that computer knows it, so no other one has
@@ -1562,6 +1679,11 @@ an allowed lower returns `{ok:true, quotaBytes, detail}`. A lower that would
 leave the account over quota refuses `quota_below_used`, with
 `detail: {usedBytes, quotaBytes}`. `quotaBytes` is the proposed limit, not the
 unchanged current limit. Older Workers may omit either detail member.
+A raise above the account's maximum refuses `quota_above_account_limit`,
+with `detail: {maxQuotaBytes, quotaBytes}`.
+If the maximum and current quota are known before confirmation, the daemon
+refuses without asking. An existing quota above the maximum can still be
+kept or lowered.
 
 ### Deleting restore points
 

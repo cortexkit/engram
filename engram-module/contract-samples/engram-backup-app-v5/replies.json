@@ -166,6 +166,7 @@
             {
               "addedAt": 1799999940000,
               "computer": "22222222222222222222222222222222",
+              "leavesWithAccount": false,
               "machine": "0123456789abcdef0123456789abcdef",
               "name": "Example peer",
               "restorePoints": 0,
@@ -203,11 +204,41 @@
             {
               "addedAt": 1799999940000,
               "computer": "22222222222222222222222222222222",
+              "leavesWithAccount": false,
               "machine": "0123456789abcdef0123456789abcdef",
               "name": "Example peer",
               "replacedBy": "00000000000000000000000000000001",
               "restorePoints": 0,
               "state": "behind",
+              "thisComputer": false
+            }
+          ]
+        }
+      }
+    },
+    "computers-paired-with-account": {
+      "frame": "response",
+      "method": "backup.computers",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "addedAt": 1799999940000,
+              "computer": "00000000000000000000000000000001",
+              "machine": null,
+              "restorePoints": 0,
+              "state": "behind",
+              "thisComputer": true
+            },
+            {
+              "computer": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "lastBackupAt": 1800000000000,
+              "lastGeneration": 1,
+              "leavesWithAccount": true,
+              "machine": null,
+              "name": "Example peer",
+              "restorePoints": 1,
+              "state": "up_to_date",
               "thisComputer": false
             }
           ]
@@ -248,6 +279,36 @@
         "includeRemoved": true
       }
     },
+    "computers-removed-from-account": {
+      "frame": "response",
+      "method": "backup.computers",
+      "reply": {
+        "result": {
+          "items": [
+            {
+              "addedAt": 1799999940000,
+              "computer": "00000000000000000000000000000001",
+              "machine": null,
+              "name": "Example computer",
+              "restorePoints": 0,
+              "state": "behind",
+              "thisComputer": true
+            },
+            {
+              "computer": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "lastBackupAt": 1800000000000,
+              "lastGeneration": 1,
+              "machine": null,
+              "name": "Example peer",
+              "removed": true,
+              "removedBecause": "account",
+              "restorePoints": 1,
+              "thisComputer": false
+            }
+          ]
+        }
+      }
+    },
     "computers-with-names": {
       "frame": "response",
       "method": "backup.computers",
@@ -268,6 +329,7 @@
             {
               "addedAt": 1799999940000,
               "computer": "22222222222222222222222222222222",
+              "leavesWithAccount": false,
               "machine": "0123456789abcdef0123456789abcdef",
               "name": "Example peer",
               "restorePoints": 0,
@@ -1030,6 +1092,43 @@
         }
       }
     },
+    "overview-project-folder-did-not-fit": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "backup_health_degraded",
+          "lastBackupAt": 1800000000000,
+          "lastSavedAt": 1799913600000,
+          "limitBytes": 1000000000,
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "The folder docs in shop wasn't in the last backup, because there is more data here than one backup can hold. Everything else was saved.",
+          "state": "failing",
+          "usedBytes": 25019
+        }
+      }
+    },
+    "overview-project-folder-never-saved": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "code": "backup_health_degraded",
+          "lastBackupAt": 1800000000000,
+          "limitBytes": 1000000000,
+          "recoveryKey": {
+            "id": "98eb754175c8f03265af4994858466a0",
+            "set": true
+          },
+          "sentence": "The folder docs in shop wasn't in the last backup, because there is more data here than one backup can hold. Everything else was saved.",
+          "state": "failing",
+          "usedBytes": 25019
+        }
+      }
+    },
     "overview-project-git-refused": {
       "frame": "response",
       "method": "backup.overview",
@@ -1158,6 +1257,21 @@
           "message": "requestKey was already used with different parameters"
         },
         "message": "requestKey was already used with different parameters"
+      }
+    },
+    "quota-above-account-limit": {
+      "frame": "error",
+      "method": "engram.quota_set",
+      "reply": {
+        "code": "quota_above_account_limit",
+        "detail": {
+          "maxQuotaBytes": 100000000000,
+          "quotaBytes": 100000000001
+        },
+        "message": "One account can store at most 100 GB for now. Write to help@cortexkit.io if you need more."
+      },
+      "request": {
+        "quotaBytes": 100000000001
       }
     },
     "quota-below-used": {
@@ -1777,6 +1891,7 @@
           "forecastUnavailable": "too_few_samples",
           "limitBytes": 1000000000,
           "liveBytes": 12417,
+          "maxQuotaBytes": 100000000000,
           "recoveryCopyBytes": 185,
           "usedBytes": 12602
         }

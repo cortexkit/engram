@@ -1,5 +1,8 @@
 use super::run::RunContext;
-use crate::*;
+use crate::{
+    restore_runtime::confirmed::{admit_backup, BackupAdmission},
+    *,
+};
 
 /// The last capture-failure gate verdict computed by the scheduler.
 ///
@@ -70,6 +73,7 @@ pub(crate) const CAPTURE_FAILURE_CEILING: u64 = 3;
 /// tokens latched by earlier builds still compare equal.
 #[derive(Default)]
 pub(crate) struct CaptureEnvironment {
+    has_half_placed_modules: bool,
     pieces: Vec<EnvironmentPiece>,
 }
 
@@ -221,6 +225,7 @@ pub(crate) fn hash_capture_plan_environment(
 /// the fleet anyway -- one derivation per capture attempt. It must never land on
 /// the health probe lane, which answers a five-second supervisor deadline out of
 /// memory and performs no I/O at all.
+#[cfg(test)]
 pub(crate) fn capture_environment_token(
     state: &EngramState,
     params: &serde_json::Value,
@@ -228,17 +233,28 @@ pub(crate) fn capture_environment_token(
     capture_environment(state, params).token()
 }
 
-/// The environment behind `capture_environment_token`, for the gate's
-/// comparison with a latched token.
+#[cfg(test)]
 pub(crate) fn capture_environment(
     state: &EngramState,
     params: &serde_json::Value,
+) -> CaptureEnvironment {
+    measure_capture_environment(state, params, &BackupAdmission::default())
+}
+
+pub(crate) fn measure_capture_environment(
+    state: &EngramState,
+    params: &serde_json::Value,
+    admission: &BackupAdmission,
 ) -> CaptureEnvironment {
     #[cfg(test)]
     state
         .capture_environment_derivations
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut hasher = CaptureEnvironment::default();
+    if !admission.half_placed.is_empty() {
+        hasher.has_half_placed_modules = true;
+        hasher.update(b"half-placed modules\0");
+    }
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     match std::env::current_exe() {
         Ok(executable) => hash_capture_path_identity(&mut hasher, &executable),
@@ -263,7 +279,7 @@ pub(crate) fn capture_environment(
         params["descriptorPath"].as_str(),
         params["sourceRoot"].as_str(),
     ) {
-        (Some(descriptor_path), Some(source_root)) => {
+        (Some(descriptor_path), Some(source_root)) if !hasher.has_half_placed_modules => {
             let descriptor_path = std::path::Path::new(descriptor_path);
             hasher.update(descriptor_path.to_string_lossy().as_bytes());
             match std::fs::read(descriptor_path) {
@@ -293,7 +309,7 @@ pub(crate) fn capture_environment(
             });
             match data_home {
                 Some(data_home) => {
-                    let discovery = fleet::discover(&data_home);
+                    let discovery = super::discover_for_backup(&data_home, admission);
                     if let Some(error) = discovery.error {
                         hasher.update(error.as_bytes());
                     }
@@ -353,6 +369,10 @@ pub(crate) fn capture_environment(
 /// were present at the failure and have gone since.
 pub(crate) trait LatchedEnvironmentMatch {
     fn matches_latched(&self, latched: [u8; 32]) -> bool;
+
+    fn comparable(&self) -> bool {
+        true
+    }
 }
 
 impl LatchedEnvironmentMatch for [u8; 32] {
@@ -364,6 +384,10 @@ impl LatchedEnvironmentMatch for [u8; 32] {
 impl LatchedEnvironmentMatch for &CaptureEnvironment {
     fn matches_latched(&self, latched: [u8; 32]) -> bool {
         CaptureEnvironment::matches_latched(self, latched)
+    }
+
+    fn comparable(&self) -> bool {
+        !self.has_half_placed_modules
     }
 }
 
@@ -382,9 +406,11 @@ pub(crate) fn capture_failure_gate_holds(
                 attempt.outcome_code.as_deref(),
                 attempt.consecutive_failures,
             ) && !daily_retry_due(state, attempt.attempted_at)
-                && attempt
-                    .attempt_environment
-                    .is_some_and(|previous| environment.matches_latched(previous))
+                // A partial walk cannot tell an omitted catalog from a repair.
+                && (!environment.comparable()
+                    || attempt
+                        .attempt_environment
+                        .is_some_and(|previous| environment.matches_latched(previous)))
         })),
         Some(Err(error)) => {
             tracing::warn!(
@@ -457,6 +483,7 @@ pub(crate) struct PreparedSchedulerCapture {
     /// on. Deriving it again at the capture would walk the fleet a second time
     /// and could measure a different environment than the one that was judged.
     pub(crate) environment: [u8; 32],
+    admission: BackupAdmission,
 }
 
 pub(crate) fn prepare_scheduler_capture<F>(
@@ -479,13 +506,38 @@ where
     // cached before arbitration, so neither guard priority nor health needs to
     // repeat the filesystem walk or approximate the environment-sensitive gate.
     let params = capture_params(network_upload);
-    let measured = capture_environment(state, &params);
+    if crate::restore_runtime::confirmed::reuse::awaiting_first_full_account(state).is_some_and(
+        |account| {
+            !network_upload
+                || super::restored_base::stage_only(&params)
+                || state.store.as_ref().is_some_and(|store| {
+                    backup_app::pause::admit_scheduled(store, account, backup_app::now_ms())
+                        .is_err()
+                })
+        },
+    ) {
+        return None;
+    }
+    let admission = match admit_backup(state) {
+        Ok(admission) => admission,
+        Err((code, _)) => {
+            if matches!(
+                code.as_str(),
+                "restore_service_unavailable" | "restore_unavailable"
+            ) {
+                crate::restore_runtime::confirmed::log_activity_outage(state);
+            }
+            return None;
+        }
+    };
+    let measured = measure_capture_environment(state, &params, &admission);
     let gate = evaluate_capture_failure_gate(state, &measured);
     Some(PreparedSchedulerCapture {
         params,
         network_upload,
         gate,
         environment: measured.token(),
+        admission,
     })
 }
 
@@ -576,10 +628,11 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     capture: Option<PreparedSchedulerCapture>,
 ) {
     let Some(PreparedSchedulerCapture {
-        mut params,
+        params,
         network_upload,
         gate,
         environment,
+        admission,
     }) = capture
     else {
         return;
@@ -614,69 +667,33 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
         }
         return;
     }
-    // The mint builds a blocking reqwest client whose runtime must be
-    // created and dropped on the blocking pool: on a current-thread
-    // runtime (every #[tokio::test]) doing it here panics, and on the
-    // daemon's multi-thread runtime it merely blocks a worker.
-    // Read the cloud target from the same params the drain's
-    // `can_publish` check reads (the scheduler's), not from an empty
-    // value that silently falls back to the config file: the two
-    // checks must answer about the same cloud.
-    let mint_state = Arc::clone(&state);
-    let mint_params = params.clone();
-    let minted = tokio::task::spawn_blocking(move || {
-        if !network_upload {
-            return (false, false);
-        }
-        // Any failure here stages the capture without uploading;
-        // the generation stays publishable and the drain retries.
-        // The mint error is logged so a stage-only run has a cause.
-        match mint_state
-            .cloud_target(&mint_params)
-            .zip(mint_state.enrollment())
-        {
-            Some((target, ks)) => {
-                match ensure_worker_token_resyncing(&target, &ks, mint_state.keystore.as_ref()) {
-                    Ok(_) => (true, false),
-                    Err(error) => {
-                        tracing::warn!(
-                            error = ?error,
-                            "could not get a cloud access token; this backup stays on \
-                            this computer for now"
-                        );
-                        (false, error.is_outage())
-                    }
-                }
-            }
-            None => (false, false),
-        }
-    })
-    .await
-    .unwrap_or_else(|join| {
-        tracing::warn!(
-            error = %join,
-            "getting a cloud access token stopped unexpectedly; this backup stays on \
-            this computer for now"
-        );
-        (false, false)
-    });
-    let (upload, sign_in_outage) = minted;
-    if !upload {
-        params["stageOnly"] = json!(true);
-    }
     // The scheduler decided this on its own cadence with nobody asking,
     // and it is the only caller the capture ceiling governs.
     let mut run = RunContext::new(engram_store::CaptureCaller::Scheduler);
-    run.sign_in_unanswered = sign_in_outage;
+    run.scheduled_upload = Some(network_upload);
     let run_state = Arc::clone(&state);
     let outcome = backup_thread::spawn(move || {
-        run_state.backup_run_selected(&params, run, environment, None)
+        run_state
+            .backup_run_selected(&params, &mut run, Some((admission, environment)), None)
+            .map_err(|error| error.legacy)
     })
     .await;
     match outcome {
         Ok(Ok(_)) => {}
         // A manual run is in flight; the next tick retries.
-        Ok(Err((code, _))) if code == "busy" || code == backup_app::pause::PAUSED => {}
+        Ok(Err((code, _)))
+            if code == "busy"
+                || code == backup_app::pause::PAUSED
+                || code == "capture_halted"
+                || code == "restore_in_progress" => {}
+        Ok(Err((code, _)))
+            if matches!(
+                code.as_str(),
+                "restore_service_unavailable" | "restore_unavailable"
+            ) =>
+        {
+            crate::restore_runtime::confirmed::log_activity_outage(&state);
+        }
         // Asked every few minutes until there is room, so no cloud request.
         Ok(Err((code, _))) if code == engram_store::NOT_ENOUGH_DISK_SPACE_CODE => {}
         // The refusal came with the account's state.
@@ -697,6 +714,32 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     }
 }
 
+/// This runs on the capture thread only after the restore activity gate.
+/// If minting fails, the generation stays publishable and the drain retries.
+pub(super) fn scheduled_upload(
+    state: &EngramState,
+    params: &serde_json::Value,
+    network_upload: bool,
+) -> (bool, bool) {
+    if !network_upload {
+        return (false, false);
+    }
+    let Some((target, ks)) = state.cloud_target(params).zip(state.enrollment()) else {
+        return (false, false);
+    };
+    match ensure_worker_token_resyncing(&target, &ks, state.keystore.as_ref()) {
+        Ok(_) => (true, false),
+        Err(error) => {
+            tracing::warn!(
+                error = ?error,
+                "could not get a cloud access token; this backup stays on \
+                this computer for now"
+            );
+            (false, error.is_outage())
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn capture_scheduler_tick<F>(
     state: Arc<EngramState>,
@@ -705,7 +748,28 @@ pub(crate) async fn capture_scheduler_tick<F>(
 ) where
     F: FnOnce(bool) -> serde_json::Value,
 {
-    let capture = prepare_scheduler_capture(&state, inputs, capture_params);
+    let due = backup_app::schedule::due(
+        inputs,
+        state.settings.get().ok().and_then(|cfg| cfg.backup_hour),
+    );
+    if !due {
+        return;
+    }
+    let params = capture_params(matches!(
+        engram_core::scheduler::upload_gate(inputs),
+        engram_core::scheduler::UploadGate::Upload
+    ));
+    let preparing = Arc::clone(&state);
+    let inputs = *inputs;
+    // A test collects the log lines of its own thread only.
+    let log = tracing::dispatcher::get_default(Clone::clone);
+    let capture = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&log, || {
+            prepare_scheduler_capture(&preparing, &inputs, |_| params)
+        })
+    })
+    .await
+    .unwrap();
     capture_scheduler_tick_with_evaluation(state, capture).await;
 }
 
@@ -1050,7 +1114,7 @@ pub(crate) async fn scheduler_loop_with_params(
             .await;
         let tick_state = Arc::clone(&state);
         let tick_params = scheduler_params.clone();
-        let Ok(Some((inputs, prepared_capture, staged_backlog, can_publish))) =
+        let Ok(Some((inputs, due, staged_backlog, can_publish))) =
             tokio::task::spawn_blocking(move || {
                 let state = tick_state;
                 let scheduler_params = tick_params;
@@ -1141,14 +1205,8 @@ pub(crate) async fn scheduler_loop_with_params(
                     last_any_capture_ms: last_full_unix.saturating_mul(1000),
                     event_trigger_pending: false,
                 };
-                let capture_params = scheduler_params.clone();
-                let prepared_capture = prepare_scheduler_capture(&state, &inputs, move |upload| {
-                    let mut params = capture_params;
-                    if !upload {
-                        params["stageOnly"] = json!(true);
-                    }
-                    params
-                });
+                let hour = state.settings.get().ok().and_then(|cfg| cfg.backup_hour);
+                let due = backup_app::schedule::due(&inputs, hour);
 
                 // Complete obsolete plans stay queued until the drain can
                 // replace them, even when a recent head makes capture not due.
@@ -1157,7 +1215,7 @@ pub(crate) async fn scheduler_loop_with_params(
                 // building a target here only to drop it cost a client per tick.
                 let can_publish = state.upload_gate().hold(ks.account_id).is_none()
                     && state.cloud_configured(&scheduler_params);
-                Some((inputs, prepared_capture, staged_backlog, can_publish))
+                Some((inputs, due, staged_backlog, can_publish))
             })
             .await
             .inspect_err(|error| {
@@ -1193,7 +1251,7 @@ pub(crate) async fn scheduler_loop_with_params(
             tracing::warn!(
                 "no backup is made until the backups that wait to upload can be counted"
             );
-            if prepared_capture.is_some() && !drained {
+            if due && !drained {
                 record_scheduler_skip(
                     &state,
                     "store_failed",
@@ -1206,11 +1264,25 @@ pub(crate) async fn scheduler_loop_with_params(
                 n_waiting,
                 "no new backup is made until the waiting backups have uploaded"
             );
-            if prepared_capture.is_some() && !drained {
+            if due && !drained {
                 record_scheduler_skip(&state, "capture_halted", backlog_skip_reason(&inputs)).await;
             }
-        } else if !drained {
-            capture_scheduler_tick_with_evaluation(Arc::clone(&state), prepared_capture).await;
+        } else if due && !drained {
+            let preparing = Arc::clone(&state);
+            let capture_inputs = inputs;
+            let mut params = scheduler_params.clone();
+            let capture = tokio::task::spawn_blocking(move || {
+                prepare_scheduler_capture(&preparing, &capture_inputs, |upload| {
+                    if !upload {
+                        params["stageOnly"] = json!(true);
+                    }
+                    params
+                })
+            })
+            .await;
+            if let Ok(capture) = capture {
+                capture_scheduler_tick_with_evaluation(Arc::clone(&state), capture).await;
+            }
         }
         // Last in the tick, so publish and capture always go first: the check
         // holds the run guard while it reads, and a capture due on this tick

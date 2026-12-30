@@ -915,6 +915,14 @@ fn first_session_claim_works_after_cold_session_schema_activation() {
 fn claim_admission_session_cap_counts_resolving_until_settlement() {
     let mut f = Fixture::new();
     f.setup();
+    let other_session = hex(&[0x34; 16]);
+    let other_instance = hex(&[0x45; 16]);
+    ok(f.send_with(
+        &f.second,
+        f.now,
+        json!({"operation":"v3.device_lease","instance_id":other_instance}),
+    ));
+    ok(f.send_with(&f.second, f.now, json!({"operation":"v3.container_bind","session_ref":other_session,"term":1,"instance_id":other_instance,"expected_bind_gen":0,"expected_head":{"seq":0,"token_object_id":null,"token_digest":null,"header_hash":null}})));
     let claim = |f: &Fixture, key, id| f.send(f.claim(key, vec![f.object(id, ObjectType::Slab).0]));
     // One batch fills a resolution page, leaving the other 63 still active.
     let first_request = f.claim(
@@ -927,8 +935,15 @@ fn claim_admission_session_cap_counts_resolving_until_settlement() {
     let overlap = claim(&f, 2, 100);
     assert_eq!(overlap.status, 409, "{}", overlap.text());
     assert_eq!(overlap.json().unwrap()["code"], "object_exists");
-    for id in 2..=64 {
-        ok(claim(&f, id, id));
+    for id in 2u8..=64 {
+        if id.is_multiple_of(2) {
+            let mut request = f.claim(id, vec![f.object(id, ObjectType::Slab).0]);
+            request["session_ref"] = json!(other_session);
+            request["instance_id"] = json!(other_instance);
+            ok(f.send_with(&f.second, f.now, request));
+        } else {
+            ok(claim(&f, id, id));
+        }
     }
     f.assert_active_directory(64);
     assert_eq!(ok(f.send(first_request)), first);
@@ -938,19 +953,30 @@ fn claim_admission_session_cap_counts_resolving_until_settlement() {
     let rows = |f: &mut Fixture, sql| f.harness.account_rows(ACCOUNT, sql).unwrap();
     let expiry: u64 = first["expires_at"].as_str().unwrap().parse().unwrap();
     assert_eq!(
+        rows(
+            &mut f,
+            "SELECT deadline FROM v2_tasks WHERE kind=101 AND task_key='v3'"
+        ),
+        [[Some(expiry.to_string())]]
+    );
+    assert_eq!(
         rows(&mut f, "SELECT claim_expiry_high_water FROM v2_registers"),
         [[Some(expiry.to_string())]]
     );
-    ok(f.client
-        .post_v2_with_header(
-            ACCOUNT,
-            "test-v3",
-            &json!({"operation":"run_alarm","task":"IndexExpiry"}),
-            V2Credential::WorkerToken,
-            "x-engram-test-now-ms",
-            &expiry.to_string(),
-        )
-        .unwrap());
+    for _ in 0..2 {
+        let response = f
+            .client
+            .post_v2_with_header(
+                ACCOUNT,
+                "test-v3",
+                &json!({"operation":"run_alarm","task":"PublishExpiry"}),
+                V2Credential::WorkerToken,
+                "x-engram-test-now-ms",
+                &expiry.to_string(),
+            )
+            .unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+    }
     assert_eq!(
         rows(
             &mut f,
@@ -989,26 +1015,32 @@ fn claim_admission_session_cap_counts_resolving_until_settlement() {
 fn d2_session_claim_expires_to_resolving_by_alarm_alone() {
     let mut f = Fixture::new();
     f.setup();
-    ok(f.send(f.claim(1, vec![f.object(1, ObjectType::Slab).0])));
+    let reply = ok(f.send(f.claim(1, vec![f.object(1, ObjectType::Slab).0])));
+    let expiry: u64 = reply["expires_at"].as_str().unwrap().parse().unwrap();
     let tasks = f
         .harness
-        .account_rows(ACCOUNT, "SELECT kind FROM v2_tasks WHERE kind=120")
+        .account_rows(
+            ACCOUNT,
+            "SELECT kind,deadline FROM v2_tasks WHERE kind IN (101,120)",
+        )
         .unwrap();
-    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks, [[Some("101".into()), Some(expiry.to_string())]]);
     let before = f
         .harness
         .account_rows(ACCOUNT, "SELECT used_bytes FROM v2_registers WHERE id=1")
         .unwrap();
-    ok(f.client
+    let response = f
+        .client
         .post_v2_with_header(
             ACCOUNT,
             "test-v3",
-            &json!({"operation":"run_alarm","task":"IndexExpiry"}),
+            &json!({"operation":"run_alarm","task":"PublishExpiry"}),
             V2Credential::WorkerToken,
             "x-engram-test-now-ms",
-            &(f.now + 900_000).to_string(),
+            &expiry.to_string(),
         )
-        .unwrap());
+        .unwrap();
+    assert_eq!(response.status, 200, "{}", response.text());
     assert_eq!(
         f.harness
             .account_rows(ACCOUNT, "SELECT state FROM v3_claim_batches WHERE domain=1")
@@ -1028,9 +1060,8 @@ fn d2_session_claim_expires_to_resolving_by_alarm_alone() {
         .is_empty());
 }
 
-/// Session expiry and abandoned-upload resolution live in different tasks:
-/// the session task moves an expired batch to Resolving, and the shared
-/// settlement task resolves Resolving batches of every domain. This proves the
+/// The indexed expiry page moves an expired batch to Resolving, and a
+/// separate task resolves Resolving batches of every domain. This proves the
 /// hand-off between them: expiry arms the settlement task, and resolution then
 /// refunds the never-uploaded claim and leaves the batch Resolved.
 #[test]
@@ -1043,7 +1074,8 @@ fn session_claim_expiry_arms_shared_resolution_which_refunds_it() {
         .unwrap();
     ok(f.send(f.claim(1, vec![f.object(1, ObjectType::Slab).0])));
     let run = |f: &Fixture, task: &str, at: u64| {
-        ok(f.client
+        let response = f
+            .client
             .post_v2_with_header(
                 ACCOUNT,
                 "test-v3",
@@ -1052,9 +1084,10 @@ fn session_claim_expiry_arms_shared_resolution_which_refunds_it() {
                 "x-engram-test-now-ms",
                 &at.to_string(),
             )
-            .unwrap())
+            .unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
     };
-    run(&f, "IndexExpiry", f.now + 900_000);
+    run(&f, "PublishExpiry", f.now + 900_000);
     let armed = f
         .harness
         .account_rows(ACCOUNT, "SELECT deadline FROM v2_tasks WHERE kind=102")

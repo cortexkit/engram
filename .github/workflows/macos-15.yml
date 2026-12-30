@@ -17,13 +17,16 @@ env:
 
 jobs:
   tests:
-    name: ${{ matrix.suite }} ${{ matrix.part }}
-    runs-on: macos-15
+    name: ${{ matrix.mac.runner }} ${{ matrix.test.suite }} ${{ matrix.test.part }}
+    runs-on: ${{ matrix.mac.runner }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        include:
+        mac:
+          - {runner: macos-15, arch: arm64}
+          - {runner: macos-15-intel, arch: x86_64}
+        test:
           - {suite: core, runtime: 'false'}
           - {suite: store, runtime: 'false'}
           - {suite: module-unit, part: 1/4, runtime: 'true'}
@@ -41,9 +44,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           path: engram
+      - name: Verify native macOS host
+        env:
+          MAC_ARCH: ${{ matrix.mac.arch }}
+        run: bash scripts/check-macos-host.sh "$MAC_ARCH"
       - uses: ./engram/.github/actions/setup-ci
         with:
-          cache-key: macos-15-${{ matrix.suite }}
-          runtime: ${{ matrix.runtime }}
+          cache-key: ${{ matrix.mac.runner }}-${{ matrix.test.suite }}
+          runtime: ${{ matrix.test.runtime }}
+      - uses: ./engram/.github/actions/setup-worker-tools
+        if: matrix.test.runtime == 'true'
       - name: Tests
-        run: bash scripts/ci-tests.sh ${{ matrix.suite }} fast ${{ matrix.part }}
+        run: bash scripts/ci-tests.sh ${{ matrix.test.suite }} fast ${{ matrix.test.part }}

@@ -16,6 +16,9 @@ use crate::dedup::DedupMap;
 use crate::envelope::{open, seal, Encoding, EnvelopeError, ObjectContext, ObjectType};
 use crate::private_fs::hex;
 
+#[path = "staging_barrier.rs"]
+mod barrier;
+pub use barrier::BACKUP_SOURCE_FILE;
 #[cfg(test)]
 #[path = "staging_config_home_tests.rs"]
 mod config_home_tests;
@@ -727,9 +730,9 @@ pub enum CaptureSkipCause {
     /// b-trees that do not add up). The entry was not captured, rather than
     /// backed up with rows the module declared must never be backed up.
     PageDbExclusionRefused,
-    /// Files in a folder a person fills that this account can't read. The rest
-    /// of the folder was captured.
+    /// Unreadable files in a folder a person fills; the rest was captured.
     FileUnreadable,
+    RestoreUnfinished,
     /// Files in a folder that people fill whose names a computer that ignores
     /// case can't tell from those of other files there. The rest was captured.
     NamePairLeftOut,
@@ -1580,7 +1583,7 @@ impl Staging<'_> {
                         &entry.entry_id,
                         &root,
                         declared_basename.as_deref(),
-                        &walked.pruned,
+                        &roots.reportable_prunes(plan, &walked.pruned),
                         &roots.unread_settings(plan),
                     );
                     if !walked.non_regular.is_empty() {
@@ -2325,31 +2328,6 @@ impl Staging<'_> {
         Ok(journal)
     }
 
-    /// Additional ids let the generation owner add artifacts such as the
-    /// manifest without inventing a second durability path. Skipped chunks are
-    /// published cloud objects and therefore have no local file to sync.
-    fn sync_staged_objects(
-        &self,
-        journal: &Journal,
-        additional_object_ids: &[[u8; 16]],
-    ) -> Result<(), StageError> {
-        let mut object_ids: std::collections::BTreeSet<[u8; 16]> = journal
-            .entries
-            .values()
-            .flatten()
-            .flat_map(|item| item.chunks.iter().chain(&item.closure_only))
-            .filter(|chunk| chunk.staged_locally)
-            .map(|chunk| chunk.object_id)
-            .collect();
-        object_ids.extend(additional_object_ids.iter().copied());
-        for object_id in object_ids {
-            crate::durability::flush_writer(&open_staged_object_for_sync(
-                &self.dir.join(hex(&object_id)),
-            )?)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn stage_stream(
         &self,
         reader: &mut dyn std::io::Read,
@@ -2539,7 +2517,13 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         additional_object_ids: &[[u8; 16]],
     ) -> Result<u64, StageError> {
-        self.write_journal_with_handoff(journal, mint_object_id, additional_object_ids, || Ok(()))
+        self.write_journal_with_handoff(
+            journal,
+            mint_object_id,
+            additional_object_ids,
+            false,
+            || Ok(()),
+        )
     }
 
     fn write_journal_with_handoff(
@@ -2547,9 +2531,10 @@ impl Staging<'_> {
         journal: &Journal,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         additional_object_ids: &[[u8; 16]],
+        backup_source_expected: bool,
         before_publish: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<u64, StageError> {
-        self.sync_staged_objects(journal, additional_object_ids)?;
+        self.sync_staged_files(journal, additional_object_ids, backup_source_expected)?;
         let body = journal_codec::encode(journal)?;
         let object_id = mint_object_id();
         let wire = seal(
@@ -2850,12 +2835,6 @@ mod resume_tests {
         );
         let _ = fs::remove_dir_all(root);
     }
-}
-
-fn open_staged_object_for_sync(path: &Path) -> std::io::Result<fs::File> {
-    // FlushFileBuffers requires a writable handle on Windows, even when the
-    // caller only needs to make bytes written by a previous handle durable.
-    fs::OpenOptions::new().write(true).open(path)
 }
 
 fn fresh_nonce() -> [u8; 24] {
@@ -4724,7 +4703,7 @@ mod dedup_skip_tests {
 
         // Object sync iterates only locally-staged chunks; opening a skipped
         // chunk's absent file would fail, so a clean run proves the narrowing.
-        st.sync_staged_objects(&journal, &[]).unwrap();
+        st.sync_staged_files(&journal, &[], false).unwrap();
         // Only the non-hit chunks were written.
         assert_eq!(chunk_file_count(&st.dir), chunks.len() - 1);
         // The mixed journal is the resume authority.
@@ -4816,7 +4795,7 @@ mod dedup_skip_tests {
         );
         // Every referenced chunk is a real staged file, so the barrier
         // fsyncs them all without error.
-        st.sync_staged_objects(&old, &[]).unwrap();
+        st.sync_staged_files(&old, &[], false).unwrap();
     }
 }
 
@@ -5565,9 +5544,9 @@ mod regression_walk {
         };
         // Process loss after syncing the new bytes but before publishing their id.
         assert!(st
-            .write_journal_with_handoff(&new, &mut || [2; 16], &[], || Err(std::io::Error::other(
-                "crash before publication"
-            )))
+            .write_journal_with_handoff(&new, &mut || [2; 16], &[], false, || Err(
+                std::io::Error::other("crash before publication")
+            ))
             .is_err());
         assert_eq!(st.resume().unwrap(), old);
         fs::remove_dir_all(root).unwrap();
@@ -5660,7 +5639,7 @@ mod regression_walk {
         let root = tempdir("sync-access");
         let path = root.join("object");
         fs::write(&path, b"sealed").unwrap();
-        let file = open_staged_object_for_sync(&path).unwrap();
+        let file = barrier::open_staged_file_for_sync(&path).unwrap();
         // Keeping the same length tests write access on Unix too, without
         // changing the sealed bytes or depending on Windows to run this test.
         file.set_len(6).unwrap();

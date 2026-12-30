@@ -2071,6 +2071,8 @@ enum Fixture {
         limit: u32,
     },
     Objects {
+        #[serde(default)]
+        start: u32,
         count: u32,
     },
     Candidates {
@@ -2130,6 +2132,9 @@ enum Fixture {
         rank: u64,
         start: u32,
         count: u32,
+        /// Entries that each hold every object but the manifest.
+        #[serde(default)]
+        entries: u32,
     },
     Ownership {
         ids: Vec<Id>,
@@ -2320,10 +2325,10 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                 store.apply(&[Effect::Deletion(Deletion{batch_id:[90;16],members,state:DeleteState::Deleted,decremented:true,deleted_at:Some(0)})]).map_err(core)?;
             }
             Fixture::ListLimit{limit}=>{account.v3_hooks.borrow_mut().sweep_list_limit=Some(limit);}
-            Fixture::Objects{count}=>{
+            Fixture::Objects{start,count}=>{
                 let bucket=account.env.bucket("ENGRAM_OBJECTS").map_err(error)?;
                 let prefix=prefix(rows)?;
-                for i in 0..count {
+                for i in start..start+count {
                     let mut id=[0;16];id[12..].copy_from_slice(&i.to_be_bytes());
                     bucket.put(format!("{prefix}{}",crate::hex(&id)),vec![0;7]).execute().await.map_err(error)?;
                 }
@@ -2422,6 +2427,9 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
             Fixture::TraceClear => super::store::clear_writes(),
             Fixture::Trace => return Ok(super::store::take_writes()),
             Fixture::Usage => {
+                // Include deferred requests so cost tests can attribute usage
+                // to the operation, regardless of which request flushes it.
+                let deferred = account.fixture_deferred_usage().await;
                 #[derive(Deserialize)]
                 struct Row {
                     do_requests: i64,
@@ -2432,8 +2440,8 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                 let row = query::<_, Row>(rows, "SELECT COALESCE(SUM(do_requests),0) AS do_requests, COALESCE(SUM(worker_requests),0) AS worker_requests, COALESCE(SUM(r2_class_a_ops),0) AS r2_class_a_ops, COALESCE(SUM(r2_class_b_ops),0) AS r2_class_b_ops FROM v2_usage_open", &[]).ok().unwrap_or_default();
                 let row = row.first();
                 return Ok(serde_json::json!({
-                    "do_requests": row.map(|r| r.do_requests).unwrap_or(0),
-                    "worker_requests": row.map(|r| r.worker_requests).unwrap_or(0),
+                    "do_requests": row.map(|r| r.do_requests).unwrap_or(0) + deferred.do_requests as i64,
+                    "worker_requests": row.map(|r| r.worker_requests).unwrap_or(0) + deferred.worker_requests as i64,
                     "r2_class_a_ops": row.map(|r| r.r2_class_a_ops).unwrap_or(0),
                     "r2_class_b_ops": row.map(|r| r.r2_class_b_ops).unwrap_or(0),
                 }));
@@ -2448,20 +2456,21 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                 let owners = query::<_,serde_json::Value>(rows, "SELECT SUM(length(bytes)) AS bytes, COUNT(*) AS pages FROM v3_set_chunks WHERE owner_key IN (?,?) GROUP BY owner_key", &[blob(owner.encode()),blob(record.encode())])?;
                 return Ok(serde_json::json!({"chunk_bytes":super::store::BLOB_CHUNK,"owners":owners}));
             }
-            Fixture::SeedRetained { device, rank, start, count } => {
+            Fixture::SeedRetained { device, rank, start, count, entries } => {
                 let device = crate::decode_hex::<16>(&device).ok_or_else(|| error("invalid device"))?;
                 if count == 0 || start.checked_add(count).is_none() {
                     return Err(error("invalid seed"));
                 }
                 let manifest = seed_id(start);
-                let full = (start..start + count).map(seed_id).collect();
+                let full: Vec<Id> = (start..start + count).map(seed_id).collect();
+                let sections = (1..=entries).map(|entry| (seed_id(entry), full[1..].to_vec())).collect();
                 store.apply(&[Effect::Generation(Generation {
                     key: GenerationKey { device, rank },
                     state: GenerationState::Retained,
                     manifest,
                     full,
                     generation_section: vec![manifest],
-                    sections: Default::default(),
+                    sections,
                     floors: Default::default(),
                 })]).map_err(core)?;
             }

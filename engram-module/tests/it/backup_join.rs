@@ -3,6 +3,7 @@
 //! app is calling Engram.
 
 mod account_gone;
+mod capture_source;
 mod family;
 mod provider;
 // Uses the stand-in for Agents and Projects, which needs Unix.
@@ -342,7 +343,7 @@ fn backup_join_publishes_a_second_computers_first_backup_on_the_real_local_worke
         let (a, a_module, mut direct_a, direct_route_a) = support::open_route_on(a).await;
         let mut a_module = Some(a_module);
         let enrolled = cloud_v2::rpc(&mut direct_a, direct_route_a, 10, "engram.enroll",
-            json!({"accountJwt":client.account_jwt(),"quotaBytes":96_u64 * 1024 * 1024 * 1024})).await;
+            json!({"accountJwt":client.account_jwt(),"quotaBytes":64_u64 * 1024 * 1024 * 1024})).await;
         support::assert_vault_enrolled(&enrolled);
         let first = cloud_v2::rpc(&mut direct_a, direct_route_a, 11, "backup.run",
             json!({"descriptorPath":descriptor,"sourceRoot":source,"accountJwt":client.account_jwt()})).await;

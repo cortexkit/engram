@@ -52,6 +52,7 @@ mod hub_objects;
 #[cfg(test)]
 mod hub_test_vectors;
 mod keystore;
+mod last_copy;
 mod logging;
 use engram_store::LogLimit;
 use logging::log_recovered_lock;
@@ -140,6 +141,7 @@ pub(crate) const EGRESS_BUFFER: usize = 64;
     reason = "answers the command line, and tells whoever started the daemon why it stopped"
 )]
 pub(crate) fn main() -> std::process::ExitCode {
+    subc_os::process_name::restore();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some((command, doctor_args)) = args.split_first() {
         if command == "doctor" {
@@ -179,6 +181,15 @@ pub(crate) fn main() -> std::process::ExitCode {
                 std::process::exit(1);
             }
         }
+    }
+    if cli::wants_causes(&args) {
+        return match cli::write_causes() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("ck-engram: causes: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
     }
 
     if let Err(error) = real_main() {
@@ -427,186 +438,12 @@ where
         &ack.subc_capabilities,
     );
 
-    // Open the module store from the daemon-resolved descriptor
-    // (managed storage). A missing descriptor is served honestly as
-    // storeReady=false; a FAILING open is a startup error — a module
-    // that cannot hold its journals must not pretend otherwise.
-    let (store, data_dir) = match ack.storage {
-        Some(raw) => {
-            let descriptor: cortexkit_store_types::StorageDescriptor =
-                serde_json::from_value(raw).map_err(ModuleError::Json)?;
-            let store = engram_store::EngramStore::open(&descriptor)
-                .map_err(|e| ModuleError::Message(format!("open store: {e}")))?;
-            // The SQLite parent is engram's private data directory, not a
-            // source of files to back up. It exists independently of enrollment.
-            let data_dir = match &descriptor.backend {
-                cortexkit_store_types::StorageBackend::Sqlite { path } => {
-                    std::path::Path::new(path)
-                        .parent()
-                        .map(std::path::Path::to_path_buf)
-                }
-                _ => None,
-            };
-            // Nothing else can be reading the store yet, and a reader would
-            // keep the file from shrinking.
-            if let Some(dir) = &data_dir {
-                doctor::compact_at_startup(&store, dir);
-            }
-            (Some(store), data_dir)
-        }
-        None => (None, None),
-    };
-    let keystore = data_dir
-        .as_ref()
-        .map(|dir| keystore::KeystoreFile::for_module(dir, &config.connection_file_path));
-    let catalog_write_error = keystore
-        .as_ref()
-        .and_then(|keystore| initialize_catalog(&keystore.data_dir()));
-    let mut keystore = keystore;
-    if let Some(keystore) = keystore.as_mut() {
-        keystore.machine = ack.machine_id.as_deref().and_then(|id| id.parse().ok());
-        repair_private_data(store.as_ref(), keystore);
-    }
-    let state = Arc::new(EngramState {
-        operator: operator_confirm::Connection::new(&ack.subc_ops),
-        settings: Default::default(),
-        signals: Default::default(),
-        store,
-        keystore,
-        catalog_write_error,
-        retired_cache_warnings: Default::default(),
-        connection_file_path: config.connection_file_path.clone(),
-        #[cfg(test)]
-        repo_roots_override: Default::default(),
-        run_slot: Default::default(),
-        active_run: Default::default(),
-        backup_jobs: Default::default(),
-        backup_request_keys: Default::default(),
-        unrecovered_restore_runs: Default::default(),
-        restore_recovery_failures: Default::default(),
-        restore_cleanup_pending: Default::default(),
-        restore_recovery_ambiguities: Default::default(),
-        #[cfg(test)]
-        run_acquisitions: Default::default(),
-        #[cfg(test)]
-        capture_environment_derivations: Default::default(),
-        #[cfg(test)]
-        verify_cloud_override: Default::default(),
-        health_cache: Default::default(),
-        backup_usage_cache: Default::default(),
-        backup_activity: Default::default(),
-        backup_browse_cache: Default::default(),
-        process_started_at: tokio::time::Instant::from_std(process_started_at),
-        backup_setup: Default::default(),
-        backup_join_incoming: Default::default(),
-        membership: Default::default(),
-        key_change: Default::default(),
-        key_refresh: Default::default(),
-        replacement: Default::default(),
-        capture_failure_gate: Default::default(),
-        in_flight_ops: Default::default(),
-        session_lane: Default::default(),
-        session_handoff_fence: Default::default(),
-        session_progress_health: Default::default(),
-        session_background: Default::default(),
-        session_door_stale_head: Default::default(),
-        hub_cuts: Default::default(),
-        archive_tickets: Default::default(),
-        session_routes: Default::default(),
-        management_routes: Default::default(),
-        request_budget: Default::default(),
-        offsets_watches: Default::default(),
-        session_door_metrics: Default::default(),
-        repo_listing_cache: Default::default(),
-        journal_summaries: Default::default(),
-        #[cfg(test)]
-        repo_piece_decode_count: Default::default(),
-        consecutive_stale_dedup_self_heals: Default::default(),
-        upload_outage: Default::default(),
-        readiness_refusal: Default::default(),
-    });
-    // Before anything reads the records of an enrollment that is being replaced.
-    if let Err((code, detail)) = state.clear_replaced_records() {
-        tracing::error!(
-            code = %code,
-            detail = %detail,
-            "could not clear the records of this computer's earlier place in the backup"
-        );
-    }
-    backup_wipe::settle_adopted_wipe(&state);
-    if let Some(store) = &state.store {
-        store
-            .recover_hub_source_uploads()
-            .map_err(|e| ModuleError::Message(format!("hub cut startup recovery: {e}")))?;
-        if let Some(dir) = &data_dir {
-            hub_cut_jobs::archive::clean_up_at_startup(&state, store, dir);
-        }
-    }
-    state.refresh_startup_health_cache();
-    state.refresh_hub_cut_delete_count();
-    // The guard is claimed before the frame loop reads its first request, so
-    // no run can start ahead of the recovery it would race.
-    let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel::<()>();
-    let recovery_state = Arc::clone(&state);
-    let mut boot_task = tokio::task::spawn_blocking(move || {
-        let guard = RunGuard::acquire(&recovery_state, RunKind::BootRecovery).map_err(
-            |(code, detail)| {
-                ModuleError::Message(format!("boot recovery guard [{code}]: {detail}"))
-            },
-        )?;
-        // The receiver only waits for the claim; if it is gone the loop has
-        // already ended and there is nobody left to tell.
-        let _ = claimed_tx.send(());
-        let result = boot_recovery(&recovery_state);
-        drop(guard);
-        if result.is_ok() {
-            recovery_state.refresh_health_cache();
-        }
-        result
-    });
-    // A closed channel means the task failed before claiming; its error is
-    // returned when the loop below awaits the task.
-    let _ = claimed_rx.await;
-    // The frame loop below is the first thing that reads a route.bind, so only
-    // now can a bind be answered. Until this declaration the daemon refuses
-    // route.open as `module_warming` (retryable) instead of relaying binds
-    // that would sit unread through the store open and migrations above.
-    declare_ready(&writer, config).await?;
-    tracing::info!(
-        elapsed_ms = process_started_at.elapsed().as_millis() as u64,
-        "the module is ready for requests"
-    );
-    let settings_task = settings.start(Arc::clone(&state), writer.clone());
-    // From here the loop below reads every reply, including those to the self
-    // claims that outgoing calls such as the vault's mint.
-    outgoing::mark_serving();
-    let mut boot_finished = false;
-    let mut background_tasks = vec![
-        backup_enable::start_recovery(&state),
-        tokio::spawn(Arc::clone(&state).retry_vault()),
-        tokio::spawn(enrollment::replace::resume(Arc::clone(&state))),
-        background_task(
-            "archive import cleanup",
-            Arc::clone(&state),
-            archive::import::expiry_loop,
-        ),
-        background_task("object read metrics", (), |()| {
-            cloud::object_read_metrics::log_hourly()
-        }),
-    ];
-    if state.store.is_some() {
-        background_tasks.push(background_task(
-            "hub jobs",
-            (Arc::clone(&state), data_dir),
-            |(state, dir)| hub_cut_jobs::run(state, dir),
-        ));
-    }
-    background_tasks.extend(settings_task);
-    let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {
-        let result = joined
-            .map_err(|join| ModuleError::Message(format!("boot recovery panicked: {join}")))?;
-        boot_recovery_allows_work(&state, result)
-    };
+    let startup = storage::Startup::new(ack, config, writer.clone(), process_started_at)?;
+    let mut state = startup.warming();
+    let mut open = Some(startup.attempt(std::time::Duration::ZERO));
+    let mut retries = storage::RetrySchedule::default();
+    let mut boot_task = None;
+    let mut background_tasks = Vec::new();
 
     let stop = supervisor_stop();
     tokio::pin!(stop);
@@ -620,22 +457,30 @@ where
                 tokio::select! {
                     biased;
                     _ = &mut stop => break Ok(None),
-                    joined = &mut boot_task, if !boot_finished => {
-                        boot_finished = true;
-                        let allow_work = boot_outcome(joined)?;
-                        // Background capture scheduler: a cadence loop sampling OS
-                        // signals and driving fleet captures. It lives as long
-                        // as the module loop (aborted on exit) and shares the
-                        // run guard with manual runs. See ARCHITECTURE.md Capture.
-                        if allow_work {
-                            background_tasks.push(background_task("backup schedule", Arc::clone(&state), scheduler_loop));
-                            background_tasks.push(tokio::spawn(publication::uploaded_staging::free_disk_at_startup(Arc::clone(&state))));
-                            background_tasks.push(background_task("conversation writer", Arc::clone(&state), session_scheduler_loop));
-                            background_tasks.push(background_task("recovery key check", Arc::clone(&state), enrollment::recovery_renewal::run));
+                    joined = async { open.as_mut().unwrap().await }, if open.is_some() => {
+                        open = None;
+                        // The daemon does not bind routes until we declare readiness,
+                        // so this state can be replaced without losing live routes.
+                        state = joined.map_err(|error| ModuleError::Message(error.to_string()))??;
+                        if let Some(delay) = state.store_failure.as_ref().and_then(|failure| retries.after(failure)) {
+                            open = Some(startup.attempt(delay));
+                        } else {
                             if state.store.is_some() {
-                                background_tasks.push(background_task("backup join", Arc::clone(&state), backup_join::run));
+                                boot_task = Some(start_boot_recovery(&state).await);
                             }
-                            background_tasks.push(background_task("backup key refresh", Arc::clone(&state), backup_enable::refresh_keys));
+                            declare_ready(&writer, config).await?;
+                            log_ready(process_started_at);
+                            background_tasks.extend(settings.start(Arc::clone(&state), writer.clone()));
+                            outgoing::mark_serving();
+                            if state.store.is_some() {
+                                background_tasks.extend(start_store_tasks(&state, startup.data_dir()));
+                            }
+                        }
+                    }
+                    joined = async { boot_task.as_mut().unwrap().await }, if boot_task.is_some() => {
+                        boot_task = None;
+                        if boot_outcome(&state, joined)? {
+                            background_tasks.extend(start_schedulers(&state));
                         }
                     }
                     frame = &mut read => break frame,
@@ -651,21 +496,25 @@ where
                 None => false,
             };
             if !keep_serving {
-                if !boot_finished {
-                    boot_finished = true;
-                    boot_outcome((&mut boot_task).await)?;
+                if let Some(boot_task) = boot_task.take() {
+                    boot_outcome(&state, boot_task.await)?;
                 }
                 return Ok(());
             }
         }
     }
     .await;
+    if let Some(open) = open {
+        open.abort();
+        let _ = open.await;
+    }
     // Wait for each aborted task to drop: each holds a reference to `state`,
     // and with it the store lease, which a caller may reacquire as soon as
     // this returns. A vault retry already running on a blocking thread keeps
     // its own reference until that call returns (bounded by the vault's
     // call deadline); abort cannot stop it.
     state.backup_setup.stop();
+    state.restore_preview.stop();
     for task in &background_tasks {
         task.abort();
     }
@@ -1028,6 +877,7 @@ pub(crate) async fn handle_frame(
                             "detail": {"retryable": true},
                         })
                     }),
+                    None,
                 )
                 .await?;
                 return Ok(true);
@@ -1073,17 +923,20 @@ pub(crate) async fn handle_frame(
                         binding.principal,
                         Some(subc_protocol::Principal::Reserved { .. })
                     );
-                restricted && !admitted_pair && !management::local_project_request(binding, &frame)
+                restricted
+                    && !admitted_pair
+                    && !management::local_project_request(binding, &frame)
+                    && !management::restore_key_try_request(state, binding, &frame)
             });
             if module_management {
-                send_route_error(
+                management::refuse_restricted_caller(
                     writer,
-                    frame.header.ver,
-                    frame.header.channel,
-                    frame.header.epoch,
-                    frame.header.corr,
-                    "caller_forbidden",
-                    "management operation requires an operator connection",
+                    &frame,
+                    if session_route {
+                        None
+                    } else {
+                        management_binding.as_ref()
+                    },
                 )
                 .await?;
                 return Ok(true);
@@ -1130,14 +983,31 @@ pub(crate) async fn send_route_result(
             return send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
         }
     };
+    send_route_response(writer, ver, channel, epoch, corr, value, None).await
+}
+
+async fn send_route_response(
+    writer: &mpsc::Sender<Frame>,
+    ver: u8,
+    channel: u16,
+    epoch: u32,
+    corr: u64,
+    value: serde_json::Value,
+    enriched: Option<serde_json::Value>,
+) -> Result<(), ModuleError> {
     let mut reply =
         serde_json::Value::Object(serde_json::Map::from_iter([("result".into(), value)]));
-    let serialized = reply::body(FrameType::Response, &reply);
+    let mut enriched = enriched.map(|value| json!({"result": value}));
+    let serialized = reply::body_with_causes(FrameType::Response, &reply, enriched.as_ref());
     // Recovery codes and the blobs returned by operator enrollment and paired
     // joins must not linger in freed memory. Wipe the value now and have the
     // writer wipe the framed body after sending it.
     let secret =
         scrub_recovery_code(&mut reply["result"]) | backup_join::scrub_reply(&mut reply["result"]);
+    if let Some(enriched) = &mut enriched {
+        scrub_recovery_code(&mut enriched["result"]);
+        backup_join::scrub_reply(&mut enriched["result"]);
+    }
     let (ty, body) = serialized?;
     match Frame::build_with_version(
         ver,
@@ -1190,8 +1060,16 @@ pub(crate) async fn send_route_error(
     code: &str,
     message: &str,
 ) -> Result<(), ModuleError> {
+    let error = route_error_body(code, message)?;
+    send_route_error_body(writer, ver, channel, epoch, corr, error, None).await
+}
+
+fn route_error_body(code: &str, message: &str) -> Result<serde_json::Value, ModuleError> {
     let mut error =
         serde_json::to_value(ErrorBody::new(code, message)).map_err(ModuleError::Json)?;
+    if code == storage::DAMAGED {
+        error["detail"] = json!({"retryable": false});
+    }
     if code == "archive_unreadable" && matches!(message, "password" | "account" | "damaged") {
         error["message"] = json!("archive could not be opened");
         error["detail"] = json!({ "reason": message });
@@ -1247,19 +1125,19 @@ pub(crate) async fn send_route_error(
             error["detail"] = json!({ "damaged": refusal["damaged"].clone() });
         }
     }
-    if code == "quota_below_used" {
+    if matches!(code, "quota_below_used" | "quota_above_account_limit") {
         if let Ok(refusal) = serde_json::from_str::<serde_json::Value>(message) {
             error["message"] = refusal["message"].clone();
             error["detail"] = refusal["detail"].clone();
         }
     }
-    send_route_error_body(writer, ver, channel, epoch, corr, error).await
+    Ok(error)
 }
 
 /// Every refusal leaves through here, so this is where a fault of this computer's
 /// proxy or clock gets its code and words. Inside the module it keeps the code of an
 /// unreachable cloud, which the retries and offline readings go by.
-fn name_local_fault_in(error: &mut serde_json::Value) {
+fn name_local_fault_in(error: &mut serde_json::Value) -> Option<https::LocalFault> {
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
     let fault = https::local_fault_behind(&text(&error["code"]), &text(&error["message"]));
     if let Some(fault) = fault {
@@ -1270,6 +1148,7 @@ fn name_local_fault_in(error: &mut serde_json::Value) {
             *message = json!(fault.message());
         }
     }
+    fault
 }
 
 async fn send_route_error_body(
@@ -1279,9 +1158,11 @@ async fn send_route_error_body(
     epoch: u32,
     corr: u64,
     mut error: serde_json::Value,
+    cause: Option<management::app_causes::RefusalContext<'_>>,
 ) -> Result<(), ModuleError> {
-    name_local_fault_in(&mut error);
-    let (ty, body) = reply::body(FrameType::Error, &error)?;
+    let fault = name_local_fault_in(&mut error);
+    let enriched = cause.and_then(|cause| cause.enrich(&error, fault));
+    let (ty, body) = reply::body_with_causes(FrameType::Error, &error, enriched.as_ref())?;
     let frame = Frame::build_with_version(
         ver,
         ty,
@@ -1370,6 +1251,19 @@ const PAIRED_APP_OPERATIONS: [(&str, &str, &str); 10] = [
 /// state, the restore journal and the dedup map (owns_schema: true —
 /// engram defines those tables; see `ARCHITECTURE.md` "Crates").
 pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
+    manifest_with_restore_preview(module_id, restore_runtime::confirmed::ENABLED)
+}
+
+fn manifest_with_restore_preview(module_id: &str, preview: bool) -> ModuleManifest {
+    let mut grants = vec![
+        json!({"audience":"cortexkit-account:backup-read", "operation":"account_token"}),
+        json!({"audience":"cortexkit-account:backup-enable", "operation":"account_token"}),
+    ];
+    // Older versions of Credential Vault reject the entire declaration if
+    // any audience is unknown, including the two audiences they support.
+    if preview {
+        grants.push(json!({"audience":engram_core::restore_preview::TOKEN_AUD, "operation":"account_token"}));
+    }
     // Built through the builder rather than a struct literal because
     // ModuleManifest is #[non_exhaustive]: builder setters are additive, so a
     // field landing upstream no longer breaks this construction site the way
@@ -1398,10 +1292,7 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
         )}).as_object().expect("static Callosum declaration is an object").clone(),
       ), (
           "claustrum".into(),
-          json!({"v":1,"grants":[
-            {"audience":"cortexkit-account:backup-read", "operation":"account_token"},
-            {"audience":"cortexkit-account:backup-enable", "operation":"account_token"}
-          ]}).as_object().expect("static Credential Vault declaration is an object").clone(),
+          json!({"v":1,"grants":grants}).as_object().expect("static Credential Vault declaration is an object").clone(),
       )])))
     .provides(vec![ProviderRole::InternalService {
         service_id: session_door::SERVICE_ID.into(),
@@ -1768,7 +1659,15 @@ pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                     description: Some("Report the storage roots this module reads and writes.".to_string()),
                 },
-            ],
+            ].into_iter().chain(preview.then_some(restore_runtime::preview::OPS).into_iter().flatten().map(|name| ManagementOperation {
+                name: name.into(),
+                kind: ManagementOperationKind::Query,
+                description: None,
+            })).chain(preview.then_some(restore_runtime::confirmed::OPS).into_iter().flatten().map(|name| ManagementOperation {
+                name: name.into(),
+                kind: ManagementOperationKind::Mutate,
+                description: None,
+            })).collect(),
             config_schema: json!({ "type": "object" }),
             observability: Vec::new(),
             identity_scope: vec![IdentityScope::Project],

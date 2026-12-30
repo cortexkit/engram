@@ -5,6 +5,21 @@ use super::{
 };
 use rusqlite::{params, OptionalExtension};
 
+impl EngramStore {
+    /// A newer partial or staged backup does not undo an uploaded full one.
+    pub fn has_published_full_backup(&self) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM generations WHERE published=1 AND full_backup=1)",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .map_err(Into::into)
+    }
+}
+
 /// How the capture that produced a generation was started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,6 +180,42 @@ impl EngramStore {
         trigger: Option<GenerationTrigger>,
         scope: GenerationScope,
     ) -> Result<u64, EngramStoreError> {
+        self.record_generation_with_sources(
+            reservation,
+            pub_id,
+            commit_hash,
+            manifest_object_id,
+            key_epoch,
+            chunk_policy,
+            entry_count,
+            staged_bytes,
+            capture_skips,
+            closure_accounting,
+            trigger,
+            scope,
+            None,
+        )
+    }
+
+    /// A capture that reused another backup must keep its exact reservation
+    /// sources across restart, including before the first upload attempt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_generation_with_sources(
+        &self,
+        reservation: GenerationReservation,
+        pub_id: [u8; 16],
+        commit_hash: [u8; 32],
+        manifest_object_id: [u8; 16],
+        key_epoch: u32,
+        chunk_policy: ChunkPolicy,
+        entry_count: u64,
+        staged_bytes: u64,
+        capture_skips: &[GenerationCaptureSkip],
+        closure_accounting: Option<&GenerationClosureAccounting>,
+        trigger: Option<GenerationTrigger>,
+        scope: GenerationScope,
+        sources: Option<&[u8]>,
+    ) -> Result<u64, EngramStoreError> {
         let device_seq = reservation.device_seq;
         let capture_skips_json = serde_json::to_vec(capture_skips).map_err(|error| {
             EngramStoreError::InvalidData(format!("serializing capture skips: {error}"))
@@ -247,6 +298,12 @@ impl EngramStore {
                 ),
                 row.as_slice(),
             )?;
+            if let Some(sources) = sources {
+                conn.execute(
+                    "INSERT INTO publication_sources(pub_id,sources_json) VALUES(?1,?2)",
+                    params![pub_id, sources],
+                )?;
+            }
             if scope == GenerationScope::Partial {
                 // Only a full capture reads every module's catalog, so only one
                 // can prove a rejected catalog was repaired. Move an active

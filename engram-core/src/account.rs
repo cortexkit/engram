@@ -380,6 +380,9 @@ pub struct RecoveredAccount {
     /// The exact RECOVERY_RESET record to reconcile. When `reset_already_landed`
     /// is false, callers must durably witness these bytes before sending them.
     pub reset_record: ControlRecord,
+    /// Public input to the bootstrap derivation. Persist it alongside the exact
+    /// record, never the derived private key. Legacy witnesses have no nonce.
+    pub reset_nonce: Option<[u8; 32]>,
     /// True only when the verified input chain contains `reset_record` byte for
     /// byte. A matching roster shape is deliberately not sufficient evidence.
     pub reset_already_landed: bool,
@@ -440,6 +443,8 @@ pub enum RecoverError {
     /// A witnessed reset's position was occupied by different bytes or its
     /// derived bootstrap identity is not the active roster member anymore.
     ResetConflict,
+    /// The OS could not supply a fresh nonce for a new attempt.
+    EntropyUnavailable,
 }
 
 const RECOVERY_DEVICE_DERIVATION_CONTEXT: &str =
@@ -452,6 +457,7 @@ fn derive_recovery_bytes<const N: usize>(
     parent: &[u8; 32],
     seq: u64,
     label: &[u8],
+    nonce: Option<&[u8; 32]>,
 ) -> [u8; N] {
     // The recovery seed is the PRF key. Every journalled or chain-visible input
     // is public context, so none of it can be inverted into the recovery seed.
@@ -465,6 +471,9 @@ fn derive_recovery_bytes<const N: usize>(
     hasher.update(parent);
     hasher.update(&seq.to_le_bytes());
     hasher.update(label);
+    if let Some(nonce) = nonce {
+        hasher.update(nonce);
+    }
     let mut output = [0u8; N];
     hasher.finalize_xof().fill(&mut output);
     output
@@ -476,6 +485,7 @@ fn derived_recovery_identity(
     keyset_id: &[u8; 16],
     parent: &[u8; 32],
     seq: u64,
+    nonce: Option<&[u8; 32]>,
 ) -> (SigningKey, [u8; 16]) {
     (
         SigningKey::from_bytes(&derive_recovery_bytes(
@@ -485,6 +495,7 @@ fn derived_recovery_identity(
             parent,
             seq,
             b"device-seed",
+            nonce,
         )),
         derive_recovery_bytes(
             recovery_seed,
@@ -493,6 +504,7 @@ fn derived_recovery_identity(
             parent,
             seq,
             b"device-pseudonym",
+            nonce,
         ),
     )
 }
@@ -502,6 +514,7 @@ fn matching_recovery_identity(
     recovery_seed: &[u8; 32],
     account_id: &[u8; 16],
     roster: &RosterState,
+    nonce: Option<&[u8; 32]>,
 ) -> Option<(SigningKey, [u8; 16])> {
     let RecordBody::RecoveryReset {
         new_device_pubkey,
@@ -522,6 +535,7 @@ fn matching_recovery_identity(
         &roster.keyset_id,
         &record.parent,
         record.seq,
+        nonce,
     );
     (device_key.verifying_key().to_bytes() == new_device_pubkey
         && derived_pseudonym == device_pseudonym)
@@ -530,18 +544,38 @@ fn matching_recovery_identity(
 
 /// Total-loss recovery, client side: verify the chain, open the wrapper,
 /// cross-check both directions, then derive the bootstrap device identity from
-/// the portable recovery seed and public chain position.
+/// the portable recovery seed, public chain position and a fresh nonce.
 ///
 /// `pending_reset` is the caller's durable exact-byte witness. When supplied,
 /// it is the only record that may settle the attempt; a different record at its
-/// sequence is a conflict. With no local witness, a fresh machine may resume a
-/// derived reset found on the verified chain.
+/// sequence is a conflict. Use [`recover_account_with_nonce`] to resume a
+/// witness that also has a nonce. Without a local witness, start a new reset.
 pub fn recover_account<'a>(
     chain: &[ControlRecord],
     wrapper_wire: &[u8],
     input: impl Into<RecoveryInput<'a>>,
     account_id: [u8; 16],
     pending_reset: Option<&ControlRecord>,
+    ts: u64,
+) -> Result<RecoveredAccount, RecoverError> {
+    recover_account_with_nonce(
+        chain,
+        wrapper_wire,
+        input,
+        account_id,
+        pending_reset.map(|record| (record, None)),
+        ts,
+    )
+}
+
+/// Open the recovery copy and prepare or reconcile a reset. The nonce, if
+/// present, must be the one persisted with the exact pending record.
+pub fn recover_account_with_nonce<'a>(
+    chain: &[ControlRecord],
+    wrapper_wire: &[u8],
+    input: impl Into<RecoveryInput<'a>>,
+    account_id: [u8; 16],
+    pending_reset: Option<(&ControlRecord, Option<&[u8; 32]>)>,
     ts: u64,
 ) -> Result<RecoveredAccount, RecoverError> {
     let roster = crate::control::verify_chain(chain).map_err(|_| RecoverError::ChainInvalid)?;
@@ -575,15 +609,20 @@ pub fn recover_account<'a>(
         return Err(RecoverError::RecoveryWrapperIncomplete);
     }
 
-    if let Some(pending) = pending_reset {
+    if let Some((pending, nonce)) = pending_reset {
         let pending_wire = crate::control::record_to_bytes(pending);
         if chain
             .iter()
             .any(|record| crate::control::record_to_bytes(record) == pending_wire)
         {
-            let (device_key, device_pseudonym) =
-                matching_recovery_identity(pending, &parsed.recovery_seed, &account_id, &roster)
-                    .ok_or(RecoverError::ResetConflict)?;
+            let (device_key, device_pseudonym) = matching_recovery_identity(
+                pending,
+                &parsed.recovery_seed,
+                &account_id,
+                &roster,
+                nonce,
+            )
+            .ok_or(RecoverError::ResetConflict)?;
             if roster.devices.get(&device_key.verifying_key().to_bytes()) != Some(&device_pseudonym)
             {
                 return Err(RecoverError::ResetConflict);
@@ -593,6 +632,7 @@ pub fn recover_account<'a>(
                 device_key,
                 device_pseudonym,
                 reset_record: pending.clone(),
+                reset_nonce: nonce.copied(),
                 reset_already_landed: true,
                 roster_after: roster,
             });
@@ -604,7 +644,7 @@ pub fn recover_account<'a>(
             return Err(RecoverError::ResetConflict);
         }
         let (device_key, device_pseudonym) =
-            matching_recovery_identity(pending, &parsed.recovery_seed, &account_id, &roster)
+            matching_recovery_identity(pending, &parsed.recovery_seed, &account_id, &roster, nonce)
                 .ok_or(RecoverError::ResetConflict)?;
         let roster_after = crate::control::verify_append(chain, pending)
             .map_err(|_| RecoverError::ResetConflict)?;
@@ -613,35 +653,23 @@ pub fn recover_account<'a>(
             device_key,
             device_pseudonym,
             reset_record: pending.clone(),
+            reset_nonce: nonce.copied(),
             reset_already_landed: false,
             roster_after,
         });
     }
 
-    for record in chain.iter().rev() {
-        let Some((device_key, device_pseudonym)) =
-            matching_recovery_identity(record, &parsed.recovery_seed, &account_id, &roster)
-        else {
-            continue;
-        };
-        if roster.devices.get(&device_key.verifying_key().to_bytes()) == Some(&device_pseudonym) {
-            return Ok(RecoveredAccount {
-                bmks: Zeroizing::new(std::mem::take(&mut parsed.bmks)),
-                device_key,
-                device_pseudonym,
-                reset_record: record.clone(),
-                reset_already_landed: true,
-                roster_after: roster,
-            });
-        }
-    }
-
+    // Two computers can prepare a reset at the same head. They must not
+    // produce the same key even when their clocks and recovery copy agree.
+    let mut nonce = [0; 32];
+    getrandom::getrandom(&mut nonce).map_err(|_| RecoverError::EntropyUnavailable)?;
     let (device_key, device_pseudonym) = derived_recovery_identity(
         &parsed.recovery_seed,
         &account_id,
         &roster.keyset_id,
         &roster.head,
         roster.head_seq + 1,
+        Some(&nonce),
     );
     let reset_record = sign_record(
         roster.head,
@@ -663,6 +691,7 @@ pub fn recover_account<'a>(
         device_key,
         device_pseudonym,
         reset_record,
+        reset_nonce: Some(nonce),
         reset_already_landed: false,
         roster_after,
     })
@@ -832,7 +861,7 @@ mod recover_tests {
     }
 
     #[test]
-    fn recovery_retry_and_fresh_store_reproduce_exact_bootstrap_identity() {
+    fn recovery_retry_reproduces_exact_bootstrap_identity() {
         let _kdf_slot = crate::wrapper::test_support::kdf();
         let (out, account_id, chain) = fixture();
         let first = recover_account(
@@ -844,52 +873,126 @@ mod recover_tests {
             2,
         )
         .unwrap();
-        let first_seed = first.device_key.to_bytes();
-        let first_pubkey = first.device_key.verifying_key().to_bytes();
-        let first_pseudonym = first.device_pseudonym;
         let first_wire = crate::control::record_to_bytes(&first.reset_record);
         assert!(!first.reset_already_landed);
 
-        let witnessed = recover_account(
+        let mut landed_chain = chain.clone();
+        landed_chain.push(first.reset_record.clone());
+        // A fresh store no longer reproduces this identity: only the machine
+        // that persisted the witness and nonce can resume this attempt.
+        for (history, landed) in [(&chain, false), (&landed_chain, true)] {
+            let witnessed = recover_account_with_nonce(
+                history,
+                &out.wrapper_wire,
+                &out.recovery_code,
+                account_id,
+                Some((&first.reset_record, first.reset_nonce.as_ref())),
+                999,
+            )
+            .unwrap();
+            assert!(witnessed.device_key.to_bytes() == first.device_key.to_bytes());
+            assert_eq!(witnessed.device_pseudonym, first.device_pseudonym);
+            assert!(crate::control::record_to_bytes(&witnessed.reset_record) == first_wire);
+            assert_eq!(witnessed.reset_already_landed, landed);
+        }
+    }
+
+    #[test]
+    fn fresh_recovery_does_not_adopt_another_computers_reset() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
+        let (out, account_id, mut chain) = fixture();
+        let prepare = |history: &[ControlRecord]| {
+            recover_account(
+                history,
+                &out.wrapper_wire,
+                &out.recovery_code,
+                account_id,
+                None,
+                2,
+            )
+            .unwrap()
+        };
+        let first = prepare(&chain);
+        let concurrent = prepare(&chain);
+        assert_ne!(
+            first.device_key.verifying_key(),
+            concurrent.device_key.verifying_key()
+        );
+        assert_ne!(first.device_pseudonym, concurrent.device_pseudonym);
+        chain.push(first.reset_record);
+        let next = prepare(&chain);
+        assert!(!next.reset_already_landed);
+        assert_ne!(
+            first.device_key.verifying_key(),
+            next.device_key.verifying_key()
+        );
+        assert_ne!(first.device_pseudonym, next.device_pseudonym);
+        chain.push(next.reset_record);
+        let roster = crate::control::verify_chain(&chain).unwrap();
+        assert_eq!(
+            roster
+                .devices
+                .get(&first.device_key.verifying_key().to_bytes()),
+            Some(&first.device_pseudonym)
+        );
+        assert_eq!(
+            roster
+                .devices
+                .get(&next.device_key.verifying_key().to_bytes()),
+            Some(&next.device_pseudonym)
+        );
+    }
+
+    #[test]
+    fn a_legacy_reset_without_a_nonce_requires_its_exact_local_witness() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
+        let (out, account_id, mut chain) = fixture();
+        let roster = crate::control::verify_chain(&chain).unwrap();
+        let (key, pseudonym) = derived_recovery_identity(
+            &out.recovery_key.to_bytes(),
+            &account_id,
+            &roster.keyset_id,
+            &roster.head,
+            1,
+            None,
+        );
+        let reset = sign_record(
+            roster.head,
+            1,
+            &out.recovery_key,
+            RecordBody::RecoveryReset {
+                new_device_pubkey: key.verifying_key().to_bytes(),
+                device_pseudonym: pseudonym,
+                recovery_authority_pubkey: roster.recovery_authority,
+                wrapper_epoch: 0,
+                ts: 2,
+            },
+        );
+        chain.push(reset.clone());
+        let resumed = recover_account(
             &chain,
             &out.wrapper_wire,
             &out.recovery_code,
             account_id,
-            Some(&first.reset_record),
-            999,
+            Some(&reset),
+            3,
         )
         .unwrap();
-        assert_eq!(witnessed.device_key.to_bytes(), first_seed);
-        assert_eq!(
-            witnessed.device_key.verifying_key().to_bytes(),
-            first_pubkey
-        );
-        assert_eq!(witnessed.device_pseudonym, first_pseudonym);
-        assert_eq!(
-            crate::control::record_to_bytes(&witnessed.reset_record),
-            first_wire
-        );
-        assert!(!witnessed.reset_already_landed);
-
-        let mut landed_chain = chain;
-        landed_chain.push(first.reset_record);
-        let portable = recover_account(
-            &landed_chain,
+        assert!(resumed.reset_already_landed);
+        assert!(resumed.reset_nonce.is_none());
+        assert_eq!(resumed.device_key.verifying_key(), key.verifying_key());
+        let stranger = recover_account(
+            &chain,
             &out.wrapper_wire,
             &out.recovery_code,
             account_id,
             None,
-            1_000,
+            3,
         )
         .unwrap();
-        assert_eq!(portable.device_key.to_bytes(), first_seed);
-        assert_eq!(portable.device_key.verifying_key().to_bytes(), first_pubkey);
-        assert_eq!(portable.device_pseudonym, first_pseudonym);
-        assert_eq!(
-            crate::control::record_to_bytes(&portable.reset_record),
-            first_wire
-        );
-        assert!(portable.reset_already_landed);
+        assert!(!stranger.reset_already_landed);
+        assert_ne!(stranger.device_key.verifying_key(), key.verifying_key());
+        assert_eq!(stranger.reset_record.seq, 2);
     }
 
     #[test]

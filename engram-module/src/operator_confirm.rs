@@ -9,7 +9,7 @@ use subc_protocol::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{control_flags, ModuleError};
+use crate::{control_flags, management::app_causes::AppContext, ModuleError};
 
 /// The daemon didn't answer at all.
 pub(crate) const TIMED_OUT: &str = "confirmation_timeout";
@@ -74,6 +74,7 @@ impl Refusal {
         &self,
         writer: &mpsc::Sender<Frame>,
         request: &Frame,
+        app: Option<AppContext>,
     ) -> Result<(), ModuleError> {
         let mut body = serde_json::to_value(ErrorBody::new(self.code, REFUSAL_MESSAGE))
             .map_err(ModuleError::Json)?;
@@ -86,6 +87,7 @@ impl Refusal {
             header.epoch,
             header.corr,
             body,
+            app.map(|app| app.classify(self.code)),
         )
         .await
     }
@@ -149,6 +151,46 @@ impl Connection {
         if !self.supported {
             return Err(failed("unsupported_control_frame"));
         }
+        let body = serde_json::to_vec(&confirmation_request(
+            summary,
+            request.header.channel,
+            request.header.epoch,
+            routine_operation,
+        ))
+        .map_err(|_| failed("encode_failed"))?;
+        let reply = self
+            .request(writer, request.header.ver, body, Duration::from_secs(290))
+            .await?;
+        match reply.header.ty {
+            FrameType::Response => match (
+                serde_json::from_slice::<OperatorConfirmReply>(&reply.body),
+                serde_json::from_slice::<serde_json::Value>(&reply.body),
+            ) {
+                (Ok(reply), Ok(fields))
+                    if reply == OperatorConfirmReply::confirmed()
+                        && fields.as_object().is_some_and(|fields| fields.len() == 2) =>
+                {
+                    Ok(())
+                }
+                _ => Err(unavailable("invalid_confirmation_reply")),
+            },
+            FrameType::Error => match serde_json::from_slice::<ErrorBody>(&reply.body) {
+                Ok(error) => Err(Refusal::from_daemon(error)),
+                Err(_) => Err(unavailable("invalid_confirmation_error")),
+            },
+            _ => Err(unavailable("invalid_confirmation_frame")),
+        }
+    }
+
+    // Outgoing control calls on a registered connection share correlation ids
+    // and the frame loop, even when they are not asking for operator presence.
+    pub(crate) async fn request(
+        &self,
+        writer: &mpsc::Sender<Frame>,
+        version: u8,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Frame, Refusal> {
         let (corr, receiver) = {
             let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             if pending.closed {
@@ -168,19 +210,12 @@ impl Connection {
             connection: self,
             writer,
             corr,
-            version: request.header.ver,
+            version,
             sent: false,
             terminal: false,
         };
-        let body = serde_json::to_vec(&confirmation_request(
-            summary,
-            request.header.channel,
-            request.header.epoch,
-            routine_operation,
-        ))
-        .map_err(|_| failed("encode_failed"))?;
         let frame = Frame::build_with_version(
-            request.header.ver,
+            version,
             FrameType::Request,
             control_flags(),
             0,
@@ -189,7 +224,7 @@ impl Connection {
             body,
         )
         .map_err(|_| failed("frame_failed"))?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(290);
+        let deadline = tokio::time::Instant::now() + timeout;
         tokio::time::timeout_at(deadline, writer.send(frame))
             .await
             .map_err(|_| unavailable("egress_timeout"))?
@@ -200,27 +235,7 @@ impl Connection {
             .map_err(|_| unavailable(TIMED_OUT))?
             .map_err(|_| unavailable("connection_closed"))?;
         guard.terminal = true;
-        match reply.header.ty {
-            FrameType::Response => {
-                match (
-                    serde_json::from_slice::<OperatorConfirmReply>(&reply.body),
-                    serde_json::from_slice::<serde_json::Value>(&reply.body),
-                ) {
-                    (Ok(reply), Ok(fields))
-                        if reply == OperatorConfirmReply::confirmed()
-                            && fields.as_object().is_some_and(|fields| fields.len() == 2) =>
-                    {
-                        Ok(())
-                    }
-                    _ => Err(unavailable("invalid_confirmation_reply")),
-                }
-            }
-            FrameType::Error => match serde_json::from_slice::<ErrorBody>(&reply.body) {
-                Ok(error) => Err(Refusal::from_daemon(error)),
-                Err(_) => Err(unavailable("invalid_confirmation_error")),
-            },
-            _ => Err(unavailable("invalid_confirmation_frame")),
-        }
+        Ok(reply)
     }
 }
 
@@ -765,7 +780,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            refusal.send(&writer, &request()).await.unwrap();
+            refusal.send(&writer, &request(), None).await.unwrap();
             let frame = outgoing.recv().await.unwrap();
             let body: Value = serde_json::from_slice(&frame.body).unwrap();
             assert_eq!(

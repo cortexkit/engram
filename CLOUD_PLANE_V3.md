@@ -31,6 +31,7 @@ compatibility with the retired cloud plane.
 8. [Clean start and account purge](#clean-start-and-account-purge)
 9. [Metering and operational state](#metering-and-operational-state)
 10. [Implementation boundaries](#implementation-boundaries)
+11. [Restore preview before enrollment](#restore-preview-before-enrollment)
 
 ## Boundaries and storage
 
@@ -94,6 +95,13 @@ The daemon persists its reservation, exact claim replies and per-object upload
 receipts, so interruption can resume the same publication. Its sender is
 [`cloud/publish.rs`](engram-module/src/cloud/publish.rs); the Worker
 implementation is [`v3/publish.rs`](engram-worker/src/v3/publish.rs).
+
+Current Workers report `backup_object_limit: 131072` in the plane-3 `/health`
+reply. A valid plane-3 reply without that member reports the original limit of
+65,536. A client checks this before uploading a larger staged backup; if the
+service cannot accept it, the backup and its progress stay local under the same
+ordering and supersession rules as an ordinary backup. The client uses its own
+object limit during capture; the public cloud must support it before release.
 
 1. **Reserve** (`v3.reserve`) names the publication, byte allotment, expiry and
    source generations. Sources must be `Retained` at admission. A reservation
@@ -181,6 +189,17 @@ than the second-sighting grace by 5 minutes. An extended reservation can last
 longer than that grace; its objects are protected by the open claim batches,
 which every mark and every deletion claim reads. This invariant does not apply to
 the separate quarantine grace ([constants](engram-core/src/cloud/v3/decide.rs#L17-L20)).
+
+Settlement also finds due open session claims through the indexed state,
+domain and expiry columns. It moves a bounded page into resolution, then
+rearms for the next expiry if there is one. New session claims arm only the
+shared expiry task, and a save does not modify it. A legacy per-claim task can
+still run, but does not settle a batch again if the indexed page got there
+first. Session index declarations keep their own expiry tasks.
+
+Once the Worker admits claims without per-claim tasks, do not roll back past
+the Worker that introduced indexed session expiry. Earlier Workers can run
+the shared publication task but cannot find those open session claims.
 
 Wrapper bytes are a separate register, not backup-object rows. The value
 survives a backup wipe by recomputation from kept rows; metering derives object
@@ -1008,6 +1027,13 @@ health information; it is not a per-object reclamation listing. See
 [`state_fields`](engram-worker/src/v3/sweep.rs#L291-L340) and
 [`rows_sql.rs`](engram-worker/src/rows_sql.rs#L1095-L1117).
 
+`/state` includes `max_quota_bytes` alongside the stored `quota_bytes`. The
+Worker caps a new quota or an increase at 100,000,000,000 bytes by default;
+the `ENGRAM_ACCOUNT_LIMITS` secret can replace that cap per account. A refusal
+is HTTP 409 `quota_above_account_limit`, with `detail.maxQuotaBytes` and the
+requested `detail.quotaBytes`. An existing quota above the cap is unchanged
+and still governs upload admission.
+
 ## Implementation boundaries
 
 The built system does **not** reconstruct an account from generation mirrors,
@@ -1027,3 +1053,23 @@ operation or `/reclamation` route in the served cloud-plane registry. See
 lease reducers and session-format readers are still used by v3; neither is a
 session DO or a second cloud protocol. The set backend is DO-BLOB only; no R2
 SetStore, paged mark or device cross-check audit is claimed here.
+
+## Restore preview before enrollment
+
+With `ENGRAM_RESTORE_PREVIEW=1`, a computer let into the account can list
+restorable backups and fetch encrypted manifests and index pieces before it
+enrolls in Engram. The edge verifies an account-issued restore token. The
+account Durable Object checks a current recovery-key signature binding the
+account, control head and token ID on every read, including before the edge
+fetches an object from R2. Erasure, purge, wipe and a moved head refuse reads.
+The deployment configuration sets it.
+
+Preview does not write the control history, pin backups or report product
+restore bytes. The recovery copy and signed recovery reset can use the same
+token. The reset additionally requires the account service to confirm live
+computer-key status, and checks the parent again in the write. Account JWTs
+remain accepted on those two routes until a client using restore tokens ships;
+that transition precedes the first release of this flow in the CLI (`ck restore`).
+The chain stays available on account sign-in. Confirmation is a decision in the
+local program, not a guarantee imposed by the cloud. See the
+[wire contract and examples](engram-worker/contract-samples/engram-restore-preview-v1/README.md).

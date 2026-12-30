@@ -14,6 +14,11 @@ use engram_worker_harness::{self as runtime, V2Credential, WorkerClient, WorkerH
 use reqwest::blocking::Response;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "v3_publish/backup_source.rs"]
+mod backup_source;
+#[path = "v3_publish/object_cap.rs"]
+mod object_cap;
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -124,6 +129,9 @@ impl Account {
         runtime::local_http_client().build().unwrap()
     }
     fn post(&self, request: Request) -> Response {
+        self.request(request).send().unwrap()
+    }
+    fn request(&self, request: Request) -> reqwest::blocking::RequestBuilder {
         self.http()
             .post(self.url("publish"))
             .bearer_auth(self.client.worker_token().unwrap())
@@ -135,8 +143,6 @@ impl Account {
                 })
                 .unwrap(),
             )
-            .send()
-            .unwrap()
     }
     fn ok(&self, request: Request) -> Reply {
         let r = self.post(request);
@@ -171,6 +177,14 @@ impl Account {
         }
     }
     fn put(&self, claim: &PublishClaim, bytes: &[u8], header: &ClaimHeader) -> Response {
+        self.put_request(claim, bytes, header).send().unwrap()
+    }
+    fn put_request(
+        &self,
+        claim: &PublishClaim,
+        bytes: &[u8],
+        header: &ClaimHeader,
+    ) -> reqwest::blocking::RequestBuilder {
         self.http()
             .put(format!(
                 "{}/o/{}",
@@ -180,8 +194,6 @@ impl Account {
             .bearer_auth(self.client.worker_token().unwrap())
             .header(CLAIM_HEADER, header.encode())
             .body(bytes.to_vec())
-            .send()
-            .unwrap()
     }
     fn upload(&self, p: u8, seq: u64, objects: &[(PublishClaim, Vec<u8>)]) -> Vec<Upload> {
         let (batch_id, expires_at, receipts) =
@@ -752,7 +764,9 @@ fn declaration_budget_accepts_exact_cap_and_refuses_one_more_byte() {
         .map(|i| Entry {
             pseudonym: id(i + 1),
             disposition: 0,
-            members: (0..256).map(|n| id((i % 256) * 256 + n)).collect(),
+            members: (0..256)
+                .map(|n| id((i % (MAX_CLOSURE / 256)) * 256 + n))
+                .collect(),
         })
         .collect();
     let uploads = (0..MAX_CLOSURE)
@@ -813,7 +827,181 @@ fn declaration_budget_accepts_exact_cap_and_refuses_one_more_byte() {
     refusal(a.page(&excess), "invalid_input");
 }
 
-fn measure_fleet_commit(memberships: usize) {
+fn numbered(n: u64) -> [u8; 16] {
+    u128::from(n).to_be_bytes()
+}
+
+/// `memberships` spread over 170 entries, naming objects 2 up to `objects` in
+/// turn. Object 1 is the manifest, which belongs to no entry.
+fn fleet_entries(objects: u64, memberships: usize) -> Vec<Entry> {
+    let mut next = 0;
+    (0..170usize)
+        .map(|index| {
+            let count = memberships / 170 + usize::from(index < memberships % 170);
+            let mut members = (next..next + count)
+                .map(|n| numbered(n as u64 % (objects - 1) + 2))
+                .collect::<Vec<_>>();
+            next += count;
+            members.sort();
+            Entry {
+                pseudonym: numbered(index as u64 + 1),
+                disposition: 0,
+                members,
+            }
+        })
+        .collect()
+}
+
+struct MeasuredCommit {
+    status: u16,
+    body: String,
+    wasm_bytes: u64,
+}
+
+impl Account {
+    /// Upload receipts for a stored claim batch, minted without the PUTs that
+    /// normally earn them.
+    fn minted_receipts(&self, p: u8, seq: u64) -> (Hex<16>, Vec<Hex<16>>) {
+        let response = self.client.post_v2(self.id, "test-v3", &serde_json::json!({
+            "operation":"sweep_fixture","data":{"action":"upload_receipts","pub_id":hex(&[p;16]),"batch_seq":seq},
+        }), V2Credential::WorkerToken).unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+        #[derive(serde::Deserialize)]
+        struct Receipts {
+            batch_id: Hex<16>,
+            receipts: Vec<Hex<16>>,
+        }
+        let reply: Receipts = serde_json::from_value(response.json().unwrap()).unwrap();
+        (reply.batch_id, reply.receipts)
+    }
+
+    /// Store a declaration of any size, page by page.
+    fn stage_pages(
+        &self,
+        p: u8,
+        rank: u64,
+        manifest: [u8; 16],
+        expected: Option<[u8; 16]>,
+        declaration: &Declaration,
+    ) -> Begin {
+        let counts = Counts {
+            entries: declaration.entries.len() as u64,
+            members: declaration
+                .entries
+                .iter()
+                .map(|e| e.members.len() as u64)
+                .sum(),
+            uploads: declaration.uploads.len() as u64,
+        };
+        let pages = declaration
+            .encode()
+            .unwrap()
+            .chunks(publication::PAGE_MAX - publication::PAGE_HEADER)
+            .enumerate()
+            .map(|(index, bytes)| {
+                Page {
+                    pub_id: [p; 16],
+                    page_index: index as u64,
+                    control_head: self.head,
+                    payload: bytes.to_vec(),
+                }
+                .encode()
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let begin = Begin {
+            size_bytes: None,
+            pub_id: Hex([p; 16]),
+            device: Hex(self.device),
+            rank,
+            manifest_id: Hex(manifest),
+            expected_manifest_id: expected.map(Hex),
+            head_hash: Hex([p; 32]),
+            entry_count: counts.entries,
+            member_count: counts.members,
+            upload_count: counts.uploads,
+            page_count: pages.len() as u64,
+            commitment: Hex(publication::commitment(
+                [p; 16],
+                self.device,
+                rank,
+                counts,
+                self.head,
+                &pages,
+            )
+            .unwrap()),
+        };
+        self.ok(Request::CommitBegin(begin.clone()));
+        for page in &pages {
+            assert_ok(self.page(page));
+        }
+        begin
+    }
+
+    /// Start a cold isolate on the durable state. WASM memory never shrinks, so
+    /// this keeps what a fixture allocated out of the next measurement.
+    fn reopen(&mut self) {
+        self.harness.restart().unwrap();
+        self.client = self.harness.client_for_account(self.id).unwrap();
+        self.client
+            .mint_worker_token(self.id, &SigningKey::from_bytes(&[0x32; 32]), self.head, 0)
+            .unwrap();
+        self.hook(serde_json::json!({"operation":"manual_alarms","paused":true}));
+    }
+
+    fn measured_commit(&mut self, label: &str, begin: &Begin) -> MeasuredCommit {
+        self.reopen();
+        let started = std::time::Instant::now();
+        // Only the measurement decides whether a commit is too slow.
+        let response = self
+            .request(Account::commit_request(begin))
+            .timeout(std::time::Duration::from_secs(600))
+            .send()
+            .unwrap();
+        let wall_ms = started.elapsed().as_millis();
+        let wasm_bytes = response
+            .headers()
+            .get("x-engram-wasm-memory-bytes")
+            .expect("WASM memory counter")
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let status = response.status().as_u16();
+        let body = response.text().unwrap();
+        eprintln!(
+            "PUBLISH_SCALE case={label} entries={} memberships={} uploads={} pages={} status={status} wasm_linear_peak_bytes={wasm_bytes} wall_ms={wall_ms} isolate_heap_bytes=unavailable cpu_ms=unavailable",
+            begin.entry_count, begin.member_count, begin.upload_count, begin.page_count
+        );
+        MeasuredCommit {
+            status,
+            body,
+            wasm_bytes,
+        }
+    }
+
+    /// Commit, require success within the memory limit, and require the same
+    /// answer to a repeated request.
+    fn commit_within_memory(&mut self, label: &str, begin: &Begin) {
+        let commit = self.measured_commit(label, begin);
+        assert_eq!(commit.status, 200, "{}", commit.body);
+        let reply = Reply::HeadCasCommitted {
+            manifest_id: begin.manifest_id,
+            rank: begin.rank,
+        };
+        assert_eq!(serde_json::from_str::<Reply>(&commit.body).unwrap(), reply);
+        assert!(
+            commit.wasm_bytes < 96 * 1024 * 1024,
+            "commit used {} WASM bytes; leave headroom below the 128 MiB isolate limit",
+            commit.wasm_bytes
+        );
+        assert_eq!(self.ok(Account::commit_request(begin)), reply);
+    }
+}
+
+/// Publish a first generation of `objects` objects. The claim batches are
+/// written by a fixture and the upload receipts are minted, not earned by PUTs.
+fn measure_fleet_commit(objects: u64, memberships: usize) -> Account {
     use engram_core::cloud::v3::publish_wire::MAX_CLOSURE;
     let mut a = Account::with_quota(72 * 1024 * 1024 * 1024);
     a.hook(serde_json::json!({"operation":"manual_alarms","paused":true}));
@@ -824,26 +1012,17 @@ fn measure_fleet_commit(memberships: usize) {
         sources: vec![],
     });
     let mut uploads = Vec::new();
-    for seq in 0..16u64 {
+    for seq in 0..objects / 4096 {
         a.hook(serde_json::json!({"operation":"publish_batch","data":{
             "pub_id":hex(&[1;16]),"device":hex(&a.device),"seq":seq,
         }}));
-        let response = a.client.post_v2(a.id, "test-v3", &serde_json::json!({
-            "operation":"sweep_fixture","data":{"action":"upload_receipts","pub_id":hex(&[1;16]),"batch_seq":seq},
-        }), V2Credential::WorkerToken).unwrap();
-        assert_eq!(response.status, 200, "{}", response.text());
-        #[derive(serde::Deserialize)]
-        struct Receipts {
-            batch_id: Hex<16>,
-            receipts: Vec<Hex<16>>,
-        }
-        let receipts: Receipts = serde_json::from_value(response.json().unwrap()).unwrap();
-        assert_eq!(receipts.receipts.len(), 4096);
-        for (offset, receipt) in receipts.receipts.into_iter().enumerate() {
+        let (batch_id, receipts) = a.minted_receipts(1, seq);
+        assert_eq!(receipts.len(), 4096);
+        for (offset, receipt) in receipts.into_iter().enumerate() {
             let n = seq * 4096 + offset as u64 + 1;
             uploads.push(Upload {
                 claim: PublishClaim {
-                    object_id: (n as u128).to_be_bytes(),
+                    object_id: numbered(n),
                     object_type: if n == 1 {
                         ObjectType::Manifest
                     } else {
@@ -852,119 +1031,28 @@ fn measure_fleet_commit(memberships: usize) {
                     wire_len: 71 * 1024 * 1024 * 1024 / MAX_CLOSURE,
                     wire_b3: [0x51; 32],
                 },
-                batch_id: receipts.batch_id.0,
+                batch_id: batch_id.0,
                 receipt: receipt.0,
             });
         }
     }
-    let mut next = 0;
-    let entries = (0..170usize)
-        .map(|index| {
-            let count = memberships / 170 + usize::from(index < memberships % 170);
-            let mut members = (next..next + count)
-                .map(|n| ((n % (MAX_CLOSURE as usize - 1) + 2) as u128).to_be_bytes())
-                .collect::<Vec<_>>();
-            next += count;
-            members.sort();
-            Entry {
-                pseudonym: (index as u128 + 1).to_be_bytes(),
-                disposition: 0,
-                members,
-            }
-        })
-        .collect::<Vec<_>>();
-    let declaration = Declaration { entries, uploads };
-    let payload = declaration.encode().unwrap();
-    let counts = Counts {
-        entries: 170,
-        members: memberships as u64,
-        uploads: MAX_CLOSURE,
+    let declaration = Declaration {
+        entries: fleet_entries(objects, memberships),
+        uploads,
     };
-    let pages = payload
-        .chunks(publication::PAGE_MAX - publication::PAGE_HEADER)
-        .enumerate()
-        .map(|(index, bytes)| {
-            Page {
-                pub_id: [1; 16],
-                page_index: index as u64,
-                control_head: a.head,
-                payload: bytes.to_vec(),
-            }
-            .encode()
-            .unwrap()
-        })
-        .collect::<Vec<_>>();
-    let begin = Begin {
-        size_bytes: None,
-        pub_id: Hex([1; 16]),
-        device: Hex(a.device),
-        rank: 1,
-        manifest_id: Hex(1u128.to_be_bytes()),
-        expected_manifest_id: None,
-        head_hash: Hex([1; 32]),
-        entry_count: counts.entries,
-        member_count: counts.members,
-        upload_count: counts.uploads,
-        page_count: pages.len() as u64,
-        commitment: Hex(
-            publication::commitment([1; 16], a.device, 1, counts, a.head, &pages).unwrap(),
-        ),
-    };
-    a.ok(Request::CommitBegin(begin.clone()));
-    for page in &pages {
-        assert_ok(a.page(page));
-    }
-    // Fixture construction and staging do not belong to the commit's high-water
-    // measurement. A cold isolate reloads exactly the durable production state.
-    a.harness.restart().unwrap();
-    a.client = a.harness.client_for_account(a.id).unwrap();
-    a.client
-        .mint_worker_token(a.id, &SigningKey::from_bytes(&[0x32; 32]), a.head, 0)
-        .unwrap();
-    a.hook(serde_json::json!({"operation":"manual_alarms","paused":true}));
-    let started = std::time::Instant::now();
-    let response = a.post(Account::commit_request(&begin));
-    let wall_ms = started.elapsed().as_millis();
-    let memory = response
-        .headers()
-        .get("x-engram-wasm-memory-bytes")
-        .expect("WASM memory counter")
-        .to_str()
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
-    let status = response.status();
-    let body = response.text().unwrap();
-    eprintln!("PUBLISH_SCALE closure={MAX_CLOSURE} entries=170 memberships={memberships} uploads={MAX_CLOSURE} declaration_bytes={} wasm_linear_peak_bytes={memory} wall_ms={wall_ms} isolate_heap_bytes=unavailable cpu_ms=unavailable", payload.len());
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        serde_json::from_str::<Reply>(&body).unwrap(),
-        Reply::HeadCasCommitted {
-            manifest_id: begin.manifest_id,
-            rank: 1
-        }
-    );
-    assert!(
-        memory < 96 * 1024 * 1024,
-        "commit used {memory} WASM bytes; leave headroom below the 128 MiB isolate limit"
-    );
-    assert_eq!(
-        a.ok(Account::commit_request(&begin)),
-        Reply::HeadCasCommitted {
-            manifest_id: begin.manifest_id,
-            rank: 1
-        }
-    );
+    let begin = a.stage_pages(1, 1, numbered(1), None, &declaration);
+    a.commit_within_memory("new", &begin);
+    a
 }
 
 #[test]
 fn fleet_sized_commit_measures_wasm_memory_and_wall_time() {
-    measure_fleet_commit(65_535);
+    measure_fleet_commit(65_536, 65_535);
 }
 
 #[test]
 fn membership_cap_commit_measures_wasm_memory_and_wall_time() {
-    measure_fleet_commit(1_048_576);
+    measure_fleet_commit(65_536, 1_048_576);
 }
 
 #[test]

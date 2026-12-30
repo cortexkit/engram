@@ -36,7 +36,7 @@ fn name_primary(state: &EngramState, worker: &WorkerHarness) {
     });
 }
 
-fn join(
+pub(super) fn join(
     a: &EngramState,
     b: &EngramState,
     worker: &WorkerHarness,

@@ -137,7 +137,7 @@ fn publication_declaration_accepts_each_admission_boundary() {
         PublishClaim, PUBLICATION_ENTRY_CAP, PUBLICATION_OBJECT_CAP, PUBLICATION_SUPPORT_CAP,
     };
     assert_eq!(PUBLICATION_ENTRY_CAP, 4_096);
-    assert_eq!(PUBLICATION_OBJECT_CAP, 65_536);
+    assert_eq!(PUBLICATION_OBJECT_CAP, 131_072);
     assert_eq!(PUBLICATION_SUPPORT_CAP, 1_048_576);
     let mut declaration = PublicationDeclaration {
         entries: (0..4_096u128)
@@ -151,43 +151,38 @@ fn publication_declaration_accepts_each_admission_boundary() {
         support: vec![],
     };
     assert_eq!(declaration.validate(), Ok(()));
-    declaration.entries = vec![PublicationEntry {
-        entry_pseudonym: [1; 16],
-        disposition: PublicationDisposition::Captured,
-        object_count: 65_536,
-    }];
-    declaration.closure = (0..65_536u128)
-        .map(|id| PublishClaim {
-            object_id: id.to_le_bytes(),
-            object_type: 0,
-            wire_len: 0,
-            wire_b3: [0; 32],
-        })
-        .collect();
-    declaration.support = declaration
-        .closure
-        .iter()
-        .map(|member| PublicationSupport {
-            entry_pseudonym: [1; 16],
-            object_id: member.object_id,
-        })
-        .collect();
-    assert_eq!(declaration.validate(), Ok(()));
-    for id in 2..=16u8 {
-        declaration.entries.push(PublicationEntry {
-            entry_pseudonym: [id; 16],
-            disposition: PublicationDisposition::Captured,
-            object_count: 65_536,
-        });
-        declaration
-            .support
-            .extend(declaration.closure.iter().map(|member| PublicationSupport {
+    // The former object cap, then the current one: both reach the support cap
+    // when enough entries share every object.
+    for (objects, entries) in [(65_536u64, 16u8), (131_072, 8)] {
+        declaration.entries.clear();
+        declaration.support.clear();
+        declaration.closure = (0..u128::from(objects))
+            .map(|id| PublishClaim {
+                object_id: id.to_le_bytes(),
+                object_type: 0,
+                wire_len: 0,
+                wire_b3: [0; 32],
+            })
+            .collect();
+        for id in 1..=entries {
+            declaration.entries.push(PublicationEntry {
                 entry_pseudonym: [id; 16],
-                object_id: member.object_id,
-            }));
+                disposition: PublicationDisposition::Captured,
+                object_count: objects,
+            });
+            declaration
+                .support
+                .extend(declaration.closure.iter().map(|member| PublicationSupport {
+                    entry_pseudonym: [id; 16],
+                    object_id: member.object_id,
+                }));
+            if id == 1 {
+                assert_eq!(declaration.validate(), Ok(()));
+            }
+        }
+        assert_eq!(declaration.support.len(), 1_048_576);
+        assert_eq!(declaration.validate(), Ok(()));
     }
-    assert_eq!(declaration.support.len(), 1_048_576);
-    assert_eq!(declaration.validate(), Ok(()));
 }
 
 /// A small declaration spanning more than one page: two entries (one

@@ -15,9 +15,19 @@ unchanged and describe the pre-setup fields.
 the backup and fell out of it: its current setup, with the way back in. `when` is
 not part of a reply: it says when the state comes.
 
+`invitation.json` records the Desktop-only `setup.invitation` field on overview
+replies and items from an already-open overview watch. It distinguishes pending
+or invalid evidence from a definite invitation or refusal. A fresh eligibility
+read checks access before credit, so `out_of_credit` means backup is open to
+the account. A credit error alone from the vault or an upload proves nothing.
+Existing backups omit the field. The POST refusal example shows that a
+previous invitation does not authorize turning on backup.
+
 To regenerate and verify the replies:
 
 ```sh
 UPDATE_ENGRAM_BACKUP_ENABLE_SAMPLES=1 cargo test --locked -p engram-module --bin ck-engram samples_match_management_frames
 cargo test --locked -p engram-module --bin ck-engram samples_match_management_frames
+UPDATE_ENGRAM_BACKUP_ENABLE_SAMPLES=1 cargo test --locked -p engram-module --bin ck-engram invitation_evidence_matches_management_recording
+cargo test --locked -p engram-module --bin ck-engram invitation_evidence_matches_management_recording
 ```

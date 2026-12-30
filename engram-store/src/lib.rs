@@ -28,7 +28,9 @@
 //!   module-level reasons. (Created as `capture_refusal_*` by migration 22,
 //!   when a rejected descriptor refused the whole capture; renamed by 52.)
 
-use cortexkit_store::{open_sqlite, Migration, StoreError};
+#[cfg(test)]
+use cortexkit_store::open_sqlite;
+use cortexkit_store::{Migration, StoreError};
 use cortexkit_store_types::StorageDescriptor;
 use rusqlite::{params, types::Type, OptionalExtension};
 use std::collections::BTreeMap;
@@ -41,6 +43,7 @@ pub use generation_capture::{FullBackupSize, GenerationScope, GenerationTrigger}
 mod log_limit;
 pub use log_limit::LogLimit;
 mod newest_backup;
+mod open_check;
 pub use newest_backup::{EarlierWipes, COPIED_COMPUTER_CODE};
 mod retention;
 mod session_history;
@@ -70,9 +73,12 @@ mod container_replacement;
 pub use container_replacement::{ComparedCloudCopy, CopyComparison};
 mod enrollment;
 pub use enrollment::*;
+mod earlier_copy;
 mod generation_skip;
 mod publication_extension;
-pub use generation_skip::{GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip};
+pub use generation_skip::{
+    EarlierCopy, GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip,
+};
 pub use publication_extension::WaitingReservation;
 pub mod archives;
 pub mod hub_cuts;
@@ -2693,23 +2699,13 @@ impl EngramStore {
         descriptor: &StorageDescriptor,
         chain: &'static [Migration],
     ) -> Result<Self, EngramStoreError> {
-        let inner = SharedConnection::new(open_sqlite(descriptor)?);
-        // Migration 36 removed the generic append journal. An unfinished old
-        // operation must be recovered by its original binary before that journal
-        // can be dropped; a later migration cannot rescue already-deleted bytes.
-        let pending_legacy = inner.with_conn(|conn| {
-            let exists = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_control_appends')", [], |row| row.get::<_, bool>(0))?;
-            if exists { conn.query_row("SELECT EXISTS(SELECT 1 FROM pending_control_appends)", [], |row| row.get::<_, bool>(0)) } else { Ok(false) }
-        })?;
-        if pending_legacy {
-            return Err(EngramStoreError::PendingLegacyControlAppends);
-        }
+        let inner = open_check::open(descriptor, chain)?;
         let outcome = inner.migrate(NS, chain)?;
         ceremony_scrub::finish(&inner)?;
         // Migration 58 schedules the one-time wipe of the old backup plane;
         // it runs here, in one transaction with the removal of its marker.
-        inner.with_conn_fenced(|conn| {
-            let scheduled = conn
+        let scheduled = inner.with_conn(|conn| {
+            conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='backup_plane_wipe_pending')",
                     [],
@@ -2724,12 +2720,11 @@ impl EngramStore {
                         [],
                         |row| row.get::<_, bool>(0),
                     )
-                })?;
-            if scheduled {
-                wipe_backup_plane_rows(conn)?;
-            }
-            Ok(())
+                })
         })?;
+        if scheduled {
+            inner.with_conn_fenced(|conn| wipe_backup_plane_rows(conn))?;
+        }
         // Schema 47 removes obsolete tables and columns, so older binaries
         // cannot safely query this store. A later schema can also introduce
         // serialized values this binary cannot decode.
@@ -2747,6 +2742,11 @@ impl EngramStore {
             session_changes: Default::default(),
             renewable_lease_hint: Default::default(),
         })
+    }
+
+    /// True once any connection has reported SQLite corruption in this store.
+    pub fn damage_seen(&self) -> bool {
+        self.inner.damage_seen()
     }
 
     /// Bind background work to the current enrolment without holding a lock
@@ -5046,47 +5046,6 @@ impl EngramStore {
             Ok(())
         })?;
         Ok(())
-    }
-
-    pub fn rotate_publication_attempt(
-        &self,
-        generation_seq: u64,
-        expected_pub_id: [u8; 16],
-        next_pub_id: [u8; 16],
-    ) -> Result<PublicationAttemptRow, EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            let changed = conn.execute(
-                "UPDATE publication_attempts
-                 SET pub_id=?1,attempt=attempt+1
-                 WHERE generation_seq=?2 AND pub_id=?3",
-                params![next_pub_id, sql_u64(generation_seq)?, expected_pub_id],
-            )?;
-            let stored = conn.query_row(
-                "SELECT pub_id,attempt FROM publication_attempts WHERE generation_seq=?1",
-                params![sql_u64(generation_seq)?],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
-            )?;
-            if changed == 0 && stored.0 != next_pub_id.to_vec() {
-                return Err(store_conflict("publication attempt identity changed"));
-            }
-            for table in [
-                "publication_claim_batches",
-                "publication_reservations",
-                "publication_sources",
-                "publication_upload_receipts",
-            ] {
-                conn.execute(
-                    &format!("DELETE FROM {table} WHERE pub_id=?1"),
-                    params![expected_pub_id],
-                )?;
-            }
-            Ok(PublicationAttemptRow {
-                generation_seq,
-                pub_id: fixed_bytes(stored.0, "publication attempt id")?,
-                attempt: u32::try_from(stored.1)
-                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, stored.1))?,
-            })
-        })
     }
 
     /// Note objects that no later backup may reuse, because the cloud lost,
@@ -8515,6 +8474,11 @@ mod tests {
                     projected_objects: 73_253,
                     limit: 65_484,
                     carried: true,
+                    earlier_copy: Some(EarlierCopy::InBackup {
+                        generation: 7,
+                        manifest_object_id: [0x41; 16],
+                        read_at_ms: 1_800_000_000_123,
+                    }),
                 }),
             },
         ];

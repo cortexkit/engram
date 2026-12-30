@@ -682,16 +682,25 @@ fn claim_admission_caps_reservation_and_account_and_drains_across_restart() {
         })
     };
     for owner in 1..=5 {
-        a.reserve(owner, 100_000, at + if owner == 1 { 100 } else { 600_000 });
+        let (bytes, lifetime) = if owner == 1 {
+            (200_000, 100)
+        } else {
+            (100_000, 600_000)
+        };
+        a.reserve(owner, bytes, at + lifetime);
     }
-    for owner in 1..=4u8 {
-        for seq in 0..16u8 {
-            success(claim(&a, owner, seq.into(), 16 * owner + seq));
+    // One publication holds the most it may, and two others hold the rest of the
+    // account's 64.
+    let mut id = 16;
+    for (owner, batches) in [(1, 32), (2, 16), (3, 16)] {
+        for seq in 0..batches {
+            success(claim(&a, owner, seq, id));
+            id += 1;
         }
         if owner == 1 {
             let reply = success(claim(&a, owner, 0, 16));
             assert_eq!(reply, success(claim(&a, owner, 0, 16)));
-            let denied = claim(&a, owner, 16, 100);
+            let denied = claim(&a, owner, batches, 100);
             assert_eq!(denied.status(), 409);
             refusal(denied, "too_many_open_claims");
         }
@@ -714,20 +723,20 @@ fn claim_admission_caps_reservation_and_account_and_drains_across_restart() {
     a.run("PublishExpiry");
     assert_eq!(
         a.sql("SELECT count(*) FROM v3_claim_batches WHERE state=2")[0][0],
-        "16"
+        "32"
     );
     a.harness.with_worker_stopped(|_| Ok(())).unwrap();
     refusal(claim(&a, 5, 0, 101), "too_many_open_claims");
     a.at += MAX_EDGE_UPLOAD_MS;
-    assert_eq!(a.run("ResolveAbandoned")["heads"], 16);
+    assert_eq!(a.run("ResolveAbandoned")["heads"], 32);
     success(claim(&a, 5, 0, 101));
     assert_eq!(
         a.sql("SELECT count(*) FROM v3_claim_batches WHERE state=0")[0][0],
-        "49"
+        "33"
     );
     assert_eq!(
         a.sql("SELECT count(*) FROM v3_claim_batches WHERE state=3")[0][0],
-        "16"
+        "32"
     );
     // An absent upload now belongs to the uncharged set, not an active batch.
     refusal(claim(&a, 5, 1, 16), "object_exists");

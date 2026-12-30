@@ -1,8 +1,8 @@
 pub(crate) mod catalog;
-
-pub(crate) use catalog::*;
+pub(crate) mod storage;
 
 use crate::*;
+use tokio::task::JoinHandle;
 
 pub(crate) struct ModuleConfig {
     pub(crate) connection_file_path: PathBuf,
@@ -21,6 +21,115 @@ impl ModuleConfig {
             module_id,
         })
     }
+}
+
+pub(crate) fn log_ready(started_at: std::time::Instant) {
+    tracing::info!(
+        elapsed_ms = started_at.elapsed().as_millis() as u64,
+        "the module is ready for requests"
+    );
+}
+
+pub(crate) async fn start_boot_recovery(
+    state: &Arc<EngramState>,
+) -> JoinHandle<Result<(), ModuleError>> {
+    // Claim the run guard before the daemon can route a competing request.
+    let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel();
+    let state = Arc::clone(state);
+    let task = tokio::task::spawn_blocking(move || {
+        let guard =
+            RunGuard::acquire(&state, RunKind::BootRecovery).map_err(|(code, detail)| {
+                ModuleError::Message(format!("boot recovery guard [{code}]: {detail}"))
+            })?;
+        let _ = claimed_tx.send(());
+        let result = boot_recovery(&state);
+        drop(guard);
+        if result.is_ok() {
+            state.refresh_health_cache();
+        }
+        result
+    });
+    // If the task failed before claiming, the frame loop receives its error.
+    let _ = claimed_rx.await;
+    task
+}
+
+pub(crate) fn start_store_tasks(
+    state: &Arc<EngramState>,
+    data_dir: Option<PathBuf>,
+) -> Vec<JoinHandle<()>> {
+    vec![
+        backup_enable::start_recovery(state),
+        tokio::spawn(Arc::clone(state).retry_vault()),
+        tokio::spawn(enrollment::replace::resume(Arc::clone(state))),
+        background_task(
+            "archive import cleanup",
+            Arc::clone(state),
+            archive::import::expiry_loop,
+        ),
+        background_task("object read metrics", (), |()| {
+            cloud::object_read_metrics::log_hourly()
+        }),
+        background_task("hub jobs", (Arc::clone(state), data_dir), |(state, dir)| {
+            hub_cut_jobs::run(state, dir)
+        }),
+    ]
+}
+
+pub(crate) fn start_schedulers(state: &Arc<EngramState>) -> [JoinHandle<()>; 8] {
+    // These timers only start with a usable store and after boot recovery.
+    [
+        background_task("backup schedule", Arc::clone(state), scheduler_loop),
+        tokio::spawn(publication::uploaded_staging::free_disk_at_startup(
+            Arc::clone(state),
+        )),
+        background_task(
+            "conversation writer",
+            Arc::clone(state),
+            session_scheduler_loop,
+        ),
+        background_task(
+            "recovery key check",
+            Arc::clone(state),
+            enrollment::recovery_renewal::run,
+        ),
+        background_task("backup join", Arc::clone(state), backup_join::run),
+        background_task(
+            "account removal check",
+            Arc::clone(state),
+            enrollment::account_removal::run,
+        ),
+        background_task(
+            "backup key refresh",
+            Arc::clone(state),
+            backup_enable::refresh_keys,
+        ),
+        background_task(
+            "confirmed restore",
+            Arc::clone(state),
+            restore_runtime::confirmed::maintain,
+        ),
+    ]
+}
+
+pub(crate) fn boot_outcome(
+    state: &EngramState,
+    joined: Result<Result<(), ModuleError>, tokio::task::JoinError>,
+) -> Result<bool, ModuleError> {
+    let result =
+        joined.map_err(|join| ModuleError::Message(format!("boot recovery panicked: {join}")))?;
+    if result.is_err()
+        && state
+            .store
+            .as_ref()
+            .is_some_and(engram_store::EngramStore::damage_seen)
+    {
+        // A later SQLite read can find damage after the store was published to
+        // requests. Keep it open and show the latched fault in health, but do
+        // not start work that could race an unfinished restore recovery.
+        return Ok(false);
+    }
+    boot_recovery_allows_work(state, result)
 }
 
 /// Boot recovery: reconcile pending restore journals with the filesystem,

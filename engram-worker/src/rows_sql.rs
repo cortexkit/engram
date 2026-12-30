@@ -1020,6 +1020,7 @@ pub struct SqlRows<B: SqlBackend> {
     product_meters: bool,
     product_test_clock: bool,
     counting: CountingSql<B>,
+    usage_meta_write: Arc<Mutex<usage_rows::MetaWrite>>,
     schema_ready: Arc<std::sync::atomic::AtomicBool>,
     fence_registers: Arc<Mutex<Option<(u64, V2RegistersSqlRow)>>>,
     wrapper_refund_mismatch: Mutex<Option<WrapperRefundMismatch>>,
@@ -1106,6 +1107,7 @@ impl<B: SqlBackend> SqlRows<B> {
     pub fn new(counting: CountingSql<B>) -> Self {
         Self {
             counting,
+            usage_meta_write: Arc::default(),
             request_now: 0,
             product_meters: false,
             product_test_clock: false,
@@ -1315,12 +1317,7 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     pub fn atomic<T>(&self, work: impl FnOnce() -> R<T>) -> R<T> {
-        let result = self
-            .counting
-            .backend
-            .atomic(work)
-            .map_err(RowsError::Storage)
-            .and_then(|result| result);
+        let result = self.with_usage_meta_transaction(work, |error| error);
         if result.is_err() {
             self.invalidate_schema_state();
         }
@@ -1465,6 +1462,7 @@ impl<B: SqlBackend> SqlRows<B> {
             request_now: self.request_now,
             product_meters: self.product_meters,
             product_test_clock: self.product_test_clock,
+            usage_meta_write: Arc::clone(&self.usage_meta_write),
             fence_registers: Arc::new(Mutex::new(None)),
             wrapper_refund_mismatch: Mutex::new(None),
             // Forks can be rolled back by an outer storage transaction; do not

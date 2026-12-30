@@ -736,6 +736,7 @@ fn a_metered_network_stops_only_an_upload_that_nobody_asked_for() {
     let uploading = state.begin_upload();
     changes_to(&state, Network::Metered);
     assert!(!stops(&state), "a person asked for it");
+    assert_eq!(state.upload_stop_reason(), UploadStopReason::Unknown);
     assert_eq!(looks.load(Ordering::SeqCst), 0);
     drop(uploading);
     drop(by_hand);
@@ -752,6 +753,13 @@ fn a_metered_network_stops_only_an_upload_that_nobody_asked_for() {
     assert_eq!(looks.load(Ordering::SeqCst), 2);
     assert_eq!(state.upload_stopped_by(), Some(UploadHold::MeteredNetwork));
     assert!(!state.upload_is_paused());
+    assert_eq!(state.upload_stop_reason(), UploadStopReason::Metered);
+    state.pause_running_upload();
+    assert_eq!(
+        state.upload_stop_reason(),
+        UploadStopReason::Metered,
+        "a later pause cannot change the event that caused the stop"
+    );
     drop(uploading);
     drop(scheduled);
 

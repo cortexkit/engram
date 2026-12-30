@@ -3,7 +3,9 @@ use crate::cloud::{CloudError, CloudTarget};
 use crate::keystore::{Keystore, KeystoreFile};
 use crate::operator_confirm::{quoted_to_fit, width, SUMMARY_LIMIT};
 use crate::EngramState;
-use engram_core::device_name::{self, ComputerMetadata, DeviceNameRecord, MAX_NAME_SCALARS};
+use engram_core::device_name::{
+    self, ComputerMetadata, DeviceNameRecord, Registration, MAX_NAME_SCALARS,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -57,19 +59,31 @@ fn name_epoch(ks: &Keystore) -> Option<u32> {
         .or_else(|| ks.bmks.iter().map(|(epoch, _)| *epoch).max())
 }
 
-fn marker_matches(kf: &KeystoreFile, ks: &Keystore, epoch: u32, name: &str) -> bool {
+fn marker(kf: &KeystoreFile, ks: &Keystore) -> Option<(u32, ComputerMetadata)> {
     std::fs::read(kf.data_dir().join(MARKER))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<DeviceNameRecord>(&bytes).ok())
-        .filter(|record| record.epoch == epoch && record.device == ks.device_pseudonym)
-        .and_then(|record| open_metadata(ks, &record))
-        .is_some_and(|metadata| {
-            metadata.name == name
-                && kf
-                    .machine
-                    .as_ref()
-                    .is_none_or(|machine| metadata.machine.as_deref() == Some(machine.as_str()))
-        })
+        .filter(|record| record.device == ks.device_pseudonym)
+        .and_then(|record| Some((record.epoch, open_metadata(ks, &record)?)))
+}
+
+fn unchanged(
+    kf: &KeystoreFile,
+    ks: &Keystore,
+    epoch: u32,
+    name: &str,
+    registration: Option<&Registration>,
+) -> bool {
+    marker(kf, ks).is_some_and(|(previous_epoch, previous)| {
+        previous_epoch == epoch
+            && previous.name == name
+            && kf
+                .machine
+                .as_ref()
+                .is_none_or(|machine| previous.machine.as_deref() == Some(machine.as_str()))
+            && registration
+                .is_none_or(|registration| previous.registration.as_ref() == Some(registration))
+    })
 }
 
 /// The names that this process has read so far. The question before a removal
@@ -142,15 +156,7 @@ pub(crate) fn roster_metadata(
     ks: &Keystore,
     reply: &Value,
 ) -> BTreeMap<[u8; 16], ComputerMetadata> {
-    let computers: BTreeMap<_, _> = reply["names"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            let record = DeviceNameRecord::deserialize(row).ok()?;
-            Some((record.device, open_metadata(ks, &record)?))
-        })
-        .collect();
+    let computers = decode_roster_metadata(ks, reply);
     KNOWN_NAMES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -162,28 +168,85 @@ pub(crate) fn roster_metadata(
     computers
 }
 
+pub(super) fn decode_roster_metadata(
+    ks: &Keystore,
+    reply: &Value,
+) -> BTreeMap<[u8; 16], ComputerMetadata> {
+    reply["names"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let record = DeviceNameRecord::deserialize(row).ok()?;
+            Some((record.device, open_metadata(ks, &record)?))
+        })
+        .collect()
+}
+
 pub(crate) fn publish(target: &CloudTarget, kf: &KeystoreFile, ks: &Keystore) {
     if let Some(name) = system_name() {
-        publish_name(target, kf, ks, &name);
+        publish_name(target, kf, ks, &name, None);
     }
 }
 
-fn publish_name(target: &CloudTarget, kf: &KeystoreFile, ks: &Keystore, name: &str) {
+pub(crate) fn publish_name(
+    target: &CloudTarget,
+    kf: &KeystoreFile,
+    ks: &Keystore,
+    name: &str,
+    registration: Option<Registration>,
+) {
+    // A name refresh with no account answer must not overwrite a registration
+    // that a concurrent refresh just learned.
+    static PUBLISH: Mutex<()> = Mutex::new(());
+    let _publish = PUBLISH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(epoch) = name_epoch(ks) else { return };
     let Some(key) = ks.bmk_ref_for_epoch(epoch) else {
         return;
     };
-    if marker_matches(kf, ks, epoch, name) {
+    if unchanged(kf, ks, epoch, name, registration.as_ref()) {
         return;
     }
-    let Some(record) = device_name::seal_with_machine(
+    let registration = match registration {
+        Some(registration) => Some(registration),
+        None => {
+            // A previous upload can have landed without its local marker.
+            // Only replace an existing record if we can keep its registration.
+            let Ok(reply) = target.get_roster(&ks.account_id) else {
+                return;
+            };
+            let existing = reply["names"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|row| {
+                    let record = DeviceNameRecord::deserialize(row).ok()?;
+                    (record.device == ks.device_pseudonym).then_some(record)
+                });
+            match existing {
+                None => marker(kf, ks).and_then(|(_, previous)| previous.registration),
+                Some(record) => {
+                    let Some(previous) = open_metadata(ks, &record) else {
+                        return;
+                    };
+                    previous.registration
+                }
+            }
+        }
+    };
+    let Some(record) = device_name::seal_metadata(
         key,
         &ks.keyset_id,
         &ks.account_id,
         ks.device_pseudonym,
         epoch,
-        name,
-        kf.machine.as_ref().map(MachineId::as_str),
+        &ComputerMetadata {
+            name: name.to_owned(),
+            machine: kf.machine.as_ref().map(ToString::to_string),
+            registration,
+        },
     ) else {
         tracing::warn!("could not encrypt the computer name");
         return;
@@ -211,26 +274,44 @@ fn publish_name(target: &CloudTarget, kf: &KeystoreFile, ks: &Keystore, name: &s
 pub(crate) fn publish_in_background(state: &EngramState) -> Option<tokio::task::JoinHandle<()>> {
     let kf = state.keystore.clone()?;
     let target = state.cloud_target_for_read(&Value::Null).ok().flatten()?;
-    Some(tokio::task::spawn_blocking(move || {
-        crate::outgoing::wait_until_serving(std::time::Duration::from_secs(10));
-        let Some(ks) = kf.load().ok().flatten() else {
-            return;
-        };
-        let (Some(name), Some(epoch)) = (system_name(), name_epoch(&ks)) else {
-            return;
-        };
-        if ks.bmk_ref_for_epoch(epoch).is_none() || marker_matches(&kf, &ks, epoch, &name) {
-            return;
-        }
-        if ensure_worker_token_resyncing(&target, &ks, Some(&kf)).is_ok() {
-            // Token refresh may have learned a newer verified head. Do not write with
-            // a retired key if this computer doesn't hold the new one yet.
-            if let Some(current) = kf.load().ok().flatten().filter(|current| {
-                current.account_id == ks.account_id
-                    && current.device_pseudonym == ks.device_pseudonym
-            }) {
-                publish_name(&target, &kf, &current, &name);
-            }
-        }
+    let connection = state.connection_file_path.clone();
+    Some(tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(|| {
+            crate::outgoing::wait_until_serving(std::time::Duration::from_secs(10));
+        })
+        .await;
+        let registration = crate::backup_join::ports::account_computers_at(&connection)
+            .await
+            .and_then(|list| list.self_registration());
+        let _ =
+            tokio::task::spawn_blocking(move || publish_after_connect(kf, target, registration))
+                .await;
     }))
+}
+
+fn publish_after_connect(
+    kf: KeystoreFile,
+    target: CloudTarget,
+    registration: Option<Registration>,
+) {
+    let Some(ks) = kf.load().ok().flatten() else {
+        return;
+    };
+    let (Some(name), Some(epoch)) = (system_name(), name_epoch(&ks)) else {
+        return;
+    };
+    if ks.bmk_ref_for_epoch(epoch).is_none()
+        || unchanged(&kf, &ks, epoch, &name, registration.as_ref())
+    {
+        return;
+    }
+    if ensure_worker_token_resyncing(&target, &ks, Some(&kf)).is_ok() {
+        // Token refresh may have learned a newer verified head. Do not write with
+        // a retired key if this computer doesn't hold the new one yet.
+        if let Some(current) = kf.load().ok().flatten().filter(|current| {
+            current.account_id == ks.account_id && current.device_pseudonym == ks.device_pseudonym
+        }) {
+            publish_name(&target, &kf, &current, &name, registration);
+        }
+    }
 }

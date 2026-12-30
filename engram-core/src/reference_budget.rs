@@ -211,13 +211,10 @@ pub fn classify_generation_closure(
         top_consumers,
     }
 }
-/// The fleet-wide admission limit on total closure objects per generation
-/// (65,536 objects; see `ARCHITECTURE.md` "Capture" — Object cap): the limit
-/// a generation can actually publish (`client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT`).
-/// The capture gate and `backup.status.generationClosure` both read it,
-/// so a generation the gate admits is one the Worker accepts.
-pub const GENERATION_CLOSURE_LIMIT: u64 =
-    crate::client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT as u64;
+/// Fleet-wide object budget when creating a backup, including the manifest.
+/// Backup status uses the same limit to estimate headroom for the next capture.
+/// Use the publication cap so capture cannot stage more than it can upload.
+pub const GENERATION_CLOSURE_LIMIT: u64 = crate::client_ops::PUBLICATION_OBJECT_CAP as u64;
 
 /// How many top consumers `backup.status.generationClosure` and the refusal render.
 pub const GENERATION_CLOSURE_TOP_CONSUMERS: usize = 5;
@@ -739,7 +736,7 @@ mod tests {
             closure_objects: None,
             entry_objects: None,
         };
-        let report = classify_generation_closure(&[empty], 65_536);
+        let report = classify_generation_closure(&[empty], 100);
         assert_eq!(report.used, None);
         assert_eq!(report.horizon, HorizonState::Unknown);
         assert_eq!(report.days_to_budget, None);
@@ -748,9 +745,9 @@ mod tests {
 
     #[test]
     fn generation_closure_not_growing_horizon() {
-        let samples = [closure_sample(0, 40_000), closure_sample(DAY, 35_000)];
-        let report = classify_generation_closure(&samples, 65_536);
-        assert_eq!(report.used, Some(35_000));
+        let samples = [closure_sample(0, 40), closure_sample(DAY, 35)];
+        let report = classify_generation_closure(&samples, 100);
+        assert_eq!(report.used, Some(35));
         assert_eq!(report.horizon, HorizonState::NotGrowing);
         assert_eq!(report.days_to_budget, None);
         assert_eq!(report.horizon.as_str(), "notGrowing");
@@ -758,29 +755,29 @@ mod tests {
 
     #[test]
     fn generation_closure_counting_down_horizon() {
-        let samples = [closure_sample(0, 40_000), closure_sample(DAY, 50_000)];
-        let report = classify_generation_closure(&samples, 65_536);
-        assert_eq!(report.used, Some(50_000));
+        let samples = [closure_sample(0, 40), closure_sample(DAY, 50)];
+        let report = classify_generation_closure(&samples, 100);
+        assert_eq!(report.used, Some(50));
         assert_eq!(report.horizon, HorizonState::CountingDown);
         assert_eq!(report.horizon.as_str(), "countingDown");
-        assert!(report.days_to_budget.is_some());
+        assert_eq!(report.days_to_budget, Some(5.0));
     }
 
     #[test]
     fn generation_closure_top_consumers_calls_projection() {
         let mut entries = BTreeMap::new();
-        entries.insert("broca".to_string(), 32_000);
-        entries.insert("claustrum".to_string(), 10_000);
+        entries.insert("broca".to_string(), 32);
+        entries.insert("claustrum".to_string(), 10);
         let sample = GenerationClosureSample {
             captured_at: 0,
-            closure_objects: Some(42_000),
+            closure_objects: Some(42),
             entry_objects: Some(entries),
         };
-        let report = classify_generation_closure(&[sample], 65_536);
-        assert_eq!(report.used, Some(42_000));
+        let report = classify_generation_closure(&[sample], 100);
+        assert_eq!(report.used, Some(42));
         assert_eq!(report.top_consumers.len(), 2);
         assert_eq!(report.top_consumers[0].entry_id, "broca");
-        assert_eq!(report.top_consumers[0].objects, 32_000);
+        assert_eq!(report.top_consumers[0].objects, 32);
     }
 
     fn need(floor: u64, estimate: u64, weight: u64) -> PageDbClosureNeed {
@@ -818,7 +815,7 @@ mod tests {
             ("a".to_string(), need(2, 200, 300)),
             ("b".to_string(), need(2, 100, 100)),
         ]);
-        let mut budget = PageDbClosureBudget::new(1_000, &fixed, pending).unwrap();
+        let mut budget = PageDbClosureBudget::new(1_000, &fixed, pending.clone()).unwrap();
         // Estimated spare = 1000 - 500 - (200 + 100) = 200; a holds 3/4 of the
         // weight. Its limit keeps back only b's floor.
         assert_eq!(
@@ -839,6 +836,12 @@ mod tests {
         );
         budget.record("b", 250);
         assert_eq!(budget.used(), 1_000);
+
+        // The extra 1,000 objects give a 750 more and b 250 more while
+        // both are pending; neither needs to fit under its previous target.
+        let larger = PageDbClosureBudget::new(2_000, &fixed, pending).unwrap();
+        assert_eq!(larger.cap_for("a").target, 1_100);
+        assert_eq!(larger.cap_for("b").target, 400);
     }
 
     /// An earlier entry's hard limit must not shrink by a later entry's

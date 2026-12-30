@@ -1450,7 +1450,10 @@ impl CloudTokenCasPublisher<'_> {
             .target
             .session_runtime(self.account_id)
             .map_err(upload_cloud_error)?;
-        {
+        // Take stored proofs and the session snapshot under the same lock.
+        // A renewal can clear the runtime map, but must not turn a token
+        // already proven under a combined batch into a new singleton claim.
+        let mut held = {
             let mut runtime = runtime.lock().expect("device lease");
             for proof in self
                 .store
@@ -1459,13 +1462,9 @@ impl CloudTokenCasPublisher<'_> {
             {
                 runtime.receipts.insert(self.session_ref, proof);
             }
-        }
-        if !runtime
-            .lock()
-            .expect("device lease")
-            .receipts
-            .contains_key(&object)
-        {
+            runtime.receipts.for_session(self.session_ref)
+        };
+        if let std::collections::hash_map::Entry::Vacant(slot) = held.entry(object) {
             if let Err(error) = self.target.put_session_tail(
                 self.account_id,
                 self.account_generation,
@@ -1500,15 +1499,8 @@ impl CloudTokenCasPublisher<'_> {
             self.store
                 .put_session_upload_receipt_v3(self.session_ref, &proof)
                 .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
+            slot.insert(proof);
         }
-        // Copy this session's receipts once, while the token's receipt is
-        // known to be present. The device lease lock is released below for
-        // index reads, and the shared map may change in that time.
-        let held = runtime
-            .lock()
-            .expect("device lease")
-            .receipts
-            .for_session(self.session_ref);
         let token = held
             .get(&object)
             .cloned()
@@ -1569,6 +1561,9 @@ impl CloudTokenCasPublisher<'_> {
         );
         match reply {
             Ok(SessionReply::SessionCasCommitted { .. }) => {
+                #[cfg(test)]
+                crate::writer_fold_crash_point("after_checkpoint_cas_reply")
+                    .map_err(|(_, message)| UploadError::Rejected(message))?;
                 self.target
                     .session_runtime(self.account_id)
                     .map_err(upload_cloud_error)?

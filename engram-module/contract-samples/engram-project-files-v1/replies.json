@@ -188,6 +188,7 @@
             {
               "addedAt": 1799999940000,
               "computer": "00000000000000000000000000000002",
+              "leavesWithAccount": false,
               "machine": null,
               "name": "Example peer",
               "restorePoints": 0,

@@ -1416,6 +1416,8 @@ mod transport_tests {
         .unwrap();
         let state = crate::EngramState {
             operator: Default::default(),
+            confirmed_restore: Default::default(),
+            restore_preview: Default::default(),
             settings: std::sync::Arc::new(crate::settings::Current::for_test(
                 crate::config::EngramConfig::default(),
             )),
@@ -1444,6 +1446,7 @@ mod transport_tests {
             backup_join_incoming: Default::default(),
             membership: Default::default(),
             key_change: Default::default(),
+            account_removal: Default::default(),
             key_refresh: Default::default(),
             replacement: Default::default(),
             capture_failure_gate: Default::default(),
@@ -1466,6 +1469,9 @@ mod transport_tests {
             journal_summaries: Default::default(),
             repo_piece_decode_count: Default::default(),
             readiness_refusal: Default::default(),
+            store_failure: None,
+            store_path: None,
+            store_open_started_at: None,
             catalog_write_error: None,
             retired_cache_warnings: Default::default(),
         };

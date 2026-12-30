@@ -507,6 +507,9 @@ fn request(rows: &SqlRows<Sqlite>, now: u64) {
             ..MeterDelta::default()
         },
         now,
+        now,
+        Default::default(),
+        false,
     )
     .unwrap();
 }
@@ -1021,6 +1024,9 @@ fn terminal_usage_seals_only_the_elapsed_partial_hour() {
             ..Default::default()
         },
         T0,
+        T0,
+        Default::default(),
+        false,
     )
     .unwrap();
     usage::seal_for_purge(&mut rows, T0 + H / 2).unwrap();

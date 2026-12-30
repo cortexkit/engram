@@ -170,6 +170,9 @@ async fn account_client_uses_the_tagged_requests_and_refusals() {
                     Some(EarlyRefusal::BackupExists) => {
                         assert_eq!(reply["refusal"], "backup_exists")
                     }
+                    Some(EarlyRefusal::NotInvited) => {
+                        assert_eq!(reply["refusal"], "not_invited")
+                    }
                     None => assert!(reply["refusal"].is_null()),
                 }
                 assert_eq!(

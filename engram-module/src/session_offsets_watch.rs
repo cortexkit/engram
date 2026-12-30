@@ -179,6 +179,16 @@ pub(crate) async fn emit(
     send_body(writer, request, ty, body).await
 }
 
+pub(crate) async fn emit_with_causes(
+    writer: &mpsc::Sender<Frame>,
+    request: &EnvelopeHeader,
+    original: &Value,
+    enriched: Option<&Value>,
+) -> Result<(), ModuleError> {
+    let (ty, body) = crate::reply::body_with_causes(FrameType::StreamData, original, enriched)?;
+    send_body(writer, request, ty, body).await
+}
+
 async fn refuse(
     state: &EngramState,
     call: session_door::metrics::Call,
@@ -255,6 +265,9 @@ pub(crate) async fn start(
         .await;
     }
     let admitted = stream.and_then(|stream| {
+        if let Some(refusal) = state.absent_store_door_refusal() {
+            return Err(refusal);
+        }
         if !header.flags.is_subscription() {
             return Err(crate::session_door::invalid_field("subscription"));
         }

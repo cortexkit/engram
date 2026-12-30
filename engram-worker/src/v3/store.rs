@@ -204,7 +204,7 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
             .replace(Some(DecisionSnapshot::default()))
             .is_some();
         let _reset = Reset(&self.decision, was_active);
-        self.rows.counting().atomic(work).map_err(storage_error)?
+        self.rows.with_usage_meta_transaction(work, storage_error)
     }
 
     fn exec(&self, sql: &str, params: &[SqlParam]) -> Result<()> {
@@ -305,7 +305,13 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
                     return Err(Refusal::SetCorrupt);
                 }
                 let sets = SetStore::prepared(self.rows);
+                // A commit loads the generation it reuses beside its own, close to
+                // the memory limit. A growing vector would briefly hold twice as
+                // much as it needs.
                 let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(usize::try_from(len).map_err(storage_error)?)
+                    .map_err(storage_error)?;
                 for index in 0..count {
                     let chunk = sets.get_chunk(owner, index)?.ok_or(Refusal::SetCorrupt)?;
                     let expected = if index + 1 == count {

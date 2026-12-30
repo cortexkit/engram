@@ -66,10 +66,7 @@ pub(super) fn reply(setup: Setup) -> Value {
 }
 
 pub(super) fn with_setup(code: &str, message: &str, setup: Setup) -> Refusal {
-    Refusal {
-        code: code.into(),
-        detail: json!({"message": message, "setup": setup}),
-    }
+    Refusal::with_detail(code, json!({"message": message, "setup": setup}))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -284,11 +281,16 @@ fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
             }
             return Ok(reply(current));
         }
-        return Err(with_setup(
+        let refusal = with_setup(
             "already_running",
             "Backup setup is already running",
             current,
-        ));
+        );
+        return Err(if recorded.is_some() {
+            refusal.uncertain()
+        } else {
+            refusal.before()
+        });
     }
     if let Some(recorded) = recorded {
         let setup = Setup::stopped("interrupted").request(&key, quota);
@@ -299,20 +301,20 @@ fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
         return answer;
     }
     let _guard = crate::keystore::ceremony::try_lock().ok_or_else(|| {
-        Refusal::new("busy", "Recovery or enrollment is running on this computer")
+        Refusal::new("busy", "Recovery or enrollment is running on this computer").before()
     })?;
     let gone = state.setup_of_a_gone_account().map(|old| old.account_id);
-    if ceremony_pending(&scope.store, gone, None).map_err(crate::store_error)? {
-        return Err(Refusal::new(
-            "busy",
-            "Recovery or enrollment is pending on this computer",
-        ));
+    if ceremony_pending(&scope.store, gone, None)
+        .map_err(|error| Refusal::from(crate::store_error(error)).before())?
+    {
+        return Err(
+            Refusal::new("busy", "Recovery or enrollment is pending on this computer").before(),
+        );
     }
     binding.record_pending(&scope, Vec::new())?;
-    let cancel = state
-        .backup_setup
-        .begin(&key, quota)
-        .map_err(|setup| with_setup("already_running", "Backup setup is already running", setup))?;
+    let cancel = state.backup_setup.begin(&key, quota).map_err(|setup| {
+        with_setup("already_running", "Backup setup is already running", setup).uncertain()
+    })?;
     let initial = state.backup_setup.snapshot();
     let task_state = Arc::clone(state);
     let task = tokio::spawn(async move {
@@ -357,15 +359,48 @@ pub(crate) fn overview_setup(state: &EngramState) -> Option<Setup> {
     }
 }
 
+pub(crate) fn show_invitation(state: &EngramState, overview: &mut Value) {
+    if !matches!(enrollment(state), Ok(Mode::Off)) {
+        state.backup_setup.forget_invitation();
+        return;
+    }
+    if state.backup_setup.joining() {
+        return;
+    }
+    let Some(setup) = overview.get_mut("setup").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if matches!(
+        setup.get("state").and_then(Value::as_str),
+        Some("on" | "removed" | "keys_lost" | "copied" | "needs_approval")
+    ) || setup.get("reason").and_then(Value::as_str) == Some("old_backup_cleanup")
+    {
+        return;
+    }
+    if state.recovery_request_refusal().is_some() {
+        state.backup_setup.forget_invitation();
+    }
+    if let Some(invitation) = state.backup_setup.invitation() {
+        if setup.get("state").and_then(Value::as_str) == Some("needs_credit")
+            && invitation != "invited"
+        {
+            return;
+        }
+        setup.insert("invitation".into(), json!(invitation));
+    }
+}
+
 pub(crate) fn observe(state: &Arc<EngramState>) {
     // This also finds out whether the computer needs a way back.
     let _ = overview_setup(state);
-    if state.recovery_request_refusal().is_none()
-        && matches!(enrollment(state), Ok(Mode::Off))
-        && state.backup_setup.start_read()
-    {
-        let task = tokio::spawn(flow::early_read(Arc::clone(state)));
-        state.backup_setup.track(task.abort_handle());
+    if state.recovery_request_refusal().is_none() && matches!(enrollment(state), Ok(Mode::Off)) {
+        if let Some(read_id) = state.backup_setup.start_read() {
+            state.backup_activity.notify();
+            let task = tokio::spawn(flow::early_read(Arc::clone(state), read_id));
+            state.backup_setup.track(task.abort_handle());
+        }
+    } else {
+        state.backup_setup.forget_invitation();
     }
     super::join::observe_computers(state);
 }

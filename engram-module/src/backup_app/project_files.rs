@@ -114,10 +114,7 @@ fn not_enrolled() -> Error {
 }
 
 pub(crate) fn retryable_busy(message: &str) -> Refusal {
-    Refusal {
-        code: "busy".into(),
-        detail: json!({"message":message, "retryable":true}),
-    }
+    Refusal::with_detail("busy", json!({"message":message, "retryable":true}))
 }
 
 pub(crate) fn sources(state: &EngramState, params: &Value) -> Result<Value, Error> {
@@ -256,16 +253,20 @@ pub(crate) async fn bring(
         if let Some(answer) = key.replay(&scope)? {
             return Ok::<_, Refusal>((key, scope, params, Err(answer)));
         }
-        let request = Request::parse(&params)?;
-        if merge::Page::parse(&params)?.is_some() {
-            return Err(Refusal::new(
-                "invalid_request",
-                "only preview accepts a list selector",
-            ));
+        let request = Request::parse(&params).map_err(|error| Refusal::from(error).before())?;
+        if merge::Page::parse(&params)
+            .map_err(|error| Refusal::from(error).before())?
+            .is_some()
+        {
+            return Err(
+                Refusal::new("invalid_request", "only preview accepts a list selector").before(),
+            );
         }
-        RunGuard::check_available_over_upload(state).map_err(bring_error)?;
-        preflight(state, &request)?;
-        let summary = approval::project_files_summary(&request, &params, peer.as_deref())?;
+        RunGuard::check_available_over_upload(state)
+            .map_err(|error| bring_error(error).before())?;
+        preflight(state, &request).map_err(|error| Refusal::from(error).before())?;
+        let summary = approval::project_files_summary(&request, &params, peer.as_deref())
+            .map_err(|error| Refusal::from(error).before())?;
         Ok((key, scope, params, Ok((request, summary))))
     })
     .await??;
@@ -285,10 +286,11 @@ pub(crate) async fn bring(
             };
             let mut reply = Refusal::new(code, "operator confirmation refused this bring");
             refusal.add_reason(&mut reply.detail);
-            reply
+            reply.before()
         })?;
     blocking(state, move |state| {
-        let _guard = RunGuard::acquire_over_upload(state, RunKind::Restore).map_err(bring_error)?;
+        let _guard = RunGuard::acquire_over_upload(state, RunKind::Restore)
+            .map_err(|error| bring_error(error).before())?;
         let Transfer {
             report,
             record,
@@ -301,7 +303,7 @@ pub(crate) async fn bring(
                 merge::Report::default(),
                 Some(&scope),
             ))
-            .map_err(|error| bring_error(error).redact_params(&params))?;
+            .map_err(|error| bring_error(error).redact_params(&params).uncertain())?;
         let answer = key.commit(&scope, |write, _| {
             write.record_project_file_source(&record)?;
             Ok(Ok(report.reply(record.generation)))
@@ -311,5 +313,6 @@ pub(crate) async fn bring(
         }
         answer
     })
-    .await?
+    .await
+    .map_err(Refusal::uncertain)?
 }

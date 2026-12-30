@@ -223,22 +223,33 @@ impl Journal {
     /// read, and return how many there are. Without them the new copy of the folder
     /// would replace the only one that still holds these files.
     pub fn keep_unreadable_items(&mut self, entry_id: &str, earlier: Vec<StagedItem>) -> usize {
-        let (Some(paths), Some(items)) = (
-            self.unreadable_items.get(entry_id),
-            self.entries.get(entry_id),
-        ) else {
+        let Some(paths) = self.unreadable_items.get(entry_id) else {
             return 0;
         };
-        let was_unreadable = |item: &StagedItem| {
-            paths.iter().any(|path| {
-                item.path
-                    .strip_prefix(path.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        if !self.entries.contains_key(entry_id) {
+            return 0;
+        }
+        let kept = earlier
+            .into_iter()
+            .filter(|item| {
+                paths.iter().any(|path| {
+                    item.path
+                        .strip_prefix(path.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
             })
-        };
-        let mut kept: Vec<_> = earlier.into_iter().filter(was_unreadable).collect();
+            .collect();
+        self.keep_earlier_items(entry_id, kept)
+    }
+
+    /// Also keep items deliberately left unread, even if the source folder has
+    /// gone. Do not manufacture an empty entry when there was no earlier copy.
+    pub fn keep_earlier_items(&mut self, entry_id: &str, mut kept: Vec<StagedItem>) -> usize {
         let count = kept.len();
-        kept.extend(items.iter().cloned());
+        if count == 0 {
+            return 0;
+        }
+        kept.extend(self.entries.get(entry_id).into_iter().flatten().cloned());
         kept.sort_by(|a, b| a.path.cmp(&b.path));
         // The folder changed since the earlier copy, so an old name can now
         // clash with a new one. Such an entry couldn't be restored at all.

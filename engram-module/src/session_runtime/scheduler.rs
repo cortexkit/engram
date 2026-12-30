@@ -2539,7 +2539,8 @@ pub(super) fn writer_ready(
         return Some(!session_trim_pending(store, id).unwrap_or(false));
     }
     let pending = store.session_wal_watermark(id).unwrap_or(0) > journal.confirmed_last_seq;
-    let recovering = store.pending_writer_fold_plan(id).ok().flatten().is_some()
+    let recovering = journal.checkpoint_batch.is_some()
+        || store.pending_writer_fold_plan(id).ok().flatten().is_some()
         || store.session_cas_intent_v3(id).ok().flatten().is_some();
     // A takeover can set a compaction cursor to finish cleanup below a signed
     // floor. It needs a writer pass even with no new records or local discard.

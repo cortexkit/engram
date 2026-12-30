@@ -7,6 +7,7 @@
 //! it could never upload, and the newer module data it holds exists nowhere
 //! else.
 
+use super::BackupObservation;
 use crate::*;
 use engram_store::{BackupRunTrigger, EngramStore, GenerationRow, PublicationHead};
 
@@ -114,6 +115,7 @@ impl EngramState {
     /// of them. When neither is possible the partial backup must not run: the
     /// refusal says so, and the waiting backup keeps its place and its upload
     /// progress.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_waiting_full_backup(
         &self,
         store: &EngramStore,
@@ -121,6 +123,7 @@ impl EngramState {
         params: &serde_json::Value,
         waiting: &GenerationRow,
         caller: engram_store::CaptureCaller,
+        stop: &mut Option<state::UploadStopReason>,
     ) -> Result<(), (String, String)> {
         if self.metered_network_holds_uploads() {
             return Err((
@@ -147,7 +150,10 @@ impl EngramState {
                 reply["detail"].as_str().unwrap_or_default().into(),
             ))
         };
-        let mut result = self.backup_publish_inner(&request).and_then(uploaded);
+        let mut observation = None;
+        let mut result = self
+            .backup_publish_inner_observed(&request, &mut observation)
+            .and_then(uploaded);
         backup_app::history::completed(
             &activity,
             store,
@@ -162,29 +168,36 @@ impl EngramState {
             .as_ref()
             .is_err_and(|(code, _)| crate::health::needs_fresh_backup(code))
         {
-            tracing::info!(
-                generation_ref = waiting.device_seq,
-                "a waiting full backup can't upload any more; making a new one"
-            );
-            let activity = self.backup_activity.start(account, true);
-            let mut request = params.clone();
-            // A development build can ask for one module; this run covers all.
-            if let Some(request) = request.as_object_mut() {
-                request.remove("descriptorPath");
-                request.remove("sourceRoot");
+            match crate::restore_runtime::confirmed::admit_backup(self) {
+                Ok(admission) => {
+                    tracing::info!(
+                        generation_ref = waiting.device_seq,
+                        "a waiting full backup can't upload any more; making a new one"
+                    );
+                    let activity = self.backup_activity.start(account, true);
+                    let mut request = params.clone();
+                    // A development build can ask for one module; this run covers all.
+                    if let Some(request) = request.as_object_mut() {
+                        request.remove("descriptorPath");
+                        request.remove("sourceRoot");
+                    }
+                    let mut run = capture::run::RunContext::admitted(caller, admission);
+                    result = self
+                        .backup_run_in_context(&request, &mut None, &mut run)
+                        .and_then(uploaded);
+                    observation = run.observation;
+                    backup_app::history::completed(
+                        &activity,
+                        store,
+                        account,
+                        BackupRunTrigger::Capture(crate::capture::run::generation_trigger(caller)),
+                        params,
+                        &result,
+                        false,
+                    );
+                }
+                Err(refusal) => result = Err(refusal),
             }
-            result = self
-                .backup_run_inner(&request, &mut None, caller)
-                .and_then(uploaded);
-            backup_app::history::completed(
-                &activity,
-                store,
-                account,
-                BackupRunTrigger::Capture(crate::capture::run::generation_trigger(caller)),
-                params,
-                &result,
-                false,
-            );
         }
         self.refresh_health_cache();
         let Err((code, detail)) = result else {
@@ -200,6 +213,7 @@ impl EngramState {
             code.as_str(),
             backup_app::credit::PAUSED | backup_app::STEPPED_ASIDE_CODE
         ) {
+            *stop = BackupObservation::upload_stop(observation);
             detail
         } else {
             let paused = store

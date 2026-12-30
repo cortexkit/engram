@@ -5,6 +5,8 @@ use std::path::PathBuf;
 mod kdf_support;
 pub(crate) use kdf_support::kdf;
 
+pub(crate) mod manifest_cloud;
+
 fn privacy_trampoline_path() -> PathBuf {
     let path = cortexkit_test_support::cargo_profile_bin("ckdev-privacy-trampoline");
     // Without it every macOS launch is refused, and the test would fail
@@ -1219,14 +1221,26 @@ pub(crate) async fn production_startup_result(
     .unwrap();
     let (mut module_side, mut subc_side) = tokio::io::duplex(64 * 1024);
     write_frame(&mut subc_side, &ack).await.unwrap();
-    subc_side.shutdown().await.unwrap();
-    let (writer, _reader) = mpsc::channel(EGRESS_BUFFER);
+    let (writer, mut reader) = mpsc::channel(EGRESS_BUFFER);
     let config = ModuleConfig {
         connection_file_path: std::path::PathBuf::from("unused-in-startup-test"),
         module_id: DEFAULT_MODULE_ID.into(),
     };
 
-    module_loop(&mut module_side, writer, &config, std::time::Instant::now()).await
+    let (result, ()) = tokio::join!(
+        module_loop(&mut module_side, writer, &config, std::time::Instant::now()),
+        async {
+            // Hold the connection until the asynchronous store open has
+            // completed and boot recovery has claimed its guard.
+            while let Some(frame) = reader.recv().await {
+                if frame.header.ty == FrameType::Request && frame.header.corr == READY_CORR {
+                    subc_side.shutdown().await.unwrap();
+                    break;
+                }
+            }
+        },
+    );
+    result
 }
 
 pub(crate) async fn drive_production_startup(
@@ -2496,6 +2510,8 @@ pub(crate) fn ceremony_test_state_at(
         path,
         EngramState {
             operator: Default::default(),
+            confirmed_restore: Default::default(),
+            restore_preview: Default::default(),
             settings: Arc::new(settings::Current::for_test(config::EngramConfig::default())),
             signals: Default::default(),
             store: Some(store),
@@ -2522,6 +2538,7 @@ pub(crate) fn ceremony_test_state_at(
             backup_join_incoming: Default::default(),
             membership: Default::default(),
             key_change: Default::default(),
+            account_removal: Default::default(),
             key_refresh: Default::default(),
             replacement: Default::default(),
             capture_failure_gate: Default::default(),
@@ -2544,6 +2561,9 @@ pub(crate) fn ceremony_test_state_at(
             consecutive_stale_dedup_self_heals: Default::default(),
             upload_outage: Default::default(),
             readiness_refusal: Default::default(),
+            store_failure: None,
+            store_path: None,
+            store_open_started_at: None,
             catalog_write_error: None,
             retired_cache_warnings: Default::default(),
         },
@@ -2576,6 +2596,26 @@ pub(crate) fn close_state_and_remove_dir(
     release_store_device_leases(state.borrow());
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Dropping the receiver wakes the watch, but only yielding lets it release
+/// the database on a single-threaded runtime. Windows needs that before unlink.
+pub(crate) async fn close_watched_route(
+    state: std::sync::Arc<EngramState>,
+    route: impl Sized,
+    path: &std::path::Path,
+) {
+    drop(route);
+    // The overview also starts discovery independently of its response channel.
+    state.backup_setup.stop();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while std::sync::Arc::strong_count(&state) != 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("watch did not release its state after the receiver closed");
+    close_state_and_remove_dir(state, path);
 }
 
 /// Copy fixture data into a new owner-only file rather than inheriting permissions.
@@ -3125,6 +3165,28 @@ pub(crate) fn upload_retry_fixture(marker: [u8; 16]) -> Option<UploadRetryFixtur
     Some((worker, path, state, params))
 }
 
+/// Seeds the local Worker when the enrollment fixture created only local state.
+pub(crate) fn publish_test_genesis(
+    state: &EngramState,
+    worker: &engram_worker_harness::WorkerHarness,
+    jwt: &str,
+    quota: u64,
+) {
+    let ks = state.enrollment().unwrap();
+    let target = crate::cloud::CloudTarget::new(worker.base_url(), jwt.to_owned(), None);
+    target
+        .put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire)
+        .unwrap();
+    crate::cloud::publish_genesis_blocking(
+        &target,
+        ks.account_id,
+        ks.device_seed,
+        ks.genesis_wire.clone(),
+        quota,
+    )
+    .unwrap();
+}
+
 /// Joins another computer, called `name`, to the account of `first` and backs it
 /// up once. Returns its folder and its ID.
 pub(crate) fn join_with_a_backup(
@@ -3381,6 +3443,17 @@ pub(crate) fn f1_token_collision_remints(deleting: bool) {
         .iter()
         .all(|proof| proof.object_id.0 != object));
     let refused_requests = proxy.take_requests();
+    let slab = refused_requests
+        .iter()
+        .filter_map(|r| r.json_body.as_ref())
+        .filter(|body| body["operation"] == "v3.session_claim_batch")
+        .flat_map(|body| body["claims"].as_array().unwrap())
+        .map(|value| {
+            serde_json::from_value::<engram_core::client_ops::PublishClaim>(value.clone()).unwrap()
+        })
+        .find(|claim| claim.object_type == engram_core::envelope::ObjectType::Slab as u8)
+        .unwrap()
+        .object_id;
     if !deleting {
         assert!(
             refused_requests
@@ -3404,13 +3477,25 @@ pub(crate) fn f1_token_collision_remints(deleting: bool) {
     let current = current.unwrap();
     assert_eq!(current.head.seq, 1);
     assert_ne!(current.head.token_object_id.unwrap().0, object);
+    let retried = proxy.take_requests();
     assert!(
-        !proxy
-            .take_requests()
+        !retried
             .iter()
             .any(|r| r.method == "PUT" && r.path.ends_with(&hex16(&object))),
         "the refused id must never be retried"
     );
+    let (_, token) = read_current_session_token(&target, &ks, session, ObjectReadCaller::Other)
+        .unwrap()
+        .unwrap();
+    if deleting {
+        // The whole claim was refused; it conferred no grant for the slab.
+        assert_ne!(token.body.tails[0].object_id, slab);
+    } else {
+        assert_eq!(token.body.tails[0].object_id, slab);
+        assert!(!retried
+            .iter()
+            .any(|r| r.method == "PUT" && r.path.ends_with(&hex16(&slab))));
+    }
     assert_eq!(store.session_wal_watermark(session).unwrap(), 1);
 }
 

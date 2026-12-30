@@ -21,6 +21,7 @@ pub(crate) struct UsageReading {
     pub(super) read_at_ms: u64,
     pub(super) used_bytes: u64,
     pub(super) limit_bytes: u64,
+    max_quota_bytes: Option<u64>,
     split: [Option<u64>; 5],
 }
 
@@ -39,6 +40,7 @@ impl UsageReading {
             read_at_ms,
             used_bytes: state["used_bytes"].as_u64()?,
             limit_bytes: state["quota_bytes"].as_u64()?,
+            max_quota_bytes: state["max_quota_bytes"].as_u64(),
             split: REGISTER_NAMES.map(|(_, key)| registers[key].as_str()?.parse().ok()),
         })
     }
@@ -50,6 +52,9 @@ impl UsageReading {
 
     fn reply(self) -> Value {
         let mut reply = json!({"usedBytes": self.used_bytes, "limitBytes": self.limit_bytes});
+        if let Some(max) = self.max_quota_bytes {
+            reply["maxQuotaBytes"] = json!(max);
+        }
         for ((member, _), value) in REGISTER_NAMES.into_iter().zip(self.split) {
             if let Some(value) = value {
                 reply[member] = json!(value);
@@ -348,4 +353,10 @@ impl EngramState {
         }
         Ok(reply)
     }
+}
+
+#[test]
+fn usage_omits_maximum_from_an_older_worker() {
+    let reading = UsageReading::from_state(&json!({"used_bytes":1, "quota_bytes":2}), 0).unwrap();
+    assert_eq!(reading.reply(), json!({"usedBytes":1, "limitBytes":2}));
 }

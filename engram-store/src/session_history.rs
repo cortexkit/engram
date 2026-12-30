@@ -63,7 +63,10 @@ impl HistoryTables {
 
 /// Identity to carry between calls. It contains no table handles, and must be
 /// checked against the live pointer in the same transaction as the next operation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The module keeps it in its own notes; without a value it names the history
+/// that a session had before any was replaced.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct SessionHistoryGeneration(Option<i64>);
 
 impl SessionHistoryGeneration {
@@ -275,6 +278,36 @@ pub(crate) fn cas_intent(
     Ok(None)
 }
 
+/// Save the request together with the history that it was made from. Only the
+/// computer's live history may send it, so one saved without its history would
+/// be refused from then on, and the chat could never be uploaded again.
+pub(crate) fn save_cas_intent(
+    conn: &Connection,
+    session: [u8; 16],
+    request: &[u8],
+) -> rusqlite::Result<()> {
+    crate::hub_cuts::old_container::check_cloud_writer(conn, session)?;
+    cas_intent(conn, session)?;
+    let changed = if generations_ready(conn)? {
+        let generation = resolve_history(conn, HistoryScope::Live(session))?.generation();
+        conn.execute(
+            "INSERT INTO session_cas_intents_v3(session_ref,request,generation_id) VALUES(?1,?2,?3)
+             ON CONFLICT(session_ref) DO UPDATE SET request=excluded.request WHERE request=excluded.request",
+            params![session, request, generation.0],
+        )?
+    } else {
+        conn.execute(
+            "INSERT INTO session_cas_intents_v3(session_ref,request) VALUES(?1,?2)
+             ON CONFLICT(session_ref) DO UPDATE SET request=excluded.request WHERE request=excluded.request",
+            params![session, request],
+        )?
+    };
+    if changed != 1 {
+        return Err(store_conflict("a different session CAS intent is live"));
+    }
+    Ok(())
+}
+
 impl EngramStore {
     pub fn put_session_cas_intent_v3(
         &self,
@@ -282,28 +315,7 @@ impl EngramStore {
         request: &[u8],
     ) -> Result<(), EngramStoreError> {
         self.require_session_scope(session)?;
-        self.with_conn_fenced(|conn| {
-            crate::hub_cuts::old_container::check_cloud_writer(conn, session)?;
-            cas_intent(conn, session)?;
-            let changed = if generations_ready(conn)? {
-                let generation = resolve_history(conn, HistoryScope::Live(session))?.generation();
-                conn.execute(
-                    "INSERT INTO session_cas_intents_v3(session_ref,request,generation_id) VALUES(?1,?2,?3)
-                     ON CONFLICT(session_ref) DO UPDATE SET request=excluded.request WHERE request=excluded.request",
-                    params![session, request, generation.0],
-                )?
-            } else {
-                conn.execute(
-                    "INSERT INTO session_cas_intents_v3(session_ref,request) VALUES(?1,?2)
-                     ON CONFLICT(session_ref) DO UPDATE SET request=excluded.request WHERE request=excluded.request",
-                    params![session, request],
-                )?
-            };
-            if changed != 1 {
-                return Err(store_conflict("a different session CAS intent is live"));
-            }
-            Ok(())
-        })
+        self.with_conn_fenced(|conn| save_cas_intent(conn, session, request))
     }
 
     pub fn session_cas_intent_v3(

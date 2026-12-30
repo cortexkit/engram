@@ -7,6 +7,7 @@ use engram_core::enrollment::EnrollmentRequest;
 use engram_store::{EngramStore, RevokeJournal};
 
 pub(super) const ORDINARY_CONTROL_LIMIT: usize = 4_088;
+const LOST_COMPUTER: u8 = 1;
 
 /// The reason in a signed removal that needs no key change. Either it takes the
 /// keys from nobody: the entry's computer never received them, or it has another
@@ -54,6 +55,16 @@ fn revoke_wire(
     revoked_pubkey: [u8; 32],
     reason_class: u8,
 ) -> Vec<u8> {
+    revoke_wire_at(roster, signer, revoked_pubkey, reason_class, now_micros())
+}
+
+fn revoke_wire_at(
+    roster: &RosterState,
+    signer: &SigningKey,
+    revoked_pubkey: [u8; 32],
+    reason_class: u8,
+    ts: u64,
+) -> Vec<u8> {
     control::record_to_bytes(&control::sign_record(
         roster.head,
         roster.head_seq + 1,
@@ -61,9 +72,41 @@ fn revoke_wire(
         RecordBody::RosterRevoke {
             revoked_pubkey,
             reason_class,
-            ts: now_micros(),
+            ts,
         },
     ))
+}
+
+/// Sign the same removal as for a lost computer, but don't try to seal the
+/// next recovery copy until the cloud has taken this one off the list.
+pub(super) fn stage_account_removal(
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+    chain: &[ControlRecord],
+    roster: &RosterState,
+    device: [u8; 16],
+) -> Result<Vec<u8>, Refusal> {
+    if chain.len() >= ORDINARY_CONTROL_LIMIT {
+        return Err((
+            "control_chain_full".into(),
+            "The backup has no room to record another removal.".into(),
+        ));
+    }
+    let signer = SigningKey::from_bytes(&ks.device_seed);
+    let key = roster_key(roster, device)
+        .filter(|key| *key != signer.verifying_key().to_bytes())
+        .ok_or((
+            "not_in_backup".into(),
+            "That other computer is not in the backup.".into(),
+        ))?;
+    let ts = ks
+        .persisted()
+        .account_removal_ts(device, roster.head)
+        .unwrap_or_else(now_micros);
+    let wire = revoke_wire_at(roster, &signer, key, LOST_COMPUTER, ts);
+    kf.remember_account_attempt(ks, device, roster.head, ts, &wire)
+        .map_err(crate::keystore::ceremony_failure)?;
+    Ok(wire)
 }
 
 fn roster_key(roster: &RosterState, pseudonym: [u8; 16]) -> Option<[u8; 32]> {
@@ -104,7 +147,7 @@ pub(super) fn prepare_revoke(
     } else {
         params["reasonClass"]
             .as_u64()
-            .unwrap_or(1)
+            .unwrap_or(u64::from(LOST_COMPUTER))
             .min(u64::from(KEYS_STAY - 1)) as u8
     };
     let wire = revoke_wire(roster, &signer, revoked_pubkey, reason_class);

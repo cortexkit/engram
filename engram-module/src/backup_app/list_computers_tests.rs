@@ -261,7 +261,7 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     assert_page_sql_rows(&fixture, 4);
     assert_eq!(
         computers["items"][0],
-        json!({"computer":other,"thisComputer":false,"machine":null,
+        json!({"computer":other,"thisComputer":false,"machine":null,"leavesWithAccount":false,
         "addedAt":CAPTURED-60_000,"restorePoints":1,"lastBackupAt":CAPTURED,
         "lastGeneration":3,"state":"up_to_date"})
     );
@@ -294,7 +294,7 @@ fn list_computers_reads_one_worker_page_and_joins_only_local_metadata() {
     assert_page_sql_rows(&fixture, 256);
     assert_eq!(
         computers["items"][0],
-        json!({"computer":other,"thisComputer":false,"machine":null,"addedAt":CAPTURED-60_000})
+        json!({"computer":other,"thisComputer":false,"machine":null,"leavesWithAccount":false,"addedAt":CAPTURED-60_000})
     );
     let mut uncounted = computer.clone();
     uncounted.as_object_mut().unwrap().remove("restorePoints");

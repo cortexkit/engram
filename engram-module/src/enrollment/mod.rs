@@ -1,4 +1,5 @@
 pub(crate) mod account_gone;
+pub(crate) mod account_removal;
 mod approval;
 mod ceremony;
 pub(crate) mod chain;

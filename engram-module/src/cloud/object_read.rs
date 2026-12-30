@@ -5,6 +5,8 @@ use object_read_metrics::{ObjectReadCaller, ObjectReadMetrics, OBJECT_READS};
 #[cfg(test)]
 mod tests;
 
+type ManifestWithSourceHeader = (Vec<u8>, Option<String>);
+
 impl CloudTarget {
     pub(crate) fn restore_generation_page(
         &self,
@@ -214,8 +216,35 @@ impl CloudTarget {
         pin: Option<&CloudRestorePin>,
         caller: ObjectReadCaller,
     ) -> Result<Option<Vec<u8>>, CloudError> {
+        self.read_object_reply(object_id, pin, caller)
+            .map(|reply| reply.map(|reply| reply.body))
+    }
+
+    /// Read the manifest and its optional source header from the same completed GET.
+    pub(crate) fn get_manifest_with_restore_pin(
+        &self,
+        object_id: &[u8; 16],
+        pin: Option<&CloudRestorePin>,
+    ) -> Result<Option<ManifestWithSourceHeader>, CloudError> {
+        let reply = self.read_object_reply(object_id, pin, ObjectReadCaller::Restore)?;
+        Ok(reply.map(|reply| {
+            let source = reply
+                .headers
+                .get(engram_core::backup_source::HEADER_NAME)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            (reply.body, source)
+        }))
+    }
+
+    fn read_object_reply(
+        &self,
+        object_id: &[u8; 16],
+        pin: Option<&CloudRestorePin>,
+        caller: ObjectReadCaller,
+    ) -> Result<Option<HttpReply>, CloudError> {
         let url = format!("{}/o/{}", self.base_url, hex(object_id));
-        let read = || -> Result<Option<Vec<u8>>, AttemptError> {
+        let read = || -> Result<Option<HttpReply>, AttemptError> {
             let bearer = self.bearer()?;
             let mut request = self.client().get(&url).bearer_auth(&bearer);
             if let Some(pin) = pin {
@@ -231,7 +260,7 @@ impl CloudTarget {
             match reply.status {
                 200 => {
                     metrics.downloaded(caller, reply.body.len());
-                    Ok(Some(reply.body))
+                    Ok(Some(reply))
                 }
                 404 => Ok(None),
                 status => Err(CloudError::Rejected(status, reply.error_text()).into()),

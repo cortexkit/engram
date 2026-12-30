@@ -22,7 +22,7 @@ pub type RootReply = Result<Vec<PathBuf>, (Cause, String)>;
 
 // A dot names the bound folder itself, and cannot collide with a listed path:
 // the .engram parser rejects dot components.
-const WHOLE_FOLDER: &str = ".";
+pub(crate) const WHOLE_FOLDER: &str = ".";
 const INCLUDE_LIST: &str = ".engram";
 const ROOT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_POLL_INTERVAL: Duration = Duration::from_millis(20);

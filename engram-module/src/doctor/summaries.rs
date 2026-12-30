@@ -4,7 +4,7 @@ pub(super) const STORE_MISSING: &str =
     "Backup and Restore hasn't started on this computer yet, so there's nothing to check.";
 pub(super) const STORE_IN_USE: &str =
     "Backup and Restore's store is in use, so this check skipped it.";
-pub(super) const STORE_NOT_SQLITE: &str = "Backup and Restore's database can't be read, so it won't start. Your cloud backups are safe; send a doctor report so it can be recovered.";
+pub(super) const STORE_NOT_SQLITE: &str = "Backup and Restore's database can't be read, so it can't back up this computer. Send a doctor report so it can be recovered.";
 pub(super) const STORE_CORRUPT: &str = "Backup and Restore's database failed its integrity check. Your cloud backups are safe; send a doctor report so it can be recovered.";
 pub(super) const STORE_FREE_SPACE: &str =
     "Backup and Restore's database file holds a lot of unused space.";

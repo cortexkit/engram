@@ -163,6 +163,8 @@ mod purge_routes;
 pub(crate) mod read_routes;
 #[path = "recovery_routes.rs"]
 mod recovery_routes;
+#[path = "restore_preview_reads.rs"]
+pub(super) mod restore_preview_reads;
 #[path = "restore_routes.rs"]
 pub(crate) mod restore_routes;
 #[path = "roster_routes.rs"]
@@ -266,6 +268,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
 ) -> Option<Result<Response>> {
     let path = req.path();
+    if restore_preview_reads::is_preview(req) {
+        return Some(named(
+            "restore preview",
+            restore_preview_reads::dispatch(req, rows, account_do),
+        ));
+    }
     if let Err(error) = rows.prepare_publish_schema() {
         return Some(crate::internal_error(&path, &error));
     }
@@ -330,6 +338,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let registers = match rows.registers() {
         Ok(registers) => registers,
         Err(error) => return Some(crate::internal_error(&path, &error)),
+    };
+    let Some(account_id) = path.split('/').nth(2).and_then(hex_to_array::<16>) else {
+        return Some(crate::typed_error(400, "bad_account_id"));
     };
     let roster = match rows.roster() {
         Ok(roster) => roster,
@@ -402,6 +413,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "account_generation": registers.account_generation,
         "used_bytes": registers.used_bytes,
         "quota_bytes": registers.quota_bytes,
+        "max_quota_bytes": crate::account_limits::account_limit(&account_do.env, account_id),
         "current_rank": registers.current_rank,
         "purging": registers.purging,
         "retention_keep_generations": registers.retention_keep_generations,

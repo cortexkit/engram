@@ -27,8 +27,12 @@ use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "v3_cost/cloud_writes.rs"]
+mod cloud_writes;
 #[path = "v3_cost/cold_activation.rs"]
 mod cold_activation;
+#[path = "v3_cost/deferred_usage.rs"]
+mod deferred_usage;
 #[path = "v3_cost/generation_sizes.rs"]
 mod generation_sizes;
 #[path = "v3_cost/nonces.rs"]
@@ -1366,14 +1370,14 @@ fn publish_shape(
         })
         .sum();
     // The reservation and generation upserts each maintain a state index for
-    // bounded maintenance. The expiry task upsert now preserves pruning of
-    // terminal reservations instead of deleting the task (two extra writes).
+    // bounded maintenance. The shared expiry timer already stands at the
+    // earliest deadline, so neither a claim nor the commit writes it again.
     // Each batch transition maintains its state/expiry index for settlement.
     // The entry-floor upsert now maintains two partial indexes in place of
     // rewriting the one unindexed legacy BLOB. This shape captures one entry.
     // The quota-audit sequence advances inside the register write, so it
     // adds no row however many batches the commit names.
-    let commit_writes = 19 + FLOOR_INDEX_WRITES + 2 * batches + begin.page_count + set_pages;
+    let commit_writes = 16 + FLOOR_INDEX_WRITES + 2 * batches + begin.page_count + set_pages;
     committed.gate(
         "commit+mirror",
         commit_writes,
@@ -1415,14 +1419,14 @@ fn publish_shape(
         + begun.rows_written
         + page_writes
         + committed.rows_written;
-    // Indexed reservation/batch/generation upserts and retention of the
-    // terminal expiry task contribute the fixed and per-batch costs above.
+    // Indexed reservation/batch/generation upserts contribute the fixed and
+    // per-batch costs above.
     // Each declaration page is inserted and deleted; only byte-sized
     // SetStore pages vary with the closure size. The quota-audit sequence
     // rides on each transaction's register write and adds no row.
     assert_eq!(
         total_writes,
-        27 + FLOOR_INDEX_WRITES + 11 * batches + 2 * begin.page_count + set_pages
+        24 + FLOOR_INDEX_WRITES + 8 * batches + 2 * begin.page_count + set_pages
     );
     say(format!(
         "COST_PUBLISH {label} closure={total} new={new_ids} pages={} W={total_writes} commit_body={}",
@@ -1975,6 +1979,100 @@ fn freeze_alarm_clock(acct: &Acct, now: u64) {
     quiet_alarm_hook(acct, json!({"operation":"freeze_clock","now":now}));
 }
 
+#[test]
+fn shared_session_expiry_retries_after_a_crash_without_per_claim_tasks() {
+    let mut h =
+        WorkerHarness::start(runtime_or_skip().expect("alarms require workerd"), &[]).unwrap();
+    let acct = open(&h, [0xa9; 16], [0xa9; 32]);
+    let _ = session_candidate(&acct, 1);
+    let one = |sql: &str| acct.fixture(json!({"action":"query","sql":sql}))[0].clone();
+    let at = one("SELECT expires_at AS at FROM v3_claim_batches WHERE domain=1")["at"]
+        .as_u64()
+        .unwrap();
+    let expiry = || {
+        one("SELECT MIN(deadline) AS at FROM v2_tasks WHERE kind=101 AND task_key='v3'")["at"]
+            .clone()
+    };
+    let state = || one("SELECT state FROM v3_claim_batches WHERE domain=1")["state"].clone();
+    assert_eq!(expiry(), at);
+    assert_eq!(
+        one("SELECT COUNT(*) AS n FROM v2_tasks WHERE kind=120")["n"],
+        0
+    );
+    h.restart().unwrap();
+    quiet_alarm_hook(&acct, json!({"operation":"manual_alarms","paused":true}));
+
+    freeze_alarm_clock(&acct, at - 1);
+    wake_account_alarm(&acct);
+    assert_eq!(expiry(), at);
+    assert_eq!(state(), 0);
+
+    freeze_alarm_clock(&acct, at);
+    quiet_alarm_hook(
+        &acct,
+        json!({"operation":"crash_after","point":"ExpiryPage"}),
+    );
+    let failed = acct.post_json(
+        "test-v3?quiet_wipe=1",
+        &json!({"operation":"wipe_fixture","data":{"action":"alarm"}}),
+    );
+    assert_eq!(failed.status(), 500);
+    assert!(failed
+        .text()
+        .unwrap()
+        .contains("injected v3 crash after ExpiryPage"));
+    assert_eq!(state(), 2);
+    assert_eq!(expiry(), at + 60_000);
+
+    h.restart().unwrap();
+    quiet_alarm_hook(&acct, json!({"operation":"manual_alarms","paused":true}));
+    freeze_alarm_clock(&acct, at - 2);
+    wake_account_alarm(&acct);
+    assert_eq!(state(), 2);
+    assert_eq!(expiry(), at + 60_000);
+    freeze_alarm_clock(&acct, at + 60_000);
+    wake_account_alarm(&acct);
+    assert_eq!(expiry(), Value::Null);
+    let resolve_at = at + engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS;
+    assert_eq!(
+        one("SELECT deadline AS at FROM v2_tasks WHERE kind=102")["at"],
+        resolve_at
+    );
+    freeze_alarm_clock(&acct, resolve_at);
+    wake_account_alarm(&acct);
+    assert_eq!(state(), 3);
+    assert_eq!(expiry(), Value::Null);
+}
+
+#[test]
+fn session_save_leaves_shared_and_legacy_expiry_tasks_until_the_alarm() {
+    let h = WorkerHarness::start(runtime_or_skip().expect("alarms require workerd"), &[]).unwrap();
+    let acct = open(&h, [0xaa; 16], [0xaa; 32]);
+    let (_, cas) = session_candidate(&acct, 1);
+    let tasks = || {
+        acct.fixture(json!({"action":"query","sql":
+        "SELECT kind,deadline FROM v2_tasks WHERE kind IN (101,102,120) ORDER BY kind"}))
+    };
+    let at = tasks()[0]["deadline"].as_u64().unwrap();
+    let legacy_key = format!("{}:{}", hex_of(&CANDIDATE_SESSION), hex_of(&[1; 16]));
+    let legacy_cursor =
+        json!({"session_ref":hex_of(&CANDIDATE_SESSION), "client_key":hex_of(&[1; 16])});
+    // This row represents a claim admitted by a Worker that still wrote one timer per claim.
+    acct.fixture(json!({"action":"sql","sql":format!(
+        "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(120,'{legacy_key}','{legacy_cursor}',{at})"
+    )}));
+    let expected = json!([{"kind":101,"deadline":at},{"kind":120,"deadline":at}]);
+    assert_eq!(tasks(), expected);
+    let saved = acct.post_json("session", &cas);
+    assert_eq!(saved.status(), 200, "{}", saved.text().unwrap());
+    assert_eq!(tasks(), expected);
+    freeze_alarm_clock(&acct, at);
+    wake_account_alarm(&acct);
+    assert_eq!(tasks(), json!([{"kind":101,"deadline":at}]));
+    wake_account_alarm(&acct);
+    assert_eq!(tasks(), json!([]));
+}
+
 fn query_alarm_usage(acct: &Acct) -> Value {
     let body = quiet_alarm_hook(
         acct,
@@ -2072,8 +2170,10 @@ fn alarm_session_expiry_precedes_unfinished_sweep() {
         let expiry = sweep.saturating_add_signed(expiry_offset);
         acct.fixture(json!({"action":"sql","sql":"DELETE FROM v2_tasks WHERE kind BETWEEN 100 AND 129 AND kind NOT IN (110,120)"}));
         if batch {
+            let cursor =
+                json!({"session_ref":hex_of(&CANDIDATE_SESSION),"client_key":hex_of(&[1; 16])});
             acct.fixture(json!({"action":"sql","sql":format!(
-                "UPDATE v2_tasks SET deadline={expiry} WHERE kind=120"
+                "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(120,'legacy','{cursor}',{expiry})"
             )}));
         }
         if index {
@@ -2163,12 +2263,28 @@ fn alarm_maintenance_records_usage_but_reporting_wake_does_not() {
     let h = WorkerHarness::start(runtime_or_skip().expect("alarms require workerd"), &[]).unwrap();
     let acct = open(&h, [0xa6; 16], [0xa6; 32]);
     acct.fixture(json!({"action":"init"}));
-    let sweep = acct
-        .fixture(json!({"action":"query","sql":"SELECT deadline FROM v2_tasks WHERE kind=110"}))[0]
-        ["deadline"]
+    // Counts of requests that only read wait in memory for the next request
+    // that writes. Write them out now, and prepare the rest with uncounted
+    // requests, or the first alarm would seem to count for more than one.
+    let lease = acct.post_json(
+        "session",
+        &json!({"operation":"v3.device_lease","instance_id":hex_of(&CANDIDATE_INSTANCE)}),
+    );
+    assert_eq!(lease.status(), 200, "{}", lease.text().unwrap());
+    let quiet_sql = |action: &str, sql: &str| {
+        quiet_alarm_hook(
+            &acct,
+            json!({"operation":"sweep_fixture","data":{"action":action,"sql":sql}}),
+        )
+    };
+    let sweep = quiet_sql("query", "SELECT deadline FROM v2_tasks WHERE kind=110");
+    let sweep = serde_json::from_str::<Value>(&sweep).unwrap()[0]["deadline"]
         .as_u64()
         .unwrap();
-    acct.fixture(json!({"action":"sql","sql":"DELETE FROM v2_tasks WHERE kind BETWEEN 100 AND 129 AND kind<>110"}));
+    quiet_sql(
+        "sql",
+        "DELETE FROM v2_tasks WHERE kind BETWEEN 100 AND 129 AND kind<>110",
+    );
     freeze_alarm_clock(&acct, sweep);
     let before = query_alarm_usage(&acct);
     assert_eq!(wake_account_alarm(&acct), "sweep marked");
@@ -2191,7 +2307,7 @@ fn alarm_maintenance_records_usage_but_reporting_wake_does_not() {
         "scan page must meter its R2 list"
     );
 
-    acct.fixture(json!({"action":"sql","sql":"DELETE FROM v2_tasks WHERE kind<>20"}));
+    quiet_sql("sql", "DELETE FROM v2_tasks WHERE kind<>20");
     // Close the usage hours opened during setup and the sweep, leaving only reporting due.
     freeze_alarm_clock(&acct, sweep + 2 * 3_600_000);
     let body = wake_account_alarm(&acct);
@@ -2207,6 +2323,18 @@ const CANDIDATE_INSTANCE: [u8; 16] = [0x44; 16];
 const CANDIDATE_SESSION: [u8; 16] = [0x33; 16];
 
 fn session_candidate(acct: &Acct, live: u32) -> (Vec<Cell>, Value) {
+    session_candidate_observed(acct, live, |request| {
+        measure(acct, &format!("session claim/{live}"), || {
+            acct.post_json("session", request)
+        })
+    })
+}
+
+fn session_candidate_observed(
+    acct: &Acct,
+    live: u32,
+    observe_claim: impl FnOnce(&Value) -> Cell,
+) -> (Vec<Cell>, Value) {
     acct.fixture(json!({"action":"init"}));
     acct.fixture(json!({"action":"seed_retained","device":hex_of(&acct.device),"rank":1,"start":1_000_000,"count":live}));
     let instance = CANDIDATE_INSTANCE;
@@ -2250,9 +2378,7 @@ fn session_candidate(acct: &Acct, live: u32) -> (Vec<Cell>, Value) {
     })
     .unwrap();
     let before = acct.audit_sequence();
-    let claim = measure(acct, &format!("session claim/{live}"), || {
-        acct.post_json("session", &request)
-    });
+    let claim = observe_claim(&request);
     assert_eq!(acct.audit_sequence() - before, 1);
     let session_wire::Reply::Claimed {
         batch_id,
@@ -2408,29 +2534,6 @@ fn session_cas_adds_no_upload_operation_counts() {
         (0, 0, 2, 2),
         "CAS replay charges only the forwarded requests"
     );
-}
-
-/// A CAS that settles a session batch must not leave the batch's expiry task
-/// to wake the alarm later only to delete itself.
-#[test]
-fn v3_cost_committed_session_batch_needs_no_expiry_wake() {
-    let h = WorkerHarness::start(
-        runtime_or_skip().expect("session costs require workerd"),
-        &[],
-    )
-    .unwrap();
-    let acct = open(&h, [0x55; 16], [0x65; 32]);
-    let (_, request) = session_candidate(&acct, 100);
-    let cas = acct.post_json("session", &request);
-    assert_eq!(cas.status(), 200, "{}", cas.text().unwrap());
-    acct.offset(16 * 60 * 1000);
-    let expiry = measure(&acct, "session expiry after CAS", || {
-        acct.run("IndexExpiry")
-    });
-    expiry.gate("session expiry after CAS", 0, Some(1), None, None, None);
-    let tasks = acct.fixture(json!({"action":"query",
-        "sql":"SELECT COUNT(*) AS n FROM v2_tasks WHERE kind BETWEEN 120 AND 129"}));
-    assert_eq!(tasks[0]["n"], 0, "no session expiry task outlives its CAS");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 mod progress;
 mod recovery;
+mod reply_causes;
 mod watch;
 
 #[cfg(test)]
@@ -9,6 +10,7 @@ mod worker_tests;
 
 pub(crate) use progress::Job;
 pub(crate) use recovery::recover as recover_jobs;
+pub(crate) use reply_causes::with_status_causes;
 pub(crate) use watch::{refuse, start as watch};
 
 use super::now_ms;
@@ -52,6 +54,10 @@ fn action(method: &str) -> Option<(&'static str, Action)> {
 
 pub(crate) fn handles(method: &str) -> bool {
     action(method).is_some()
+}
+
+pub(crate) fn is_status(method: &str) -> bool {
+    matches!(action(method), Some((_, Action::Status(_))))
 }
 
 #[derive(Default)]
@@ -222,7 +228,7 @@ impl Jobs {
             &scope,
             guard.as_ref().map(|_| ()).map_err(Clone::clone),
         ) {
-            return request.commit(&scope, |_, _| Ok(Err(refusal)));
+            return request.commit(&scope, |_, _| Ok(Err(refusal.before())));
         }
         let guard = guard.expect("guard acquisition was checked");
         drop(active);
@@ -242,12 +248,12 @@ impl Jobs {
             }
         };
         if let Err(error) = state.explain_read(preflight()) {
-            let refusal = Refusal::from(error).redact_params(&params);
+            let refusal = Refusal::from(error).redact_params(&params).before();
             return request.commit(&scope, |_, _| Ok(Err(refusal)));
         }
         let mut active = state.backup_jobs.active.lock().unwrap();
         let mut id = [0; 16];
-        crate::fill_random(&mut id)?;
+        crate::fill_random(&mut id).map_err(|error| Refusal::from(error).before())?;
         let job = Arc::new(Job::new(id, scope));
         let status = job.status();
         let answer = request.commit(job.scope(), |write, now| {
@@ -332,9 +338,9 @@ pub(crate) async fn handle(
         let prepared = match action {
             Action::Start(kind) => match prepare(state, &scope, kind, &params) {
                 Ok(summary) => Prepared::Start(summary),
-                Err(refusal) => Prepared::Reply(
-                    request.commit(&scope, |_, _| Ok(Err(refusal.redact_params(&params)))),
-                ),
+                Err(refusal) => Prepared::Reply(request.commit(&scope, |_, _| {
+                    Ok(Err(refusal.redact_params(&params).before()))
+                })),
             },
             Action::Cancel(kind) => Prepared::Reply(cancel(state, &scope, &request, kind, &params)),
             Action::Status(_) => unreachable!(),
@@ -346,12 +352,17 @@ pub(crate) async fn handle(
         (_, Prepared::Reply(answer)) => answer,
         (Action::Start(kind), Prepared::Start(summary)) => {
             if let Some(summary) = summary {
-                state.operator.confirm(writer, frame, summary, None).await?;
+                state
+                    .operator
+                    .confirm(writer, frame, summary, None)
+                    .await
+                    .map_err(|refusal| Refusal::from(refusal).before())?;
             }
             blocking(state, move |state| {
                 Jobs::start(state, scope, &request, kind, params)
             })
-            .await?
+            .await
+            .map_err(Refusal::uncertain)?
         }
         _ => unreachable!(),
     }

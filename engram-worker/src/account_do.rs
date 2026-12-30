@@ -198,10 +198,13 @@ pub struct EngramAccountDo {
     /// so the flag doesn't have to either.
     pub(super) purge_signed: Cell<bool>,
     usage_writer: futures_util::lock::Mutex<()>,
+    // Serialize buffer snapshots through storage commit, not just the SQL callback.
+    deferred_reads: futures_util::lock::Mutex<([u8; 16], rows_sql::usage_rows::DeferredReads)>,
     /// Window start and count of verified `POST /sync` requests this minute
     /// (`sync_routes::take_budget`).
     pub(super) sync_window: Cell<(u64, u32)>,
     verified_fold: std::rc::Rc<routes_v2::VerifiedFoldCache>,
+    restore_preview_limits: RefCell<routes_v2::restore_preview_reads::Limits>,
     #[cfg(feature = "test-hooks")]
     pub(super) v3_hooks: RefCell<crate::v3::hooks::Controls>,
 }
@@ -559,8 +562,10 @@ impl DurableObject for EngramAccountDo {
             purge_finish_writer: futures_util::lock::Mutex::new(()),
             purge_signed: Cell::new(false),
             usage_writer: futures_util::lock::Mutex::new(()),
+            deferred_reads: futures_util::lock::Mutex::new(Default::default()),
             sync_window: Cell::new((0, 0)),
             verified_fold: std::rc::Rc::new(routes_v2::VerifiedFoldCache::default()),
+            restore_preview_limits: RefCell::default(),
             #[cfg(feature = "test-hooks")]
             v3_hooks: RefCell::new(crate::v3::hooks::Controls::default()),
         }
@@ -670,6 +675,12 @@ impl EngramAccountDo {
         meter: Option<rows_sql::metering::MeterDelta>,
     ) -> Result<Option<([u8; 16], Option<rows_sql::RowsError>)>> {
         let page = rows.fork();
+        let mut deferred = self.deferred_reads.lock().await;
+        let buffered = *deferred;
+        // The first request on an instance can update saved schema or seed
+        // overdue tasks outside its route counters.
+        let warm = self.alarm_tasks_ready.get() && self.retired_agent_sync_cleanup_armed.get();
+        let virtual_clock = self.deferred_clock_is_virtual();
         let work = move || -> rows_sql::R<_> {
             if account_erase::record(&page)?.is_some() {
                 return Ok(None);
@@ -688,10 +699,21 @@ impl EngramAccountDo {
             if let Some(identity) = identity {
                 page.record_account_identity(&identity)?;
             }
-            let error = meter.and_then(|extra| {
-                rows_sql::usage_rows::flush_request(&page, extra, page.request_time()).err()
+            let metered = meter.map(|extra| {
+                rows_sql::usage_rows::flush_request(
+                    &page,
+                    extra,
+                    page.request_time(),
+                    Self::deferred_flush_time(&page, virtual_clock),
+                    if buffered.0 == incarnation {
+                        buffered.1
+                    } else {
+                        Default::default()
+                    },
+                    extra.worker_requests != 0 && warm && crate::do_rows::sql_writes() == 0,
+                )
             });
-            Ok(Some((incarnation, error)))
+            Ok(Some((incarnation, metered)))
         };
         #[cfg(target_arch = "wasm32")]
         let result = {
@@ -723,10 +745,92 @@ impl EngramAccountDo {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let result = rows.atomic(work);
-        result.map_err(|error| Error::RustError(error.to_string()))
+        Ok(result
+            .map_err(|error| Error::RustError(error.to_string()))?
+            .map(|(incarnation, metered)| {
+                let error = match metered {
+                    Some(Ok(next)) => {
+                        *deferred = (incarnation, next);
+                        None
+                    }
+                    Some(Err(error)) => Some(error),
+                    None => None,
+                };
+                (incarnation, error)
+            }))
+    }
+
+    async fn persist_request_usage<B: rows_sql::SqlBackend>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        extra: rows_sql::metering::MeterDelta,
+        now: u64,
+    ) -> rows_sql::R<()> {
+        let mut deferred = self.deferred_reads.lock().await;
+        let pending = Self::deferred_for_rows(rows, *deferred)?;
+        rows_sql::usage_rows::flush_request(rows, extra, now, now, pending, false)?;
+        *deferred = Default::default();
+        Ok(())
+    }
+
+    fn deferred_for_rows<B: rows_sql::SqlBackend>(
+        rows: &rows_sql::SqlRows<B>,
+        buffered: ([u8; 16], rows_sql::usage_rows::DeferredReads),
+    ) -> rows_sql::R<rows_sql::usage_rows::DeferredReads> {
+        if buffered.1.is_empty() || rows.registers()?.account_incarnation != buffered.0 {
+            Ok(Default::default())
+        } else {
+            Ok(buffered.1)
+        }
+    }
+
+    fn deferred_clock_is_virtual(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        return crate::test_hooks_enabled(&self.env) && self.v3_hooks.borrow().has_clock_override();
+        #[cfg(not(feature = "test-hooks"))]
+        false
+    }
+
+    fn deferred_flush_time<B: rows_sql::SqlBackend>(
+        rows: &rows_sql::SqlRows<B>,
+        virtual_clock: bool,
+    ) -> u64 {
+        if virtual_clock {
+            rows.request_time()
+        } else {
+            rows.product_now()
+        }
+    }
+
+    fn persist_alarm_reads<B: rows_sql::SqlBackend>(
+        rows: &rows_sql::SqlRows<B>,
+        buffered: ([u8; 16], rows_sql::usage_rows::DeferredReads),
+        now: u64,
+    ) -> rows_sql::R<bool> {
+        let mut pending = buffered.1;
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        let before = rows.counting().counters().metered_usage().do_sql_rows_read;
+        if rows.active_request_incarnation()? != Some(buffered.0) {
+            return Ok(false);
+        }
+        let after = rows.counting().counters().metered_usage().do_sql_rows_read;
+        pending.add_sql_reads(after - before);
+        rows_sql::usage_rows::flush_deferred_reads(rows, pending, now)?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn fixture_deferred_usage(&self) -> rows_sql::metering::MeterDelta {
+        self.deferred_reads.lock().await.1.fixture_delta()
     }
 
     async fn fetch_inner(&self, mut req: Request) -> Result<Response> {
+        let preview = routes_v2::restore_preview_reads::is_preview(&req);
+        let restore_recovery = req.method() == Method::Post
+            && req.path().ends_with("/recovery")
+            && req.headers().has(crate::restore_preview::INTERNAL_TOKEN)?;
         if req.method() == Method::Post && req.path() == crate::account_erase_rpc::PATH {
             return self.accept_account_erase(&mut req).await;
         }
@@ -847,7 +951,9 @@ impl EngramAccountDo {
         let test_usage =
             req.path().ends_with("/test-usage") && crate::test_hooks_enabled(&self.env);
         if frozen && !purge_request && !test_usage {
-            return if req.path().ends_with("/meter") {
+            return if preview || restore_recovery {
+                crate::typed_error(403, crate::restore_preview::UNAVAILABLE)
+            } else if req.path().ends_with("/meter") {
                 Response::ok("purging")
             } else {
                 Response::error("account purge awaits usage acknowledgement", 409)
@@ -888,6 +994,12 @@ impl EngramAccountDo {
         // The few routes `admitted_during_backup_wipe` names touch only rows
         // the wipe keeps, and a device needs them to outlast a long wipe.
         let backup_wiping = account_state == Some(true);
+        if account_state.is_none() && routes_v2::restore_preview_reads::is_chain(&req) {
+            return crate::typed_error(404, "no_backup");
+        }
+        if (preview || restore_recovery) && account_state != Some(false) {
+            return crate::typed_error(403, crate::restore_preview::UNAVAILABLE);
+        }
         if backup_wiping
             && !(crate::test_hooks_enabled(&self.env) && req.path().ends_with("/test-v3"))
             && !admitted_during_backup_wipe(&req.method(), &req.path())
@@ -1982,8 +2094,21 @@ impl EngramAccountDo {
                 do_requests: 1,
                 ..Default::default()
             };
-            if let Err(error) = rows_sql::usage_rows::flush_request(&rows, extra, now) {
+            if let Err(error) = self.persist_request_usage(&rows, extra, now).await {
                 console_error!("alarm usage not recorded: {error}");
+            }
+        } else if !drain_due {
+            let mut deferred = self.deferred_reads.lock().await;
+            let buffered = *deferred;
+            if !buffered.1.is_empty()
+                && self
+                    .in_row_transaction(&rows, move |page| {
+                        Self::persist_alarm_reads(page, buffered, now)
+                    })
+                    .await
+                    .map_err(|error| Error::RustError(error.to_string()))?
+            {
+                *deferred = Default::default();
             }
         }
         self.maybe_send_account_state(&mut rows, now).await;
@@ -2177,10 +2302,21 @@ impl EngramAccountDo {
             .get::<u64>("purge_usage_frozen_at")
             .await?
             .unwrap_or(now);
-        let sealed = self
-            .in_row_transaction(rows, move |page| usage::seal_and_fold(page, seal_at))
-            .await
-            .map_err(failed)?;
+        let sealed = {
+            let mut deferred = self.deferred_reads.lock().await;
+            let buffered = *deferred;
+            let (persisted, report) = self
+                .in_row_transaction(rows, move |page| {
+                    let persisted = Self::persist_alarm_reads(page, buffered, now)?;
+                    Ok((persisted, usage::seal_and_fold(page, seal_at)?))
+                })
+                .await
+                .map_err(failed)?;
+            if persisted {
+                *deferred = Default::default();
+            }
+            report
+        };
         let account = rows.account_identity().map_err(failed)?;
         let facts = usage::pending_batch(rows, MAX_INGEST_BATCH).map_err(failed)?;
         let meta = rows.usage_meta().map_err(failed)?;

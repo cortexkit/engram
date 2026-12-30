@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use reqwest::blocking::{Client, ClientBuilder};
 
-use super::{AttemptError, CloudError, CloudTarget, CLOUD_REQUEST_TIMEOUT_MS};
+use super::{
+    read_reply, AttemptError, CloudError, CloudTarget, HttpReply, CLOUD_REQUEST_TIMEOUT_MS,
+};
 use crate::https::LocalFault;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -13,6 +15,15 @@ pub(super) fn client_builder() -> ClientBuilder {
         .proxy(crate::https::proxy())
 }
 
+pub(super) fn gateway_retry_detail(error: &CloudError) -> String {
+    // A gateway body can echo credentials or other request data. Only its
+    // status belongs in a transport retry log.
+    error.http_status().map_or_else(
+        || "gateway unavailable".into(),
+        |status| format!("HTTP {status}"),
+    )
+}
+
 /// A bad certificate or malformed request will fail the same way on each
 /// attempt. A connection loss is different: the server may have received
 /// the request, so let the caller use its retry or readback policy.
@@ -21,6 +32,13 @@ pub(super) fn client_builder() -> ClientBuilder {
 /// server can't have received anything: the network may be another one soon, and
 /// somebody may set the clock.
 pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
+    classify_send_error_with_fault(error, &mut None)
+}
+
+pub(super) fn classify_send_error_with_fault(
+    error: reqwest::Error,
+    observed_fault: &mut Option<LocalFault>,
+) -> AttemptError {
     let mut chain = error.to_string();
     let mut source = std::error::Error::source(&error);
     while let Some(cause) = source {
@@ -30,6 +48,7 @@ pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
     }
     // First, because the certificate of an `https://` proxy isn't the server's.
     if let Some(fault) = LocalFault::of(&error) {
+        *observed_fault = Some(fault);
         fault.log(error.url());
         AttemptError::Transport(fault.mark(&chain))
     } else if chain.contains("invalid peer certificate")
@@ -41,6 +60,20 @@ pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
     } else {
         AttemptError::Transport(chain)
     }
+}
+
+pub(super) fn send_and_read_with_fault(
+    request: reqwest::blocking::RequestBuilder,
+    observed_fault: &mut Option<LocalFault>,
+) -> Result<HttpReply, AttemptError> {
+    *observed_fault = None;
+    let response = request
+        .send()
+        .map_err(|error| classify_send_error_with_fault(error, observed_fault))?;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = response.bytes().map(|body| body.to_vec());
+    read_reply(status, headers, body)
 }
 
 /// The same client for requests that can be cut off (see `cut_off`).
@@ -55,7 +88,15 @@ impl CloudTarget {
     pub(super) fn client(&self) -> Client {
         self.client
             .get_or_init(|| {
-                client_builder()
+                let builder = client_builder();
+                // A 307 could forward the signed reset body even if the HTTP
+                // client removed the restore bearer at a different origin.
+                let builder = if engram_core::restore_preview::has_restore_type(&self.jwt) {
+                    builder.redirect(reqwest::redirect::Policy::none())
+                } else {
+                    builder
+                };
+                builder
                     // Bound connection and pool checkout independently of the
                     // request timeout so a stalled connection cannot block publish.
                     .connect_timeout(CONNECT_TIMEOUT)

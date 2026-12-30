@@ -1,6 +1,7 @@
 pub(crate) mod journal_summary;
 pub(crate) mod left_out;
 pub(crate) mod module_names;
+mod problems;
 pub(crate) mod repos;
 pub(crate) mod status;
 
@@ -11,7 +12,10 @@ pub(crate) use status::*;
 
 use crate::backup_app::{ACCOUNT_GONE_CODE, ACCOUNT_GONE_SENTENCE, REMOVED_COMPUTER_SENTENCE};
 use crate::*;
+use cortexkit_causes::Cause;
+use engram_module::causes::Observations;
 use engram_store::COPIED_COMPUTER_CODE;
+use problems::{attempt_cause, specific_cause, BackupProblems};
 
 const HEALTH_DETAIL_LIMIT: usize = 160;
 const RECOVERY_RETRY_HEALTH_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -254,6 +258,7 @@ pub(crate) struct HealthSnapshot {
     /// from the cloud.
     pub(crate) session_upload_fault: Option<crate::https::LocalFault>,
     pub(crate) local_sessions_only: bool,
+    pub(crate) local_only_enrollment: bool,
     pub(crate) enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
     /// refresh. `enrolled` is then false only because no enrollment could be
@@ -286,6 +291,7 @@ pub(crate) struct HealthSnapshot {
     /// The durable streak is diagnostic only. Whether it actually closes the
     /// capture gate comes from CaptureFailureGateEvaluation.
     pub(crate) capture_failure_count: u64,
+    pub(crate) capture_failure_streak_started_at: Option<u64>,
     /// The latest capture attempt's outcome code (`None` for a success or no
     /// attempt yet). The health probe needs it to tell whether the streak above
     /// can close the gate at all, and to say when the loop is idle.
@@ -329,7 +335,7 @@ pub(crate) struct HealthSnapshot {
     /// their last good copy stands in, so new writes are not backed up. Any
     /// entry degrades health.
     pub(crate) refused_exclusions: Vec<(String, String)>,
-    pub(crate) repo_limit_skips: Vec<engram_store::GenerationCaptureSkip>,
+    pub(crate) over_limit: OverLimit,
     /// Listed project folders that are missing from it for another reason.
     pub(crate) repo_root_skips: Vec<engram_store::GenerationCaptureSkip>,
     pub(crate) plain_file_skips: Vec<(String, String)>,
@@ -535,13 +541,19 @@ pub(crate) fn last_verify_json(
 pub(crate) fn scheduled_verify_degraded(
     last_run: Option<&engram_store::ScheduledVerifyRow>,
 ) -> bool {
+    scheduled_verify_cause(last_run).is_some()
+}
+
+fn scheduled_verify_cause(
+    last_run: Option<&engram_store::ScheduledVerifyRow>,
+) -> Option<&'static str> {
     use engram_store::ScheduledVerifyOutcome as Outcome;
-    last_run.is_some_and(|row| {
-        matches!(
-            row.outcome,
-            Outcome::Failed | Outcome::Inconclusive | Outcome::Unknown
-        )
-    })
+    match last_run?.outcome {
+        Outcome::Failed => Some("backup_verification_failed"),
+        Outcome::Inconclusive => Some("backup_verification_inconclusive"),
+        Outcome::Unknown => Some("backup_verification_unknown"),
+        _ => None,
+    }
 }
 
 /// One whole, human-readable unit keeps the fleet summary easy to scan.
@@ -589,6 +601,20 @@ pub(crate) struct HealthDetailSnapshot<'a> {
 struct HealthReason {
     detail: String,
     summary: Option<String>,
+    names: Names,
+    /// Said right after `detail` if the text ends there.
+    ending: &'static str,
+}
+
+/// Which project folder or file a reason names, if any.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Names {
+    #[default]
+    NoFolder,
+    /// One that didn't fit into the backup.
+    FolderOverLimit,
+    /// One that is missing from the backup for another reason.
+    OtherFolder,
 }
 
 impl HealthReason {
@@ -597,6 +623,8 @@ impl HealthReason {
         Self {
             detail: text.clone(),
             summary: Some(text),
+            names: Names::NoFolder,
+            ending: "",
         }
     }
 
@@ -604,6 +632,8 @@ impl HealthReason {
         Self {
             detail: detail.into(),
             summary: Some(summary.into()),
+            names: Names::NoFolder,
+            ending: "",
         }
     }
 
@@ -611,17 +641,22 @@ impl HealthReason {
         Self {
             detail: detail.into(),
             summary: None,
+            names: Names::NoFolder,
+            ending: "",
         }
     }
 }
 
 struct HealthText {
     detail: String,
+    /// `detail` names exactly one project folder or file, and that one didn't
+    /// fit into the backup. It is the first of them.
+    names_one_over_limit: bool,
     summary_reasons: Vec<String>,
 }
 
 pub(crate) const REPO_LIMIT_HEALTH_SUMMARY: &str =
-    "A project folder wasn't backed up because it has too many files; the rest of the backup is fine.";
+    "A project folder wasn't backed up, because there is more data here than one backup can hold; the rest of the backup is fine.";
 pub(crate) const REPO_ROOT_UNREADABLE_HEALTH_SUMMARY: &str =
     "A project folder couldn't be checked; the rest of the backup continued.";
 pub(crate) const SESSION_UPLOAD_HEALTH_SUMMARY: &str = "A session upload failed.";
@@ -880,6 +915,9 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
             wipe_draining_sentence(failure.ready_at_ms, now_unix.saturating_mul(1000))
         }
         engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => WIPE_PENDING_SENTENCE.into(),
+        crate::publication::BACKUP_SERVICE_UPDATE_CODE => {
+            crate::publication::BACKUP_SERVICE_UPDATE_SENTENCE.into()
+        }
         engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => {
             "Cloud backup retrying after an upload failed".into()
         }
@@ -954,7 +992,7 @@ pub(crate) fn health_detail(snapshot: &HealthDetailSnapshot<'_>) -> String {
         .last_publish_failure
         .as_ref()
         .map(|failure| publish_failure_sentence(failure, snapshot.now_unix));
-    health_text_with_publish_reason(snapshot, publish_reason.as_deref(), None, false).detail
+    health_text_with_publish_reason(snapshot, publish_reason.as_deref(), None, false, false).detail
 }
 
 /// A paused backup needs no room now, so the disk is no reason to worry then.
@@ -967,6 +1005,7 @@ fn health_text_with_publish_reason(
     publish_reason: Option<&str>,
     pause_sentence: Option<&str>,
     metered_hold: bool,
+    restore_waits_for_network: bool,
 ) -> HealthText {
     use engram_core::scheduler::PublishStaleness;
     let snap = snapshot.backup;
@@ -1000,7 +1039,11 @@ fn health_text_with_publish_reason(
         snapshot.now_unix * 1000,
         snap.last_publish_unix.map(|unix| unix * 1000),
     );
-    if metered_hold {
+    if restore_waits_for_network {
+        conditions.push(HealthReason::informational(
+            crate::capture::restored_base::METERED_WAIT.trim_end_matches('.'),
+        ));
+    } else if metered_hold {
         let sentence = backup_app::METERED_SENTENCE.trim_end_matches('.');
         // One or two backups waiting for another network is a normal state, so
         // the summary doesn't count it as a problem.
@@ -1125,12 +1168,7 @@ fn health_text_with_publish_reason(
         conditions.push(HealthReason::plain("Table exclusions were refused"));
     }
     conditions.extend(snap.left_out.reasons());
-    for skip in &snap.repo_limit_skips {
-        conditions.push(HealthReason::operator(
-            skip.reason.clone(),
-            REPO_LIMIT_HEALTH_SUMMARY,
-        ));
-    }
+    conditions.extend(snap.over_limit.reasons());
     conditions.extend(left_out::repo_reasons(&snap.repo_root_skips));
     if let Some((entry, reason)) = snap.plain_file_skips.first() {
         let label = entry_label(entry);
@@ -1184,6 +1222,7 @@ fn health_text_with_publish_reason(
     if conditions.is_empty() && !phases.is_empty() {
         return HealthText {
             detail: phases,
+            names_one_over_limit: false,
             summary_reasons,
         };
     }
@@ -1224,9 +1263,27 @@ fn health_text_with_publish_reason(
             .map(|condition| condition.detail.as_str())
             .collect::<Vec<_>>()
             .join("; ");
-        if summary.chars().count() + suffix.len() <= limit {
+        let named: Vec<_> = conditions[..shown]
+            .iter()
+            .map(|condition| condition.names)
+            .filter(|names| *names != Names::NoFolder)
+            .collect();
+        let names_one_over_limit = named == [Names::FolderOverLimit];
+        // The path in this sentence can be long, and half of it explains nothing.
+        let is_whole = shown == 1 && names_one_over_limit;
+        let fits = |text: &str| is_whole || text.chars().count() + suffix.len() <= limit;
+        if fits(&summary) {
+            let ending = conditions[shown - 1].ending;
+            let ended = summary.clone() + ending;
             return HealthText {
-                detail: prefix + &summary + &suffix,
+                detail: prefix
+                    + if hidden == 0 && fits(&ended) {
+                        &ended
+                    } else {
+                        &summary
+                    }
+                    + &suffix,
+                names_one_over_limit,
                 summary_reasons,
             };
         }
@@ -1236,6 +1293,7 @@ fn health_text_with_publish_reason(
             if limit <= suffix.len() {
                 return HealthText {
                     detail: phases,
+                    names_one_over_limit: false,
                     summary_reasons,
                 };
             }
@@ -1243,6 +1301,7 @@ fn health_text_with_publish_reason(
             let end = shortened.rfind(' ').unwrap_or(shortened.len());
             return HealthText {
                 detail: prefix + &shortened[..end] + &suffix,
+                names_one_over_limit: false,
                 summary_reasons,
             };
         }
@@ -1395,6 +1454,17 @@ const LEFT_OUT_WHEN_NONE: &[&str] = &[
     "sweepHalted",
 ];
 
+pub(crate) struct HealthReport {
+    pub(crate) status: HealthStatus,
+    pub(crate) detail: String,
+    pub(crate) metrics: serde_json::Value,
+    pub(crate) summary: Option<String>,
+    pub(crate) causes: Vec<Cause>,
+    /// When the folder that the sentence of `backupProblem` names as left out was
+    /// last saved, in Unix milliseconds.
+    pub(crate) last_saved_at: Option<u64>,
+}
+
 impl EngramState {
     pub(crate) fn refresh_hub_cut_delete_count(&self) {
         if let Some(count) = self
@@ -1417,11 +1487,18 @@ impl EngramState {
         (status, detail, metrics)
     }
 
-    /// Health together with the optional plain-language summary carried by a
-    /// module-control health response.
+    #[cfg(test)]
     pub(crate) fn health_report_with_summary(
         &self,
     ) -> (HealthStatus, String, serde_json::Value, Option<String>) {
+        let report = self.current_health_report();
+        (report.status, report.detail, report.metrics, report.summary)
+    }
+
+    pub(crate) fn current_health_report(&self) -> HealthReport {
+        if let Some(report) = self.store_health_report() {
+            return report;
+        }
         self.health_report_at(backup_app::now_ms(), None)
     }
 
@@ -1431,6 +1508,7 @@ impl EngramState {
             .is_ok_and(|snapshot| snapshot.stopped_as_a_copy())
     }
 
+    #[cfg(test)]
     pub(crate) fn backup_health_problem_at(
         &self,
         account: [u8; 16],
@@ -1438,7 +1516,20 @@ impl EngramState {
         now_ms: u64,
         pause: Option<engram_store::BackupPause>,
     ) -> Option<serde_json::Value> {
-        let (_, _, mut metrics, _) = self.health_report_at(
+        self.backup_health_problem_with_causes_at(account, cloud_configured, now_ms, pause)
+            .0
+    }
+
+    /// The display problem and causes use the same snapshot. The overview
+    /// can select a different problem, so its caller decides what to send.
+    pub(crate) fn backup_health_problem_with_causes_at(
+        &self,
+        account: [u8; 16],
+        cloud_configured: bool,
+        now_ms: u64,
+        pause: Option<engram_store::BackupPause>,
+    ) -> (Option<serde_json::Value>, Vec<Cause>) {
+        let mut report = self.health_report_at(
             now_ms,
             Some(OverviewHealth {
                 account,
@@ -1446,14 +1537,17 @@ impl EngramState {
                 pause,
             }),
         );
-        metrics.as_object_mut()?.remove("backupProblem")
+        let mut problem = report
+            .metrics
+            .as_object_mut()
+            .and_then(|m| m.remove("backupProblem"));
+        if let (Some(problem), Some(at)) = (&mut problem, report.last_saved_at) {
+            problem["lastSavedAt"] = json!(at);
+        }
+        (problem, report.causes)
     }
 
-    fn health_report_at(
-        &self,
-        now_ms: u64,
-        overview: Option<OverviewHealth>,
-    ) -> (HealthStatus, String, serde_json::Value, Option<String>) {
+    fn health_report_at(&self, now_ms: u64, overview: Option<OverviewHealth>) -> HealthReport {
         let now_unix = now_ms / 1000;
         let mut snap = self
             .health_cache
@@ -1494,10 +1588,16 @@ impl EngramState {
         let removed = snap
             .device
             .is_some_and(|device| self.membership.is_removed(device));
-        let key_change_owed = snap
+        let owed_change = snap
             .key_change_owed
-            .filter(|change| !removed && change.is_news(now_ms))
-            .map(|change| change.sentence());
+            .filter(|change| !removed && change.is_news(now_ms));
+        let key_change_owed = owed_change.map(|change| change.report());
+        use crate::enrollment::account_removal::{AMBIGUOUS, AMBIGUOUS_SENTENCE};
+        let account_removal_ambiguous = !removed
+            && snap
+                .account_id
+                .zip(snap.device)
+                .is_some_and(|(account, device)| self.account_removal.ambiguous(account, device));
         let mut session_non_recovery_problem = false;
         let mut raw_session_problems = Vec::new();
         if snap.local_sessions_only {
@@ -1620,7 +1720,7 @@ impl EngramState {
                 engram_core::scheduler::PublishStaleness::Behind
                     | engram_core::scheduler::PublishStaleness::StaleLoud
             );
-        let verify_degraded = scheduled_verify_degraded(snap.last_verify_run.as_ref());
+        let verify_cause = scheduled_verify_cause(snap.last_verify_run.as_ref());
         let keystore_unreadable = snap.keystore_error.is_some();
         let journal_large =
             journal_size_warning(snap.last_journal.as_ref().and_then(|last| last.sizes));
@@ -1642,6 +1742,12 @@ impl EngramState {
             && active_run != RunKind::Backup.metric_code()
             && active_run != RunKind::Publish.metric_code()
             && self.metered_network_holds_uploads();
+        let restore_waits_for_network = snap.enrolled
+            && cloud_configured
+            && snap.backup_pause.is_none()
+            && credit_notice.is_none()
+            && self.metered_network_holds_uploads()
+            && crate::restore_runtime::confirmed::reuse::awaiting_first_full(self);
         let sweep_health = cloud::cached_sweep_health(snap.account_id);
         let sweep_halted = sweep_health.halted;
         let recovery_pending = self.restore_recovery_refusal();
@@ -1666,9 +1772,47 @@ impl EngramState {
         });
         // Filling the staging queue is expected while cloud uploads cannot run.
         let capture_backpressured = snap.capture_halted && credit_notice.is_none();
+        let disk_space_held = waits_for_disk_space(&snap);
+        let half_placed = self.confirmed_restore.half_placed();
+        let restore_unavailable = self.confirmed_restore.restore_unavailable_for_an_hour();
+        let composite = [
+            (!half_placed.is_empty(), "restore_unfinished"),
+            (restore_unavailable, "restore_unavailable"),
+            (sweep_halted.is_some(), "backup_cleanup_halted"),
+            (journal_large, "backup_journal_large"),
+            (
+                !snap.descriptor_rejections.is_empty(),
+                "backup_list_rejected",
+            ),
+            (
+                absent_sources_degrade_health(&snap.absent_sources),
+                "backup_source_missing",
+            ),
+            (
+                !snap.refused_exclusions.is_empty(),
+                "backup_exclusion_refused",
+            ),
+            (
+                !snap.over_limit.skips.is_empty(),
+                "backup_project_over_limit",
+            ),
+            (!snap.repo_root_skips.is_empty(), "backup_project_skipped"),
+            (snap.left_out.degrades_health(), "backup_files_left_out"),
+            (readiness_refusal.is_some(), "backup_not_ready"),
+            (
+                !retired_cache_warnings.is_empty(),
+                "backup_retired_cache_kept",
+            ),
+            (archive_cleanup_pending, "archive_cleanup_pending"),
+            (
+                self.catalog_write_error.is_some(),
+                "backup_list_write_failed",
+            ),
+        ];
+        let composite_holds = composite.iter().any(|(holds, _)| *holds);
         let otherwise_healthy = recovery_pending.is_none()
             && ambiguities.is_empty()
-            && sweep_halted.is_none()
+            && !composite_holds
             && !capture_backpressured
             && capture_failure_halted == Some(false)
             && !publish_loud
@@ -1676,28 +1820,18 @@ impl EngramState {
             // A draining backup wipe is an operator's clean start, not a
             // failure: captures stage and publish once the cloud reopens.
             && degrading_publish_failure.is_none()
-            && !verify_degraded
+            && verify_cause.is_none()
             && !keystore_unreadable
             && !snap.keys_out_of_date
             && !removed
             && !snap.account_gone
             && key_change_owed.is_none()
+            && !account_removal_ambiguous
             && key_failure.is_none()
-            && !journal_large
             && snap.session_history_errors.is_empty()
-            && snap.descriptor_rejections.is_empty()
-            && !absent_sources_degrade_health(&snap.absent_sources)
-            && snap.refused_exclusions.is_empty()
-            && snap.repo_limit_skips.is_empty()
-            && snap.repo_root_skips.is_empty()
-            && !snap.left_out.degrades_health()
-            && !waits_for_disk_space(&snap)
-            && readiness_refusal.is_none()
+            && !disk_space_held
             && config_error.is_none()
-            && retired_cache_warnings.is_empty()
-            && !archive_cleanup_pending
-            && !store_unreadable
-            && self.catalog_write_error.is_none();
+            && !store_unreadable;
         let recovering = snap.session_phases.keys().any(|phase| {
             matches!(
                 phase,
@@ -1751,12 +1885,36 @@ impl EngramState {
             publish_reason.as_deref(),
             pause_health.as_ref().map(|(_, sentence)| sentence.as_str()),
             metered_hold,
+            restore_waits_for_network,
         );
+        // A sentence that contains the whole text names the folder, too.
+        let folder_text = health_text
+            .names_one_over_limit
+            .then(|| health_text.detail.clone());
         let mut detail = health_text.detail;
         let (session_problems, session_recovery) = session_summary_reasons(&snap);
         let mut summary_reasons = raw_session_problems;
         summary_reasons.extend(session_problems);
         summary_reasons.extend(health_text.summary_reasons);
+        for module in &half_placed {
+            let name = module_names::module_name(module);
+            let name = if name == module { "a module" } else { name };
+            let sentence = format!(
+                "A restore of {name} isn't finished, so its last backup is kept until it is."
+            );
+            detail = format!("{sentence} {detail}");
+            summary_reasons.push(sentence);
+        }
+        if restore_unavailable {
+            let sentence = crate::restore_runtime::confirmed::RESTORE_UNAVAILABLE;
+            detail = format!("{sentence} {detail}");
+            summary_reasons.insert(0, sentence.into());
+        }
+        if self.confirmed_restore.active() {
+            let sentence = crate::restore_runtime::confirmed::BACKUP_PAUSED;
+            detail = format!("{sentence} {detail}");
+            summary_reasons.insert(0, sentence.into());
+        }
         if let Some(notice) = snap.upload_lapses.notice().filter(|_| !snap.account_gone) {
             detail = format!("{detail} {notice}");
             summary_reasons.push(notice);
@@ -1772,9 +1930,13 @@ impl EngramState {
                 format!("{credit_notice} {detail}")
             };
         }
-        if let Some(sentence) = &key_change_owed {
+        if let Some((sentence, _)) = &key_change_owed {
             detail = format!("{sentence} {detail}");
             summary_reasons.insert(0, sentence.clone());
+        }
+        if account_removal_ambiguous {
+            detail = format!("{AMBIGUOUS_SENTENCE} {detail}");
+            summary_reasons.insert(0, AMBIGUOUS_SENTENCE.into());
         }
         let missing_keys = self.key_refresh.sentence();
         if snap.keys_out_of_date {
@@ -1867,99 +2029,191 @@ impl EngramState {
         let check_cloud_configured = overview
             .as_ref()
             .map_or(cloud_configured, |overview| overview.cloud_configured);
-        let backup_problem = if config_error.is_some() {
-            Some(("cloud_config_invalid", detail.as_str()))
-        } else if (snap.enrolled || overview.is_some()) && !check_cloud_configured {
-            Some((
+        let mut problems = BackupProblems::default();
+        problems.classified(
+            config_error
+                .is_some()
+                .then_some(("cloud_config_invalid", detail.as_str())),
+        );
+        problems.classified(
+            ((snap.enrolled || overview.is_some()) && !check_cloud_configured).then_some((
                 crate::backup_app::NO_CLOUD_CODE,
                 crate::backup_app::NO_CLOUD_SENTENCE,
-            ))
-        } else if overview.is_some_and(|overview| snap.account_id != Some(overview.account)) {
+            )),
+        );
+        if overview.is_some_and(|overview| snap.account_id != Some(overview.account)) {
             // Only the explicit pause is known to belong to the new account.
-            pause_health
-                .as_ref()
-                .filter(|(ok, _)| !ok)
-                .map(|(_, sentence)| ("paused", sentence.as_str()))
-        } else if let Some((code, _)) = &recovery_pending {
-            Some((code.as_str(), detail.as_str()))
-        } else if !ambiguities.is_empty() {
+            problems.classified(
+                pause_health
+                    .as_ref()
+                    .filter(|(ok, _)| !ok)
+                    .map(|(_, sentence)| ("paused", sentence.as_str())),
+            );
+        } else {
+            let detail = detail.as_str();
+            problems.classified(
+                recovery_pending
+                    .as_ref()
+                    .map(|(code, _)| (code.as_str(), detail)),
+            );
             // Every backup that would read the restored folder is refused.
-            Some(("restore_recovery_pending", detail.as_str()))
-        } else if keystore_unreadable {
-            Some(("keystore_unreadable", detail.as_str()))
-        } else if snap.account_gone {
-            Some((ACCOUNT_GONE_CODE, ACCOUNT_GONE_SENTENCE))
-        } else if let Some(failure) = &key_failure {
-            Some((failure.code(), failure.sentence(keys_lost)))
-        } else if removed {
-            Some(("publish_device_not_enrolled", REMOVED_COMPUTER_SENTENCE))
-        } else if snap.keys_out_of_date {
-            Some(("keys_out_of_date", missing_keys.as_str()))
-        } else if wipe_pending {
-            Some((
+            problems.classified(
+                (!ambiguities.is_empty()).then_some(("restore_recovery_pending", detail)),
+            );
+            problems.classified(keystore_unreadable.then_some(("keystore_unreadable", detail)));
+            problems.classified(
+                snap.account_gone
+                    .then_some((ACCOUNT_GONE_CODE, ACCOUNT_GONE_SENTENCE)),
+            );
+            problems.classified(
+                key_failure
+                    .as_ref()
+                    .map(|failure| (failure.code(), failure.sentence(keys_lost))),
+            );
+            problems.classified(
+                removed.then_some(("publish_device_not_enrolled", REMOVED_COMPUTER_SENTENCE)),
+            );
+            problems.classified(
+                snap.keys_out_of_date
+                    .then_some(("keys_out_of_date", missing_keys.as_str())),
+            );
+            problems.classified(wipe_pending.then_some((
                 engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE,
                 WIPE_PENDING_SENTENCE,
-            ))
-        } else if let Some(failure) = degrading_publish_failure {
-            Some((
-                failure.code.as_str(),
-                publish_reason.as_deref().unwrap_or(&detail),
-            ))
-        } else if snap.copied_computer() {
+            )));
+            if let Some(failure) = degrading_publish_failure {
+                problems.consider(
+                    (&failure.code, publish_reason.as_deref().unwrap_or(detail)),
+                    || [attempt_cause(&failure.code)],
+                );
+            }
             // Not only once the schedule has given up: no later backup from here
             // can work, either.
-            Some((COPIED_COMPUTER_CODE, COPIED_COMPUTER_SENTENCE))
-        } else if capture_backpressured || capture_failure_halted == Some(true) {
-            Some((
-                snap.capture_outcome_code
-                    .as_deref()
-                    .unwrap_or("capture_halted"),
-                if metered_hold && capture_failure_halted != Some(true) {
-                    backup_app::METERED_SENTENCE
-                } else {
-                    detail.as_str()
-                },
-            ))
-        } else if let Some((false, sentence)) = &pause_health {
-            Some(("paused", sentence.as_str()))
-        } else if waits_for_disk_space(&snap) {
-            Some((
+            problems.classified(
+                snap.copied_computer()
+                    .then_some((COPIED_COMPUTER_CODE, COPIED_COMPUTER_SENTENCE)),
+            );
+            let failure_gate_closed = capture_failure_halted == Some(true);
+            let metered_capture = metered_hold && capture_backpressured && !failure_gate_closed;
+            if capture_backpressured || failure_gate_closed {
+                let outcome = snap.capture_outcome_code.as_deref();
+                let observations = Observations {
+                    waiting: Some(snap.staged_unpublished),
+                    capture_failure_count: Some(snap.capture_failure_count),
+                    streak_started_at: snap.capture_failure_streak_started_at,
+                    ..Observations::default()
+                };
+                problems.consider(
+                    (
+                        outcome.unwrap_or("capture_halted"),
+                        if metered_capture {
+                            backup_app::METERED_SENTENCE
+                        } else {
+                            detail
+                        },
+                    ),
+                    || {
+                        [
+                            capture_backpressured
+                                .then(|| {
+                                    specific_cause("capture_waiting_for_uploads", observations)
+                                })
+                                .flatten(),
+                            metered_capture
+                                .then(|| specific_cause("network_metered", Observations::default()))
+                                .flatten(),
+                            failure_gate_closed
+                                .then(|| specific_cause("capture_repeated_failures", observations))
+                                .flatten(),
+                            outcome.and_then(attempt_cause),
+                        ]
+                    },
+                );
+            }
+            if let Some((false, sentence)) = &pause_health {
+                problems.classified(Some(("paused", sentence.as_str())));
+            }
+            problems.classified(disk_space_held.then_some((
                 engram_store::NOT_ENOUGH_DISK_SPACE_CODE,
-                snap.disk_space_refusal.as_deref().unwrap_or(&detail),
-            ))
-        } else if publish_loud {
-            Some((
-                "publish_stale",
-                if metered_hold {
-                    backup_app::METERED_SENTENCE
-                } else {
-                    detail.as_str()
-                },
-            ))
-        } else if verify_degraded {
-            Some(("verify_failed", detail.as_str()))
-        } else if store_unreadable {
-            Some(("store_failed", detail.as_str()))
-        } else if let Some(sentence) = &key_change_owed {
-            Some((crate::enrollment::key_change::CODE, sentence.as_str()))
-        } else if sweep_halted.is_some()
-            || journal_large
-            || !snap.descriptor_rejections.is_empty()
-            || absent_sources_degrade_health(&snap.absent_sources)
-            || !snap.refused_exclusions.is_empty()
-            || !snap.repo_limit_skips.is_empty()
-            || !snap.repo_root_skips.is_empty()
-            || snap.left_out.degrades_health()
-            || readiness_refusal.is_some()
-            || !retired_cache_warnings.is_empty()
-            || archive_cleanup_pending
-            || self.catalog_write_error.is_some()
-        {
-            Some(("backup_health_degraded", detail.as_str()))
-        } else {
-            None
+                snap.disk_space_refusal.as_deref().unwrap_or(detail),
+            )));
+            if publish_loud {
+                problems.consider(
+                    (
+                        "publish_stale",
+                        if metered_hold {
+                            backup_app::METERED_SENTENCE
+                        } else {
+                            detail
+                        },
+                    ),
+                    || {
+                        [specific_cause(
+                            "publish_stale",
+                            Observations {
+                                last_publish_unix: snap.last_publish_unix,
+                                ..Observations::default()
+                            },
+                        )]
+                    },
+                );
+            }
+            if metered_hold && !metered_capture {
+                problems.metered_uploads_waiting();
+            }
+            if let Some(code) = verify_cause {
+                problems.consider(("verify_failed", detail), || {
+                    [specific_cause(code, Observations::default())]
+                });
+            }
+            problems.classified(store_unreadable.then_some(("store_failed", detail)));
+            if account_removal_ambiguous {
+                problems.consider((AMBIGUOUS, AMBIGUOUS_SENTENCE), || {
+                    [specific_cause(AMBIGUOUS, Observations::default())]
+                });
+            }
+            if let (Some(change), Some((sentence, name))) = (owed_change, &key_change_owed) {
+                problems.consider(
+                    (crate::enrollment::key_change::CODE, sentence.as_str()),
+                    || {
+                        [specific_cause(
+                            if change.needs_person {
+                                "key_change_needs_person"
+                            } else {
+                                "key_change_owed"
+                            },
+                            Observations {
+                                computer_name: name.as_deref(),
+                                ..Observations::default()
+                            },
+                        )]
+                    },
+                );
+            }
+            if composite_holds {
+                problems.consider(("backup_health_degraded", detail), || {
+                    composite
+                        .into_iter()
+                        .filter(|(holds, _)| *holds)
+                        .map(|(_, code)| specific_cause(code, Observations::default()))
+                });
+            }
         }
-        .map(|(code, sentence)| json!({"code": code, "sentence": sentence}));
+        let last_saved_at = snap
+            .over_limit
+            .last_saved_at
+            // Nothing can be restored once the backups are being deleted.
+            .filter(|_| wipe_ready_at_ms.is_none())
+            .filter(|_| {
+                problems
+                    .selected
+                    .zip(folder_text.as_deref())
+                    .is_some_and(|((_, sentence), text)| sentence.contains(text))
+            });
+        let backup_problem = problems
+            .selected
+            .map(|(code, sentence)| json!({"code": code, "sentence": sentence}));
+        let causes = problems.causes;
         let capture_halted = if snap.capture_halted {
             Some(true)
         } else {
@@ -1984,7 +2238,7 @@ impl EngramState {
             "descriptorRejections": snap.descriptor_rejections.iter().map(|(module_id, reason)| json!({"module": module_id, "reason": reason})).collect::<Vec<_>>(),
             "absentPortableSources": snap.absent_sources.iter().map(|source| json!({"entryId": source.entry_id, "reason": source.reason, "everCaptured": source.ever_captured})).collect::<Vec<_>>(),
             "refusedTableExclusions": snap.refused_exclusions.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
-            "repoBackupSkips": snap.repo_limit_skips.iter().chain(snap.repo_root_skips.iter()).map(repo_budget::skip_json).collect::<Vec<_>>(),
+            "repoBackupSkips": snap.over_limit.skips.iter().chain(snap.repo_root_skips.iter()).map(repo_budget::skip_json).collect::<Vec<_>>(),
             "plainFileSkips": snap.plain_file_skips.iter().map(|(entry_id, reason)| json!({
                 "entryId": entry_id,
                 "reason": reason,
@@ -2077,7 +2331,14 @@ impl EngramState {
         } else {
             render_health_summary(summary_reasons)
         };
-        (status, detail, metrics, Some(summary))
+        HealthReport {
+            status,
+            detail,
+            metrics,
+            summary: Some(summary),
+            causes,
+            last_saved_at,
+        }
     }
 
     /// Fold one durable publish transition into the health snapshot. The publish
@@ -2231,6 +2492,7 @@ impl EngramState {
             if snap.copied_computer() {
                 snap.capture_outcome_code = None;
                 snap.capture_failure_count = 0;
+                snap.capture_failure_streak_started_at = None;
             }
         }
     }
@@ -2420,39 +2682,41 @@ impl EngramState {
         // a read failure the previous snapshot stands and its age keeps
         // growing. Record the failure separately from the last known values.
         let mut disk_space_refusal = None;
-        let (stats, capture_failure_count, capture_outcome_code) = match self.store.as_ref() {
-            None => (engram_store::GenerationStats::default(), 0, None),
-            Some(store) => {
-                let stats = match store.generation_stats() {
-                    Ok(stats) => stats,
-                    Err(error) => {
-                        self.record_store_refresh_failure(format!(
-                            "generation stats unreadable: {error}"
-                        ));
-                        return;
-                    }
-                };
-                let (failures, outcome_code) = match store.capture_attempt() {
-                    Ok(attempt) => attempt
-                        .map(|a| {
-                            if a.outcome_code.as_deref()
-                                == Some(engram_store::NOT_ENOUGH_DISK_SPACE_CODE)
-                            {
-                                disk_space_refusal = a.detail;
-                            }
-                            (a.consecutive_failures, a.outcome_code)
-                        })
-                        .unwrap_or((0, None)),
-                    Err(error) => {
-                        self.record_store_refresh_failure(format!(
-                            "capture attempt unreadable: {error}"
-                        ));
-                        return;
-                    }
-                };
-                (stats, failures, outcome_code)
-            }
-        };
+        let (stats, capture_failure_count, capture_failure_streak_started_at, capture_outcome_code) =
+            match self.store.as_ref() {
+                None => (engram_store::GenerationStats::default(), 0, None, None),
+                Some(store) => {
+                    let stats = match store.generation_stats() {
+                        Ok(stats) => stats,
+                        Err(error) => {
+                            self.record_store_refresh_failure(format!(
+                                "generation stats unreadable: {error}"
+                            ));
+                            return;
+                        }
+                    };
+                    let (failures, streak_started_at, outcome_code) = match store.capture_attempt()
+                    {
+                        Ok(attempt) => attempt
+                            .map(|a| {
+                                if a.outcome_code.as_deref()
+                                    == Some(engram_store::NOT_ENOUGH_DISK_SPACE_CODE)
+                                {
+                                    disk_space_refusal = a.detail;
+                                }
+                                (a.consecutive_failures, a.streak_started_at, a.outcome_code)
+                            })
+                            .unwrap_or((0, None, None)),
+                        Err(error) => {
+                            self.record_store_refresh_failure(format!(
+                                "capture attempt unreadable: {error}"
+                            ));
+                            return;
+                        }
+                    };
+                    (stats, failures, streak_started_at, outcome_code)
+                }
+            };
         // Publish progress from the durable rows, so a publish orphaned by
         // a crash or panic is re-derived rather than frozen at its last
         // event (and one that completed or was abandoned reads idle). A read
@@ -2593,7 +2857,7 @@ impl EngramState {
         let (
             absent_sources,
             refused_exclusions,
-            repo_limit_skips,
+            mut over_limit,
             repo_root_skips,
             plain_file_skips,
             left_out,
@@ -2608,14 +2872,7 @@ impl EngramState {
                 (
                     absent_portable_sources(skips),
                     refused_table_exclusions(skips),
-                    skips
-                        .iter()
-                        .filter(|skip| {
-                            skip.cause
-                                == engram_store::GenerationCaptureSkipCause::RepoOverBackupLimit
-                        })
-                        .cloned()
-                        .collect(),
+                    OverLimit::of(&row),
                     skips
                         .iter()
                         .filter(|skip| repo_problem(skip).is_some())
@@ -2640,7 +2897,7 @@ impl EngramState {
                         (
                             previous.absent_sources.clone(),
                             previous.refused_exclusions.clone(),
-                            previous.repo_limit_skips.clone(),
+                            previous.over_limit.clone(),
                             previous.repo_root_skips.clone(),
                             previous.plain_file_skips.clone(),
                             previous.left_out.clone(),
@@ -2649,6 +2906,19 @@ impl EngramState {
                     .unwrap_or_default()
             }
         };
+        over_limit.last_saved_at =
+            over_limit
+                .skips
+                .first()
+                .zip(enrollment.as_ref())
+                .and_then(|(skip, enrolled)| {
+                    self.last_saved_at(
+                        &skip.entry_id,
+                        enrolled.state.account_id,
+                        enrolled.state.device_pseudonym,
+                        enrolled.keys.as_ref(),
+                    )
+                });
         let last_publish_failure = if startup_refresh {
             self.load_last_publish_failure()
         } else {
@@ -2688,6 +2958,9 @@ impl EngramState {
             session_phases: Default::default(),
             session_upload_fault: None,
             local_sessions_only,
+            local_only_enrollment: enrollment.as_ref().is_some_and(|enrolled| {
+                !enrolled.state.cloud_account && enrolled.state.cloud_quota_bytes.is_none()
+            }),
             enrolled: enrollment.is_some(),
             keystore_error,
             missing_recovery_key: enrollment.as_ref().is_some_and(|enrollment| {
@@ -2735,6 +3008,7 @@ impl EngramState {
                 backlog_holds_captures(store, keys, stats.staged_unpublished).unwrap_or(true)
             }),
             capture_failure_count,
+            capture_failure_streak_started_at,
             capture_outcome_code,
             disk_space_refusal,
             computed_at: Some(std::time::Instant::now()),
@@ -2752,7 +3026,7 @@ impl EngramState {
             descriptor_rejections,
             absent_sources,
             refused_exclusions,
-            repo_limit_skips,
+            over_limit,
             repo_root_skips,
             plain_file_skips,
             left_out,

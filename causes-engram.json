@@ -1,0 +1,572 @@
+{
+  "schema": "cortexkit.causes/v1",
+  "owner": "engram",
+  "causes": [
+    {
+      "code": "account_gone",
+      "group": "not_found",
+      "about": "The backup account and its cloud copies were deleted. This computer has stopped making backups. Keep your original files. Set up backup again to protect new changes."
+    },
+    {
+      "code": "account_removal_unclear",
+      "group": "permission",
+      "about": "More than one computer in this backup matches a computer that was removed from your account. Check your computers and remove the right one from the backup."
+    },
+    {
+      "code": "archive_cleanup_pending",
+      "group": "wait",
+      "about": "The computer hasn’t finished cleaning up after an interrupted archive operation. It will try again. Keep the archive files in place."
+    },
+    {
+      "code": "archive_in_use",
+      "group": "wait",
+      "about": "The archive is in use. Wait for the other operation to finish."
+    },
+    {
+      "code": "archive_not_found",
+      "group": "not_found",
+      "about": "The archive isn’t available. Check that the archive file is still on the computer."
+    },
+    {
+      "code": "archive_protection_unavailable",
+      "group": "other",
+      "about": "The requested protection for this archive isn’t available."
+    },
+    {
+      "code": "archive_ticket_unknown",
+      "group": "input",
+      "about": "The password confirmation for this archive is no longer valid. Enter the password again.",
+      "retired": true
+    },
+    {
+      "code": "archive_unreadable",
+      "group": "other",
+      "about": "The archive couldn’t be opened."
+    },
+    {
+      "code": "backup_cleanup_halted",
+      "group": "other",
+      "about": "Automatic cleanup stopped to protect backup data. Cloud storage may fill up. Check the available storage and contact support before deleting anything."
+    },
+    {
+      "code": "backup_exclusion_refused",
+      "group": "settings",
+      "about": "The computer couldn’t apply a rule about what to leave out of the backup. Check the backup rules for the affected data."
+    },
+    {
+      "code": "backup_files_left_out",
+      "group": "other",
+      "about": "Some files were left out of the backup. Their newest contents may exist only on this computer. Check the affected files before removing the originals."
+    },
+    {
+      "code": "backup_journal_large",
+      "group": "limit",
+      "about": "The list of files and changes in this backup is getting close to its size limit. Check the backup selection before adding more folders."
+    },
+    {
+      "code": "backup_list_rejected",
+      "group": "input",
+      "about": "A part of CortexKit supplied a backup list that couldn’t be used. Recent changes may be missing. Check the affected part and its backup list before relying on this backup."
+    },
+    {
+      "code": "backup_list_write_failed",
+      "group": "disk",
+      "about": "The computer couldn’t save its backup list. Check that the drive has free space and allows changes."
+    },
+    {
+      "code": "backup_not_ready",
+      "group": "other",
+      "about": "Part of the backup wasn’t ready. Check which data was included before relying on this backup."
+    },
+    {
+      "code": "backup_project_over_limit",
+      "group": "limit",
+      "about": "The backup reached its limit on the number of pieces it can store. Some project files may be missing or out of date. Keep the originals and reduce the selection before the next backup."
+    },
+    {
+      "code": "backup_project_skipped",
+      "group": "other",
+      "about": "A project folder couldn’t be included in this backup. Check that the folder is available and the computer can read its backup list."
+    },
+    {
+      "code": "backup_retired_cache_kept",
+      "group": "other",
+      "about": "Backup and Restore couldn’t remove an old cache. Check the warning details for the location before moving anything."
+    },
+    {
+      "code": "backup_retired_list_unavailable",
+      "group": "other",
+      "about": "The computer couldn’t refresh information about data no longer being backed up. Check again before removing a last copy.",
+      "retired": true
+    },
+    {
+      "code": "backup_source_missing",
+      "group": "not_found",
+      "about": "Data that used to be backed up couldn’t be found on this computer. Check whether the files were moved or the drive was disconnected."
+    },
+    {
+      "code": "backup_verification_failed",
+      "group": "other",
+      "about": "A check of the cloud backup found a problem. Some files may not come back from it. Keep the originals and earlier backups. Check another restore point before relying on this one."
+    },
+    {
+      "code": "backup_verification_inconclusive",
+      "group": "connection",
+      "about": "The last backup check couldn’t tell whether the data was intact. Keep your other copies and check the backup again when the cloud is reachable."
+    },
+    {
+      "code": "backup_verification_unknown",
+      "group": "other",
+      "about": "The result of the last backup check couldn’t be read. Keep the originals and check the backup again."
+    },
+    {
+      "code": "busy",
+      "group": "other",
+      "about": "The computer can’t handle this backup request right now. Check for another operation in progress. If the problem continues, check the service."
+    },
+    {
+      "code": "caller_forbidden",
+      "group": "permission",
+      "about": "This app isn’t allowed to do that."
+    },
+    {
+      "code": "capture_halted",
+      "group": "other",
+      "about": "This computer has stopped making new backups. Check for waiting uploads and failed backups. Fix the problem before starting another backup.",
+      "retired": true
+    },
+    {
+      "code": "capture_repeated_failures",
+      "group": "other",
+      "about": "Automatic backups stopped after several attempts failed in a row. Check the last backup error. Fix the problem and start a backup to check the repair.",
+      "values": [
+        {
+          "name": "failures",
+          "type": "count",
+          "optional": true
+        },
+        {
+          "name": "first_failure",
+          "type": "time",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "capture_waiting_for_uploads",
+      "group": "limit",
+      "about": "This computer has stopped making new backups because earlier backups are waiting to upload. Check the connection and the storage limit. Automatic backups can resume when there’s room in the queue.",
+      "values": [
+        {
+          "name": "waiting",
+          "type": "count",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "clock_wrong",
+      "group": "settings",
+      "about": "The computer’s clock is wrong, so it can’t use cloud backup. Turn on automatic date and time."
+    },
+    {
+      "code": "cloud_purged",
+      "group": "not_found",
+      "about": "These cloud backups were deleted. The files left on this computer aren’t a complete backup. Keep your original files and any copies you exported."
+    },
+    {
+      "code": "cloud_read_error",
+      "group": "connection",
+      "about": "The computer couldn’t read part of the cloud backup. That alone doesn’t mean it’s damaged. Check the connection and access to the backup."
+    },
+    {
+      "code": "cloud_unavailable",
+      "group": "connection",
+      "about": "The backup service couldn’t be reached or couldn’t answer."
+    },
+    {
+      "code": "cloud_unreachable",
+      "group": "connection",
+      "about": "The computer couldn’t reach the backup service."
+    },
+    {
+      "code": "export_cloud_not_configured",
+      "group": "settings",
+      "about": "This computer isn’t set up to export from cloud backup."
+    },
+    {
+      "code": "export_failed",
+      "group": "other",
+      "about": "The export failed. Files in the destination may be incomplete. Keep the original backup and check the destination before exporting again."
+    },
+    {
+      "code": "export_incomplete",
+      "group": "other",
+      "about": "Some files are missing from the exported backup. Don’t rely on this copy. Keep the original backup."
+    },
+    {
+      "code": "internal_error",
+      "group": "defect",
+      "about": "An internal error occurred."
+    },
+    {
+      "code": "interrupted_by_restart",
+      "group": "other",
+      "about": "A restart interrupted the operation. Check what’s already in the destination before trying again."
+    },
+    {
+      "code": "invalid_request",
+      "group": "input",
+      "about": "The backup request isn’t valid."
+    },
+    {
+      "code": "job_cancelled",
+      "group": "other",
+      "about": "The operation was cancelled.",
+      "retired": true
+    },
+    {
+      "code": "key_change_needs_person",
+      "group": "permission",
+      "about": "The backup keys haven’t changed yet. A removed computer could still read any data it obtains that uses those keys. Remove that computer from the backup again to finish changing the keys.",
+      "values": [
+        {
+          "name": "computer_name",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "key_change_owed",
+      "group": "wait",
+      "about": "The backup keys haven’t changed yet. A removed computer could still read any data it obtains that uses those keys. The remaining computers will try to finish changing the keys automatically."
+    },
+    {
+      "code": "keys_missing",
+      "group": "sign_in",
+      "about": "The vault couldn’t find this computer’s backup keys. This doesn’t mean the cloud copies were deleted. If the keys stay missing, use another computer in the backup or your recovery key. Don’t delete the backup."
+    },
+    {
+      "code": "keys_out_of_date",
+      "group": "sign_in",
+      "about": "This computer needs updated keys to make new backups. It can’t open backups that need the missing keys. Bring another paired computer with the current keys online. The computers request the keys automatically."
+    },
+    {
+      "code": "keys_unavailable",
+      "group": "sign_in",
+      "about": "The computer couldn’t get the backup keys from the vault. Work that needs those keys has to wait. Check that the vault is running and unlocked. The computer checks again automatically."
+    },
+    {
+      "code": "keystore_unreadable",
+      "group": "disk",
+      "about": "This computer can’t read its backup setup. The cloud copies may still be available from another computer. Keep the backup files. Check that the computer can read its disk."
+    },
+    {
+      "code": "keystore_vault_conflict",
+      "group": "other",
+      "about": "The keys in the vault don’t match this computer’s backup setup. They can’t be used together. Keep both copies. Check whether the vault or the backup setup was restored from a different computer."
+    },
+    {
+      "code": "local_read_error",
+      "group": "disk",
+      "about": "The computer couldn’t read some of its local backup files. Check the drive and keep the original files."
+    },
+    {
+      "code": "network_metered",
+      "group": "settings",
+      "about": "Automatic uploads are waiting because this connection is metered. Use another network or allow uploads on metered networks."
+    },
+    {
+      "code": "not_enough_disk_space",
+      "group": "disk",
+      "about": "There isn’t enough room on this computer to make the backup. Free some disk space. Automatic backups will try again.",
+      "values": [
+        {
+          "name": "free",
+          "type": "size",
+          "optional": true
+        },
+        {
+          "name": "needed",
+          "type": "size",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "not_enrolled",
+      "group": "settings",
+      "about": "This computer isn’t part of the requested backup. Check which account and computer you selected."
+    },
+    {
+      "code": "not_in_backup",
+      "group": "permission",
+      "about": "This computer was removed from your backups."
+    },
+    {
+      "code": "object_corrupt",
+      "group": "other",
+      "about": "Part of the backup is damaged or doesn’t match the expected data. Keep the originals and try another restore point."
+    },
+    {
+      "code": "objects_unavailable",
+      "group": "not_found",
+      "about": "Some of the data needed for this backup isn’t available."
+    },
+    {
+      "code": "operator_carrier_required",
+      "group": "permission",
+      "about": "Only a trusted app can make this request."
+    },
+    {
+      "code": "operator_declined",
+      "group": "permission",
+      "about": "The request wasn’t approved."
+    },
+    {
+      "code": "operator_presence_unavailable",
+      "group": "permission",
+      "about": "The computer couldn’t verify it was you. Check that you can answer the verification request on the computer."
+    },
+    {
+      "code": "publish_cloud_not_configured",
+      "group": "settings",
+      "about": "This computer isn’t set up for cloud backup."
+    },
+    {
+      "code": "publish_cloud_purged",
+      "group": "not_found",
+      "about": "The cloud backups were deleted. This computer can’t add to them. Keep your original files and set up backup again."
+    },
+    {
+      "code": "publish_device_not_enrolled",
+      "group": "permission",
+      "about": "This computer is no longer listed for cloud backup."
+    },
+    {
+      "code": "publish_stale",
+      "group": "other",
+      "about": "This computer hasn’t confirmed a recent cloud backup. Recent changes may exist only on this computer. Check the connection, paused uploads and available cloud storage.",
+      "values": [
+        {
+          "name": "last_upload",
+          "type": "time",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "publish_storage_ceiling_exceeded",
+      "group": "limit",
+      "about": "The upload would exceed your cloud storage limit. The cloud doesn’t have this new backup. Raise the limit or free space in cloud storage. Keep the files on this computer."
+    },
+    {
+      "code": "quota_above_account_limit",
+      "group": "limit",
+      "about": "The new storage limit is above what one account can store for now. Choose a lower limit. Write to help@cortexkit.io if you need more.",
+      "values": [
+        {
+          "name": "maximum",
+          "type": "size",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "quota_below_used",
+      "group": "limit",
+      "about": "The new storage limit is below the amount already in use."
+    },
+    {
+      "code": "recovery_key_wrong",
+      "group": "input",
+      "about": "The recovery key didn’t open this backup. Check that the key belongs to this backup."
+    },
+    {
+      "code": "restore_database_check_problem",
+      "group": "other",
+      "about": "A database was damaged or couldn’t be checked. Keep the original and check the restore result.",
+      "retired": true
+    },
+    {
+      "code": "restore_database_damaged_as_is",
+      "group": "other",
+      "about": "A database was already damaged when it was backed up. It was restored as it was. Keep any other copies until you’ve checked the restored data.",
+      "values": [
+        {
+          "name": "module",
+          "type": "thing",
+          "of": "module",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "restore_database_unchecked",
+      "group": "other",
+      "about": "A database couldn’t be checked for damage. It wasn’t restored. Keep the original and check another restore point.",
+      "values": [
+        {
+          "name": "module",
+          "type": "thing",
+          "of": "module",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "restore_database_unchecked_as_is",
+      "group": "other",
+      "about": "A database was restored but couldn’t be checked for damage. Check the restored data before deleting other copies.",
+      "values": [
+        {
+          "name": "module",
+          "type": "thing",
+          "of": "module",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "restore_failed",
+      "group": "other",
+      "about": "The restore failed. Some files may already be in place. Check the destination before trying again. Keep the original files and any recovered copies."
+    },
+    {
+      "code": "restore_from_another_machine",
+      "group": "other",
+      "about": "This backup was made on another computer."
+    },
+    {
+      "code": "restore_installing",
+      "group": "wait",
+      "about": "The restore is already putting files in place and can’t be cancelled. Wait for it to finish before checking the files."
+    },
+    {
+      "code": "restore_journal_failed",
+      "group": "disk",
+      "about": "The computer couldn’t save which restore steps finished. Check the destination and keep both the old and new copies until you know which files are complete."
+    },
+    {
+      "code": "restore_origin_unknown",
+      "group": "other",
+      "about": "The computer that made this backup couldn’t be identified.",
+      "retired": true
+    },
+    {
+      "code": "restore_paths_unmatched",
+      "group": "not_found",
+      "about": "The selection doesn’t match anything in this backup. Check the backup date and select the files again."
+    },
+    {
+      "code": "restore_pin_failed",
+      "group": "other",
+      "about": "The computer couldn’t keep this backup available for the restore. Check that the restore point still exists and the cloud is reachable."
+    },
+    {
+      "code": "restore_plan_changed",
+      "group": "input",
+      "about": "The files no longer match the restore preview. Review the changes again."
+    },
+    {
+      "code": "restore_point_changed",
+      "group": "input",
+      "about": "The selected restore point has changed. Check the current list before choosing again."
+    },
+    {
+      "code": "restore_point_deleted",
+      "group": "not_found",
+      "about": "This restore point has been deleted. Choose another restore point."
+    },
+    {
+      "code": "restore_point_holds_last_copy",
+      "group": "other",
+      "about": "This restore point protects the last backup of some data. Check which copies it protects before deciding what to delete."
+    },
+    {
+      "code": "restore_point_in_use",
+      "group": "wait",
+      "about": "This restore point is in use. Wait for the other operation to finish."
+    },
+    {
+      "code": "restore_point_is_newest",
+      "group": "other",
+      "about": "The newest restore point is protected from deletion."
+    },
+    {
+      "code": "restore_prepared_content_changed",
+      "group": "other",
+      "about": "The files prepared for restore changed before installation. Check the destination before starting a new restore."
+    },
+    {
+      "code": "restore_prepared_expectation_missing",
+      "group": "defect",
+      "about": "The computer lacks the information needed to check the files it prepared. Keep the originals and choose the restore point again.",
+      "retired": true
+    },
+    {
+      "code": "restore_recovery_pending",
+      "group": "other",
+      "about": "The computer can’t safely finish or undo an earlier restore. Keep all the copies. Check the files from the earlier restore before replacing anything."
+    },
+    {
+      "code": "restore_target_unsafe",
+      "group": "input",
+      "about": "The selected destination isn’t safe to restore into. Choose a different folder."
+    },
+    {
+      "code": "restored_database_damaged",
+      "group": "other",
+      "about": "A database was already damaged when it was backed up. It wasn’t restored. Keep the original and try another restore point.",
+      "values": [
+        {
+          "name": "module",
+          "type": "thing",
+          "of": "module",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "target_in_use",
+      "group": "wait",
+      "about": "Another program is using the restore destination. Close the program or choose another folder."
+    },
+    {
+      "code": "target_unsupported_reparse_point",
+      "group": "input",
+      "about": "The restore destination includes a link that can’t be used safely. Choose a folder without links."
+    },
+    {
+      "code": "unknown_job",
+      "group": "not_found",
+      "about": "The computer has no record of this operation."
+    },
+    {
+      "code": "update_required",
+      "group": "update",
+      "about": "An update is needed to continue. Check for updates."
+    },
+    {
+      "code": "upload_paused_by_person",
+      "group": "other",
+      "about": "The upload stopped because backups were paused. Resume backups or wait for the pause to end."
+    },
+    {
+      "code": "upload_stepped_aside",
+      "group": "other",
+      "about": "The upload stopped temporarily. This doesn’t delete the existing cloud backups. Check whether uploads are paused or the network is metered. The upload can continue when the hold ends."
+    },
+    {
+      "code": "upload_yielded",
+      "group": "wait",
+      "about": "The upload paused to let another request finish. It will continue automatically."
+    },
+    {
+      "code": "waiting_backup_not_uploaded",
+      "group": "wait",
+      "about": "An earlier backup is waiting on this computer. The project backup can’t go ahead until it uploads. Check what’s holding up the earlier upload."
+    }
+  ]
+}

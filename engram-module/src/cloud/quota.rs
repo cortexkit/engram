@@ -3,10 +3,46 @@ use ed25519_dalek::SigningKey;
 use engram_core::control::LifecycleAct;
 use serde_json::Value;
 
+const QUOTA_ABOVE_ACCOUNT_LIMIT: &str = "quota_above_account_limit";
+
+pub(crate) fn account_limit_refusal(max_quota_bytes: u64, requested: u64) -> (String, String) {
+    let gb = max_quota_bytes / 1_000_000_000;
+    (
+        QUOTA_ABOVE_ACCOUNT_LIMIT.into(),
+        serde_json::json!({
+            "message": format!("One account can store at most {gb} GB for now. Write to help@cortexkit.io if you need more."),
+            "detail": {"maxQuotaBytes": max_quota_bytes, "quotaBytes": requested},
+        }).to_string(),
+    )
+}
+
+pub(crate) fn quota_above_account_limit(error: &CloudError) -> Option<(String, String)> {
+    let CloudError::Rejected(409, body) = error else {
+        return None;
+    };
+    let body: Value = serde_json::from_str(body).ok()?;
+    if body["code"] != QUOTA_ABOVE_ACCOUNT_LIMIT {
+        return None;
+    }
+    Some(account_limit_refusal(
+        body["detail"]["maxQuotaBytes"].as_u64()?,
+        body["detail"]["quotaBytes"].as_u64()?,
+    ))
+}
+
 impl CloudTarget {
     pub fn current_quota(&self, account_id: &[u8; 16]) -> Result<u64, CloudError> {
-        quota_bytes(&self.get_state(account_id)?)
-            .ok_or_else(|| CloudError::Http("state response has no quota_bytes".into()))
+        self.quota_limits(account_id).map(|(current, _)| current)
+    }
+
+    pub(crate) fn quota_limits(
+        &self,
+        account_id: &[u8; 16],
+    ) -> Result<(u64, Option<u64>), CloudError> {
+        let state = self.get_state(account_id)?;
+        let current = quota_bytes(&state)
+            .ok_or_else(|| CloudError::Http("state response has no quota_bytes".into()))?;
+        Ok((current, state["max_quota_bytes"].as_u64()))
     }
 
     pub fn quota_adjust(
@@ -52,6 +88,11 @@ impl CloudTarget {
             }
         };
         let mutation = self.post_lifecycle_act(&account_id, signer, act);
+        if matches!(&mutation, Err(error) if quota_above_account_limit(error).is_some()) {
+            // This refusal guarantees the record was not appended. A failed
+            // state read must not turn it into an ambiguous mutation failure.
+            return mutation;
+        }
         settle_by_readback(
             "quota mutation",
             "/state",

@@ -146,8 +146,14 @@ fn repo_over_backup_limit_health_sentence_and_metrics() {
     let id = repos::entry_id(&checkout, ".cortexkit/internal-docs");
     budget.skipped.insert(id, (73_253, true));
     let mut snap = backed_up(60);
-    snap.repo_limit_skips = budget.skips(&Default::default(), 65_484);
-    assert_eq!(summary(&snap), "In the project broca, the folder .cortexkit/internal-docs wasn't backed up: it needs 73,253 objects, over the backup limit of 65,484.");
+    snap.over_limit.skips = budget.skips(&Default::default(), 65_484, |_| None);
+    let sentence = "The folder .cortexkit/internal-docs in broca wasn't in the last backup, because there is more data here than one backup can hold";
+    assert_eq!(summary(&snap), format!("{sentence}."));
+    snap.over_limit.rest_was_saved = true;
+    assert_eq!(
+        summary(&snap),
+        format!("{sentence}. Everything else was saved.")
+    );
     // The live report uses the real clock; keep publication fresh so this
     // fixture isolates the repository omission rather than publish staleness.
     snap.last_publish_unix = Some(session_wall_now_ms() / 1000);
@@ -162,10 +168,58 @@ fn repo_over_backup_limit_health_sentence_and_metrics() {
         assert_plain_health_summary(&summary),
         REPO_LIMIT_HEALTH_SUMMARY
     );
-    assert!(!summary.as_deref().unwrap().contains("broca"));
+    assert_eq!(
+        summary.as_deref().unwrap(),
+        "A project folder wasn't backed up, because there is more data here than one backup can hold; the rest of the backup is fine."
+    );
     assert_eq!(metrics["repoBackupSkips"][0]["projectedObjects"], 73_253);
     assert_eq!(metrics["repoBackupSkips"][0]["limit"], 65_484);
     assert_eq!(metrics["repoBackupSkips"][0]["carried"], false);
+}
+
+#[test]
+fn left_out_folders_files_and_projects_are_named_without_numbers() {
+    let project = std::env::current_dir().unwrap().join("broca");
+    let why = "wasn't in the last backup, because there is more data here than one backup can hold";
+    let shown = |entries: &[String], rest_was_saved| {
+        let mut budget = repo_budget::RepoBudget::default();
+        for id in entries {
+            budget.skipped.insert(id.clone(), (3_950, false));
+        }
+        let mut snap = backed_up(60);
+        snap.over_limit.skips = budget.skips(&Default::default(), 65_536, |_| None);
+        snap.over_limit.rest_was_saved = rest_was_saved;
+        summary(&snap)
+    };
+    for (id, what) in [
+        (
+            repos::entry_id(&project, "docs/plans"),
+            "The folder docs/plans in broca",
+        ),
+        (
+            repos::file_entry_id(&project, "docs/plan.md"),
+            "The file docs/plan.md in broca",
+        ),
+        (repos::entry_id(&project, "."), "The project broca"),
+    ] {
+        let id = [id];
+        assert_eq!(
+            shown(&id, true),
+            format!("{what} {why}. Everything else was saved.")
+        );
+        assert_eq!(shown(&id, false), format!("{what} {why}."));
+    }
+    // However long the path is, the sentence says why the folder was left out.
+    let deep = "a-folder-with-a-long-name/".repeat(9) + "docs";
+    assert_eq!(
+        shown(&[repos::entry_id(&project, &deep)], true),
+        format!("The folder {deep} in broca {why}. Everything else was saved.")
+    );
+    let three = ["a", "b", "c"].map(|name| repos::entry_id(&project, name));
+    assert_eq!(
+        shown(&three, false),
+        format!("The folder a in broca {why}, and 2 more.")
+    );
 }
 
 #[test]

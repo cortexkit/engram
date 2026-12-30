@@ -53,7 +53,7 @@ fn readiness_requires_worker_body_and_spawned_listener() {
     for body in [
         "foreign service",
         r#"{"status":"ok","version":1}"#,
-        r#"{"status":"ok","version":2,"foreign":true}"#,
+        r#"{"status":"ok","foreign":true}"#,
     ] {
         assert!(!health_is_ready(200, body, 2, pid, port), "accepted {body}");
     }

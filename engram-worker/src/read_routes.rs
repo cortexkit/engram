@@ -80,7 +80,7 @@ fn asked_contact(req: &Request, listed: &[[u8; 16]]) -> std::result::Result<Opti
     device.map(|device| Some(*device)).ok_or(())
 }
 
-fn serve<B: rows_sql::SqlBackend + 'static>(
+pub(super) fn serve<B: rows_sql::SqlBackend + 'static>(
     req: &Request,
     rows: &rows_sql::SqlRows<B>,
 ) -> Result<Response> {

@@ -11,7 +11,7 @@ fn session_costs(harness: &WorkerHarness) -> Vec<Value> {
 
 /// Unlike the route counters, the invocation summary includes schema
 /// activation and usage bookkeeping. The log can arrive after the response.
-fn logged_session_cost(harness: &WorkerHarness, request: impl FnOnce()) -> Value {
+pub(super) fn logged_session_cost(harness: &WorkerHarness, request: impl FnOnce()) -> Value {
     let before = session_costs(harness).len();
     request();
     for _ in 0..100 {

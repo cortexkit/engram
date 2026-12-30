@@ -209,6 +209,11 @@ journal names every cause that the first released version doesn't know
 `file_unreadable`, and the generation's row in the store has the exact one. A declared
 portable source that has never been captured and is still absent shows only in
 metrics (`absentPortableSources[].everCaptured: false`).
+Before walking the fleet, backup admission asks `restore.active` for modules whose
+data a restore or undo has begun to replace (`half_placed`). A backup leaves their
+catalogs, data and settings unread, carries their earlier copies when available, and
+records `restore_unfinished` for each one; every other module is backed up as usual.
+Retries on a new base in the same backup use the same set of modules.
 
 **CortexKit settings.** Nightly backups include the CortexKit settings folder
 (`~/.config/cortexkit` by default) as `engram/settings` for every user. If the
@@ -336,8 +341,11 @@ may not overtake a staged full generation, which uploads first (`publication/wai
 extended attributes and alternate data streams are not captured on any OS;
 Windows lists its own gaps in `SCHEMAS.stage2.md`.
 
-**Object cap.** A generation's closure may hold at most 65,536 objects. The
-capture budgets page-db entries to fit and, when repo entries push it over,
+**Object cap.** Capture creates generations of at most 131,072 objects, the
+same limit that publication, read and cleanup paths have accepted since 0.1.4.
+The cloud must accept at least as many objects as the newest public program can
+make, so the cloud is always updated first.
+Capture budgets page-db entries to fit and, when repo entries push it over,
 leaves out repo entries largest first (ties by entry id), carrying each one's
 newest published copy if that still fits. It records `repo_over_backup_limit`
 skips, names them in health, and publishes the rest. Module entries are never
@@ -457,11 +465,34 @@ both forever.
   verified wire beside the root. A local not-found falls through to the next
   source; any other local error, or a cloud transport or auth failure, is a
   fetch failure, never "missing".
+- *First backup after a restore.* Admission records the verified backup's
+  immutable identity alongside the restore run. Until this computer uploads
+  a full backup, capture can reuse digests, database page maps and index pieces
+  from that source. It reads the signed root and index from the cloud and names
+  the retained source in its reservation, alongside its own head if it has one.
+  The local head alone supplies carried entries and the predecessor for commit.
+  If cloud storage cannot answer whether the source is available, capture retries
+  instead of uploading everything. A missing or damaged source is forgotten; a
+  staged upload that still needs it is captured again.
+  The first full backup waits rather than staging a full copy while the network
+  is metered and uploads are not allowed on it.
 - *Rollback is one-way.* A daemon below the build that introduced
   `PIECED_INDEX` fails closed on a pieced generation, which breaks its dedup
   rebuild and PageDb head-map read, so rolling the daemon back past that build
   is not supported. Deploy a Worker that admits `IndexPiece` before placing a
   daemon that writes it.
+
+An optional backup source record is separate from the manifest bytes. At
+capture, the writer attests that the module's registered machine id is the
+source of this exact backup. It also attests to the account fingerprint if
+Connected Devices confirmed it for the same machine at capture time. Only
+the account fingerprint can match an account device; neither value derives
+from the other, from a name or from the backup writer pseudonym. The writer
+signs the record against the manifest's identity with the same device key
+that signed the root, and seals it using a key derived from the manifest's
+backup key epoch. This is a backup attestation, not authority to act on the
+account. An absent or unverifiable record leaves the backup readable without
+a source identity.
 
 ## Publish
 
@@ -478,11 +509,11 @@ control-head fence; commit pages have a binary body.
    rather than replanning.
 2. `v3.claim_batch` claims only new objects. Batches are keyed by domain, owner
    and sequence key, with a separate random batch id. The singleton active
-   directory lists every Open and Resolving batch; it caps them at 16 per
+   directory lists every Open and Resolving batch; it caps them at 32 per
    reservation and 64 per account, and a replay does not consume another
    slot. `too_many_open_claims` preserves pending work for retry, and a
    zero-length claim is `invalid_input`. 4,096-object batches still cover the
-   65,536-object publication limit. Overlap is checked against the batches the
+   131,072-object publication limit. Overlap is checked against the batches the
    directory names, so a Resolving batch keeps blocking its ids until
    settlement and the check reads at most the capped number of batch rows.
    Claimed bytes come from the reservation's allotment, not a second charge;
@@ -491,6 +522,11 @@ control-head fence; commit pages have a binary body.
    incarnation, MAC, type, length and digest before the conditional R2 write,
    and returns an upload receipt only after storage succeeds or an identical
    stored binding is verified. No account DO call is made for the PUT.
+   A manifest PUT can carry the sealed source as `x-engram-backup-source`.
+   Only the first successful manifest PUT stores it as opaque R2 metadata;
+   manifest GET returns it without changing the body. Release the Worker
+   before a module that sends the header: an older Worker accepts the PUT
+   but drops the header, and the missing value is never added later.
    The daemon uploads a batch's objects over up to 8 lanes
    (`cloud/upload_lanes.rs`), one batch at a time. One thread owns the store and
    persists each receipt as its upload is confirmed, so a crash loses only the
@@ -600,7 +636,8 @@ format-2 folds, ESC2 for retention-format writes) stored in a `Slab` envelope.
 A first copy with at least 4 MiB of unbacked WAL and nothing uploaded folds
 directly from the WAL, without uploading tails. Pending bytes normally flush
 on a five-minute cadence; cover, session handoff, trim and checkpoint bypass
-the cadence. A backlog permits back-to-back cycles; an idle released container
+the cadence. What a cycle found at its start may take back-to-back passes, and
+records that arrive meanwhile wait for the next cycle; an idle released container
 makes no requests. An idle container in which every stream was discarded is
 deleted instead of released (`session_runtime/container_removal.rs`). The store
 keeps the offsets and the hash chain, so the stream goes on in a fresh container
@@ -868,8 +905,13 @@ route and no implemented server reconstruction from R2 mirrors. See
   state, then appends `RECOVERY_RESET` through `/recovery` under the account JWT
   and `ROSTER_REKEY` through `/roster` under the bootstrap device's token. A
   reset needs two free history slots. Only after installing the fresh
-  operational key does the call return `complete: true`. It records the exact
-  signed records, not the derived key, to reconcile a lost reply. Restore is
+  operational key does the call return `complete: true`. Before the rekey it
+  reads the account generation from sealed sync at the verified head rather
+  than assuming the account hasn't been wiped. It records the exact
+  signed records and a per-attempt public nonce, not the derived key, to reconcile
+  a lost reply without giving two computers the same key. If a rollback to 0.1.3
+  interrupts a nonce-bearing reset before its rekey, update again and retry the
+  same recovery to finish it. Restore is
   blocked while the rekey is pending. If another computer rotates keys during
   recovery, recovery stops with `recovery_epoch_advanced`; add this computer
   through normal enrollment instead. On a computer that is enrolled in the same

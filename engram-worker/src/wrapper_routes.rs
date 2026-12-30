@@ -214,16 +214,30 @@ pub async fn get_wrapper(
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    if claims.profile == auth::CredentialProfile::AccountJwt
+        && crate::restore_preview::requires_restore_token(env)
+    {
+        return crate::typed_error(403, "restore_token_required");
+    }
     let account_hex = match auth::account_hex_from_sub(&claims.sub) {
         Some(hex) => hex,
         None => return Response::error("malformed account identity", 401),
     };
+    get_wrapper_for_account(env, ctx, &account_hex, locator).await
+}
+
+pub(crate) async fn get_wrapper_for_account(
+    env: &Env,
+    ctx: &Context,
+    account_hex: &str,
+    locator: &str,
+) -> Result<Response> {
     if !locator_ok(locator) {
         return Response::error("locator must be 64 lowercase hex chars", 400);
     }
     let object = env
         .bucket("ENGRAM_OBJECTS")?
-        .get(key(&account_hex, locator))
+        .get(key(account_hex, locator))
         .execute()
         .await?;
     let (response, egress_bytes) = match object {
@@ -239,7 +253,7 @@ pub async fn get_wrapper(
     crate::defer_edge_meter(
         ctx,
         env,
-        &account_hex,
+        account_hex,
         crate::metering::MeterDelta {
             r2_class_b_ops: 1,
             worker_requests: 1,

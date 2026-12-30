@@ -462,6 +462,10 @@ fn sync_chain_from(
         target.cleanup_synced_recovery_copy(ks.account_id)?;
     }
     kf.remember_roster_additions(&chain, &roster);
+    let metadata = super::device_name::decode_roster_metadata(ks, &roster_read);
+    if super::account_removal::remember_registrations(kf, ks, &metadata).is_err() {
+        tracing::warn!("could not keep the account registrations of other backup computers");
+    }
     target.cleanup_synced_deletions(ks, &chain);
     Ok(roster.head)
 }

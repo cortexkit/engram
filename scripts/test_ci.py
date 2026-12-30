@@ -54,7 +54,8 @@ class CiTests(unittest.TestCase):
 
     def test_matrix_has_every_part_once_for_each_split_suite(self):
         for filename in ("ci.yml", "macos-15.yml", "windows.yml"):
-            rows = workflow(filename)["jobs"]["tests"]["strategy"]["matrix"]["include"]
+            matrix = workflow(filename)["jobs"]["tests"]["strategy"]["matrix"]
+            rows = matrix["test"] if filename == "macos-15.yml" else matrix["include"]
             for suite in {row["suite"] for row in rows}:
                 with self.subTest(filename=filename, suite=suite):
                     jobs = [row for row in rows if row["suite"] == suite]
@@ -66,13 +67,25 @@ class CiTests(unittest.TestCase):
                         self.assertEqual(len(jobs), 1)
                         self.assertNotIn("part", jobs[0])
 
-    def test_the_oldest_macos_runs_the_parts_that_run_on_a_mac(self):
+    def test_both_native_macs_run_the_same_suites(self):
         mac = workflow("macos-15.yml")
         self.assertEqual(set(mac.get(True, mac.get("on"))), {"schedule", "workflow_dispatch"})
         job = mac["jobs"]["tests"]
-        self.assertEqual(job["runs-on"], "macos-15")
-        self.assertEqual({row["suite"] for row in job["strategy"]["matrix"]["include"]},
-                         {"core", "store", "module-unit", "module-it"})
+        self.assertEqual(job["runs-on"], "${{ matrix.mac.runner }}")
+        matrix = job["strategy"]["matrix"]
+        self.assertEqual(matrix["mac"], [{"runner": "macos-15", "arch": "arm64"},
+                                         {"runner": "macos-15-intel", "arch": "x86_64"}])
+        self.assertEqual({row["suite"] for row in matrix["test"]}, {"core", "store", "module-unit", "module-it"})
+        for row in matrix["test"]:
+            self.assertEqual(row["runtime"], "true" if row["suite"].startswith("module-") else "false")
+        _, native, setup, tools, tests = job["steps"]
+        self.assertEqual(native["run"], 'bash scripts/check-macos-host.sh "$MAC_ARCH"')
+        self.assertEqual(native["env"]["MAC_ARCH"], "${{ matrix.mac.arch }}")
+        self.assertEqual(setup["with"]["cache-key"], "${{ matrix.mac.runner }}-${{ matrix.test.suite }}")
+        self.assertEqual(setup["with"]["runtime"], "${{ matrix.test.runtime }}")
+        self.assertEqual(tools["uses"], "./engram/.github/actions/setup-worker-tools")
+        self.assertEqual(tools["if"], "matrix.test.runtime == 'true'")
+        self.assertIn("scripts/ci-tests.sh ${{ matrix.test.suite }} fast ${{ matrix.test.part }}", tests["run"])
 
     def test_windows_uses_same_run_worker_and_requires_native_runtime(self):
         windows = workflow("windows.yml")
@@ -334,6 +347,7 @@ class WorkerToolsTests(unittest.TestCase):
         self.commands = self.root / "commands"
         for command in ("cargo", "curl"):
             self.executable(self.commands / command, '#!/bin/sh\necho "unexpected install" >&2\nexit 99\n')
+        self.executable(self.commands / "uname", '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; *) exit 1 ;; esac\n')
         self.env = dict(os.environ, PATH=str(self.commands) + os.pathsep + os.environ["PATH"],
                         GITHUB_ENV=str(self.env_file), GITHUB_PATH=str(self.path_file),
                         WASM_BINDGEN_BIN="invalid-inherited-override", WASM_OPT_BIN="invalid-inherited-override",
@@ -389,7 +403,95 @@ class WorkerToolsTests(unittest.TestCase):
                     self.assertFalse(self.env_file.exists())
                     self.executable(binary, original)
 
-    @unittest.skipUnless(sys.platform == "linux", "the installer targets Linux runners")
+    def mock_mac_downloads(self, arch):
+        self.env["MOCK_MAC_ARCH"] = arch
+        self.executable(self.commands / "uname", '''#!/bin/sh
+case "$1" in -s) echo Darwin ;; -m) echo "$MOCK_MAC_ARCH" ;; *) exit 1 ;; esac
+''')
+        self.executable(self.commands / "lipo", '''#!/bin/sh
+test "$1" = -archs && test -x "$2" || exit 1
+if test "${2##*/}" = "$WRONG_ARCH_TOOL"; then echo 'arm64 x86_64'; else echo "$MOCK_MAC_ARCH"; fi
+''')
+        fixtures = self.root / "fixtures"
+        fixtures.mkdir(exist_ok=True)
+        self.env["FIXTURES"] = str(fixtures)
+        for output, member, name in (("wasm-bindgen 0.2.126", "bindgen-release/wasm-bindgen", "bindgen"),
+                                      ("wasm-opt version 132", "binaryen-release/bin/wasm-opt", "binaryen")):
+            tool = fixtures / "program"
+            self.executable(tool, f'#!/bin/sh\necho "{output}"\n')
+            with tarfile.open(fixtures / name, "w:gz") as stream:
+                stream.add(tool, arcname=member)
+        shutil.rmtree(self.cache, ignore_errors=True)
+        self.executable(self.commands / "curl", f'''#!{sys.executable}
+import json, os, shutil, sys
+args = sys.argv[1:]
+url = args[args.index("--output") - 1]
+archive = url.rsplit("/", 1)[-1]
+name = "bindgen" if archive.startswith("wasm-bindgen-") else "binaryen"
+with open(os.environ["CALLS"], "a") as calls: calls.write(json.dumps(["download", url]) + "\\n")
+shutil.copy(os.path.join(os.environ["FIXTURES"], name), args[args.index("--output") + 1])
+''')
+        self.executable(self.commands / "shasum", f'''#!{sys.executable}
+import json, os, sys
+assert sys.argv[1:] == ["-a", "256", "-c"]
+digest, path = sys.stdin.read().rstrip("\\n").split("  ", 1)
+assert os.path.isfile(path)
+name = os.path.basename(path)
+with open(os.environ["CALLS"], "a") as calls: calls.write(json.dumps(["checksum", digest, name]) + "\\n")
+if name.startswith(os.environ.get("BAD_CHECKSUM_PREFIX", "never")):
+    sys.exit("checksum rejected")
+''')
+
+    def test_mac_install_uses_pinned_native_archives_and_checks_cached_architecture(self):
+        for arch, rust, binaryen_arch, bindgen_sha, binaryen_sha in (
+            ("arm64", "aarch64", "arm64", "7df536babe345deb68828148dbdc71179118afdab42d83547c7cebfbf1426bd5",
+             "98aad827847af7ef990ed7098d885725c8e5b5aae75073403635617ae4e259aa"),
+            ("x86_64", "x86_64", "x86_64", "6014dca993c8bf8a6ec10b6fccfbeabf599842d011f58a4abb7669afef784422",
+             "40c3de90bb3766bd0282a895e139a6f50253dba49b4f5bb89e66faca162d832e"),
+        ):
+            with self.subTest(arch=arch):
+                self.mock_mac_downloads(arch)
+                self.calls.write_text("")
+                result = self.run_tools("install")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                bindgen = f"wasm-bindgen-0.2.126-{rust}-apple-darwin.tar.gz"
+                binaryen = f"binaryen-version_132-{binaryen_arch}-macos.tar.gz"
+                self.assertEqual([json.loads(line) for line in self.calls.read_text().splitlines()], [
+                    ["download", f"https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.126/{bindgen}"],
+                    ["checksum", bindgen_sha, bindgen],
+                    ["download", f"https://github.com/WebAssembly/binaryen/releases/download/version_132/{binaryen}"],
+                    ["checksum", binaryen_sha, binaryen],
+                ])
+                for tool in ("wasm-bindgen", "wasm-opt"):
+                    self.env["WRONG_ARCH_TOOL"] = tool
+                    result = self.run_tools("activate")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"{tool} is 'arm64 x86_64'; expected only {arch}", result.stderr)
+                    self.assertFalse(self.env_file.exists())
+                self.env.pop("WRONG_ARCH_TOOL")
+                result = self.run_tools("activate")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.env_file.unlink()
+
+    def test_mac_install_refuses_unknown_and_bad_checksums_before_extraction(self):
+        for arch in ("arm64", "x86_64"):
+            self.mock_mac_downloads(arch)
+            self.calls.write_text("")
+            self.lock("0.2.127")
+            result = self.run_tools("install")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no pinned macOS CI tool checksums", result.stderr)
+            self.assertEqual(self.calls.read_text(), "")
+            self.lock("0.2.126")
+            for prefix, skipped in (("wasm-bindgen-", self.bindgen), ("binaryen-", self.opt)):
+                with self.subTest(arch=arch, prefix=prefix):
+                    self.env["BAD_CHECKSUM_PREFIX"] = prefix
+                    result = self.run_tools("install")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("checksum rejected", result.stderr)
+                    self.assertFalse(skipped.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "exercise the Linux installer with GNU tar")
     def test_cold_install_uses_locked_bindgen_and_pinned_binaryen(self):
         shutil.rmtree(self.cache)
         self.executable(self.commands / "cargo", f'''#!{sys.executable}
@@ -407,7 +509,6 @@ binary.chmod(0o755)
         with tarfile.open(archive, "w:gz") as stream:
             stream.add(fake_opt, arcname="binaryen-version_132/bin/wasm-opt")
         self.env["BINARYEN_ARCHIVE"] = str(archive)
-        self.executable(self.commands / "uname", '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; *) exit 1 ;; esac\n')
         self.executable(self.commands / "curl", f'''#!{sys.executable}
 import json, os, shutil, sys
 args = sys.argv[1:]

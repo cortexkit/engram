@@ -1,7 +1,8 @@
 //! What the latest full backup left out, in the words health uses for it.
 
 use super::{
-    module_names::module_name, skips_with_cause, AbsentPortableSourceMetric, HealthReason,
+    absent_source_ever_captured, module_names::module_name, skips_with_cause,
+    AbsentPortableSourceMetric, HealthReason, Names, REPO_LIMIT_HEALTH_SUMMARY,
     REPO_ROOT_UNREADABLE_HEALTH_SUMMARY,
 };
 use crate::capture::set_aside::{PROJECTS_KEPT, PROJECTS_LOST};
@@ -138,6 +139,69 @@ pub(crate) fn repo_problem(skip: &GenerationCaptureSkip) -> Option<(String, &'st
     ))
 }
 
+/// Whether the backup lacks something that a person expects in it. Nobody misses
+/// what was never meant to be backed up, is gone from this computer, or had
+/// nothing in it yet.
+fn is_missed(skip: &GenerationCaptureSkip) -> bool {
+    match skip.cause {
+        Cause::ExcludedRootSymlink
+        | Cause::ExcludedPathAbsent
+        | Cause::NonRegularFilesystemEntry
+        | Cause::SettingsSourceAbsent
+        | Cause::RepoRootMissing
+        | Cause::RepoPathMissing => false,
+        Cause::NonPortablePathPruned => {
+            settings_without_a_copy(&skip.entry_id, &skip.reason).is_some()
+        }
+        Cause::PortableSourceAbsent => absent_source_ever_captured(&skip.reason),
+        _ => true,
+    }
+}
+
+/// The project folders and files that didn't fit into a backup.
+#[derive(Clone, Default)]
+pub(crate) struct OverLimit {
+    pub(crate) skips: Vec<GenerationCaptureSkip>,
+    /// The backup is uploaded and has everything except the one entry in `skips`.
+    pub(crate) rest_was_saved: bool,
+    /// When the first entry in `skips` was last read for an uploaded backup that
+    /// still has it, in Unix milliseconds.
+    pub(crate) last_saved_at: Option<u64>,
+}
+
+impl OverLimit {
+    pub(crate) fn of(row: &GenerationRow) -> Self {
+        let skips = row.capture_skips.as_deref().unwrap_or_default();
+        let (over_limit, others): (Vec<_>, Vec<_>) = skips
+            .iter()
+            .partition(|skip| skip.cause == Cause::RepoOverBackupLimit);
+        Self {
+            rest_was_saved: row.published
+                && over_limit.len() == 1
+                && !others.into_iter().any(is_missed),
+            skips: over_limit.into_iter().cloned().collect(),
+            last_saved_at: None,
+        }
+    }
+
+    pub(super) fn reasons(&self) -> impl Iterator<Item = HealthReason> + '_ {
+        self.skips.iter().map(|skip| {
+            // Not the stored text: older builds wrote another one.
+            let detail = crate::repo_budget::left_out_sentence(&skip.entry_id)
+                .unwrap_or_else(|| skip.reason.clone());
+            HealthReason {
+                names: Names::FolderOverLimit,
+                ending: if self.rest_was_saved {
+                    ". Everything else was saved"
+                } else {
+                    ""
+                },
+                ..HealthReason::operator(detail, REPO_LIMIT_HEALTH_SUMMARY)
+            }
+        })
+    }
+}
+
 fn line_number(reason: &str) -> Option<&str> {
     let rest = reason.split("line ").nth(1)?;
     let digits = rest
@@ -160,7 +224,10 @@ pub(super) fn repo_reasons(skips: &[GenerationCaptureSkip]) -> Vec<HealthReason>
     }
     problems
         .into_iter()
-        .map(|(sentence, summary)| HealthReason::operator(sentence, summary))
+        .map(|(sentence, summary)| HealthReason {
+            names: Names::OtherFolder,
+            ..HealthReason::operator(sentence, summary)
+        })
         .collect()
 }
 

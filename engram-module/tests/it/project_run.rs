@@ -169,7 +169,7 @@ fn project_run_publishes_one_complete_generation_and_replays_its_key() {
             let frame = route_request_with(&mut stream, route, corr, json!({
                 "method": "engram.enroll", "params": {
                     "workerUrl": worker.base_url(), "accountJwt": client.account_jwt(),
-                    "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+                    "quotaBytes": 64_u64 * 1024 * 1024 * 1024,
                 },
             }), Duration::from_secs(60)).await;
             let body: Value = serde_json::from_slice(&frame.body).unwrap();

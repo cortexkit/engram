@@ -4,14 +4,17 @@ mod config_home;
 mod dedup;
 mod exact_budget;
 mod filled_by_people;
+mod last_saved;
 mod limits;
 mod manifest;
+mod mechanism_switch;
 mod page_maps;
 #[cfg(unix)]
 mod plain_file_limits;
 mod projects;
 mod published_base;
 mod repos;
+mod restored_json;
 mod retry;
 mod run;
 mod scheduler;

@@ -52,9 +52,10 @@ pub(crate) async fn handle(
     if method == PAUSE {
         if let Err(refusal) = validate_until(&params, super::now_ms()) {
             return super::jobs::blocking(state, move |_| {
-                request.commit(&scope, |_, _| Ok(Err(refusal)))
+                request.commit(&scope, |_, _| Ok(Err(refusal.before())))
             })
-            .await?;
+            .await
+            .map_err(Refusal::uncertain)?;
         }
     }
     let summary = if method == PAUSE {
@@ -74,10 +75,7 @@ pub(crate) async fn handle(
         .map_err(|refusal| {
             let mut detail = refusal.daemon_detail();
             detail["message"] = json!(crate::operator_confirm::REFUSAL_MESSAGE);
-            Refusal {
-                code: refusal.code.into(),
-                detail,
-            }
+            Refusal::with_detail(refusal.code, detail).before()
         })?;
 
     super::jobs::blocking(state, move |state| {
@@ -88,7 +86,7 @@ pub(crate) async fn handle(
             }
             let until = match validate_until(&params, now) {
                 Ok(until) => until,
-                Err(refusal) => return Ok(Err(refusal)),
+                Err(refusal) => return Ok(Err(refusal.before())),
             };
             write.put_pause(BackupPause {
                 started_at_ms: now,
@@ -106,7 +104,8 @@ pub(crate) async fn handle(
         }
         answer
     })
-    .await?
+    .await
+    .map_err(Refusal::uncertain)?
 }
 
 pub(super) fn paused_member(until: Option<u64>) -> Value {

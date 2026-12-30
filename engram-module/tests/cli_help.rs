@@ -65,6 +65,10 @@ fn ck_engram_help_names_every_option_and_refuses_unknown() {
         stdout.contains("--manifest"),
         "--help names --manifest:\n{stdout}"
     );
+    assert!(
+        stdout.contains("--causes"),
+        "--help names --causes:\n{stdout}"
+    );
     assert!(stdout.contains("--help"), "--help names --help:\n{stdout}");
     assert!(stdout.contains("-h"), "--help names -h:\n{stdout}");
     assert!(
@@ -93,6 +97,26 @@ fn ck_engram_help_names_every_option_and_refuses_unknown() {
         !stderr.contains("Message("),
         "missing --subc is a plain sentence, not Debug:\n{stderr}"
     );
+}
+
+#[test]
+fn ck_engram_causes_prints_exact_registry_offline() {
+    let bin = cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram"));
+    let cwd = tempfile::tempdir().unwrap();
+    let output = Command::new(bin)
+        .arg("--causes")
+        .env_clear()
+        .current_dir(cwd.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn ck-engram --causes");
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let expected =
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../causes-engram.json")).unwrap();
+    assert_eq!(output.stdout, expected);
+    assert!(cwd.path().read_dir().unwrap().next().is_none());
 }
 
 #[test]

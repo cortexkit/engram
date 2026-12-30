@@ -1,5 +1,7 @@
 use super::usage::{UsageReading, STATE_FRESH_MS};
 use super::{now_ms, EngramState, Refusal};
+use cortexkit_causes::{Cause, MAX_CAUSES};
+use engram_module::causes::{self, Observations, OuterCode};
 use engram_store::BackupPause;
 use serde_json::{json, Value};
 
@@ -28,6 +30,7 @@ pub(super) struct OverviewInputs {
     pub(super) now_ms: u64,
     pub(super) progress: Option<Value>,
     pub(super) health_problem: Option<Value>,
+    pub(super) health_causes: Vec<Cause>,
     pub(super) upload_lapse_notice: Option<String>,
     pub(super) pause: Option<BackupPause>,
     /// Backups were paused while the running backup was already working. A
@@ -43,13 +46,97 @@ pub(super) struct OverviewInputs {
     pub(super) next_backup_at: Option<u64>,
 }
 
+/// Keep reply-only facts out of the JSON used for watch comparisons.
+pub(crate) struct OverviewReply {
+    pub(crate) value: Value,
+    pub(crate) causes: OverviewCauses,
+}
+
+pub(crate) struct OverviewCauses {
+    problem: Vec<Cause>,
+    setup: Option<Cause>,
+}
+
+impl OverviewCauses {
+    pub(crate) fn enrich(&self, value: &Value) -> Option<Value> {
+        if self.problem.is_empty() && self.setup.is_none() {
+            return None;
+        }
+        let mut enriched = value.clone();
+        if !self.problem.is_empty() {
+            enriched["causes"] = json!(self.problem);
+        }
+        if let Some(setup) = &self.setup {
+            enriched["setup"]["causes"] = json!([setup]);
+        }
+        Some(enriched)
+    }
+}
+
+impl OverviewReply {
+    fn new(value: Value, problem: Vec<Cause>) -> Self {
+        Self {
+            value,
+            causes: OverviewCauses {
+                problem,
+                setup: None,
+            },
+        }
+    }
+
+    fn failing(code: &str, sentence: &str) -> Self {
+        Self::new(
+            json!({"state": "failing", "code": code, "sentence": sentence}),
+            classified_cause(code).into_iter().collect(),
+        )
+    }
+
+    pub(super) fn set_setup(&mut self, setup: Option<crate::backup_enable::Setup>) {
+        self.causes.setup = setup.as_ref().and_then(|setup| setup.overview_cause());
+        self.value["setup"] = json!(setup);
+    }
+}
+
+fn classified_cause(code: &str) -> Option<Cause> {
+    causes::entry(
+        None,
+        Some(OuterCode::Classified(code)),
+        Observations::default(),
+        None,
+    )
+}
+
 impl OverviewInputs {
+    #[cfg(test)]
     pub(super) fn render(self) -> Value {
+        self.render_overview().value
+    }
+
+    pub(super) fn use_recovery_problem(&mut self, code: &str, sentence: &str) {
+        self.health_problem = Some(json!({"code": code, "sentence": sentence}));
+        if let Some(first) = classified_cause(code) {
+            self.health_causes.retain(|entry| entry.code != first.code);
+            self.health_causes.truncate(MAX_CAUSES - 1);
+            self.health_causes.insert(0, first);
+        } else {
+            self.health_causes.clear();
+        }
+        self.progress = None;
+    }
+
+    pub(super) fn render_overview(mut self) -> OverviewReply {
         let out_of_credit = self.credit.is_some_and(|credit| credit.status.exhausted());
         // After that day the backups are gone, so no other problem hides it.
         let credit_first = self
             .credit
             .is_some_and(super::credit::Reading::threatens_backups);
+        // The cloud deleted them for lack of credit, so none has the folder either
+        // that the problem names.
+        if self.credit.is_some_and(|credit| credit.deleted.is_some()) {
+            if let Some(problem) = self.health_problem.as_mut().and_then(Value::as_object_mut) {
+                problem.remove("lastSavedAt");
+            }
+        }
         // Such a run stops within a minute, or goes on only because somebody
         // waits for its answer; backups as a whole are paused already.
         let stopping = self.pause.is_some()
@@ -85,32 +172,39 @@ impl OverviewInputs {
             "up_to_date"
         };
         let mut reply = json!({"state": state});
+        let mut problem_causes = Vec::new();
+        let mut standalone_code = None;
         if let Some(progress) = self.progress {
             reply["progress"] = progress;
             if let Some(pause) = self.pause.filter(|_| stopping) {
                 reply["code"] = json!("paused");
                 reply["sentence"] = json!(paused_sentence(pause, self.now_ms, self.held_upload));
+                standalone_code = Some("paused");
             }
         } else if let Some(problem) = self.health_problem.as_ref().filter(|_| !credit_first) {
             reply["code"] = problem["code"].clone();
             reply["sentence"] = problem["sentence"].clone();
+            add_last_saved_at(&mut reply, problem);
+            problem_causes = self.health_causes;
         } else if out_of_credit {
             reply["code"] = json!(super::credit::PAUSED);
+            standalone_code = Some(super::credit::PAUSED);
             if let Some(mut sentence) = self.credit.and_then(super::credit::Reading::notice) {
-                if let Some(other) = self
-                    .health_problem
-                    .as_ref()
-                    .and_then(|problem| problem["sentence"].as_str())
-                {
-                    sentence = format!("{sentence} {other}");
+                if let Some(problem) = &self.health_problem {
+                    if let Some(other) = problem["sentence"].as_str() {
+                        sentence = format!("{sentence} {other}");
+                        add_last_saved_at(&mut reply, problem);
+                    }
                 }
                 reply["sentence"] = json!(sentence);
             }
         } else if let Some(pause) = self.pause {
             reply["code"] = json!("paused");
             reply["sentence"] = json!(paused_sentence(pause, self.now_ms, self.held_upload));
+            standalone_code = Some("paused");
         } else if self.wipe_ready_at_ms.is_some() {
             reply["code"] = json!(engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE);
+            standalone_code = Some(engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE);
             reply["sentence"] = json!(crate::health::wipe_draining_sentence(
                 self.wipe_ready_at_ms,
                 self.now_ms
@@ -118,6 +212,7 @@ impl OverviewInputs {
         } else if self.metered_hold {
             reply["code"] = json!(super::METERED_CODE);
             reply["sentence"] = json!(super::METERED_SENTENCE);
+            standalone_code = Some(super::METERED_CODE);
         }
         if let Some(notice) = self.upload_lapse_notice {
             reply["sentence"] = json!(reply["sentence"]
@@ -141,7 +236,18 @@ impl OverviewInputs {
                 reply["nextBackupAt"] = json!(next);
             }
         }
-        reply
+        if state != "up_to_date" {
+            problem_causes.extend(standalone_code.and_then(classified_cause));
+        }
+        OverviewReply::new(reply, problem_causes)
+    }
+}
+
+/// The problem's sentence names a folder that isn't in the last backup, and an
+/// earlier one still has it.
+fn add_last_saved_at(reply: &mut Value, problem: &Value) {
+    if let Some(at) = problem.get("lastSavedAt") {
+        reply["lastSavedAt"] = at.clone();
     }
 }
 
@@ -210,12 +316,15 @@ impl EngramState {
             } else {
                 None
             };
+        let (health_problem, health_causes) =
+            self.backup_health_problem_with_causes_at(account, cloud_configured, now_ms, pause);
         Ok(OverviewInputs {
             now_ms,
             progress,
             run_paused,
             held_upload,
-            health_problem: self.backup_health_problem_at(account, cloud_configured, now_ms, pause),
+            health_problem,
+            health_causes,
             upload_lapse_notice: self
                 .health_cache
                 .read()
@@ -235,9 +344,14 @@ impl EngramState {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn backup_overview(&self, params: &Value) -> Result<Value, Refusal> {
+        self.backup_overview_reply(params).map(|reply| reply.value)
+    }
+
+    pub(crate) fn backup_overview_reply(&self, params: &Value) -> Result<OverviewReply, Refusal> {
         self.overview(params, Some(super::usage::OVERVIEW_WAIT), None)
-            .map(|(_, reply)| reply)
+            .map(|(_, overview)| overview)
     }
 
     /// With `usage_wait`, a usage reading that isn't fresh is read again, and the
@@ -247,10 +361,14 @@ impl EngramState {
         params: &Value,
         usage_wait: Option<std::time::Duration>,
         transition: Option<super::progress::Transition>,
-    ) -> Result<(Option<[u8; 16]>, Value), Refusal> {
-        let recovery_problem = self
-            .restore_recovery_refusal()
-            .map(|(code, sentence)| json!({"code": code, "sentence": sentence}));
+    ) -> Result<(Option<[u8; 16]>, OverviewReply), Refusal> {
+        if let Some(sentence) = self.store_damage_sentence() {
+            return Ok((
+                None,
+                OverviewReply::failing(crate::startup::storage::DAMAGED, sentence),
+            ));
+        }
+        let recovery_problem = self.restore_recovery_refusal();
         if matches!(self.reporting_enrollment(false), Ok(None)) {
             return Ok((None, self.overview_without_enrollment(recovery_problem)));
         }
@@ -259,12 +377,8 @@ impl EngramState {
         }
         let ks = match (self.enrollment_checked(), &recovery_problem) {
             (Ok(Some(ks)), _) => ks,
-            (_, Some(problem)) => {
-                let reply = OverviewInputs {
-                    health_problem: Some(problem.clone()),
-                    ..OverviewInputs::default()
-                };
-                return Ok((None, reply.render()));
+            (_, Some((code, sentence))) => {
+                return Ok((None, OverviewReply::failing(code, sentence)));
             }
             // A new enrollment started to take the place of the old one just now.
             (Ok(None), None) => return Ok((None, self.overview_without_enrollment(None))),
@@ -282,9 +396,9 @@ impl EngramState {
                     .map_or("The backup keystore could not be read.", |failure| {
                         failure.sentence(lost)
                     });
-                let mut reply = json!({"state": "failing", "code": code, "sentence": sentence});
+                let mut reply = OverviewReply::failing(&code, sentence);
                 if lost.is_some() {
-                    reply["setup"] = json!(crate::backup_enable::overview_setup(self));
+                    reply.set_setup(crate::backup_enable::overview_setup(self));
                 }
                 return Ok((None, reply));
             }
@@ -328,34 +442,33 @@ impl EngramState {
             self.refresh_health_cache();
         }
         let mut inputs = self.backup_overview_inputs(ks.account_id, configured, now_ms)?;
-        if let Some(code) = error {
-            inputs.health_problem.get_or_insert_with(
-                || json!({"code": code, "sentence": "Cloud backup settings are invalid."}),
-            );
+        if let Some(code) = error.filter(|_| inputs.health_problem.is_none()) {
+            inputs.health_causes = classified_cause(&code).into_iter().collect();
+            inputs.health_problem =
+                Some(json!({"code": code, "sentence": "Cloud backup settings are invalid."}));
         }
         if let Some(event) = transition.filter(|event| event.account == ks.account_id) {
             inputs.progress = event.progress;
         }
-        if let Some(problem) = recovery_problem {
-            inputs.health_problem = Some(problem);
-            inputs.progress = None;
+        if let Some((code, sentence)) = recovery_problem {
+            inputs.use_recovery_problem(&code, &sentence);
         }
-        let mut reply = inputs.render();
+        let mut reply = inputs.render_overview();
         if let Some(setup) = crate::backup_enable::overview_setup(self) {
-            reply["setup"] = json!(setup);
+            reply.set_setup(Some(setup));
         }
         if let Some(key) = super::recovery_key_status(Some(&ks.persisted())) {
-            reply["recoveryKey"] = key;
+            reply.value["recoveryKey"] = key;
             if let Some(recovery_move) = crate::enrollment::recovery_move::overview(&ks) {
-                reply["recoveryMove"] = recovery_move;
+                reply.value["recoveryMove"] = recovery_move;
             }
         }
         if let Some(reading) = reading {
-            reply["usedBytes"] = json!(reading.used_bytes);
-            reply["limitBytes"] = json!(reading.limit_bytes);
+            reply.value["usedBytes"] = json!(reading.used_bytes);
+            reply.value["limitBytes"] = json!(reading.limit_bytes);
             if let Ok(Some(forecast)) = self.usage_forecast(ks.account_id, reading) {
                 if let Some(at) = forecast.full_by {
-                    reply["fullBy"] = json!(at);
+                    reply.value["fullBy"] = json!(at);
                 }
             }
         }
@@ -365,20 +478,16 @@ impl EngramState {
     /// The account is gone, and with it everything that the page says about the
     /// backups. What remains is how to start again, as on a computer without a
     /// setup.
-    fn overview_of_a_gone_account(&self, recovery_problem: Option<Value>) -> Value {
-        let problem = recovery_problem.unwrap_or_else(
-            || json!({"code": super::ACCOUNT_GONE_CODE, "sentence": super::ACCOUNT_GONE_SENTENCE}),
-        );
-        let mut reply = OverviewInputs {
-            health_problem: Some(problem),
-            ..OverviewInputs::default()
-        }
-        .render();
-        reply["setup"] = json!(crate::backup_enable::overview_setup(self));
+    fn overview_of_a_gone_account(&self, recovery_problem: Option<Refusal>) -> OverviewReply {
+        let mut reply = match recovery_problem {
+            Some((code, sentence)) => OverviewReply::failing(&code, &sentence),
+            None => OverviewReply::failing(super::ACCOUNT_GONE_CODE, super::ACCOUNT_GONE_SENTENCE),
+        };
+        reply.set_setup(crate::backup_enable::overview_setup(self));
         reply
     }
 
-    fn overview_without_enrollment(&self, recovery_problem: Option<Value>) -> Value {
+    fn overview_without_enrollment(&self, recovery_problem: Option<Refusal>) -> OverviewReply {
         // "behind" would be wrong here: no backup is due while it is off.
         let mut setup = crate::backup_enable::off_setup(self);
         if recovery_problem.is_some() {
@@ -386,14 +495,13 @@ impl EngramState {
             setup = setup.without_check();
         }
         let mut reply = match recovery_problem {
-            Some(problem) => OverviewInputs {
-                health_problem: Some(problem),
-                ..OverviewInputs::default()
-            }
-            .render(),
-            None => json!({"state": "off", "sentence": "Backup is off on this computer."}),
+            Some((code, sentence)) => OverviewReply::failing(&code, &sentence),
+            None => OverviewReply::new(
+                json!({"state": "off", "sentence": "Backup is off on this computer."}),
+                Vec::new(),
+            ),
         };
-        reply["setup"] = json!(setup);
+        reply.set_setup(Some(setup));
         reply
     }
 

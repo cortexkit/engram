@@ -19,6 +19,10 @@ use super::*;
 #[path = "product_usage.rs"]
 pub mod product;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "usage_rows_tests.rs"]
+mod tests;
+
 /// Kept usage-drain obligation, separate from backup and session tasks. The
 /// backup wipe retains metering work even when it removes backup data.
 pub const USAGE_DRAIN_TASK: i64 = 20;
@@ -192,6 +196,13 @@ pub struct UsageMeta {
     pub ack: LedgerAck,
 }
 
+#[derive(Clone, Default)]
+pub(super) enum MetaWrite {
+    #[default]
+    Immediate,
+    Staged(Option<Box<UsageMeta>>),
+}
+
 #[derive(Debug, Deserialize)]
 struct OperatorRow {
     metered_since: i64,
@@ -327,6 +338,67 @@ fn count(value: i64) -> R<u64> {
 }
 
 impl<B: SqlBackend> SqlRows<B> {
+    /// Combine the gauge fold and fact-count changes in the outermost SQL
+    /// transaction. A nested savepoint that fails restores its staged value
+    /// just as SQLite restores its rows.
+    pub(crate) fn with_usage_meta_transaction<T, E>(
+        &self,
+        work: impl FnOnce() -> std::result::Result<T, E>,
+        map_error: impl Fn(RowsError) -> E,
+    ) -> std::result::Result<T, E> {
+        struct Restore<'a>(&'a Mutex<MetaWrite>, Option<MetaWrite>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some(previous) = self.1.take() {
+                    *self.0.lock().unwrap_or_else(|e| e.into_inner()) = previous;
+                }
+            }
+        }
+        let previous = self
+            .usage_meta_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let outer = matches!(previous, MetaWrite::Immediate);
+        if outer {
+            *self
+                .usage_meta_write
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = MetaWrite::Staged(None);
+        }
+        let mut restore = Restore(&self.usage_meta_write, Some(previous));
+        let result = self
+            .counting
+            .atomic(|| {
+                let value = work()?;
+                if outer {
+                    self.persist_staged_usage_meta().map_err(&map_error)?;
+                }
+                Ok(value)
+            })
+            .map_err(RowsError::Storage)
+            .map_err(map_error)?;
+        if result.is_ok() && !outer {
+            restore.1 = None;
+        }
+        result
+    }
+
+    fn persist_staged_usage_meta(&self) -> R<()> {
+        let meta = match &mut *self
+            .usage_meta_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            MetaWrite::Immediate => None,
+            MetaWrite::Staged(slot) => slot.take(),
+        };
+        if let Some(meta) = meta {
+            self.write_usage_meta(&meta)?;
+        }
+        Ok(())
+    }
+
     fn usage_exec(&self, sql: &str, params: &[SqlParam]) -> R<u64> {
         self.counting.exec_usage(sql, params).map_err(storage)
     }
@@ -354,6 +426,13 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     fn load_usage_meta(&self) -> R<Option<UsageMeta>> {
+        if let MetaWrite::Staged(Some(meta)) = &*self
+            .usage_meta_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return Ok(Some((**meta).clone()));
+        }
         let rows = self.usage_query::<MetaRow>(
             "SELECT m.watermark,m.open_floor,m.pending_facts,m.flagged_facts,m.fold_initialized,m.last_fold_hour,m.gauge_at_fold,m.gauge_changed_at,m.pending_byte_ms,o.metered_since AS metered_since,o.source AS origin_source,o.reseat AS origin_reseat,a.since_outcome,a.since_stored,a.since_at,a.wm_outcome,a.wm_stored,a.wm_incident,a.wm_at,h.code AS refusal_code,h.since_at AS refusal_since,h.last_checked AS refusal_checked FROM v2_usage_meta m LEFT JOIN v2_usage_origin o ON o.id=1 LEFT JOIN v2_usage_ledger_ack a ON a.id=1 LEFT JOIN v2_usage_ledger_refusal h ON h.id=1 WHERE m.id=1",
             &[],
@@ -427,8 +506,30 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     fn save_usage_meta(&self, meta: &UsageMeta) -> R<()> {
+        if let MetaWrite::Staged(slot) = &mut *self
+            .usage_meta_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            *slot = Some(Box::new(meta.clone()));
+            return Ok(());
+        }
+        self.write_usage_meta(meta)
+    }
+
+    fn write_usage_meta(&self, meta: &UsageMeta) -> R<()> {
         self.usage_exec(
-            "INSERT OR REPLACE INTO v2_usage_meta(id,watermark,open_floor,pending_facts,flagged_facts,fold_initialized,last_fold_hour,gauge_at_fold,gauge_changed_at,pending_byte_ms) VALUES (1,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO v2_usage_meta(id,watermark,open_floor,pending_facts,flagged_facts,fold_initialized,last_fold_hour,gauge_at_fold,gauge_changed_at,pending_byte_ms) VALUES (1,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET watermark=excluded.watermark,open_floor=excluded.open_floor,
+                pending_facts=excluded.pending_facts,flagged_facts=excluded.flagged_facts,
+                fold_initialized=excluded.fold_initialized,last_fold_hour=excluded.last_fold_hour,
+                gauge_at_fold=excluded.gauge_at_fold,gauge_changed_at=excluded.gauge_changed_at,
+                pending_byte_ms=excluded.pending_byte_ms
+             WHERE (watermark,open_floor,pending_facts,flagged_facts,fold_initialized,last_fold_hour,
+                    gauge_at_fold,gauge_changed_at,pending_byte_ms) IS NOT
+                   (excluded.watermark,excluded.open_floor,excluded.pending_facts,excluded.flagged_facts,
+                    excluded.fold_initialized,excluded.last_fold_hour,excluded.gauge_at_fold,
+                    excluded.gauge_changed_at,excluded.pending_byte_ms)",
             &[
                 SqlParam::Integer(meta.watermark),
                 SqlParam::Integer(meta.open_floor),
@@ -895,17 +996,39 @@ fn upsert_open_hour<B: SqlBackend>(
     Ok(())
 }
 
-/// Record one request's (or one alarm page's) usage: the quantities counted
-/// during it, `extra` (the request itself), and every SQL row it read or
-/// wrote, bookkeeping included.
-///
-/// This runs once, last. Its own register read and drain-task arm are made
-/// before the totals are taken, so they are included; the single statement
-/// that records the totals is added as one written row.
-///
-/// The first metered request of an account records `metered_since` here, in
-/// the same storage transaction as its counts.
-pub fn flush_request<B: SqlBackend>(rows: &SqlRows<B>, extra: MeterDelta, now: u64) -> R<()> {
+const READ_FLUSH_REQUESTS: u8 = 64;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DeferredReads {
+    requests: u8,
+    delta: MeterDelta,
+}
+
+impl DeferredReads {
+    pub(crate) fn is_empty(self) -> bool {
+        self.requests == 0
+    }
+
+    pub(crate) fn add_sql_reads(&mut self, reads: u64) {
+        self.delta.do_sql_rows_read = self.delta.do_sql_rows_read.saturating_add(reads);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn fixture_delta(self) -> MeterDelta {
+        self.delta
+    }
+}
+
+/// Return what may still wait in memory. Callers must replace the old buffer
+/// only after the outer storage transaction commits, not after this savepoint.
+pub(crate) fn flush_request<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    extra: MeterDelta,
+    now: u64,
+    flush_at: u64,
+    mut deferred: DeferredReads,
+    may_defer: bool,
+) -> R<DeferredReads> {
     rows.atomic(|| {
         product::activate(rows, rows.product_now())?;
         product::record_reads(
@@ -921,11 +1044,68 @@ pub fn flush_request<B: SqlBackend>(rows: &SqlRows<B>, extra: MeterDelta, now: u
         let meta = rows.usage_meta_at(now)?;
         let hour = metering::hour_start(now as i64).max(meta.open_floor);
         arm_drain(rows, (hour + HOUR_MS) as u64 + DRAIN_SLACK_MS)?;
+        // Account initialization can stage a metadata write. It belongs to
+        // this request and must be counted before deciding whether it can wait.
+        rows.persist_staged_usage_meta()?;
         let mut delta = rows.counting.counters().metered_usage();
         delta.add_assign(extra);
-        delta.do_sql_rows_written = delta.do_sql_rows_written.saturating_add(1);
-        upsert_open_hour(rows, &meta, delta, now)
+        if may_defer
+            && delta.do_sql_rows_written == 0
+            && delta.r2_class_a_ops == 0
+            && delta.r2_class_b_ops == 0
+            && delta.egress_bytes == 0
+        {
+            deferred.requests += 1;
+            deferred.delta.add_assign(delta);
+            if deferred.requests < READ_FLUSH_REQUESTS {
+                return Ok(deferred);
+            }
+            store_delta(rows, &meta, deferred.delta, flush_at)?;
+        } else {
+            if !deferred.is_empty() {
+                if metering::hour_start(flush_at as i64).max(meta.open_floor) == hour {
+                    delta.add_assign(deferred.delta);
+                } else {
+                    // A long request may still belong to an earlier open hour.
+                    // Only the deferred reads move to the flush hour.
+                    store_delta(rows, &meta, deferred.delta, flush_at)?;
+                }
+            }
+            store_delta(rows, &meta, delta, now)?;
+        }
+        Ok(DeferredReads::default())
     })
+}
+
+/// A usage alarm can carry deferred reads without charging the work of
+/// sealing and reporting facts. The caller clears memory after commit.
+pub(crate) fn flush_deferred_reads<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    mut deferred: DeferredReads,
+    now: u64,
+) -> R<()> {
+    if deferred.is_empty() {
+        return Ok(());
+    }
+    let before = rows.counting.counters().metered_usage();
+    let meta = rows.usage_meta_at(now)?;
+    rows.persist_staged_usage_meta()?;
+    let after = rows.counting.counters().metered_usage();
+    deferred.add_sql_reads(after.do_sql_rows_read - before.do_sql_rows_read);
+    let mut delta = deferred.delta;
+    delta.do_sql_rows_written += after.do_sql_rows_written - before.do_sql_rows_written;
+    store_delta(rows, &meta, delta, now)
+}
+
+fn store_delta<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    meta: &UsageMeta,
+    mut delta: MeterDelta,
+    at: u64,
+) -> R<()> {
+    // Account for exactly the one physical, unindexed accumulator write.
+    delta.do_sql_rows_written = delta.do_sql_rows_written.saturating_add(1);
+    upsert_open_hour(rows, meta, delta, at)
 }
 
 /// Arm the drain unless it is already armed (any existing deadline is kept).
@@ -1045,18 +1225,25 @@ fn seal_counters<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64, terminal: bool)
         .map(count)
         .transpose()?
         .unwrap_or(0);
-    let mut report = SealReport {
-        facts_added: fold_into_buffer(rows, &mut meta, used_bytes, now)?,
-        ..SealReport::default()
-    };
-    report.facts_added += product::seal(rows, &mut meta, now, terminal)?;
     let current_hour = metering::hour_start(now as i64);
+    let mut report = SealReport::default();
+    // A retry within the unfinished hour need not advance the cursor at the
+    // same level. Keep the last stored change until a new hour is due.
+    if terminal
+        || !meta.fold.initialized
+        || used_bytes != meta.fold.gauge_at_fold
+        || current_hour > meta.fold.last_fold_hour
+    {
+        report.facts_added += fold_into_buffer(rows, &mut meta, used_bytes, now)?;
+    }
+    report.facts_added += product::seal(rows, &mut meta, now, terminal)?;
     if terminal && meta.fold.pending_byte_ms > 0 {
         let quantity = metering::quantity_from_byte_ms(meta.fold.pending_byte_ms);
+        let partial_hour = meta.fold.last_fold_hour;
         report.facts_added += usize::from(rows.insert_emission(
             &mut meta,
             UsageResource::R2StorageByteHours,
-            current_hour,
+            partial_hour,
             quantity,
             Some("partial hour at account purge".into()),
             now,
@@ -1066,18 +1253,18 @@ fn seal_counters<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64, terminal: bool)
     if terminal {
         meta.fold.gauge_at_fold = 0;
     }
-    let cutoff = if terminal {
-        current_hour + HOUR_MS
+    let columns = "SELECT hour,r2_class_a_ops,r2_class_b_ops,do_sql_rows_written,do_sql_rows_read,do_requests,worker_requests,egress_bytes FROM v2_usage_open";
+    let limit = int(SEAL_PAGE_HOURS as u64);
+    let open = if terminal {
+        // A purge can carry read counts into a later hour without extending
+        // the time for which this account's storage is billed.
+        rows.usage_query::<OpenRow>(&format!("{columns} ORDER BY hour LIMIT ?"), &[limit])?
     } else {
-        current_hour
+        rows.usage_query::<OpenRow>(
+            &format!("{columns} WHERE hour<? ORDER BY hour LIMIT ?"),
+            &[SqlParam::Integer(current_hour), limit],
+        )?
     };
-    let open = rows.usage_query::<OpenRow>(
-        "SELECT hour,r2_class_a_ops,r2_class_b_ops,do_sql_rows_written,do_sql_rows_read,do_requests,worker_requests,egress_bytes FROM v2_usage_open WHERE hour<? ORDER BY hour LIMIT ?",
-        &[
-            SqlParam::Integer(cutoff),
-            int(SEAL_PAGE_HOURS as u64),
-        ],
-    )?;
     let mut next_floor = current_hour;
     let mut emissions = Vec::new();
     for row in open.iter() {
@@ -1114,8 +1301,10 @@ fn seal_counters<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64, terminal: bool)
                 .collect::<Vec<_>>(),
         )?;
     }
-    if open.len() < SEAL_PAGE_HOURS {
+    if !terminal && open.len() < SEAL_PAGE_HOURS {
         next_floor = current_hour;
+    } else if terminal {
+        next_floor = next_floor.max(current_hour);
     }
     meta.open_floor = meta.open_floor.max(next_floor);
     if meta.refused.is_none() {

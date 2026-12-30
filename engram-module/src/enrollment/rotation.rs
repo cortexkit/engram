@@ -3,10 +3,81 @@ use super::{genesis_confirmation, has_recovery_witness};
 use crate::keystore::ceremony::lock as ceremony_lock;
 use crate::keystore::RecoveryRenewalJournal;
 use crate::*;
+use engram_core::control;
 
-pub(super) enum RecoveryRekeyMode {
-    LegacyConfirmation { key_epoch: u32 },
-    OneCall,
+pub(super) enum RecoveryRekeyMode<'a> {
+    LegacyConfirmation {
+        key_epoch: u32,
+    },
+    OneCall {
+        generation_at: Option<([u8; 32], u32)>,
+        restore_prefix: Option<&'a [control::ControlRecord]>,
+    },
+}
+
+/// A restore token has a read budget independent of the device token. Read
+/// back the known tip and its successors, verifying the entire joined chain,
+/// rather than downloading a large account history after each write.
+pub(super) fn read_restore_recovery_chain(
+    target: &cloud::CloudTarget,
+    account: [u8; 16],
+    prefix: &[control::ControlRecord],
+) -> Result<Vec<control::ControlRecord>, (String, String)> {
+    let get = |from| {
+        target
+            .get_chain_with_account_jwt(&account, from)
+            .map_err(|error| {
+                super::lifecycle::restore_cloud_rate(&error).unwrap_or_else(|| {
+                    (
+                        "restore_cloud_unavailable".into(),
+                        "Cloud backup storage could not verify the selected backup or its hold."
+                            .into(),
+                    )
+                })
+            })
+    };
+    if let Some(tip) = prefix.last() {
+        let wires = get(tip.seq)?;
+        if wires
+            .first()
+            .is_some_and(|wire| *wire == control::record_to_bytes(tip))
+        {
+            let mut records = prefix.to_vec();
+            let tail: Option<Vec<_>> = wires
+                .iter()
+                .skip(1)
+                .map(|wire| control::record_from_bytes(wire))
+                .collect();
+            if let Some(tail) = tail {
+                records.extend(tail);
+                if control::verify_chain(&records).is_ok_and(|roster| roster.account_id == account)
+                {
+                    return Ok(records);
+                }
+            }
+        }
+    }
+    decode_verified_chain(&get(0)?)
+}
+
+pub(super) fn recovery_generation(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    verified_head: [u8; 32],
+) -> Result<u32, (String, String)> {
+    let synced = target.sync_state(ks).map_err(cloud_route_error)?;
+    if synced.current_head != verified_head {
+        return Err((
+            "recovery_rekey_conflict".into(),
+            "The account history changed before the recovery key exchange.".into(),
+        ));
+    }
+    u32::try_from(synced.account_generation).map_err(|_| {
+        (
+            "cloud_sync_failed".into(),
+            "The backup account generation exceeds the client range.".into(),
+        )
+    })
 }
 
 pub(crate) fn derive_rotation_bytes<const N: usize>(
@@ -1633,8 +1704,11 @@ impl EngramState {
         reset: engram_core::control::ControlRecord,
         reset_wire: Vec<u8>,
         rekey_record: Option<Vec<u8>>,
-        mode: RecoveryRekeyMode,
+        mode: RecoveryRekeyMode<'_>,
     ) -> Result<serde_json::Value, (String, String)> {
+        #[cfg(test)]
+        use super::lifecycle::recovery_interrupt::{after, Stage};
+
         let (bootstrap_pubkey, pseudonym) = match reset.body {
             engram_core::control::RecordBody::RecoveryReset {
                 new_device_pubkey,
@@ -1652,11 +1726,30 @@ impl EngramState {
 
         // After the rekey lands, even its old signing key can no longer mint
         // a token. One-call recovery already has a JWT for exact readback.
-        let read_chain = || match mode {
-            RecoveryRekeyMode::LegacyConfirmation { .. } => target.get_chain(&ks.account_id, 0),
-            RecoveryRekeyMode::OneCall => target.get_chain_with_account_jwt(&ks.account_id, 0),
+        let read_chain = |prefix| match mode {
+            RecoveryRekeyMode::LegacyConfirmation { .. } => target
+                .get_chain(&ks.account_id, 0)
+                .map_err(cloud_route_error),
+            RecoveryRekeyMode::OneCall {
+                restore_prefix: Some(_),
+                ..
+            } => read_restore_recovery_chain(target, ks.account_id, prefix)
+                .map(|records| records.iter().map(control::record_to_bytes).collect()),
+            RecoveryRekeyMode::OneCall {
+                restore_prefix: None,
+                ..
+            } => target
+                .get_chain_with_account_jwt(&ks.account_id, 0)
+                .map_err(cloud_route_error),
         };
-        let wires = read_chain().map_err(cloud_route_error)?;
+        let prefix = match mode {
+            RecoveryRekeyMode::OneCall {
+                restore_prefix: Some(prefix),
+                ..
+            } => prefix,
+            _ => &[],
+        };
+        let wires = read_chain(prefix)?;
         let mut chain = decode_verified_chain(&wires)?;
         let mut roster = engram_core::control::verify_chain(&chain)
             .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
@@ -1733,6 +1826,8 @@ impl EngramState {
                     .map_err(|error| ("entropy_failed".into(), error.to_string()))?;
                 kf.prepare_device_rekey(ks.device_seed, seed)
                     .map_err(crate::keystore::ceremony_failure)?;
+                #[cfg(test)]
+                after(kf, Stage::OperationalKeyPrepared)?;
                 seed
             };
             let operational_key = ed25519_dalek::SigningKey::from_bytes(&operational_seed);
@@ -1762,6 +1857,8 @@ impl EngramState {
                 store.put_pending_recovery_rekey_record(&wire)
             }
             .map_err(store_error)?;
+            #[cfg(test)]
+            after(kf, Stage::RekeyRecorded)?;
             (record, wire, operational_seed)
         };
 
@@ -1778,9 +1875,19 @@ impl EngramState {
                 "recovery_rekey_key_refused",
                 "the witnessed ROSTER_REKEY operational key",
             )?;
-            if matches!(mode, RecoveryRekeyMode::OneCall) {
+            if let RecoveryRekeyMode::OneCall { generation_at, .. } = mode {
+                let generation = match generation_at {
+                    Some((head, generation)) if head == roster.head => generation,
+                    _ => recovery_generation(target, &ks, roster.head)?,
+                };
+                // Older interrupted recoveries may have persisted generation
+                // zero. Use the generation returned by sync for this exact verified head.
+                if ks.account_generation != generation {
+                    kf.advance_verified_roster(&roster, Some(generation))
+                        .map_err(crate::keystore::ceremony_failure)?;
+                }
                 target
-                    .mint_with_synced_head(&ks, roster.head, ks.account_generation)
+                    .mint_with_synced_head(&ks, roster.head, generation)
                     .map_err(cloud_route_error)?;
             }
             let append_error = target
@@ -1792,7 +1899,10 @@ impl EngramState {
                 )
                 .err()
                 .map(|error| format!("{error:?}"));
-            let readback = read_chain().map_err(|error| {
+            let readback = read_chain(&chain).map_err(|error| {
+                if error.0 == "restore_rate_limited" {
+                    return error;
+                }
                 (
                     "recovery_rekey_reconcile_failed".into(),
                     match append_error.as_deref() {
@@ -1830,6 +1940,8 @@ impl EngramState {
             }
         }
 
+        #[cfg(test)]
+        after(kf, Stage::RekeyLanded)?;
         let operational_pubkey = ed25519_dalek::SigningKey::from_bytes(&operational_seed)
             .verifying_key()
             .to_bytes();
@@ -1857,6 +1969,8 @@ impl EngramState {
                 .collect(),
         )
         .map_err(crate::keystore::ceremony_failure)?;
+        #[cfg(test)]
+        after(kf, Stage::OperationalKeyInstalled)?;
         let mut reply = super::lifecycle::completed_recovery_reply(&chain, &roster, &pseudonym);
         if let RecoveryRekeyMode::LegacyConfirmation { key_epoch } = mode {
             reply["keyEpoch"] = json!(key_epoch);
@@ -1864,6 +1978,8 @@ impl EngramState {
         store
             .complete_recovery_confirmation()
             .map_err(store_error)?;
+        #[cfg(test)]
+        after(kf, Stage::WitnessCleared)?;
 
         Ok(reply)
     }

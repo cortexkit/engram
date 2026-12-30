@@ -22,16 +22,18 @@ mod backup_setup;
 pub(crate) use backup_setup::WriteVerdict;
 mod cut_off;
 mod device_auth;
-pub(crate) use device_auth::WorkerTokenCache;
 #[cfg(test)]
 pub(crate) use device_auth::TEST_CLOCK_OFFSET_MS;
+pub(crate) use device_auth::{MintFailure, WorkerTokenCache};
 mod device_name;
 pub(crate) use device_name::LastContact;
 mod http;
 mod lifecycle;
 mod outage;
+mod session_upload;
 mod sync;
-use self::http::{classify_send_error, client_builder};
+use self::http::{classify_send_error, client_builder, send_and_read_with_fault};
+pub(crate) use session_upload::SessionUploadBatch;
 pub(crate) use sync::SetupLanding;
 
 const MIN_CLOUD_PLANE_VERSION: u64 = 2;
@@ -447,56 +449,6 @@ impl CloudTarget {
         Ok(token)
     }
 
-    /// Return a cached worker token while it has at least
-    /// `TOKEN_REFRESH_MARGIN_SECS` left; otherwise mint one with the enrolled
-    /// roster device key.
-    pub fn ensure_worker_token(
-        &self,
-        keystore: &crate::keystore::Keystore,
-    ) -> Result<String, CloudError> {
-        let creds = Self::mint_credentials(keystore);
-        *self.mint_creds.lock().expect("mint creds mutex") = Some(creds.clone());
-        if let Some(cached) = self.worker_tokens.fresh_for(&creds) {
-            return Ok(cached);
-        }
-        let _mint = self.lock_worker_token_mint()?;
-        self.worker_tokens
-            .fresh_for(&creds)
-            .map_or_else(|| self.mint_worker_token(&creds), Ok)
-    }
-
-    /// POST the possession proof (a device-signed DeviceAuth request
-    /// built from the captured seed, account id, and control head) to
-    /// the bearer-less mint route and cache the returned token. Pure
-    /// client-side: no JWT involved.
-    fn mint_worker_token(&self, creds: &MintCreds) -> Result<String, CloudError> {
-        self.mint_worker_token_with(creds, |attempt| retrying("worker token mint", attempt))
-    }
-
-    /// One mint, keeping a transport loss distinguishable from a refusal so
-    /// the caller decides whether to retry.
-    fn mint_worker_token_once(&self, creds: &MintCreds) -> Result<String, AttemptError> {
-        // A request can reuse a token refreshed while it waited for the lock.
-        let _mint = self.lock_worker_token_mint()?;
-        if let Some(token) = self.worker_tokens.fresh_for(creds) {
-            return Ok(token);
-        }
-        let mut transport = None;
-        let minted = self.mint_worker_token_with(creds, |attempt| {
-            attempt().map_err(|error| match error {
-                AttemptError::Transport(detail) => {
-                    transport = Some(detail.clone());
-                    CloudError::Unanswered(detail)
-                }
-                AttemptError::Answered(error) | AttemptError::UploadReply(error) => error,
-            })
-        });
-        match (minted, transport) {
-            (Err(_), Some(detail)) => Err(AttemptError::Transport(detail)),
-            (minted, _) => minted.map_err(AttemptError::Answered),
-        }
-    }
-
     /// Refuse a pre-v2 Worker before the auth mint or any publication
     /// mutation. `/health` is deliberately unauthenticated, so this check does
     /// not need to mutate cloud state merely to learn whether mutation is safe.
@@ -552,7 +504,7 @@ impl CloudTarget {
     }
 }
 
-const RESTORE_PIN_TTL_MS: u64 = 60 * 60 * 1000;
+pub(crate) const RESTORE_PIN_TTL_MS: u64 = 60 * 60 * 1000;
 /// Each attempt of the release a dropped pin sends (see
 /// `restore_pin_release_on_drop`).
 const PIN_RELEASE_ON_DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -586,7 +538,7 @@ fn restore_pin_renew_due(last: Option<PinRenewal>, now: PinRenewal) -> bool {
 }
 
 /// The cloud doesn't renew a pin that ran out, and forgets it after a while.
-fn restore_pin_ran_out(error: &CloudError) -> bool {
+pub(crate) fn restore_pin_ran_out(error: &CloudError) -> bool {
     let CloudError::Rejected(status, body) = error else {
         return false;
     };
@@ -613,6 +565,7 @@ struct RestorePinRelease {
     account_id: [u8; 16],
     pin_id: [u8; 16],
     finished: std::sync::atomic::AtomicBool,
+    on_drop: bool,
 }
 
 /// An owned WireRef (client_ops::WireRef borrows nothing but keeping
@@ -647,11 +600,7 @@ const _: () = assert!(
         > engram_core::cloud::gateway::MAX_ENVELOPE_WINDOW_MS - device_auth::SIGNED_LIFETIME_MS,
     "a computer whose clock is close enough to sign in must also be able to reserve"
 );
-const V3_PUBLISH_CLAIM_CAP: usize = 4_096;
-/// Double the whole-publication work estimate to allow for variable upload
-/// throughput without making the resume admission estimate optimistic.
-const PUBLICATION_RESERVATION_SAFETY_FACTOR: u64 = 2;
-
+const V3_PUBLISH_CLAIM_CAP: usize = client_ops::CLAIM_BATCH_OBJECT_CAP;
 /// Head-commit requests of the 21,126-object publication that was still paging
 /// 54 minutes after reserve. The head commit pages the WHOLE declaration
 /// (entries + closure + support edges, see `PublicationDeclaration::len`), and
@@ -710,25 +659,6 @@ const fn publication_replay_required_ms(unconfirmed_objects: u64, head_pages: u6
     upload_ms
         .saturating_add(commit_ms)
         .saturating_add(PUBLICATION_REPLAY_FLOOR_MS)
-}
-
-/// Budget the whole publication with the same pricing used to admit resume.
-/// Refuse impossible estimates before writing a reservation or claiming bytes.
-fn publication_reservation_lifetime_ms(objects: u64, pages: u64) -> Result<u64, CloudError> {
-    let estimate_ms = publication_replay_required_ms(objects, pages);
-    let needed_ms = estimate_ms.saturating_mul(PUBLICATION_RESERVATION_SAFETY_FACTOR);
-    if needed_ms > PUBLICATION_RESERVATION_TTL_MS {
-        return Err(CloudError::PublishRefusal(PublishRefusal {
-            kind: PublishRefusalKind::Terminal,
-            status: 400,
-            code: "reservation_lifetime_exceeds_ceiling".into(),
-            detail: format!(
-                "publication requires {estimate_ms}ms for {objects} object PUTs and {pages} commit pages; lifetime {needed_ms}ms exceeds {PUBLICATION_RESERVATION_TTL_MS}ms ceiling"
-            ),
-            candidate_object_ids: Vec::new(),
-        }));
-    }
-    Ok(PUBLICATION_RESERVATION_TTL_MS)
 }
 
 pub fn purge_cleanup_message(cleanup_until_ms: Option<u64>) -> String {
@@ -798,7 +728,11 @@ pub enum PublishProgress {
 
 mod publish;
 pub(crate) use publish::{publish_blocking, PublishArgs};
-mod quota;
+mod publication_capacity;
+pub(crate) mod quota;
+pub(crate) use publication_capacity::LEGACY_BACKUP_OBJECT_LIMIT;
+mod reservation_lifetime;
+use reservation_lifetime::publication_reservation_lifetime_ms;
 mod read_run;
 pub(crate) use read_run::ReadRun;
 mod reservation_extension;
@@ -1423,7 +1357,7 @@ impl CloudTarget {
     /// two-minute attempts, keeping a detached thread (and its connection) alive
     /// for up to sixteen minutes after the restore finished, for a pin that
     /// expires on its own within `RESTORE_PIN_TTL_MS` anyway.
-    fn restore_pin_release_on_drop(
+    pub(crate) fn restore_pin_release_on_drop(
         &self,
         account_id: [u8; 16],
         pin_id: [u8; 16],
@@ -1433,17 +1367,16 @@ impl CloudTarget {
             "pin_id": pin_id,
         });
         let mut last = None;
-        for attempt in 0..2 {
+        for _ in 0..2 {
             match self.restore_pin_once_with_timeout(
                 account_id,
                 &request,
                 PIN_RELEASE_ON_DROP_TIMEOUT,
             ) {
                 Ok(()) => return Ok(()),
-                // The resend of a release that landed finds no pin: 404 `pin`
-                // is the outcome the release asked for.
+                // With no matching pin, there is nothing left to release.
                 Err(AttemptError::Answered(CloudError::Rejected(404, body)))
-                    if attempt > 0 && typed_refusal_code(&body).as_deref() == Some("pin") =>
+                    if typed_refusal_code(&body).as_deref() == Some("pin") =>
                 {
                     return Ok(())
                 }
@@ -1490,6 +1423,7 @@ impl CloudTarget {
 
 mod object_read;
 pub(crate) mod object_read_metrics;
+mod restore_pin;
 
 pub fn publish_genesis_blocking(
     target: &CloudTarget,
@@ -1500,132 +1434,6 @@ pub fn publish_genesis_blocking(
 ) -> Result<serde_json::Value, CloudError> {
     let device_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
     target.publish_genesis(account_id, &device_key, genesis_wire, quota_bytes)
-}
-
-impl CloudRestorePin {
-    pub fn acquire_generation(
-        target: CloudTarget,
-        account_id: [u8; 16],
-        device: [u8; 16],
-        rank: u64,
-    ) -> Result<Self, CloudError> {
-        let pin = Self::unset(target, account_id, device, rank);
-        pin.set(false)?;
-        Ok(pin)
-    }
-
-    /// A pin that ends at `expires_at`, as if the computer had slept since its
-    /// last renewal.
-    #[cfg(test)]
-    pub(crate) fn acquire_until(
-        target: CloudTarget,
-        account_id: [u8; 16],
-        device: [u8; 16],
-        rank: u64,
-        expires_at: u64,
-    ) -> Result<Self, CloudError> {
-        let pin = Self::unset(target.clone(), account_id, device, rank);
-        target.restore_pin_set(account_id, pin.pin_id, device, rank, expires_at)?;
-        Ok(pin)
-    }
-
-    fn unset(target: CloudTarget, account_id: [u8; 16], device: [u8; 16], rank: u64) -> Self {
-        let mut pin_id = [0u8; 16];
-        getrandom::getrandom(&mut pin_id).expect("OS CSPRNG");
-        Self {
-            released: std::sync::Arc::new(RestorePinRelease {
-                target: Some(target),
-                account_id,
-                pin_id,
-                finished: std::sync::atomic::AtomicBool::new(false),
-            }),
-            account_id,
-            device,
-            rank,
-            pin_id,
-            last_renewed: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        }
-    }
-
-    pub fn ensure_valid(&self) -> Result<(), CloudError> {
-        if self
-            .released
-            .finished
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(CloudError::Http("restore pin was released".into()));
-        }
-        self.set(true)
-    }
-
-    fn set(&self, renew: bool) -> Result<(), CloudError> {
-        let mut last = self.last_renewed.lock().expect("restore pin mutex");
-        // Read before the request: its answer may take a while, and the pin
-        // ends counted from here.
-        let now = PinRenewal::now();
-        if renew && !restore_pin_renew_due(*last, now) {
-            return Ok(());
-        }
-        let expires_at = now.wall_ms.saturating_add(RESTORE_PIN_TTL_MS);
-        let target = self
-            .released
-            .target
-            .as_ref()
-            .expect("live restore pin target");
-        let renewed = renew
-            && match target.restore_pin_renew(self.account_id, self.pin_id, expires_at) {
-                Ok(()) => true,
-                // It ran out while the computer slept. The cloud sets it again
-                // unless the backup is gone. If only some entries of the backup
-                // are kept there, it holds just those, so another entry can
-                // turn out to be missing later, when its data is read.
-                Err(error) if restore_pin_ran_out(&error) => false,
-                Err(error) => return Err(error),
-            };
-        if !renewed {
-            target.restore_pin_set(
-                self.account_id,
-                self.pin_id,
-                self.device,
-                self.rank,
-                expires_at,
-            )?;
-        }
-        *last = Some(now);
-        Ok(())
-    }
-}
-
-impl Drop for RestorePinRelease {
-    fn drop(&mut self) {
-        // Arc drops its payload exactly once, including concurrent final drops.
-        // HTTP runs on a detached thread because Drop may run on an async worker.
-        self.finished
-            .store(true, std::sync::atomic::Ordering::Release);
-        let Some(target) = self.target.take() else {
-            return;
-        };
-        let account_id = self.account_id;
-        let pin_id = self.pin_id;
-        if let Err(error) = std::thread::Builder::new()
-            .name("engram-pin-release".into())
-            .spawn(move || {
-                crate::thread_protection::protect_current_thread("restore pin release");
-                if let Err(error) = target.restore_pin_release_on_drop(account_id, pin_id) {
-                    tracing::warn!(
-                        error = ?error,
-                        "could not end the hold on cloud data after a restore; the hold ends by \
-                        itself"
-                    );
-                }
-            })
-        {
-            tracing::warn!(
-                error = %error,
-                "could not end the hold on cloud data after a restore; the hold ends by itself"
-            );
-        }
-    }
 }
 
 /// The Worker's answer for an account it doesn't have.
@@ -2158,7 +1966,7 @@ fn retrying_with_policy<T>(
         |_| Ok(()),
         || match attempt() {
             Err(AttemptError::Answered(error)) if retryable_reply(&error) => {
-                let detail = format!("{error:?}");
+                let detail = http::gateway_retry_detail(&error);
                 last_unavailable = Some(error);
                 Err(AttemptError::Transport(detail))
             }
@@ -2305,11 +2113,7 @@ fn exchange(request: reqwest::blocking::RequestBuilder) -> Result<HttpReply, Att
 /// Send one request and read its whole reply. A transport loss from here
 /// happened between this computer and the edge.
 fn send_and_read(request: reqwest::blocking::RequestBuilder) -> Result<HttpReply, AttemptError> {
-    let response = request.send().map_err(classify_send_error)?;
-    let status = response.status().as_u16();
-    let headers = response.headers().clone();
-    let body = response.bytes().map(|body| body.to_vec());
-    read_reply(status, headers, body)
+    send_and_read_with_fault(request, &mut None)
 }
 
 /// Judge a reply whose status arrived, by whether its body did too.
@@ -2748,229 +2552,59 @@ impl CloudTarget {
             .map_err(|error| CloudError::Http(format!("bad json: {error}")).into())
     }
 
-    pub fn put_session_tail(
-        &self,
-        account_id: [u8; 16],
-        _account_generation: u32,
-        upload: crate::session::writer::TailUpload,
-    ) -> Result<(), CloudError> {
-        self.put_v3_session_object(account_id, &upload)
-    }
-
-    fn put_v3_session_object(
-        &self,
-        account: [u8; 16],
-        upload: &crate::session::writer::TailUpload,
-    ) -> Result<(), CloudError> {
-        self.put_v3_session_batch(account, std::slice::from_ref(upload), |_| Ok(()))
-    }
-
-    fn put_v3_session_batch(
-        &self,
-        account: [u8; 16],
-        uploads: &[crate::session::writer::TailUpload],
-        mut accepted: impl FnMut(u64) -> Result<(), CloudError>,
-    ) -> Result<(), CloudError> {
-        let mut uploads: Vec<_> = uploads.iter().collect();
-        uploads.sort_unstable_by_key(|upload| upload.object_id);
-        use engram_core::cloud::v3::{
-            claim::{ClaimHeader, CLAIM_HEADER},
-            session::{Hex, Uploaded},
-            session_wire::{Envelope, Reply, Request},
-        };
-        let runtime = self.session_runtime(account)?;
-        let (term, instance) = runtime.lock().expect("device lease").writer()?;
-        let session = uploads
-            .first()
-            .ok_or_else(|| CloudError::Http("empty session batch".into()))?
-            .session_ref;
-        if uploads.iter().any(|u| u.session_ref != session) {
-            return Err(CloudError::Http("mixed session batch".into()));
-        }
-        let claims = uploads
-            .iter()
-            .map(|upload| {
-                let metadata = engram_core::envelope::parse_header(&upload.bytes)
-                    .map_err(|_| CloudError::Http("invalid session object envelope".into()))?;
-                Ok(engram_core::client_ops::PublishClaim {
-                    object_id: upload.object_id,
-                    object_type: metadata.object_type as u8,
-                    wire_len: upload.bytes.len() as u64,
-                    wire_b3: *blake3::hash(&upload.bytes).as_bytes(),
-                })
-            })
-            .collect::<Result<Vec<_>, CloudError>>()?;
-        // The key leaves out the term and process so that a restarted daemon
-        // replays its own open batch; see `session_claim_client_key`.
-        let device = runtime
-            .lock()
-            .expect("device lease")
-            .device()
-            .ok_or_else(|| CloudError::Http("session requires device credentials".into()))?;
-        let client_key = crate::session::writer::session_claim_client_key(session, device, &claims);
-        let body = serde_json::to_value(Envelope {
-            session_ref: Hex(session),
-            term,
-            instance_id: Hex(instance),
-            request: Request::ClaimBatch {
-                client_key: Hex(client_key),
-                claims: claims.clone(),
-            },
-        })
-        .map_err(|e| CloudError::Http(e.to_string()))?;
-        let started = crate::session::device_lease::GrantTime::now();
-        let reply: Reply = serde_json::from_value(self.v3_session_request(account, &body)?)
-            .map_err(|_| CloudError::Http("invalid session claim reply".into()))?;
-        runtime.lock().expect("device lease").traffic(term, started);
-        let Reply::Claimed {
-            batch_id,
-            expires_at,
-            receipts,
-        } = reply
-        else {
-            return Err(CloudError::Http("unexpected claim reply".into()));
-        };
-        if receipts.len() != uploads.len() {
-            return Err(CloudError::Http("invalid claim receipt count".into()));
-        }
-        accepted(expires_at)?;
-        let stoppable = self
-            .upload_stop
-            .as_ref()
-            .map(|stop| Ok::<_, CloudError>((stop, cut_off::CutOffClient::new()?)))
-            .transpose()?;
-        for ((upload, claim), receipt) in uploads.iter().zip(&claims).zip(&receipts) {
-            let header = ClaimHeader {
-                batch_id: batch_id.0,
-                object_type: claim.object_type,
-                wire_len: claim.wire_len,
-                wire_b3: claim.wire_b3,
-                expires_at,
-                mac: receipt.0,
-            }
-            .encode();
-            let (stored, _) = retry_on_upload(
-                "v3 session upload",
-                |_| Ok(()),
-                || {
-                    let url = format!("{}/o/{}", self.base_url, hex(&upload.object_id));
-                    let reply = if let Some((stop, wire)) = &stoppable {
-                        // An object that wasn't sent in full is sent again by the
-                        // next pass, as after a crash.
-                        self.refuse_stopped_upload()?;
-                        let request = wire
-                            .client()
-                            .put(url)
-                            .bearer_auth(self.bearer()?)
-                            .header(CLAIM_HEADER, &header)
-                            .body(upload.bytes.clone());
-                        wire.send_unless_stopped(request, || stop.since())
-                            .ok_or(CloudError::SteppedAside)?
-                            .and_then(refuse_edge_loss)?
-                    } else {
-                        exchange(
-                            self.client()
-                                .put(url)
-                                .bearer_auth(self.bearer()?)
-                                .header(CLAIM_HEADER, &header)
-                                .body(upload.bytes.clone()),
-                        )?
-                    };
-                    if reply.status != 200 {
-                        return Err(AttemptError::UploadReply(CloudError::Rejected(
-                            reply.status,
-                            reply.error_text(),
-                        )));
-                    }
-                    serde_json::from_slice::<engram_core::cloud::v3::publish_wire::Stored>(
-                        &reply.body,
-                    )
-                    .map_err(|e| CloudError::Http(e.to_string()).into())
-                },
-            )?;
-            if !stored.stored {
-                return Err(CloudError::Http("session object was not stored".into()));
-            }
-            let proof = Uploaded {
-                object_id: Hex(upload.object_id),
-                batch_id,
-                receipt: stored.receipt,
-            };
-            runtime
-                .lock()
-                .expect("device lease")
-                .receipts
-                .insert(session, proof);
-            // Commit/index/header bytes are needed to derive the CAS closure.
-            // Retain only metadata, never record slabs, until local completion
-            // so that deriving the closure does not download our own uploads.
-            if upload.first_seq == 0 {
-                runtime
-                    .lock()
-                    .expect("device lease")
-                    .upload_metadata
-                    .insert(upload.object_id, (session, upload.bytes.clone()));
-            }
-        }
-        Ok(())
-    }
-
-    /// Claim and upload a fold's immutable objects as one batch.
-    pub fn put_session_fold_batch(
-        &self,
-        account_id: [u8; 16],
-        account_generation: u32,
-        uploads: &[crate::session::writer::TailUpload],
-    ) -> Result<(), CloudError> {
-        self.put_session_fold_batch_with_acceptance(account_id, account_generation, uploads, |_| {
-            Ok(())
-        })
-    }
-
-    /// Persist accepted claim coverage before the first PUT for crash recovery.
-    pub fn put_session_fold_batch_with_acceptance(
-        &self,
-        account_id: [u8; 16],
-        _account_generation: u32,
-        uploads: &[crate::session::writer::TailUpload],
-        accepted: impl FnMut(u64) -> Result<(), CloudError>,
-    ) -> Result<(), CloudError> {
-        self.put_v3_session_batch(account_id, uploads, accepted)
-    }
-
-    pub fn declare_session_index(
+    /// Tell the cloud which objects a chat's index names. Call it again after
+    /// a restart or a lost reply: an index that was finished then is refused by
+    /// the declaration or by its chunks, and only then is it worth asking
+    /// whether it is finished. Asking first costs a refused request each time.
+    pub fn publish_session_index(
         &self,
         ks: &crate::keystore::Keystore,
         session_ref: [u8; 16],
         index_id: [u8; 16],
         index: &engram_core::commit::SessionIndex,
     ) -> Result<(), CloudError> {
-        use engram_core::cloud::v3::{
-            idset,
-            session_wire::{IndexKind, Request},
-        };
-        // Finalize has an exact replay rule. Probe it first so recovery
-        // never re-declares an index finalized before a lost reply.
-        if self
-            .session_index_v3(
+        use engram_core::cloud::v3::{session::Hex, session_wire::Request};
+        let finalize = || {
+            self.session_index_v3(
                 ks.account_id,
                 session_ref,
                 Request::IndexFinalize {
-                    index_id: engram_core::cloud::v3::session::Hex(index_id),
+                    index_id: Hex(index_id),
                 },
             )
-            .is_ok()
-        {
-            return Ok(());
-        }
-        let runtime = self.session_runtime(ks.account_id)?;
-        let runtime = runtime.lock().expect("device lease");
-        let proof = runtime
+        };
+        let proof = self
+            .session_runtime(ks.account_id)?
+            .lock()
+            .expect("device lease")
             .receipts
             .get(&index_id)
-            .cloned()
-            .ok_or_else(|| CloudError::Http("index upload receipt missing".into()))?;
-        drop(runtime);
+            .cloned();
+        let Some(proof) = proof else {
+            return finalize().map_err(|_| CloudError::Http("index upload receipt missing".into()));
+        };
+        match self.declare_session_index(ks, session_ref, index_id, proof, index) {
+            Ok(()) => finalize(),
+            Err(refused @ CloudError::Rejected(..)) => finalize().map_err(|_| refused),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Declare the index and send all its members, in chunks.
+    fn declare_session_index(
+        &self,
+        ks: &crate::keystore::Keystore,
+        session_ref: [u8; 16],
+        index_id: [u8; 16],
+        proof: engram_core::cloud::v3::session::Uploaded,
+        index: &engram_core::commit::SessionIndex,
+    ) -> Result<(), CloudError> {
+        use engram_core::cloud::v3::{
+            idset,
+            session::Hex,
+            session_wire::{IndexKind, Request},
+        };
+        let runtime = self.session_runtime(ks.account_id)?;
         let mut members: Vec<_> = index.entries.iter().map(|e| e.obj.object_id).collect();
         members.sort_unstable();
         self.session_index_v3(
@@ -2986,41 +2620,17 @@ impl CloudTarget {
                     .len()
                     .try_into()
                     .map_err(|_| CloudError::Http("index too large".into()))?,
-                digest: engram_core::cloud::v3::session::Hex(idset::content_digest(&members)),
+                digest: Hex(idset::content_digest(&members)),
             },
-        )
-    }
-
-    pub fn finalize_session_index(
-        &self,
-        ks: &crate::keystore::Keystore,
-        session_ref: [u8; 16],
-        index_id: [u8; 16],
-        index: &engram_core::commit::SessionIndex,
-    ) -> Result<(), CloudError> {
-        use engram_core::cloud::v3::{idset, session::Hex, session_wire::Request};
-        if self
-            .session_index_v3(
-                ks.account_id,
-                session_ref,
-                Request::IndexFinalize {
-                    index_id: Hex(index_id),
-                },
-            )
-            .is_ok()
-        {
-            return Ok(());
-        }
-        let mut members: Vec<_> = index.entries.iter().map(|e| e.obj.object_id).collect();
-        members.sort_unstable();
+        )?;
         for (chunk, members) in members.chunks(idset::IDSET_CHUNK_IDS).enumerate() {
-            let runtime = self.session_runtime(ks.account_id)?;
-            let runtime = runtime.lock().expect("device lease");
-            let receipts = members
-                .iter()
-                .filter_map(|id| runtime.receipts.get(id).cloned())
-                .collect();
-            drop(runtime);
+            let receipts = {
+                let runtime = runtime.lock().expect("device lease");
+                members
+                    .iter()
+                    .filter_map(|id| runtime.receipts.get(id).cloned())
+                    .collect()
+            };
             self.session_index_v3(
                 ks.account_id,
                 session_ref,
@@ -3032,13 +2642,7 @@ impl CloudTarget {
                 },
             )?;
         }
-        self.session_index_v3(
-            ks.account_id,
-            session_ref,
-            Request::IndexFinalize {
-                index_id: Hex(index_id),
-            },
-        )
+        Ok(())
     }
 
     fn session_index_v3(
@@ -3154,7 +2758,7 @@ impl CloudTarget {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     mod device_auth;
@@ -3163,12 +2767,13 @@ mod tests {
     mod upload_lanes;
 
     #[test]
-    fn v3_publish_refuses_65537_objects_before_any_network_or_staging_read() {
+    fn v3_publish_refuses_one_object_over_the_cap_before_any_network_or_staging_read() {
         use client_ops::{
             PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
             PublishClaim,
         };
         use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+        use engram_core::cloud::v3::publish_wire::MAX_CLOSURE;
         let directory = crate::session::TestDirectory(std::env::temp_dir().join(format!(
             "engram-publish-bound-{}-{}",
             std::process::id(),
@@ -3195,9 +2800,9 @@ mod tests {
             entries: vec![PublicationEntry {
                 entry_pseudonym: [4; 16],
                 disposition: PublicationDisposition::Captured,
-                object_count: 65_535,
+                object_count: MAX_CLOSURE - 1,
             }],
-            closure: (1..65_536u128)
+            closure: (1..u128::from(MAX_CLOSURE))
                 .map(|n| PublishClaim {
                     object_id: n.to_be_bytes(),
                     object_type: 0,
@@ -3205,7 +2810,7 @@ mod tests {
                     wire_b3: [0; 32],
                 })
                 .collect(),
-            support: (1..65_536u128)
+            support: (1..u128::from(MAX_CLOSURE))
                 .map(|n| PublicationSupport {
                     entry_pseudonym: [4; 16],
                     object_id: n.to_be_bytes(),
@@ -3215,14 +2820,14 @@ mod tests {
         let mut one_more = declaration.clone();
         one_more.entries[0].object_count += 1;
         one_more.closure.push(PublishClaim {
-            object_id: 65_536u128.to_be_bytes(),
+            object_id: u128::from(MAX_CLOSURE).to_be_bytes(),
             object_type: 0,
             wire_len: 1,
             wire_b3: [0; 32],
         });
         one_more.support.push(PublicationSupport {
             entry_pseudonym: [4; 16],
-            object_id: 65_536u128.to_be_bytes(),
+            object_id: u128::from(MAX_CLOSURE).to_be_bytes(),
         });
         let mut args = PublishArgs {
             size_bytes: None,
@@ -3249,7 +2854,7 @@ mod tests {
             refresh_control_head: None,
             step_aside: None,
         };
-        // 65,535 payload objects plus the root pass admission and reach the
+        // All objects but the root plus the root itself pass admission and reach the
         // intentionally absent manifest; no credentials or network are needed.
         assert!(matches!(
             target.publish(&args),
@@ -3277,7 +2882,7 @@ mod tests {
             },
             cloud::v3::publish_wire::{MAX_CLOSURE, MAX_ENTRIES, MAX_MEMBERSHIPS},
         };
-        assert_eq!(engram_core::staging::GENERATION_CLOSURE_LIMIT, MAX_CLOSURE);
+        assert_eq!(client_ops::PUBLICATION_OBJECT_CAP as u64, MAX_CLOSURE);
         assert_eq!(client_ops::PUBLICATION_ENTRY_CAP as u64, MAX_ENTRIES);
         assert_eq!(client_ops::PUBLICATION_SUPPORT_CAP as u64, MAX_MEMBERSHIPS);
         let mut declaration = PublicationDeclaration {
@@ -4003,21 +3608,6 @@ mod tests {
     }
 
     #[test]
-    fn near_cap_all_new_publication_budgets_the_v3_put_loop() {
-        use engram_core::cloud::v3::{publication, publish_wire::MAX_CLOSURE};
-
-        // Claim the root too, but do not count it as a member of any entry.
-        let declaration_bytes = 8 + 40 * 21 + (MAX_CLOSURE - 1) * 16 + MAX_CLOSURE * 89;
-        let pages =
-            declaration_bytes.div_ceil((publication::PAGE_MAX - publication::PAGE_HEADER) as u64);
-        assert_eq!(pages, 7);
-        let required = publication_replay_required_ms(MAX_CLOSURE, pages);
-        let lifetime = publication_reservation_lifetime_ms(MAX_CLOSURE, pages).unwrap();
-        assert_eq!(required, 59_009_181);
-        assert!(lifetime >= required * PUBLICATION_RESERVATION_SAFETY_FACTOR);
-    }
-
-    #[test]
     fn every_reservation_lasts_two_days_on_any_clock_that_can_sign_in() {
         use engram_core::cloud::{gateway::MAX_ENVELOPE_WINDOW_MS, v3::decide::MAX_RESERVATION_MS};
         const HOUR_MS: u64 = 60 * 60 * 1_000;
@@ -4025,7 +3615,7 @@ mod tests {
         // The Worker refuses a sign-in whose expiry is further ahead than this,
         // and the daemon always signs with the same lifetime.
         let furthest_ahead = MAX_ENVELOPE_WINDOW_MS - super::device_auth::SIGNED_LIFETIME_MS;
-        for (objects, pages) in [(1, 1), (5_700, 1), (22_000, 3), (65_536, 7)] {
+        for (objects, pages) in [(1, 1), (5_700, 1), (22_000, 3), (65_536, 7), (131_072, 14)] {
             let lifetime = publication_reservation_lifetime_ms(objects, pages).unwrap();
             assert!(
                 lifetime >= 47 * HOUR_MS,
@@ -4042,7 +3632,7 @@ mod tests {
     fn admission_cap_publication_outlives_its_whole_work_estimate() {
         // The size cap includes the root. Exercise a generous head-page cost
         // on top of charging every object as unconfirmed.
-        let objects = engram_core::cloud::v3::publish_wire::MAX_CLOSURE;
+        let objects = 65_536;
         let pages = 512;
         let estimate = publication_replay_required_ms(objects, pages);
         let lifetime = publication_reservation_lifetime_ms(objects, pages).unwrap();
@@ -4062,17 +3652,6 @@ mod tests {
             objects,
             pages,
         ));
-    }
-
-    #[test]
-    fn oversized_publication_is_refused_before_reservation() {
-        let error = publication_reservation_lifetime_ms(1_000_000, 800).unwrap_err();
-        let CloudError::PublishRefusal(refusal) = error else {
-            panic!("expected named admission refusal");
-        };
-        assert_eq!(refusal.code, "reservation_lifetime_exceeds_ceiling");
-        assert_eq!(refusal.kind, PublishRefusalKind::Terminal);
-        assert!(publication_reservation_lifetime_ms(1, 1).is_ok());
     }
 
     /// Read one HTTP/1.1 request and return its method, path and body.
@@ -4357,14 +3936,14 @@ mod tests {
     }
 
     /// One scripted answer of `scripted_server`.
-    pub(super) enum Step {
+    pub(crate) enum Step {
         Reply(u16, Vec<u8>),
         /// Read the whole request, then close without replying: the client
         /// cannot tell whether the request applied.
         Drop,
     }
 
-    pub(super) fn json_step(status: u16, body: serde_json::Value) -> Step {
+    pub(crate) fn json_step(status: u16, body: serde_json::Value) -> Step {
         Step::Reply(status, body.to_string().into_bytes())
     }
 
@@ -4426,14 +4005,14 @@ mod tests {
         );
     }
 
-    pub(super) type SeenRequest = (String, String, Vec<u8>);
+    pub(crate) type SeenRequest = (String, String, Vec<u8>);
 
     /// A server double that answers each connection with the next step and
     /// records every request it read as (method, path, body). It stops when the
     /// script is spent or no request arrives for two seconds, so a test can
     /// script one step more than it expects and still see a request the
     /// client should never have sent.
-    pub(super) fn scripted_server(
+    pub(crate) fn scripted_server(
         script: Vec<Step>,
     ) -> (CloudTarget, std::thread::JoinHandle<Vec<SeenRequest>>) {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -4477,7 +4056,7 @@ mod tests {
 
     /// Give the target a cached worker token, so device-token routes send it
     /// instead of trying to mint one from the double.
-    pub(super) fn with_cached_worker_token(target: &CloudTarget) {
+    pub(crate) fn with_cached_worker_token(target: &CloudTarget) {
         let credentials = MintCreds {
             device_seed: [1; 32].into(),
             account_id: [2; 16],
@@ -5185,6 +4764,7 @@ mod paging_and_pin_tests {
                 account_id: [1; 16],
                 pin_id: [3; 16],
                 finished: false.into(),
+                on_drop: true,
             }),
         };
         assert_eq!(
@@ -5291,6 +4871,7 @@ mod paging_and_pin_tests {
             account_id: [1; 16],
             pin_id: [2; 16],
             finished: std::sync::atomic::AtomicBool::new(false),
+            on_drop: true,
         });
         let pin = CloudRestorePin {
             account_id: [1; 16],

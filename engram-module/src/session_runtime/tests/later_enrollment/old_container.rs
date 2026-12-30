@@ -472,3 +472,54 @@ fn staged_old_container_retry_own_replay_and_paused_admission() {
     close_state_and_remove_dir(receiver, &path);
     close_state_and_remove_dir(source, &source_path);
 }
+
+/// A save can stop between its claim and its first upload. If the chat then
+/// comes back from another computer with other messages, those are what has to
+/// reach the cloud, not the ones that the stopped save had sealed.
+#[test]
+fn staged_accept_drops_a_save_that_was_frozen_from_the_replaced_history() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = [0x9c; 16];
+    let (_worker, path, state, target, params) =
+        held_fixture(3, id).expect("isolated Worker required");
+    let keys = state.enrollment().unwrap();
+    let store = state.store.as_ref().unwrap();
+    target.ensure_worker_token(&keys).unwrap();
+    session_fix_acquire(&state, &target, id);
+    session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+    admit(&state, id, A, 0, b"agrees").unwrap();
+    state
+        .drive_session_writer(&target, &keys, id, false)
+        .unwrap();
+
+    admit(&state, id, A, 6, b" old").unwrap();
+    store.put_writer_schedule(id, 0, 250).unwrap();
+    WRITER_FOLD_CRASH.set(Some("after_checkpoint_claim"));
+    let stopped = state.drive_session_writer_once(&target, &keys, id, false);
+    WRITER_FOLD_CRASH.set(None);
+    assert_eq!(stopped.err().unwrap().0, "injected_crash");
+    assert!(read_fold_journal(store, id)
+        .unwrap()
+        .checkpoint_batch
+        .is_some());
+
+    release(&state, &target, id);
+    staged_accept(&state, &path, [0x9d; 16], id, &[b"agrees", b" new"]);
+    let mut scheduler = SessionWriterScheduler::default();
+    state.session_writer_scheduler_tick(&target, &mut scheduler);
+    assert!(!store.session_has_old_container(id).unwrap());
+    state
+        .drive_session_writer(&target, &keys, id, false)
+        .unwrap();
+    assert_eq!(
+        state.session_read(&params).unwrap()["records"],
+        json!([
+            {"stream":A,"offset":0,"walBytes":hex_bytes(b"agrees")},
+            {"stream":A,"offset":6,"walBytes":hex_bytes(b" new")},
+        ])
+    );
+    close_state_and_remove_dir(state, &path);
+}

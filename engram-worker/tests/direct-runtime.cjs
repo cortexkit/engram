@@ -56,7 +56,8 @@ async function main() {
   // from it is removed here: every runtime starts with the meters off unless
   // its scenario asked for them.
   delete worker.bindings.ENGRAM_PRODUCT_METERS;
-  if (fs.existsSync(path.join(persistence, "product-meters-enabled"))) {
+  if (process.env.ENGRAM_MEASURE_CHATS_PRODUCT_METERS === "1" ||
+      fs.existsSync(path.join(persistence, "product-meters-enabled"))) {
     worker.bindings.ENGRAM_PRODUCT_METERS = "1";
   }
   // Exercise deployment ordering with the actual binding, not a Rust test override.
@@ -77,9 +78,22 @@ async function main() {
   if (fs.existsSync(path.join(persistence, "attestation-setting-missing"))) {
     delete worker.bindings.ENGRAM_ENFORCE_ATTESTATION;
   }
+  delete worker.bindings.ENGRAM_RESTORE_PREVIEW;
+  if (fs.existsSync(path.join(persistence, "restore-preview-enabled"))) {
+    worker.bindings.ENGRAM_RESTORE_PREVIEW = "1";
+  }
+  if (fs.existsSync(path.join(persistence, "restore-token-required"))) {
+    worker.bindings.ENGRAM_TEST_RESTORE_TOKEN_REQUIRED = "1";
+  }
   const stub = resolveWorker(stubConfig);
   stub.name = "cortexkit-account";
   if (fs.existsSync(path.join(persistence, "usage-ingest-without-backup-started"))) {
+    worker.serviceBindings.USAGE_INGEST = {
+      name: stub.name,
+      entrypoint: "UsageIngestWithoutBackupStarted",
+    };
+  }
+  if (fs.existsSync(path.join(persistence, "usage-ingest-without-computer-counts"))) {
     worker.serviceBindings.USAGE_INGEST = {
       name: stub.name,
       entrypoint: "UsageIngestWithoutBackupStarted",

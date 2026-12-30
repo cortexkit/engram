@@ -1,4 +1,5 @@
 mod account_gone;
+mod account_removal_worker;
 mod approval_retention;
 mod built_in_cloud;
 mod ceremonies;

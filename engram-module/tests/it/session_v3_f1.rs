@@ -238,7 +238,7 @@ fn prove_abandoned_token_refunded(
             .unwrap();
         assert_eq!(reply.status, 200, "{}", reply.text());
     };
-    hook(json!({"operation":"run_alarm","task":"IndexExpiry"}));
+    hook(json!({"operation":"run_alarm","task":"PublishExpiry"}));
     hook(json!({"operation":"run_alarm","task":"ResolveAbandoned"}));
     assert_eq!(
         worker

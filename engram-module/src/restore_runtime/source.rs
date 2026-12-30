@@ -1,5 +1,6 @@
 use crate::*;
 use engram_core::{
+    backup_source::BackupSource,
     commit::{AuthenticatedManifest, CommitRef, ManifestResolveError, ObjRef, PieceReadResult},
     envelope::ObjectType,
     restore::{ObjectReadError, ObjectReadSource, RestoreError},
@@ -169,31 +170,27 @@ impl SiblingDirs {
     }
 }
 
-/// A generation manifest's sealed bytes: the staged copy, else the cloud's.
+/// A generation manifest's sealed bytes: the staged copy, else the cloud's
+/// copy with its optional source header.
 /// Both failures are named, so a cloud that refused or could not be reached
 /// does not read as a manifest that simply does not exist.
-pub(crate) fn read_manifest_wire_pinned(
+fn read_manifest_wire_pinned(
     staged: &std::path::Path,
     cloud: Option<&cloud::CloudTarget>,
     manifest_object_id: &[u8; 16],
     pin: Option<&cloud::CloudRestorePin>,
-) -> Result<Vec<u8>, (String, String)> {
+) -> Result<(Vec<u8>, Option<String>), (String, String)> {
     let local_problem = match std::fs::read(staged) {
-        Ok(wire) => return Ok(wire),
+        Ok(wire) => return Ok((wire, None)),
         Err(error) => format!("staged copy {}: {error}", staged.display()),
     };
-    let cloud_problem = match cloud.map(|cloud| {
-        cloud.get_object_with_restore_pin(
-            manifest_object_id,
-            pin,
-            cloud::object_read_metrics::ObjectReadCaller::Restore,
-        )
-    }) {
-        Some(Ok(Some(wire))) => return Ok(wire),
-        Some(Ok(None)) => "the cloud has no such object".to_string(),
-        Some(Err(error)) => format!("cloud read failed: {error:?}"),
-        None => "no cloud target is configured".to_string(),
-    };
+    let cloud_problem =
+        match cloud.map(|cloud| cloud.get_manifest_with_restore_pin(manifest_object_id, pin)) {
+            Some(Ok(Some(manifest))) => return Ok(manifest),
+            Some(Ok(None)) => "the cloud has no such object".to_string(),
+            Some(Err(error)) => format!("cloud read failed: {error:?}"),
+            None => "no cloud target is configured".to_string(),
+        };
     Err((
         "objects_unavailable".to_string(),
         format!(
@@ -230,6 +227,27 @@ pub(crate) fn open_object_wire(
         .map_err(|_| engram_core::restore::RestoreError::ObjectCorrupt(object.object_id))
 }
 
+pub(super) enum ManifestRootReadError {
+    Unavailable((String, String)),
+    Invalid(&'static str),
+    KeyUnavailable,
+    Verification(ManifestResolveError),
+}
+
+impl ManifestRootReadError {
+    fn restore_refusal(self, has_verifier: bool) -> (String, String) {
+        match self {
+            Self::Unavailable(refusal) => refusal,
+            Self::Invalid(message) => ("object_corrupt".into(), message.into()),
+            Self::KeyUnavailable => (
+                "keystore_corrupt".into(),
+                "generation BMK is unavailable".into(),
+            ),
+            Self::Verification(error) => manifest_root_verification_refusal(error, has_verifier),
+        }
+    }
+}
+
 impl StagingSource {
     pub(crate) fn read_manifest_root(
         &self,
@@ -237,15 +255,45 @@ impl StagingSource {
         commit_hash: [u8; 32],
         expected_key_epoch: Option<u32>,
         verifier: Option<&ManifestVerifier>,
-    ) -> Result<(AuthenticatedManifest, u64), (String, String)> {
-        use engram_core::envelope::{self, Encoding, ObjectContext};
-        let wire = read_manifest_wire_pinned(
+    ) -> Result<(AuthenticatedManifest, u64, Option<BackupSource>), (String, String)> {
+        self.read_manifest_root_checked(object_id, commit_hash, expected_key_epoch, verifier)
+            .map_err(|error| error.restore_refusal(verifier.is_some()))
+    }
+
+    pub(super) fn read_manifest_root_checked(
+        &self,
+        object_id: [u8; 16],
+        commit_hash: [u8; 32],
+        expected_key_epoch: Option<u32>,
+        verifier: Option<&ManifestVerifier>,
+    ) -> Result<(AuthenticatedManifest, u64, Option<BackupSource>), ManifestRootReadError> {
+        let (wire, source_header) = read_manifest_wire_pinned(
             &self.staging_dir.join(hex16(&object_id)),
             self.cloud.as_ref(),
             &object_id,
             self.restore_pin.as_ref(),
-        )?;
-        let corrupt = |message: &str| ("object_corrupt".into(), message.into());
+        )
+        .map_err(ManifestRootReadError::Unavailable)?;
+        Self::authenticate_manifest_root(
+            &self.keystore,
+            object_id,
+            commit_hash,
+            expected_key_epoch,
+            verifier,
+            (wire, source_header),
+        )
+    }
+
+    pub(super) fn authenticate_manifest_root(
+        ks: &keystore::Keystore,
+        object_id: [u8; 16],
+        commit_hash: [u8; 32],
+        expected_key_epoch: Option<u32>,
+        verifier: Option<&ManifestVerifier>,
+        (wire, source_header): (Vec<u8>, Option<String>),
+    ) -> Result<(AuthenticatedManifest, u64, Option<BackupSource>), ManifestRootReadError> {
+        use engram_core::envelope::{self, Encoding, ObjectContext};
+        let corrupt = ManifestRootReadError::Invalid;
         let header = envelope::parse_header(&wire)
             .map_err(|_| corrupt("manifest envelope header is invalid"))?;
         if header.object_type != ObjectType::Manifest || header.encoding != Encoding::Zstd {
@@ -259,11 +307,9 @@ impl StagingSource {
                 "manifest epoch does not match its generation record",
             ));
         }
-        let ks = &self.keystore;
-        let bmk = ks.bmk_ref_for_epoch(key_epoch).ok_or((
-            "keystore_corrupt".into(),
-            "generation BMK is unavailable".into(),
-        ))?;
+        let bmk = ks
+            .bmk_ref_for_epoch(key_epoch)
+            .ok_or(ManifestRootReadError::KeyUnavailable)?;
         let ctx = ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -281,8 +327,18 @@ impl StagingSource {
             encoding_id: ctx.encoding as u8,
         };
         let root =
-            verify_root_with_available_chain(object_id, &plaintext, &expected, verifier, ks)?;
-        Ok((root, wire.len() as u64))
+            verify_root_with_available_chain_typed(object_id, &plaintext, &expected, verifier, ks)
+                .map_err(ManifestRootReadError::Verification)?;
+        let source = verifier.and_then(|_| {
+            engram_core::backup_source::open(
+                bmk,
+                ctx.account_id,
+                ctx.keyset_id,
+                &root,
+                source_header.as_deref(),
+            )
+        });
+        Ok((root, wire.len() as u64, source))
     }
 
     pub(crate) fn find_manifest_pieces(&self, ids: &[[u8; 16]]) -> Vec<PieceReadResult> {
@@ -303,8 +359,8 @@ impl StagingSource {
         });
         if let Some(reads) = &self.job_reads {
             for (id, result) in ids.iter().zip(&results) {
-                if let Ok(Some(wire)) = result {
-                    reads.piece(*id, wire.len() as u64);
+                if matches!(result, Ok(Some(_))) {
+                    reads.job.satisfied(*id);
                 }
             }
         }
@@ -672,11 +728,11 @@ impl RestoreOrigin {
         match self.this_machine {
             Some(true) => None,
             Some(false) => Some(json!({
-                "code": "restore_from_another_machine",
+                "code": RESTORE_FROM_ANOTHER_MACHINE,
                 "author": hex16(&self.author),
             })),
             None => Some(json!({
-                "code": "restore_origin_unknown",
+                "code": RESTORE_ORIGIN_UNKNOWN,
                 "author": hex16(&self.author),
             })),
         }
@@ -765,6 +821,38 @@ impl RestoredData {
 
 pub(crate) fn restore_origin_warnings(origin: RestoreOrigin) -> Vec<serde_json::Value> {
     origin.warning().into_iter().collect()
+}
+
+const RESTORE_FROM_ANOTHER_MACHINE: &str = "restore_from_another_machine";
+const RESTORE_ORIGIN_UNKNOWN: &str = "restore_origin_unknown";
+
+/// Enrich the known-other-machine warning only, without changing the result
+/// that jobs save or return from cancel.
+pub(crate) fn with_restore_origin_causes(result: &serde_json::Value) -> Option<serde_json::Value> {
+    use engram_module::causes::{entry, Observations};
+
+    let mut enriched = None;
+    for (index, warning) in result.get("warnings")?.as_array()?.iter().enumerate() {
+        if warning.get("code").and_then(serde_json::Value::as_str)
+            == Some(RESTORE_FROM_ANOTHER_MACHINE)
+        {
+            let cause = entry(
+                Some(RESTORE_FROM_ANOTHER_MACHINE),
+                None,
+                Observations::default(),
+                None,
+            )?;
+            let reply = enriched.get_or_insert_with(|| result.clone());
+            reply["warnings"][index]["causes"] = json!([cause]);
+        }
+    }
+    enriched
+}
+
+pub(crate) fn with_restore_result_causes(result: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut enriched = with_restore_origin_causes(result);
+    super::damaged::add_restored_causes(result, &mut enriched);
+    enriched
 }
 
 pub(crate) fn log_restore_origin(

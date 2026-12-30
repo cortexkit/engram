@@ -1,4 +1,5 @@
 pub(crate) mod background;
+pub(crate) mod checkpoint;
 mod container_removal;
 pub(crate) mod container_replacement;
 pub(crate) mod door;

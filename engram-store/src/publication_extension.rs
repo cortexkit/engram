@@ -15,6 +15,72 @@ pub struct WaitingReservation {
 }
 
 impl EngramStore {
+    pub fn rotate_publication_attempt(
+        &self,
+        generation_seq: u64,
+        expected_pub_id: [u8; 16],
+        next_pub_id: [u8; 16],
+    ) -> Result<PublicationAttemptRow, EngramStoreError> {
+        self.rotate_publication_attempt_with_sources(
+            generation_seq,
+            expected_pub_id,
+            next_pub_id,
+            None,
+        )
+    }
+
+    /// A recapture is not needed to rotate an unclaimed reservation. Preserve
+    /// any sources the capture selected when changing the attempt's identity.
+    pub fn rotate_publication_attempt_with_sources(
+        &self,
+        generation_seq: u64,
+        expected_pub_id: [u8; 16],
+        next_pub_id: [u8; 16],
+        captured_sources: Option<&[u8]>,
+    ) -> Result<PublicationAttemptRow, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "UPDATE publication_attempts
+                 SET pub_id=?1,attempt=attempt+1
+                 WHERE generation_seq=?2 AND pub_id=?3",
+                params![next_pub_id, sql_u64(generation_seq)?, expected_pub_id],
+            )?;
+            let stored = conn.query_row(
+                "SELECT pub_id,attempt FROM publication_attempts WHERE generation_seq=?1",
+                params![sql_u64(generation_seq)?],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+            )?;
+            if changed == 0 && stored.0 != next_pub_id.to_vec() {
+                return Err(store_conflict("publication attempt identity changed"));
+            }
+            for table in [
+                "publication_claim_batches",
+                "publication_reservations",
+                "publication_sources",
+                "publication_upload_receipts",
+            ] {
+                conn.execute(
+                    &format!("DELETE FROM {table} WHERE pub_id=?1"),
+                    params![expected_pub_id],
+                )?;
+            }
+            if changed != 0 {
+                if let Some(sources) = captured_sources {
+                    conn.execute(
+                        "INSERT INTO publication_sources(pub_id,sources_json) VALUES(?1,?2)",
+                        params![next_pub_id, sources],
+                    )?;
+                }
+            }
+            Ok(PublicationAttemptRow {
+                generation_seq,
+                pub_id: fixed_bytes(stored.0, "publication attempt id")?,
+                attempt: u32::try_from(stored.1)
+                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, stored.1))?,
+            })
+        })
+    }
+
     /// Record the later end that the cloud has confirmed. Two callers may ask
     /// the cloud at the same time, so the later of their answers is kept.
     pub fn extend_publication_reservation(

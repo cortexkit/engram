@@ -332,6 +332,116 @@ fn setup_item(params: &Value) -> Value {
     serde_json::from_slice(&wire).unwrap()
 }
 
+fn publication_keystore_evidence(line: &str) -> Option<String> {
+    let log = cortexkit_log::parse_line(line).ok()?;
+    if log.logger != "engram" || log.level != cortexkit_log::ParsedLevel::Warn {
+        return None;
+    }
+    let (elapsed, detail) = log
+        .body
+        .strip_prefix("a backup did not finish kind=full code=publish_keystore_failed elapsed_ms=")?
+        .split_once(" detail=")?;
+    elapsed.parse::<u64>().ok()?;
+    let decoded;
+    let detail = if detail.starts_with('"') {
+        decoded = serde_json::from_str::<String>(detail).ok()?;
+        decoded.as_str()
+    } else {
+        detail
+    };
+
+    // The backup.overview reply gives only a failure code. The module warning
+    // carries the local error, but its text can contain private paths.
+    let (stage, class, os_error) = if let Some(io) = detail.strip_prefix("Io(") {
+        let barrier = io
+            .strip_prefix("Custom { kind: ")
+            .and_then(|io| io.split_once(", error: DurabilityUnconfirmed { path: "));
+        if let Some((_, path_and_source)) = barrier {
+            let mut path = serde_json::Deserializer::from_str(path_and_source)
+                .into_iter::<serde::de::IgnoredAny>();
+            let source = path
+                .next()
+                .and_then(Result::ok)
+                .and_then(|_| path_and_source[path.byte_offset()..].strip_prefix(", source: "));
+            (
+                "keystore_parent_barrier",
+                "durability_unconfirmed",
+                source.and_then(raw_os_error),
+            )
+        } else {
+            ("publication_keystore", "io", raw_os_error(io))
+        }
+    } else {
+        let (stage, class) = match detail.split(['(', ' ']).next()? {
+            "BadMode" | "NotPrivate" => ("keystore_read", "not_private"),
+            "Malformed" => ("keystore_read", "malformed"),
+            "NotEnrolled" => ("keystore_read", "not_enrolled"),
+            "Conflict" | "ControlRootRollback" => ("publication_keystore", "conflict"),
+            _ => ("publication_keystore", "other"),
+        };
+        (stage, class, None)
+    };
+    let mut evidence = format!("first backup evidence: stage={stage} class={class}");
+    if let Some(code) = os_error {
+        evidence.push_str(&format!(" os_error={code}"));
+    }
+    Some(evidence)
+}
+
+fn raw_os_error(error: &str) -> Option<i32> {
+    let (code, _) = error.strip_prefix("Os { code: ")?.split_once(", kind: ")?;
+    code.parse().ok()
+}
+
+fn first_backup_evidence(base: &Path) -> String {
+    let evidence = (|| {
+        let mut paths: Vec<_> = std::fs::read_dir(support::log_dir(base))
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort_unstable();
+        paths.into_iter().rev().find_map(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            text.lines().rev().find_map(publication_keystore_evidence)
+        })
+    })();
+    evidence
+        .unwrap_or_else(|| "first backup evidence: publication keystore warning unavailable".into())
+}
+
+#[test]
+fn first_backup_keystore_evidence_only_exposes_allowlisted_fields() {
+    let warning = |code: &str, detail: &str| {
+        let detail = serde_json::to_string(detail).unwrap();
+        format!("2026-01-01T00:00:00.000Z WARN  engram: a backup did not finish kind=full code={code} elapsed_ms=17 detail={detail}")
+    };
+    let evidence = |detail: &str| {
+        publication_keystore_evidence(&warning("publish_keystore_failed", detail)).unwrap()
+    };
+    let io = std::io::Error::from_raw_os_error(32);
+    assert_eq!(
+        evidence(&format!("Io({io:?})")),
+        "first backup evidence: stage=publication_keystore class=io os_error=32"
+    );
+    let barrier = std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        engram_core::durability::DurabilityUnconfirmed {
+            path: r"C:\private\personal\keystore.json".into(),
+            source: std::io::Error::from_raw_os_error(5),
+        },
+    );
+    assert_eq!(
+        evidence(&format!("Io({barrier:?})")),
+        "first backup evidence: stage=keystore_parent_barrier class=durability_unconfirmed os_error=5"
+    );
+    assert_eq!(
+        evidence(r#"NotPrivate("secret Os { code: 123, kind: Other }")"#),
+        "first backup evidence: stage=keystore_read class=not_private"
+    );
+    assert!(publication_keystore_evidence(&warning("keystore_failed", "NotEnrolled")).is_none());
+}
+
 #[test]
 fn backup_enable_publishes_the_first_backup_on_the_real_local_worker() {
     if support::run_as_ckdev_test_with_env([("SUBC_TEST_OPERATOR_APP_HARNESS", DESKTOP)]) {
@@ -439,7 +549,7 @@ fn backup_enable_publishes_the_first_backup_on_the_real_local_worker() {
                 assert_eq!(body["result"]["setup"]["state"], "on", "{body}");
                 break;
             }
-            assert!(Instant::now() < deadline, "the automatic first backup did not publish: {body}");
+            assert!(Instant::now() < deadline, "the automatic first backup did not publish\n{}", first_backup_evidence(&daemon.base));
             sleep(Duration::from_millis(100)).await;
         }
         if !expect_credit_refusal {

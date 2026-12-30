@@ -1163,6 +1163,7 @@ pub struct WorkerHarness {
     test_clock: bool,
     credit: bool,
     bindings: HarnessBindings,
+    account_limits: Option<String>,
     /// Script Wrangler runs as `workerd` so its own output is kept (see
     /// `evidence`); `None` when it could not be written, with the reason in
     /// the log.
@@ -1290,6 +1291,7 @@ impl WorkerHarness {
             test_clock,
             credit,
             bindings,
+            account_limits: None,
             workerd_wrapper,
         };
         for fixture in fixtures {
@@ -1349,6 +1351,13 @@ impl WorkerHarness {
     pub fn restart(&mut self) -> Result<(), String> {
         self.stop_worker();
         self.spawn_worker()
+    }
+
+    /// Simulate a deployment with a changed account-limits secret without
+    /// changing the accounts or their committed storage quotas.
+    pub fn restart_with_account_limits(&mut self, limits: Option<String>) -> Result<(), String> {
+        self.account_limits = limits;
+        self.restart()
     }
 
     #[allow(dead_code)]
@@ -1568,6 +1577,9 @@ impl WorkerHarness {
         }
         if self.credit {
             bindings["ENGRAM_CREDIT"] = "1".into();
+        }
+        if let Some(limits) = &self.account_limits {
+            bindings["ENGRAM_ACCOUNT_LIMITS"] = limits.as_str().into();
         }
         command
             .current_dir(&build.dir)
@@ -2820,8 +2832,8 @@ fn spawn_has_collision(path: &Path, start: u64) -> bool {
 
 fn health_matches(status: u16, body: &str, plane: u64) -> bool {
     status == 200
-        && serde_json::from_str::<Value>(body).ok()
-            == Some(serde_json::json!({"status": "ok", "version": plane}))
+        && serde_json::from_str::<Value>(body)
+            .is_ok_and(|body| body["status"] == "ok" && body["version"].as_u64() == Some(plane))
 }
 
 #[cfg(not(windows))]
@@ -2832,6 +2844,21 @@ fn health_is_ready(status: u16, body: &str, plane: u64, pgid: i32, port: u16) ->
 #[cfg(test)]
 mod worker_build_tests {
     use super::*;
+
+    #[test]
+    fn health_readiness_allows_new_members_but_requires_status_and_plane() {
+        let current = r#"{"status":"ok","version":3,"backup_object_limit":131072}"#;
+        assert!(health_matches(200, current, 3));
+        assert!(!health_matches(200, current, 2));
+        assert!(!health_matches(503, current, 3));
+        assert!(!health_matches(
+            200,
+            r#"{"status":"starting","version":3}"#,
+            3
+        ));
+        assert!(!health_matches(200, r#"{"version":3}"#, 3));
+        assert!(!health_matches(200, r#"{"status":"ok"}"#, 3));
+    }
 
     #[test]
     fn gate_cache_builds_once_and_keeps_serving_snapshots_private() {
@@ -3357,6 +3384,7 @@ mod runtime_gate_tests {
             test_clock: true,
             credit: false,
             bindings: HarnessBindings::default(),
+            account_limits: None,
             workerd_wrapper: None,
         };
         let gate = harness.runtime_gate();

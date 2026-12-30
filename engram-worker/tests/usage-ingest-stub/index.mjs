@@ -42,7 +42,7 @@
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 
-const state = { batches: [], accountStates: [], backupStarts: new Map(), creditReads: new Map(), rules: new Map(), ledger: new Map(), since: new Map(), resourceSince: new Map(), watermarks: new Map() };
+const state = { batches: [], accountStates: [], backupStarts: new Map(), computerChecks: new Map(), creditReads: new Map(), rules: new Map(), ledger: new Map(), since: new Map(), resourceSince: new Map(), watermarks: new Map() };
 const REGISTERED_RESOURCES = new Set([
   "r2_storage_byte_hours", "r2_class_a_ops", "r2_class_b_ops", "do_sql_rows_written",
   "do_sql_rows_read", "do_requests", "worker_requests", "egress_bytes",
@@ -151,7 +151,7 @@ async function control(op, request) {
     return json({ status: "set" });
   }
   if (op === "received") {
-    return json({ batches: state.batches.filter(owns), accountStates: state.accountStates.filter((body) => JSON.parse(body).account === account), creditReads: state.creditReads.get(account) ?? 0, backupStarts: state.backupStarts.get(account) ?? [] });
+    return json({ batches: state.batches.filter(owns), accountStates: state.accountStates.filter((body) => JSON.parse(body).account === account), creditReads: state.creditReads.get(account) ?? 0, backupStarts: state.backupStarts.get(account) ?? [], computerChecks: state.computerChecks.get(account) ?? [] });
   }
   if (op === "ledger") {
     return json({
@@ -164,6 +164,7 @@ async function control(op, request) {
     state.batches = state.batches.filter((batch) => !owns(batch));
     state.accountStates = state.accountStates.filter((body) => JSON.parse(body).account !== account);
     state.backupStarts.delete(account);
+    state.computerChecks.delete(account);
     state.creditReads.delete(account);
     state.rules.delete(account);
     for (const key of [...state.ledger.keys()]) {
@@ -314,6 +315,19 @@ export class UsageIngestWithoutBackupStarted extends WorkerEntrypoint {
 }
 
 export class EngramUsageIngest extends UsageIngestWithoutBackupStarted {
+  async computerCounts(accountId, keyId) {
+    const ulid = (s) => typeof s === "string" && /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(s);
+    if (!ulid(accountId) || !ulid(keyId)) return { ok: false, status: 400, code: "bad_request" };
+    const calls = state.computerChecks.get(accountId) ?? [];
+    calls.push(keyId);
+    state.computerChecks.set(accountId, calls);
+    const rule = rulesFor(accountId).computerCounts;
+    if (!rule || rule.keyId !== keyId) return { ok: false, status: 400, code: "bad_request" };
+    if (rule.delay) await new Promise((resolve) => setTimeout(resolve, rule.delay));
+    if (rule.throw) throw new Error("scripted computerCounts failure");
+    return rule.reply;
+  }
+
   async backupStarted(accountId, genesisHash) {
     const calls = state.backupStarts.get(accountId) ?? [];
     const rules = rulesFor(accountId);

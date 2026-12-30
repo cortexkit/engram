@@ -1,0 +1,100 @@
+[
+  {
+    "op": "engram.restore_sources",
+    "params": {},
+    "reply": {
+      "result": {
+        "can_recover": true,
+        "computers": [
+          {
+            "device": "1eed29b1654fbca94617004d7969dfc4",
+            "newest": {
+              "account_id": "01JTESTACCT00000000000000Q",
+              "commit_hash": "70f3baccc575adf38c2a9aea8c47b5fc8e169424f4ea14663a43577f6b0190da",
+              "download_bytes": 4096,
+              "made_at_ms": 1798286400000,
+              "manifest_id": "11111111111111111111111111111111"
+            }
+          },
+          {
+            "device": "83561adb398fd87f8e7ed8331bff2fcb",
+            "more_backups": true,
+            "name": "Study",
+            "newest": {
+              "account_id": "01JTESTACCT00000000000000Q",
+              "commit_hash": "8a098dfcaa4f6994762853dbab1aba3236fb6e18c175f4ae335aad26b6be8563",
+              "download_bytes": 4096,
+              "manifest_id": "03030303030303030303030303030303",
+              "unreadable": true
+            }
+          },
+          {
+            "device": "9c380d6efec2ec39321d87d0424fea83",
+            "newest": {
+              "account_id": "01JTESTACCT00000000000000Q",
+              "commit_hash": "087e4cc5e8afd80507ffe3b08941fecbab7f4e0a5b3897ab078221c68a0abc3e",
+              "download_bytes": 4096,
+              "made_at_ms": 1798286400000,
+              "manifest_id": "12121212121212121212121212121212"
+            }
+          }
+        ],
+        "more": false
+      }
+    }
+  },
+  {
+    "op": "engram.restore_sources",
+    "params": {
+      "device": "83561adb398fd87f8e7ed8331bff2fcb"
+    },
+    "reply": {
+      "result": {
+        "backups": [
+          {
+            "account_id": "01JTESTACCT00000000000000Q",
+            "commit_hash": "8e4264e099e92ec0b79688c66975aaf95790db850e03e3b8357c2b4dd34f51b8",
+            "device": "83561adb398fd87f8e7ed8331bff2fcb",
+            "download_bytes": 4096,
+            "manifest_id": "05050505050505050505050505050505",
+            "unreadable": true
+          },
+          {
+            "account_id": "01JTESTACCT00000000000000Q",
+            "commit_hash": "bd08e86aec962dd4ba6e78a83b9d45aaea062f9db3049d716ba65ca3aefd33f8",
+            "device": "83561adb398fd87f8e7ed8331bff2fcb",
+            "download_bytes": 4096,
+            "made_at_ms": 1798286400000,
+            "manifest_id": "04040404040404040404040404040404"
+          },
+          {
+            "account_id": "01JTESTACCT00000000000000Q",
+            "commit_hash": "8a098dfcaa4f6994762853dbab1aba3236fb6e18c175f4ae335aad26b6be8563",
+            "device": "83561adb398fd87f8e7ed8331bff2fcb",
+            "download_bytes": 4096,
+            "manifest_id": "03030303030303030303030303030303",
+            "unreadable": true
+          },
+          {
+            "account_id": "01JTESTACCT00000000000000Q",
+            "commit_hash": "99f425215cbf090f9fd8e0fb904014e29da5f820e24c11a877e71f26de5d2304",
+            "device": "83561adb398fd87f8e7ed8331bff2fcb",
+            "download_bytes": 4096,
+            "manifest_id": "02020202020202020202020202020202",
+            "unreadable": true
+          },
+          {
+            "account_id": "01JTESTACCT00000000000000Q",
+            "commit_hash": "c389cd5c445f7bbab5e8095c607ae22f72f605de1fb048315d4ca0214fc8b661",
+            "device": "83561adb398fd87f8e7ed8331bff2fcb",
+            "download_bytes": 4096,
+            "made_at_ms": 1798286400000,
+            "manifest_id": "01010101010101010101010101010101"
+          }
+        ],
+        "can_recover": true,
+        "more": false
+      }
+    }
+  }
+]

@@ -36,24 +36,21 @@ impl EngramStore {
         read: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Result<T, EngramStoreError> {
         self.require_session_scope(session)?;
-        Ok(self.inner.with_conn_snapshot(|conn| {
+        self.inner.with_conn_snapshot_typed(|conn| {
             // Check under the same connection lock as the read. A separate
             // check could race the first import chunk and expose its rows.
-            let result = (|| {
-                session_history::check_live_generation(conn, session, generation)?;
-                if let Some(id) = receiver_fence(conn, session)? {
-                    let partial: bool = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM session_hub_takeover_streams WHERE cut_id=?1 AND state='pending' AND started=1)",
-                        params![id], |r| r.get(0),
-                    )?;
-                    if partial {
-                        return Err(store_conflict("cut_pending_handoff"));
-                    }
+            session_history::check_live_generation(conn, session, generation)?;
+            if let Some(id) = receiver_fence(conn, session)? {
+                let partial: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_hub_takeover_streams WHERE cut_id=?1 AND state='pending' AND started=1)",
+                    params![id], |r| r.get(0),
+                )?;
+                if partial {
+                    return Err(store_conflict("cut_pending_handoff"));
                 }
-                read(conn)
-            })();
-            Ok(result)
-        })??)
+            }
+            read(conn)
+        })
     }
 
     pub fn session_history_generation(

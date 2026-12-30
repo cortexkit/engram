@@ -6,10 +6,14 @@
 //! being saved, so each closure below runs at normal priority where the system
 //! allows it. The closures must stay short all the same.
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
 use cortexkit_store::{Migration, MigrationOutcome, SqliteStore, StoreError};
 use engram_core::low_priority::normal_while_locked;
-use rusqlite::{Connection, Transaction};
-use std::sync::Arc;
+use rusqlite::{Connection, ErrorCode, Transaction};
 
 use super::{
     find_conflict,
@@ -18,27 +22,79 @@ use super::{
     store_conflict, EngramStoreError, StoreConflict,
 };
 
-pub(crate) struct SharedConnection(
-    Arc<SqliteStore>,
-    Option<HistoryFence>,
-    Arc<SessionChanges<()>>,
-);
+pub(crate) struct SharedConnection {
+    store: Arc<SqliteStore>,
+    history: Option<HistoryFence>,
+    cleanup: Arc<SessionChanges<()>>,
+    /// Every scope of this store sees the damage that one of them met.
+    damaged: Arc<AtomicBool>,
+}
 
 impl SharedConnection {
     pub(crate) fn new(store: SqliteStore) -> Self {
-        Self(Arc::new(store), None, Arc::default())
+        Self {
+            store: Arc::new(store),
+            history: None,
+            cleanup: Arc::default(),
+            damaged: Arc::default(),
+        }
     }
 
     pub(crate) fn history_scope(&self, fence: HistoryFence) -> Self {
-        Self(
-            Arc::clone(&self.0),
-            self.1.or(Some(fence)),
-            Arc::clone(&self.2),
-        )
+        Self {
+            store: Arc::clone(&self.store),
+            history: self.history.or(Some(fence)),
+            cleanup: Arc::clone(&self.cleanup),
+            damaged: Arc::clone(&self.damaged),
+        }
     }
 
     pub(crate) fn scoped_session(&self) -> Option<[u8; 16]> {
-        self.1.map(|fence| fence.session)
+        self.history.map(|fence| fence.session)
+    }
+
+    pub(crate) fn damage_seen(&self) -> bool {
+        self.damaged.load(Ordering::Relaxed)
+    }
+
+    fn remember_damage<T>(&self, result: Result<T, StoreError>) -> Result<T, StoreError> {
+        if result.as_ref().is_err_and(|error| error.is_damaged()) {
+            self.mark_damaged();
+        }
+        result
+    }
+
+    fn mark_damaged(&self) {
+        // Health must not forget a corrupt page just because the next query
+        // reads from a different table, connection, or enrollment scope.
+        self.damaged.store(true, Ordering::Relaxed);
+    }
+
+    /// Keep a typed error when a reader needs more than StoreError preserves.
+    pub(crate) fn with_conn_snapshot_typed<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, EngramStoreError> {
+        self.unwrap_typed(self.with_conn_snapshot(|conn| Ok(f(conn)))?)
+    }
+
+    pub(crate) fn with_read_snapshot_typed<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, EngramStoreError> {
+        self.unwrap_typed(self.with_read_snapshot(|conn| Ok(f(conn)))?)
+    }
+
+    fn unwrap_typed<T>(&self, result: rusqlite::Result<T>) -> Result<T, EngramStoreError> {
+        if result.as_ref().is_err_and(|error| {
+            matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            )
+        }) {
+            self.mark_damaged();
+        }
+        result.map_err(Into::into)
     }
 
     pub(crate) fn with_conn<T>(
@@ -53,12 +109,12 @@ impl SharedConnection {
         f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
         let _normal = normal_while_locked();
-        if self.1.is_some() {
+        if self.history.is_some() {
             return Err(history_conflict(StoreConflict {
                 reason: "session_history_scope_mismatch",
             }));
         }
-        self.0.with_conn_mut(f)
+        self.remember_damage(self.store.with_conn_mut(f))
     }
 
     pub(crate) fn with_conn_fenced<T>(
@@ -67,10 +123,10 @@ impl SharedConnection {
     ) -> Result<T, StoreError> {
         let _normal = normal_while_locked();
         let mut conflict = None;
-        let result = self.0.with_conn_fenced(|tx| {
+        let result = self.remember_damage(self.store.with_conn_fenced(|tx| {
             self.check_history(tx, &mut conflict)?;
             f(tx)
-        });
+        }));
         conflict.map_or(result, |conflict| Err(history_conflict(conflict)))
     }
 
@@ -98,7 +154,7 @@ impl SharedConnection {
         let _normal = normal_while_locked();
         let mut conflict = None;
         let run = |conn: &Connection| {
-            if snapshot || self.1.is_some() {
+            if snapshot || self.history.is_some() {
                 read_snapshot(conn, |conn| {
                     self.check_history(conn, &mut conflict)?;
                     read(conn)
@@ -107,11 +163,11 @@ impl SharedConnection {
                 read(conn)
             }
         };
-        let result = if pooled {
-            self.0.with_read(run)
+        let result = self.remember_damage(if pooled {
+            self.store.with_read(run)
         } else {
-            self.0.with_conn(run)
-        };
+            self.store.with_conn(run)
+        });
         conflict.map_or(result, |conflict| Err(history_conflict(conflict)))
     }
 
@@ -120,7 +176,7 @@ impl SharedConnection {
         conn: &Connection,
         conflict: &mut Option<StoreConflict>,
     ) -> rusqlite::Result<()> {
-        if let Some(fence) = self.1 {
+        if let Some(fence) = self.history {
             if let Err(error) = check_live_generation(conn, fence.session, Some(fence.generation)) {
                 *conflict = find_conflict(&error);
                 return Err(error);
@@ -134,7 +190,7 @@ impl SharedConnection {
         namespace: &str,
         migrations: &[Migration],
     ) -> Result<MigrationOutcome, StoreError> {
-        self.0.migrate(namespace, migrations)
+        self.remember_damage(self.store.migrate(namespace, migrations))
     }
 }
 
@@ -150,11 +206,11 @@ impl super::EngramStore {
         &self,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> SessionChangeSubscription {
-        self.inner.2.subscribe((), Arc::new(wake))
+        self.inner.cleanup.subscribe((), Arc::new(wake))
     }
 
     pub(crate) fn wake_history_cleanup(&self) {
-        self.inner.2.notify(Some(()));
+        self.inner.cleanup.notify(Some(()));
     }
 
     pub(crate) fn with_cleanup_change<T>(

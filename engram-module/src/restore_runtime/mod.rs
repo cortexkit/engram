@@ -1,8 +1,12 @@
+pub(crate) mod confirmed;
 pub(crate) mod damaged;
 pub(crate) mod database_names;
+mod handoff_preparation;
+mod handoff_source;
 pub(crate) mod identity;
 pub(crate) mod job_plan;
 pub(crate) mod journal;
+pub(crate) mod preview;
 #[cfg(any(unix, windows))]
 pub(crate) mod private_target;
 pub(crate) mod recovery;
@@ -405,12 +409,29 @@ impl EngramState {
     /// and another device's generation comes from the cloud `/generations`
     /// listing for that device and rank. A generation the named device does
     /// not have is refused; it is never replaced by another device's.
+    #[cfg(test)]
     pub(crate) fn restore_run(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.restore_run_staged(params)
+            .map_err(|error| error.legacy)
+    }
+
+    pub(crate) fn restore_run_staged(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, crate::management::started::OperationRefusal> {
         let _guard = RunGuard::acquire_over_upload(self, RunKind::Restore)?;
-        self.explain_read(self.restore_run_inner(params, None))
+        let mut refused_damage = Vec::new();
+        self.explain_read(self.restore_run_observed(params, None, &mut refused_damage))
+            .map_err(|legacy| {
+                // Refusing before publication leaves the target untouched, but
+                // reading the cloud chain may already have applied deletions locally.
+                let mut refusal = crate::management::started::OperationRefusal::uncertain(legacy);
+                refusal.restore_damage = refused_damage;
+                refusal
+            })
     }
 
     pub(crate) fn preflight_restore_job(
@@ -466,6 +487,17 @@ impl EngramState {
         params: &serde_json::Value,
         job: Option<&Arc<crate::backup_app::jobs::Job>>,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.restore_run_observed(params, job, &mut Vec::new())
+    }
+
+    fn restore_run_observed(
+        &self,
+        params: &serde_json::Value,
+        job: Option<&Arc<crate::backup_app::jobs::Job>>,
+        refused_damage: &mut Vec<damaged::DamagedDatabase>,
+    ) -> Result<serde_json::Value, (String, String)> {
+        #[cfg(not(any(unix, windows)))]
+        let _ = refused_damage;
         self.check_global_restore_recovery()?;
         // Read both the pending witness and the enrollment under the ceremony
         // lock, so recovery cannot install its bootstrap key between the reads.
@@ -615,14 +647,7 @@ impl EngramState {
                         chain.check(device, rank, oid)?;
                     }
                     let (row, oid) = row.zip(oid).ok_or_else(missing)?;
-                    let hash = row
-                        .get("commit_hash")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(hex_to_32)
-                        .ok_or((
-                            "cloud_unreachable".to_string(),
-                            "generation commit_hash is malformed".to_string(),
-                        ))?;
+                    let hash = crate::generation_deletions::generation_commit_hash(&row)?;
                     (
                         oid,
                         hash,
@@ -737,7 +762,7 @@ impl EngramState {
             job_reads: job.map(|job| Arc::new(job_plan::JobReads::new(Arc::clone(job)))),
             repeated: None,
         };
-        let (authenticated, manifest_wire_len) = source.read_manifest_root(
+        let (authenticated, manifest_wire_len, _) = source.read_manifest_root(
             manifest_object_id,
             expected_commit_hash,
             local.as_ref().map(|generation| generation.key_epoch),
@@ -776,7 +801,7 @@ impl EngramState {
             echo_restore_paths(result, requested_paths.as_deref())
         };
         let piece_keys = pieced_keys_from_keystore(&ks);
-        let loaded = engram_core::commit::load_entries_batched(
+        let mut loaded = engram_core::commit::load_entries_batched(
             authenticated,
             &piece_keys,
             |ids| source.find_manifest_pieces(ids),
@@ -788,7 +813,7 @@ impl EngramState {
         )
         .map_err(manifest_entries_refusal)?;
         let verified_commit = loaded.commit.clone();
-        let mut entries = loaded.entries;
+        let mut entries = std::mem::take(&mut loaded.entries);
         if entries.is_empty() {
             return Err(("not_found".to_string(), "no entries match".to_string()));
         }
@@ -832,6 +857,7 @@ impl EngramState {
                 warnings: origin_warnings,
                 dry_run,
                 allow_damaged,
+                refused_damage,
             })?;
             if !dry_run {
                 restored_data.remember(store)?;
@@ -893,7 +919,12 @@ impl EngramState {
             refuse_mixed_database(&entry.entry_id, &targets, &labels)?;
         }
         if let Some(reads) = &source.job_reads {
-            reads.plan(&source, &entries, manifest_object_id, manifest_wire_len)?;
+            reads.plan(
+                &source,
+                &entries,
+                loaded.selected_pieces(),
+                (manifest_object_id, manifest_wire_len),
+            )?;
         }
         self.check_restore_recovery_paths(targets.values())?;
         if params["dryRun"].as_bool().unwrap_or(false) {

@@ -28,6 +28,12 @@ use crate::commit::{DataRef, Entry, ObjRef};
 use crate::envelope::ObjectType;
 use crate::private_fs::hex as hex_id;
 
+#[path = "restore/database.rs"]
+mod database;
+#[cfg(feature = "capture-db")]
+use database::refuse_finding;
+pub use database::RestoreCheckProgress;
+use database::{check_database, require_sound_database};
 #[path = "restore/path_validation.rs"]
 mod path_validation;
 #[cfg(windows)]
@@ -629,8 +635,7 @@ fn data_piece_range<'a>(
 ///
 /// The tip is sealed as a `PageMap` object, not a `Chunk`, so anything that
 /// reads a manifest's data references must route an item this function
-/// accepts through [`fetch_page_map`] rather than through [`data_ref_parts`].
-#[cfg(feature = "capture-db")]
+/// accepts as a page map rather than through [`data_ref_parts`].
 pub fn page_map_tip(item: &crate::commit::Item) -> Option<&ObjRef> {
     match (item.kind, item.data.as_slice()) {
         (crate::commit::ItemKind::Db, [DataRef::Whole { obj }]) => Some(obj),
@@ -656,7 +661,7 @@ pub fn restore_page_db(
     tip_ref: &ObjRef,
     dest: &Path,
 ) -> Result<(), RestoreError> {
-    let (_, finding) = restore_page_db_with_mode(source, tip_ref, dest, None)?;
+    let (_, finding) = restore_page_db_with_mode(source, tip_ref, dest, None, None)?;
     let sound = refuse_finding(dest, finding);
     if sound.is_err() {
         let _ = crate::restore_fs::remove_file(dest);
@@ -713,38 +718,6 @@ pub fn spread_sample(len: usize, count: usize) -> Vec<usize> {
     (0..count)
         .map(|index| ((2 * index as u128 + 1) * len as u128 / (2 * count as u128)) as usize)
         .collect()
-}
-
-/// Ask SQLite about a database whose bytes were just proven to be the backed-up
-/// ones. Its answer can no longer mean that the backup or the restore is at
-/// fault, so it is a finding to report, not an error.
-fn check_database(path: &Path) -> Result<Option<DatabaseFinding>, RestoreError> {
-    #[cfg(feature = "capture-db")]
-    {
-        Ok(crate::capture_db::restored_database_finding(path))
-    }
-    #[cfg(not(feature = "capture-db"))]
-    {
-        Err(RestoreError::ValidationFailed(format!(
-            "{}: database restore requires the capture-db feature for integrity_check",
-            path.display()
-        )))
-    }
-}
-
-/// The same for a caller that takes only sound databases.
-fn require_sound_database(path: &Path) -> Result<(), RestoreError> {
-    refuse_finding(path, check_database(path)?)
-}
-
-fn refuse_finding(path: &Path, finding: Option<DatabaseFinding>) -> Result<(), RestoreError> {
-    finding.map_or(Ok(()), |finding| {
-        Err(RestoreError::ValidationFailed(format!(
-            "{}: restored database failed integrity_check: {}",
-            path.display(),
-            finding.detail
-        )))
-    })
 }
 
 /// Materialize selected manifest items into an engram-owned directory without
@@ -1721,6 +1694,15 @@ impl RestoreRun<'_> {
         entries: &[Entry],
         journal: &mut dyn RestoreJournal,
     ) -> Result<Vec<String>, RestoreError> {
+        self.prepare_inner(entries, journal, None)
+    }
+
+    fn prepare_inner(
+        &self,
+        entries: &[Entry],
+        journal: &mut dyn RestoreJournal,
+        progress: Option<&RestoreCheckProgress>,
+    ) -> Result<Vec<String>, RestoreError> {
         planning::validate_entries_for_restore(entries)?;
 
         let mut report = Vec::new();
@@ -1819,8 +1801,13 @@ impl RestoreRun<'_> {
                 #[cfg(feature = "capture-db")]
                 if let Some(tip) = page_map_tip(item) {
                     ahead.page_db_boundary(&mut slabs);
-                    let (expected, finding) =
-                        restore_page_db_with_mode(self.source, tip, &dest, Some(item.mode))?;
+                    let (expected, finding) = restore_page_db_with_mode(
+                        self.source,
+                        tip,
+                        &dest,
+                        Some(item.mode),
+                        progress,
+                    )?;
                     preparation.nodes.insert(item.path.clone(), expected);
                     if let Some(finding) = finding {
                         preparation
@@ -1870,7 +1857,7 @@ impl RestoreRun<'_> {
                 set_item_mode(&dest, item.mode)?;
                 crate::durability::flush_writer(&fh)?;
                 if item.kind == crate::commit::ItemKind::Db {
-                    if let Some(finding) = check_database(&dest)? {
+                    if let Some(finding) = check_database(&dest, progress)? {
                         preparation
                             .database_findings
                             .insert(item.path.clone(), finding);
@@ -2633,15 +2620,19 @@ mod tests {
     }
 
     pub(super) fn tempdir(label: &str) -> PathBuf {
+        // The clock alone isn't unique: two tests with one label can read the
+        // same instant, and one would then delete the other's folder.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let d = std::env::temp_dir().join(format!(
-            "engram-restore-{label}-{}-{}",
+            "engram-restore-{label}-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        fs::create_dir_all(&d).unwrap();
+        fs::create_dir(&d).unwrap();
         d
     }
 

@@ -173,6 +173,65 @@ pub(crate) fn settle_fold(
 }
 
 impl EngramStore {
+    /// Move unclaimed tail bindings out of the legacy writer's view before
+    /// a combined claim can leave the daemon. The retained WAL stays visible
+    /// to old writers, which can publish it with fresh object IDs.
+    pub fn freeze_checkpoint_batch(
+        &self,
+        session: [u8; 16],
+        tails: &[CompletedTailUploadRow],
+        journal: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.with_session_change(Some(session), |conn| {
+            hub_cuts::check_hub_writer(conn, session)?;
+            hub_cuts::old_container::check_cloud_writer(conn, session)?;
+            for tail in tails {
+                let bytes = serde_json::to_vec(tail).map_err(|e| index_error(&e.to_string()))?;
+                let changed = conn.execute(
+                    "DELETE FROM completed_tail_uploads WHERE session_ref=?1 AND object_id=?2 AND binding=?3
+                        AND NOT EXISTS(SELECT 1 FROM session_upload_receipts_v3 WHERE session_ref=?1 AND object_id=?2)",
+                    params![session, tail.claim.object_id, bytes],
+                )?;
+                if changed != 1 {
+                    return Err(store_conflict("unclaimed checkpoint tail changed"));
+                }
+            }
+            conn.execute("INSERT INTO writer_fold_state(session_ref,fold_recovery_journal) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET fold_recovery_journal=excluded.fold_recovery_journal", params![session, journal])?;
+            Ok(())
+        })
+    }
+
+    /// Expose the regular CAS intent only with every receipt it needs. Older
+    /// binaries can then send it or finish it by reading the committed head.
+    pub fn promote_checkpoint_batch(
+        &self,
+        session: [u8; 16],
+        request: Option<&[u8]>,
+        tails: &[CompletedTailUploadRow],
+        proofs: &[engram_core::cloud::v3::session::Uploaded],
+        journal: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.with_session_change(Some(session), |conn| {
+            hub_cuts::check_hub_writer(conn, session)?;
+            hub_cuts::old_container::check_cloud_writer(conn, session)?;
+            if let Some(request) = request {
+                session_history::save_cas_intent(conn, session, request)?;
+            }
+            for proof in proofs {
+                insert_session_receipt_v3(conn, session, proof)?;
+            }
+            for tail in tails {
+                let bytes = serde_json::to_vec(tail).map_err(|e| index_error(&e.to_string()))?;
+                conn.execute("INSERT INTO completed_tail_uploads(session_ref,object_id,binding) VALUES(?1,?2,?3)", params![session,tail.claim.object_id,bytes])?;
+            }
+            conn.execute("UPDATE writer_fold_state SET fold_recovery_journal=?2 WHERE session_ref=?1", params![session, journal])?;
+            if conn.changes() != 1 {
+                return Err(store_conflict("checkpoint journal missing"));
+            }
+            Ok(())
+        })
+    }
+
     /// What the local index says about each stream up to `covered_seq`: the
     /// streams of a receipt for a head that ends there. `None` if the index
     /// doesn't cover it.

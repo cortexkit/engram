@@ -17,6 +17,7 @@ pub mod account;
 pub mod allocator;
 #[cfg(feature = "client")]
 pub mod archive_file;
+pub mod backup_source;
 #[cfg(feature = "capture-db")]
 pub mod capture_db;
 #[cfg(feature = "client")]
@@ -61,6 +62,11 @@ pub mod repo_backup;
 pub mod restore;
 #[cfg(feature = "client")]
 mod restore_fs;
+#[cfg(feature = "client")]
+pub mod restore_handoff;
+#[cfg(feature = "client")]
+pub mod restore_inventory;
+pub mod restore_preview;
 #[cfg(all(feature = "client", windows))]
 mod restore_windows;
 pub mod roots;

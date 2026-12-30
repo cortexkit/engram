@@ -26,6 +26,9 @@ use zeroize::{Zeroize, Zeroizing};
 use super::keys_item::KeysItem;
 use super::KeystoreError;
 
+#[path = "account_observations.rs"]
+mod account_observations;
+
 /// The secret field names a pre-vault keystore file holds. The state file's
 /// writer never emits them.
 pub(crate) const SECRET_FIELDS: [&str; 3] = ["device_seed", "pending_device_seed", "bmks"];

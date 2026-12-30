@@ -11,7 +11,13 @@ export default {
     const url = new URL(req.url);
     if (url.pathname === "/__read-analytics-test/points") return Response.json(points);
     if (url.pathname === "/__read-analytics-test/seed-object") {
-      await env.ENGRAM_OBJECTS.put(url.searchParams.get("key"), await req.arrayBuffer());
+      const key = url.searchParams.get("key");
+      if (req.method === "GET") {
+        const object = await env.ENGRAM_OBJECTS.head(key);
+        return object ? Response.json(object.customMetadata ?? {}) : new Response(null, { status: 404 });
+      }
+      const customMetadata = JSON.parse(req.headers.get("x-test-r2-custom-metadata") ?? "{}");
+      await env.ENGRAM_OBJECTS.put(key, await req.arrayBuffer(), { customMetadata });
       return new Response("seeded");
     }
     if (url.pathname === "/__read-analytics-test/count") {
@@ -30,6 +36,37 @@ export default {
         },
       },
     };
+    let staleHead = req.headers.has("x-test-r2-stale-head");
+    const unreadableMetadata = req.headers.has("x-test-r2-unreadable-metadata");
+    if (staleHead || unreadableMetadata) {
+      fakeEnv.ENGRAM_OBJECTS = new Proxy(env.ENGRAM_OBJECTS, {
+        get(bucket, method) {
+          if (method === "head" && staleHead) {
+            return async () => {
+              staleHead = false;
+              return null;
+            };
+          }
+          if (method === "get" && unreadableMetadata) {
+            return async (...args) => {
+              const object = await bucket.get(...args);
+              return object && new Proxy(object, {
+                get(target, property) {
+                  // Fail the SDK's metadata read while leaving the actual R2
+                  // response body available.
+                  if (property === "customMetadata") {
+                    return { get unavailable() { throw new Error("metadata unavailable"); } };
+                  }
+                  return Reflect.get(target, property, target);
+                },
+              });
+            };
+          }
+          const value = Reflect.get(bucket, method, bucket);
+          return typeof value === "function" && method !== "constructor" ? value.bind(bucket) : value;
+        },
+      });
+    }
     return worker.prototype.fetch.call({ env: fakeEnv, ctx }, req);
   },
 };

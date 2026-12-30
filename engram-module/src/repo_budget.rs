@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use engram_core::staging::GenerationClosureOverCap;
-use engram_store::{GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip};
+use engram_store::{
+    EarlierCopy, GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip,
+};
 
 mod exact;
 mod filled;
@@ -331,43 +333,63 @@ impl RepoBudget {
         }
     }
 
+    /// `earlier_copy` finds the newest uploaded backup that has an entry.
     pub fn skips(
         &self,
         journal: &engram_core::staging::Journal,
         limit: u64,
+        earlier_copy: impl Fn(&str) -> Option<EarlierCopy>,
     ) -> Vec<GenerationCaptureSkip> {
-        self.skipped.iter().filter_map(|(id, (objects, _))| {
-            let (checkout, included, kind) = crate::decode_repo_entry_id(id)?;
-            let name = std::path::Path::new(&checkout).file_name()
-                .unwrap_or_default().to_string_lossy();
-            let label = if kind == "file" { "file" } else { "folder" };
-            let what = if included == "." {
-                format!("The project {name}")
-            } else {
-                format!("In the project {name}, the {label} {included}")
-            };
-            let count = crate::format_thousands(*objects);
-            let cap = crate::format_thousands(limit);
-            let reason = if *objects > limit {
-                format!("{what} wasn't backed up: it needs {count} objects, over the backup limit of {cap}")
-            } else {
-                let unit = if *objects == 1 { "object" } else { "objects" };
-                format!("{what} wasn't backed up: its {count} {unit} would put the backup over the {cap}-object limit")
-            };
-            Some(GenerationCaptureSkip {
-                entry_id: id.clone(),
-                cause: GenerationCaptureSkipCause::RepoOverBackupLimit,
-                reason,
-                repo_limit: Some(RepoBackupLimitSkip {
-                    checkout_path: checkout,
-                    included_path: included,
-                    projected_objects: *objects,
-                    limit,
-                    carried: journal.entries.contains_key(id),
-                }),
+        self.skipped
+            .iter()
+            .filter_map(|(id, (objects, _))| {
+                let (checkout, included, _) = decode_entry_id(id)?;
+                Some(GenerationCaptureSkip {
+                    entry_id: id.clone(),
+                    cause: GenerationCaptureSkipCause::RepoOverBackupLimit,
+                    reason: left_out_sentence(id)?,
+                    repo_limit: Some(RepoBackupLimitSkip {
+                        checkout_path: checkout,
+                        included_path: included,
+                        projected_objects: *objects,
+                        limit,
+                        carried: journal.entries.contains_key(id),
+                        earlier_copy: earlier_copy(id),
+                    }),
+                })
             })
-        }).collect()
+            .collect()
     }
+}
+
+/// The project, the path in it and its kind. The path is `.` for a folder that
+/// was backed up as a whole because it has no list; no list can say that.
+fn decode_entry_id(entry_id: &str) -> Option<(String, String, String)> {
+    crate::decode_repo_entry_id(entry_id).or_else(|| {
+        let checkout = entry_id.strip_prefix("repo/")?.split('/').next()?;
+        let checkout = String::from_utf8(crate::hex_decode(checkout)?).ok()?;
+        let whole = crate::repos::entry_id(Path::new(&checkout), crate::repos::WHOLE_FOLDER);
+        (entry_id == whole).then(|| (checkout, crate::repos::WHOLE_FOLDER.into(), "tree".into()))
+    })
+}
+
+/// What a person reads about a project folder or file that didn't fit into the
+/// backup, without a full stop. It has no numbers and doesn't speak of a limit:
+/// people would raise their storage limit, which doesn't help.
+pub(crate) fn left_out_sentence(entry_id: &str) -> Option<String> {
+    let (checkout, included, kind) = decode_entry_id(entry_id)?;
+    let name = Path::new(&checkout)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let what = match (included.as_str(), kind.as_str()) {
+        (crate::repos::WHOLE_FOLDER, _) => format!("The project {name}"),
+        (_, "file") => format!("The file {included} in {name}"),
+        _ => format!("The folder {included} in {name}"),
+    };
+    Some(format!(
+        "{what} wasn't in the last backup, because there is more data here than one backup can hold"
+    ))
 }
 
 pub(crate) fn skip_json(skip: &GenerationCaptureSkip) -> serde_json::Value {
@@ -375,13 +397,11 @@ pub(crate) fn skip_json(skip: &GenerationCaptureSkip) -> serde_json::Value {
         "entryId": skip.entry_id, "cause": skip.cause.as_str(), "reason": skip.reason,
     });
     if let Some(details) = &skip.repo_limit {
-        value.as_object_mut().unwrap().extend(
-            serde_json::to_value(details)
-                .unwrap()
-                .as_object()
-                .unwrap()
-                .clone(),
-        );
+        let mut details = serde_json::to_value(details).unwrap();
+        let details = details.as_object_mut().unwrap();
+        // Only a note for the next backup. Nothing here has checked it.
+        details.remove("earlierCopy");
+        value.as_object_mut().unwrap().append(details);
     }
     value
 }
@@ -560,6 +580,42 @@ mod tests {
             ("repo/small".to_string(), 10),
         ]);
         assert!(engram_core::staging::generation_closure_within(&next, 150).is_ok());
+    }
+
+    #[test]
+    fn a_copy_from_a_larger_backup_cannot_displace_fresh_entries() {
+        let projects = Path::new(if cfg!(windows) {
+            r"C:\projects"
+        } else {
+            "/projects"
+        });
+        let large = crate::repos::entry_id(&projects.join("large"), "data");
+        let small = crate::repos::entry_id(&projects.join("small"), "docs");
+        let limit = 120;
+        let projection = BTreeMap::from([
+            ("module/state".into(), 5),
+            (large.clone(), limit + 100),
+            (small.clone(), 10),
+        ]);
+        let mut budget = RepoBudget {
+            // This copy fitted in a generation the service accepts. Adding it
+            // to the current backup would take one too many objects.
+            carry_objects: Some(BTreeMap::from([(large.clone(), limit - 14)])),
+            ..Default::default()
+        };
+        let omitted = budget
+            .evict_in_place(&projection, over(&projection, limit), 0)
+            .unwrap();
+        assert_eq!(omitted, [(large.clone(), false)]);
+        assert!(!budget.skipped.contains_key(&small));
+        let skips = budget.skips(&Default::default(), limit, |_| None);
+        assert_eq!(skips.len(), 1);
+        assert_eq!(skips[0].entry_id, large);
+        let skip = skip_json(&skips[0]);
+        assert_eq!(skip["cause"], "repo_over_backup_limit");
+        assert_eq!(skip["projectedObjects"], limit + 100);
+        assert_eq!(skip["carried"], false);
+        assert_eq!(skip["limit"], limit);
     }
 
     /// A repo the projection charges nothing for (one not captured yet, whose

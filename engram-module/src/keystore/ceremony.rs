@@ -21,6 +21,20 @@ pub(crate) fn try_lock() -> Option<CeremonyGuard> {
     }
 }
 
+/// For a confirmed restore, which answers `busy` instead of waiting.
+pub(crate) fn try_lock_for_restore() -> Option<CeremonyGuard> {
+    // The lock is one for the whole process. In a test run, other tests'
+    // computers hold it, too, and a restore must not be refused for them.
+    #[cfg(test)]
+    for _ in 0..6000 {
+        if let Some(guard) = try_lock() {
+            return Some(guard);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    try_lock()
+}
+
 pub(crate) fn lock() -> CeremonyGuard {
     CeremonyGuard(
         LOCK.lock()
