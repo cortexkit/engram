@@ -53,6 +53,22 @@ fn log_history_verification(session_ref: [u8; 16], check: HistoryCheck) {
 pub(crate) static KEEP_RECORDS_OF_MISSING_HEADS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+pub(super) fn require_session_cloud(
+    store: &engram_store::EngramStore,
+    session: [u8; 16],
+) -> Result<(), (String, String)> {
+    if store
+        .session_has_old_container(session)
+        .map_err(store_error)?
+    {
+        return Err((
+            "lease_unavailable".into(),
+            "this chat is not continuing its cloud backup".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn now_micros() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -150,6 +166,7 @@ impl EngramState {
         store: &engram_store::EngramStore,
     ) -> Result<serde_json::Value, (String, String)> {
         let session_ref = Self::session_ref(params)?;
+        require_session_cloud(store, session_ref)?;
         let row = store
             .get_lease_state(session_ref)
             .map_err(store_error)?
@@ -323,6 +340,7 @@ impl EngramState {
             "session force take requires the module store".into(),
         ))?;
         let unregistered = || ("not_found".into(), "session has not been registered".into());
+        require_session_cloud(store, session_ref)?;
         let row = store.get_lease_state(session_ref).map_err(store_error)?;
         // A keystore or vault failure refuses under its own code. Falling
         // through to the local branch would record a takeover that never
@@ -480,6 +498,7 @@ impl EngramState {
             "no_storage".into(),
             "park repair requires the module store".into(),
         ))?;
+        require_session_cloud(store, session_ref)?;
         let mut row = store
             .get_lease_state(session_ref)
             .map_err(store_error)?

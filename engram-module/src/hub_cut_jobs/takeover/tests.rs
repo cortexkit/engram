@@ -202,6 +202,7 @@ async fn live_legacy_takeover_fails_terminally_before_vault_or_hub_access() {
 mod continuation;
 mod disk_full;
 mod import_chunks;
+mod old_container;
 mod retry;
 mod staged_read;
 

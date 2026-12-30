@@ -234,8 +234,41 @@ pub(crate) fn abort(state: &EngramState, store: &EngramStore, id: [u8; 16]) -> D
     Ok(json!({"outcome":"aborted","reservationDropped":true}))
 }
 
-pub(crate) fn accept(store: &EngramStore, id: [u8; 16]) -> DoorResult<Value> {
-    let lifted = store.accept_hub_takeover(id).map_err(call_error)?;
+pub(crate) fn accept(
+    state: &EngramState,
+    store: &EngramStore,
+    job: &HubTakeover,
+) -> DoorResult<Value> {
+    let _fence = state
+        .keystore
+        .as_ref()
+        .map(crate::keystore::KeystoreFile::hold_enrollment);
+    let mut newly_accepted = false;
+    let lifted = store
+        .accept_hub_takeover_with_account(job.id, || {
+            newly_accepted = true;
+            Ok(state
+                .reporting_enrollment(false)?
+                .map(|report| report.state.account_id))
+        })
+        .map_err(call_error)?;
+    if newly_accepted {
+        for session in job
+            .items
+            .iter()
+            .map(|item| item.session_ref)
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if matches!(store.session_has_old_container(session), Ok(true)) {
+                state.session_lane_for(session).cancel_cloud_work();
+                state
+                    .session_background
+                    .verification
+                    .cancel_waiting(session);
+                state.session_background.uploads.cancel_waiting(session);
+            }
+        }
+    }
     Ok(json!({"lifted":lifted.iter().map(crate::hex16).collect::<Vec<_>>()}))
 }
 

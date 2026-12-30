@@ -88,6 +88,15 @@ fn staged_accept_clears_upload_coverage_for_held_and_retired_prefixes() {
                 "held={held}, upload={upload}"
             );
             assert!(store.pending_tail_claim(SESSION).unwrap().is_none());
+            if upload == "none" {
+                assert_conflict(
+                    store.put_pending_tail_claim(&tail.claim),
+                    "lease_unavailable",
+                );
+                let mut unrelated = tail.claim.clone();
+                unrelated.session_ref = OTHER;
+                store.put_pending_tail_claim(&unrelated).unwrap();
+            }
             assert!(store.completed_tail_uploads(SESSION).unwrap().is_empty());
             assert!(store
                 .session_upload_receipts_v3(SESSION)
@@ -239,6 +248,11 @@ fn staged_accept_clear_for_signed_floor_preserves_cloud_only_sibling() {
     let store = EngramStore::open(&dir.descriptor()).unwrap();
     seed(&store, 1, SIBLING, 0, None, Some(b"a"));
     seed(&store, 2, STREAM, 0, Some(b"b"), Some(b"b"));
+    let head = [22; 16];
+    let account = [23; 16];
+    store
+        .put_session_protected_union(SESSION, head, 1, &[head])
+        .unwrap();
     let signed = || retention::SessionConfirmedState {
         last_seq: 2,
         streams: vec![engram_core::commit::SessionStream {
@@ -264,10 +278,18 @@ fn staged_accept_clear_for_signed_floor_preserves_cloud_only_sibling() {
         &[item(0, STREAM, &[(2, 1), (3, 2)], b"bc"), sibling],
         &[b"bc", b"+"],
     );
-    store.accept_hub_takeover(CUT).unwrap();
+    store
+        .accept_hub_takeover_with_account(CUT, || Ok(Some(account)))
+        .unwrap();
     store
         .read_staging(|conn| {
             assert!(retention::confirmed_state(conn, SESSION)?.is_none());
+            let (saved_head, saved_account): (Vec<u8>, Vec<u8>) = conn.query_row(
+                "SELECT saved_head,saved_head_account FROM session_container_records WHERE session_ref=?1",
+                [SESSION], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(saved_head, head);
+            assert_eq!(saved_account, account);
             assert_eq!(count_rows(conn, "session_active_held_ranges")?, 0);
             assert_eq!(lost::lost_through(conn, SESSION, SIBLING)?, None);
             assert_eq!(
@@ -277,6 +299,41 @@ fn staged_accept_clear_for_signed_floor_preserves_cloud_only_sibling() {
             Ok(())
         })
         .unwrap();
+    let position = store.session_read_position(SESSION, SIBLING).unwrap();
+    assert!(position.old_container);
+    let fetch = |payload| {
+        move |missing: &[u64]| {
+            assert_eq!(missing, [1]);
+            Ok(BTreeMap::from([(
+                1,
+                engram_core::session_index::encode_record_frame(SIBLING, 0, payload).unwrap(),
+            )]))
+        }
+    };
+    assert_eq!(
+        store
+            .read_isolated_session_range(SESSION, SIBLING, &position, 0..2, fetch(b"a"))
+            .unwrap(),
+        b"a+"
+    );
+    assert!(matches!(
+        store.read_isolated_session_range(SESSION, SIBLING, &position, 0..2, fetch(b"z")),
+        Err(HubSourceReadError::Mismatch)
+    ));
+    assert!(matches!(
+        store.read_isolated_session_range(SESSION, SIBLING, &position, 0..2, |_| Err(
+            HubSourceReadError::Gone
+        )),
+        Err(HubSourceReadError::Gone)
+    ));
+    assert_eq!(
+        store
+            .read_isolated_session_range(SESSION, SIBLING, &position, 1..2, |_| panic!(
+                "present bytes need no cloud"
+            ))
+            .unwrap(),
+        b"+"
+    );
     assert_eq!(
         store
             .read_hub_receiver_page(CUT, SESSION, SIBLING, 1, 1)

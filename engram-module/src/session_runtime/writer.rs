@@ -13,6 +13,7 @@ pub(crate) struct SessionBackupStatus {
     pub(crate) lease_read_failed: bool,
     pub(crate) blocked: std::collections::BTreeMap<[u8; 16], SessionBackupBlocker>,
     pub(crate) held_elsewhere: std::collections::BTreeSet<[u8; 16]>,
+    pub(crate) not_backed_up: std::collections::BTreeMap<[u8; 16], bool>,
     /// Some conversation from here has records that aren't uploaded yet.
     pub(crate) uploads_waiting: bool,
 }
@@ -216,6 +217,7 @@ impl EngramState {
         resolve_uncertain: bool,
         store: &engram_store::EngramStore,
     ) -> Result<engram_store::LeaseRow, (String, String)> {
+        super::lease::require_session_cloud(store, session_ref)?;
         let mut row = store
             .get_lease_state(session_ref)
             .map_err(store_error)?
@@ -341,7 +343,7 @@ impl EngramState {
             ));
         }
         if let Some(code) = store
-            .session_hub_writer_refusal(session_ref)
+            .session_cloud_writer_refusal(session_ref)
             .map_err(store_error)?
         {
             return Err((code.into(), "container is not held here".into()));
@@ -873,6 +875,10 @@ impl EngramState {
     ) -> SessionBackupStatus {
         use engram_store::{LeaseLossCause, LeaseState};
         let mut status = SessionBackupStatus::default();
+        match store.session_old_container_statuses() {
+            Ok(sessions) => status.not_backed_up = sessions,
+            Err(_) => status.lease_read_failed = true,
+        }
         let observed = self
             .session_progress_health
             .lock()
@@ -881,6 +887,9 @@ impl EngramState {
             .clone();
         for row in rows {
             let session = row.session_ref;
+            if status.not_backed_up.contains_key(&session) {
+                continue;
+            }
             let handed_off = matches!(
                 store.session_hub_writer_refusal(session),
                 Ok(Some("container_handed_off"))
@@ -1107,7 +1116,7 @@ impl EngramState {
             .session_cas_intent_v3(session_ref)
             .map_err(store_error)?;
         if let Some(code) = store
-            .session_hub_writer_refusal(session_ref)
+            .session_cloud_writer_refusal(session_ref)
             .map_err(store_error)?
         {
             return Err((code.into(), "container is not held here".into()));

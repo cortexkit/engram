@@ -276,6 +276,7 @@ impl EngramStore {
         roots.dedup();
         let roots: Vec<u8> = roots.into_iter().flatten().collect();
         self.with_session_change(Some(session), |conn| {
+            hub_cuts::old_container::check_cloud_writer(conn, session)?;
             hub_cuts::check_hub_writer(conn, session)?;
             // A saved request from replaced history is evidence about the
             // previous cloud copy. The code deciding whether to reuse the

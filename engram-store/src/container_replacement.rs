@@ -242,6 +242,9 @@ fn holds_verifying_lease(
     session: [u8; 16],
     term: Option<u64>,
 ) -> rusqlite::Result<bool> {
+    if hub_cuts::old_container::exists(conn, session)? {
+        return Ok(false);
+    }
     let held: Option<Option<u64>> = conn
         .query_row(
             "SELECT classification_term FROM lease_state
