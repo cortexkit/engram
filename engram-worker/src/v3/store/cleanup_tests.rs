@@ -507,6 +507,42 @@ fn cleanup_exact_final_window_and_zero_limit_are_exhausted() {
 }
 
 #[test]
+fn cleanup_scan_appends_without_replacing_prior_rows() {
+    let rows = rows();
+    let store = SqlStore::new(&rows).unwrap();
+    // A previous Worker may have packed several listing pages into one row.
+    let previous: Vec<_> = (0..=MEMBERS_PER_CHUNK).map(candidate).collect();
+    store
+        .write_chunks("v3_candidates", Some(1), &previous)
+        .unwrap();
+    store.exec("CREATE TRIGGER keep_scan_prefix BEFORE DELETE ON v3_candidates WHEN OLD.epoch=1 AND OLD.chunk=0 BEGIN SELECT RAISE(ABORT,'rewrote scan prefix'); END", &[]).unwrap();
+    store.exec("CREATE TRIGGER keep_scan_prefix_bytes BEFORE UPDATE ON v3_candidates WHEN OLD.epoch=1 AND OLD.chunk=0 BEGIN SELECT RAISE(ABORT,'updated scan prefix'); END", &[]).unwrap();
+    let next = candidate(MEMBERS_PER_CHUNK + 1);
+    store
+        .apply(&[Effect::ScanCandidate(next.clone())])
+        .expect("append must leave the preceding chunk untouched");
+    let expected = [previous, vec![next]].concat();
+    assert_eq!(store.scan_candidates().unwrap(), expected);
+    assert_eq!(
+        store
+            .candidate_range(true, Some(candidate(MEMBERS_PER_CHUNK - 1).object.id), 5)
+            .unwrap(),
+        expected[MEMBERS_PER_CHUNK..]
+    );
+    store.exec("DROP TRIGGER keep_scan_prefix", &[]).unwrap();
+    store
+        .exec("DROP TRIGGER keep_scan_prefix_bytes", &[])
+        .unwrap();
+    store
+        .apply(&[Effect::ScanCandidate(expected.last().unwrap().clone())])
+        .unwrap();
+    assert_eq!(store.scan_candidates().unwrap(), expected);
+    store.apply(&[Effect::CompleteCandidates]).unwrap();
+    assert_eq!(store.candidates().unwrap(), expected);
+    assert!(store.scan_candidates().unwrap().is_empty());
+}
+
+#[test]
 fn cleanup_temporary_rows_are_invisible_and_atomic() {
     let rows = rows();
     let sql = SqlStore::new(&rows).unwrap();
