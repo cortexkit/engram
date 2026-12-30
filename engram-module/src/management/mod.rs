@@ -409,6 +409,7 @@ pub(crate) async fn handle_control_request(
                 metrics,
                 summary,
                 causes,
+                last_saved_at: _,
             } = state.current_health_report();
             let enrich = status != HealthStatus::Ok && !causes.is_empty();
             let original = ModuleControlResponse::HealthCheck {

@@ -318,7 +318,7 @@ pub(crate) struct HealthSnapshot {
     /// their last good copy stands in, so new writes are not backed up. Any
     /// entry degrades health.
     pub(crate) refused_exclusions: Vec<(String, String)>,
-    pub(crate) repo_limit_skips: Vec<engram_store::GenerationCaptureSkip>,
+    pub(crate) over_limit: OverLimit,
     /// Listed project folders that are missing from it for another reason.
     pub(crate) repo_root_skips: Vec<engram_store::GenerationCaptureSkip>,
     pub(crate) plain_file_skips: Vec<(String, String)>,
@@ -584,6 +584,20 @@ pub(crate) struct HealthDetailSnapshot<'a> {
 struct HealthReason {
     detail: String,
     summary: Option<String>,
+    names: Names,
+    /// Said right after `detail` if the text ends there.
+    ending: &'static str,
+}
+
+/// Which project folder or file a reason names, if any.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Names {
+    #[default]
+    NoFolder,
+    /// One that didn't fit into the backup.
+    FolderOverLimit,
+    /// One that is missing from the backup for another reason.
+    OtherFolder,
 }
 
 impl HealthReason {
@@ -592,6 +606,8 @@ impl HealthReason {
         Self {
             detail: text.clone(),
             summary: Some(text),
+            names: Names::NoFolder,
+            ending: "",
         }
     }
 
@@ -599,6 +615,8 @@ impl HealthReason {
         Self {
             detail: detail.into(),
             summary: Some(summary.into()),
+            names: Names::NoFolder,
+            ending: "",
         }
     }
 
@@ -606,17 +624,22 @@ impl HealthReason {
         Self {
             detail: detail.into(),
             summary: None,
+            names: Names::NoFolder,
+            ending: "",
         }
     }
 }
 
 struct HealthText {
     detail: String,
+    /// `detail` names exactly one project folder or file, and that one didn't
+    /// fit into the backup. It is the first of them.
+    names_one_over_limit: bool,
     summary_reasons: Vec<String>,
 }
 
 pub(crate) const REPO_LIMIT_HEALTH_SUMMARY: &str =
-    "A project folder wasn't backed up because it has too many files; the rest of the backup is fine.";
+    "A project folder wasn't backed up, because there is more data here than one backup can hold; the rest of the backup is fine.";
 pub(crate) const REPO_ROOT_UNREADABLE_HEALTH_SUMMARY: &str =
     "A project folder couldn't be checked; the rest of the backup continued.";
 pub(crate) const SESSION_UPLOAD_HEALTH_SUMMARY: &str = "A session upload failed.";
@@ -875,6 +898,9 @@ fn publish_failure_sentence(failure: &PublishFailure, now_unix: u64) -> String {
             wipe_draining_sentence(failure.ready_at_ms, now_unix.saturating_mul(1000))
         }
         engram_store::BACKUP_WIPE_PENDING_PUBLISH_CODE => WIPE_PENDING_SENTENCE.into(),
+        crate::publication::BACKUP_SERVICE_UPDATE_CODE => {
+            crate::publication::BACKUP_SERVICE_UPDATE_SENTENCE.into()
+        }
         engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => {
             "Cloud backup retrying after an upload failed".into()
         }
@@ -1120,12 +1146,7 @@ fn health_text_with_publish_reason(
         conditions.push(HealthReason::plain("Table exclusions were refused"));
     }
     conditions.extend(snap.left_out.reasons());
-    for skip in &snap.repo_limit_skips {
-        conditions.push(HealthReason::operator(
-            skip.reason.clone(),
-            REPO_LIMIT_HEALTH_SUMMARY,
-        ));
-    }
+    conditions.extend(snap.over_limit.reasons());
     conditions.extend(left_out::repo_reasons(&snap.repo_root_skips));
     if let Some((entry, reason)) = snap.plain_file_skips.first() {
         let label = entry_label(entry);
@@ -1179,6 +1200,7 @@ fn health_text_with_publish_reason(
     if conditions.is_empty() && !phases.is_empty() {
         return HealthText {
             detail: phases,
+            names_one_over_limit: false,
             summary_reasons,
         };
     }
@@ -1219,9 +1241,27 @@ fn health_text_with_publish_reason(
             .map(|condition| condition.detail.as_str())
             .collect::<Vec<_>>()
             .join("; ");
-        if summary.chars().count() + suffix.len() <= limit {
+        let named: Vec<_> = conditions[..shown]
+            .iter()
+            .map(|condition| condition.names)
+            .filter(|names| *names != Names::NoFolder)
+            .collect();
+        let names_one_over_limit = named == [Names::FolderOverLimit];
+        // The path in this sentence can be long, and half of it explains nothing.
+        let is_whole = shown == 1 && names_one_over_limit;
+        let fits = |text: &str| is_whole || text.chars().count() + suffix.len() <= limit;
+        if fits(&summary) {
+            let ending = conditions[shown - 1].ending;
+            let ended = summary.clone() + ending;
             return HealthText {
-                detail: prefix + &summary + &suffix,
+                detail: prefix
+                    + if hidden == 0 && fits(&ended) {
+                        &ended
+                    } else {
+                        &summary
+                    }
+                    + &suffix,
+                names_one_over_limit,
                 summary_reasons,
             };
         }
@@ -1231,6 +1271,7 @@ fn health_text_with_publish_reason(
             if limit <= suffix.len() {
                 return HealthText {
                     detail: phases,
+                    names_one_over_limit: false,
                     summary_reasons,
                 };
             }
@@ -1238,6 +1279,7 @@ fn health_text_with_publish_reason(
             let end = shortened.rfind(' ').unwrap_or(shortened.len());
             return HealthText {
                 detail: prefix + &shortened[..end] + &suffix,
+                names_one_over_limit: false,
                 summary_reasons,
             };
         }
@@ -1396,6 +1438,9 @@ pub(crate) struct HealthReport {
     pub(crate) metrics: serde_json::Value,
     pub(crate) summary: Option<String>,
     pub(crate) causes: Vec<Cause>,
+    /// When the folder that the sentence of `backupProblem` names as left out was
+    /// last saved, in Unix milliseconds.
+    pub(crate) last_saved_at: Option<u64>,
 }
 
 impl EngramState {
@@ -1467,10 +1512,13 @@ impl EngramState {
                 pause,
             }),
         );
-        let problem = report
+        let mut problem = report
             .metrics
             .as_object_mut()
             .and_then(|m| m.remove("backupProblem"));
+        if let (Some(problem), Some(at)) = (&mut problem, report.last_saved_at) {
+            problem["lastSavedAt"] = json!(at);
+        }
         (problem, report.causes)
     }
 
@@ -1700,7 +1748,7 @@ impl EngramState {
                 "backup_exclusion_refused",
             ),
             (
-                !snap.repo_limit_skips.is_empty(),
+                !snap.over_limit.skips.is_empty(),
                 "backup_project_over_limit",
             ),
             (!snap.repo_root_skips.is_empty(), "backup_project_skipped"),
@@ -1792,6 +1840,10 @@ impl EngramState {
             pause_health.as_ref().map(|(_, sentence)| sentence.as_str()),
             metered_hold,
         );
+        // A sentence that contains the whole text names the folder, too.
+        let folder_text = health_text
+            .names_one_over_limit
+            .then(|| health_text.detail.clone());
         let mut detail = health_text.detail;
         let (session_problems, session_recovery) = session_summary_reasons(&snap);
         let mut summary_reasons = raw_session_problems;
@@ -2072,6 +2124,17 @@ impl EngramState {
                 });
             }
         }
+        let last_saved_at = snap
+            .over_limit
+            .last_saved_at
+            // Nothing can be restored once the backups are being deleted.
+            .filter(|_| wipe_ready_at_ms.is_none())
+            .filter(|_| {
+                problems
+                    .selected
+                    .zip(folder_text.as_deref())
+                    .is_some_and(|((_, sentence), text)| sentence.contains(text))
+            });
         let backup_problem = problems
             .selected
             .map(|(code, sentence)| json!({"code": code, "sentence": sentence}));
@@ -2100,7 +2163,7 @@ impl EngramState {
             "descriptorRejections": snap.descriptor_rejections.iter().map(|(module_id, reason)| json!({"module": module_id, "reason": reason})).collect::<Vec<_>>(),
             "absentPortableSources": snap.absent_sources.iter().map(|source| json!({"entryId": source.entry_id, "reason": source.reason, "everCaptured": source.ever_captured})).collect::<Vec<_>>(),
             "refusedTableExclusions": snap.refused_exclusions.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
-            "repoBackupSkips": snap.repo_limit_skips.iter().chain(snap.repo_root_skips.iter()).map(repo_budget::skip_json).collect::<Vec<_>>(),
+            "repoBackupSkips": snap.over_limit.skips.iter().chain(snap.repo_root_skips.iter()).map(repo_budget::skip_json).collect::<Vec<_>>(),
             "plainFileSkips": snap.plain_file_skips.iter().map(|(entry_id, reason)| json!({
                 "entryId": entry_id,
                 "reason": reason,
@@ -2194,6 +2257,7 @@ impl EngramState {
             metrics,
             summary: Some(summary),
             causes,
+            last_saved_at,
         }
     }
 
@@ -2713,7 +2777,7 @@ impl EngramState {
         let (
             absent_sources,
             refused_exclusions,
-            repo_limit_skips,
+            mut over_limit,
             repo_root_skips,
             plain_file_skips,
             left_out,
@@ -2728,14 +2792,7 @@ impl EngramState {
                 (
                     absent_portable_sources(skips),
                     refused_table_exclusions(skips),
-                    skips
-                        .iter()
-                        .filter(|skip| {
-                            skip.cause
-                                == engram_store::GenerationCaptureSkipCause::RepoOverBackupLimit
-                        })
-                        .cloned()
-                        .collect(),
+                    OverLimit::of(&row),
                     skips
                         .iter()
                         .filter(|skip| repo_problem(skip).is_some())
@@ -2760,7 +2817,7 @@ impl EngramState {
                         (
                             previous.absent_sources.clone(),
                             previous.refused_exclusions.clone(),
-                            previous.repo_limit_skips.clone(),
+                            previous.over_limit.clone(),
                             previous.repo_root_skips.clone(),
                             previous.plain_file_skips.clone(),
                             previous.left_out.clone(),
@@ -2769,6 +2826,19 @@ impl EngramState {
                     .unwrap_or_default()
             }
         };
+        over_limit.last_saved_at =
+            over_limit
+                .skips
+                .first()
+                .zip(enrollment.as_ref())
+                .and_then(|(skip, enrolled)| {
+                    self.last_saved_at(
+                        &skip.entry_id,
+                        enrolled.state.account_id,
+                        enrolled.state.device_pseudonym,
+                        enrolled.keys.as_ref(),
+                    )
+                });
         let last_publish_failure = if startup_refresh {
             self.load_last_publish_failure()
         } else {
@@ -2873,7 +2943,7 @@ impl EngramState {
             descriptor_rejections,
             absent_sources,
             refused_exclusions,
-            repo_limit_skips,
+            over_limit,
             repo_root_skips,
             plain_file_skips,
             left_out,

@@ -439,7 +439,7 @@ fn composite_health_causes_keep_predicate_order_and_stop_at_eight() {
                 vec![("notes/db".into(), "refused".into())];
         }),
         ("backup_project_over_limit", "limit", |s| {
-            s.health_cache.get_mut().unwrap().repo_limit_skips =
+            s.health_cache.get_mut().unwrap().over_limit.skips =
                 vec![skip(Kind::RepoOverBackupLimit)];
         }),
         ("backup_project_skipped", "other", |s| {

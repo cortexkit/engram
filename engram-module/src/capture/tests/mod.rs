@@ -4,6 +4,7 @@ mod config_home;
 mod dedup;
 mod exact_budget;
 mod filled_by_people;
+mod last_saved;
 mod limits;
 mod manifest;
 mod page_maps;

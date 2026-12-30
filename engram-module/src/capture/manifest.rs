@@ -133,6 +133,19 @@ pub(crate) fn local_generation_manifest_entries(
     decode_generation_manifest(row, ks, &wire, &mut fetch_piece)
 }
 
+/// When a backup read each of its entries, in Unix microseconds, from the copy of
+/// its signed contents list on this computer.
+pub(crate) fn local_generation_read_times(
+    row: &engram_store::GenerationRow,
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+) -> Result<std::collections::BTreeMap<String, u64>, String> {
+    let staging_dir = kf.data_dir().join("staging").join(hex16(&row.pub_id));
+    let wire = std::fs::read(staging_dir.join(hex16(&row.manifest_object_id)))
+        .map_err(|error| format!("reading the local manifest: {error}"))?;
+    authenticate_generation_manifest(row, ks, &wire, &|| Ok(None)).map(|root| root.read_times())
+}
+
 pub(crate) fn manifest_object_count_from_entries(entries: &[engram_core::commit::Entry]) -> u64 {
     // Publishing costs one claim/PUT/finalize cycle per distinct payload
     // object. Multiple PageDb runs can name one slab, so counting DataRefs
@@ -364,7 +377,27 @@ impl<'a> CarriedTimes<'a> {
     /// then signs its own time instead. `None` without an earlier backup.
     pub(crate) fn of(&self, entry_id: &str) -> Option<u64> {
         let base = self.base.as_ref()?;
-        let times = self.read.get_or_init(|| {
+        let captured = base.created_at.saturating_mul(1_000_000);
+        Some(self.signed(base).get(entry_id).copied().unwrap_or(captured))
+    }
+
+    /// When `row` read this entry, if `row` is the earlier backup and its signed
+    /// root says so.
+    pub(crate) fn signed_time(
+        &self,
+        row: &engram_store::GenerationRow,
+        entry_id: &str,
+    ) -> Option<u64> {
+        let base = self.base.as_ref()?;
+        (base.pub_id == row.pub_id).then(|| self.signed(base).get(entry_id).copied())?
+    }
+
+    /// The times in the signed root of the earlier backup; empty if it can't be read.
+    fn signed(
+        &self,
+        base: &engram_store::GenerationRow,
+    ) -> &std::collections::BTreeMap<String, u64> {
+        self.read.get_or_init(|| {
             self.published
                 .root(base)
                 .map(|root| root.read_times())
@@ -379,9 +412,7 @@ impl<'a> CarriedTimes<'a> {
                     }
                     Default::default()
                 })
-        });
-        let captured = base.created_at.saturating_mul(1_000_000);
-        Some(times.get(entry_id).copied().unwrap_or(captured))
+        })
     }
 
     pub(crate) fn note(&self, journal: &mut engram_core::staging::Journal, entry_id: &str) {

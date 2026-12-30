@@ -1196,6 +1196,13 @@ action result.
   and the same sentence. While a backup wipe is finishing, the account has no
   backup: the state is `behind` with `code: "publish_backup_wipe_draining"` and
   a sentence that says when backups resume, without `lastBackupAt`.
+  `lastSavedAt` accompanies a `sentence` that names exactly one project folder,
+  file or project and says that it didn't fit into the last backup: the time at
+  which it was last read for a published backup that can still be restored. A
+  backup that took it over from an earlier one doesn't move the time. The member
+  is missing when no such backup is known, when somebody
+  [gave up the last copy](#retired-entry-floors), so that the cloud may delete it
+  at any time, or when this computer can't tell the time.
   `paused: {until?}`
   can also accompany other states. `lastBackupAt` is this computer's latest
   published full backup, if any. A full backup covers every module and every

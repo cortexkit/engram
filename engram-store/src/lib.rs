@@ -61,9 +61,12 @@ mod container_replacement;
 pub use container_replacement::{ComparedCloudCopy, CopyComparison};
 mod enrollment;
 pub use enrollment::*;
+mod earlier_copy;
 mod generation_skip;
 mod publication_extension;
-pub use generation_skip::{GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip};
+pub use generation_skip::{
+    EarlierCopy, GenerationCaptureSkip, GenerationCaptureSkipCause, RepoBackupLimitSkip,
+};
 pub use publication_extension::WaitingReservation;
 pub mod archives;
 pub mod hub_cuts;
@@ -8713,6 +8716,11 @@ mod tests {
                     projected_objects: 73_253,
                     limit: 65_484,
                     carried: true,
+                    earlier_copy: Some(EarlierCopy::InBackup {
+                        generation: 7,
+                        manifest_object_id: [0x41; 16],
+                        read_at_ms: 1_800_000_000_123,
+                    }),
                 }),
             },
         ];

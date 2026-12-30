@@ -87,7 +87,7 @@ internal code, such as `storage_ceiling_exceeded` or `batch_floor`.
 | `409` | `closure_digest_mismatch` | `ClosureDigestMismatch` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
 | `409` | `addition_without_claim` | `AdditionWithoutClaim` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
 | `409` | `claim_batch_conflict` | `ClaimBatchConflict` | Log a writer defect, persist the writer stop and keep all local data; no automatic retry. | `unavailable` |
-| `409` | `too_many_open_claims` | `TooManyOpenClaims` | The session writer has hit the account-wide limit of 64 open or resolving claim batches. The separate limit of 16 applies only to batches for one backup publication. Preserve pending claims and records and retry on the writer's next pass. A slot frees when another batch's objects are committed (by a publish commit or a session CAS), or when an expired batch finishes resolving; a session claim batch expires 15 minutes after it is issued. A preserved claim that expired meanwhile is answered `claim_expired` and handled as in that row. | `unavailable` |
+| `409` | `too_many_open_claims` | `TooManyOpenClaims` | The session writer has hit the account-wide limit of 64 open or resolving claim batches. The separate limit of 32 applies only to batches for one backup publication. Preserve pending claims and records and retry on the writer's next pass. A slot frees when another batch's objects are committed (by a publish commit or a session CAS), or when an expired batch finishes resolving; a session claim batch expires 15 minutes after it is issued. A preserved claim that expired meanwhile is answered `claim_expired` and handled as in that row. | `unavailable` |
 | `409` | `stale_control_head` | `StaleControlHead` | Verify current account context and reconcile the refused CAS against the cloud head before preparing a fresh token. | `unavailable` |
 | `409` | `stale_account_generation` | `StaleAccountGeneration` | Verify current account context and reconcile the refused CAS against the cloud head before re-minting the token with the current generation. | `unavailable` |
 | `409` | `index_expired` | `IndexExpired` | An unfinished index declaration is missing. Retire the unsent publication and replan with fresh object ids from retained input. | `unavailable` |
@@ -160,10 +160,12 @@ transaction. There is no session DO, cross-DO settlement outbox, asynchronous
 settlement acknowledgement or separate roots attestation.
 The account cap of 64 active batches is shared by session and publish batches.
 Both Open and Resolving batches count; their ids block overlapping claims until
-settlement. Replaying an existing batch does not consume another slot. A session
-checkpoint claims all new tails in one batch and its token in a second batch;
-a fold claims its objects and token together. A backlog of tails therefore does
-not fill the claim directory before its own CAS can settle the batches.
+settlement. Replaying an existing batch does not consume another slot. An
+ordinary checkpoint seals the new tails and token first and claims them in one
+batch. Folds, including the first cloud copy of a previously local history,
+also claim their frozen objects and token together.
+Recovery of a previously claimed tail can issue a separate claim for a fresh
+token without claiming the tail again.
 
 A lost CAS reply is not a refusal. Read `container_read` and compare the exact
 candidate sequence, token object id, token digest and signed-header hash before
@@ -209,6 +211,19 @@ locally: advance and persist `claim_seq`, clear that attempt and report
 old object id. Successful upload completion durably stores the plaintext/wire
 bindings and receipt before clearing pending state; token replacement is a
 separate step.
+
+A checkpoint journals the sealed token and exact tail bindings before claiming
+them together. It saves the batch grants before the first PUT and saves each
+upload receipt separately, so a failed PUT does not repeat one already proven.
+The compare-and-swap intent becomes visible in the same store transaction as
+all of its upload receipts. Until then, a released writer that does not support
+claiming a checkpoint's objects together sees only the retained WAL and
+confirmed head and may send a new proposal with fresh IDs. Once that transaction
+is durable, either writer can finish the saved CAS or identify an already-committed
+head by readback.
+A term change or a token PUT collision can leave the slabs valid while requiring
+a replacement token. A refused whole claim or an expired batch cannot prove
+either upload.
 
 ## Writer scenario matrix
 
@@ -1369,8 +1384,9 @@ synchronous triggers and back-to-back backlog cycles. It persists retry
 deadlines across reconstruction and restart, and bounds a `batch_floor` wait to
 30 seconds before re-observation. This pacing is separate from the ordinary
 five-minute flush cycle while bytes are pending. Cover, session handoff,
-trim and checkpoint request an immediate cycle; a remaining backlog starts
-another cycle without waiting five minutes.
+trim and checkpoint request an immediate cycle. A cycle ends at the last record
+admitted when it began: if one pass can't upload that far, the next starts
+without waiting five minutes. Records admitted meanwhile wait for the next cycle.
 
 Device-lease renewal runs independently of the capture/publication guard and
 session upload lock. While any container is busy, the daemon renews the

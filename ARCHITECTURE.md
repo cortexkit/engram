@@ -336,8 +336,10 @@ may not overtake a staged full generation, which uploads first (`publication/wai
 extended attributes and alternate data streams are not captured on any OS;
 Windows lists its own gaps in `SCHEMAS.stage2.md`.
 
-**Object cap.** A generation's closure may hold at most 65,536 objects. The
-capture budgets page-db entries to fit and, when repo entries push it over,
+**Object cap.** Capture creates generations of at most 65,536 objects. The
+publication, read and cleanup paths also accept existing generations of up to
+131,072 objects so a downgrade can finish or restore a backup from a newer
+program. Capture budgets page-db entries to fit and, when repo entries push it over,
 leaves out repo entries largest first (ties by entry id), carrying each one's
 newest published copy if that still fits. It records `repo_over_backup_limit`
 skips, names them in health, and publishes the rest. Module entries are never
@@ -478,11 +480,11 @@ control-head fence; commit pages have a binary body.
    rather than replanning.
 2. `v3.claim_batch` claims only new objects. Batches are keyed by domain, owner
    and sequence key, with a separate random batch id. The singleton active
-   directory lists every Open and Resolving batch; it caps them at 16 per
+   directory lists every Open and Resolving batch; it caps them at 32 per
    reservation and 64 per account, and a replay does not consume another
    slot. `too_many_open_claims` preserves pending work for retry, and a
    zero-length claim is `invalid_input`. 4,096-object batches still cover the
-   65,536-object publication limit. Overlap is checked against the batches the
+   131,072-object publication limit. Overlap is checked against the batches the
    directory names, so a Resolving batch keeps blocking its ids until
    settlement and the check reads at most the capped number of batch rows.
    Claimed bytes come from the reservation's allotment, not a second charge;
@@ -600,7 +602,8 @@ format-2 folds, ESC2 for retention-format writes) stored in a `Slab` envelope.
 A first copy with at least 4 MiB of unbacked WAL and nothing uploaded folds
 directly from the WAL, without uploading tails. Pending bytes normally flush
 on a five-minute cadence; cover, session handoff, trim and checkpoint bypass
-the cadence. A backlog permits back-to-back cycles; an idle released container
+the cadence. What a cycle found at its start may take back-to-back passes, and
+records that arrive meanwhile wait for the next cycle; an idle released container
 makes no requests. An idle container in which every stream was discarded is
 deleted instead of released (`session_runtime/container_removal.rs`). The store
 keeps the offsets and the hash chain, so the stream goes on in a fresh container
