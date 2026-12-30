@@ -19,6 +19,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+mod file_destinations;
 #[cfg(unix)]
 #[path = "handoff_unix.rs"]
 mod platform;
@@ -65,6 +66,7 @@ pub(in super::super) struct ContentRequest<'a> {
     pub restore_id: [u8; 16],
     pub entries: &'a [Entry],
     pub source: &'a dyn ChunkSource,
+    pub file_destinations: &'a [(&'a str, &'a str)],
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -92,7 +94,7 @@ pub(in super::super) enum ContentError {
     #[error("could not encode the restore descriptor within the size limit")]
     EncodeDescriptor,
     #[error("the confirmed restore did not authorize publication")]
-    Authorization(String, String),
+    Authorization(crate::restore_runtime::confirmed::Refusal),
 }
 
 impl From<PrepareFilesError> for ContentError {
@@ -134,6 +136,7 @@ impl StagingTarget {
             restore_id,
             entries,
             source,
+            file_destinations,
         } = request;
         if self.written {
             return Err(ContentError::Write);
@@ -175,6 +178,7 @@ impl StagingTarget {
         }
         let mut output = output_tree(&work, entries, &targets, prepared, |_, _| {})
             .map_err(|_| ContentError::Write)?;
+        file_destinations::normalize(&work, &mut output, file_destinations)?;
         request_sha256(&mut output);
         self.root
             .publish(&mut output)
@@ -377,14 +381,14 @@ pub(in super::super) fn check_private_dir(path: &Path) -> bool {
     platform::Parent::open(path).is_ok()
 }
 
-pub(in super::super) fn inspect_private_dir<T>(
+pub(in super::super) fn inspect_private_dir<T, E: From<io::Error>>(
     path: &Path,
-    inspect: impl FnOnce() -> Option<T>,
-) -> Option<T> {
-    let directory = platform::Parent::open(path).ok()?;
+    inspect: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let directory = platform::Parent::open(path)?;
     let result = inspect()?;
-    directory.check().ok()?;
-    Some(result)
+    directory.check()?;
+    Ok(result)
 }
 
 pub(in super::super) fn flush_private_dir(path: &Path) -> io::Result<()> {

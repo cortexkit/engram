@@ -871,6 +871,10 @@ the trusted local desktop app can use them when enabled. The service owns the
 person's confirmation; Backup and Restore never asks again. Requests cannot
 supply an account, a backup selection, a path, a digest, or key material.
 
+The [recorded restore run answers](engram-module/tests/vectors/engram-restore-run-v1/README.md)
+include management replies and the service exchanges from the local Worker
+test. The fixture IDs, paths and sizes are not inputs for a real restore.
+
 - `engram.restore_ready {restore_run}` returns `{"ready":true}` after the
   service verifies the running plan and acknowledges `restore.backup_ready`.
   Readiness proves the exact backup's structure (its signed root, index pieces
@@ -882,13 +886,19 @@ supply an account, a backup selection, a path, a digest, or key material.
   keys or enroll a computer.
 - `engram.restore_prepare {restore_run,module,check_only?}` starts or returns
   the job for the service's current prepare step. It verifies payloads and
-  publishes to the service's path without replacing an existing folder. It
-  replies with `phase`, `bytes_done`, `bytes_total`, `document_sha256` once
-  prepared, and SQLite check progress while that check advances. A read or
+  publishes to the service's path without replacing an existing folder.
+  For a file destination, it puts one verified file directly in the handoff
+  entry directory under the destination's basename. Folder destinations keep
+  their nested paths. It replies with `phase`, `bytes_done` and `bytes_total`
+  and adds `document_sha256` when prepared. A preparing reply can include SQLite
+  `progress` once SQLite has reported a check callback; this count is not a
+  completion fraction. A read or
   integrity failure is a refusal for that module, not a lost run pin.
   `check_only:true` starts no job and returns `prepared_bytes` for this
   module's complete, verified folder, including after a restart. It counts
-  zero when there is no verified folder and does not change it. With a saved
+  zero when there is no verified folder, including an incomplete folder, and
+  does not change it. It reports `phase:"prepared"` and `document_sha256`
+  for a reusable folder or `phase:"preparing"` otherwise. With a saved
   receipt, checking space or polling a completed job rechecks the document,
   names, types and sizes without rereading payload bytes. A new preparation
   job after a restart still verifies the payload before reusing a folder.
@@ -901,6 +911,13 @@ supply an account, a backup selection, a path, a digest, or key material.
   Background cleanup also releases a forgotten run's pin if the service
   explicitly answers `run_unknown` more than eight days after it last knew
   the run. An unanswered request does not count.
+
+`run_unknown` may carry `detail: {reason:"no_such_run"}` or
+`detail: {reason:"not_running", state}` with the service's state word.
+Missing detail means the reason is not known, not that the run does not exist.
+`folder_unreadable` carries `detail.reason`: `not_ours` if Engram cannot
+establish that this run published the folder, `changed` if the published
+contents no longer verify, or `io` if the folder cannot be read.
 
 Neither the schedule nor `backup.run` starts a capture during an active run.
 An older service without the restore activity query behaves as before.

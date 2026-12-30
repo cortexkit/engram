@@ -63,6 +63,7 @@ impl Fixture {
         stage
             .restore(ContentRequest {
                 progress: &Default::default(),
+                file_destinations: &[],
                 done: None,
                 restore_root: &self.home.join("scratch"),
                 restore_id: [0; 16],

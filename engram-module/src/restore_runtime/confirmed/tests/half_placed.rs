@@ -452,6 +452,49 @@ fn scheduled_capture_uses_the_second_admission_and_reports_a_module_never_backed
         assert_eq!(attempt.outcome_code, None);
         assert_eq!(attempt.consecutive_failures, 0);
         assert_eq!(core.lock().unwrap().requests.len(), 2);
+        assert_eq!(
+            state
+                .capture_environment_derivations
+                .load(Ordering::Relaxed),
+            2,
+            "the failure streak belongs to what the second answer lets the backup read"
+        );
+    });
+}
+
+#[test]
+fn settings_that_are_only_earlier_copies_keep_their_time_and_one_module_alone_is_refused() {
+    let _slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let _cleanup = crate::ProvisionalDirectory::new(home.clone());
+    write_fleet_module(&home, MODULE_NAME, "cingulate/tree", 0x11);
+    let settings = crate::config::config_home().unwrap().join("cortexkit");
+    fs::create_dir_all(&settings).unwrap();
+    fs::write(settings.join("cingulate.jsonc"), b"last good settings").unwrap();
+    let core = idle_service();
+    runtime().block_on(async {
+        let state = connect_with_restore_calls(state, Arc::clone(&core), false);
+        let first = manual(&state).unwrap()["generation"].as_u64();
+        fs::write(settings.join("cingulate.jsonc"), b"half placed settings").unwrap();
+        report(&core, json!([MODULE_NAME]));
+
+        let module = home.join(MODULE_NAME);
+        let refused = manual_with(
+            &state,
+            json!({
+                "captureOnly":true,
+                "descriptorPath":module.join("engram-catalog.json"),
+                "sourceRoot":module,
+            }),
+        );
+        assert_eq!(refused.unwrap_err().0, "restore_unfinished");
+        assert_eq!(Some(newest(&state).device_seq), first);
+
+        let kept = manual(&state).unwrap()["generation"].as_u64();
+        assert_eq!(
+            read_times(&state, kept)["engram/settings"],
+            read_times(&state, first)["engram/settings"]
+        );
     });
 }
 

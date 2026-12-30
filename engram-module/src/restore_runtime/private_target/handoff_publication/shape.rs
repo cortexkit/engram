@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, io, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,15 +24,17 @@ impl FolderShape {
         Tree::staged(dir).map(|tree| tree.shape())
     }
 
-    pub(in crate::restore_runtime) fn matches(&self, root: &Path) -> bool {
-        Self::read_verified(root).is_some_and(|found| found == *self)
+    pub(in crate::restore_runtime) fn matches(&self, root: &Path) -> io::Result<bool> {
+        Ok(Self::read_verified(root)?.is_some_and(|found| found == *self))
     }
 
     /// The shape of a published folder, or `None` if it holds anything but plain
-    /// files and folders, or no document.
-    pub(in crate::restore_runtime) fn read_verified(root: &Path) -> Option<Self> {
-        plain_metadata(&root.join(DESCRIPTOR)).filter(fs::Metadata::is_file)?;
-        Tree::read(root, true).map(|tree| tree.shape())
+    /// files and folders. Keep I/O failures separate from a changed tree.
+    pub(in crate::restore_runtime) fn read_verified(root: &Path) -> io::Result<Option<Self>> {
+        if !plain_metadata(&root.join(DESCRIPTOR))?.is_some_and(|meta| meta.is_file()) {
+            return Ok(None);
+        }
+        Ok(Tree::read(root, true)?.map(|tree| tree.shape()))
     }
 }
 
@@ -78,40 +80,47 @@ impl Tree {
         Some(Self(entries))
     }
 
-    fn read(dir: &Path, root: bool) -> Option<Self> {
+    fn read(dir: &Path, root: bool) -> io::Result<Option<Self>> {
         let mut tree = Self::default();
-        for entry in fs::read_dir(dir).ok()? {
-            let entry = entry.ok()?;
-            let name = entry.file_name().into_string().ok()?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                return Ok(None);
+            };
             if root && name == DESCRIPTOR {
                 continue;
             }
-            let metadata = plain_metadata(&entry.path())?;
+            let Some(metadata) = plain_metadata(&entry.path())? else {
+                return Ok(None);
+            };
             let child = if metadata.is_dir() {
-                Child::Directory(Self::read(&entry.path(), false)?)
+                let Some(child) = Self::read(&entry.path(), false)? else {
+                    return Ok(None);
+                };
+                Child::Directory(child)
             } else if metadata.is_file() {
                 Child::File(metadata.len())
             } else {
-                return None;
+                return Ok(None);
             };
             tree.0.insert(name, child);
         }
-        Some(tree)
+        Ok(Some(tree))
     }
 }
 
-fn plain_metadata(path: &Path) -> Option<fs::Metadata> {
-    let metadata = fs::symlink_metadata(path).ok()?;
+fn plain_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    let metadata = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         // A reparse point can redirect a directory even if its file type
         // appears ordinary to this process.
         if metadata.file_attributes() & 0x400 != 0 {
-            return None;
+            return Ok(None);
         }
     }
-    Some(metadata)
+    Ok(Some(metadata))
 }
 
 #[cfg(test)]
@@ -126,26 +135,29 @@ mod tests {
         fs::write(root.join(DESCRIPTOR), b"{}").unwrap();
         fs::write(root.join("a/one"), b"12").unwrap();
         fs::write(root.join("two"), b"3").unwrap();
-        let shape = FolderShape::read_verified(&root).unwrap();
-        assert!(shape.matches(&root));
+        let shape = FolderShape::read_verified(&root).unwrap().unwrap();
+        assert!(shape.matches(&root).unwrap());
         assert_eq!(serde_json::to_vec(&shape).unwrap().len(), 66);
 
         fs::write(root.join("two"), b"33").unwrap();
-        assert!(!shape.matches(&root));
+        assert!(!shape.matches(&root).unwrap());
         fs::write(root.join("two"), b"4").unwrap();
         // Only sizes are compared; a real preparation checks the contents.
-        assert!(shape.matches(&root));
+        assert!(shape.matches(&root).unwrap());
         fs::rename(root.join("a/one"), root.join("a/b/one")).unwrap();
-        assert!(!shape.matches(&root));
+        assert!(!shape.matches(&root).unwrap());
         fs::rename(root.join("a/b/one"), root.join("a/one")).unwrap();
         fs::remove_dir(root.join("a/b")).unwrap();
         fs::write(root.join("a/b"), b"").unwrap();
-        assert!(!shape.matches(&root));
+        assert!(!shape.matches(&root).unwrap());
         fs::remove_file(root.join("a/b")).unwrap();
         fs::create_dir(root.join("a/b")).unwrap();
-        assert!(shape.matches(&root));
+        assert!(shape.matches(&root).unwrap());
         fs::remove_file(root.join(DESCRIPTOR)).unwrap();
-        assert!(!shape.matches(&root));
+        assert_eq!(
+            shape.matches(&root).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 }

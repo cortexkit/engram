@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -10,7 +10,7 @@ use std::{
 
 use cortexkit_restore::{
     answer::ProgressStatus,
-    folder::{Destination, Handoff, DOCUMENT_NAME},
+    folder::{Destination, FolderError, Handoff, DOCUMENT_NAME},
     plan::{Plan, PlanModule},
     run::{Phase, Step},
 };
@@ -37,8 +37,8 @@ use crate::{
 use super::{
     ack,
     ledger::{Complete, ModuleRecord},
-    now_ms, pin, plan_changed, query_run, refusal, run_unknown, service_refusal, Answer,
-    EngramState, Ledger, Refusal, RunRecord,
+    now_ms, pin, plan_changed, query_run, refusal, run_unknown, run_verification_failed,
+    service_refusal, Answer, EngramState, Ledger, Refusal, RunRecord,
 };
 
 const PREPARED: &str = "restore.prepared";
@@ -72,6 +72,10 @@ pub(super) struct Job {
 }
 
 impl Job {
+    #[cfg(test)]
+    pub(super) fn settled(&self) -> bool {
+        self.answer.lock().unwrap().is_some()
+    }
     #[cfg(test)]
     pub(super) fn failed(&self) -> bool {
         self.answer
@@ -108,11 +112,42 @@ fn prepared(complete: &Complete) -> Value {
         "document_sha256": complete.document_sha256})
 }
 
-fn folder_unreadable() -> Refusal {
-    refusal(
-        "folder_unreadable",
-        "The private restore folder is unavailable or is not the verified handoff for this step.",
-    )
+#[derive(Clone, Copy)]
+enum FolderIssue {
+    NotOurs,
+    Changed,
+    Io,
+}
+
+impl FolderIssue {
+    fn refusal(self) -> Refusal {
+        let reason = match self {
+            Self::NotOurs => "not_ours",
+            Self::Changed => "changed",
+            Self::Io => "io",
+        };
+        refusal(
+            "folder_unreadable",
+            "The private restore folder is unavailable or is not the verified handoff for this step.",
+        ).with_detail(json!({"reason":reason}))
+    }
+
+    fn handoff_error(error: FolderError, otherwise: Self) -> Self {
+        match error {
+            FolderError::Io { .. } | FolderError::DocumentUnreadable { .. } => Self::Io,
+            _ => otherwise,
+        }
+    }
+}
+
+impl From<io::Error> for FolderIssue {
+    fn from(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::NotFound {
+            Self::Changed
+        } else {
+            Self::Io
+        }
+    }
 }
 
 fn missing_step() -> Refusal {
@@ -134,7 +169,7 @@ fn paths_from_step(step: &Step) -> Answer<ModuleRecord> {
         .filter(|path| path.is_absolute() && path.file_name().is_some())
         .ok_or_else(missing_step)?;
     if folder.starts_with(&undo) || undo.starts_with(&folder) {
-        return Err(folder_unreadable());
+        return Err(FolderIssue::Io.refusal());
     }
     Ok(ModuleRecord {
         folder,
@@ -150,7 +185,7 @@ fn verified_folder(
     paths: &ModuleRecord,
     service_digest: Option<&str>,
     verify_payload: bool,
-) -> Option<Complete> {
+) -> Result<Complete, FolderIssue> {
     inspect_private_dir(&paths.folder, || {
         read_verified_folder(run, module, plan, paths, service_digest, verify_payload)
     })
@@ -163,17 +198,26 @@ fn read_verified_folder(
     paths: &ModuleRecord,
     service_digest: Option<&str>,
     verify_payload: bool,
-) -> Option<Complete> {
+) -> Result<Complete, FolderIssue> {
     let saved = paths
         .complete
         .as_ref()
         .map(|complete| complete.document_sha256.as_str());
-    let expected = service_digest.or(saved)?;
+    let expected = service_digest.or(saved).ok_or(FolderIssue::NotOurs)?;
     if saved.is_some_and(|saved| saved != expected) {
-        return None;
+        return Err(FolderIssue::NotOurs);
     }
-    let handoff = Handoff::open(&paths.folder, &module.module).ok()?;
-    let digest = handoff.document_sha256().ok()?;
+    // The verified descriptor establishes ownership; absent or unrelated
+    // descriptors cannot authorize reusing a folder at the same path.
+    match fs::symlink_metadata(paths.folder.join(DOCUMENT_NAME)) {
+        Ok(meta) if meta.is_file() => (),
+        Ok(_) => return Err(FolderIssue::NotOurs),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(FolderIssue::NotOurs),
+        Err(error) => return Err(error.into()),
+    }
+    let unowned = |error| FolderIssue::handoff_error(error, FolderIssue::NotOurs);
+    let handoff = Handoff::open(&paths.folder, &module.module).map_err(unowned)?;
+    let digest = handoff.document_sha256().map_err(unowned)?;
     if digest != expected
         || handoff.restore_run.as_deref() != Some(run)
         || handoff.run.as_deref() != Some(plan.backup.manifest_id.as_str())
@@ -185,48 +229,50 @@ fn read_verified_folder(
             .iter()
             .any(|entry| entry.digest.is_none() || !module.entries.contains(&entry.id))
     {
-        return None;
+        return Err(FolderIssue::NotOurs);
     }
     if let Some((complete, shape)) = paths
         .complete
         .as_ref()
         .and_then(|complete| complete.shape.as_ref().map(|shape| (complete, shape)))
     {
-        if !shape.matches(&paths.folder) {
-            return None;
+        if !shape.matches(&paths.folder)? {
+            return Err(FolderIssue::Changed);
         }
         if !verify_payload {
             // This shape came from verified contents. The space check
             // doesn't read payload again; a new job after restart does.
-            return Some(complete.clone());
+            return Ok(complete.clone());
         }
     }
     // The shared codec verifies referenced entries. There must also be no
     // unreferenced sibling that a placement command could take by mistake.
-    for child in fs::read_dir(&paths.folder).ok()? {
-        let name = child.ok()?.file_name();
+    for child in fs::read_dir(&paths.folder)? {
+        let name = child?.file_name();
         if name != DOCUMENT_NAME
             && !handoff
                 .entries
                 .iter()
                 .any(|entry| name == entry.path.as_str())
         {
-            return None;
+            return Err(FolderIssue::Changed);
         }
     }
     let mut bytes = 0;
-    handoff.verify_with(|read| bytes = read).ok()?;
+    handoff
+        .verify_with(|read| bytes = read)
+        .map_err(|error| FolderIssue::handoff_error(error, FolderIssue::Changed))?;
     if paths
         .complete
         .as_ref()
         .is_some_and(|complete| complete.bytes != bytes)
     {
-        return None;
+        return Err(FolderIssue::Changed);
     }
-    Some(Complete {
+    Ok(Complete {
         document_sha256: digest,
         bytes,
-        shape: Some(FolderShape::read_verified(&paths.folder)?),
+        shape: Some(FolderShape::read_verified(&paths.folder)?.ok_or(FolderIssue::Changed)?),
     })
 }
 
@@ -271,8 +317,8 @@ pub(super) async fn prepare(state: &Arc<EngramState>, call: Call<'_>) -> Answer<
             )
         })
         .await
-        .map_err(|_| folder_unreadable())?;
-        return Ok(check_reply(complete.as_ref()));
+        .map_err(|_| FolderIssue::Io.refusal())?;
+        return Ok(check_reply(complete.as_ref().ok()));
     }
     let paths = paths.ok_or_else(missing_step)?;
     let Some(record) = record else {
@@ -293,7 +339,7 @@ pub(super) async fn prepare(state: &Arc<EngramState>, call: Call<'_>) -> Answer<
         && service_digest.is_none()
         && fs::symlink_metadata(&paths.folder).is_ok()
     {
-        return Err(folder_unreadable());
+        return Err(FolderIssue::NotOurs.refusal());
     }
     let key = (run.to_owned(), module.module.clone());
     let previous = state
@@ -320,8 +366,8 @@ pub(super) async fn prepare(state: &Arc<EngramState>, call: Call<'_>) -> Answer<
                     )
                 })
                 .await
-                .map_err(|_| folder_unreadable())?
-                .ok_or_else(folder_unreadable)?;
+                .map_err(|_| FolderIssue::Io.refusal())?
+                .map_err(FolderIssue::refusal)?;
                 Ok(prepared(&complete))
             }
             Some(Err(error)) => {
@@ -442,31 +488,42 @@ fn materialize(
                 work.service_digest.as_deref(),
                 true,
             )
-            .ok_or_else(folder_unreadable)?,
+            .map_err(FolderIssue::refusal)?,
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return Err(folder_unreadable()),
+        Err(_) => return Err(FolderIssue::Io.refusal()),
     };
     if let Some(complete) = published {
-        let parent = work.paths.folder.parent().ok_or_else(folder_unreadable)?;
-        flush_private_dir(parent).map_err(|_| folder_unreadable())?;
+        let parent = work
+            .paths
+            .folder
+            .parent()
+            .ok_or_else(|| FolderIssue::Io.refusal())?;
+        flush_private_dir(parent).map_err(|_| FolderIssue::Io.refusal())?;
         return Ok((work.ack(), complete));
     }
-    if work.service_digest.is_some()
-        || !check_private_dir(&work.paths.undo)
+    if work.service_digest.is_some() {
+        return Err(FolderIssue::Changed.refusal());
+    }
+    if !check_private_dir(&work.paths.undo)
         || !fs::read_dir(&work.paths.undo).is_ok_and(|mut children| children.next().is_none())
     {
-        return Err(folder_unreadable());
+        return Err(FolderIssue::Io.refusal());
     }
     let data_dir = state
         .keystore
         .as_ref()
-        .ok_or_else(folder_unreadable)?
+        .ok_or_else(|| FolderIssue::Io.refusal())?
         .data_dir();
-    let store = state.store.as_ref().ok_or_else(folder_unreadable)?;
+    let store = state
+        .store
+        .as_ref()
+        .ok_or_else(|| FolderIssue::Io.refusal())?;
     let folder = &work.paths.folder;
-    let parent = folder.parent().ok_or_else(folder_unreadable)?;
-    let name = folder.file_name().ok_or_else(folder_unreadable)?;
+    let parent = folder.parent().ok_or_else(|| FolderIssue::Io.refusal())?;
+    let name = folder
+        .file_name()
+        .ok_or_else(|| FolderIssue::Io.refusal())?;
     let backup = BackupIdentity {
         device: crate::hex_to_16(&work.record.device).ok_or_else(plan_changed)?,
         rank: work.record.rank,
@@ -565,7 +622,7 @@ fn materialize(
                     },
                 )
             };
-            authorize().map_err(|(code, message)| ContentError::Authorization(code, message))
+            authorize().map_err(ContentError::Authorization)
         },
     )
     .map_err(|error| prepare_refusal(error, &run_pin))?;
@@ -605,7 +662,7 @@ async fn check_open(state: &EngramState, work: &WorkAck, document_sha256: &str) 
     let reply = query_run(state, &work.run).await.map_err(service_refusal)?;
     let (_, step) = reply
         .verify_step_for(&work.run, &work.module)
-        .map_err(|_| run_unknown())?;
+        .map_err(|_| run_verification_failed(reply.state))?;
     if reply.plan_sha256.as_deref() != Some(&work.digest)
         || step.phase != Phase::Prepare
         || step.folder.as_ref() != Some(&work.folder)
@@ -710,9 +767,8 @@ fn destinations<'a>(
 fn prepare_refusal(error: PrepareError, run_pin: &CloudRestorePin) -> Refusal {
     match error {
         PrepareError::Publication(PublicationError::Content(ContentError::Authorization(
-            code,
-            message,
-        ))) => (code, message),
+            error,
+        ))) => error,
         PrepareError::SelectedPieceKeyUnavailable
         | PrepareError::Publication(PublicationError::Content(ContentError::KeyUnavailable)) => {
             refusal(
@@ -731,13 +787,12 @@ fn prepare_refusal(error: PrepareError, run_pin: &CloudRestorePin) -> Refusal {
                 "A selected backup object could not be read for this module.",
             )
         }
+        PrepareError::Publication(PublicationError::Occupied) => FolderIssue::NotOurs.refusal(),
         PrepareError::Publication(
-            PublicationError::Occupied
-            | PublicationError::UnsafeParent
-            | PublicationError::InvalidDestination,
+            PublicationError::UnsafeParent | PublicationError::InvalidDestination,
         )
         | PrepareError::InvalidDescriptor
-        | PrepareError::InvalidManagedRun => folder_unreadable(),
+        | PrepareError::InvalidManagedRun => FolderIssue::Io.refusal(),
         PrepareError::MissingDestination => missing_catalog(),
         PrepareError::Publication(PublicationError::Content(
             ContentError::DatabaseDamaged | ContentError::CorruptObject,

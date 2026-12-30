@@ -258,6 +258,13 @@ impl OpenPin {
         self.resources().1.renewal_due()
     }
 
+    #[cfg(test)]
+    pub(super) fn cached_renewal_due(state: &EngramState, run: &str, record: &RunRecord) -> bool {
+        Self::cached(state, run, record)
+            .expect("run has no cached pin")
+            .renewal_due()
+    }
+
     fn cached(state: &EngramState, run: &str, record: &RunRecord) -> Option<Self> {
         state
             .confirmed_restore
@@ -349,7 +356,7 @@ pub(super) fn check_pin(pin: &CloudRestorePin) -> Answer<()> {
 }
 
 pub(super) fn remember_loss(state: &EngramState, run: &str, record: &RunRecord, error: &Refusal) {
-    if error.0 == "restore_pin_lost" && !record.pin_lost {
+    if error.code == "restore_pin_lost" && !record.pin_lost {
         let _ = Ledger::edit(state, |ledger| {
             let Some(current) = ledger
                 .runs
@@ -386,7 +393,7 @@ fn open_or_reacquire(
                     acquired_for_request: None,
                 })
             }
-            Err(error) if error.0 == "restore_pin_lost" => {
+            Err(error) if error.code == "restore_pin_lost" => {
                 remember_loss(state, run, record, &error)
             }
             Err(error) => return Err(error),
@@ -477,7 +484,7 @@ pub(super) async fn ready(
             .map_err(super::service_refusal)?;
         let (fresh_plan, _) = fresh
             .verify_running(&run)
-            .map_err(|_| super::run_unknown())?;
+            .map_err(|_| super::run_verification_failed(fresh.state))?;
         if !record.matches(
             fresh
                 .plan_sha256
