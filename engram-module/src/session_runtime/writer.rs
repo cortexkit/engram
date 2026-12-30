@@ -1298,6 +1298,39 @@ impl EngramState {
             ObjectReadCaller::WriterHead,
         )
         .map_err(|error| ("writer_token_failed".into(), error.into_message()))?;
+        if let Some(request) =
+            super::checkpoint::resume_checkpoint(store, target, ks, session_ref, &base)?
+        {
+            use session::writer::TokenCasPublisher;
+            let mut publisher = session::lease_driver::CloudTokenCasPublisher {
+                object_read_caller: ObjectReadCaller::WriterCommitIndex,
+                keystore: ks,
+                token_claim_seq: 0,
+                store,
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref,
+                account_generation: ks.account_generation,
+            };
+            let last_seq = request.ancestry_header.body.last_seq;
+            match publisher.cas(request) {
+                Ok(()) => store
+                    .put_writer_uploaded_through(session_ref, last_seq)
+                    .map_err(store_error)?,
+                Err(session::writer::UploadError::BatchFloor { retry_after_do_ms }) => {
+                    store
+                        .put_writer_schedule(
+                            session_ref,
+                            session_wall_now_ms().saturating_add(retry_after_do_ms.min(30_000)),
+                            500,
+                        )
+                        .map_err(store_error)?;
+                    return Err(("batch_floor".into(), retry_after_do_ms.to_string()));
+                }
+                Err(error) => return Err(session_upload_error(error, "writer_token_failed")),
+            }
+            return Ok(session::WriterOutcome::Uploaded(0));
+        }
         if let Some((blob, token)) = &base.token {
             let root_seq = store
                 .session_root(session_ref)
@@ -1440,10 +1473,12 @@ impl EngramState {
             .map_err(|error| ("writer_barrier_failed".into(), error.to_string()))?;
         writer.persist_watermark(store).map_err(store_error)?;
         let pending_tail = store.pending_tail_claim(session_ref).map_err(store_error)?;
-        let local_backlog = if first_copy_through.is_none()
-            && no_completed_tails
-            && !pending_tail.is_some_and(|claim| claim.last_seq > head_last_seq)
-        {
+        // A prepared binding found on disk may belong to a released writer's
+        // already accepted claim. Only objects made in this pass can be moved
+        // into a new batch with a different membership.
+        let fresh_tails =
+            no_completed_tails && pending_tail.is_none_or(|claim| claim.last_seq <= head_last_seq);
+        let local_backlog = if first_copy_through.is_none() && fresh_tails {
             writer.local_backlog()
         } else {
             None
@@ -1760,10 +1795,6 @@ impl EngramState {
             )?;
             return Ok(session::WriterOutcome::Uploaded(uploaded));
         }
-        upload_prepared_tails_v3(store, target, ks, session_ref, head_last_seq)?;
-        if !completed.is_empty() {
-            writer_fold_crash_point("after_tail")?;
-        }
         let folded_ids = body
             .folded_commit
             .as_ref()
@@ -1800,6 +1831,24 @@ impl EngramState {
         );
         let token_claim_seq = writer.consume_claim_seq();
         writer.persist_claim_seq(store).map_err(store_error)?;
+        if fresh_tails && !completed.is_empty() {
+            let tails = store
+                .completed_tail_uploads(session_ref)
+                .map_err(store_error)?;
+            super::checkpoint::freeze_checkpoint(
+                store,
+                session_ref,
+                &request,
+                token_claim_seq,
+                tails,
+            )?;
+            super::checkpoint::upload_frozen_checkpoint(store, target, ks, session_ref, &request)?;
+        } else {
+            upload_prepared_tails_v3(store, target, ks, session_ref, head_last_seq)?;
+            if !completed.is_empty() {
+                writer_fold_crash_point("after_tail")?;
+            }
+        }
         let mut publisher = session::lease_driver::CloudTokenCasPublisher {
             object_read_caller: ObjectReadCaller::WriterCommitIndex,
             keystore: ks,

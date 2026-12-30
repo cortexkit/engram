@@ -1518,10 +1518,33 @@ fn stored_tail_restart(id: [u8; 16], case: StoredTailRestart) {
     session::device_lease::alias_fixture(&unreliable, ks.account_id, ks.device_pseudonym);
     store.put_writer_schedule(id, 0, 250).unwrap();
     door_admit(&state, id, 6, b"after").unwrap();
-    let failed = state
-        .drive_session_writer(&unreliable, &ks, id, false)
-        .err()
-        .expect("the pass must fail before saving the tail receipt");
+    // Seed the released writer's pre-CAS shape: it uploaded the prepared
+    // tails before sealing or claiming a token. Keep the restart assertions
+    // about that exact single-tail batch, not a new combined checkpoint.
+    let (key_epoch, bmk) = ks.write_key().unwrap();
+    let now = std::time::Instant::now();
+    let mut legacy = session::writer::WriterLoop::new_with_state(
+        id,
+        session::writer::StoreWalSource::new(store, id),
+        session::lease_driver::CycleTailUploader {
+            inner: session::lease_driver::CloudTailUploader {
+                target: unreliable.clone(),
+                account_id: ks.account_id,
+                account_generation: ks.account_generation,
+                keyset_id: ks.keyset_id,
+                key_epoch,
+                bmk,
+            },
+        },
+        now,
+        store.writer_claim_seq(id).unwrap().unwrap(),
+        store.writer_uploaded_through(id).unwrap().unwrap(),
+    );
+    legacy.barrier().unwrap();
+    legacy.persist_watermark(store).unwrap();
+    assert_eq!(legacy.upload_after_barrier(store, now).unwrap(), 1);
+    let failed = upload_prepared_tails_v3(store, &unreliable, &ks, id, 1)
+        .expect_err("the pass must fail before saving the tail receipt");
     assert_eq!(failed.0, "writer_upload_failed", "{failed:?}");
     let prepared = store.completed_tail_uploads(id).unwrap();
     assert_eq!(prepared.len(), 1, "{prepared:?}");
