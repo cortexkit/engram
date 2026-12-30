@@ -1359,6 +1359,10 @@ without being degraded for it. `git_unavailable` and `repo_git_refused`: a
   for files. `modifiedAt` is omitted because the signed index does not carry
   modification times.
   Browsing uses the published index, not staging or file content.
+  To group rows by module, use `entry`, not `kind`: `repo/…` is part of a
+  project, `engram/settings` is the CortexKit settings, and every other entry
+  belongs to the module named before its first slash. A database that is copied
+  whole has `kind: folder`.
 - **`restoreOptions`** refer to the entry or child in the row.
   Each is `{kind, title, overwrites, operation, params}`. The `to_folder`
   recipe calls `restore.start` with `{device: computer, generation, manifestId,
