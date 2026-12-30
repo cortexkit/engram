@@ -491,7 +491,39 @@ async fn late_damage_omits_the_cloud_sentence_for_local_only_backup() {
     assert_late_damage(&fixture, LOCAL_RUNTIME_DAMAGE).await;
 }
 
-async fn assert_late_damage(fixture: &Fixture, sentence: &str) {
+#[test]
+fn a_boot_recovery_that_found_damage_starts_no_scheduled_work() {
+    let failed = || Ok(Err(ModuleError::Message("boot recovery failed".into())));
+    let fixture = Fixture::new();
+    fixture.migrated();
+    damage_wal_index(&fixture);
+    let state = test_support::startup_restore_state(&fixture.dir.0, &fixture.descriptor);
+    // Without damage the program ends, and the service starts it again.
+    assert!(boot_outcome(&state, failed()).is_err());
+
+    let store = state.store.as_ref().unwrap();
+    assert!(store.session_wal_watermark([1; 16]).is_err());
+    assert!(store.damage_seen());
+    assert!(!boot_outcome(&state, failed()).unwrap());
+}
+
+#[test]
+fn a_store_that_a_newer_version_has_used_still_opens() {
+    let fixture = Fixture::new();
+    fixture.migrated();
+    let conn = rusqlite::Connection::open(&fixture.path).unwrap();
+    conn.execute(
+        "INSERT INTO cortexkit_schema_version(namespace, version, applied_at_unix)
+         SELECT namespace, MAX(version) + 1, 1 FROM cortexkit_schema_version GROUP BY namespace",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    EngramStore::open(&fixture.descriptor).unwrap();
+}
+
+/// Damage a page that no start reads: the first read of saved records finds it.
+fn damage_wal_index(fixture: &Fixture) {
     let conn = rusqlite::Connection::open(&fixture.path).unwrap();
     let page_size: u32 = conn
         .query_row("PRAGMA page_size", [], |row| row.get(0))
@@ -508,6 +540,10 @@ async fn assert_late_damage(fixture: &Fixture, sentence: &str) {
     let mut bytes = std::fs::read(&fixture.path).unwrap();
     bytes[offset] = 0xff; // Not a legal SQLite b-tree page type.
     std::fs::write(&fixture.path, bytes).unwrap();
+}
+
+async fn assert_late_damage(fixture: &Fixture, sentence: &str) {
+    damage_wal_index(fixture);
     let mut wire = Wire::start(fixture).await;
     wire.ready().await;
     wire.bind_management().await;
