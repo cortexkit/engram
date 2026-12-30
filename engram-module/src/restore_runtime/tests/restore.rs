@@ -885,6 +885,55 @@ fn backup_after_an_original_file_restore_omits_retained_sibling_copies_but_keeps
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// A folder of an unfinished restore can end up in a project's own list, by
+/// name or because somebody listed what lay there.
+#[test]
+fn a_listed_path_inside_a_kept_restore_copy_is_not_backed_up() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("project");
+    repos::tests::init_repo(&root, "note.txt\n");
+    let note = root.join("note.txt");
+    std::fs::write(&note, "backed up").unwrap();
+    register_test_roots(&state, vec![root.clone()]);
+    let capture = || {
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap()
+    };
+    let first = capture();
+    std::fs::write(&note, "original before restore").unwrap();
+    state
+        .restore_run(&json!({
+            "generation": first["generation"],
+            "paths": [repos::file_entry_id(&root, "note.txt")],
+            "overwrite": true,
+        }))
+        .unwrap();
+    let journal = state
+        .store
+        .as_ref()
+        .unwrap()
+        .restore_run_summaries()
+        .unwrap();
+    let scratch =
+        engram_core::restore::target_scratch_dir(&note, &hex16(&journal[0].restore_id)).unwrap();
+    std::fs::create_dir_all(scratch.join("kept")).unwrap();
+    std::fs::write(scratch.join("kept").join("old.txt"), "a copy").unwrap();
+    let name = scratch.file_name().unwrap().to_str().unwrap();
+    std::fs::write(root.join(".engram"), format!("note.txt\n{name}/kept/\n")).unwrap();
+
+    let staged = run_journal(&state, &capture());
+    let from_project: Vec<_> = staged
+        .entries
+        .keys()
+        .filter(|id| id.starts_with("repo/"))
+        .collect();
+    assert_eq!(from_project, [&repos::file_entry_id(&root, "note.txt")]);
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// A project can list a single file. A restore replaces only that file, so
 /// nothing would move the log of an old database away from beside it.
 #[test]
