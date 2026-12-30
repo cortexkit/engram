@@ -106,7 +106,7 @@ fn retained_prefix_bytes(
     item: &HubImportItem<'_>,
     generation: Option<i64>,
 ) -> rusqlite::Result<u64> {
-    let live = LiveExtent::read(conn, item)?;
+    let live = LiveExtent::read(conn, item, None)?;
     if !live.retains_prefix(item) {
         return Ok(0);
     }

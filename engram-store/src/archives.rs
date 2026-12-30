@@ -377,7 +377,10 @@ fn writing_archive_source(
     Ok(source)
 }
 
-fn restore_link(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<Option<ArchiveRestoreLink>> {
+pub(crate) fn restore_link(
+    conn: &Connection,
+    id: [u8; 16],
+) -> rusqlite::Result<Option<ArchiveRestoreLink>> {
     let links = crate::hub_cuts::receiver_mode::ReceiverMode::for_cut(conn, id)?.restore_links();
     conn.query_row(
         &format!("SELECT archive_id,ticket_fingerprint,agent_id,participants_json FROM {links} WHERE cut_id=?1"),
