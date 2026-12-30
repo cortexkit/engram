@@ -1,4 +1,5 @@
 use super::{
+    super::confirmed,
     cloud::{Gateway, Proof},
     sources, Backup, Failure, Opened, Result,
 };
@@ -65,12 +66,29 @@ fn cursor_selection(backup: &Backup) -> String {
     crate::hex_bytes(tag.finalize().as_bytes())
 }
 
+pub(super) struct Page {
+    reply: Value,
+    report: Option<Value>,
+}
+
+impl Page {
+    pub(super) async fn answer(
+        self,
+        state: &crate::EngramState,
+    ) -> std::result::Result<Value, confirmed::Refusal> {
+        if let Some(report) = self.report {
+            confirmed::backup_seen(state, report).await?;
+        }
+        Ok(self.reply)
+    }
+}
+
 pub(super) async fn read(
     gateway: &Gateway,
     opened: Arc<Opened>,
     proof: &Proof,
     params: &Params,
-) -> Result<Value> {
+) -> Result<Page> {
     let (row, _) = sources::exact(gateway, proof, &params.backup).await?;
     let root = row.root(gateway, &opened, proof).await?;
     let backup = row.display(&opened, &root.manifest, true);
@@ -93,7 +111,19 @@ pub(super) async fn read(
         let selection = cursor_selection(&params.backup);
         reply["next_cursor"] = json!(format!("{selection}:{end}"));
     }
-    Ok(reply)
+    // A restore plan requires a date. An undated backup can still be inspected,
+    // but it has no dated selection for the service to confirm.
+    let report = reply["backup"].get("made_at_ms").map(|_| {
+        let mut report = reply["backup"].clone();
+        if let Some(source) = root.source {
+            report["machine_id"] = json!(crate::hex16(&source.machine_id));
+            if let Some(id) = source.account_fingerprint {
+                report["fingerprint"] = json!(crate::hex16(&id));
+            }
+        }
+        report
+    });
+    Ok(Page { reply, report })
 }
 
 pub(super) async fn load_pieces(

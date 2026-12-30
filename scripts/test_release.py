@@ -478,7 +478,8 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((self.output / "release-manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest, {"binaries": {"ck-engram": {"reports": self.revision[:12]}},
-                                    "requires_core": "0.25.0", "stores": {"store.db": 83}})
+                                    "requires_core": "0.25.0", "restore": {"how": "nothing"},
+                                    "stores": {"store.db": 83}})
         # The installer refuses a program whose --version lacks this text.
         version = subprocess.check_output([self.program, "--version"], text=True)
         self.assertIn(manifest["binaries"]["ck-engram"]["reports"], version)

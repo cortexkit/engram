@@ -864,6 +864,27 @@ reported as damage: `object_corrupt` for index pieces and `restore_failed`
 from `restore.run` for data objects. `restore_failed` mentions the target parent only when writing the
 scratch tree beside the target failed.
 
+### Restore preview (not enabled)
+
+`engram.restore_sources` lists computers or, with a `device` selector, that
+device's backup history. It does not choose a backup. `engram.restore_inventory`
+reads the exact `device`, `manifest_id` and `commit_hash`, and takes an optional
+`cursor` from the last page for that selection.
+
+Before answering each dated inventory page, Backup and Restore verifies the
+signed root and its index pieces, then tells CortexKit `restore.backup_seen`
+over its registered connection. The report carries the same account, device,
+manifest, commit hash and date as the page. It includes `machine_id` and
+`fingerprint` only when the authenticated backup's source record supplies
+them. Both are 32 lowercase hexadecimal characters. Lists, undated inventories
+and `engram.restore_ready` do not send this report.
+
+An older CortexKit that doesn't know the report still gets an inventory. If
+CortexKit is unavailable or answers unexpectedly, inventory refuses with
+`restore_service_unavailable`. If CortexKit answers `restore_unavailable`,
+inventory refuses with that code. Neither refusal returns contents or clears
+the preview session. See the [recorded preview calls](engram-module/tests/vectors/engram-restore-preview-calls-v1/README.md).
+
 ### Confirmed restore run (not enabled)
 
 These calls are not advertised. Only a direct local program of the account or
