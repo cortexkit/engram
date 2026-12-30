@@ -710,6 +710,58 @@ fn repeated_upload_lapses_report_progress_until_an_upload_finishes() {
 }
 
 #[test]
+fn resumed_upload_lapse_notice_counts_already_confirmed_objects_in_the_total() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xd7) else { return };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    let params = f.with(json!({"workerUrl": proxy.url()}));
+    proxy.set_fault(Some(Box::new(|request| {
+        (request.method == "PUT").then_some(ProxyFault::ClaimExpired)
+    })));
+    let (code, _) = f.state.backup_publish(&params).unwrap_err();
+    assert_eq!(code, engram_store::RESERVATION_ENDED_CODE);
+    proxy.set_fault(None);
+    proxy.take_requests();
+
+    f.write_module(200_001);
+    let staged = f.run(json!({"captureOnly": true})).unwrap();
+    let seq = staged["generation"].as_u64().unwrap();
+    let mut stop = params.clone();
+    stop["testStopAfterFirstUpload"] = json!(true);
+    f.state.backup_publish(&stop).unwrap_err();
+    let claims = proxy
+        .take_requests()
+        .into_iter()
+        .filter_map(|request| request.json_body)
+        .filter(|b| b["request"]["op"] == "v3.claim_batch")
+        .map(|b| b["request"]["claims"].as_array().unwrap().len())
+        .sum::<usize>();
+    let attempt = f.store().publication_attempt(seq).unwrap().unwrap();
+    let confirmed = f
+        .store()
+        .publication_upload_receipts(attempt.pub_id)
+        .unwrap()
+        .len();
+    assert_eq!(confirmed, 1);
+    assert!(claims > confirmed);
+
+    let mut resume = params.clone();
+    resume["testLapseStoredReservation"] = json!(true);
+    let (code, _) = f.state.backup_publish(&resume).unwrap_err();
+    assert_eq!(code, engram_store::RESERVATION_ENDED_CODE);
+    assert!(proxy
+        .take_requests()
+        .iter()
+        .all(|request| request.method != "PUT"));
+    let overview = f.state.backup_overview(&f.params).unwrap();
+    let sentence = overview["sentence"].as_str().unwrap();
+    assert!(
+        sentence.contains(&format!("The last upload sent {confirmed} of {claims} ")),
+        "{sentence}"
+    );
+}
+
+#[test]
 fn backing_up_one_module_uploads_the_waiting_full_backup_first() {
     let _guards = serial();
     let Some(f) = Fixture::new(0xc3) else { return };

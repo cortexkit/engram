@@ -748,9 +748,9 @@ impl EngramState {
         // Journals written before publication could be resumed do not have an immutable cloud plan.
         let Some(engram_core::staging::PublicationPlan {
             mut declaration,
+            upload_ids,
             pin_ids: reused_object_ids,
             expected_head: planned_head,
-            ..
         }) = journal.publication.take()
         else {
             return self.recover_unusable_staging(
@@ -759,6 +759,10 @@ impl EngramState {
                 UnusableStaging::LegacyJournal,
             );
         };
+        // The sealed plan lists every upload except the root manifest. This
+        // total includes objects confirmed before the current attempt started.
+        let upload_total = upload_ids.len() as u64 + 1;
+        drop(upload_ids);
         // The journal lists every file of the backup. That can be tens of
         // megabytes, and an upload can take hours, so what is needed from it
         // later is taken now. The manifest takes its file and database items
@@ -1240,13 +1244,8 @@ impl EngramState {
                         .publication_upload_receipts(attempt.pub_id)
                         .ok()
                         .map(|receipts| receipts.len() as u64);
-                    let total = self
-                        .backup_activity
-                        .snapshot(Some(ks.account_id))
-                        .and_then(|progress| progress["objectsToUpload"].as_u64())
-                        .filter(|&total| {
-                            total > 0 && uploaded.is_none_or(|uploaded| uploaded <= total)
-                        });
+                    let total = Some(upload_total)
+                        .filter(|&total| uploaded.is_none_or(|uploaded| uploaded <= total));
                     self.update_upload_lapses(kf, &ks, |before| {
                         // Retrying local cleanup of this generation isn't a new lapse.
                         if before.count > 0 && before.generation == generation.device_seq {
