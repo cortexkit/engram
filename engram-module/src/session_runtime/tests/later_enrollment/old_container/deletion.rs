@@ -88,6 +88,83 @@ fn saved_copy(state: &EngramState, path: &Path, target: &cloud::CloudTarget, id:
     assert_isolation_display(state, id, Some(true));
 }
 
+#[test]
+fn staged_old_container_deletion_respects_a_new_head_from_the_same_device() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = [0x9a; 16];
+    let (worker, path, state, direct, cloud_params) =
+        held_fixture(3, id).expect("isolated Worker required");
+    saved_copy(&state, &path, &direct, id);
+    let keys = state.enrollment().unwrap();
+    let saved = state
+        .store
+        .as_ref()
+        .unwrap()
+        .pending_old_container_deletions(keys.account_id)
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    let (copy_path, copy) = ceremony_test_state();
+    admit(&copy, id, A, 0, b"agrees").unwrap();
+    install_enrollment(&copy, &keys);
+    session_fix_acquire(&copy, &direct, id);
+    session_fix_pub(&copy, id, engram_store::LeasePubOk::Ok);
+    admit(&copy, id, A, 6, b" newer").unwrap();
+    copy.drive_session_writer(&direct, &keys, id, false)
+        .unwrap();
+    release(&copy, &direct, id);
+    let before = session::device_lease::read(&direct, keys.account_id, id)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(before.holder_device.0, keys.device_pseudonym);
+    assert!(before.released);
+    assert_ne!(
+        before.head.token_object_id.map(|head| head.0),
+        saved.saved_head
+    );
+
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let observed = cloud::CloudTarget::new(proxy.url(), direct.jwt.clone(), None);
+    state.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
+    let requests = proxy.take_requests();
+    assert!(ops(&requests).contains(&READ), "{requests:?}");
+    assert!(
+        !ops(&requests).iter().any(|op| matches!(*op, BIND | REMOVE)),
+        "{requests:?}"
+    );
+    let after = session::device_lease::read(&direct, keys.account_id, id)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(after.head, before.head);
+    assert_eq!(after.bind_gen, before.bind_gen);
+    assert_eq!(
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .pending_old_container_deletions(keys.account_id)
+            .unwrap(),
+        vec![saved]
+    );
+    assert_isolation_display(&state, id, Some(true));
+    copy.settings.test_cloud_url(&worker.base_url());
+    assert_eq!(
+        copy.session_read(&cloud_params).unwrap()["records"],
+        json!([
+            {"stream":A,"offset":0,"walBytes":hex_bytes(b"agrees")},
+            {"stream":A,"offset":6,"walBytes":hex_bytes(b" newer")},
+        ])
+    );
+    close_state_and_remove_dir(copy, &copy_path);
+    close_state_and_remove_dir(state, &path);
+}
+
 fn ops(requests: &[ProxiedRequest]) -> Vec<&str> {
     requests.iter().filter_map(session_operation).collect()
 }

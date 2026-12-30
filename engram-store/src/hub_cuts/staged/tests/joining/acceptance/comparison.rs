@@ -11,6 +11,136 @@ fn accepted(store: &EngramStore) {
     store.release_hub_takeover(CUT).unwrap();
 }
 
+fn set_aside_two_accounts(store: &EngramStore) {
+    queue(store, CUT);
+    let first = item(0, STREAM, &[(1, 1)], b"a");
+    let mut second = item(1, STREAM, &[(2, 1)], b"b");
+    second.session_ref = OTHER;
+    taken(store, CUT, &[first, second], &[b"a", b"b"]);
+    store.accept_hub_takeover(CUT).unwrap();
+    store.release_hub_takeover(CUT).unwrap();
+    for (session, account, head) in [
+        (SESSION, ACCOUNT, [34u8; 16]),
+        (OTHER, OTHER_ACCOUNT, [35u8; 16]),
+    ] {
+        store.with_conn_fenced(|conn| {
+            conn.execute("UPDATE session_container_records SET saved_head=?2,saved_head_account=?3 WHERE session_ref=?1", params![session, head, account])?;
+            Ok(())
+        }).unwrap();
+        let attempt = store
+            .container_comparison(session, account)
+            .unwrap()
+            .unwrap();
+        assert!(store.set_old_container_aside(&attempt, 2).unwrap());
+        assert_eq!(
+            store.session_old_container_status(session).unwrap(),
+            Some(true)
+        );
+    }
+}
+
+fn saved_head(store: &EngramStore, session: [u8; 16]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    store
+        .read_staging(|conn| {
+            conn.query_row(
+        "SELECT saved_head,saved_head_account FROM session_container_records WHERE session_ref=?1",
+        [session], |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+        })
+        .unwrap()
+}
+
+fn assert_gone_reset(path: &str) {
+    let dir = TestStore::new(&format!("old-container-gone-reset-{path}"));
+    let store = EngramStore::open(&dir.descriptor()).unwrap();
+    set_aside_two_accounts(&store);
+    match path {
+        "finished_wipe" => {
+            store.prepare_backup_wipe(ACCOUNT, b"wipe", false).unwrap();
+            let prepared = store.backup_wipe_journal().unwrap().unwrap();
+            store.advance_backup_wipe(&prepared, None).unwrap();
+            let finished = store.backup_wipe_journal().unwrap().unwrap();
+            store.advance_backup_wipe(&finished, None).unwrap();
+        }
+        "adopted_wipe" => {
+            let event = crate::backup_wipe::WipedSession {
+                record: store.session_cloud_record(SESSION).unwrap(),
+                held_here: true,
+            };
+            assert!(store
+                .adopt_backup_wipe(ACCOUNT, b"wipe", "{}", false, &[event])
+                .unwrap());
+        }
+        "credit" => assert!(store.adopt_credit_wipe(ACCOUNT, 7_000).unwrap()),
+        "credit_during_wipe" => {
+            store.prepare_backup_wipe(ACCOUNT, b"wipe", false).unwrap();
+            let journal = store.backup_wipe_journal().unwrap().unwrap();
+            store
+                .close_backup_wipe_after_credit_deletion(&journal, "{}", 7_000, true)
+                .unwrap();
+        }
+        "purge" => {
+            store
+                .put_pending_purge(crate::PendingPurge {
+                    account_id: ACCOUNT,
+                })
+                .unwrap();
+            store.complete_pending_purge(ACCOUNT).unwrap();
+        }
+        "forget" => {
+            let attempt = store
+                .container_comparison(SESSION, ACCOUNT)
+                .unwrap()
+                .unwrap();
+            assert!(attempt.set_aside());
+            assert!(store.forget_gone_old_container(&attempt).unwrap().is_some());
+        }
+        _ => panic!("unknown clear path"),
+    }
+    assert_eq!(
+        store.session_old_container_status(SESSION).unwrap(),
+        Some(false),
+        "{path}"
+    );
+    assert_eq!(saved_head(&store, SESSION), (None, None), "{path}");
+    let scoped = matches!(path, "forget" | "adopted_wipe");
+    assert_eq!(
+        store.session_old_container_status(OTHER).unwrap(),
+        Some(scoped),
+        "{path}"
+    );
+    assert_eq!(
+        saved_head(&store, OTHER),
+        (Some(vec![35; 16]), Some(OTHER_ACCOUNT.to_vec())),
+        "{path}"
+    );
+}
+
+#[test]
+fn old_container_gone_after_finished_wipe() {
+    assert_gone_reset("finished_wipe");
+}
+#[test]
+fn old_container_gone_after_adopted_wipe() {
+    assert_gone_reset("adopted_wipe");
+}
+#[test]
+fn old_container_gone_after_credit_deletion() {
+    assert_gone_reset("credit");
+}
+#[test]
+fn old_container_gone_after_credit_deletion_during_wipe() {
+    assert_gone_reset("credit_during_wipe");
+}
+#[test]
+fn old_container_gone_after_purge() {
+    assert_gone_reset("purge");
+}
+#[test]
+fn old_container_gone_after_forget() {
+    assert_gone_reset("forget");
+}
+
 #[test]
 fn old_container_comparison_binds_unchanged_prefix_but_not_after_discard() {
     use crate::{LeasePubOk, LeaseRow, LeaseState};
