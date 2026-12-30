@@ -1,7 +1,10 @@
 use super::{vault, Failure, Result};
 use engram_core::control::{record_from_bytes, ControlRecord};
 use engram_core::restore_preview::{HEAD_HEADER, SIGNATURE_HEADER};
-use reqwest::{header::HeaderMap, Client, Response, StatusCode};
+use reqwest::{
+    header::{HeaderMap, HeaderValue},
+    Client, Response, StatusCode,
+};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
@@ -64,9 +67,12 @@ impl Gateway {
             .bearer_auth(self.token.jwt.as_str())
             .timeout(self.deadline.saturating_duration_since(Instant::now()));
         if let Some(proof) = proof {
+            let mut signature =
+                HeaderValue::from_str(&proof.signature).map_err(|_| Failure::Unreachable)?;
+            signature.set_sensitive(true);
             request = request
                 .header(HEAD_HEADER, &proof.head)
-                .header(SIGNATURE_HEADER, &proof.signature);
+                .header(SIGNATURE_HEADER, signature);
         }
         tokio::select! {
             biased;

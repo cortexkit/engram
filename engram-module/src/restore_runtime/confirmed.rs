@@ -1,5 +1,6 @@
 //! Backup and Restore's side of a restore that the service already confirmed.
 
+mod join;
 mod ledger;
 mod pin;
 mod preparation;
@@ -21,6 +22,7 @@ use cortexkit_restore::run::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
+use tracing::instrument::WithSubscriber;
 
 use crate::{EngramState, Frame, FrameType};
 use ledger::{Ledger, RunRecord};
@@ -261,6 +263,20 @@ fn valid_run(run: &str) -> bool {
 }
 
 pub(crate) async fn handle(state: &Arc<EngramState>, method: &str, params: Value) -> Answer<Value> {
+    if method == READY {
+        // The reply's caller can go away while readiness is in flight. The
+        // task owns the operation lock through enrollment, pin and the ack.
+        let state = Arc::clone(state);
+        return tokio::spawn(
+            async move { handle_operation(&state, READY, params).await }.with_current_subscriber(),
+        )
+        .await
+        .map_err(|_| pin::cloud_unavailable())?;
+    }
+    handle_operation(state, method, params).await
+}
+
+async fn handle_operation(state: &Arc<EngramState>, method: &str, params: Value) -> Answer<Value> {
     use cortexkit_restore::run::Phase;
 
     let (run, prepare) = if method == PREPARE {
@@ -334,6 +350,9 @@ pub(crate) async fn handle(state: &Arc<EngramState>, method: &str, params: Value
             },
         )
         .await;
+    }
+    if join::ensure_enrollment(state, &run, digest, plan).await? {
+        join::verify_same_plan(state, &run, digest, plan).await?;
     }
     pin::ready(state, run, digest, plan, record).await
 }

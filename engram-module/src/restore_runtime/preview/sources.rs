@@ -226,7 +226,7 @@ pub(super) async fn exact(
     gateway: &Gateway,
     proof: &Proof,
     backup: &Backup,
-) -> Result<CloudBackup> {
+) -> Result<(CloudBackup, bool)> {
     let selectors = [
         ("device", backup.device.as_str()),
         ("manifest_id", &backup.manifest_id),
@@ -240,7 +240,7 @@ pub(super) async fn exact(
             if rows.next().is_some() || !row.matches(backup) || page.next_cursor.is_some() {
                 return Err(Failure::Unreachable);
             }
-            return Ok(row);
+            return Ok((row, page.has_two_control_slots));
         }
         cursor = page.next_cursor;
         if cursor.is_none() {

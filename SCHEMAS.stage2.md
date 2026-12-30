@@ -881,9 +881,14 @@ test. The fixture IDs, paths and sizes are not inputs for a real restore.
   and page maps for the plan), that removal is blocked for all data the plan
   needs, and that the required local keys are available. It does not prove
   that every stored payload byte is readable.
-  The computer must already be enrolled and have working backup keys;
-  otherwise the call refuses with `restore_keys_missing`. It does not recover
-  keys or enroll a computer.
+  An enrolled computer uses its own keys and token. If this computer must
+  join the backup or recover changed keys, the Vault supplies a restore token
+  and a key bound to this run and its exact backup. Before enrollment, Engram
+  opens the selected root and index pieces and checks room for the reset and
+  rekey. Only then does it join and acquire the hold with its new device key.
+  A caller that stops waiting does not cancel the operation. If the run ends
+  after enrollment but before pinning, the computer stays enrolled and the
+  call refuses with `run_unknown`.
 - `engram.restore_prepare {restore_run,module,check_only?}` starts or returns
   the job for the service's current prepare step. It verifies payloads and
   publishes to the service's path without replacing an existing folder.
@@ -915,6 +920,14 @@ test. The fixture IDs, paths and sizes are not inputs for a real restore.
 `run_unknown` may carry `detail: {reason:"no_such_run"}` or
 `detail: {reason:"not_running", state}` with the service's state word.
 Missing detail means the reason is not known, not that the run does not exist.
+`restore_ready` can also refuse `needs_recovery_key` when the recovery key
+must be re-entered, `restore_other_backup` for an enrollment in another
+account (also refused by `restore_sources`), `restore_account_full` when the
+history cannot hold another device, or `restore_account_busy` after repeated
+concurrent history changes. A different run or backup in the Vault answer
+is `plan_changed`. Recovery-copy and availability refusals keep the preview's
+`recovery_uses_old_code`, `recovery_other_key` and `recovery_incomplete`, or
+return `restore_cloud_unavailable` or `restore_vault_unavailable`.
 `folder_unreadable` carries `detail.reason`: `not_ours` if Engram cannot
 establish that this run published the folder, `changed` if the published
 contents no longer verify, or `io` if the folder cannot be read.

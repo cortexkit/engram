@@ -18,12 +18,18 @@ Missing detail means the reason is not known, not that the run doesn't exist.
 - `run_unknown` has `reason: "no_such_run"` when the run is unknown
   (`ready_wrong_run`) or `reason: "not_running"` with the service's `state`
   word when the run is known but not running (`prepare_run_not_running`,
-  `ready_run_stopped_while_pinning`). `ready_service_unsupported` records
+  `ready_run_stopped_while_pinning`, `ready_run_stopped_after_join`). The
+  last case leaves the computer enrolled but creates no pin. `ready_service_unsupported` records
   this code without a known reason.
 - `folder_unreadable` has `reason: "not_ours"` when Engram cannot establish
   ownership of the folder (`prepare_foreign_folder`), `reason: "changed"`
   when a published folder's contents no longer verify (`prepare_failed_once`),
   or `reason: "io"` when the folder cannot be read (`prepare_folder_io`).
+- The fresh-computer readiness cases refuse when the Vault lost the key,
+  replies for a different selection or run, or cannot supply credentials;
+  when the selected backup is gone or its recovery copy cannot be opened;
+  when the computer belongs to another account; and when the history is full
+  or changes on every attempt. None reports `backup_ready` before the pin.
 
 Compare operation names, member names and types, phases, refusal codes and
 which optional members are present. `check_only` is optional (false when

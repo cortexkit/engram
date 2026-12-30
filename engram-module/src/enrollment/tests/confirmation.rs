@@ -69,7 +69,7 @@ impl Recovery {
                 account_id: original.account_id,
                 code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
                 key_epoch: roster.key_epoch,
-                derivation_seed: None,
+                derivation_seed: recovered.reset_nonce,
                 reset_record: Some(control::record_to_bytes(&recovered.reset_record)),
                 rekey_record: None,
             })

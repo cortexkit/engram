@@ -2,7 +2,7 @@
 mod fixture;
 
 use ed25519_dalek::SigningKey;
-use engram_core::control::{record_hash, RecordBody};
+use engram_core::control::{record_hash, verify_append, RecordBody};
 use fixture::{
     assert_chain_tail, assert_head_and_roster, expect, genesis, key, next, pseudonym,
     recovery_append, roster_append, seed_history, start_worker, ACCOUNT,
@@ -179,6 +179,77 @@ fn control_capacity_confirms_reset_at_4088() {
 fn control_capacity_reset_needs_two_slots_and_protects_the_last_one() {
     at_capacity_boundary(4095);
     at_capacity_boundary(4094);
+}
+
+#[test]
+fn control_capacity_accepts_a_second_reset_before_first_rekey() {
+    let Some(mut worker) = start_worker() else {
+        return;
+    };
+    let client = worker.client_for_account(ACCOUNT).unwrap();
+    let (owner, authority, first, second, first_live, second_live) =
+        (key(1), key(2), key(3), key(4), key(5), key(6));
+    let mut chain = vec![genesis(&client, &owner, &authority)];
+    while chain.len() < 4087 {
+        chain.push(next(chain.last().unwrap(), &owner, gc_plan()));
+    }
+    seed_history(&mut worker, &chain);
+    let one = next(
+        chain.last().unwrap(),
+        &authority,
+        reset(&first, &authority, 0),
+    );
+    expect(
+        recovery_append(&client, &one),
+        200,
+        "",
+        "first reset outside reserve",
+    );
+    chain.push(one);
+    let two = next(
+        chain.last().unwrap(),
+        &authority,
+        reset(&second, &authority, 0),
+    );
+    let roster = verify_append(&chain, &two).unwrap();
+    assert_eq!(
+        roster.devices.get(&first.verifying_key().to_bytes()),
+        Some(&pseudonym(&first))
+    );
+    assert_eq!(
+        roster.devices.get(&second.verifying_key().to_bytes()),
+        Some(&pseudonym(&second))
+    );
+    expect(
+        recovery_append(&client, &two),
+        200,
+        "",
+        "second reset in reserve",
+    );
+    let devices = [pseudonym(&owner), pseudonym(&first), pseudonym(&second)];
+    let mut client = client;
+    client
+        .mint_worker_token(ACCOUNT, &second, record_hash(&two), 1)
+        .unwrap();
+    let confirmed_two = next(&two, &second, rekey(&second, &second_live));
+    expect(
+        roster_append(&client, &confirmed_two, &devices),
+        200,
+        "",
+        "second rekey first",
+    );
+    client
+        .mint_worker_token(ACCOUNT, &first, record_hash(&confirmed_two), 1)
+        .unwrap();
+    let confirmed_one = next(&confirmed_two, &first, rekey(&first, &first_live));
+    expect(
+        roster_append(&client, &confirmed_one, &devices),
+        200,
+        "",
+        "first rekey second",
+    );
+    assert_head_and_roster(&client, &confirmed_one, &devices);
+    assert_chain_tail(&client, &[two, confirmed_two, confirmed_one]);
 }
 
 #[test]

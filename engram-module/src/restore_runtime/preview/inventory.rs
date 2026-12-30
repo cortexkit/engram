@@ -3,7 +3,7 @@ use super::{
     sources, Backup, Failure, Opened, Result,
 };
 use engram_core::{
-    commit::{self, AuthenticatedManifest, Entry, ObjRef, PieceKeys, Selection},
+    commit::{self, AuthenticatedManifest, Entry, LoadedManifest, ObjRef, PieceKeys, Selection},
     envelope::{wire_cap, ObjectType},
     restore::{ChunkSource, RestoreError},
     restore_inventory::{inventory, Inventory, InventorySelection},
@@ -71,13 +71,39 @@ pub(super) async fn read(
     proof: &Proof,
     params: &Params,
 ) -> Result<Value> {
-    let row = sources::exact(gateway, proof, &params.backup).await?;
+    let (row, _) = sources::exact(gateway, proof, &params.backup).await?;
     let root = row.root(gateway, &opened, proof).await?;
     let backup = row.display(&opened, &root.manifest, true);
+    let (root, loaded) = load_pieces(gateway, opened, proof, root).await?;
+    let entries = &loaded.entries;
+    let offset = params.offset;
+    if offset != 0 && offset >= entries.len() {
+        return Err(Failure::Invalid);
+    }
+    let mut reply = json!({"backup": backup});
+    number_fields(&mut reply, (&loaded).into(), (root.id, root.len))?;
+    let end = offset.saturating_add(PAGE).min(entries.len());
+    let rows = entries[offset..end]
+        .iter()
+        .map(|entry| describe(entry, &root.manifest, (root.id, root.len)))
+        .collect::<Result<Vec<_>>>()?;
+    reply["entries"] = json!(rows);
+    reply["more"] = json!(end < entries.len());
+    if end < entries.len() {
+        let selection = cursor_selection(&params.backup);
+        reply["next_cursor"] = json!(format!("{selection}:{end}"));
+    }
+    Ok(reply)
+}
+
+pub(super) async fn load_pieces(
+    gateway: &Gateway,
+    opened: Arc<Opened>,
+    proof: &Proof,
+    root: sources::Root,
+) -> Result<(sources::Root, LoadedManifest)> {
     let gateway = gateway.clone();
     let proof = proof.clone();
-    let offset = params.offset;
-    let selection = cursor_selection(&params.backup);
     let handle = tokio::runtime::Handle::current();
     // The verified loader is synchronous. Keep just one piece read in flight
     // and let the async gateway enforce the same deadline and stop signal.
@@ -103,23 +129,7 @@ pub(super) async fn read(
             Selection::All,
         )
         .map_err(|_| read_error.unwrap_or(Failure::Corrupt))?;
-        let entries = &loaded.entries;
-        if offset != 0 && offset >= entries.len() {
-            return Err(Failure::Invalid);
-        }
-        let mut reply = json!({"backup": backup});
-        number_fields(&mut reply, (&loaded).into(), (root.id, root.len))?;
-        let end = offset.saturating_add(PAGE).min(entries.len());
-        let rows = entries[offset..end]
-            .iter()
-            .map(|entry| describe(entry, &root.manifest, (root.id, root.len)))
-            .collect::<Result<Vec<_>>>()?;
-        reply["entries"] = json!(rows);
-        reply["more"] = json!(end < entries.len());
-        if end < entries.len() {
-            reply["next_cursor"] = json!(format!("{selection}:{end}"));
-        }
-        Ok(reply)
+        Ok((root, loaded))
     })
     .await
     .map_err(|_| Failure::Unreachable)?

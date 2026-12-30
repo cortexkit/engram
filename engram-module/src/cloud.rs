@@ -1988,7 +1988,7 @@ fn retrying_with_policy<T>(
         |_| Ok(()),
         || match attempt() {
             Err(AttemptError::Answered(error)) if retryable_reply(&error) => {
-                let detail = format!("{error:?}");
+                let detail = http::gateway_retry_detail(&error);
                 last_unavailable = Some(error);
                 Err(AttemptError::Transport(detail))
             }

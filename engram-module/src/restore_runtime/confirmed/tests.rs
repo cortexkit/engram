@@ -14,6 +14,7 @@ use super::*;
 use crate::{control_flags, keystore::KeystoreFile, test_support::bind_operator, PROTOCOL_VERSION};
 
 mod half_placed;
+mod join;
 mod vectors;
 
 const RUN: &str = "rr_confirmed_fixture";
@@ -1795,6 +1796,7 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
         assert!(ledger::lookup(&state, RUN).unwrap().is_none());
         assert!(first.is_dir() && second.is_dir() && first_undo.is_dir() && second_undo.is_dir());
         samples.service_examples(&core.lock().unwrap());
+        join::record_refusals(&mut samples).await;
         samples.check();
     });
 }

@@ -1,10 +1,12 @@
 //! Read-only restore operations for a computer that may not be enrolled.
 
 mod cloud;
+mod history;
 mod inventory;
+mod join;
 mod sources;
 #[cfg(test)]
-mod tests;
+pub(in crate::restore_runtime) mod tests;
 mod vault;
 
 use crate::{session_offsets_watch::Binding, EngramState};
@@ -20,6 +22,8 @@ use subc_protocol::Principal;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+pub(super) use join::prove_join;
+
 pub(crate) const TRY: &str = "engram.restore_key_try";
 pub(crate) const SOURCES: &str = "engram.restore_sources";
 pub(crate) const INVENTORY: &str = "engram.restore_inventory";
@@ -33,6 +37,8 @@ enum Failure {
     Invalid,
     NeedsKey,
     PlanChanged,
+    OtherBackup,
+    RunNotActive,
     SignIn,
     Waiting,
     Removed,
@@ -69,6 +75,8 @@ impl Failure {
                 "restore_plan_changed",
                 "Choose the backup again to continue.",
             ),
+            Self::OtherBackup => return crate::enrollment::lifecycle::restore_other_backup(),
+            Self::RunNotActive => ("run_unknown", "The requested restore run is not confirmed and running."),
             Self::SignIn => ("account_login_required", "Sign in to see your backups."),
             Self::Waiting => (
                 "computer_waiting",
@@ -153,7 +161,7 @@ pub(crate) fn allowed(method: &str, binding: &Binding, epoch: u32) -> bool {
                 .is_some_and(|app| app.app == "alfonso-desktop"))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Backup {
     device: String,
@@ -243,6 +251,7 @@ pub(crate) struct Runtime {
     retry: Mutex<Option<([u8; 16], Instant)>>,
     #[cfg(test)]
     recorded_vault: Option<Arc<tests::RecordedVault>>,
+    history: history::History,
 }
 
 impl Runtime {
@@ -371,22 +380,13 @@ pub(crate) async fn handle(
 async fn read(state: &EngramState, request: &Request, deadline: Instant) -> Result<Value> {
     let runtime = &state.restore_preview;
     let _lane = runtime.lane.lock().await;
-    #[cfg(test)]
-    let fixture = runtime
-        .recorded_vault
-        .as_ref()
-        .map(|recorded| vault::Vault::Recorded(Arc::clone(recorded)));
-    #[cfg(not(test))]
-    let fixture: Option<vault::Vault> = None;
-    let vault = match fixture {
-        Some(vault) => vault,
-        None => vault::connect(&state.connection_file_path).await?,
-    };
+    let vault = connect_vault(state).await?;
     let result = read_with_vault(state, request, &vault, deadline).await;
     if matches!(
         result,
         Err(Failure::NeedsKey
             | Failure::PlanChanged
+            | Failure::OtherBackup
             | Failure::Removed
             | Failure::Deleted
             | Failure::DeletionPending)
@@ -397,6 +397,23 @@ async fn read(state: &EngramState, request: &Request, deadline: Instant) -> Resu
     result
 }
 
+async fn connect_vault(state: &EngramState) -> Result<vault::Vault> {
+    #[cfg(test)]
+    let fixture = state
+        .restore_preview
+        .recorded_vault
+        .as_ref()
+        .map(|recorded| vault::Vault::Recorded(Arc::clone(recorded)));
+    #[cfg(not(test))]
+    let fixture: Option<vault::Vault> = None;
+    match fixture {
+        Some(vault) => Ok(vault),
+        None => vault::connect(&state.connection_file_path)
+            .await
+            .inspect_err(|_| state.restore_preview.history.clear()),
+    }
+}
+
 async fn read_with_vault(
     state: &EngramState,
     request: &Request,
@@ -405,13 +422,30 @@ async fn read_with_vault(
 ) -> Result<Value> {
     let runtime = &state.restore_preview;
     let key = vault::key(vault, request.key_request()).await?;
+    runtime.history.retain_account(key.account);
+    if matches!(request, Request::Sources(_))
+        && state
+            .reporting_enrollment(false)
+            .map_err(|_| Failure::Unreachable)?
+            .is_some_and(|enrollment| {
+                enrollment.state.cloud_account && enrollment.state.account_id != key.account
+            })
+    {
+        runtime.history.clear();
+        return Err(Failure::OtherBackup);
+    }
     runtime.retry_after(key.account)?;
     let base = state.cloud_address().ok_or(Failure::Unreachable)?;
-    let mut token = Arc::new(runtime.remember_rate(key.account, vault::token(vault).await)?);
+    let mut token = Arc::new(
+        runtime
+            .remember_rate(key.account, vault::token(vault).await)
+            .inspect_err(|_| runtime.history.clear())?,
+    );
     let mut retried_token = false;
     let mut retried_head = false;
     loop {
         if token.account != key.account {
+            runtime.history.clear();
             return Err(Failure::PlanChanged);
         }
         let gateway = cloud::Gateway::new(
@@ -423,7 +457,11 @@ async fn read_with_vault(
         let result = read_cloud(state, request, &gateway, &key, &token).await;
         match result {
             Err(Failure::Token) if !retried_token => {
-                token = Arc::new(runtime.remember_rate(key.account, vault::token(vault).await)?);
+                token = Arc::new(
+                    runtime
+                        .remember_rate(key.account, vault::token(vault).await)
+                        .inspect_err(|_| runtime.history.clear())?,
+                );
                 retried_token = true;
             }
             Err(Failure::Head) if !retried_head => {
@@ -452,7 +490,7 @@ async fn read_cloud(
         // A candidate never borrows the session or the local enrollment.
         // The chain is checked again after the copy download so a concurrent
         // rotation can't turn an answer about yesterday's copy into a verdict.
-        open_current(gateway, key).await?;
+        open_current(runtime, gateway, key).await?;
         return Ok(json!({"state": "opens"}));
     }
     let cached = {
@@ -478,7 +516,7 @@ async fn read_cloud(
         opened
     } else {
         gateway.probe().await?;
-        Arc::new(open_current(gateway, key).await?)
+        Arc::new(open_current(runtime, gateway, key).await?.0)
     };
     let proof = opened.proof(token);
     let result = match request {
@@ -497,13 +535,13 @@ async fn read_cloud(
     result
 }
 
-async fn open_current(gateway: &cloud::Gateway, key: &vault::Key) -> Result<Opened> {
+async fn open_current(
+    runtime: &Runtime,
+    gateway: &cloud::Gateway,
+    key: &vault::Key,
+) -> Result<(Opened, Arc<Vec<engram_core::control::ControlRecord>>)> {
     use engram_core::{account, control, wrapper};
-    let chain = gateway.chain(0).await?;
-    let roster = control::verify_chain(&chain).map_err(|_| Failure::Unreachable)?;
-    if roster.account_id != key.account {
-        return Err(Failure::Unreachable);
-    }
+    let (chain, roster) = runtime.history.latest(gateway, key.account).await?;
     // Both positive and negative verdicts require the current head. Check it
     // even if the copy read failed, because the old locator can be deleted.
     let wire = if roster.wrapper_locator == [0; 32] {
@@ -514,9 +552,7 @@ async fn open_current(gateway: &cloud::Gateway, key: &vault::Key) -> Result<Open
     if let Err(error @ (Failure::RateLimited(_) | Failure::Token)) = &wire {
         return Err(*error);
     }
-    if !gateway.chain(roster.head_seq + 1).await?.is_empty() {
-        return Err(Failure::Head);
-    }
+    runtime.history.verify_tip(gateway, &roster).await?;
     let wire = wire?;
     let frame = wrapper::parse_wrapper_frame(&wire).map_err(|_| Failure::Unreachable)?;
     let Some(id) = frame.recovery_key_id else {
@@ -539,14 +575,17 @@ async fn open_current(gateway: &cloud::Gateway, key: &vault::Key) -> Result<Open
         return Err(Failure::Incomplete);
     }
     let verifier = ManifestVerifier::new(&chain).map_err(|_| Failure::Unreachable)?;
-    let chain = crate::generation_deletions::ReadChain::from_verified(chain);
-    Ok(Opened {
-        roster,
-        payload,
-        verifier,
+    let read_chain = crate::generation_deletions::ReadChain::from_verified(chain.as_ref().clone());
+    Ok((
+        Opened {
+            roster,
+            payload,
+            verifier,
+            chain: read_chain,
+            key_id: id,
+            wire,
+            proof: Mutex::new(None),
+        },
         chain,
-        key_id: id,
-        wire,
-        proof: Mutex::new(None),
-    })
+    ))
 }
