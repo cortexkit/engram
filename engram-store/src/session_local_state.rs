@@ -51,8 +51,9 @@ impl EngramStore {
     pub fn session_writer_candidates(&self) -> Result<Vec<LeaseRow>, EngramStoreError> {
         self.inner.with_conn_snapshot(|conn| {
             let HistoryTables { records, .. } = resolve_history(conn, HistoryScope::AllLive)?;
+            let cloud = cloud_lease_rows(conn, "lease_state")?;
             let mut query = conn.prepare(&format!("{LEASE_SELECT}
-                WHERE state <> 'inactive' OR acquire_id IS NOT NULL
+                WHERE {cloud} AND (state <> 'inactive' OR acquire_id IS NOT NULL
                     OR NOT EXISTS (
                         SELECT 1 FROM writer_fold_state f WHERE f.session_ref=lease_state.session_ref
                         AND f.pending_fold IS NULL AND f.compaction_cursor IS NULL
@@ -70,7 +71,7 @@ impl EngramStore {
                     OR MAX(
                         COALESCE((SELECT MAX(w.seq) FROM {records} w WHERE w.session_ref=lease_state.session_ref),0),
                         COALESCE((SELECT f.floor FROM session_sequence_floors f WHERE f.session_ref=lease_state.session_ref),0)
-                    ) > COALESCE((SELECT u.uploaded_through FROM writer_upload_watermarks u WHERE u.session_ref=lease_state.session_ref),0)
+                    ) > COALESCE((SELECT u.uploaded_through FROM writer_upload_watermarks u WHERE u.session_ref=lease_state.session_ref),0))
                 ORDER BY session_ref"))?;
             let rows = query.query_map([], decode_lease_row)?;
             rows.collect()
@@ -91,8 +92,9 @@ impl EngramStore {
         }
         self.inner.with_conn_snapshot(|conn| {
             let HistoryTables { floors, records, .. } = resolve_history(conn, HistoryScope::AllLive)?;
+            let cloud = cloud_lease_rows(conn, "l")?;
             let busy: bool = conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM lease_state l
-                WHERE {RENEWABLE_STATES} AND (
+                WHERE {RENEWABLE_STATES} AND {cloud} AND (
                     EXISTS (SELECT 1 FROM session_activity_v3 a WHERE a.session_ref=l.session_ref AND a.written_at_ms > ?1)
                     OR EXISTS (SELECT 1 FROM writer_fold_state f WHERE f.session_ref=l.session_ref AND f.compaction_cursor IS NOT NULL)
                     OR EXISTS (SELECT 1 FROM session_hub_receiver_fences h WHERE h.session_ref=l.session_ref)
@@ -133,8 +135,9 @@ impl EngramStore {
     pub fn session_renewable_leases(&self) -> Result<Vec<LeaseRow>, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
+                let cloud = cloud_lease_rows(conn, "lease_state")?;
                 let mut query = conn.prepare(&format!(
-                    "{LEASE_SELECT} WHERE {RENEWABLE_STATES} ORDER BY session_ref"
+                    "{LEASE_SELECT} WHERE {RENEWABLE_STATES} AND {cloud} ORDER BY session_ref"
                 ))?;
                 let rows = query.query_map([], decode_lease_row)?;
                 rows.collect()
@@ -284,3 +287,11 @@ impl EngramStore {
 }
 
 const RENEWABLE_STATES: &str = "state IN ('active', 'uncertain', 'takeover_verify')";
+
+fn cloud_lease_rows(conn: &rusqlite::Connection, lease: &str) -> rusqlite::Result<String> {
+    Ok(if crate::session_history::generations_ready(conn)? {
+        format!("NOT EXISTS (SELECT 1 FROM session_container_records c WHERE c.session_ref={lease}.session_ref)")
+    } else {
+        "true".into()
+    })
+}

@@ -129,24 +129,7 @@ fn find_conflict(mut error: &(dyn std::error::Error + 'static)) -> Option<StoreC
     }
 }
 
-fn put_fold_bytes(
-    conn: &rusqlite::Connection,
-    session_ref: [u8; 16],
-    bytes: &[u8],
-) -> Result<(), rusqlite::Error> {
-    let changed = conn.execute(
-        "INSERT INTO writer_fold_state(session_ref,pending_fold) VALUES(?1,?2)
-         ON CONFLICT(session_ref) DO UPDATE SET
-         cas_sent=CASE WHEN pending_fold IS NULL THEN 0 ELSE cas_sent END,
-         pending_fold=excluded.pending_fold
-         WHERE pending_fold IS NULL OR pending_fold=excluded.pending_fold",
-        params![session_ref, bytes],
-    )?;
-    if changed != 1 {
-        return Err(store_conflict("pending fold cannot be replaced"));
-    }
-    Ok(())
-}
+use hub_cuts::old_container::put_fold_bytes;
 
 fn decode_capture_skips(bytes: Vec<u8>) -> Result<Vec<GenerationCaptureSkip>, rusqlite::Error> {
     serde_json::from_slice(&bytes)
@@ -4621,6 +4604,7 @@ impl EngramStore {
     ) -> Result<(), EngramStoreError> {
         self.require_session_scope(session_ref)?;
         self.with_conn_fenced(|conn| {
+            hub_cuts::old_container::check_cloud_writer(conn, session_ref)?;
             conn.execute(
                 "INSERT INTO writer_claim_watermarks(session_ref,claim_seq) VALUES(?1,?2)
                  ON CONFLICT(session_ref) DO UPDATE SET claim_seq=MAX(claim_seq,excluded.claim_seq)",
@@ -5671,6 +5655,7 @@ impl EngramStore {
     ) -> Result<(), EngramStoreError> {
         self.require_session_scope(claim.session_ref)?;
         self.with_conn_fenced(|conn| {
+            hub_cuts::old_container::check_cloud_writer(conn, claim.session_ref)?;
             let changed = conn.execute(
                 "INSERT INTO pending_tail_claims(session_ref,claim_seq,first_seq,last_seq,object_id,wire_len,wire_b3,account_generation,key_epoch)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
@@ -6011,6 +5996,7 @@ impl EngramStore {
         let bytes =
             serde_json::to_vec(tail).map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         self.with_session_change(Some(tail.claim.session_ref), |conn| {
+            hub_cuts::old_container::check_cloud_writer(conn, tail.claim.session_ref)?;
             hub_cuts::check_hub_writer(conn, tail.claim.session_ref)?;
             if let Some(receipt) = receipt {
                 if receipt.object_id.0 != tail.claim.object_id { return Err(store_conflict("receipt names a different tail")); }
@@ -6038,7 +6024,10 @@ impl EngramStore {
         proof: &engram_core::cloud::v3::session::Uploaded,
     ) -> Result<(), EngramStoreError> {
         self.require_session_scope(session)?;
-        self.with_conn_fenced(|conn| insert_session_receipt_v3(conn, session, proof))
+        self.with_conn_fenced(|conn| {
+            hub_cuts::old_container::check_cloud_writer(conn, session)?;
+            insert_session_receipt_v3(conn, session, proof)
+        })
     }
 
     pub fn session_upload_receipts_v3(

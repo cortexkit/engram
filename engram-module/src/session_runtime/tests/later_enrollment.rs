@@ -5,6 +5,7 @@ use engram_core::session_index::RunningSha256;
 use engram_store::{EngramStore, LeaseState};
 use std::path::Path;
 
+mod old_container;
 mod transfer_start;
 
 const A: &str = "reserved:mc";
@@ -784,6 +785,17 @@ fn take_verified_hub_stream(
     records: &[&[u8]],
     (author, receiver): ([u8; 16], [u8; 16]),
 ) {
+    take_hub_stream(state, cut, id, records, (author, receiver), || {});
+}
+
+fn take_hub_stream(
+    state: &EngramState,
+    cut: [u8; 16],
+    id: [u8; 16],
+    records: &[&[u8]],
+    (author, receiver): ([u8; 16], [u8; 16]),
+    after_queue: impl FnOnce(),
+) {
     use engram_store::{HubImportItem, HubManifestInstall, HubTakeoverRequest};
     let store = state.store.as_ref().unwrap();
     store
@@ -797,6 +809,7 @@ fn take_verified_hub_stream(
             receiver,
         )
         .unwrap();
+    after_queue();
     let mut sha = RunningSha256::new();
     let mut ends = Vec::new();
     let mut payload = Vec::new();
@@ -828,6 +841,7 @@ fn take_verified_hub_stream(
             std::io::Cursor::new(payload.as_slice())
         ))
         .unwrap());
+    store.finish_hub_takeover_parts(cut).unwrap();
 }
 
 fn hub_accept_runs_writer(enroll_after_accept: bool) {

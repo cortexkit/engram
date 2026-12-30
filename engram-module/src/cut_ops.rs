@@ -270,7 +270,9 @@ pub(crate) fn execute_with_identity(
         if let Some(job) = store.hub_takeover(id).map_err(storage)? {
             return match method {
                 "cut.abort" => takeover::abort(state, store, id),
-                "cut.accept" => with_cut_lanes(state, &job.items, || takeover::accept(store, id)),
+                "cut.accept" => {
+                    with_cut_lanes(state, &job.items, || takeover::accept(state, store, &job))
+                }
                 "cut.release" => takeover::release(state, store, id),
                 "cut.read" => takeover::manifest(store, &job),
                 "cut.status" => Ok(takeover::status(&job)),

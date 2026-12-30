@@ -100,7 +100,10 @@ impl SessionBackupStatus {
             .collect();
         let mut phases = std::collections::BTreeMap::new();
         for id in sessions {
-            if self.held_elsewhere.contains(id) || progress.held_elsewhere.contains(id) {
+            if self.held_elsewhere.contains(id)
+                || progress.held_elsewhere.contains(id)
+                || self.not_backed_up.contains_key(id)
+            {
                 continue;
             }
             // Count each session once. An upload in progress does not erase a
@@ -150,6 +153,19 @@ fn session_phase_detail(snap: &HealthSnapshot) -> String {
     if snap.session_backup.lease_read_failed {
         full.push("Session lease status could not be read.".into());
         compact.push("lease status unreadable".into());
+    }
+    let not_backed_up = &snap.session_backup.not_backed_up;
+    if !not_backed_up.is_empty() {
+        let count = not_backed_up.len();
+        let older = not_backed_up.values().filter(|&&older| older).count();
+        full.push(format!("Chats not currently backed up: {count}."));
+        compact.push(format!("{count} not backed up"));
+        if older > 0 {
+            full.push(format!(
+                "Chats with an older copy still in backup: {older}."
+            ));
+            compact.push(format!("{older} with older copies in backup"));
+        }
     }
     let full = full.join(" ");
     if full.chars().count() > HEALTH_DETAIL_LIMIT {
@@ -1503,6 +1519,7 @@ impl EngramState {
             snap.session_history_errors.retain(|id, _| {
                 !snap.session_backup.held_elsewhere.contains(id)
                     && !progress.held_elsewhere.contains(id)
+                    && !snap.session_backup.not_backed_up.contains_key(id)
             });
             let is_held_elsewhere = |id: &[u8; 16]| {
                 snap.session_backup.held_elsewhere.contains(id)
@@ -1517,8 +1534,11 @@ impl EngramState {
             // A lease wait or verification takes display precedence over an error
             // for the same session. Check the raw progress as well so a hidden
             // error cannot be mistaken for normal recovery.
-            let counts =
-                |id: &[u8; 16]| !is_held_elsewhere(id) && !snap.session_backup.is_parked(id);
+            let counts = |id: &[u8; 16]| {
+                !is_held_elsewhere(id)
+                    && !snap.session_backup.is_parked(id)
+                    && !snap.session_backup.not_backed_up.contains_key(id)
+            };
             let upload_failed = progress.upload_errors.keys().any(counts);
             snap.session_upload_fault = progress
                 .upload_errors
@@ -2013,6 +2033,11 @@ impl EngramState {
         });
         if let Some(problem) = backup_problem {
             metrics["backupProblem"] = problem;
+        }
+        if !snap.session_backup.not_backed_up.is_empty() {
+            metrics["sessionBackupNotContinued"] = json!(snap.session_backup.not_backed_up.iter()
+                .map(|(id, older)| json!({"sessionRef": hex16(id), "cloudBackup": false, "olderCopyInBackup": older}))
+                .collect::<Vec<_>>());
         }
         metrics["sessionDoor"] = json!({
             "openOffsetsWatches": self.offsets_watches.open_by_caller(),

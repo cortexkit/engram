@@ -7,6 +7,7 @@ pub(in crate::hub_cuts) fn switch_live_generations(
     row: &CutRow,
     items: &[CutItem],
     sessions: &BTreeSet<[u8; 16]>,
+    account: Option<[u8; 16]>,
 ) -> rusqlite::Result<()> {
     let cut = row.cut_id;
     baseline::check_accept_baselines(conn, cut)?;
@@ -35,6 +36,7 @@ pub(in crate::hub_cuts) fn switch_live_generations(
         // The pointer switch invalidates the verified-head receipt, so read
         // its coverage along with the other old upload state first.
         let covered = upload_coverage(conn, session)?;
+        old_container::reset(conn, cut, session, account)?;
         conn.execute(
             "INSERT INTO session_live_generations(session_ref,generation_id) VALUES(?1,?2)
              ON CONFLICT(session_ref) DO UPDATE SET generation_id=excluded.generation_id",
@@ -43,7 +45,6 @@ pub(in crate::hub_cuts) fn switch_live_generations(
         if needs_cloud_clear(conn, cut, session, covered)? {
             clear_cloud_after_switch(conn, session, covered)?;
         }
-        reset_container_record(conn, cut, session)?;
     }
     Ok(())
 }
@@ -107,20 +108,6 @@ fn clear_cloud_after_switch(
     // an index-only prefix in the old container; clearing local confirmation
     // neither promotes its floor nor claims that the prefix has been lost.
     forget_cloud_records_of(conn, session)
-}
-
-pub(in crate::hub_cuts) fn reset_container_record(
-    conn: &rusqlite::Connection,
-    cut: [u8; 16],
-    session: [u8; 16],
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO session_container_records(session_ref,state,cut_id) VALUES(?1,'not_compared',?2)
-         ON CONFLICT(session_ref) DO UPDATE SET state='not_compared',cut_id=excluded.cut_id,
-             deletion_note_number=NULL,deletion_note_account=NULL",
-        params![session, cut],
-    )?;
-    Ok(())
 }
 
 fn commit_stream(

@@ -1,6 +1,5 @@
 use super::{
-    index_error, session_history, store_conflict, DoorAppend, EngramStoreError, LeaseState,
-    StoreConflict,
+    hub_cuts, index_error, store_conflict, DoorAppend, EngramStoreError, LeaseState, StoreConflict,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -24,13 +23,7 @@ pub(super) fn refusal(
     session: [u8; 16],
     authorized: impl FnOnce(Option<u64>) -> bool,
 ) -> rusqlite::Result<Option<DoorAppend>> {
-    if session_history::generations_ready(conn)?
-        && conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_container_records WHERE session_ref=?1)",
-            [session],
-            |r| r.get::<_, bool>(0),
-        )?
-    {
+    if hub_cuts::old_container::exists(conn, session)? {
         // The accepted cut, not any lease for the old container, authorizes this write.
         return Ok(None);
     }

@@ -139,11 +139,12 @@ fn after_lease_read(session: [u8; 16]) {
 }
 
 fn snapshot(state: &EngramState, session: [u8; 16], stream: &str) -> Result<Value, Value> {
-    let cloud_backup = session_door::checked_enrollment(state)?.is_some();
     let store = state
         .store
         .as_ref()
         .ok_or_else(|| json!({"error":"unavailable"}))?;
+    let cloud_backup = !store.session_has_old_container(session).map_err(storage)?
+        && session_door::checked_enrollment(state)?.is_some();
     let fence = store
         .session_watch_fence(session, cloud_backup, || {
             #[cfg(test)]
