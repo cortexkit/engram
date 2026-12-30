@@ -4,6 +4,11 @@
     "sent_at": "backup.project_run Error detail.causes; degraded control HealthAnswer causes; backup.overview result.causes and backup.overview_watch causes",
     "evidence": "engram-module/src/capture/project.rs: handle; health/mod.rs: health_report_at; backup_app/overview.rs: overview_of_a_gone_account"
   },
+  "account_removal_unclear": {
+    "condition": "More than one computer in the backup matches a computer that was removed from the account.",
+    "sent_at": "degraded control HealthAnswer causes; backup.overview result.causes and backup.overview_watch causes",
+    "evidence": "engram-module/src/enrollment/account_removal.rs: decide_round; health/mod.rs: health_report_at"
+  },
   "archive_cleanup_pending": {
     "condition": "Cleanup after an interrupted archive operation has not finished.",
     "sent_at": "degraded control HealthAnswer causes; backup.overview result.causes and backup.overview_watch causes",
@@ -283,6 +288,11 @@
     "condition": "The current publication was refused by a structured Worker reply that proves the storage ceiling, not just legacy text naming that ceiling.",
     "sent_at": "backup.publish or backup.run, Error detail.causes",
     "evidence": "engram-module/src/publication/mod.rs: has_structured_storage_ceiling; management::tests::refusal_causes::backup::live_worker_storage_ceiling_has_a_cause_on_capture_and_publish"
+  },
+  "quota_above_account_limit": {
+    "condition": "The new storage limit is above the account's maximum.",
+    "sent_at": "engram.quota_set, Error detail.causes",
+    "evidence": "engram-module/src/cloud/quota.rs: account_limit_refusal; backup_app/contract_samples.rs: quota-above-account-limit"
   },
   "quota_below_used": {
     "condition": "The cloud refuses to lower the quota below the stored usage.",

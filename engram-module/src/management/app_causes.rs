@@ -205,7 +205,20 @@ impl<'a> RefusalContext<'a> {
                 Observations::default(),
                 reason.cause(self.app.started),
             ),
-            None => (None, Observations::default(), None),
+            None => (
+                None,
+                Observations {
+                    // This module writes the whole refusal with this code.
+                    maximum: matches!(
+                        code,
+                        Some(OuterCode::Classified("quota_above_account_limit"))
+                    )
+                    .then(|| error["detail"]["maxQuotaBytes"].as_u64())
+                    .flatten(),
+                    ..Observations::default()
+                },
+                None,
+            ),
         };
         let own = causes::entry(
             specific,
@@ -390,7 +403,10 @@ pub(crate) fn undo_refusal_cause(
     let expected = causes::entry(
         None,
         Some(OuterCode::Classified(code)),
-        Observations::default(),
+        Observations {
+            maximum: actual["detail"]["maxQuotaBytes"].as_u64(),
+            ..Observations::default()
+        },
         stage.map(Stage::wire),
     )
     .expect("a recorded refusal cause is active");

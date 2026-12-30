@@ -52,6 +52,8 @@ pub struct Observations<'a> {
     pub last_publish_unix: Option<u64>,
     pub free: Option<u64>,
     pub needed: Option<u64>,
+    /// The most that this account may set as its storage limit.
+    pub maximum: Option<u64>,
     /// The owner of a damaged database entry.
     pub module: Option<&'a str>,
     /// The known name of the device, never its fallback display text.
@@ -67,6 +69,7 @@ impl Observations<'_> {
             "last_upload" => unix_ms(self.last_publish_unix),
             "free" => self.free.map(Value::size),
             "needed" => self.needed.map(Value::size),
+            "maximum" => self.maximum.map(Value::size),
             "module" => self.module.filter(|id| valid_module(id)).map(Value::thing),
             "computer_name" => self
                 .computer_name

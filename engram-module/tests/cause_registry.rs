@@ -26,14 +26,14 @@ fn registry_has_the_pinned_bytes_and_a_sorted_unique_shared_schema() {
     let bytes = registry_bytes().unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "3a7ce641306ae02e4d999b62a7919e9c65541ca901a2fbdeba7992a798e72afb"
+        "e08e1a1471a214fa0191727de4a1f98f09452ba93cfe5ab4a2ff2700954971d9"
     );
     let list = CauseList::parse(bytes).unwrap();
     assert_eq!(list.schema, "cortexkit.causes/v1");
     assert_eq!(list.owner, "engram");
     assert!(list.phrases.is_empty());
-    assert_eq!(list.causes.len(), 93);
-    assert_eq!(list.causes.iter().filter(|def| !def.retired).count(), 86);
+    assert_eq!(list.causes.len(), 95);
+    assert_eq!(list.causes.iter().filter(|def| !def.retired).count(), 88);
     assert!(list
         .causes
         .windows(2)
@@ -198,6 +198,7 @@ fn registry_only_sends_the_typed_values_declared_for_each_code() {
         last_publish_unix: Some(1_730_000_002),
         free: Some(4_096),
         needed: Some(65_536),
+        maximum: Some(100_000_000_000),
         module: Some("owner-1"),
         computer_name: Some("The home computer"),
     };
@@ -215,6 +216,10 @@ fn registry_only_sends_the_typed_values_declared_for_each_code() {
         (
             "not_enough_disk_space",
             json!({"free": 4_096, "needed": 65_536}),
+        ),
+        (
+            "quota_above_account_limit",
+            json!({"maximum": 100_000_000_000u64}),
         ),
         (
             "key_change_needs_person",

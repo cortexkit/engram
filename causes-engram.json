@@ -8,6 +8,11 @@
       "about": "The backup account and its cloud copies were deleted. This computer has stopped making backups. Keep your original files. Set up backup again to protect new changes."
     },
     {
+      "code": "account_removal_unclear",
+      "group": "permission",
+      "about": "More than one computer in this backup matches a computer that was removed from your account. Check your computers and remove the right one from the backup."
+    },
+    {
       "code": "archive_cleanup_pending",
       "group": "wait",
       "about": "The computer hasn’t finished cleaning up after an interrupted archive operation. It will try again. Keep the archive files in place."
@@ -355,6 +360,18 @@
       "code": "publish_storage_ceiling_exceeded",
       "group": "limit",
       "about": "The upload would exceed your cloud storage limit. The cloud doesn’t have this new backup. Raise the limit or free space in cloud storage. Keep the files on this computer."
+    },
+    {
+      "code": "quota_above_account_limit",
+      "group": "limit",
+      "about": "The new storage limit is above what one account can store for now. Choose a lower limit. Write to help@cortexkit.io if you need more.",
+      "values": [
+        {
+          "name": "maximum",
+          "type": "size",
+          "optional": true
+        }
+      ]
     },
     {
       "code": "quota_below_used",

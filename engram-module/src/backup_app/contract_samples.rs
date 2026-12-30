@@ -328,6 +328,11 @@ impl Samples<'_> {
             ),
             ("delete-newest", "restore_point_is_newest", Some(Before)),
             ("job-watch-unknown", "unknown_job", None),
+            (
+                "quota-above-account-limit",
+                "quota_above_account_limit",
+                Some(Before),
+            ),
             ("quota-below-used", "quota_below_used", Some(Uncertain)),
             ("restore-busy", "busy", Some(Before)),
             (
@@ -2095,6 +2100,9 @@ async fn quota_replies(route: &mut Route, samples: &mut Samples<'_>) {
     assert_eq!(reply["message"], "One account can store at most 100 GB for now. Write to help@cortexkit.io if you need more.");
     assert_eq!(reply["detail"]["maxQuotaBytes"], 100_000_000_000u64);
     assert_eq!(reply["detail"]["quotaBytes"], request["quotaBytes"]);
+    assert!(reply["detail"]["causes"][0]["values"]["maximum"]
+        .to_string()
+        .contains("100000000000"));
     samples
         .replies
         .get_mut("quota-above-account-limit")

@@ -531,6 +531,14 @@ fn duplicate_registration_leaves_both_computers_and_reports_it_to_health() {
         .health_report()
         .1
         .contains(account_removal::AMBIGUOUS_SENTENCE));
+    // Without a listed reason, the apps have no translated words for it.
+    assert!(engram_module::causes::entry(
+        Some(account_removal::AMBIGUOUS),
+        None,
+        Default::default(),
+        None
+    )
+    .is_some());
 }
 
 #[test]
