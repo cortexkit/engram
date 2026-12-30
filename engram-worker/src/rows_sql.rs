@@ -221,11 +221,21 @@ pub fn wall_clock_ms() -> u64 {
 pub struct PhaseTally {
     pub sql_statements: AtomicU64,
     pub apply_ms: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    pub cleanup_chunk_bytes: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    pub mark_verified_bytes: AtomicU64,
 }
 
 impl PhaseTally {
     fn count_statement(&self) {
         self.sql_statements.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn count_cleanup_chunk(&self, bytes: usize) {
+        self.cleanup_chunk_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 }
 

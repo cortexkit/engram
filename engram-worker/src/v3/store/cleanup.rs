@@ -104,7 +104,7 @@ impl<'s, 'a, B: SqlBackend> Input<'s, 'a, B> {
             let mut params = vec![SqlParam::Integer(chunk)];
             params.extend(self.source.epoch.map(SqlParam::Integer));
             self.store
-                .query::<Chunk>(
+                .query_cleanup_chunks(
                     &format!(
                         "SELECT chunk,bytes FROM {} WHERE chunk=?{predicate}",
                         self.source.table
@@ -158,7 +158,7 @@ impl<'s, 'a, B: SqlBackend> Input<'s, 'a, B> {
             } else {
                 ""
             };
-            let page = self.store.query::<Chunk>(
+            let page = self.store.query_cleanup_chunks(
                 &format!(
                     "SELECT chunk,bytes FROM {} WHERE chunk>?{predicate} ORDER BY chunk LIMIT 5",
                     self.source.table
@@ -179,6 +179,19 @@ impl<'s, 'a, B: SqlBackend> Input<'s, 'a, B> {
         } else {
             Ok(None)
         }
+    }
+}
+
+impl<B: SqlBackend> SqlStore<'_, B> {
+    fn query_cleanup_chunks(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Chunk>> {
+        let chunks = self.query::<Chunk>(sql, params)?;
+        #[cfg(feature = "test-hooks")]
+        self.rows
+            .counting()
+            .counters()
+            .phases
+            .count_cleanup_chunk(chunks.iter().map(|chunk| chunk.bytes.len()).sum());
+        Ok(chunks)
     }
 }
 

@@ -51,6 +51,8 @@ mod request_history;
 mod roster_reads;
 #[path = "v3_cost/session_receipts.rs"]
 mod session_receipts;
+#[path = "v3_cost/sweep.rs"]
+mod sweep;
 
 const WIRE: u64 = 64;
 const FLOOR_INDEX_WRITES: u64 = 2;

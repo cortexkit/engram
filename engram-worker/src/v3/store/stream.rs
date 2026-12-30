@@ -855,6 +855,13 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             }
             Ok(())
         })?;
+        #[cfg(feature = "test-hooks")]
+        self.rows
+            .counting()
+            .counters()
+            .phases
+            .mark_verified_bytes
+            .fetch_add(r.len, std::sync::atomic::Ordering::Relaxed);
         r.finish()?;
         Ok(Some(mark))
     }
