@@ -64,7 +64,7 @@ impl EngramStore {
         restored_author: Option<(&str, [u8; 16])>,
         encode_detail: impl FnOnce() -> Result<Vec<u8>, serde_json::Error>,
     ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
+        self.with_restore_location_change(restore_id, |conn| {
             let shared: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM restore_run_details WHERE restore_id=?1)",
                 params![restore_id],

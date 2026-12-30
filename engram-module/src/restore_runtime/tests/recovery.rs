@@ -2595,7 +2595,7 @@ fn committed_run_with_sibling_copies(
 }
 
 #[test]
-fn restore_housekeeping_reads_each_run_once_however_many_copies_it_kept() {
+fn restore_housekeeping_reuses_finished_locations_but_rereads_states() {
     use rusqlite::trace::TraceEvent;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2610,7 +2610,9 @@ fn restore_housekeeping_reads_each_run_once_however_many_copies_it_kept() {
 
         let reads = |run: &mut dyn FnMut()| {
             let details = Arc::new(AtomicUsize::new(0));
+            let states = Arc::new(AtomicUsize::new(0));
             let observed = Arc::clone(&details);
+            let observed_states = Arc::clone(&states);
             store
                 .with_test_sql_trace(
                     move |event| {
@@ -2618,12 +2620,18 @@ fn restore_housekeeping_reads_each_run_once_however_many_copies_it_kept() {
                             if sql.contains("SELECT detail_blob FROM restore_run_details") {
                                 observed.fetch_add(1, Ordering::Relaxed);
                             }
+                            if sql.contains("SELECT entry_id, state") {
+                                observed_states.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     },
                     run,
                 )
                 .unwrap();
-            details.load(Ordering::Relaxed)
+            (
+                details.load(Ordering::Relaxed),
+                states.load(Ordering::Relaxed),
+            )
         };
 
         let mut status = json!(null);
@@ -2632,7 +2640,14 @@ fn restore_housekeeping_reads_each_run_once_however_many_copies_it_kept() {
             status = state.pre_restore_copies_status(&runs);
             assert_eq!(state.unconsented_restore_copies_status(&runs), json!([]));
         });
-        assert_eq!(status_reads, 1, "{count} copies");
+        assert_eq!(status_reads, (1, 1), "{count} copies on the first pass");
+        assert_eq!(
+            reads(&mut || {
+                state.restore_run_statuses().unwrap();
+            }),
+            (0, 1),
+            "{count} copies on the next status pass"
+        );
         let status = status.as_array().unwrap();
         assert_eq!(status.len(), count);
         for copy in status {
@@ -2646,7 +2661,7 @@ fn restore_housekeeping_reads_each_run_once_however_many_copies_it_kept() {
         for look in [expired, expired + EXPIRED_COPY_SECOND_LOOK_SECS] {
             assert!(sweep.removed_pre_restore_copies.is_empty());
             let sweep_reads = reads(&mut || sweep = state.sweep_restore_retention(look));
-            assert_eq!(sweep_reads, 1, "{count} copies");
+            assert_eq!(sweep_reads, (0, 1), "{count} copies on the retention pass");
         }
         assert_eq!(
             std::collections::BTreeSet::from_iter(sweep.removed_pre_restore_copies),
