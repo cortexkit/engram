@@ -1137,6 +1137,15 @@ fn walk_session_headers(
 ) -> Result<Vec<engram_core::cloud::token::AncestryHeader>, TokenReadError> {
     use engram_core::cloud::token::{decode_header_archive, AncestryHeader};
     use TokenReadError::{Gone, Unavailable, Untrusted};
+    let classify_archive = |error: session::state::FoldReadError| {
+        if matches!(caller, ObjectReadCaller::ReplacementReadback) {
+            error.into()
+        } else {
+            // Ordinary lease verification has always deferred on unreadable
+            // archives. Replacement read-back needs the more precise verdict.
+            Unavailable(error.to_string())
+        }
+    };
     let token_seq = status["tokenSeq"]
         .as_u64()
         .ok_or_else(|| Unavailable("session token sequence missing".into()))?;
@@ -1186,7 +1195,7 @@ fn walk_session_headers(
                 cache,
                 caller,
             )
-            .map_err(Unavailable)?;
+            .map_err(classify_archive)?;
             if let Some(reference) = chain
                 .first()
                 .and_then(|head| head.body.folded_commit.as_ref())
@@ -1196,15 +1205,21 @@ fn walk_session_headers(
                     _ => caller,
                 };
                 archives.extend(
-                    session::state::archive_refs_cached(target, ks, reference, cache, index_caller)
-                        .map_err(Unavailable)?,
+                    session::state::archive_refs_classified(
+                        target,
+                        ks,
+                        reference,
+                        cache,
+                        index_caller,
+                    )
+                    .map_err(classify_archive)?,
                 );
             }
             archives.sort_by_key(|r| r.object_id);
             archives.dedup_by_key(|r| r.object_id);
             let mut encoded = Vec::new();
             for reference in archives {
-                let raw = session::state::read_reference_cached(
+                let raw = session::state::read_reference_classified(
                     target,
                     ks,
                     &reference,
@@ -1212,7 +1227,7 @@ fn walk_session_headers(
                     cache,
                     caller,
                 )
-                .map_err(Unavailable)?;
+                .map_err(classify_archive)?;
                 encoded.extend(
                     decode_header_archive(&raw)
                         .map_err(|e| Untrusted(format!("archive headers: {e:?}")))?,

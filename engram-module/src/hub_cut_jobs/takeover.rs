@@ -912,6 +912,8 @@ pub(crate) async fn import_and_observe_spool_for_test(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::continuation::accept_open_replacement_move_for_test;
 
 #[cfg(test)]
 mod source_tests {

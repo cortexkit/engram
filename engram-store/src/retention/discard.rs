@@ -593,6 +593,9 @@ impl EngramStore {
         stream: &str,
     ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
+            if !container_replacement::finished_cloud_copy(conn, session)? {
+                return Ok(false);
+            }
             let HistoryTables { index, records, .. } = resolve_history(conn, HistoryScope::Live(session))?;
             let Some((target, cursor)) = conn.query_row(
                 "SELECT target,prune_cursor FROM session_discard_requests

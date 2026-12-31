@@ -193,7 +193,7 @@ pub(super) fn first_copy_records(
     }
     for (label, (floor, seen)) in offsets {
         let covered = store
-            .session_stream_covered_offset(session, &label, through)
+            .session_stream_indexed_offset(session, &label, through)
             .map_err(|e| e.to_string())?
             .unwrap_or(0)
             .max(floor);
@@ -268,7 +268,7 @@ pub(super) fn fold_state(
             }
             if seed_floors {
                 let end = store
-                    .session_stream_covered_offset(body.session_ref, &label, body.last_seq)
+                    .session_stream_indexed_offset(body.session_ref, &label, body.last_seq)
                     .map_err(|e| e.to_string())?
                     .unwrap_or(0);
                 let mut stream = stream(label, end);
@@ -285,7 +285,7 @@ pub(super) fn fold_state(
                 continue;
             }
             let end = store
-                .session_stream_covered_offset(body.session_ref, &label, body.last_seq)
+                .session_stream_indexed_offset(body.session_ref, &label, body.last_seq)
                 .map_err(|e| e.to_string())?
                 .unwrap_or(0);
             streams.push(stream(label, end));

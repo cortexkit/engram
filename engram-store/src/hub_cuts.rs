@@ -538,6 +538,7 @@ fn grant_staged_authority_on_abort(
 pub(crate) fn preserve_local_session_state(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     preserve_local_history(conn, None)?;
     record_dropped_lease_authority(conn, None)?;
+    crate::container_replacement::clear_replacements(conn, None, true)?;
     container_removal::hold_unfinished(conn)?;
     expire_unfinished_handoffs(conn, None)
 }
@@ -668,6 +669,15 @@ pub(crate) fn clear_cloud_records_of(
 fn forget_cloud_records_of(conn: &rusqlite::Connection, session: [u8; 16]) -> rusqlite::Result<()> {
     expire_unfinished_handoffs(conn, Some(session))?;
     for table in cloud_session_tables(conn)? {
+        // A rebind may forget provisional records but only replacement
+        // reconciliation may remove the fence that protects the local copy.
+        if table == crate::container_replacement::TABLE {
+            conn.execute(
+                "UPDATE session_container_replacements SET deferred_wal_floor=0 WHERE session_ref=?1",
+                [session],
+            )?;
+            continue;
+        }
         conn.execute(
             &format!("DELETE FROM \"{table}\" WHERE session_ref=?1"),
             [session],
@@ -2645,6 +2655,9 @@ pub(crate) fn prune_uploaded_wal(
     retention_floor: u64,
     local_prefixes: &[retention::LocalWalPrefix],
 ) -> rusqlite::Result<()> {
+    if !crate::container_replacement::finished_cloud_copy(conn, session)? {
+        return crate::container_replacement::defer_fold_pruning(conn, session, retention_floor);
+    }
     let history = resolve_history(conn, HistoryScope::Live(session))?;
     let HistoryTables {
         records,

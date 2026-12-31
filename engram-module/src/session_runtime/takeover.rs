@@ -512,7 +512,7 @@ pub(crate) fn verify_local_session_extension(
         // A local suffix must start after the cloud sequence head, not occupy
         // a gap that the cloud has already signed as covered by its floors.
         let covered = store
-            .session_stream_covered_offset(session_ref, label, token.body.last_seq)
+            .session_stream_indexed_offset(session_ref, label, token.body.last_seq)
             .map_err(store_error)?
             .unwrap_or(0);
         if covered > heads.get(label).copied().unwrap_or(0) {
@@ -1000,12 +1000,14 @@ pub(crate) fn reconstruct_archive_index_cached(
     archive_ids: &[[u8; 16]],
     cache: Option<&session::read_cache::ReadCache>,
     caller: ObjectReadCaller,
-) -> Result<Vec<engram_core::cloud::token::ObjRef>, String> {
+) -> Result<Vec<engram_core::cloud::token::ObjRef>, session::state::FoldReadError> {
+    use session::state::FoldReadError::{Gone, Mismatch, Unavailable};
     let mut references = Vec::with_capacity(archive_ids.len());
     for object_id in archive_ids {
         let cached = cache
             .map(|cache| cache.get(*object_id))
-            .transpose()?
+            .transpose()
+            .map_err(Unavailable)?
             .flatten();
         let was_cached = cached.is_some();
         let wire = match cached {
@@ -1014,20 +1016,22 @@ pub(crate) fn reconstruct_archive_index_cached(
                 wire
             }
             None => target
-                .get_object(object_id, caller)
-                .map_err(|error| format!("header archive fetch failed: {error:?}"))?
-                .ok_or_else(|| "header archive is absent from object storage".to_string())?,
+                .read_session_history_object(object_id, caller)
+                .map_err(|error| Unavailable(format!("header archive fetch failed: {error:?}")))?
+                .ok_or_else(|| Gone("header archive is absent from object storage".into()))?,
         };
         let header = engram_core::envelope::parse_header(&wire)
-            .map_err(|_| "header archive envelope is malformed".to_string())?;
+            .map_err(|_| Mismatch("header archive envelope is malformed".into()))?;
         if header.object_type != session::state::SESSION_ARCHIVE_OBJECT_TYPE
             || header.encoding != engram_core::envelope::Encoding::Raw
         {
-            return Err("header archive has an unexpected envelope context".into());
+            return Err(Mismatch(
+                "header archive has an unexpected envelope context".into(),
+            ));
         }
         let bmk = ks
             .bmk_for_epoch(header.key_epoch)
-            .ok_or("header archive key is unavailable")?;
+            .ok_or_else(|| Unavailable("header archive key is unavailable".into()))?;
         let context = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -1036,11 +1040,12 @@ pub(crate) fn reconstruct_archive_index_cached(
             key_epoch: header.key_epoch,
             encoding: header.encoding,
         };
-        let raw = engram_core::envelope::open(&bmk, &context, &wire)
-            .map_err(|error| format!("header archive authentication failed: {error:?}"))?;
+        let raw = engram_core::envelope::open(&bmk, &context, &wire).map_err(|error| {
+            Mismatch(format!("header archive authentication failed: {error:?}"))
+        })?;
         if !was_cached {
             if let Some(cache) = cache {
-                cache.put(*object_id, &wire)?;
+                cache.put(*object_id, &wire).map_err(Unavailable)?;
             }
         }
         references.push(engram_core::cloud::token::ObjRef {

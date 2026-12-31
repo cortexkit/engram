@@ -484,9 +484,9 @@ pub(crate) fn save_released_cut(
 
 #[derive(serde::Serialize)]
 pub(crate) struct LocalWalPrefix {
-    stream: String,
-    from: u64,
-    through: u64,
+    pub(crate) stream: String,
+    pub(crate) from: u64,
+    pub(crate) through: u64,
 }
 
 pub(crate) fn write_confirmed_state(
@@ -509,6 +509,15 @@ fn write_confirmed_state_inner(
     } = history;
     validate_state(state)?;
     let old = confirmed_state(conn, session)?;
+    if !container_replacement::finished_cloud_copy(conn, session)? {
+        if let Some(old) = &old {
+            validate_successor(state, old)?;
+        }
+        // The writer needs the signed state to continue the head, not to
+        // change the local floors against which read-back will compare it.
+        save_confirmed_state(conn, session, state)?;
+        return Ok(Vec::new());
+    }
     if let Some(old) = &old {
         validate_successor(state, old)?;
         for id in old
@@ -606,9 +615,18 @@ fn write_confirmed_state_inner(
         }
     }
     container_removal::forget(conn, session)?;
+    save_confirmed_state(conn, session, state)?;
+    Ok(retained)
+}
+
+fn save_confirmed_state(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    state: &SessionConfirmedState,
+) -> rusqlite::Result<()> {
     let bytes = serde_json::to_vec(state).map_err(|e| index_error(&e.to_string()))?;
     conn.execute("INSERT INTO session_confirmed_state(session_ref,data) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET data=excluded.data",params![session,bytes])?;
-    Ok(retained)
+    Ok(())
 }
 
 fn has_local_wal_prefix(
@@ -750,7 +768,11 @@ fn trim_status_with_read_floor(
     stream: &str,
 ) -> rusqlite::Result<(SessionTrimStatus, u64)> {
     let (committed, local) = committed_and_read_floor(conn, session, stream)?;
-    let committed_floor = committed.unwrap_or(0);
+    let committed_floor = if container_replacement::finished_cloud_copy(conn, session)? {
+        committed.unwrap_or(0)
+    } else {
+        0
+    };
     let requested: Option<i64> = conn
         .query_row(
             "SELECT requested_floor FROM session_trim_requests WHERE session_ref=?1 AND stream=?2",
@@ -802,6 +824,9 @@ fn check_trim(
         return Err(store_conflict("trim_cut_reserved"));
     }
     active_unfenced(conn, session)?;
+    if !container_replacement::finished_cloud_copy(conn, session)? {
+        return Err(store_conflict("trim_checkpoint_uncovered"));
+    }
     let mirror =
         confirmed_state(conn, session)?.ok_or_else(|| store_conflict("trim_unavailable_legacy"))?;
     if !mirror.streams.iter().any(|s| s.label == stream) {
@@ -819,6 +844,9 @@ fn trim_local_prefix(
     stream: &str,
     floor: u64,
 ) -> rusqlite::Result<()> {
+    if !container_replacement::finished_cloud_copy(conn, session)? {
+        return Err(store_conflict("trim_checkpoint_uncovered"));
+    }
     let history = resolve_history(conn, HistoryScope::Live(session))?;
     let HistoryTables {
         floors,
@@ -1567,6 +1595,9 @@ impl EngramStore {
         settled_token_seq: u64,
     ) -> Result<u64, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
+            if !container_replacement::finished_cloud_copy(conn, session)? {
+                return Ok(0);
+            }
             let HistoryTables {
                 floors,
                 index,

@@ -45,6 +45,8 @@ pub(crate) enum SessionBackupPhase {
     RenewalOverdue,
     RenewalError,
     UploadError,
+    ReplacementReadback,
+    ReplacementUnavailable,
     Parked,
     WaitingForWorker,
     WaitingForRoom,
@@ -63,6 +65,14 @@ impl SessionBackupPhase {
             Self::RenewalOverdue => ("past the lease renewal deadline", "renewal overdue"),
             Self::RenewalError => ("with a lease renewal error", "renewal error"),
             Self::UploadError => ("with an upload error", "upload error"),
+            Self::ReplacementReadback => (
+                "whose new backup could not be read back and matched to local records",
+                "replacement read-back failed",
+            ),
+            Self::ReplacementUnavailable => (
+                "waiting for the backup service to answer a read-back",
+                "replacement read-back unavailable",
+            ),
             Self::Parked => (
                 "with a failed history check; new messages there aren't saved for moves and backup",
                 "failed check",
@@ -91,6 +101,17 @@ impl SessionBackupStatus {
     ) -> std::collections::BTreeMap<SessionBackupPhase, usize> {
         use SessionBackupPhase::*;
 
+        let now = crate::session_runtime::session_wait_now_ms();
+        let readback_unavailable = |id: &[u8; 16]| {
+            progress
+                .replacement_readback_retries
+                .get(id)
+                .is_some_and(|retry| {
+                    now.saturating_sub(retry.since)
+                        >= RECOVERY_RETRY_HEALTH_WINDOW.as_millis() as u64
+                })
+        };
+
         let sessions: std::collections::BTreeSet<_> = progress
             .previous_lease_waits
             .iter()
@@ -98,6 +119,12 @@ impl SessionBackupStatus {
             .chain(progress.uploading.keys())
             .chain(&progress.renewal_errors)
             .chain(progress.recovery_retries.keys())
+            .chain(
+                progress
+                    .replacement_readback_retries
+                    .keys()
+                    .filter(|id| readback_unavailable(id)),
+            )
             .chain(progress.upload_errors.keys())
             .chain(progress.waiting_for_room.keys())
             .chain(self.blocked.keys())
@@ -119,6 +146,13 @@ impl SessionBackupStatus {
                 WaitingForRoom
             } else if progress.verifying.contains_key(id) {
                 VerifyingHistory
+            } else if matches!(
+                self.blocked.get(id),
+                Some(SessionBackupBlocker::ReplacementReadback)
+            ) {
+                ReplacementReadback
+            } else if readback_unavailable(id) {
+                ReplacementUnavailable
             } else if self.is_parked(id) {
                 // Its last attempt also left an error that says less.
                 Parked
@@ -134,6 +168,7 @@ impl SessionBackupStatus {
                 match blocker {
                     SessionBackupBlocker::WriterDeferred => FinishingRecovery,
                     SessionBackupBlocker::RenewalOverdue => RenewalOverdue,
+                    SessionBackupBlocker::ReplacementReadback => ReplacementReadback,
                     SessionBackupBlocker::Parked => Parked,
                 }
             } else {

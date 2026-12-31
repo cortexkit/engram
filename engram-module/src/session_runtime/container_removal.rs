@@ -10,9 +10,7 @@
 use super::scheduler::{session_recovery_now_ms, session_wait_now_ms};
 use crate::session::device_lease::{self, removal::Removal};
 use crate::*;
-use engram_store::container_removal::{
-    CONTAINER_REMOVAL_MAX_WAIT_MS, CONTAINER_REPLACEMENT_MAX_WAIT_MS,
-};
+use engram_store::container_removal::CONTAINER_REMOVAL_MAX_WAIT_MS;
 
 /// Removals retried in one scheduler tick. Each costs a few cloud requests on
 /// the thread that also starts every other session's work.
@@ -73,10 +71,6 @@ impl ReleasedContainers {
 
 /// Nobody can write to a conversation before its old container is gone, so a
 /// failure is worth another attempt sooner.
-fn replacement_retry_delay_ms(failures: u32) -> u64 {
-    retry_delay_ms(failures).min(CONTAINER_REPLACEMENT_MAX_WAIT_MS)
-}
-
 impl EngramState {
     /// Whether the enrollment is still the one that a tick began with, and no
     /// wipe is running.
@@ -250,18 +244,13 @@ impl EngramState {
                 .remove_container(target, ks.account_id, session, removal.token_object_id)
         });
         let now = session_recovery_now_ms();
-        let replacing = store.container_replacement_pending(session)?;
         match outcome {
             Ok(Removal::Gone) => {
                 tracing::debug!(
                     session = %hex16(&session),
-                    replacing,
                     "deleted the cloud copy that a session no longer needs"
                 );
                 store.confirm_container_removal(session, removal.token_object_id)?;
-                if replacing {
-                    SESSION_WRITER_WAKE.notify_one();
-                }
                 Ok(())
             }
             Ok(Removal::NotOurs) => {
@@ -272,9 +261,6 @@ impl EngramState {
                 );
                 store.finish_container_removal(session)
             }
-            // The next bind takes the old copy up again and waits for a Worker
-            // that knows the operation.
-            Ok(Removal::Unsupported) if replacing => store.finish_container_removal(session),
             Ok(Removal::Unsupported) => store.retry_container_removal(
                 session,
                 now.saturating_add(CONTAINER_REMOVAL_MAX_WAIT_MS),
@@ -291,11 +277,7 @@ impl EngramState {
                 }
                 store.retry_container_removal(
                     session,
-                    now.saturating_add(if replacing {
-                        replacement_retry_delay_ms(removal.failures)
-                    } else {
-                        retry_delay_ms(removal.failures)
-                    }),
+                    now.saturating_add(retry_delay_ms(removal.failures)),
                 )
             }
         }
@@ -322,10 +304,7 @@ impl EngramState {
             if !self.may_remove_containers(ks, store) {
                 return;
             }
-            let replacing = store
-                .container_replacement_pending(session)
-                .unwrap_or(false);
-            let result = if !replacing && device_lease::removal::known_unsupported(target) {
+            let result = if device_lease::removal::known_unsupported(target) {
                 store.retry_container_removal(
                     session,
                     session_recovery_now_ms().saturating_add(CONTAINER_REMOVAL_MAX_WAIT_MS),

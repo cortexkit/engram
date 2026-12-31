@@ -135,6 +135,7 @@ pub(crate) struct SessionWriterScheduler {
     released_containers: super::container_removal::ReleasedContainers,
     old_containers: super::old_container::Comparisons,
     old_container_deletions: super::old_container::DeletionPasses,
+    replacement_poll_at: std::collections::HashMap<[u8; 16], (u64, ReplacementWake)>,
     discard_scan_done: bool,
     discard_scan_after: Option<([u8; 16], String)>,
     idle_lapse_after: Option<(u64, [u8; 16])>,
@@ -144,6 +145,28 @@ pub(crate) struct SessionWriterScheduler {
     pub(crate) before_verification: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) before_uploads: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplacementWake {
+    Start([u8; 16]),
+    Discard,
+    Confirm,
+    Retry,
+    ReadBack,
+    Poll,
+}
+
+#[derive(Default)]
+struct ReplacementChecks {
+    reconcile: Vec<([u8; 16], ReplacementWake)>,
+    progress: Vec<([u8; 16], ReplacementWake)>,
+}
+
+impl ReplacementChecks {
+    fn is_empty(&self) -> bool {
+        self.reconcile.is_empty() && self.progress.is_empty()
+    }
 }
 
 struct BindingRepairBatch {
@@ -1485,7 +1508,8 @@ impl EngramState {
                 scheduler.hub_retry_delay_ms.remove(&session);
                 continue;
             }
-            // Its old container has to go first. A bind would take that one up.
+            // Until the start is reconciled, an ordinary bind could take up
+            // the old copy instead of the empty replacement.
             if store
                 .container_replacement_pending(session)
                 .map_err(store_error)?
@@ -2360,6 +2384,7 @@ impl EngramState {
         let release_work = scheduler.pending_binding_repairs(store);
         let compare_work = scheduler.old_containers.ready(store, &ks);
         let delete_work = scheduler.old_container_deletions.ready(store, &ks);
+        let replacement_checks = self.ready_replacement_checks(store, scheduler);
         let removals = super::container_removal::due(store);
         let released = scheduler
             .released_containers
@@ -2372,6 +2397,7 @@ impl EngramState {
             && delete_work.is_empty()
             && removals.is_empty()
             && released.is_empty()
+            && replacement_checks.is_empty()
         {
             self.retain_session_recovery_retries(&[]);
             // Idle sessions still contribute local deferrals and health.
@@ -2421,6 +2447,9 @@ impl EngramState {
             #[cfg(test)]
             scheduler,
         );
+        // A saved replacement mutation must be resolved before ordinary
+        // lease recovery tries to verify the container under a new term.
+        self.schedule_replacement_checks(target, &ks, replacement_checks.reconcile, spawner);
         let handed_to_verification =
             match self.bind_locally_held_sessions(target, &ks, store, scheduler) {
                 Ok(handed) => handed,
@@ -2499,6 +2528,9 @@ impl EngramState {
         if let Some(batch) = release_work {
             self.release_handed_off_bindings(target, &ks, store, scheduler, batch);
         }
+        // An open upload's ordinary lease recovery takes precedence over
+        // polling and read-back, which share the same background lane.
+        self.schedule_replacement_checks(target, &ks, replacement_checks.progress, spawner);
         self.retry_container_removals(target, &ks, store, removals);
         let removed = self.remove_released_containers(
             target,
@@ -2684,6 +2716,154 @@ impl EngramState {
         scheduler.wipe_recheck_at =
             wait.map(|wait| session_wait_now_ms().saturating_add(wait.as_millis() as u64));
         wait.is_none()
+    }
+
+    fn ready_replacement_checks(
+        &self,
+        store: &engram_store::EngramStore,
+        scheduler: &mut SessionWriterScheduler,
+    ) -> ReplacementChecks {
+        use super::container_replacement::pacing::{restart_due, POLL_MS};
+        let now = session_wait_now_ms();
+        let replacements = store.session_replacements().unwrap_or_default();
+        let is_open = |session: &[u8; 16]| {
+            replacements
+                .binary_search_by_key(session, |work| work.session)
+                .is_ok()
+        };
+        scheduler
+            .replacement_poll_at
+            .retain(|session, _| is_open(session));
+        let mut health = self
+            .session_progress_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let retries = &mut health.replacement_readback_retries;
+        retries.retain(|session, _| is_open(session));
+        let mut checks = ReplacementChecks::default();
+        for work in replacements {
+            let session = work.session;
+            let intent = work.intent;
+            let wake = if !intent.started {
+                ReplacementWake::Start(intent.attempt)
+            } else if intent.discard.is_some() || work.discard_requested {
+                ReplacementWake::Discard
+            } else if intent.finish.is_some() {
+                ReplacementWake::Confirm
+            } else if intent.failure.is_some() {
+                if restart_due(session_recovery_now_ms(), intent.retry_at_ms) {
+                    ReplacementWake::Retry
+                } else {
+                    ReplacementWake::Poll
+                }
+            } else if work
+                .uploaded
+                .is_some_and(|uploaded| uploaded >= intent.local_seq)
+            {
+                ReplacementWake::ReadBack
+            } else {
+                ReplacementWake::Poll
+            };
+            let waiting_to_read = wake == ReplacementWake::ReadBack
+                && retries
+                    .get(&session)
+                    .is_some_and(|retry| retry.waits(intent.attempt, now));
+            let not_soon =
+                scheduler
+                    .replacement_poll_at
+                    .get(&session)
+                    .is_some_and(|(last, previous)| match wake {
+                        ReplacementWake::Poll => now < last.saturating_add(POLL_MS),
+                        _ => *previous == wake && now < last.saturating_add(30_000),
+                    });
+            if not_soon
+                || waiting_to_read
+                || scheduler
+                    .retry_after
+                    .get(&session)
+                    .is_some_and(|at| now < *at)
+                || self.session_background.verification.is_scheduled(session)
+            {
+                continue;
+            }
+            scheduler.replacement_poll_at.insert(session, (now, wake));
+            if !intent.started || intent.discard.is_some() || intent.finish.is_some() {
+                checks.reconcile.push((session, wake));
+            } else {
+                checks.progress.push((session, wake));
+            }
+        }
+        checks
+    }
+
+    fn schedule_replacement_checks(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        sessions: Vec<([u8; 16], ReplacementWake)>,
+        spawner: &dyn background::JobSpawner,
+    ) {
+        let identity = (ks.account_id, ks.device_pseudonym, ks.control_head);
+        #[cfg(test)]
+        let (clock, instance) = (
+            cloud::SESSION_TEST_NOW_MS.get(),
+            session::device_lease::TEST_INSTANCE_ID.get(),
+        );
+        for (session, wake) in sessions {
+            if self.session_background.verification.is_scheduled(session) {
+                continue;
+            }
+            let target = target.clone();
+            spawner.schedule(
+                session,
+                Box::new(move |state| {
+                    #[cfg(test)]
+                    {
+                        cloud::SESSION_TEST_NOW_MS.set(clock);
+                        session::device_lease::TEST_INSTANCE_ID.set(instance);
+                    }
+                    let retry = || {
+                        RecoveryAttempt::Deferred(Some(session_wait_now_ms().saturating_add(5_000)))
+                    };
+                    let Some(ks) = state.enrollment().filter(|ks| {
+                        !ks.cloud_purged
+                            && (ks.account_id, ks.device_pseudonym, ks.control_head) == identity
+                    }) else {
+                        return retry();
+                    };
+                    let Some(store) = state.store.as_ref() else {
+                        return retry();
+                    };
+                    let Ok(store) = store.enrollment_scope() else {
+                        return retry();
+                    };
+                    let lane = state.session_lane_for(session);
+                    let Ok(_lane) = lane.try_lock() else {
+                        return retry();
+                    };
+                    if !matches!(store.backup_wipe_unfinished(), Ok(false)) {
+                        return retry();
+                    }
+                    match crate::state::with_session_history(&store, session, |store| {
+                        state.advance_replacement(
+                            &target,
+                            &ks,
+                            store,
+                            session,
+                            wake == ReplacementWake::ReadBack,
+                        )
+                    }) {
+                        Ok(()) => RecoveryAttempt::Ready,
+                        Err((code, detail)) => {
+                            if code != "lease_acquiring" {
+                                state.log_session_recovery_failure(session, &detail);
+                            }
+                            retry()
+                        }
+                    }
+                }),
+            );
+        }
     }
 
     fn refresh_writer_health(

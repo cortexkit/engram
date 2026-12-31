@@ -401,6 +401,10 @@ pub(crate) struct SessionProgressHealth {
     pub(crate) renewal_errors: std::collections::BTreeSet<[u8; 16]>,
     /// Start of each session's consecutive compare-and-set retries.
     pub(crate) recovery_retries: std::collections::BTreeMap<[u8; 16], tokio::time::Instant>,
+    pub(crate) replacement_readback_retries: std::collections::BTreeMap<
+        [u8; 16],
+        crate::session_runtime::container_replacement::pacing::ReadbackRetry,
+    >,
     /// With the fault of this computer's proxy or clock, if that kept the upload from the cloud.
     pub(crate) upload_errors:
         std::collections::BTreeMap<[u8; 16], Option<crate::https::LocalFault>>,

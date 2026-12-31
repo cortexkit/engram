@@ -12,7 +12,7 @@ use engram_worker_harness::{
 
 const DAY: u64 = 86_400_000;
 const PAYLOAD: &[u8] = b"a quick question and its answer";
-const REMOVE: &str = "v3.container_remove";
+const REMOVE: &str = "v3.container_discard";
 
 pub(super) fn operation(request: &ProxiedRequest) -> Option<&str> {
     request.json_body.as_ref()?["operation"].as_str()
@@ -347,7 +347,7 @@ impl Rig {
             == true
     }
 
-    fn sweep(&self, day: u64) {
+    pub(super) fn sweep(&self, day: u64) {
         self.hook(json!({"operation":"clock_offset","offset_ms":day * DAY}));
         for phase in ["Mark", "Scan", "Delete", "Verify"] {
             let reply = self
@@ -362,6 +362,10 @@ impl Rig {
             assert_eq!(reply.status, 200, "{phase}: {}", reply.text());
         }
         assert_eq!(self.sql("SELECT halted FROM v2_registers WHERE id=1"), 0);
+    }
+
+    pub(super) fn reset_sweep_clock(&self) {
+        self.hook(json!({"operation":"clock_offset","offset_ms":0}));
     }
 
     pub(super) fn close(self) {
@@ -538,7 +542,7 @@ fn a_discarded_idle_session_leaves_nothing_in_the_cloud_real_worker() {
     }
 
     // A computer of the account that never held the session has no trace of it.
-    rig.hook(json!({"operation":"clock_offset","offset_ms":0}));
+    rig.reset_sweep_clock();
     let mut rig = rig;
     let mut other = rig.second_computer();
     rig.switch(&mut other);
@@ -668,13 +672,21 @@ fn a_restart_before_or_after_the_request_finishes_the_removal_real_worker() {
         rig.discarded();
         let answers = rig.answers();
         if landed {
-            // The Worker removes the container, but no reply ever arrives.
+            // Both the discard reply and its immediate reconciliation are
+            // lost, so only the next process can confirm the deletion.
             assert!(
                 session::device_lease::removal::supported(&rig.target, rig.ks().account_id)
                     .unwrap()
             );
-            rig.proxy.set_fault(Some(Box::new(|request| {
-                is_remove(request).then_some(ProxyFault::DropResponse)
+            let mut attempted = false;
+            rig.proxy.set_fault(Some(Box::new(move |request| {
+                if is_remove(request) {
+                    attempted = true;
+                    Some(ProxyFault::DropResponse)
+                } else {
+                    (attempted && operation(request) == Some("v3.container_read"))
+                        .then_some(ProxyFault::DropRequest)
+                }
             })));
             assert_eq!(rig.idle_pass().unwrap(), IdleSessionRelease::Released);
             rig.proxy.set_fault(None);

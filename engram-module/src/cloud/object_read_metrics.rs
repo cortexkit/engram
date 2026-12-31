@@ -28,12 +28,13 @@ pub(crate) enum ObjectReadCaller {
     Export,
     CutMove,
     SessionAdmin,
+    ReplacementReadback,
     #[allow(dead_code)] // Reserved for paths outside the named operations.
     Other,
 }
 
 impl ObjectReadCaller {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::Writer,
         Self::WriterHead,
         Self::WriterCompactionHead,
@@ -52,8 +53,13 @@ impl ObjectReadCaller {
         Self::Export,
         Self::CutMove,
         Self::SessionAdmin,
+        Self::ReplacementReadback,
         Self::Other,
     ];
+
+    pub(crate) fn bypass_session_caches(self) -> bool {
+        matches!(self, Self::ReplacementReadback)
+    }
 
     fn name(self) -> &'static str {
         match self {
@@ -75,6 +81,7 @@ impl ObjectReadCaller {
             Self::Export => "export",
             Self::CutMove => "cut_move",
             Self::SessionAdmin => "session_admin",
+            Self::ReplacementReadback => "replacement_readback",
             Self::Other => "other",
         }
     }

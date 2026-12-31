@@ -89,6 +89,22 @@ fn cloud(streams: &[(&str, u64, u64)]) -> Cloud {
 }
 
 impl Cloud {
+    fn start(&self, store: &EngramStore) -> bool {
+        use engram_core::cloud::v3::session::{Head, Hex};
+        let fence = ReplacementFence {
+            head: Head {
+                seq: 4,
+                token_object_id: Some(Hex(TOKEN)),
+                token_digest: Some(Hex([1; 32])),
+                header_hash: Some(Hex([2; 32])),
+            },
+            bind_gen: 3,
+        };
+        store
+            .begin_container_replacement(SESSION, TERM, &self.compared(), &fence, [0x88; 16])
+            .unwrap()
+    }
+
     fn compared(&self) -> ComparedCloudCopy<'_> {
         ComparedCloudCopy {
             token_object_id: TOKEN,
@@ -156,23 +172,28 @@ fn a_more_complete_history_replaces_the_container_and_keeps_every_record() {
         (LeaseState::Inactive, TERM),
     ] {
         lease(&s, state, term);
-        assert!(!s
-            .begin_container_replacement(SESSION, TERM, &cloud.compared())
-            .unwrap());
+        assert!(!cloud.start(&s));
         assert!(s.get_lease_state(SESSION).unwrap().is_some());
     }
     lease(&s, LeaseState::TakeoverVerify, TERM);
-    assert!(s
-        .begin_container_replacement(SESSION, TERM, &cloud.compared())
-        .unwrap());
+    assert!(cloud.start(&s));
 
     assert_eq!((floor(&s, A), floor(&s, B)), (0, 0));
     assert_eq!(s.session_wal_held_range(SESSION).unwrap(), Some((1, 8)));
-    assert_eq!(s.session_cloud_records().unwrap(), []);
+    let records = s.session_cloud_records().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].session, SESSION);
+    assert_eq!(records[0].confirmed, None);
+    assert_eq!(records[0].sending, None);
+    assert_eq!(records[0].lease_term, None);
+    assert!(records[0].replacement.is_some());
     assert_eq!(s.locally_held_containers().unwrap(), [SESSION]);
     assert!(s.container_replacement_pending(SESSION).unwrap());
-    let due = s.due_container_removals(0, 9).unwrap();
-    assert_eq!((due.len(), due[0].token_object_id), (1, TOKEN));
+    let intent = s.session_replacement_intent(SESSION).unwrap().unwrap();
+    assert_eq!(intent.local_seq, 8);
+    assert_eq!(intent.start.head.token_object_id.unwrap().0, TOKEN);
+    assert_eq!(intent.start.bind_gen, 3);
+    assert!(s.due_container_removals(0, 9).unwrap().is_empty());
     // Nothing of it is in the cloud until it is uploaded again.
     assert_eq!(
         s.session_stream_offset_snapshot(SESSION, A, |_| Ok(0))
@@ -181,11 +202,174 @@ fn a_more_complete_history_replaces_the_container_and_keeps_every_record() {
     );
     assert!(!s.container_given_up(SESSION).unwrap());
 
-    s.finish_container_removal(SESSION).unwrap();
+    assert!(s
+        .close_session_replacement(SESSION, &intent, ReplacementOutcome::Abandoned)
+        .unwrap());
     assert!(!s.container_replacement_pending(SESSION).unwrap());
     lease(&s, LeaseState::Active, TERM + 1);
     // Another computer can still hold a record with any number of the old copy.
     assert_eq!(append(&s, A, 4), 12, "sequence numbers go on");
+}
+
+#[test]
+fn provisional_fold_never_prunes_or_reports_coverage_until_the_intent_closes() {
+    let (_dir, s) = store();
+    verifying(&s);
+    trim(&s, B, 1);
+    let old = cloud(&[(A, 2, 4), (B, 0, 4)]);
+    assert!(old.start(&s));
+    let pending = s.session_replacement_intent(SESSION).unwrap().unwrap();
+    let mut verified = pending.clone();
+    verified.started = true;
+    verified.finish = Some(verified.start.clone());
+    assert!(s
+        .update_session_replacement(SESSION, &pending, &verified, false)
+        .unwrap());
+
+    let provisional = cloud(&[(A, 0, 4), (B, 1, 4)]);
+    s.with_session_change(Some(SESSION), |conn| {
+        retention::write_confirmed_state(conn, SESSION, &provisional.state)?;
+        conn.execute("INSERT INTO writer_fold_watermarks(session_ref,covered_through,retention_floor,completed_token_seq,completed_header_hash)
+                      VALUES(?1,8,7,1,zeroblob(32))", [SESSION])?;
+        hub_cuts::prune_uploaded_wal(conn, SESSION, 7, &[])
+    }).unwrap();
+    assert_eq!(s.session_wal_page(SESSION, 1, 100).unwrap().len(), 8);
+    assert_eq!(s.prune_session_below_floors(SESSION, 1).unwrap(), 0);
+    assert_eq!(
+        s.session_stream_covered_offset(SESSION, B, 8).unwrap(),
+        None
+    );
+    assert_eq!(
+        s.session_stream_offset_snapshot(SESSION, B, |_| Ok(8))
+            .unwrap(),
+        (4 * LEN, 0)
+    );
+    assert_eq!(
+        s.session_trim_status(SESSION, B).unwrap().committed_floor,
+        0
+    );
+
+    assert!(s
+        .close_session_replacement(SESSION, &verified, ReplacementOutcome::Confirmed)
+        .unwrap());
+    assert_eq!(s.session_wal_page(SESSION, 1, 100).unwrap().len(), 2);
+    assert_eq!(
+        s.session_stream_offset_snapshot(SESSION, B, |_| Ok(8))
+            .unwrap(),
+        (4 * LEN, 4 * LEN)
+    );
+    assert_eq!(
+        s.session_trim_status(SESSION, B).unwrap().committed_floor,
+        LEN
+    );
+}
+
+#[test]
+fn replacement_account_clears_grant_local_authority_without_applying_provisional_pruning() {
+    for clear in ["unenroll", "replace", "remote wipe"] {
+        for stage in [
+            "unsent",
+            "uploading",
+            "confirming",
+            "discarding",
+            "retrying",
+        ] {
+            let (_dir, s) = store();
+            verifying(&s);
+            assert!(cloud(&[(A, 2, 4), (B, 0, 4)]).start(&s));
+            let initial = s.session_replacement_intent(SESSION).unwrap().unwrap();
+            let mut intent = initial.clone();
+            intent.started = stage != "unsent";
+            if stage == "confirming" {
+                intent.finish = Some(intent.start.clone());
+            } else if stage == "discarding" {
+                intent.discard = Some(intent.start.clone());
+            } else if stage == "retrying" {
+                intent.failure = Some("different record".into());
+                intent.retry_at_ms = 1_000;
+            }
+            assert!(s
+                .update_session_replacement(SESSION, &initial, &intent, false)
+                .unwrap());
+            s.clear_session_local_authority(SESSION).unwrap();
+            s.with_session_change(Some(SESSION), |conn| defer_fold_pruning(conn, SESSION, 7))
+                .unwrap();
+            match clear {
+                "unenroll" => s.clear_for_unenroll().unwrap(),
+                "replace" => s.clear_for_replacement(None, false).unwrap(),
+                _ => {
+                    let mut records = s.session_cloud_records().unwrap();
+                    assert_eq!(records.len(), 1, "{stage}");
+                    let record = records.pop().unwrap();
+                    assert!(s
+                        .adopt_backup_wipe(
+                            [12; 16],
+                            b"signed wipe",
+                            "{}",
+                            false,
+                            &[crate::WipedSession {
+                                record,
+                                held_here: true
+                            }]
+                        )
+                        .unwrap());
+                }
+            }
+            assert_eq!(
+                s.session_replacement_intent(SESSION).unwrap(),
+                None,
+                "{clear}, {stage}"
+            );
+            assert_eq!(
+                s.locally_held_containers().unwrap(),
+                [SESSION],
+                "{clear}, {stage}"
+            );
+            assert_eq!(
+                s.session_wal_page(SESSION, 1, 100).unwrap().len(),
+                8,
+                "{clear}, {stage}"
+            );
+        }
+    }
+}
+
+#[test]
+fn upgrading_legacy_queues_recompares_replacements_but_keeps_intentional_deletions() {
+    let old_chain = &MIGRATIONS[..MIGRATIONS.len() - 1];
+    let directory = store_dir();
+    let descriptor = descriptor_at(&directory);
+    let old = EngramStore::open_with_chain(&descriptor, old_chain).unwrap();
+    let deleted = [0x72; 16];
+    old.with_conn_fenced(|conn| {
+        conn.execute("INSERT INTO session_local_authority(session_ref) VALUES(?1)", [SESSION])?;
+        for (session, floors) in [(SESSION, "{}"), (deleted, "{\"reserved:a\":10}")] {
+            conn.execute("INSERT INTO session_container_removals(session_ref,pending,token_object_id,floors) VALUES(?1,1,?2,?3)", params![session, TOKEN, floors])?;
+        }
+        Ok(())
+    }).unwrap();
+    drop(old);
+    let current = EngramStore::open(&descriptor).unwrap();
+    assert_eq!(current.locally_held_containers().unwrap(), [SESSION]);
+    assert!(current
+        .session_replacement_intent(SESSION)
+        .unwrap()
+        .is_none());
+    assert!(current.claim_container_removal(SESSION).unwrap().is_none());
+    assert_eq!(
+        current.due_container_removals(0, 2).unwrap()[0].session,
+        deleted
+    );
+    assert_eq!(
+        current
+            .claim_container_removal(deleted)
+            .unwrap()
+            .unwrap()
+            .token_object_id,
+        TOKEN
+    );
+    drop(current);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -253,11 +437,7 @@ fn a_container_stays_unless_everything_in_it_is_here_too() {
         verifying(&s);
         sql(&s, change);
         assert_eq!(compared(&s, &cloud, false), expected, "{why}");
-        assert!(
-            !s.begin_container_replacement(SESSION, TERM, &cloud.compared())
-                .unwrap(),
-            "{why}"
-        );
+        assert!(!cloud.start(&s), "{why}");
         assert!(s.get_lease_state(SESSION).unwrap().is_some(), "{why}");
         assert!(s.due_container_removals(0, 9).unwrap().is_empty(), "{why}");
     }
@@ -282,9 +462,7 @@ fn a_trimmed_stream_starts_at_its_trim_in_the_new_container() {
         trim(&s, B, trimmed);
         let cloud = cloud(&[(A, 2, 4), (B, cloud_floor, 4)]);
         assert_eq!(compared(&s, &cloud, false), CopyComparison::Here);
-        assert!(s
-            .begin_container_replacement(SESSION, TERM, &cloud.compared())
-            .unwrap());
+        assert!(cloud.start(&s));
         assert_eq!((floor(&s, A), floor(&s, B)), (0, trimmed));
         assert_eq!((lost(&s, A), lost(&s, B)), (None, None));
         assert_eq!(
@@ -311,14 +489,10 @@ fn an_import_before_a_replacement_keeps_the_floors_here() {
     assert_eq!((floor(&s, A), floor(&s, B)), (0, 0));
     assert_eq!(floor(&s, "reserved:c"), 3, "there is nothing older of it");
     assert_eq!(s.session_confirmed_state(SESSION).unwrap(), None);
-    assert!(!s
-        .begin_container_replacement(SESSION, TERM, &cloud.compared())
-        .unwrap());
+    assert!(!cloud.start(&s));
     let raw = engram_core::session_index::encode_record_frame(A, 4 * LEN, &payload(A, 4)).unwrap();
     s.import_session_record(SESSION, 9, &raw).unwrap();
-    assert!(s
-        .begin_container_replacement(SESSION, TERM, &cloud.compared())
-        .unwrap());
+    assert!(cloud.start(&s));
     assert_eq!(
         s.session_stream_digest(SESSION, A, 5 * LEN)
             .unwrap()
@@ -473,31 +647,25 @@ fn the_store_step_takes_floors_that_a_module_asked_for_and_no_lost_ones() {
 /// A program that doesn't compare the copies opens the same store after a
 /// downgrade.
 #[test]
-fn the_previous_program_goes_on_during_a_replacement() {
-    let previous = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < 90)];
+fn undo_uses_the_pre_upgrade_store_not_the_open_replacement() {
+    let previous = &MIGRATIONS[..MIGRATIONS.len() - 1];
+    assert_eq!(crate::RELEASE_STORE_FORMAT, MIGRATION.version);
+    assert!(previous.last().unwrap().version < crate::RELEASE_STORE_FORMAT);
     let directory = store_dir();
     let descriptor = descriptor_at(&directory);
-    let s = EngramStore::open(&descriptor).unwrap();
+    let old = EngramStore::open_with_chain(&descriptor, previous).unwrap();
+    verifying(&old);
+    drop(old);
+    let (_upgraded, s) = store();
     verifying(&s);
     let cloud = cloud(&[(A, 2, 4), (B, 0, 4)]);
-    assert!(s
-        .begin_container_replacement(SESSION, TERM, &cloud.compared())
-        .unwrap());
-    drop(s);
+    assert!(cloud.start(&s));
 
     let old = EngramStore::open_with_chain(&descriptor, previous).unwrap();
-    // It binds every held session and only then looks at removals.
-    assert_eq!(old.locally_held_containers().unwrap(), [SESSION]);
-    lease(&old, LeaseState::Active, TERM + 1);
+    assert_eq!(old.session_wal_held_range(SESSION).unwrap(), Some((1, 8)));
     assert_eq!(old.claim_container_removal(SESSION).unwrap(), None);
-    old.clear_session_local_authority(SESSION).unwrap();
-    assert_eq!(append(&old, A, 4), 9);
     drop(old);
-
-    let s = EngramStore::open(&descriptor).unwrap();
-    assert!(!s.container_replacement_pending(SESSION).unwrap());
-    assert_eq!((floor(&s, A), floor(&s, B)), (0, 0));
-    drop(s);
+    assert!(s.container_replacement_pending(SESSION).unwrap());
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -507,9 +675,7 @@ fn a_clear_during_a_replacement_keeps_the_session_here() {
     let (_dir, s) = store();
     verifying(&s);
     let cloud = cloud(&[(A, 2, 4), (B, 0, 4)]);
-    assert!(s
-        .begin_container_replacement(SESSION, TERM, &cloud.compared())
-        .unwrap());
+    assert!(cloud.start(&s));
     s.clear_for_unenroll().unwrap();
     assert!(!s.container_replacement_pending(SESSION).unwrap());
     assert!(s
@@ -609,9 +775,7 @@ fn a_deletion_that_lost_does_not_keep_a_replacement_from_joining_the_copies() {
     assert_eq!(s.session_cloud_discard_target(SESSION, B).unwrap(), None);
     let raw = engram_core::session_index::encode_record_frame(B, 4 * LEN, &payload(B, 4)).unwrap();
     s.import_session_record(SESSION, 9, &raw).unwrap();
-    assert!(s
-        .begin_container_replacement(SESSION, TERM, &cloud.compared())
-        .unwrap());
+    assert!(cloud.start(&s));
     assert_eq!((floor(&s, A), floor(&s, B)), (0, 1));
     assert_eq!(s.session_wal_held_range(SESSION).unwrap(), Some((1, 9)));
     assert!(s.pending_session_discard_prunes().unwrap().is_empty());

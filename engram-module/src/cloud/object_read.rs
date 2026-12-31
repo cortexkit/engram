@@ -153,32 +153,6 @@ impl CloudTarget {
         self.post_signed_lifecycle_act(&ks.account_id, &wire)
     }
 
-    pub fn session_token(
-        &self,
-        account_id: [u8; 16],
-        session_ref: [u8; 16],
-        caller: ObjectReadCaller,
-    ) -> Result<serde_json::Value, CloudError> {
-        let mut status = self.session_status(account_id, session_ref)?;
-        let Some(object_id) = status
-            .get("currentObjectId")
-            .and_then(serde_json::Value::as_str)
-            .and_then(hex_to_array)
-        else {
-            status["current"] = serde_json::Value::Null;
-            return Ok(status);
-        };
-        let wire = self
-            .get_object(&object_id, caller)?
-            .ok_or_else(|| CloudError::Http("session token head object is absent".into()))?;
-        let blob =
-            engram_core::cloud::token::TokenBlob::from_wire(object_id, wire).map_err(|error| {
-                CloudError::Http(format!("session token blob is malformed: {error:?}"))
-            })?;
-        status["current"] = hex(&blob.encoded()).into();
-        Ok(status)
-    }
-
     /// Read objects as part of `run` from now on, also through clones of this target.
     pub(crate) fn with_read_run(mut self, run: ReadRun) -> Self {
         self.read_run = Some(std::sync::Arc::new(run));
@@ -201,6 +175,21 @@ impl CloudTarget {
         caller: ObjectReadCaller,
     ) -> Result<Option<Vec<u8>>, CloudError> {
         self.get_object_with_restore_pin(object_id, None, caller)
+    }
+
+    /// Do not retire a backup based on one negative object read. An error on
+    /// the second read means that absence could not be established.
+    pub(crate) fn read_session_history_object(
+        &self,
+        object_id: &[u8; 16],
+        caller: ObjectReadCaller,
+    ) -> Result<Option<Vec<u8>>, CloudError> {
+        match self.get_object(object_id, caller)? {
+            None if matches!(caller, ObjectReadCaller::ReplacementReadback) => {
+                self.get_object(object_id, caller)
+            }
+            answer => Ok(answer),
+        }
     }
 
     /// GET one object, optionally on behalf of a restore run. Only the restore

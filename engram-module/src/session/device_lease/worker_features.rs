@@ -8,13 +8,11 @@ pub(crate) const UNSUPPORTED_RECHECK: Duration = Duration::from_secs(6 * 60 * 60
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Feature {
-    ContainerRemove,
+    ContainerDiscard,
+    ContainerReplace,
     /// `moved` on a release, and `with_moved` on a read.
     Moved,
 }
-
-/// The same for a conversation that can't go on before the Worker knows it.
-pub(crate) const WAITING_RECHECK: Duration = Duration::from_secs(2 * 60);
 
 /// When a Worker last said that it doesn't know a feature, or `None` once it
 /// has answered a request for it.

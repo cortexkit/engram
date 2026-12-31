@@ -80,6 +80,9 @@ pub struct SessionCloudRecord {
     /// The encoded request for a newer head whose reply is still missing.
     pub sending: Option<Vec<u8>>,
     pub lease_term: Option<u64>,
+    /// Also compare replacements with no uploaded head, so a newer attempt
+    /// cannot be cleared based on a wipe observation of an older one.
+    pub replacement: Option<Vec<u8>>,
 }
 
 /// A conversation whose records in this store describe a copy that a backup
@@ -127,6 +130,7 @@ fn session_cloud_record(
         confirmed,
         sending,
         lease_term,
+        replacement: crate::container_replacement::replacement_data(conn, session)?,
     })
 }
 
@@ -240,6 +244,11 @@ impl EngramStore {
                     return Err(super::store_conflict("session records changed"));
                 }
                 hub_cuts::clear_cloud_records_of(conn, session, wiped.held_here)?;
+                crate::container_replacement::clear_replacements(
+                    conn,
+                    Some(session),
+                    wiped.held_here,
+                )?;
                 hub_cuts::old_container::reset_gone(conn, account_id, Some(session))?;
             }
             Ok(true)

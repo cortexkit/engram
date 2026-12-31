@@ -318,6 +318,9 @@ impl EngramState {
             _ => json!({"uploaded": 0, "deferred": "cloud_unconfigured"}),
         };
         let durable_watermark = store.durable_watermark(session_ref).map_err(store_error)?;
+        let finished = store
+            .session_has_finished_cloud_copy(session_ref)
+            .map_err(store_error)?;
         let token_seq = store
             .session_root(session_ref)
             .map_err(store_error)?
@@ -325,7 +328,7 @@ impl EngramState {
             .unwrap_or(token_seq);
         Ok(json!({
             "sessionRef": hex16(&session_ref),
-            "classification": { "term": term, "baseTokenHash": hex32(&base_token_hash), "cloudDurable": cloud_durable },
+            "classification": { "term": term, "baseTokenHash": hex32(&base_token_hash), "cloudDurable": finished && cloud_durable },
             "durableWatermark": durable_watermark,
             "tokenSeq": token_seq,
             "admittedWalSeq": admitted_wal_seq,
@@ -471,12 +474,18 @@ impl EngramState {
             let watermark = store
                 .durable_watermark(row.session_ref)
                 .map_err(store_error)?;
+            let replacement = store
+                .session_replacement_intent(row.session_ref)
+                .map_err(store_error)?;
+            let writer_error = replacement.and_then(|intent| intent.failure)
+                .map(|message| json!({"code":"replacement_readback_failed","message":message}))
+                .or_else(|| journal.writer_stop().map(|message| json!({"code":session_writer_stop_code(message),"message":message})));
             sessions.push(json!({
                 "sessionRef": hex16(&row.session_ref),
                 "leaseState": row.state.as_str(),
                 "pubOk": row.pub_ok.as_str(),
                 "writerUpload": session::WriterDeferral::for_row(&row).map(|reason| reason.json()),
-                "writerError": journal.writer_stop().map(|message| json!({"code":session_writer_stop_code(message),"message":message})),
+                "writerError": writer_error,
                 "leaseLossCause": store.lease_loss_cause(row.session_ref).map_err(store_error)?.map(|cause| cause.as_str()),
                 "term": row.classification_term.unwrap_or(0),
                 "tokenLastSeq": root.as_ref().map(|root| root.token_seq).unwrap_or(0),

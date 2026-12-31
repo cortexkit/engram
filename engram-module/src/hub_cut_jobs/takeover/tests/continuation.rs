@@ -82,6 +82,52 @@ fn offer(source: &EngramState, id: [u8; 16], author: [u8; 16]) -> Value {
         "manifestSha256":sealed["manifestSha256"],"sealedKey":sealed["sealedKey"]})
 }
 
+/// Move an enrolled source to a receiver that has never seen its disk. The
+/// test hub keeps the published streams; it does not supply any cloud backup.
+pub(crate) async fn accept_open_replacement_move_for_test(
+    source: &EngramState,
+    receiver: (&EngramState, &Path),
+    session: [u8; 16],
+    stream: &str,
+    bytes: &[u8],
+) {
+    let hub = MoveHub::default();
+    let (receiver, root) = receiver;
+    let params = json!({
+        "cutId":crate::hex16(&ID), "receiver":crate::hex16(&RECEIVER),
+        "items":[{"sessionRef":crate::hex16(&session), "stream":stream,
+                  "endOffset":bytes.len(), "digest":crate::hex_bytes(&Sha256::digest(bytes))}],
+    });
+    assert_eq!(
+        as_box(source, AUTHOR, "cut.seal", &params)["state"],
+        "pending"
+    );
+    Driver::default()
+        .tick(source.store.as_ref().unwrap(), &hub)
+        .await
+        .unwrap();
+    let outbound = offer(source, ID, AUTHOR);
+    as_box(source, AUTHOR, "cut.handoff", &outbound);
+    as_box(receiver, RECEIVER, "cut.takeover", &outbound);
+    drive(receiver, &hub, root).await;
+    assert_eq!(
+        cut_status(receiver, &outbound)["takeover"]["state"],
+        "taken"
+    );
+    as_box(receiver, RECEIVER, "cut.accept", &outbound);
+    let read = crate::session_door::execute(
+        receiver,
+        stream,
+        "session.read",
+        &json!({
+            "sessionRef":crate::hex16(&session), "fromOffset":0, "limit":bytes.len(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(read["bytes"], crate::hex_bytes(bytes));
+    as_box(receiver, RECEIVER, "cut.release", &outbound);
+}
+
 fn admit(state: &EngramState, stream: &str, from: usize, bytes: &[u8]) {
     assert_eq!(crate::session_door::execute(state, stream, "session.admit", &json!({
         "sessionRef":crate::hex16(&SESSION),"fromOffset":from,"bytes":crate::hex_bytes(bytes)

@@ -167,6 +167,15 @@ impl EngramState {
     ) -> Result<serde_json::Value, (String, String)> {
         let session_ref = Self::session_ref(params)?;
         require_session_cloud(store, session_ref)?;
+        if !store
+            .session_has_finished_cloud_copy(session_ref)
+            .map_err(store_error)?
+        {
+            return Err((
+                "handoff_not_covered".into(),
+                "cloud token does not cover locally admitted records".into(),
+            ));
+        }
         let row = store
             .get_lease_state(session_ref)
             .map_err(store_error)?
@@ -620,6 +629,10 @@ impl EngramState {
         ks: &keystore::Keystore,
         session_ref: [u8; 16],
     ) -> Result<(), (String, String)> {
+        if let Some(store) = self.store.as_ref() {
+            let store = store.enrollment_scope().map_err(store_error)?;
+            self.reconcile_replacement_before_verify(target, ks, &store, session_ref)?;
+        }
         let cache = session_door::read_cache(self, ks, session_ref)?;
         if read_current_session_token_cached(
             target,
@@ -890,6 +903,7 @@ impl EngramState {
             }
         }
         let _walk_phase;
+        self.reconcile_replacement_before_verify(target, ks, store, session_ref)?;
         let cache = session_door::read_cache(self, ks, session_ref)?;
         let mut expected_head = None;
         let mut extension = None;

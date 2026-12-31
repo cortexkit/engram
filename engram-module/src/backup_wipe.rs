@@ -1280,6 +1280,7 @@ mod tests {
                 confirmed,
                 sending: None,
                 lease_term,
+                replacement: None,
             };
             super::still_in_cloud(container.as_ref(), &record, OWN)
         };

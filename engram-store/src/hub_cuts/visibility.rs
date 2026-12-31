@@ -6,6 +6,9 @@ pub(super) fn known_cloud_offset(
     stream: &str,
     confirmed_seq: impl FnOnce(Option<&[u8]>) -> Result<u64, String>,
 ) -> rusqlite::Result<u64> {
+    if !crate::container_replacement::finished_cloud_copy(conn, session)? {
+        return Ok(0);
+    }
     let journal: Option<Vec<u8>> = conn
         .query_row(
             "SELECT fold_recovery_journal FROM writer_fold_state WHERE session_ref=?1",
@@ -142,6 +145,22 @@ impl EngramStore {
     /// possibly below true coverage.
     /// This never infers coverage from pruned payloads or another stream.
     pub fn session_stream_covered_offset(
+        &self,
+        session_ref: [u8; 16],
+        stream: &str,
+        last_seq: u64,
+    ) -> Result<Option<u64>, EngramStoreError> {
+        self.with_visible_hub_history(session_ref, |conn| {
+            if !crate::container_replacement::finished_cloud_copy(conn, session_ref)? {
+                return Ok(None);
+            }
+            retention::covered_offset(conn, session_ref, stream, last_seq)
+        })
+    }
+
+    /// Internal history bounds for constructing or comparing a candidate head.
+    /// This does not establish that the candidate is a finished backup.
+    pub fn session_stream_indexed_offset(
         &self,
         session_ref: [u8; 16],
         stream: &str,

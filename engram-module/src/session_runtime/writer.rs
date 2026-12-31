@@ -4,6 +4,7 @@ use crate::*;
 pub(crate) enum SessionBackupBlocker {
     WriterDeferred,
     RenewalOverdue,
+    ReplacementReadback,
     /// The history failed its check, and it isn't due for another one.
     Parked,
 }
@@ -343,6 +344,20 @@ impl EngramState {
         store: &engram_store::EngramStore,
         scheduled_lane: Option<&super::lane::UploadGuard<'_>>,
     ) -> Result<session::WriterOutcome, (String, String)> {
+        let replacement = store
+            .session_replacement_intent(session_ref)
+            .map_err(store_error)?;
+        if replacement.as_ref().is_some_and(|intent| {
+            !intent.started
+                || intent.failure.is_some()
+                || intent.finish.is_some()
+                || intent.discard.is_some()
+        }) {
+            return Err((
+                crate::backup_app::STEPPED_ASIDE_CODE.into(),
+                "the replacement copy is being reconciled".into(),
+            ));
+        }
         // Session uploads wait for an unfinished backup wipe, as publication
         // does: a resumed wipe may still clear this device's session state,
         // and the cloud refuses session writes until the wipe finishes.
@@ -359,7 +374,7 @@ impl EngramState {
             return Err((code.into(), "container is not held here".into()));
         }
         let _phase = self.track_session_phase(session_ref, crate::state::SessionPhase::Uploading);
-        let (stale_cas, previous_retry) = {
+        let (stale_cas, previous_retry, previous_seq) = {
             let _guard = FOLD_RECOVERY_LANE
                 .lock()
                 .map_err(|e| ("writer_fold_failed".into(), e.to_string()))?;
@@ -395,7 +410,11 @@ impl EngramState {
                     cache.session_history_errors.remove(&session_ref);
                 }
             }
-            (journal.stale_cas_header.is_some(), journal.writer_retry)
+            (
+                journal.stale_cas_header.is_some(),
+                journal.writer_retry,
+                journal.confirmed_last_seq,
+            )
         };
         let result =
             self.attempt_session_writer_pass(target, ks, session_ref, force_fold, store, stale_cas);
@@ -454,6 +473,16 @@ impl EngramState {
         }
         let result = result.and_then(|outcome| {
             self.finish_session_writer_pass(store, session_ref)?;
+            if let Some(intent) = &replacement {
+                if previous_seq < intent.local_seq
+                    && store
+                        .writer_uploaded_through(session_ref)
+                        .map_err(store_error)?
+                        .is_some_and(|seq| seq >= intent.local_seq)
+                {
+                    SESSION_WRITER_WAKE.notify_one();
+                }
+            }
             Ok(outcome)
         });
         let uploads_wait = result
@@ -924,6 +953,19 @@ impl EngramState {
             .iter()
             .filter_map(|(&session, &older)| older.map(|older| (session, older)))
             .collect();
+        match store.session_replacements() {
+            Ok(replacements) => {
+                status.uploads_waiting = !replacements.is_empty();
+                for work in replacements {
+                    if work.intent.failure.is_some() {
+                        status
+                            .blocked
+                            .insert(work.session, SessionBackupBlocker::ReplacementReadback);
+                    }
+                }
+            }
+            Err(_) => status.lease_read_failed = true,
+        }
         let observed = self
             .session_progress_health
             .lock()
@@ -957,6 +999,12 @@ impl EngramState {
             }
             let pending = has_records_to_upload(store, session);
             status.uploads_waiting |= pending;
+            if matches!(
+                status.blocked.get(&session),
+                Some(SessionBackupBlocker::ReplacementReadback)
+            ) {
+                continue;
+            }
             let writer_deferred = pending && session::WriterDeferral::for_row(row).is_some();
             let renewal_overdue = matches!(row.state, LeaseState::Active | LeaseState::Uncertain)
                 && row

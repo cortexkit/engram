@@ -706,10 +706,18 @@ pub(crate) mod fold_scale_worker {
         worker: &engram_worker_harness::WorkerHarness,
         state: &EngramState,
     ) -> keystore::Keystore {
+        add_device_with_seed(worker, state, [0xB7; 32])
+    }
+
+    pub(crate) fn add_device_with_seed(
+        worker: &engram_worker_harness::WorkerHarness,
+        state: &EngramState,
+        seed: [u8; 32],
+    ) -> keystore::Keystore {
         use engram_worker_harness::V2Credential;
         let ks = state.enrollment().unwrap();
         let first = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-        let second = ed25519_dalek::SigningKey::from_bytes(&[0xB7; 32]);
+        let second = ed25519_dalek::SigningKey::from_bytes(&seed);
         let holder = engram_core::cloud::sync::device_pseudonym(&second.verifying_key().to_bytes());
         let mut client = worker.client_for_account(ks.account_id).unwrap();
         client
@@ -731,14 +739,19 @@ pub(crate) mod fold_scale_worker {
             },
         );
         let head = engram_core::control::record_hash(&record);
+        let mut roster = ks.roster_devices.clone();
+        if !roster
+            .iter()
+            .any(|(_, device)| *device == ks.device_pseudonym)
+        {
+            roster.push((first.verifying_key().to_bytes(), ks.device_pseudonym));
+        }
+        roster.push((second.verifying_key().to_bytes(), holder));
+        let devices: Vec<_> = roster.iter().map(|(_, device)| *device).collect();
         let reply = client.post_v2(ks.account_id, "roster", &json!({"operation": "control_head_cas", "expected_head": ks.control_head,
                 "new_head": head, "seq": ks.control_seq + 1, "record": engram_core::control::record_to_bytes(&record),
-                "devices": [ks.device_pseudonym, holder]}), V2Credential::WorkerToken).unwrap();
+                 "devices": devices}), V2Credential::WorkerToken).unwrap();
         assert_eq!(reply.status, 200, "{}", reply.text());
-        let roster = vec![
-            (first.verifying_key().to_bytes(), ks.device_pseudonym),
-            (second.verifying_key().to_bytes(), holder),
-        ];
         state
             .keystore
             .as_ref()

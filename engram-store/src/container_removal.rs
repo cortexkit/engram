@@ -94,7 +94,9 @@ fn removable(
     lease: LeaseState,
     term: u64,
 ) -> rusqlite::Result<Option<EmptiedHead>> {
-    if hub_cuts::old_container::exists(conn, session)? {
+    if hub_cuts::old_container::exists(conn, session)?
+        || !super::container_replacement::finished_cloud_copy(conn, session)?
+    {
         return Ok(None);
     }
     let history = resolve_history(conn, HistoryScope::Live(session))?;
@@ -345,24 +347,23 @@ impl EngramStore {
             .with_conn(|conn| {
                 conn.prepare_cached(
                     "SELECT session_ref,token_object_id,failures FROM session_container_removals r
-                     WHERE pending=1 AND (retry_at_ms<=?1 OR retry_at_ms>?3 OR
-                        (retry_at_ms>?4
-                         AND EXISTS(SELECT 1 FROM session_local_authority a WHERE a.session_ref=r.session_ref)
-                         AND NOT EXISTS(SELECT 1 FROM lease_state l WHERE l.session_ref=r.session_ref)))
+                     WHERE pending=1 AND floors<>'{}' AND (retry_at_ms<=?1 OR retry_at_ms>?3)
                      ORDER BY retry_at_ms,session_ref LIMIT ?2",
                 )?
-                .query_map(params![
-                    sql_u64(now)?,
-                    limit,
-                    sql_u64(now)?.saturating_add(CONTAINER_REMOVAL_MAX_WAIT_MS as i64),
-                    sql_u64(now)?.saturating_add(CONTAINER_REPLACEMENT_MAX_WAIT_MS as i64),
-                ], |row| {
-                    Ok(PendingContainerRemoval {
-                        session: fixed_bytes(row.get(0)?, "invalid removal session")?,
-                        token_object_id: fixed_bytes(row.get(1)?, "invalid removal token")?,
-                        failures: get_unsigned(row, 2)?,
-                    })
-                })?
+                .query_map(
+                    params![
+                        sql_u64(now)?,
+                        limit,
+                        sql_u64(now)?.saturating_add(CONTAINER_REMOVAL_MAX_WAIT_MS as i64),
+                    ],
+                    |row| {
+                        Ok(PendingContainerRemoval {
+                            session: fixed_bytes(row.get(0)?, "invalid removal session")?,
+                            token_object_id: fixed_bytes(row.get(1)?, "invalid removal token")?,
+                            failures: get_unsigned(row, 2)?,
+                        })
+                    },
+                )?
                 .collect()
             })
             .map_err(Into::into)
@@ -387,7 +388,7 @@ impl EngramStore {
             )?;
             conn.query_row(
                 "SELECT token_object_id,failures FROM session_container_removals
-                 WHERE session_ref=?1 AND pending=1",
+                 WHERE session_ref=?1 AND pending=1 AND floors<>'{}'",
                 [session],
                 |row| {
                     Ok(PendingContainerRemoval {

@@ -4,7 +4,7 @@ use serde_json::Value;
 
 const READ: &str = "v3.container_read";
 const BIND: &str = "v3.container_bind";
-const REMOVE: &str = "v3.container_remove";
+const REMOVE: &str = "v3.container_discard";
 const SIX_HOURS: u64 = 6 * 60 * 60 * 1_000;
 
 fn discard(state: &EngramState, session: [u8; 16], end: usize) {

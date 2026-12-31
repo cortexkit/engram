@@ -1319,8 +1319,7 @@ fn writable_using(
         .container_replacement_pending(session_ref)
         .map_err(storage)?
     {
-        // The scheduler deletes the old container first. Binding it now would
-        // only find that copy again.
+        // The scheduler first resolves the replacement's cloud binding.
         crate::SESSION_WRITER_WAKE.notify_one();
         return Err(refusal("lease_acquiring"));
     }
@@ -1912,6 +1911,16 @@ fn execute_inner(state: &EngramState, stream: &str, method: &str, params: &Value
             // Local-only coverage never waits for a writer or contacts the cloud.
             if has_old_container(state, session_ref)? {
                 return offset_reply(state, session_ref, stream, false);
+            }
+            if let Some(store) = state.store.as_ref() {
+                if !store
+                    .session_has_finished_cloud_copy(session_ref)
+                    .map_err(storage)?
+                {
+                    // Read-back has the upload lane, but none of the new head
+                    // can count as coverage while the intent is open.
+                    return offsets(state, session_ref, stream);
+                }
             }
             let Some(ks) = checked_enrollment(state)? else {
                 return offset_reply(state, session_ref, stream, false);

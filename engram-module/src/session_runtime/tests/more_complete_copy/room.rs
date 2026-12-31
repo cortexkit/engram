@@ -43,7 +43,7 @@ impl Rig {
         );
     }
 
-    fn limit(&self, bytes: u64) {
+    pub(super) fn limit(&self, bytes: u64) {
         self.change_cloud(&format!(
             "UPDATE v2_registers SET quota_bytes={bytes} WHERE id=1"
         ));
@@ -124,7 +124,10 @@ fn a_replacement_waits_until_the_cloud_takes_the_new_copy_real_worker() {
                     rig.asks_to_write();
                 }
             });
-            assert!(!sent.iter().any(is_remove), "{refused:?} {minutes}");
+            assert!(
+                !sent.iter().any(super::replacement::is_replace),
+                "{refused:?} {minutes}"
+            );
             // In the first step, this computer also catches up with the account.
             if minutes > 0 {
                 let expected = usize::from(minutes > 1);
@@ -168,7 +171,10 @@ fn a_replacement_waits_until_the_cloud_takes_the_new_copy_real_worker() {
             rig.bound();
             rig.settle();
         });
-        assert!(sent.iter().any(is_remove), "{refused:?}");
+        assert!(
+            sent.iter().any(super::replacement::is_replace),
+            "{refused:?}"
+        );
         assert!(rig.container().unwrap().head.seq > 0);
         assert_eq!((rig.floor(), rig.signed_floor()), (0, 0), "{refused:?}");
         rig.assert_whole(OLD);

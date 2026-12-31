@@ -10,6 +10,9 @@ pub(super) enum Eligibility {
 
 pub(super) fn check(conn: &rusqlite::Connection, key: CopyKey) -> rusqlite::Result<Eligibility> {
     use Eligibility::*;
+    if !crate::container_replacement::finished_cloud_copy(conn, key.session)? {
+        return Ok(Protected);
+    }
     let live: Option<i64> = conn
         .query_row(
             "SELECT generation_id FROM session_live_generations WHERE session_ref=?1",

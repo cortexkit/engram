@@ -1,7 +1,6 @@
-//! Asking the cloud to delete a container that holds nothing any more, or whose
-//! conversation gets a new one.
+//! Asking the cloud to discard a container whose chat was intentionally emptied.
 
-use super::worker_features::{known, known_within, note, Feature, WAITING_RECHECK};
+use super::worker_features::{known, note, Feature};
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -23,7 +22,7 @@ fn unknown_operation(error: &CloudError) -> bool {
 }
 
 pub(crate) fn known_unsupported(target: &CloudTarget) -> bool {
-    known(target, Feature::ContainerRemove) == Some(false)
+    known(target, Feature::ContainerDiscard) == Some(false)
 }
 
 /// Whether the Worker can delete containers. Asks it once, by removing a
@@ -31,24 +30,10 @@ pub(crate) fn known_unsupported(target: &CloudTarget) -> bool {
 /// anything. Any other failure than an unknown operation says nothing about
 /// the Worker and is returned as it is.
 pub(crate) fn supported(target: &CloudTarget, account: [u8; 16]) -> Result<bool, CloudError> {
-    match known(target, Feature::ContainerRemove) {
+    match known(target, Feature::ContainerDiscard) {
         Some(known) => Ok(known),
         None => ask(target, account),
     }
-}
-
-/// Like `supported`, for a conversation that waits for the answer: a Worker
-/// that has learnt the operation is noticed within minutes.
-pub(crate) fn supported_now(target: &CloudTarget, account: [u8; 16]) -> Result<bool, CloudError> {
-    match known_within(target, Feature::ContainerRemove, WAITING_RECHECK) {
-        Some(known) => Ok(known),
-        None => ask(target, account),
-    }
-}
-
-/// Whether the Worker has said within minutes that it doesn't know the operation.
-pub(crate) fn known_unsupported_now(target: &CloudTarget) -> bool {
-    known_within(target, Feature::ContainerRemove, WAITING_RECHECK) == Some(false)
 }
 
 fn ask(target: &CloudTarget, account: [u8; 16]) -> Result<bool, CloudError> {
@@ -66,7 +51,7 @@ fn ask(target: &CloudTarget, account: [u8; 16]) -> Result<bool, CloudError> {
         Err(error) if unknown_operation(&error) => false,
         Err(error) => return Err(error),
     };
-    note(target, Feature::ContainerRemove, supported);
+    note(target, Feature::ContainerDiscard, supported);
     Ok(supported)
 }
 
@@ -79,18 +64,21 @@ fn remove(
     expected_head: Head,
     expected_bind_gen: u64,
 ) -> Result<(), CloudError> {
+    let mut attempt_id = [0; 16];
+    getrandom::getrandom(&mut attempt_id).map_err(|_| invalid("no random numbers"))?;
     match send(
         target,
         account,
-        SessionRequest::ContainerRemove {
+        SessionRequest::ContainerDiscard {
             session_ref: Hex(session),
             term,
             instance_id: Hex(instance),
             expected_head,
             expected_bind_gen,
+            attempt_id: Hex(attempt_id),
         },
     )? {
-        SessionReply::ContainerRemoved {} => Ok(()),
+        SessionReply::ContainerDiscarded {} => Ok(()),
         _ => Err(invalid("unexpected container removal reply")),
     }
 }
@@ -105,7 +93,7 @@ impl DeviceLease {
         session: [u8; 16],
         saved_head: Option<[u8; 16]>,
     ) -> Result<Removal, CloudError> {
-        let Some(container) = read(target, account, session)?.1 else {
+        let Some(container) = read_for_discard(target, account, session)? else {
             return Ok(Removal::Gone);
         };
         if self.device() != Some(container.holder_device.0)
@@ -177,7 +165,7 @@ impl DeviceLease {
         self.receipts.clear_session(session);
         self.clear_upload_metadata(session);
         self.invalidate(session);
-        let Some(container) = read(target, account, session)?.1 else {
+        let Some(container) = read_for_discard(target, account, session)? else {
             return Ok(Removal::Gone);
         };
         if self.device() != Some(container.holder_device.0)
@@ -214,7 +202,7 @@ impl DeviceLease {
         match remove(target, account, session, term, instance, expected, bind_gen) {
             Ok(()) => Ok(Removal::Gone),
             Err(error) if unknown_operation(&error) => {
-                note(target, Feature::ContainerRemove, false);
+                note(target, Feature::ContainerDiscard, false);
                 // Give the hold back as every idle session does. If this fails,
                 // the hold ends with the device lease.
                 let _ = send(
@@ -231,8 +219,28 @@ impl DeviceLease {
                 );
                 Ok(Removal::Unsupported)
             }
-            Err(error) => Err(error),
+            Err(error) => match read_for_discard(target, account, session)? {
+                None => Ok(Removal::Gone),
+                Some(current)
+                    if current.head.token_object_id != Some(Hex(given_up))
+                        || self.device() != Some(current.holder_device.0) =>
+                {
+                    Ok(Removal::NotOurs)
+                }
+                Some(_) => Err(error),
+            },
         }
+    }
+}
+
+fn read_for_discard(
+    target: &CloudTarget,
+    account: [u8; 16],
+    session: [u8; 16],
+) -> Result<Option<Container>, CloudError> {
+    match super::replacement::read_with_replacement(target, account, session) {
+        Ok(view) => Ok(view.map(|view| view.container)),
+        Err(_) => read(target, account, session).map(|(_, container)| container),
     }
 }
 

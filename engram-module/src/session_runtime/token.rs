@@ -65,6 +65,17 @@ impl TokenReadError {
     }
 }
 
+impl From<session::state::FoldReadError> for TokenReadError {
+    fn from(error: session::state::FoldReadError) -> Self {
+        use session::state::FoldReadError;
+        match error {
+            FoldReadError::Gone(message) => Self::Gone(message),
+            FoldReadError::Mismatch(message) => Self::Untrusted(message),
+            FoldReadError::Unavailable(message) => Self::Unavailable(message),
+        }
+    }
+}
+
 pub(crate) fn read_current_session_token_classified(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
@@ -118,58 +129,55 @@ pub(crate) fn read_verified_session_head(
     caller: ObjectReadCaller,
 ) -> Result<VerifiedSessionHead, TokenReadError> {
     use TokenReadError::{Gone, Unavailable, Untrusted};
-    let writer_cache = session::read_cache::writer_cache();
-    let cache = cache.or(writer_cache.as_ref());
-    let (blob, was_cached, status) = if let Some(cache) = cache {
-        let value = target
-            .session_status(ks.account_id, session_ref)
-            .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?;
-        let Some(object_id) = value["currentObjectId"].as_str().and_then(hex_to_16) else {
-            return Ok(VerifiedSessionHead {
-                status: value,
-                token: None,
-                ancestry: Vec::new(),
-            });
-        };
-        let cached = cache.get(object_id).map_err(Unavailable)?;
-        let was_cached = cached.is_some();
-        if was_cached {
-            target.object_read_metrics().cache_hit(caller);
-        }
-        let wire =
-            match cached.or_else(|| target.uploaded_session_metadata(ks.account_id, object_id)) {
-                Some(wire) => wire,
-                None => target
-                    .get_object(&object_id, caller)
-                    .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?
-                    .ok_or_else(|| Gone("session token head object is absent".into()))?,
-            };
-        (
-            engram_core::cloud::token::TokenBlob::from_wire(object_id, wire)
-                .map_err(|error| Untrusted(format!("current token is malformed: {error:?}")))?,
-            was_cached,
-            value,
-        )
-    } else {
-        let value = target
-            .session_token(ks.account_id, session_ref, caller)
-            .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?;
-        let Some(encoded) = value["current"].as_str() else {
-            return Ok(VerifiedSessionHead {
-                status: value,
-                token: None,
-                ancestry: Vec::new(),
-            });
-        };
-        let bytes = cloud::hex_decode_public(encoded)
-            .ok_or_else(|| Untrusted("current token blob is not valid hex".into()))?;
-        (
-            engram_core::cloud::token::TokenBlob::decode(&bytes)
-                .map_err(|error| Untrusted(format!("current token is malformed: {error:?}")))?,
-            false,
-            value,
-        )
+    let use_cache = !caller.bypass_session_caches();
+    let writer_cache = use_cache.then(session::read_cache::writer_cache).flatten();
+    let cache = cache.or(writer_cache.as_ref()).filter(|_| use_cache);
+    let classify_object =
+        cache.is_some() || matches!(caller, ObjectReadCaller::ReplacementReadback);
+    let status = target
+        .session_status(ks.account_id, session_ref)
+        .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?;
+    let Some(object_id) = status["currentObjectId"].as_str().and_then(hex_to_16) else {
+        return Ok(VerifiedSessionHead {
+            status,
+            token: None,
+            ancestry: Vec::new(),
+        });
     };
+    let cached = cache
+        .map(|cache| cache.get(object_id))
+        .transpose()
+        .map_err(Unavailable)?
+        .flatten();
+    let was_cached = cached.is_some();
+    if was_cached {
+        target.object_read_metrics().cache_hit(caller);
+    }
+    let wire = match cached
+        .or_else(|| cache.and_then(|_| target.uploaded_session_metadata(ks.account_id, object_id)))
+    {
+        Some(wire) => wire,
+        None => target
+            .read_session_history_object(&object_id, caller)
+            .map_err(|error| Unavailable(format!("session token read failed: {error:?}")))?
+            .ok_or_else(|| {
+                let message = "session token head object is absent".into();
+                if classify_object {
+                    Gone(message)
+                } else {
+                    Unavailable(message)
+                }
+            })?,
+    };
+    let blob =
+        engram_core::cloud::token::TokenBlob::from_wire(object_id, wire).map_err(|error| {
+            let message = format!("current token is malformed: {error:?}");
+            if classify_object {
+                Untrusted(message)
+            } else {
+                Unavailable(message)
+            }
+        })?;
     let header = engram_core::envelope::parse_header(&blob.wire)
         .map_err(|_| Untrusted("current token envelope header is malformed".into()))?;
     // A key rotated on another device reaches this keystore by sync, so a
@@ -205,7 +213,9 @@ pub(crate) fn read_verified_session_head(
         |key| token.verify(key),
         "current token holder signature is invalid",
     )?;
-    let receipt = store.and_then(|store| store.session_history_receipt(session_ref).ok().flatten());
+    let receipt = store
+        .filter(|_| use_cache)
+        .and_then(|store| store.session_history_receipt(session_ref).ok().flatten());
     let head_seq = status["tokenSeq"].as_u64();
     let mut ancestry = Vec::new();
     if !receipt
@@ -337,6 +347,12 @@ pub(crate) fn read_session_coverage(
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
 ) -> Result<u64, String> {
+    if !store
+        .session_has_finished_cloud_copy(session_ref)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(0);
+    }
     let (_, token) = read_verified_session_head(
         target,
         ks,

@@ -652,10 +652,10 @@ container. Admission also fences on the persisted wall-clock deadline and
 invalidates a grant when wall and monotonic time diverge by more than five
 seconds. The next admit call starts cloud lease recovery without treating the
 process as restarted. `container_bind` is the ordinary creation path, and `bind_gen`
-prevents a delayed release from undoing a newer bind. `container_remove` deletes
-a container's rows for its bound writer; the daily sweep then deletes the objects
-that nothing names any more. A release after a move marks the container as given
-away. Claim, CAS, bind, release, remove and take all run in the account DO (`v3/leases.rs`, `v3/sessions.rs`). Session
+prevents a delayed release from undoing a newer bind. `container_discard` deletes
+both copies of an intentionally emptied conversation; the daily sweep then
+deletes the objects that nothing names any more. A release after a move marks
+the container as given away. Claim, CAS, bind, release, discard and take all run in the account DO (`v3/leases.rs`, `v3/sessions.rs`). Session
 CAS checks upload receipts, raw-set and expanded-closure digests, names the claims and
 installs the new head/set atomically. There is no cross-DO outbox or later
 settlement step. Newly referenced token and index descendants need claims too;
@@ -668,7 +668,9 @@ Only that device reads the unfinished copy; everyone else sees the old head
 and its headers until the writer confirms the new one. An authorized take or
 14 idle days returns the old head with a higher bind generation. After a
 restart the writer can read the open attempt ID and recover lost start or
-confirmation replies under a new lease without acting twice. Both copies
+confirmation replies under a new lease without acting twice. Its persisted
+intent blocks local pruning and coverage until a background read-back from the
+cloud matches the records on disk and confirmation succeeds. Both copies
 share the ordinary sweep, wipe and quota rules, so an unfinished upload never
 requires deleting a readable backup to make space. See
 [the cloud contract](CLOUD_PLANE_V3.md#replacing-a-container-without-deleting-its-backup).

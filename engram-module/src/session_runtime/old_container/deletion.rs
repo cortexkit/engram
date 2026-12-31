@@ -105,6 +105,9 @@ impl EngramState {
         let lane = self.session_lane_for(note.session);
         let _lane = lane.lock().ok()?;
         let store = store.enrollment_scope().ok()?;
+        if !store.session_has_finished_cloud_copy(note.session).ok()? {
+            return None;
+        }
         let epoch = kf.subscribe_enrollment_changes();
         let ks = self.enrollment().filter(|current| {
             !current.cloud_purged && EnrollmentIdentity::from(current) == identity

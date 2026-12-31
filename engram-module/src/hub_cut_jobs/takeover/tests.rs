@@ -202,7 +202,7 @@ async fn live_legacy_takeover_fails_terminally_before_vault_or_hub_access() {
     assert!(hub.objects.calls().is_empty());
 }
 
-mod continuation;
+pub(super) mod continuation;
 mod disk_full;
 mod import_chunks;
 mod old_container;

@@ -7,12 +7,9 @@
 //!
 //! The floors of a container never go down, because other computers check that.
 //! So a more complete history here doesn't go into that container, it gets a new
-//! one: `begin_container_replacement` drops the cloud records of the session in
-//! the transaction that records the old container's removal, exactly as for an
-//! emptied one (see `container_removal`), and the next bind makes the first copy
-//! of everything that is here. The session stays in `session_local_authority`
-//! meanwhile. That is also what tells this removal from the one of an emptied
-//! container, which leaves nothing to upload.
+//! one. The old copy stays readable in the cloud until the first copy has been
+//! read back. The open intent prevents the writer's provisional receipts from
+//! authorizing local pruning or counting as a finished backup.
 
 use super::{
     cut_fence, get_optional_unsigned, get_unsigned, hub_cuts, resolve_history, retention, sql_u64,
@@ -21,6 +18,12 @@ use super::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod intent;
+pub(crate) use intent::{
+    clear_replacements, defer_fold_pruning, finished_cloud_copy, replacement_data, MIGRATION, TABLE,
+};
+pub use intent::{ReplacementFence, ReplacementIntent, ReplacementOutcome, ReplacementWork};
 
 /// A cloud head whose records agree with the ones held here.
 pub struct ComparedCloudCopy<'a> {
@@ -417,10 +420,9 @@ impl EngramStore {
         })
     }
 
-    /// Give up the container of `cloud` in favour of a new one: record its
-    /// removal and forget every cloud record of the session in one transaction.
-    /// From then on this computer holds the session without a cloud copy, as
-    /// after a backup wipe, so nothing depends on whether the removal arrives.
+    /// Record the replacement before asking the cloud to set aside its copy.
+    /// Forget the old cloud bookkeeping in the same transaction so the writer
+    /// can upload a first copy into the new container.
     /// Returns false, changing nothing, unless the lease is still the one of
     /// `term` and everything that the comparison requires still holds.
     pub fn begin_container_replacement(
@@ -428,11 +430,15 @@ impl EngramStore {
         session: [u8; 16],
         term: u64,
         cloud: &ComparedCloudCopy<'_>,
+        fence: &ReplacementFence,
+        attempt: [u8; 16],
     ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
             let history = resolve_history(conn, HistoryScope::Live(session))?;
             if !holds_verifying_lease(conn, session, Some(term))?
                 || compare(conn, session, cloud, Stage::Complete)? != CopyComparison::Here
+                || !finished_cloud_copy(conn, session)?
+                || fence.head.token_object_id.map(|id| id.0) != Some(cloud.token_object_id)
             {
                 return Ok(false);
             }
@@ -446,38 +452,20 @@ impl EngramStore {
                 "INSERT OR IGNORE INTO session_local_authority(session_ref) VALUES(?1)",
                 [session],
             )?;
-            // No stream is covered in the cloud until the new first copy is.
-            conn.execute(
-                "INSERT INTO session_container_removals(session_ref,pending,token_object_id,floors)
-                 VALUES(?1,1,?2,'{}')
-                 ON CONFLICT(session_ref) DO UPDATE SET pending=1,
-                     token_object_id=excluded.token_object_id,floors=excluded.floors,
-                     failures=0,retry_at_ms=0",
-                params![session, cloud.token_object_id],
-            )?;
+            intent::insert(conn, session, fence, head, attempt)?;
             Ok(true)
         })
     }
 
-    /// Whether the cloud still has to delete a container that this computer
-    /// replaces. Binding the session before that would only find the old copy.
+    /// Whether a replacement has to establish a binding before admission can
+    /// continue. Uploading to a confirmed replacement binding needs no pause.
     pub fn container_replacement_pending(
         &self,
         session: [u8; 16],
     ) -> Result<bool, EngramStoreError> {
-        self.require_session_scope(session)?;
-        self.inner
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_container_removals r
-                         JOIN session_local_authority a USING(session_ref)
-                         WHERE r.session_ref=?1 AND r.pending=1)
-                     AND NOT EXISTS(SELECT 1 FROM lease_state WHERE session_ref=?1)",
-                    [session],
-                    |row| row.get(0),
-                )
-            })
-            .map_err(Into::into)
+        Ok(self
+            .session_replacement_intent(session)?
+            .is_some_and(|intent| !intent.started || intent.discard.is_some()))
     }
 }
 

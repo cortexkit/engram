@@ -2,14 +2,16 @@
 //! that finds another container than the one it knew.
 //!
 //! `engram_store::container_replacement` holds the rule and the local side. The
-//! old container is deleted by the same request, with the same retries, as an
-//! emptied one (see `container_removal`).
+//! old container stays readable until the writer reads back the new one.
 
-use crate::session::device_lease::removal;
+use crate::session::device_lease::replacement;
 use crate::*;
 use engram_core::cloud::token::{AncestryHeader, SignedToken, TokenBlob};
-use engram_store::{ComparedCloudCopy, CopyComparison};
+use engram_store::{ComparedCloudCopy, CopyComparison, ReplacementFence};
 
+mod lifecycle;
+pub(crate) mod pacing;
+mod readback;
 pub(crate) mod room;
 
 type VerifyError = (String, String);
@@ -188,23 +190,24 @@ impl EngramState {
             }
             CopyComparison::Here => {}
         }
-        // An old Worker that is known to refuse needs no other question. A new
-        // one is asked for room first, before anything about a removal is sent.
-        if !removal::known_unsupported_now(target) {
-            let held = store
-                .first_copy_bytes(session, cloud)
-                .map_err(store_error)?;
-            if !self
-                .first_copy_fits(target, ks, store, session, held)
-                .map_err(store_error)?
-            {
-                return Err(compare_again(
-                    "this computer has more of the session than the cloud, and the cloud has no \
-                     credit or room for a new copy yet",
-                ));
-            }
+        if replacement::known_unsupported(target) {
+            return Err(self.replacement_unsupported(session));
         }
-        self.require_removable_containers(target, ks, session)?;
+        let held = store
+            .first_copy_bytes(session, cloud)
+            .map_err(store_error)?;
+        if !self
+            .first_copy_fits(target, ks, store, session, held)
+            .map_err(store_error)?
+        {
+            return Err(compare_again(
+                "this computer has more of the session than the cloud, and the cloud has no \
+                 credit or room for a new copy yet",
+            ));
+        }
+        if self.upload_gate().hold(ks.account_id).is_some() {
+            return Err(compare_again("uploads are waiting"));
+        }
         if behind {
             before_write(true)?;
             if !store
@@ -215,9 +218,19 @@ impl EngramState {
             }
             import(before_write)?;
         }
-        let term = before_write(true)?
-            .and_then(|status| status["term"].as_u64())
+        let status = before_write(true)?
             .ok_or_else(|| compare_again("the lease of the session is unknown"))?;
+        let term = status["term"]
+            .as_u64()
+            .ok_or_else(|| compare_again("the lease of the session is unknown"))?;
+        let replacement_fence = ReplacementFence {
+            head: lifecycle::head_in_status(&status)
+                .ok_or_else(|| compare_again("the cloud head is unknown"))?,
+            bind_gen: status["bindGen"]
+                .as_u64()
+                .ok_or_else(|| compare_again("the binding generation is unknown"))?,
+        };
+        let attempt = lifecycle::new_attempt()?;
         #[cfg(test)]
         BEFORE_REPLACEMENT.with(|hook| {
             if let Some(hook) = hook.borrow_mut().as_mut() {
@@ -232,55 +245,30 @@ impl EngramState {
             .lock()
             .map_err(|error| compare_again(&error.to_string()))?;
         if !store
-            .begin_container_replacement(session, term, cloud)
+            .begin_container_replacement(session, term, cloud, &replacement_fence, attempt)
             .map_err(store_error)?
         {
             return Err(compare_again("the session changed; comparing it again"));
         }
         drop(fence);
-        tracing::info!(
-            session = %hex16(&session),
-            "this computer has more of a session than the cloud, so the cloud's copy starts again \
-             from here"
-        );
+        drop(_lease);
         self.clear_released_session_health(session);
-        self.send_container_removal(target, ks, store, session)
-            .map_err(store_error)?;
+        self.advance_replacement(target, ks, store, session, false)?;
         SESSION_WRITER_WAKE.notify_one();
-        Err(compare_again(
-            "the cloud's copy of the session was given up for the one here; binding it again",
-        ))
+        Err(compare_again("binding the first copy of the session again"))
     }
 
-    /// Adopting the cloud's floors would delete the older part here for good, so
-    /// a Worker that can't delete containers makes this session wait for one
-    /// that can. Health says so if that takes long.
-    fn require_removable_containers(
-        &self,
-        target: &cloud::CloudTarget,
-        ks: &keystore::Keystore,
-        session: [u8; 16],
-    ) -> Result<(), VerifyError> {
-        let supported = {
-            let _lease = session_door::VERIFY_LEASE_LANE
-                .lock()
-                .map_err(|error| compare_again(&error.to_string()))?;
-            removal::supported_now(target, ks.account_id).map_err(cloud_route_error)?
-        };
+    fn replacement_unsupported(&self, session: [u8; 16]) -> VerifyError {
         let mut progress = self
             .session_progress_health
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if supported {
-            progress.waiting_for_worker.remove(&session);
-            return Ok(());
-        }
         progress.waiting_for_worker.insert(session);
         progress.waiting_for_room.remove(&session);
-        Err(compare_again(
+        compare_again(
             "this computer has more of the session than the cloud, and the backup service is too \
              old to replace its copy",
-        ))
+        )
     }
 
     /// Say once that records were lost here because the cloud's copy stays.

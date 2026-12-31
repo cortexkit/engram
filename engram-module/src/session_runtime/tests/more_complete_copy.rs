@@ -1,6 +1,6 @@
 //! Two computers have a conversation, and one of them has more of it than the
 //! cloud, because the other one made the cloud's first copy.
-use super::container_removal::{is_remove, operation, serial, unknown_operation, Computer, Rig};
+use super::container_removal::{is_remove, operation, serial, Computer, Rig};
 use super::scheduler::RecoveryClock;
 use crate::session_runtime::container_replacement::BEFORE_REPLACEMENT;
 use crate::test_support::*;
@@ -59,6 +59,7 @@ macro_rules! computers {
 
 mod lapsed_deletion;
 mod lapsed_idle;
+mod replacement;
 mod staged_return;
 mod stopped_import;
 mod unconfirmed_deletion;
@@ -90,6 +91,9 @@ impl Rig {
             session_fix_pub(&self.state, self.id, engram_store::LeasePubOk::Ok);
         }
         self.settle();
+        if self.replacement_intent().is_some() {
+            self.ticks_until(|| self.replacement_intent().is_none());
+        }
         self.assert_healthy();
     }
 
@@ -150,6 +154,10 @@ impl Rig {
     fn signed_floor(&self) -> usize {
         let state = self.store().session_confirmed_state(self.id).unwrap();
         state.unwrap().streams[0].floor as usize / LEN
+    }
+
+    fn replacement_intent(&self) -> Option<engram_store::ReplacementIntent> {
+        self.store().session_replacement_intent(self.id).unwrap()
     }
 
     fn held(&self) -> Option<(u64, u64)> {
@@ -223,6 +231,10 @@ impl Rig {
 
     /// Both computers leave the account and are set up in another one.
     fn new_account(&mut self, second: &mut Computer) {
+        self.enter_other_account(second, false);
+    }
+
+    fn enter_other_account(&mut self, second: &mut Computer, replacing: bool) {
         let account = [0xc7; 16];
         let jwt = self
             .worker
@@ -256,7 +268,13 @@ impl Rig {
             release_store_device_leases(state);
             let store = state.store.as_ref().unwrap();
             state
-                .with_session_clear(store, || store.clear_for_unenroll())
+                .with_session_clear(store, || {
+                    if replacing {
+                        store.clear_for_replacement(None, false)
+                    } else {
+                        store.clear_for_unenroll()
+                    }
+                })
                 .unwrap();
             state.keystore.as_ref().unwrap().write_legacy_for_test(keys);
             let target = target.clone();
@@ -302,7 +320,7 @@ impl Rig {
             self.released();
             self.switch(second);
             let sent = self.requests(|| self.goes_on(end, end + 2));
-            assert!(!sent.iter().any(is_remove), "replaced again");
+            assert!(!sent.iter().any(replacement::is_replace), "replaced again");
             end += 2;
             self.assert_whole(end);
             assert_eq!((self.floor(), self.signed_floor()), (0, 0));
@@ -365,7 +383,7 @@ fn the_older_part_survives_a_short_first_copy_by_the_other_computer_real_worker(
         let sent = rig.requests(|| rig.bound());
         assert_eq!(rig.floor(), 0, "{how:?} behind={behind}");
         assert_eq!(rig.held(), Some((1, end as u64)), "{how:?} behind={behind}");
-        assert!(sent.iter().any(is_remove));
+        assert!(sent.iter().any(replacement::is_replace));
         rig.assert_whole(end);
         rig.goes_on(end, end + 2);
         end += 2;
@@ -404,7 +422,7 @@ fn a_trim_here_stays_and_one_elsewhere_comes_back_until_the_next_real_worker() {
     // First has nothing older any more, so nothing comes back.
     rig.switch(&mut second);
     let sent = rig.requests(|| rig.goes_on(OLD + 2, OLD + 3));
-    assert!(!sent.iter().any(is_remove));
+    assert!(!sent.iter().any(replacement::is_replace));
     assert_eq!((rig.floor(), rig.signed_floor()), (3, 3));
     rig.released();
     rig.switch(&mut second);
@@ -490,7 +508,7 @@ fn copies_that_cannot_be_joined_keep_the_clouds_and_note_the_loss_real_worker() 
             rig.bound();
             rig.tick();
         });
-        assert!(!sent.iter().any(is_remove), "gap={gap}");
+        assert!(!sent.iter().any(replacement::is_replace), "gap={gap}");
         assert_eq!(rig.lease(), Some(engram_store::LeaseState::Active));
         assert_eq!((rig.floor(), rig.lost()), (floor, floor), "gap={gap}");
         session_fix_pub(&rig.state, rig.id, engram_store::LeasePubOk::Ok);
@@ -507,126 +525,8 @@ fn copies_that_cannot_be_joined_keep_the_clouds_and_note_the_loss_real_worker() 
     }
 }
 
-/// Whatever happens between the comparison and the new first copy, this
-/// computer has every record, and the conversation ends up whole.
-#[test]
-fn an_interrupted_replacement_loses_nothing_real_worker() {
-    let _kdf = kdf();
-    let _serial = serial();
-    let _folds = SmallFolds::new();
-    let _clock = RecoveryClock;
-    // Where the process ends, counted from the removal of the old container.
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Stop {
-        BeforeRemoval,
-        AnswerLost,
-        AfterRemoval,
-        AfterBind,
-    }
-    for (n, stop) in [
-        Stop::BeforeRemoval,
-        Stop::AnswerLost,
-        Stop::AfterRemoval,
-        Stop::AfterBind,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut id = *b"more-stopped---0";
-        id[15] += n as u8;
-        let started = session_wall_now_ms();
-        cloud::SESSION_TEST_NOW_MS.set(Some(started));
-        session::device_lease::TEST_INSTANCE_ID.set(Some([0x71; 16]));
-        let (mut rig, mut second) = computers!(id);
-        rig.on_both(&mut second);
-        rig.wipes(&second.state);
-        rig.makes_a_short_copy(&second);
-        rig.switch(&mut second);
-        // The first removal only asks whether the Worker knows the operation.
-        let mut removals = 0;
-        let fault: FaultRule = Box::new(move |request| {
-            removals += u32::from(is_remove(request));
-            (is_remove(request) && removals > 1)
-                .then_some(match stop {
-                    Stop::BeforeRemoval => Some(ProxyFault::DropRequest),
-                    Stop::AnswerLost => Some(ProxyFault::DropResponse),
-                    Stop::AfterRemoval | Stop::AfterBind => None,
-                })
-                .flatten()
-        });
-        rig.proxy.set_fault(Some(fault));
-        // Bind the short copy and compare it.
-        rig.ticks_until(|| rig.removal_recorded());
-        rig.proxy.set_fault(None);
-        let pending = matches!(stop, Stop::BeforeRemoval | Stop::AnswerLost);
-        assert_eq!(rig.removal_pending(), pending, "{stop:?}");
-        assert_eq!(rig.container().is_some(), stop == Stop::BeforeRemoval);
-        assert_eq!(rig.held(), Some((1, OLD as u64)), "{stop:?}");
-        rig.assert_whole(OLD);
-        if pending {
-            // Nobody binds the old copy again, neither a module nor the tick.
-            assert_eq!(
-                door_admit(&rig.state, rig.id, (OLD * LEN) as u64, b"x").unwrap_err()["error"],
-                "lease_acquiring"
-            );
-            assert_eq!(rig.lease(), None);
-            // Its turn hasn't come again, so there is nothing to do and nothing
-            // to report.
-            let sent = rig.requests(|| {
-                for _ in 0..3 {
-                    rig.tick();
-                }
-            });
-            let sent: Vec<_> = sent.iter().filter_map(operation).collect();
-            assert!(sent.is_empty(), "{stop:?}: {sent:?}");
-            rig.assert_healthy();
-        }
-        if stop == Stop::AfterBind {
-            // The upload of the new first copy doesn't arrive either.
-            rig.proxy.set_fault(Some(Box::new(|request| {
-                (operation(request) == Some("v3.session_cas")).then_some(ProxyFault::DropRequest)
-            })));
-            rig.tick();
-            rig.proxy.set_fault(None);
-            assert_eq!(rig.container().unwrap().head.seq, 0);
-            assert_eq!(rig.held(), Some((1, OLD as u64)));
-        }
-
-        session::device_lease::TEST_INSTANCE_ID.set(Some([0x72; 16]));
-        cloud::SESSION_TEST_NOW_MS.set(Some(started + LEASE_TTL_MS + 60_000));
-        // The next process, on what the last one had on the disk.
-        let mut ended = rig.copy(Some(&rig.snapshot()));
-        rig.switch(&mut ended);
-        rig.assert_whole(OLD);
-        rig.bound();
-        assert!(!rig.removal_pending());
-        rig.goes_on(OLD, OLD + 2);
-        rig.assert_whole(OLD + 2);
-        assert_eq!(rig.signed_floor(), 0, "{stop:?}");
-        rig.assert_stays_whole(&mut second, OLD + 2);
-        ended.close();
-        second.close();
-        rig.close();
-        cloud::SESSION_TEST_NOW_MS.set(None);
-        session::device_lease::TEST_INSTANCE_ID.set(None);
-    }
-}
-
-impl Rig {
-    fn removal_recorded(&self) -> bool {
-        rusqlite::Connection::open(self.path.join("store.db"))
-            .unwrap()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_container_removals)",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
-    }
-}
-
 /// Somebody goes on in the old container after it was compared. The Worker
-/// deletes only the head that was compared.
+/// sets aside only the head that was compared.
 #[test]
 fn a_container_that_changed_after_the_comparison_is_compared_again_real_worker() {
     let _kdf = kdf();
@@ -662,7 +562,10 @@ fn a_container_that_changed_after_the_comparison_is_compared_again_real_worker()
     BEFORE_REPLACEMENT.with(|hook| hook.borrow_mut().take());
     let newer = taken.borrow_mut().take().unwrap();
     assert_eq!(rig.container().unwrap().head, newer.head);
-    assert!(!rig.removal_pending(), "the removal is called off");
+    assert!(
+        rig.replacement_intent().is_none(),
+        "the replacement is called off"
+    );
     assert_eq!(rig.held(), Some((1, OLD as u64)));
 
     let mut second = first.borrow_mut().take().unwrap();
@@ -680,7 +583,7 @@ fn a_container_that_changed_after_the_comparison_is_compared_again_real_worker()
 
 /// Without the operation, adopting the short copy would delete the older part.
 #[test]
-fn a_worker_that_cannot_delete_containers_makes_the_session_wait_real_worker() {
+fn a_worker_that_cannot_replace_containers_keeps_both_histories_real_worker() {
     let _kdf = kdf();
     let _serial = serial();
     let _folds = SmallFolds::new();
@@ -690,7 +593,9 @@ fn a_worker_that_cannot_delete_containers_makes_the_session_wait_real_worker() {
     rig.makes_a_short_copy(&second);
     rig.switch(&mut second);
     session::device_lease::worker_features::forget_answers();
-    rig.proxy.set_fault(Some(unknown_operation()));
+    rig.proxy.set_fault(Some(Box::new(|request| {
+        replacement::is_replace(request).then_some(ProxyFault::UnknownOperation)
+    })));
     for _ in 0..4 {
         rig.tick();
         if rig.lease() != Some(engram_store::LeaseState::TakeoverVerify) {
@@ -723,11 +628,15 @@ fn a_worker_that_cannot_delete_containers_makes_the_session_wait_real_worker() {
     assert!(summary(&rig).contains(sentence), "{}", summary(&rig));
     assert_eq!(metrics["sessionBackupBlocked"], true);
 
-    // The Worker is asked again after minutes, not only after six hours.
+    // A Worker that did not know the operation is not asked again after minutes.
     let asked = rig.requests(|| rig.tick());
+    assert!(!asked.iter().any(replacement::is_replace));
+    session::device_lease::worker_features::age_answers(std::time::Duration::from_secs(3 * 60));
+    let asked = rig.requests(|| rig.tick());
+    assert!(!asked.iter().any(replacement::is_replace));
     assert!(!asked.iter().any(is_remove));
     rig.proxy.set_fault(None);
-    session::device_lease::worker_features::age_answers(std::time::Duration::from_secs(3 * 60));
+    session::device_lease::worker_features::forget_answers();
     rig.bound();
     assert!(!summary(&rig).contains(sentence));
     rig.goes_on(OLD, OLD + 2);
@@ -737,11 +646,9 @@ fn a_worker_that_cannot_delete_containers_makes_the_session_wait_real_worker() {
     rig.close();
 }
 
-/// The Worker is put back to an older version after it said that it knows the
-/// operation. The conversation waits as if it had never known it, not for the
-/// hours after which a removal that nobody waits for is tried again.
+/// An older Worker can refuse the opt-in read as well as replacement itself.
 #[test]
-fn a_worker_rolled_back_before_the_removal_makes_the_session_wait_real_worker() {
+fn a_worker_without_the_opt_in_does_not_make_the_writer_delete_first_real_worker() {
     let _kdf = kdf();
     let _serial = serial();
     let _folds = SmallFolds::new();
@@ -750,15 +657,31 @@ fn a_worker_rolled_back_before_the_removal_makes_the_session_wait_real_worker() 
     rig.wipes(&second.state);
     rig.makes_a_short_copy(&second);
     rig.switch(&mut second);
-    // The first removal only asks whether the Worker knows the operation.
     session::device_lease::worker_features::forget_answers();
-    let mut removals = 0;
-    rig.proxy.set_fault(Some(Box::new(move |request| {
-        removals += u32::from(is_remove(request));
-        (is_remove(request) && removals > 1).then_some(ProxyFault::UnknownOperation)
+    rig.proxy.set_fault(Some(Box::new(|request| {
+        if replacement::is_replacement_read(request) {
+            Some(ProxyFault::UnknownMember)
+        } else {
+            replacement::is_replace(request).then_some(ProxyFault::UnknownOperation)
+        }
     })));
-    rig.ticks_until(|| rig.removal_recorded());
-    assert!(!rig.removal_pending(), "the next bind decides again");
+    let sent = rig.requests(|| {
+        rig.ticks_until(|| {
+            rig.state
+                .session_progress_health
+                .lock()
+                .unwrap()
+                .waiting_for_worker
+                .contains(&rig.id)
+        });
+    });
+    assert!(sent.iter().any(replacement::is_replacement_read));
+    assert!(sent.iter().any(replacement::is_replace));
+    assert!(!sent.iter().any(is_remove));
+    assert!(
+        rig.replacement_intent().is_none(),
+        "the next bind decides again"
+    );
     assert!(rig.container().is_some());
     assert_eq!(rig.held(), Some((1, OLD as u64)));
     rig.assert_whole(OLD);
@@ -772,7 +695,7 @@ fn a_worker_rolled_back_before_the_removal_makes_the_session_wait_real_worker() 
     );
     rig.assert_whole(OLD);
     rig.proxy.set_fault(None);
-    session::device_lease::worker_features::age_answers(std::time::Duration::from_secs(3 * 60));
+    session::device_lease::worker_features::forget_answers();
     rig.bound();
     rig.goes_on(OLD, OLD + 2);
     rig.assert_stays_whole(&mut second, OLD + 2);

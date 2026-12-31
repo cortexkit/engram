@@ -72,7 +72,7 @@ mod restored_authors;
 pub use compaction::{Compaction, PageUsage};
 pub use container_removal::PendingContainerRemoval;
 mod container_replacement;
-pub use container_replacement::{ComparedCloudCopy, CopyComparison};
+pub use container_replacement::*;
 mod enrollment;
 pub use enrollment::*;
 mod earlier_copy;
@@ -1406,22 +1406,21 @@ const MIGRATIONS: &[Migration] = &[
     hub_cuts::IMPORT_START_MIGRATION,
     project_files::KEPT_FILES_MIGRATION,
     session_history::GENERATIONS_MIGRATION,
+    container_replacement::MIGRATION,
 ];
 
-/// The store format that a release declares in `release-manifest.json`. This is
-/// the oldest format whose program can still use this database, not the newest
-/// migration.
+/// The `release-manifest.json` store format is the oldest format whose program
+/// can still use this database, not the newest migration.
 ///
 /// If this number changes, `ck upgrade` copies `store.db` and `ck upgrade --undo`
 /// puts that copy back. New chat history remains only in the newer copy, and
 /// later handoffs are forgotten: a chat handed off since is writable here again.
 /// After an upload the old program finds an unknown backup in the cloud and stops.
 ///
-/// So leave the number alone when you append a migration, as long as the previous
-/// released program can read and write the database as this one leaves it. As soon as
-/// it can't, set this to that migration's version. The release-format tests
-/// check the migrations after this number.
-pub const RELEASE_STORE_FORMAT: u32 = session_history::GENERATIONS_MIGRATION.version;
+/// Raise this to a migration's version only if the previous release cannot
+/// safely read and write the migrated database. Release-format tests check the
+/// migrations after this number.
+pub const RELEASE_STORE_FORMAT: u32 = container_replacement::MIGRATION.version;
 
 #[cfg(test)]
 #[path = "release_format_tests.rs"]
@@ -4314,15 +4313,16 @@ impl EngramStore {
     ) -> Result<Option<u64>, EngramStoreError> {
         self.require_session_scope(session_ref)?;
         self.inner
-            .with_conn(|conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT durable_watermark FROM session_watermarks WHERE session_ref=?1",
-                        params![session_ref],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .optional()?
-                    .map(|value| value as u64))
+            .with_conn_snapshot(|conn| {
+                if !container_replacement::finished_cloud_copy(conn, session_ref)? {
+                    return Ok(None);
+                }
+                conn.query_row(
+                    "SELECT durable_watermark FROM session_watermarks WHERE session_ref=?1",
+                    [session_ref],
+                    |row| get_unsigned(row, 0),
+                )
+                .optional()
             })
             .map_err(Into::into)
     }

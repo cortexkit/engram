@@ -52,8 +52,9 @@ fn open_object(
     cache: Option<&super::read_cache::ReadCache>,
     caller: ObjectReadCaller,
 ) -> Result<(Vec<u8>, Vec<u8>), FoldReadError> {
-    let writer_cache = super::read_cache::writer_cache();
-    let cache = cache.or(writer_cache.as_ref());
+    let use_cache = !caller.bypass_session_caches();
+    let writer_cache = use_cache.then(super::read_cache::writer_cache).flatten();
+    let cache = cache.or(writer_cache.as_ref()).filter(|_| use_cache);
     let cached = cache
         .map(|cache| cache.get(id))
         .transpose()
@@ -63,10 +64,14 @@ fn open_object(
     if was_cached {
         target.object_read_metrics().cache_hit(caller);
     }
-    let wire = match cached.or_else(|| target.uploaded_session_metadata(ks.account_id, id)) {
+    let wire = match cached.or_else(|| {
+        use_cache
+            .then(|| target.uploaded_session_metadata(ks.account_id, id))
+            .flatten()
+    }) {
         Some(wire) => wire,
         None => target
-            .get_object(&id, caller)
+            .read_session_history_object(&id, caller)
             .map_err(|error| {
                 FoldReadError::Unavailable(format!(
                     "{}: {error:?}",
@@ -120,7 +125,7 @@ pub(crate) fn read_reference_cached(
         .map_err(|error| error.to_string())
 }
 
-fn read_reference_classified(
+pub(crate) fn read_reference_classified(
     target: &CloudTarget,
     ks: &Keystore,
     reference: &ObjRef,
@@ -184,7 +189,7 @@ pub fn read_authenticated_commit(
     read_commit_classified(target, ks, reference, cache, caller).map_err(|error| error.to_string())
 }
 
-fn read_commit_classified(
+pub(crate) fn read_commit_classified(
     target: &CloudTarget,
     ks: &Keystore,
     reference: &CommitRef,
@@ -423,6 +428,7 @@ fn history_entries(
     history_entries_cached(target, ks, commit, None, ObjectReadCaller::Other, visit)
 }
 
+#[cfg(test)]
 fn history_entries_cached(
     target: &CloudTarget,
     ks: &Keystore,
@@ -460,24 +466,24 @@ pub fn archive_refs(
     reference: &CommitRef,
     caller: ObjectReadCaller,
 ) -> Result<Vec<ObjRef>, String> {
-    archive_refs_cached(target, ks, reference, None, caller)
+    archive_refs_classified(target, ks, reference, None, caller).map_err(Into::into)
 }
 
-pub fn archive_refs_cached(
+pub(crate) fn archive_refs_classified(
     target: &CloudTarget,
     ks: &Keystore,
     reference: &CommitRef,
     cache: Option<&super::read_cache::ReadCache>,
     caller: ObjectReadCaller,
-) -> Result<Vec<ObjRef>, String> {
+) -> Result<Vec<ObjRef>, FoldReadError> {
     let mut archives = Vec::new();
-    history_entries_cached(
+    visit_fold_index(
         target,
         ks,
-        &read_commit_cached(target, ks, reference, cache, caller)?,
+        read_commit_classified(target, ks, reference, cache, caller)?.history(),
         cache,
         caller,
-        |entry| {
+        |entry| -> Result<(), FoldReadError> {
             if entry.kind == ChildKind::HeaderArchive {
                 archives.push(entry.obj);
             }
@@ -520,6 +526,8 @@ pub fn visit_records(
 ) -> Result<std::collections::BTreeMap<String, u64>, String> {
     replay::visit_records(target, ks, body, cache, caller, visit)
 }
+
+pub(crate) use replay::visit_records as visit_records_classified;
 
 #[derive(Debug)]
 pub enum FoldError {

@@ -181,14 +181,14 @@ claims, not replay of expired receipts. The fold's planned closure becomes the
 confirmed local closure only after the candidate is proven accepted. Committed
 head and closure membership protect objects independently of lease expiry;
 releasing or handing off a container does not delete its data. The legacy
-writer sends `container_remove` for a container in which every stream was
-discarded, and for one that it replaces because this computer has a
-[more complete copy](#the-most-complete-copy-wins).
+writer sends `container_discard` for a container in which every stream was
+intentionally discarded. A writer with a [more complete copy](#the-most-complete-copy-wins)
+sets the old copy aside instead of discarding it.
 
 ### Cloud contract for a replacement-capable writer
 
-A writer using the replacement protocol never sends `container_remove` to
-start replacing a less complete copy. It first verifies the exact cloud head
+A writer using the replacement protocol never sends `container_remove`. It
+first verifies the exact cloud head
 and checks its decrypted token has no cut reservations. It persists a fresh
 attempt ID and uses `container_replace` with the exact head and bind generation.
 If the Worker doesn't support replacement, keep the cloud copy; do not fall
@@ -815,19 +815,29 @@ as its first copy, if all of this is true:
 - The cloud's head reserves no cut.
 
 A stream that was trimmed here starts in the new container where it was trimmed.
-Meanwhile `session.admit` answers `lease_acquiring`, and reads of the local
-records go on. A move or an archive that is being made here makes the takeover
-wait. So does a Worker that can't delete containers: the older part stays here,
-the Worker is asked again every few minutes, and health says after ten minutes
-that new messages aren't saved until the backup service is updated.
+During comparison and binding, `session.admit` answers `lease_acquiring` and
+local reads go on. A move or an archive that already needs the unchanged
+conversation makes the takeover wait. The computer checks that both copies fit
+before it asks to set the old one aside. With no credit, room, or account state,
+it checks again every two minutes, with at most one account read a minute for
+all sessions, and compares again only once an hour. Health does not count this
+wait as a failure. A Worker that does not know replacement keeps the old cloud
+copy and the local records; the writer asks again at most once a day and after a
+restart.
 
-The old container is deleted before the new copy is uploaded, so this computer
-first reads from the account state whether the cloud would take that copy. While
-the credit is used up, the storage limit has no room for it, or the state can't
-be read, the takeover waits in the same way, and nothing is deleted. It looks
-again every two minutes, with at most one read a minute for all sessions, and
-compares the copies again only once an hour. Health doesn't count this wait as a
-failure.
+Once the new container is bound, the ordinary writer can admit and upload more
+messages. The old copy remains available to other computers. The open attempt
+does not authorize pruning, cloud coverage, a committed cloud trim, or cloud
+handoff. When the uploaded head covers the local record sequence captured at
+the start, the writer independently reads the new cloud history and compares
+stream floors, records, and running hashes before confirming the exact head.
+A comparison failure keeps both copies, is reported in health, and retries with
+a new attempt after a delay starting at one hour and capped at a day. Another
+computer's take restores the old copy; the local writer forgets its unfinished
+cloud records, keeps its local history, and compares again after reacquiring.
+After a hub move during an open replacement, the records that precede the
+restored cloud copy stay only on the receiving computer until an ordinary take
+compares the copies and backs them up.
 
 If the copies can't be joined, or each one lacks something, the cloud's copy
 stays. What that hides here is noted like a part that a backup wipe deleted: a
