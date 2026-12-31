@@ -711,6 +711,61 @@ impl Account {
 }
 
 #[test]
+fn rollback_storage_keeps_a_rekeyed_container_until_wipe() {
+    use engram_core::cloud::v3::idset::OwnerKey;
+
+    let h = harness();
+    let mut a = Account::with_alarm_control(&h, false, true);
+    let sweep_fixture = |a: &Account, data| {
+        expect(
+            &a.hook(json!({"operation":"sweep_fixture","data":data})),
+            200,
+        )
+    };
+    sweep_fixture(&a, json!({"action":"session_index","live":true}));
+    // This Worker has no replacement route. Move only the SQL row key to
+    // represent a newer Worker's set-aside copy with the original chunk owner.
+    a.sql(format!(
+        "UPDATE v3_containers SET session_ref=x'{}' WHERE session_ref=x'{}'",
+        runtime::hex(&[39; 16]),
+        runtime::hex(&[37; 16])
+    ));
+    assert_eq!(a.count("v3_containers"), 1);
+    let keys = [[7; 16], [36; 16], [38; 16]].map(|id| a.key(&runtime::hex(&id)));
+    a.fixture(json!({"action":"objects","keys":keys}));
+    let owners = [OwnerKey::container([37; 16], 1), OwnerKey::index([36; 16])];
+    let owner_count = |owner: OwnerKey| {
+        a.query(format!(
+            "SELECT COUNT(*) AS n FROM v3_set_chunks WHERE owner_key=x'{}'",
+            runtime::hex(&owner.encode())
+        ))[0]["n"]
+            .as_u64()
+            .unwrap()
+    };
+    assert!(owners.into_iter().all(|owner| owner_count(owner) == 1));
+    a.sweep_cycle();
+    assert_eq!(a.reg()["halted"], 0);
+    assert!(owners.into_iter().all(|owner| owner_count(owner) == 1));
+    assert_eq!(a.count("v3_session_indexes"), 1);
+    for key in &keys {
+        assert!(a.keys().contains(key), "missing {key}");
+    }
+
+    a.start();
+    a.finish();
+    a.drain();
+    for table in [
+        "v3_containers",
+        "v3_session_indexes",
+        "v3_index_sets",
+        "v3_set_chunks",
+    ] {
+        assert_eq!(a.count(table), 0, "{table}");
+    }
+    assert!(a.keys().is_empty());
+}
+
+#[test]
 fn g1a_publish_wipe_publish_resets_upload_meter_mark_and_charges_wrapper() {
     let h = harness();
     let mut a = Account::new(&h);

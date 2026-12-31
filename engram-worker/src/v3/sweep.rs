@@ -734,19 +734,27 @@ fn release_orphaned_sets<B: SqlBackend>(rows: &SqlRows<B>) -> R<OrphanSetCounts>
     struct SetOwner {
         #[serde(with = "serde_bytes")]
         id: Vec<u8>,
-        version: u32,
     }
-    for (kind,sql) in [
-        (2,"SELECT session_ref AS id,set_version AS version FROM v3_containers WHERE session_ref>? ORDER BY session_ref LIMIT 256"),
-        (3,"SELECT index_id AS id,0 AS version FROM v3_index_sets WHERE index_id>? ORDER BY index_id LIMIT 256"),
-    ] {
-        let mut cursor=Vec::new();
-        loop {
-            let page=query::<_,SetOwner>(rows,sql,&[blob(&cursor)])?;
-            for owner in &page {live.insert(OwnerKey{kind,id:owner.id.as_slice().try_into().map_err(error)?,version:owner.version}.encode().to_vec());}
-            if page.len()<256 {break;}
-            cursor.clone_from(&page.last().ok_or_else(||error("set_corrupt"))?.id);
+    SqlStore::existing(rows)
+        .visit_container_set_owners(|owner| {
+            live.insert(owner.encode().to_vec());
+        })
+        .map_err(core)?;
+    let mut cursor = Vec::new();
+    loop {
+        let page = query::<_, SetOwner>(
+            rows,
+            "SELECT index_id AS id FROM v3_index_sets WHERE index_id>? ORDER BY index_id LIMIT 256",
+            &[blob(&cursor)],
+        )?;
+        for owner in &page {
+            let id = owner.id.as_slice().try_into().map_err(error)?;
+            live.insert(OwnerKey::index(id).encode().to_vec());
         }
+        if page.len() < 256 {
+            break;
+        }
+        cursor.clone_from(&page.last().ok_or_else(|| error("set_corrupt"))?.id);
     }
     #[derive(Deserialize)]
     struct GenerationOwner {

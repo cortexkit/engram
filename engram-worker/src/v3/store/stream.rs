@@ -294,6 +294,23 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         Ok(())
     }
 
+    pub(crate) fn visit_container_set_owners(&self, mut visit: impl FnMut(OwnerKey)) -> Result<()> {
+        // A container stored under another row key still owns its immutable
+        // set through the session and version in its payload, just as in mark.
+        self.visit_record_pages(
+            "v3_containers",
+            &[("session_ref", KeyColumn::BlobA)],
+            "1",
+            &[],
+            256,
+            |payload| {
+                let c = self.decode_record::<ContainerRecord>(payload)?.metadata;
+                visit(OwnerKey::container(c.session_ref, c.set_version));
+                Ok(())
+            },
+        )
+    }
+
     fn visit_generation(
         &self,
         payload: &[u8],
