@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 const LIVE: u32 = 100_000;
 const NEW: u32 = 5_000;
@@ -28,6 +29,77 @@ fn sum(costs: &[Cost]) -> Cost {
 fn report(shape: &str, phase: &str, costs: &[Cost]) {
     let [read, written, chunk_bytes, sql, mark_bytes, lists, heads] = sum(costs);
     say(format!("SWEEP_COST {shape} {phase} wakes={} rows_read={read} rows_written={written} chunk_bytes={chunk_bytes} sql={sql} mark_bytes={mark_bytes} lists={lists} heads={heads}", costs.len()));
+}
+
+fn attributed_wake(acct: &Acct, totals: &mut BTreeMap<String, u64>) -> Cost {
+    acct.fixture(json!({"action":"trace_clear"}));
+    let response = acct.run("Sweep");
+    assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    let cost: Cost = serde_json::from_str(
+        response.headers()["x-engram-test-sweep-cost"]
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let request = header_u64(&response, "x-engram-v3-trace-id").unwrap();
+    let trace = acct.fixture(json!({"action":"trace"}));
+    let mut total = 0;
+    for hit in trace["writes"].as_array().unwrap() {
+        if hit["request"].as_u64() == Some(request) {
+            let rows = hit["written"].as_u64().unwrap();
+            *totals
+                .entry(hit["table"].as_str().unwrap().into())
+                .or_default() += rows;
+            total += rows;
+        }
+    }
+    assert_eq!(
+        total,
+        header_u64(&response, "x-engram-rows-written").unwrap(),
+        "every billed write must be attributed to its table"
+    );
+    cost
+}
+
+#[test]
+fn daily_sweep_writes_per_thousand_objects() {
+    let h =
+        WorkerHarness::start(runtime_or_skip().expect("cost gates require workerd"), &[]).unwrap();
+    let acct = open(&h, [0xcd; 16], [0xcd; 32]);
+    acct.fixture(json!({"action":"init"}));
+    acct.fixture(json!({"action":"committed_session_batches","count":250}));
+    acct.fixture(json!({"action":"verify_batch","count":1000}));
+    at_sweep_deadline(&acct);
+    wake(&acct); // Mark.
+    wake(&acct); // List.
+
+    let mut history = BTreeMap::new();
+    let mut heads = 0;
+    let mut wakes = 0;
+    while acct.fixture(json!({"action":"stats"}))["members"] != 0 {
+        assert!(wakes < 70, "verification did not finish");
+        heads += attributed_wake(&acct, &mut history)[6];
+        wakes += 1;
+    }
+    assert_eq!(heads, 1000);
+    say(format!(
+        "SWEEP_WRITES history wakes={wakes} {}",
+        json!(history)
+    ));
+
+    let mut complete = BTreeMap::new();
+    attributed_wake(&acct, &mut complete);
+    assert_eq!(
+        acct.fixture(json!({"action":"inspect"}))["progress"]["phase"],
+        "Delete"
+    );
+    assert_eq!(
+        acct.fixture(json!({"action":"query","sql":"SELECT COUNT(*) AS n FROM v3_claim_batches"}))
+            [0]["n"],
+        0
+    );
+    say(format!("SWEEP_WRITES complete {}", json!(complete)));
+    assert_eq!(wakes, 4, "no extra wake to finish the deletion batch");
 }
 
 #[test]
@@ -103,18 +175,18 @@ fn history_heads_do_not_reclassify_the_last_candidate_range() {
     acct.fixture(json!({"action":"init"}));
     acct.fixture(json!({"action":"list_fixture","start":START,"count":1}));
     acct.fixture(json!({"action":"candidate","id":id,"bytes":7,"first_seen":now}));
-    acct.fixture(json!({"action":"verify_batch","count":32}));
+    acct.fixture(json!({"action":"verify_batch","count":500}));
     at_sweep_deadline(&acct);
     wake(&acct); // Publish the sweep's live-object mark.
     wake(&acct); // List the earlier candidate; it is not missing.
     let first = wake(&acct);
     assert!(first[4] > 0);
-    assert_eq!(first[6], 16);
+    assert_eq!(first[6], 250);
     h.restart().unwrap();
     acct.base = h.base_url();
     at_sweep_deadline(&acct);
     let second = wake(&acct);
-    assert_eq!(second[6], 16);
+    assert_eq!(second[6], 250);
     assert_eq!(
         second[4], 0,
         "the prior wake already classified the final range"

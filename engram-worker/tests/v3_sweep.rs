@@ -165,6 +165,45 @@ impl Test {
         self.run("Scan");
         assert_eq!(self.inspect()["progress"]["phase"], "Delete");
     }
+    fn prepare_verification(&self, count: u32) -> String {
+        self.fixture(json!({"action":"verify_batch","count":count}));
+        self.fixture(json!({"action":"step_limit","steps":1}));
+        let half = u64::from_be_bytes([90; 8]);
+        let intent = self.intent_key(half, half);
+        self.object(&intent, vec![1]);
+        self.run("Mark");
+        self.run("Scan");
+        assert_eq!(self.inspect()["progress"]["listed_end"], true);
+        intent
+    }
+    fn with_verification_heads_paused(&self, only: Option<[u8; 16]>, while_waiting: impl FnOnce()) {
+        let pause = |armed| {
+            expect(
+                &self
+                    .hook(json!({"operation":"verification_head_pause","armed":armed,"only":only})),
+                200,
+            )
+        };
+        pause(Some(true));
+        std::thread::scope(|scope| {
+            let scan = scope.spawn(|| self.phase("Scan"));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let waiting = loop {
+                let waiting = pause(None)["received"].as_u64().unwrap();
+                if waiting >= 6 || std::time::Instant::now() >= until {
+                    break waiting;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            if waiting == 6 {
+                while_waiting();
+            }
+            let at_release = pause(Some(false));
+            expect(&scan.join().unwrap(), 200);
+            assert_eq!(at_release["started"], 6, "at most six concurrent HEADs");
+            assert_eq!(at_release["received"], 6, "at least six concurrent HEADs");
+        });
+    }
     fn intent_key(&self, epoch: u64, seq: u64) -> String {
         format!("{}/retired/v3/{epoch}/{seq}", hex(&self.account))
     }
@@ -209,6 +248,12 @@ impl Test {
 }
 fn hex(id: &[u8]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn verification_id(n: u32) -> [u8; 16] {
+    let mut id = [0; 16];
+    id[12..].copy_from_slice(&n.to_be_bytes());
+    id
 }
 
 #[test]
@@ -1175,59 +1220,149 @@ fn v3_sweep_release_unknown_owner_kind_is_never_collected() {
 }
 
 #[test]
-fn v3_sweep_release_verification_yields_between_head_pages() {
+fn v3_sweep_verification_buffers_an_ordered_250_member_page_and_finishes_the_last_page() {
     let (_h, t) = setup();
-    t.fixture(json!({"action":"verify_batch","count":35}));
-    t.fixture(json!({"action":"step_limit","steps":1}));
-    t.run("Mark");
+    let intent = t.prepare_verification(500);
+    let before = t.class_b();
+    // Let the next five HEADs finish while the first result is still paused.
+    t.with_verification_heads_paused(Some(verification_id(0)), || {});
+    let p = &t.inspect()["progress"];
+    let members: Vec<_> = (0..250)
+        .map(|i| json!([verification_id(i), null]))
+        .collect();
+    assert_eq!(p["phase"], "Scan");
+    assert_eq!(p["verified_members"], json!(members));
+    assert_eq!(t.class_b() - before, 250);
+    assert!(t.exists(&intent));
+    assert_eq!(t.count("v3_deletion_batches"), 1);
     t.run("Scan");
-    for processed in [16, 32, 35] {
-        t.run("Scan");
-        let p = &t.inspect()["progress"];
-        assert_eq!(p["phase"], "Scan");
-        assert_eq!(p["verified_members"].as_array().unwrap().len(), processed);
-        assert_eq!(t.count("v3_deletion_batches"), 1);
-    }
-    t.run("Scan");
+    assert_eq!(t.class_b() - before, 500);
     assert_eq!(t.count("v3_deletion_batches"), 0);
+    assert!(!t.exists(&intent));
+    assert_eq!(t.inspect()["progress"]["verified_members"], json!([]));
     t.run("Scan");
     assert_eq!(t.inspect()["progress"]["phase"], "Delete");
 }
 
 #[test]
-fn v3_sweep_verification_retries_an_interrupted_page_and_keeps_reupload() {
-    let (_h, t) = setup();
-    t.fixture(json!({"action":"verify_batch","count":35}));
-    t.fixture(json!({"action":"step_limit","steps":1}));
-    t.run("Mark");
-    t.run("Scan");
-    t.run("Scan");
-    let first_page = t.inspect()["progress"]["verified_members"].clone();
-    assert_eq!(first_page.as_array().unwrap().len(), 16);
-    expect(
-        &t.hook(json!({"operation":"crash_after","point":"VerificationHead"})),
-        200,
-    );
-    expect(&t.phase("Scan"), 500);
-    assert_eq!(t.inspect()["progress"]["verified_members"], first_page);
-    assert_eq!(t.count("v3_deletion_batches"), 1);
+fn v3_sweep_verification_continues_old_progress_and_restarts_a_cursor_without_a_batch() {
+    for (with_batch, expected_heads) in [(true, 19), (false, 35)] {
+        let (_h, t) = setup();
+        let intent = t.prepare_verification(35);
+        let mut old = t.inspect()["progress"].clone();
+        old["verified_members"] = json!((0..16)
+            .map(|i| json!([verification_id(i), null]))
+            .collect::<Vec<_>>());
+        if with_batch {
+            old["verified_batch"] = json!(vec![90; 16]);
+        }
+        t.sql(format!("UPDATE v2_tasks SET cursor='{old}' WHERE kind=110"));
+        let before = t.class_b();
+        t.run("Scan");
+        assert_eq!(t.class_b() - before, expected_heads);
+        assert_eq!(t.count("v3_deletion_batches"), 0);
+        assert!(!t.exists(&intent));
+    }
+}
 
-    let mut id = [0; 16];
-    id[15] = 17;
-    let key = t.key(id);
-    t.object(&key, vec![1; 7]);
-    let uploaded = t.uploaded(&key);
-    assert_ne!(
-        uploaded, 0,
-        "the new object must be newer than the confirmed deletion"
+#[test]
+fn v3_sweep_verification_retries_a_failed_head_without_advancing_progress() {
+    let (_h, t) = setup();
+    let intent = t.prepare_verification(260);
+    t.run("Scan");
+    let first_page = t.inspect()["progress"].clone();
+    assert_eq!(
+        first_page["verified_members"].as_array().unwrap().len(),
+        250
     );
+    t.fixture(json!({"action":"verification_head_failure","id":verification_id(254)}));
+    expect(&t.phase("Scan"), 500);
+    assert_eq!(t.inspect()["progress"], first_page);
+    assert_eq!(t.count("v3_deletion_batches"), 1);
+    assert!(t.exists(&intent));
+    let before = t.class_b();
     t.run("Scan");
-    let observed = t.inspect()["progress"]["verified_members"].clone();
-    assert_eq!(observed[17], json!([id, uploaded]));
-    t.run("Scan");
+    assert_eq!(t.class_b() - before, 10);
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+    assert!(!t.exists(&intent));
+}
+
+#[test]
+fn v3_sweep_verification_resumes_after_each_await_boundary() {
+    for (point, observations) in [
+        ("VerificationHead", 0),
+        ("VerificationHeadFence", 0),
+        ("R2Delete", 35),
+        ("VerificationIntentFence", 35),
+    ] {
+        let (_h, t) = setup();
+        let intent = t.prepare_verification(35);
+        expect(
+            &t.hook(json!({"operation":"crash_after","point":point})),
+            200,
+        );
+        expect(&t.phase("Scan"), 500);
+        assert_eq!(t.exists(&intent), observations == 0, "{point}");
+        assert_eq!(t.count("v3_deletion_batches"), 1, "{point}");
+        let p = &t.inspect()["progress"];
+        assert_eq!(p["verified_after"], Value::Null, "{point}");
+        assert_eq!(
+            p["verified_members"].as_array().unwrap().len(),
+            observations as usize,
+            "{point}"
+        );
+
+        let before = t.class_b();
+        t.run("Scan");
+        assert_eq!(t.class_b() - before, 35 - observations, "{point}");
+        assert_eq!(t.count("v3_deletion_batches"), 0, "{point}");
+        assert!(!t.exists(&intent), "{point}");
+    }
+}
+
+#[test]
+fn v3_sweep_verification_keeps_an_upload_between_head_and_apply() {
+    let (_h, t) = setup();
+    let intent = t.prepare_verification(35);
+    let key = t.key(verification_id(0));
+    t.with_verification_heads_paused(None, || {
+        assert!(!t.exists(&key));
+        t.object(&key, vec![1; 7]);
+    });
+    assert!(t.exists(&key));
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+    assert!(!t.exists(&intent));
+}
+
+#[test]
+fn v3_sweep_verification_write_is_fenced_by_a_wipe_starting_during_heads() {
+    let (_h, t) = setup();
+    let intent = t.prepare_verification(35);
+    let before = t.inspect()["progress"].clone();
+    t.with_verification_heads_paused(None, || {
+        // Isolate the wipe gate from the independent progress and ready checks.
+        t.sql("UPDATE v2_registers SET backup_wiping=1 WHERE id=1");
+    });
+    t.sql("UPDATE v2_registers SET backup_wiping=0 WHERE id=1");
+    assert_eq!(t.inspect()["progress"], before);
+    assert_eq!(t.count("v3_deletion_batches"), 1);
+    assert!(t.exists(&intent));
     t.run("Scan");
     assert_eq!(t.count("v3_deletion_batches"), 0);
-    assert_eq!(t.uploaded(&key), uploaded);
+}
+
+#[test]
+fn v3_sweep_verification_write_is_fenced_by_progress_changing_during_heads() {
+    let (_h, t) = setup();
+    let intent = t.prepare_verification(35);
+    t.with_verification_heads_paused(None, || {
+        t.sql("UPDATE v2_tasks SET cursor=json_set(cursor,'$.anomalies',1) WHERE kind=110");
+    });
+    let p = &t.inspect()["progress"];
+    assert_eq!(p["anomalies"], 1);
+    assert_eq!(p["verified_members"], json!([]));
+    assert_eq!(t.count("v3_deletion_batches"), 1);
+    assert!(t.exists(&intent));
 }
 
 #[test]

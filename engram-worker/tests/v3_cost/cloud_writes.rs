@@ -91,12 +91,9 @@ fn cleanup_group(acct: &Acct, label: &str, phase: &Value, next: &Value) -> &'sta
         (None, _) | (Some("Verify"), Some("Scan")) => "mark",
         (Some("Scan"), _) if phase["listed_end"] == false => "list",
         (Some("Scan"), Some("Delete")) => "scan-complete",
+        (Some("Scan"), _) if phase["verified_after"] != next["verified_after"] => "history-finish",
         (Some("Scan"), _) if phase["verified_members"] != next["verified_members"] => {
-            if next["verified_members"].as_array().unwrap().is_empty() {
-                "history-confirm"
-            } else {
-                "history-heads"
-            }
+            "history-heads"
         }
         (Some("Scan"), _) => "candidate-check",
         (Some("Delete"), Some("Verify")) => "delete-complete",

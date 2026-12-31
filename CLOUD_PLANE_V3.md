@@ -388,6 +388,11 @@ the Worker clock.
    keeps the object and its history. Projections of history are paged by
    batch; see
    [`history_projection`](engram-worker/src/v3/store/cleanup.rs#L352-L377).
+   A history step checks up to 250 members of one batch, with at most six
+   HEADs in flight. It records observations in member order only after
+   rechecking the sweep fences. The last page also finishes the batch; if
+   interrupted during the intent delete, the next wake can finish from the
+   saved observations without reissuing those HEADs.
 
 Safety depends on the second-sighting grace and reference admission: reuse
 requires a Retained source at commit, so the reused object stays protected

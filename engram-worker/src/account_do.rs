@@ -173,6 +173,8 @@ pub struct EngramAccountDo {
     test_v3_body_pause: TestPause,
     #[cfg(feature = "test-hooks")]
     pub(crate) test_resolution_pause: TestPause,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) test_verification_head_pause: TestPause,
     test_wrapper_rollback_failure: Cell<bool>,
     test_wrapper_rollback_failures: Cell<u64>,
     test_wrapper_delete_failure: Cell<bool>,
@@ -544,6 +546,8 @@ impl DurableObject for EngramAccountDo {
             test_v3_body_pause: TestPause::default(),
             #[cfg(feature = "test-hooks")]
             test_resolution_pause: TestPause::default(),
+            #[cfg(feature = "test-hooks")]
+            test_verification_head_pause: TestPause::default(),
             test_wrapper_rollback_failure: Cell::new(false),
             test_wrapper_rollback_failures: Cell::new(0),
             test_wrapper_delete_failure: Cell::new(false),

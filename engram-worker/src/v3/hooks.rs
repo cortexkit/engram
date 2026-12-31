@@ -16,6 +16,8 @@ pub enum CrashPoint {
     ResolutionHead,
     ExpiryPage,
     VerificationHead,
+    VerificationHeadFence,
+    VerificationIntentFence,
     IntentPut,
     R2Delete,
     WipePage,
@@ -27,6 +29,8 @@ impl CrashPoint {
         Self::ResolutionHead,
         Self::ExpiryPage,
         Self::VerificationHead,
+        Self::VerificationHeadFence,
+        Self::VerificationIntentFence,
         Self::IntentPut,
         Self::R2Delete,
         Self::WipePage,
@@ -47,6 +51,10 @@ pub struct Controls {
     /// Armed by the sweep fixture: `Some(claim)` races one missing-candidate
     /// HEAD with an upload, preceded by an open claim when `claim` is set.
     pub(crate) sweep_missing_race: Option<bool>,
+    pub(crate) verification_heads_started: usize,
+    pub(crate) verification_heads_received: usize,
+    pub(crate) verification_head_pause_only: Option<engram_core::cloud::v3::Id>,
+    pub(crate) verification_head_failure: Option<engram_core::cloud::v3::Id>,
     pub(crate) wipe_manual: bool,
     mirror_put_advance_ms: i64,
     pub(crate) alarm_passes: u64,
@@ -133,6 +141,10 @@ enum Command {
     ResolutionPause {
         armed: Option<bool>,
     },
+    VerificationHeadPause {
+        armed: Option<bool>,
+        only: Option<engram_core::cloud::v3::Id>,
+    },
     /// Arm or release the pause after a session or lease request's body
     /// await; `None` only reports whether a request has entered it.
     BodyPause {
@@ -211,6 +223,19 @@ pub(crate) async fn dispatch<B: SqlBackend + 'static>(
                 Command::ResolutionPause { armed } => {
                     return Response::from_json(&serde_json::json!({
                         "entered": account.test_resolution_pause.control(armed),
+                    }));
+                }
+                Command::VerificationHeadPause { armed, only } => {
+                    let mut controls = account.v3_hooks.borrow_mut();
+                    if armed == Some(true) {
+                        controls.verification_heads_started = 0;
+                        controls.verification_heads_received = 0;
+                        controls.verification_head_pause_only = only;
+                    }
+                    account.test_verification_head_pause.control(armed);
+                    return Response::from_json(&serde_json::json!({
+                        "started": controls.verification_heads_started,
+                        "received": controls.verification_heads_received,
                     }));
                 }
                 Command::BodyPause { armed } => {

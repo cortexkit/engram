@@ -263,6 +263,10 @@ worker_runtime_skips() {
 # Cargo directly still requires the binary; the Rust tests never skip.
 nats_runtime_skips() {
   for skip in \
+    fragment_deletions::fragment_hub_tests::fragment_hub_tests_a_remote_deletion_stops_the_next_door_page \
+    fragment_deletions::fragment_hub_tests::fragment_hub_tests_offline_peer_and_watch_disconnect_catch_up_after_restart \
+    fragment_deletions::fragment_hub_tests::fragment_hub_tests_replacement_needs_every_seed_and_reset_reseeds \
+    fragment_deletions::fragment_hub_tests::fragment_hub_tests_snapshot_reconnect_has_zero_writes \
     hub_cut_jobs::tests::delayed_hub_acks_fill_but_do_not_exceed_the_upload_window \
     hub_cut_jobs::tests::real_nats::a_four_mbit_uplink_seals_a_cut_larger_than_the_ack_window \
     hub_cut_jobs::tests::real_nats::a_move_finishes_while_nothing_on_the_hub_answers_its_releases \

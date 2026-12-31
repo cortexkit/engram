@@ -14,6 +14,7 @@ use engram_core::cloud::v3::{
     store::*,
     Id,
 };
+use futures_util::{stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use worker::{Response, Result};
 
@@ -25,9 +26,9 @@ const STEPS: usize = 30;
 /// Report a cleanup that hasn't finished for this long. It is due every day,
 /// so by then at least two whole daily runs have failed.
 const OVERDUE_MS: u64 = 3 * DAY;
-// HEADs are serial and do not overlap connections. One page uses at most 16
-// subrequests, well below the Workers Free limit of 50 per invocation.
-const VERIFY_HEAD_PAGE: usize = 16;
+const VERIFY_HEAD_PAGE: usize = 250;
+// HEADs have no body to drain. Keep at most six R2 requests in flight.
+const VERIFY_HEAD_CONCURRENCY: usize = 6;
 // Warn well below the Durable Object's time and memory limits. The one-pass
 // check stays correct at any size; this only signals when to revisit it.
 const ORPHAN_LIVE_OWNER_WARNING: usize = 100_000;
@@ -1403,24 +1404,42 @@ async fn scan_step<B: SqlBackend + 'static>(
             .get(position..)
             .ok_or_else(|| error("set_corrupt"))?;
         if !members.is_empty() {
-            let mut observed = Vec::with_capacity(members.len().min(VERIFY_HEAD_PAGE));
-            for m in members.iter().take(VERIFY_HEAD_PAGE) {
-                let object = bucket
-                    .head(format!("{prefix}{}", crate::hex(&m.object.id)))
-                    .await
-                    .map_err(error)?;
-                meter_class_b(rows);
-                #[cfg(feature = "test-hooks")]
-                super::hooks::after_await(account, super::hooks::CrashPoint::VerificationHead)
-                    .map_err(error)?;
-                observed.push((m.object.id, object.map(|o| o.uploaded().as_millis())));
-            }
-            if account.sweep_frozen().await.map_err(error)?
-                || !current(rows, &p, fresh(account, now))?
-            {
+            let observed: Vec<_> = stream::iter(members.iter().take(VERIFY_HEAD_PAGE))
+                .map(|m| {
+                    let id = m.object.id;
+                    let key = format!("{prefix}{}", crate::hex(&id));
+                    let bucket = &bucket;
+                    async move {
+                        #[cfg(feature = "test-hooks")]
+                        {
+                            account.v3_hooks.borrow_mut().verification_heads_started += 1;
+                        }
+                        let object = bucket.head(key).await;
+                        #[cfg(feature = "test-hooks")]
+                        let object = verification_head_result(account, id, object).await;
+                        let object = object.map_err(error)?;
+                        meter_class_b(rows);
+                        #[cfg(feature = "test-hooks")]
+                        super::hooks::after_await(
+                            account,
+                            super::hooks::CrashPoint::VerificationHead,
+                        )
+                        .map_err(error)?;
+                        Ok::<_, RowsError>((id, object.map(|o| o.uploaded().as_millis())))
+                    }
+                })
+                // Progress is a prefix of the member list, even if HEADs finish out of order.
+                .buffered(VERIFY_HEAD_CONCURRENCY)
+                .try_collect()
+                .await?;
+            let frozen = account.sweep_frozen().await.map_err(error)?;
+            #[cfg(feature = "test-hooks")]
+            super::hooks::after_await(account, super::hooks::CrashPoint::VerificationHeadFence)
+                .map_err(error)?;
+            if frozen || !current(rows, &p, fresh(account, now))? {
                 return Ok(());
             }
-            return rows.atomic(|| {
+            rows.atomic(|| {
                 // Older cursors did not identify their batch. Restart them
                 // rather than applying observations to a different batch.
                 if !resume {
@@ -1431,9 +1450,15 @@ async fn scan_step<B: SqlBackend + 'static>(
                 p.missing_after = missing_after;
                 audit_observe(rows, &mut p)?;
                 save(rows, &p, now)
-            });
+            })?;
+            if p.verified_members.len() < d.members.len() {
+                return Ok(());
+            }
         }
-        let observations = if resume {
+        // Persist the last observations before deleting the intent, just as on
+        // earlier pages. A retry (including after rollback) can finish the batch
+        // without repeating those HEADs.
+        let observations = if p.verified_batch == Some(d.batch_id) {
             p.verified_members.as_slice()
         } else {
             &[]
@@ -1449,9 +1474,11 @@ async fn scan_step<B: SqlBackend + 'static>(
             #[cfg(feature = "test-hooks")]
             super::hooks::after_await(account, super::hooks::CrashPoint::R2Delete)
                 .map_err(error)?;
-            if account.sweep_frozen().await.map_err(error)?
-                || !current(rows, &p, fresh(account, now))?
-            {
+            let frozen = account.sweep_frozen().await.map_err(error)?;
+            #[cfg(feature = "test-hooks")]
+            super::hooks::after_await(account, super::hooks::CrashPoint::VerificationIntentFence)
+                .map_err(error)?;
+            if frozen || !current(rows, &p, fresh(account, now))? {
                 return Ok(());
             }
         }
@@ -2200,6 +2227,9 @@ enum Fixture {
     VerifyBatch {
         count: u32,
     },
+    VerificationHeadFailure {
+        id: Id,
+    },
     SessionIndex {
         live: bool,
     },
@@ -2238,6 +2268,9 @@ enum Fixture {
         batch_seq: u64,
     },
     RetainedBatches {
+        count: u32,
+    },
+    CommittedSessionBatches {
         count: u32,
     },
     InflightDeletions {
@@ -2336,6 +2369,31 @@ async fn missing_head_race<B: SqlBackend + 'static>(
 }
 
 #[cfg(feature = "test-hooks")]
+async fn verification_head_result(
+    account: &EngramAccountDo,
+    id: Id,
+    result: Result<Option<worker::Object>>,
+) -> Result<Option<worker::Object>> {
+    let pause = {
+        let mut controls = account.v3_hooks.borrow_mut();
+        if controls.verification_head_failure == Some(id) {
+            controls.verification_head_failure = None;
+            return Err(worker::Error::RustError(
+                "injected verification HEAD failure".into(),
+            ));
+        }
+        controls.verification_heads_received += 1;
+        controls
+            .verification_head_pause_only
+            .is_none_or(|only| only == id)
+    };
+    if pause {
+        account.test_verification_head_pause.wait().await?;
+    }
+    result
+}
+
+#[cfg(feature = "test-hooks")]
 fn seed_id(n: u32) -> Id {
     let mut id = [0; 16];
     id[12..].copy_from_slice(&n.to_be_bytes());
@@ -2417,6 +2475,9 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                     Candidate{object:Object{id,wire_len:7,uploaded_at:0},first_seen:0,uncharged:false,abandoned:false}
                 }).collect();
                 store.apply(&[Effect::Deletion(Deletion{batch_id:[90;16],members,state:DeleteState::Deleted,decremented:true,deleted_at:Some(0)})]).map_err(core)?;
+            }
+            Fixture::VerificationHeadFailure{id}=>{
+                account.v3_hooks.borrow_mut().verification_head_failure=Some(id);
             }
             Fixture::ListLimit{limit}=>{account.v3_hooks.borrow_mut().sweep_list_limit=Some(limit);}
             Fixture::ListFixture{start,count}=>{
@@ -2584,6 +2645,38 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                     let state = if i % 2 == 0 { 1 } else { 3 };
                     exec(rows, "INSERT INTO v3_claim_batches(domain,owner,seq_key,batch_id,device,named_seq,expires_at,state,claims,states,bytes) VALUES(0,?,?,?,x'00',0,1,?,x'',x'',0)", &[blob(owner), blob(owner), blob(owner), SqlParam::Integer(state)])?;
                 }
+            }
+            Fixture::CommittedSessionBatches { count } => {
+                use engram_core::client_ops::PublishClaim;
+                let mut registers = store.registers().map_err(core)?;
+                let mut put = Vec::new();
+                for i in 0..count {
+                    registers.event_seq += 1;
+                    put.push(Batch {
+                        key: BatchKey {
+                            domain: Domain::Session,
+                            owner: [31; 16],
+                            seq_key: SeqKey::ClientKey(seed_id(i)),
+                        },
+                        batch_id: seed_id(i),
+                        device: [31; 16],
+                        expires_at: rows.request_time(),
+                        claims: (0..4).map(|j| PublishClaim {
+                            object_id: seed_id(4*i+j),
+                            object_type: 0,
+                            wire_len: 7,
+                            wire_b3: [0; 32],
+                        }).collect(),
+                        settlements: vec![Settlement::Named; 4],
+                        state: BatchState::Committed,
+                        named_seq: registers.event_seq,
+                    });
+                }
+                store.apply(&[Effect::Registers(registers), Effect::Batches {
+                    put,
+                    remove: vec![],
+                    open: store.open_batches().map_err(core)?,
+                }]).map_err(core)?;
             }
             Fixture::InflightDeletions { start, batches, members } => {
                 if batches > MAX_BATCHES || members > 1000 { return Err(error("invalid deletion fixture")); }
