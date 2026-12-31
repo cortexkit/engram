@@ -226,6 +226,7 @@
               "addedAt": 1799999940000,
               "computer": "00000000000000000000000000000001",
               "machine": null,
+              "name": "Example computer",
               "restorePoints": 0,
               "state": "behind",
               "thisComputer": true

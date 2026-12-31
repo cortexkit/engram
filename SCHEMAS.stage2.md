@@ -1506,10 +1506,12 @@ without being degraded for it. `git_unavailable` and `repo_git_refused`: a
   Each row has `computer` and `thisComputer`, plus `addedAt` when the signed
   addition time is known. Any row can have an optional `name` (up to 64 Unicode
   scalar values) and has `machine`, the daemon's 32-character lowercase hex
-  machine ID or `null` when unknown. Each enrolled computer seals its own OS name and machine ID with a key
-  derived from the account backup key. Other computers open it locally when
-  they hold that key epoch. When no name is available, `name` is omitted and
-  the app can fall back to `addedAt`. Each other computer still in the backup
+  machine ID or `null` when unknown. Each enrolled computer seals its own name
+  and machine ID with a key derived from the account backup key. It uses its
+  name in Connected Devices when available, otherwise its OS name. If Connected
+  Devices doesn't answer, an already published name is kept. Other computers
+  open it locally when they hold that key epoch. When no name is available,
+  `name` is omitted and the app can fall back to `addedAt`. Each other computer still in the backup
   has `leavesWithAccount`. It is `true` when this computer knows the other's
   account registration and its pairing, so an account removal also takes it
   out of the backup automatically. `false` means it may have to be removed

@@ -1,4 +1,6 @@
+use super::account_removal::{identity, Identity};
 use super::cloud_target::ensure_worker_token_resyncing;
+use crate::backup_join::ports::{account_computers_at, ComputerList};
 use crate::cloud::{CloudError, CloudTarget};
 use crate::keystore::{Keystore, KeystoreFile};
 use crate::operator_confirm::{quoted_to_fit, width, SUMMARY_LIMIT};
@@ -69,13 +71,13 @@ fn marker(kf: &KeystoreFile, ks: &Keystore) -> Option<(u32, ComputerMetadata)> {
 
 fn unchanged(
     kf: &KeystoreFile,
-    ks: &Keystore,
+    local: Option<&(u32, ComputerMetadata)>,
     epoch: u32,
     name: &str,
     registration: Option<&Registration>,
 ) -> bool {
-    marker(kf, ks).is_some_and(|(previous_epoch, previous)| {
-        previous_epoch == epoch
+    local.is_some_and(|(previous_epoch, previous)| {
+        *previous_epoch == epoch
             && previous.name == name
             && kf
                 .machine
@@ -84,6 +86,35 @@ fn unchanged(
             && registration
                 .is_none_or(|registration| previous.registration.as_ref() == Some(registration))
     })
+}
+
+// An absent entry means Connected Devices hasn't answered. An answer with no
+// usable name is different: it lets the OS name replace a previously chosen name.
+static OWN_NAMES: Mutex<BTreeMap<Identity, Option<String>>> = Mutex::new(BTreeMap::new());
+
+fn chosen(ks: &Keystore) -> Option<Option<String>> {
+    OWN_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&identity(ks))
+        .cloned()
+}
+
+pub(crate) fn own_name(kf: Option<&KeystoreFile>, ks: &Keystore) -> Option<String> {
+    chosen(ks).unwrap_or_else(|| {
+        kf.and_then(|kf| marker(kf, ks).map(|(_, previous)| previous.name))
+            .or_else(|| known(&ks.device_pseudonym))
+            .or_else(system_name)
+    })
+}
+
+fn observe_name(ks: &Keystore, list: &ComputerList) -> Option<String> {
+    let name = list.self_name().or_else(system_name);
+    OWN_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(identity(ks), name.clone());
+    name
 }
 
 /// The names that this process has read so far. The question before a removal
@@ -184,11 +215,10 @@ pub(super) fn decode_roster_metadata(
 }
 
 pub(crate) fn publish(target: &CloudTarget, kf: &KeystoreFile, ks: &Keystore) {
-    if let Some(name) = system_name() {
-        publish_name(target, kf, ks, &name, None);
-    }
+    publish_selected(target, kf, ks, None, None);
 }
 
+#[cfg(test)]
 pub(crate) fn publish_name(
     target: &CloudTarget,
     kf: &KeystoreFile,
@@ -196,8 +226,18 @@ pub(crate) fn publish_name(
     name: &str,
     registration: Option<Registration>,
 ) {
-    // A name refresh with no account answer must not overwrite a registration
-    // that a concurrent refresh just learned.
+    publish_selected(target, kf, ks, Some(name), registration);
+}
+
+fn publish_selected(
+    target: &CloudTarget,
+    kf: &KeystoreFile,
+    ks: &Keystore,
+    explicit_name: Option<&str>,
+    registration: Option<Registration>,
+) {
+    // Choose the name and preserve any existing registration under the same
+    // lock as the write, so concurrent refreshes can't restore older metadata.
     static PUBLISH: Mutex<()> = Mutex::new(());
     let _publish = PUBLISH
         .lock()
@@ -206,35 +246,52 @@ pub(crate) fn publish_name(
     let Some(key) = ks.bmk_ref_for_epoch(epoch) else {
         return;
     };
-    if unchanged(kf, ks, epoch, name, registration.as_ref()) {
+    let chosen = explicit_name
+        .map(|name| Some(name.to_owned()))
+        .or_else(|| chosen(ks));
+    if matches!(chosen, Some(None)) {
         return;
     }
-    let registration = match registration {
-        Some(registration) => Some(registration),
-        None => {
-            // A previous upload can have landed without its local marker.
-            // Only replace an existing record if we can keep its registration.
-            let Ok(reply) = target.get_roster(&ks.account_id) else {
-                return;
-            };
-            let existing = reply["names"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find_map(|row| {
-                    let record = DeviceNameRecord::deserialize(row).ok()?;
-                    (record.device == ks.device_pseudonym).then_some(record)
-                });
-            match existing {
-                None => marker(kf, ks).and_then(|(_, previous)| previous.registration),
-                Some(record) => {
-                    let Some(previous) = open_metadata(ks, &record) else {
-                        return;
-                    };
-                    previous.registration
-                }
+    let local = marker(kf, ks);
+    let name = chosen.flatten();
+    if name
+        .as_deref()
+        .or_else(|| local.as_ref().map(|(_, previous)| previous.name.as_str()))
+        .is_some_and(|name| unchanged(kf, local.as_ref(), epoch, name, registration.as_ref()))
+    {
+        return;
+    }
+    // An upload may have landed without its local marker. With no answer from
+    // Connected Devices, keep the published name as well as the registration.
+    let previous = if name.is_none() || registration.is_none() {
+        let Ok(reply) = target.get_roster(&ks.account_id) else {
+            return;
+        };
+        let existing = reply["names"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|row| {
+                let record = DeviceNameRecord::deserialize(row).ok()?;
+                (record.device == ks.device_pseudonym).then_some(record)
+            });
+        match existing {
+            None => local.map(|(_, previous)| previous),
+            Some(record) => {
+                let Some(previous) = open_metadata(ks, &record) else {
+                    return;
+                };
+                Some(previous)
             }
         }
+    } else {
+        None
+    };
+    let Some(name) = name
+        .or_else(|| previous.as_ref().map(|previous| previous.name.clone()))
+        .or_else(system_name)
+    else {
+        return;
     };
     let Some(record) = device_name::seal_metadata(
         key,
@@ -243,9 +300,10 @@ pub(crate) fn publish_name(
         ks.device_pseudonym,
         epoch,
         &ComputerMetadata {
-            name: name.to_owned(),
+            name,
             machine: kf.machine.as_ref().map(ToString::to_string),
-            registration,
+            registration: registration
+                .or_else(|| previous.and_then(|previous| previous.registration)),
         },
     ) else {
         tracing::warn!("could not encrypt the computer name");
@@ -276,42 +334,82 @@ pub(crate) fn publish_in_background(state: &EngramState) -> Option<tokio::task::
     let target = state.cloud_target_for_read(&Value::Null).ok().flatten()?;
     let connection = state.connection_file_path.clone();
     Some(tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(|| {
-            crate::outgoing::wait_until_serving(std::time::Duration::from_secs(10));
+        let expected = tokio::task::spawn_blocking({
+            let kf = kf.clone();
+            move || {
+                crate::outgoing::wait_until_serving(std::time::Duration::from_secs(10));
+                kf.load().ok().flatten().map(|ks| identity(&ks))
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(expected) = expected else { return };
+        let list = account_computers_at(&connection).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            let Some(ks) = kf
+                .load()
+                .ok()
+                .flatten()
+                .filter(|ks| identity(ks) == expected)
+            else {
+                return;
+            };
+            let registration = list.as_ref().and_then(|list| {
+                observe_name(&ks, list);
+                list.self_registration()
+            });
+            publish_after_connect(&kf, &target, &ks, registration);
         })
         .await;
-        let registration = crate::backup_join::ports::account_computers_at(&connection)
-            .await
-            .and_then(|list| list.self_registration());
-        let _ =
-            tokio::task::spawn_blocking(move || publish_after_connect(kf, target, registration))
-                .await;
     }))
 }
 
+pub(super) fn refresh_from_account(state: &EngramState, ks: &Keystore, list: &ComputerList) {
+    let Some(name) = observe_name(ks, list) else {
+        return;
+    };
+    let Some(kf) = state.keystore.as_ref() else {
+        return;
+    };
+    if marker(kf, ks).is_some_and(|(_, previous)| previous.name == name) {
+        return;
+    }
+    if let Ok(Some(target)) = state.cloud_target_for_read(&Value::Null) {
+        publish_after_connect(kf, &target, ks, list.self_registration());
+    }
+}
+
 fn publish_after_connect(
-    kf: KeystoreFile,
-    target: CloudTarget,
+    kf: &KeystoreFile,
+    target: &CloudTarget,
+    ks: &Keystore,
     registration: Option<Registration>,
 ) {
-    let Some(ks) = kf.load().ok().flatten() else {
-        return;
-    };
-    let (Some(name), Some(epoch)) = (system_name(), name_epoch(&ks)) else {
-        return;
+    let Some(epoch) = name_epoch(ks) else { return };
+    let local = marker(kf, ks);
+    let chosen = chosen(ks);
+    let name = match &chosen {
+        Some(None) => return,
+        Some(Some(name)) => Some(name.as_str()),
+        None => local.as_ref().map(|(_, previous)| previous.name.as_str()),
     };
     if ks.bmk_ref_for_epoch(epoch).is_none()
-        || unchanged(&kf, &ks, epoch, &name, registration.as_ref())
+        || name
+            .is_some_and(|name| unchanged(kf, local.as_ref(), epoch, name, registration.as_ref()))
     {
         return;
     }
-    if ensure_worker_token_resyncing(&target, &ks, Some(&kf)).is_ok() {
+    if ensure_worker_token_resyncing(target, ks, Some(kf)).is_ok() {
         // Token refresh may have learned a newer verified head. Do not write with
         // a retired key if this computer doesn't hold the new one yet.
-        if let Some(current) = kf.load().ok().flatten().filter(|current| {
-            current.account_id == ks.account_id && current.device_pseudonym == ks.device_pseudonym
-        }) {
-            publish_name(&target, &kf, &current, &name, registration);
+        if let Some(current) = kf
+            .load()
+            .ok()
+            .flatten()
+            .filter(|current| identity(current) == identity(ks))
+        {
+            publish_selected(target, kf, &current, None, registration);
         }
     }
 }

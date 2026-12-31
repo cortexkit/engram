@@ -121,6 +121,9 @@ impl Backup {
             proxy,
             worker,
         };
+        if let Some(name) = device_name::system_name() {
+            backup.publish_as(&backup.a, &name, None);
+        }
         for home in [&backup.a, &backup.b] {
             home.state.settings.test_cloud_url(&backup.proxy.url());
         }
