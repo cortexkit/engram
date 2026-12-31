@@ -107,6 +107,7 @@ fn compare_head(
             Some(engram_core::commit::DecodedSessionCommit::V2(commit)) => Some(&commit.body),
             _ => None,
         };
+        let mut signed_floors = std::collections::BTreeMap::new();
         for signed in retention.iter().flat_map(|state| &state.streams) {
             let (floor, local) = floors
                 .get(signed.label.as_str())
@@ -115,20 +116,36 @@ fn compare_head(
             let sha =
                 RunningSha256::from_parts(signed.sha_chaining, &signed.sha_tail, signed.floor)
                     .ok_or("invalid signed stream floor")?;
-            if signed.floor > floor {
-                return Ok(Verdict::Differs(last));
-            }
-            if signed.floor == floor {
-                if local.is_some_and(|local| {
+            if signed.floor >= floor {
+                // The signed boundary anchors the common suffix. Earlier
+                // local records are not evidence of a conflicting cloud copy.
+                let local = if signed.floor > floor {
+                    let Some(state) = store
+                        .session_stream_midstate(session_ref, &signed.label, signed.floor)
+                        .map_err(|error| error.to_string())?
+                    else {
+                        return Ok(Verdict::Differs(last));
+                    };
+                    Some(state)
+                } else {
+                    local.cloned()
+                };
+                if local.as_ref().is_some_and(|local| {
                     local.sha_chaining != sha.chaining_value() || local.sha_tail != sha.tail()
                 }) {
                     return Ok(Verdict::Differs(last));
                 }
                 matched.insert(signed.label.clone());
             }
+            signed_floors.insert(signed.label.as_str(), signed.floor);
             running.insert(signed.label.clone(), sha);
         }
-        let floor_for = |stream: &str| floors.get(stream).map_or(0, |(floor, _)| *floor);
+        let floor_for = |stream: &str| {
+            floors
+                .get(stream)
+                .map_or(0, |(floor, _)| *floor)
+                .max(signed_floors.get(stream).copied().unwrap_or(0))
+        };
         let mut local = next_live_record(store, attempt, 0, last, floor_for)?;
         let mut differs = false;
         let walked =

@@ -152,6 +152,7 @@ pub(crate) fn held_below(
     state: &SessionConfirmedState,
 ) -> rusqlite::Result<Vec<(String, u64, u64)>> {
     let mut below = Vec::new();
+    let mut confirmed = None;
     for stream in state.streams.iter().filter(|stream| stream.floor > 0) {
         let local = local_stream(conn, session, &stream.label)?;
         if local.floor >= stream.floor || local.trim.is_some_and(|trim| trim >= stream.floor) {
@@ -159,6 +160,19 @@ pub(crate) fn held_below(
         }
         let bytes = held_bytes(conn, session, &stream.label, local.floor, stream.floor)?;
         if bytes > 0 {
+            if confirmed.is_none() {
+                confirmed = Some(retention::confirmed_state(conn, session)?);
+            }
+            if retention::confirmed_split_start(
+                confirmed.as_ref().and_then(Option::as_ref),
+                &stream.label,
+                local.floor,
+                Some(stream),
+            )
+            .is_some()
+            {
+                continue;
+            }
             below.push((stream.label.clone(), stream.floor, bytes));
         }
     }

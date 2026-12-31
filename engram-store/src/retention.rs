@@ -179,15 +179,26 @@ fn committed_floor(
     session: [u8; 16],
     stream: &str,
 ) -> rusqlite::Result<Option<u64>> {
+    Ok(committed_and_read_floor(conn, session, stream)?.0)
+}
+
+fn committed_and_read_floor(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<(Option<u64>, Option<u64>)> {
     let floor = floor_state(conn, session, stream)?.map(|state| state.0);
     if floor.is_some() && super::hub_cuts::floor_is_local_only(conn, session, stream)? {
         // A signed floor may lag the local read floor. Only the signed one
         // counts as coverage when the records themselves are not indexed.
-        return Ok(confirmed_state(conn, session)?
-            .and_then(|state| state.streams.into_iter().find(|s| s.label == stream))
-            .map(|s| s.floor));
+        return Ok((
+            confirmed_state(conn, session)?
+                .and_then(|state| state.streams.into_iter().find(|s| s.label == stream))
+                .map(|s| s.floor),
+            floor,
+        ));
     }
-    Ok(floor)
+    Ok((floor, floor))
 }
 
 /// The stream's floor in the last signed cloud commit, with its running hash.
@@ -199,6 +210,25 @@ pub(crate) fn signed_floor_state(
     Ok(confirmed_state(conn, session)?
         .and_then(|state| state.streams.into_iter().find(|s| s.label == stream))
         .map(|s| (s.floor, s.sha_chaining.to_vec(), s.sha_tail)))
+}
+
+/// Accepting a later signed start does not add the older local records to
+/// the cloud copy. Each copy keeps its own authoritative floor.
+pub(crate) fn confirmed_split_start<'a>(
+    state: Option<&'a SessionConfirmedState>,
+    stream: &str,
+    local_floor: u64,
+    signed: Option<&SessionStream>,
+) -> Option<&'a SessionStream> {
+    state?.streams.iter().find(|confirmed| {
+        confirmed.label == stream
+            && confirmed.floor > local_floor
+            && signed.is_none_or(|signed| {
+                confirmed.floor == signed.floor
+                    && confirmed.sha_chaining == signed.sha_chaining
+                    && confirmed.sha_tail == signed.sha_tail
+            })
+    })
 }
 
 pub(crate) fn indexed_state(
@@ -452,11 +482,18 @@ pub(crate) fn save_released_cut(
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct LocalWalPrefix {
+    stream: String,
+    from: u64,
+    through: u64,
+}
+
 pub(crate) fn write_confirmed_state(
     conn: &rusqlite::Connection,
     session: [u8; 16],
     state: &SessionConfirmedState,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Vec<LocalWalPrefix>> {
     write_confirmed_state_inner(conn, session, state, false)
 }
 
@@ -465,13 +502,15 @@ fn write_confirmed_state_inner(
     session: [u8; 16],
     state: &SessionConfirmedState,
     preserve_floors: bool,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Vec<LocalWalPrefix>> {
+    let history = resolve_history(conn, HistoryScope::Live(session))?;
     let HistoryTables {
         offsets, floors, ..
-    } = resolve_history(conn, HistoryScope::Live(session))?;
+    } = history;
     validate_state(state)?;
-    if let Some(old) = confirmed_state(conn, session)? {
-        validate_successor(state, &old)?;
+    let old = confirmed_state(conn, session)?;
+    if let Some(old) = &old {
+        validate_successor(state, old)?;
         for id in old
             .reservations
             .iter()
@@ -495,6 +534,7 @@ fn write_confirmed_state_inner(
             }
         }
     }
+    let mut retained = Vec::new();
     for s in &state.streams {
         let local_only = super::hub_cuts::floor_is_local_only(conn, session, &s.label)?;
         let local_floor = floor_state(conn, session, &s.label)?.map_or(0, |state| state.0);
@@ -510,10 +550,7 @@ fn write_confirmed_state_inner(
             continue;
         }
         let keep_local = (local_only || preserve_floors) && local_floor > s.floor && !found;
-        // The first copy in another account starts where the lost part ends.
-        if !keep_local && lost.is_some_and(|lost| lost != s.floor) {
-            super::hub_cuts::lost::forget(conn, session, &s.label)?;
-        }
+        let mut keep_prefix = false;
         if !keep_local {
             let requested: Option<u64> = conn
                 .query_row(
@@ -522,9 +559,39 @@ fn write_confirmed_state_inner(
                     |row| get_unsigned(row, 0),
                 )
                 .optional()?;
-            conn.execute(&format!("INSERT INTO {insertion} ON CONFLICT({key}) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail", insertion = floors.write()?.insert("session_ref,stream,floor,sha_chaining,sha_tail", "?1,?2,?3,?4,?5"), key = floors.write()?.key("stream")), params![session,s.label,sql_u64(s.floor)?,s.sha_chaining,s.sha_tail])?;
-            if s.floor > local_floor && requested.is_some_and(|requested| requested >= s.floor) {
-                record_module_trim(conn, session, &s.label)?;
+            // A fold can continue an existing cloud copy whose signed start
+            // is later than the local read start. Retain the local bytes until
+            // a module here actually asks to trim them.
+            let familiar = confirmed_split_start(old.as_ref(), &s.label, local_floor, Some(s));
+            let previously_split = confirmed_split_start(old.as_ref(), &s.label, local_floor, None);
+            keep_prefix = s.floor > local_floor
+                && requested.is_none_or(|floor| floor < s.floor)
+                && (familiar.is_some()
+                    || (previously_split.is_some()
+                        && has_local_wal_prefix(
+                            conn,
+                            &history,
+                            session,
+                            &s.label,
+                            local_floor,
+                            s.floor,
+                        )?));
+            if keep_prefix {
+                retained.push(LocalWalPrefix {
+                    stream: s.label.clone(),
+                    from: local_floor,
+                    through: s.floor,
+                });
+            } else {
+                // The first cloud copy in another account starts where the lost part ends.
+                if lost.is_some_and(|lost| lost != s.floor) {
+                    super::hub_cuts::lost::forget(conn, session, &s.label)?;
+                }
+                conn.execute(&format!("INSERT INTO {insertion} ON CONFLICT({key}) DO UPDATE SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail", insertion = floors.write()?.insert("session_ref,stream,floor,sha_chaining,sha_tail", "?1,?2,?3,?4,?5"), key = floors.write()?.key("stream")), params![session,s.label,sql_u64(s.floor)?,s.sha_chaining,s.sha_tail])?;
+                if s.floor > local_floor && requested.is_some_and(|requested| requested >= s.floor)
+                {
+                    record_module_trim(conn, session, &s.label)?;
+                }
             }
             if local_only {
                 conn.execute(
@@ -534,12 +601,34 @@ fn write_confirmed_state_inner(
             }
         }
         conn.execute(&format!("INSERT INTO {insertion} ON CONFLICT({key}) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)", insertion = offsets.write()?.insert("session_ref,stream,end_offset", "?1,?2,?3"), key = offsets.write()?.key("stream")),params![session,s.label,sql_u64(s.end)?])?;
-        conn.execute("INSERT INTO session_trim_requests(session_ref,stream,requested_floor) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET requested_floor=MAX(requested_floor,excluded.requested_floor)",params![session,s.label,sql_u64(s.floor)?])?;
+        if !keep_prefix {
+            request_floor(conn, session, &s.label, s.floor)?;
+        }
     }
     container_removal::forget(conn, session)?;
     let bytes = serde_json::to_vec(state).map_err(|e| index_error(&e.to_string()))?;
     conn.execute("INSERT INTO session_confirmed_state(session_ref,data) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET data=excluded.data",params![session,bytes])?;
-    Ok(())
+    Ok(retained)
+}
+
+fn has_local_wal_prefix(
+    conn: &rusqlite::Connection,
+    history: &ResolvedHistory<'_>,
+    session: [u8; 16],
+    stream: &str,
+    from: u64,
+    through: u64,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {index} JOIN {records} w USING(session_ref,seq)
+         WHERE i.session_ref=?1 AND i.stream=?2 AND i.end_offset>?3 AND i.end_offset<=?4)",
+            index = history.index.indexed(" i"),
+            records = history.records,
+        ),
+        params![session, stream, sql_u64(from)?, sql_u64(through)?],
+        |row| row.get(0),
+    )
 }
 
 /// `write_confirmed_state_inner` for a takeover. What the adopted floors hide
@@ -553,9 +642,12 @@ fn adopt_confirmed_state(
 ) -> rusqlite::Result<u64> {
     // Read this first: the trim requests are raised to the cloud's floors.
     let below = container_replacement::held_below(conn, session, state)?;
-    write_confirmed_state_inner(conn, session, state, preserve_floors)?;
+    let kept = write_confirmed_state_inner(conn, session, state, preserve_floors)?;
     let mut lost = 0;
     for (stream, floor, bytes) in below {
+        if kept.iter().any(|prefix| prefix.stream == stream) {
+            continue;
+        }
         super::hub_cuts::lost::record_adopted_floor(conn, session, &stream, floor)?;
         lost += bytes;
     }
@@ -649,7 +741,16 @@ fn trim_status(
     session: [u8; 16],
     stream: &str,
 ) -> rusqlite::Result<SessionTrimStatus> {
-    let committed_floor = committed_floor(conn, session, stream)?.unwrap_or(0);
+    Ok(trim_status_with_read_floor(conn, session, stream)?.0)
+}
+
+fn trim_status_with_read_floor(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<(SessionTrimStatus, u64)> {
+    let (committed, local) = committed_and_read_floor(conn, session, stream)?;
+    let committed_floor = committed.unwrap_or(0);
     let requested: Option<i64> = conn
         .query_row(
             "SELECT requested_floor FROM session_trim_requests WHERE session_ref=?1 AND stream=?2",
@@ -657,10 +758,13 @@ fn trim_status(
             |r| r.get(0),
         )
         .optional()?;
-    Ok(SessionTrimStatus {
-        committed_floor,
-        requested_floor: requested.map_or(committed_floor, |v| v as u64),
-    })
+    Ok((
+        SessionTrimStatus {
+            committed_floor,
+            requested_floor: requested.map_or(committed_floor, |v| v as u64),
+        },
+        local.unwrap_or(0),
+    ))
 }
 
 fn request_floor(
@@ -687,7 +791,7 @@ fn check_trim(
     session: [u8; 16],
     stream: &str,
     floor: u64,
-) -> rusqlite::Result<u64> {
+) -> rusqlite::Result<(u64, SessionConfirmedState)> {
     let end = checkpoint_end(conn, session, stream, floor)?;
     // A handed-off source must stop, not retry a stale cut reservation that
     // only the receiving holder can remove from its next signed commit.
@@ -706,7 +810,64 @@ fn check_trim(
     if end > covered_offset(conn, session, stream, mirror.last_seq)?.unwrap_or(0) {
         return Err(store_conflict("trim_checkpoint_uncovered"));
     }
-    Ok(end)
+    Ok((end, mirror))
+}
+
+fn trim_local_prefix(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+    floor: u64,
+) -> rusqlite::Result<()> {
+    let history = resolve_history(conn, HistoryScope::Live(session))?;
+    let HistoryTables {
+        floors,
+        index,
+        records,
+        ..
+    } = history;
+    let (_, chaining, tail) = indexed_state_in(conn, &history, session, stream, floor)?
+        .ok_or_else(|| store_conflict("trim_checkpoint_unknown"))?;
+    let floor = sql_u64(floor)?;
+    let floors = floors.write()?;
+    conn.execute(
+        &format!(
+            "INSERT INTO {values} ON CONFLICT({key}) DO UPDATE
+         SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
+            values = floors.insert(
+                "session_ref,stream,floor,sha_chaining,sha_tail",
+                "?1,?2,?3,?4,?5"
+            ),
+            key = floors.key("stream"),
+        ),
+        params![session, stream, floor, chaining, tail],
+    )?;
+    record_module_trim(conn, session, stream)?;
+    conn.execute(
+        "DELETE FROM session_local_only_floors WHERE session_ref=?1 AND stream=?2",
+        params![session, stream],
+    )?;
+    // The cloud already starts after this range. Deleting it here does not
+    // send another trim or delete any records past the module's checkpoint.
+    let wal = records.write()?;
+    conn.execute(
+        &format!(
+            "DELETE FROM {target} WHERE {generation}session_ref=?1 AND seq IN (
+            SELECT seq FROM {index} WHERE session_ref=?1 AND stream=?2 AND end_offset<=?3)",
+            target = wal.table,
+            generation = wal.filter(wal.table),
+        ),
+        params![session, stream, floor],
+    )?;
+    let index = index.write()?;
+    conn.execute(
+        &format!(
+        "DELETE FROM {target} WHERE {generation}session_ref=?1 AND stream=?2 AND end_offset<=?3",
+        target = index.table, generation = index.filter(index.table),
+    ),
+        params![session, stream, floor],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn has_compaction_plan(
@@ -842,7 +1003,7 @@ fn recheck_compaction(
             let end = if discard {
                 after.floor
             } else {
-                check_trim(conn, session, &after.label, after.floor)?
+                check_trim(conn, session, &after.label, after.floor)?.0
             };
             if after.floor > trim_status(conn, session, &after.label)?.requested_floor {
                 return Err(store_conflict("trim_floor_not_requested"));
@@ -930,6 +1091,21 @@ enum LeaseWrite {
 }
 
 impl EngramStore {
+    pub fn session_has_confirmed_split_start(
+        &self,
+        session: [u8; 16],
+        local_floor: u64,
+        signed: &SessionStream,
+    ) -> Result<bool, EngramStoreError> {
+        Ok(confirmed_split_start(
+            self.session_confirmed_state(session)?.as_ref(),
+            &signed.label,
+            local_floor,
+            Some(signed),
+        )
+        .is_some())
+    }
+
     pub fn clear_session_authority_v3(&self, session: [u8; 16]) -> Result<(), EngramStoreError> {
         self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| clear_session_authority_v3_rows(conn, Some(session)))
@@ -1480,14 +1656,22 @@ impl EngramStore {
     ) -> Result<SessionTrimStatus, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
             plane(plane_version)?;
-            check_trim(conn, session, stream, floor)?;
+            let (_, confirmed) = check_trim(conn, session, stream, floor)?;
             request_floor(conn, session, stream, floor)?;
             if super::hub_cuts::lost::lost_through(conn, session, stream)?
                 .is_some_and(|lost| lost <= floor)
             {
                 super::hub_cuts::lost::forget(conn, session, stream)?;
             }
-            trim_status(conn, session, stream)
+            let (mut status, local_floor) = trim_status_with_read_floor(conn, session, stream)?;
+            if floor > local_floor
+                && confirmed_split_start(Some(&confirmed), stream, local_floor, None)
+                    .is_some_and(|signed| floor <= signed.floor)
+            {
+                trim_local_prefix(conn, session, stream, floor)?;
+                status.committed_floor = floor;
+            }
+            Ok(status)
         })
     }
 

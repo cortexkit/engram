@@ -261,19 +261,31 @@ pub(crate) fn exact_history_extension(
         return Err("local receipt disagrees with signed stream table");
     }
     for signed in state.iter().flat_map(|state| &state.streams) {
-        let recorded = head
+        let Some(recorded) = head
             .streams
             .iter()
-            .find(|stream| stream.label == signed.label);
-        if recorded.is_none_or(|stream| {
-            stream.end < signed.end
-                || (!has_tails && stream.end != signed.end)
-                || stream.floor.as_ref().is_none_or(|(floor, sha)| {
-                    *floor != signed.floor
-                        || sha.sha_chaining != signed.sha_chaining
-                        || sha.sha_tail != signed.sha_tail
-                })
-        }) {
+            .find(|stream| stream.label == signed.label)
+        else {
+            return Err("local receipt disagrees with signed stream floor or end");
+        };
+        let matches_floor = recorded.floor.as_ref().is_some_and(|(floor, sha)| {
+            *floor == signed.floor
+                && sha.sha_chaining == signed.sha_chaining
+                && sha.sha_tail == signed.sha_tail
+        });
+        let local_floor = recorded.floor.as_ref().map_or(0, |(floor, _)| *floor);
+        if recorded.end < signed.end
+            || (!has_tails && recorded.end != signed.end)
+            || (!matches_floor
+                && !(local_floor < signed.floor
+                    && store
+                        .session_has_confirmed_split_start(
+                            token.body.session_ref,
+                            local_floor,
+                            signed,
+                        )
+                        .map_err(|_| "confirmed stream floor unreadable")?))
+        {
             return Err("local receipt disagrees with signed stream floor or end");
         }
     }

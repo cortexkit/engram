@@ -2301,15 +2301,45 @@ fn read_range_at(
                 }
                 _ => Floor::zero(),
             };
-            floor.refuse_below(from)?;
-            let mut cloud_bytes = Vec::new();
+            let (cloud_from, mut cloud_bytes) = if from < floor.offset {
+                let local_start = position.floor.as_ref().map_or(0, |(floor, _)| *floor);
+                let Some(engram_core::commit::DecodedSessionCommit::V2(signed)) = &commit else {
+                    return Err(refusal("unavailable"));
+                };
+                let kept = signed
+                    .body
+                    .streams
+                    .iter()
+                    .find(|signed| signed.label == stream);
+                if !kept
+                    .map(|signed| {
+                        store.session_has_confirmed_split_start(session_ref, local_start, signed)
+                    })
+                    .transpose()
+                    .map_err(storage)?
+                    .unwrap_or(false)
+                {
+                    floor.refuse_below(from)?;
+                }
+                // The local read starts at `from` and stops at the first
+                // gap. Keep only the bytes before the signed start; the
+                // cloud replay continues from that byte.
+                let prefix = (floor.offset - from).min(limit as u64) as usize;
+                if bytes.len() < prefix {
+                    return Err(refusal("unavailable"));
+                }
+                bytes.truncate(prefix);
+                (floor.offset, bytes)
+            } else {
+                (from, Vec::new())
+            };
             let cloud_end = session::state::visit_stream_range(
                 &head.target,
                 &head.ks,
                 &head.body,
                 commit.as_ref(),
                 stream,
-                from..from.saturating_add(limit as u64),
+                cloud_from..from.saturating_add(limit as u64),
                 head.cache.as_ref(),
                 crate::ObjectReadCaller::SessionRead,
                 |record| copy_range(record, stream, from, limit, &mut cloud_bytes),

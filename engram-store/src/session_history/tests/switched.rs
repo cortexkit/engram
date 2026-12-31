@@ -158,7 +158,7 @@ fn switched_consumers_use_only_live_history_and_leave_the_neighbour_alone() {
     );
     assert_eq!(store.session_stream_offsets(NEIGHBOR).unwrap()[STREAM], 9);
     store
-        .with_conn_fenced(|conn| crate::hub_cuts::prune_uploaded_wal(conn, SESSION, 2))
+        .with_conn_fenced(|conn| crate::hub_cuts::prune_uploaded_wal(conn, SESSION, 2, &[]))
         .unwrap();
     assert_eq!(store.read_held_session_wal(SESSION, 1).unwrap(), None);
     assert_eq!(

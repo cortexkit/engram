@@ -6,6 +6,8 @@ const STREAM: &str = "reserved:mc";
 const END: usize = OLD + 2;
 const TRIM: usize = 3;
 
+mod retained_prefix;
+
 fn trim_cloud(rig: &Rig) {
     rig.door(
         "session.checkpoint",
@@ -16,7 +18,7 @@ fn trim_cloud(rig: &Rig) {
     assert_eq!(rig.signed_floor(), TRIM);
 }
 
-fn staged_receive(rig: &Rig) {
+fn staged_receive(rig: &Rig, start: usize) {
     let cut = [0x92; 16];
     let store = rig.store();
     let request = HubTakeoverRequest {
@@ -26,11 +28,11 @@ fn staged_receive(rig: &Rig) {
     };
     store.start_hub_takeover(cut, &request, [4; 16]).unwrap();
     let mut sha = RunningSha256::new();
-    sha.update(&said(0, TRIM));
+    sha.update(&said(0, start));
     let (chaining, tail) = (sha.chaining_value(), sha.tail().to_vec());
-    let payload = said(TRIM, END);
+    let payload = said(start, END);
     sha.update(&payload);
-    let ends: Vec<_> = (TRIM + 1..=END)
+    let ends: Vec<_> = (start + 1..=END)
         .map(|n| (n as u64, (n * LEN) as u64))
         .collect();
     let item = HubImportItem {
@@ -39,7 +41,7 @@ fn staged_receive(rig: &Rig) {
         stream: STREAM,
         end_offset: sha.len(),
         digest: sha.finish(),
-        floor: (TRIM * LEN) as u64,
+        floor: (start * LEN) as u64,
         chaining,
         tail: &tail,
         records: &ends,
@@ -90,7 +92,7 @@ fn staged_comparison_ignores_rows_left_below_the_read_floor_real_worker() {
          SET floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
         rusqlite::params![rig.id, STREAM, (TRIM * LEN) as i64, midstate.chaining_value(), midstate.tail()],
     ).unwrap();
-    staged_receive(&rig);
+    staged_receive(&rig, TRIM);
     assert_eq!(rig.floor(), TRIM);
     assert!(rig
         .store()

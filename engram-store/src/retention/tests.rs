@@ -611,7 +611,7 @@ fn history_receipt_is_deleted_after_ownership_or_history_changes() {
                 conn.execute("INSERT INTO session_trim_requests(session_ref,stream,requested_floor) VALUES(?1,?2,7)", params![SESSION,STREAM])?;
                 Ok(())
             }).unwrap(),
-            "prune" => s.with_conn_fenced(|conn| hub_cuts::prune_uploaded_wal(conn, SESSION, 2).map(|_| ())).unwrap(),
+            "prune" => s.with_conn_fenced(|conn| hub_cuts::prune_uploaded_wal(conn, SESSION, 2, &[]).map(|_| ())).unwrap(),
             "clear" => s.clear_for_unenroll().unwrap(),
             "wipe" => s.wipe_backup_plane().unwrap(),
             "different head" => s.put_session_protected_union(SESSION, [0x90; 16], 2, &[]).unwrap(),

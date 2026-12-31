@@ -5777,11 +5777,11 @@ impl EngramStore {
             )?;
             if changed != 1 { return Err(store_conflict("fold watermarks would regress")); }
             conn.execute("INSERT INTO writer_upload_watermarks(session_ref,uploaded_through) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET uploaded_through=MAX(uploaded_through,excluded.uploaded_through)", params![session_ref, sql_u64(plan.last_seq)?])?;
-            if let Some(state) = &plan.confirmed_state { retention::write_confirmed_state(conn, session_ref, state)?; }
+            let local_prefixes = plan.confirmed_state.as_ref().map(|state| retention::write_confirmed_state(conn, session_ref, state)).transpose()?.unwrap_or_default();
             if plan.kind == WriterFoldKind::Compaction {
                 conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,cas_sent=0,barrier_count=barrier_count+1,compaction_cursor=?2 WHERE session_ref=?1", params![session_ref,plan.next_compaction_seq.map(sql_u64).transpose()?])?;
             } else {
-                hub_cuts::prune_uploaded_wal(conn, session_ref, plan.retention_floor)?;
+                hub_cuts::prune_uploaded_wal(conn, session_ref, plan.retention_floor, &local_prefixes)?;
                 conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,cas_sent=0,barrier_count=0,tail_bytes=0 WHERE session_ref=?1", params![session_ref])?;
                 if let Some(receipt) = verified { session_verified_head::settle_fold(conn, session_ref, receipt)?; }
             }
