@@ -45,6 +45,8 @@ struct Parent {
     _temp: tempfile::TempDir,
     path: PathBuf,
     undo: PathBuf,
+    /// The module's data on the computer that gets the backup.
+    data_here: PathBuf,
 }
 
 impl Parent {
@@ -58,6 +60,7 @@ impl Parent {
         fs::write(path.join("sibling"), b"already here").unwrap();
         Self {
             _temp: temp,
+            data_here: root.join("data-here"),
             path,
             undo,
         }
@@ -307,6 +310,7 @@ impl<'a> Backup<'a> {
                 restore_run: RESTORE_RUN,
                 undo: &parent.undo,
                 destinations,
+                data_here: &parent.data_here,
             },
             run_pin: Some(run_pin),
             target: Some(target),

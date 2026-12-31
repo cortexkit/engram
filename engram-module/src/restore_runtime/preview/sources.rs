@@ -344,6 +344,9 @@ pub(super) async fn read(
             computer["restorable_until_ms"] = until;
         }
         if let Some(name) = name(&page.device_names, opened, &row.ids.device) {
+            if let Some(device) = hex_id(&row.ids.device) {
+                crate::enrollment::device_name::remember(device, &name);
+            }
             computer["name"] = json!(name);
         }
         // Its backups can still be restored. Without this, two computers with

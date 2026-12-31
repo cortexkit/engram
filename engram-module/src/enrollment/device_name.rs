@@ -133,6 +133,15 @@ pub(crate) fn known(device: &[u8; 16]) -> Option<String> {
         .cloned()
 }
 
+/// Keep a name that was read outside of an enrollment: from the list of backups
+/// that a new computer shows before it has joined.
+pub(crate) fn remember(device: [u8; 16], name: &str) {
+    KNOWN_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(device, name.to_owned());
+}
+
 /// As after a restart, for one computer. Other tests share the names.
 #[cfg(test)]
 pub(crate) fn forget(device: &[u8; 16]) {

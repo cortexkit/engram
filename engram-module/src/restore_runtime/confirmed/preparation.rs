@@ -547,7 +547,7 @@ fn materialize(
     let catalog = catalog(&data_dir, &work.module)?;
     let installed = catalog.as_ref().map_or_else(
         || Ok(Vec::new()),
-        |catalog| destinations(catalog, &work.module),
+        |(_, catalog)| destinations(catalog, &work.module),
     )?;
     let destinations = installed
         .iter()
@@ -580,14 +580,17 @@ fn materialize(
     } else {
         work.plan.lost.as_ref().map(|lost| lost.machine_id.as_str())
     };
+    // The plan names no lost computer once it has left the account. Its backups
+    // still have a name, and this computer usually read it before.
+    let known_name = || crate::enrollment::device_name::known(&backup.device);
+    let computer_name = match &work.plan.lost {
+        Some(lost) => lost.name.clone(),
+        None => known_name().unwrap_or_default(),
+    };
     let handoff = HandoffRequest {
         module: &work.module.module,
         run: &work.record.manifest_id,
-        computer_name: work
-            .plan
-            .lost
-            .as_ref()
-            .map_or("", |lost| lost.name.as_str()),
+        computer_name: &computer_name,
         machine_id,
         this_computer: work.plan.this_computer,
     };
@@ -606,6 +609,9 @@ fn materialize(
                 restore_run: &work.run,
                 undo: &work.paths.undo,
                 destinations: &destinations,
+                data_here: catalog
+                    .as_ref()
+                    .map_or(data_dir.as_path(), |(data_here, _)| data_here),
             },
             handoff,
             entry_ids: &work.module.entries,
@@ -724,7 +730,7 @@ async fn acknowledge(state: &EngramState, work: &WorkAck, complete: &Complete) -
 fn catalog(
     data_dir: &Path,
     module: &PlanModule,
-) -> Answer<Option<engram_core::catalog::CapturePlan>> {
+) -> Answer<Option<(PathBuf, engram_core::catalog::CapturePlan)>> {
     if module.entries.is_empty() {
         return Ok(None);
     }
@@ -734,8 +740,10 @@ fn catalog(
         .into_iter()
         .find_map(|catalog| match catalog {
             crate::fleet::ModuleCatalog::Enrolled {
-                module_id, plan, ..
-            } if module_id == module.module => Some(plan),
+                module_id,
+                data_dir,
+                plan,
+            } if module_id == module.module => Some((data_dir, plan)),
             _ => None,
         })
         .map(Some)

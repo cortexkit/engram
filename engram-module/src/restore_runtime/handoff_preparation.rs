@@ -11,7 +11,7 @@ use cortexkit_restore::{
 };
 use engram_core::{
     commit::{
-        load_entries_batched, AuthenticatedManifest, ItemKind, ManifestResolveError,
+        load_entries_batched, AuthenticatedManifest, Item, ItemKind, ManifestResolveError,
         PieceLoadOptions, Selection,
     },
     restore_handoff::{build_handoff_metadata, HandoffMetadata, HandoffRequest},
@@ -37,6 +37,8 @@ pub(super) struct Managed<'a> {
     pub undo: &'a Path,
     /// Relative paths and kinds from the installed catalog, keyed by exact entry id.
     pub destinations: &'a BTreeMap<&'a str, Destination<'a>>,
+    /// The module's data folder on this computer, to which the destinations are relative.
+    pub data_here: &'a Path,
 }
 
 #[cfg(test)]
@@ -171,6 +173,24 @@ fn managed_document(
     Handoff::from_value(value, &document.module).map_err(|_| PrepareError::InvalidDescriptor)
 }
 
+/// Whether what a `filetree` entry brings back is a file by itself, not a folder.
+/// A catalog can name either, and the backup keeps no note of which it was: a file by
+/// itself is one item under its own name. What stands here decides first, because a
+/// folder can hold a single file with the folder's name, and a module can give its file
+/// another name on this computer.
+fn is_file_by_itself(items: &[Item], to: &str, data_here: &Path) -> bool {
+    let [item] = items else {
+        return false;
+    };
+    if item.kind != ItemKind::File || item.path.contains('/') {
+        return false;
+    }
+    match std::fs::symlink_metadata(data_here.join(to)) {
+        Ok(here) => here.is_file(),
+        Err(_) => to.rsplit('/').next() == Some(item.path.as_str()),
+    }
+}
+
 /// Prepare one module under the daemon's private handoff parent. Core must
 /// budget space for the handoff and a second copy of the selected data in
 /// private scratch on Engram's data volume. Nothing is installed into a live
@@ -206,10 +226,12 @@ fn prepare(request: Request<'_>) -> Result<PreparedHandoff, PrepareError> {
     let module = metadata.module.clone();
     let entry_count = metadata.entries.len();
     let progress = managed.progress;
+    let data_here = managed.data_here;
     let document = managed_document(metadata, managed)?;
     let (destination, complete, warnings) = prepare_content(
         manifest,
         document,
+        data_here,
         progress,
         Paths {
             data_dir,
@@ -263,6 +285,7 @@ pub(super) fn prepare_verified(
     authorize: impl FnOnce(&VerifiedContent) -> Result<(), ContentError>,
 ) -> Result<VerifiedContent, PrepareError> {
     let progress = request.managed.progress;
+    let data_here = request.managed.data_here;
     let document = if request.entry_ids.is_empty() {
         let mut document = Handoff::new(request.handoff.module, Vec::new())
             .with_run(request.handoff.run)
@@ -296,6 +319,7 @@ pub(super) fn prepare_verified(
     let (_, complete, _) = prepare_content(
         source.manifest,
         document,
+        data_here,
         progress,
         request.paths,
         keys,
@@ -310,6 +334,7 @@ pub(super) fn prepare_verified(
 fn prepare_content(
     manifest: AuthenticatedManifest,
     mut document: Handoff,
+    data_here: &Path,
     progress: &engram_core::restore::RestoreCheckProgress,
     paths: Paths<'_>,
     keystore: &Keystore,
@@ -338,6 +363,17 @@ fn prepare_content(
             keep_piece_wires: false,
         },
     )?;
+    for entry in &mut document.entries {
+        let Some(Destination::Folder(to)) = entry.destination() else {
+            continue;
+        };
+        let by_itself = selected.entries.iter().any(|backed_up| {
+            backed_up.entry_id == entry.id && is_file_by_itself(&backed_up.items, to, data_here)
+        });
+        if by_itself {
+            entry.to_is = Some(Destination::File(to).word().to_owned());
+        }
+    }
     let mut privileged_modes = 0;
     for item in selected.entries.iter().flat_map(|entry| &entry.items) {
         if item.kind == ItemKind::Symlink {

@@ -1709,6 +1709,11 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
         assert!(newly_held.modules.contains_key(MODULE));
 
         let (held, resume) = vectors::PausePrepared::hold(&mut core.lock().unwrap());
+        let device = core.lock().unwrap().plan["backup"]["device"].clone();
+        crate::enrollment::device_name::remember(
+            crate::hex_to_16(device.as_str().unwrap()).unwrap(),
+            "Sloe house",
+        );
         assert_eq!(
             invoke(&state, PREPARE, prepare_params("second", false))
                 .await
@@ -1741,6 +1746,11 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
             vec![0x22; 96_000]
         );
         let shared = Handoff::open(&second, "second").unwrap();
+        // This plan names no lost computer; the list of backups had its name.
+        assert_eq!(
+            shared.computer.as_ref().unwrap().name.as_deref(),
+            Some("Sloe house")
+        );
         shared.verify_with(|_| ()).unwrap();
         for (id, destination, basename) in [
             ("second/db/main", "db/restore.db", "restore.db"),

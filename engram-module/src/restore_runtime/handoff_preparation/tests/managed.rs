@@ -131,3 +131,86 @@ fn refuses_missing_or_unsafe_installed_destinations_without_publication() {
         );
     }
 }
+
+#[test]
+fn a_file_that_was_backed_up_by_itself_is_handed_over_as_a_file() {
+    let _slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let _cleanup = ProvisionalDirectory::new(home.clone());
+    write_backup_files(&home);
+    let module = home.join("configs");
+    let catalog = module.join("engram-catalog.json");
+    let mut declared: Value = serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap();
+    for (id, path) in [
+        ("configs/note", "notes.jsonl"),
+        ("configs/lease", "of-the-lost-computer.lease"),
+        ("configs/same-name", "same-name"),
+        ("configs/one-inside", "one-inside"),
+    ] {
+        declared["entries"].as_array_mut().unwrap().push(json!({
+            "entry_id": id, "class": "portable", "mechanism": "filetree", "path": path,
+        }));
+    }
+    fs::write(&catalog, serde_json::to_vec(&declared).unwrap()).unwrap();
+    fs::write(module.join("notes.jsonl"), b"").unwrap();
+    fs::write(module.join("of-the-lost-computer.lease"), b"lease").unwrap();
+    for (folder, file) in [("same-name", "same-name"), ("one-inside", "other")] {
+        fs::create_dir(module.join(folder)).unwrap();
+        fs::write(module.join(folder).join(file), b"inside").unwrap();
+    }
+    let reply = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    assert_eq!(reply["skipped"], json!([]));
+
+    let backup = Backup::captured(&state);
+    let ids = [
+        "configs/first",
+        "configs/lease",
+        "configs/note",
+        "configs/one-inside",
+        "configs/same-name",
+    ];
+    let selection = backup.selection("configs", &ids);
+    let parent = Parent::new();
+    // On this computer the lease has another name, `same-name` is a folder here as it
+    // was there, and there are no notes yet.
+    fs::create_dir_all(parent.data_here.join("same-name")).unwrap();
+    fs::write(parent.data_here.join("here.lease"), b"here").unwrap();
+    let destinations = BTreeMap::from([
+        ("configs/first", Destination::Folder("first")),
+        ("configs/lease", Destination::Folder("here.lease")),
+        ("configs/note", Destination::Folder("kept/notes.jsonl")),
+        ("configs/one-inside", Destination::Folder("one-inside")),
+        ("configs/same-name", Destination::Folder("same-name")),
+    ]);
+    let prepared = backup
+        .prepare_to(&selection, &parent, vec![], &destinations)
+        .unwrap();
+    let handed_over = Handoff::open(&prepared.destination, "configs").unwrap();
+    handed_over.verify().unwrap();
+    let kinds: Vec<_> = handed_over
+        .entries
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry.destination().unwrap()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("configs/first", Destination::Folder("first")),
+            ("configs/lease", Destination::File("here.lease")),
+            ("configs/note", Destination::File("kept/notes.jsonl")),
+            ("configs/one-inside", Destination::Folder("one-inside")),
+            ("configs/same-name", Destination::Folder("same-name")),
+        ]
+    );
+    let folder = |id| handed_over.entry(id).unwrap();
+    assert_eq!(
+        fs::read(folder("configs/lease").join("here.lease")).unwrap(),
+        b"lease"
+    );
+    assert_eq!(
+        fs::read(folder("configs/note").join("notes.jsonl")).unwrap(),
+        b""
+    );
+}

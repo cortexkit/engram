@@ -919,7 +919,11 @@ test. The fixture IDs, paths and sizes are not inputs for a real restore.
   publishes to the service's path without replacing an existing folder.
   For a file destination, it puts one verified file directly in the handoff
   entry directory under the destination's basename. Folder destinations keep
-  their nested paths. It replies with `phase`, `bytes_done` and `bytes_total`
+  their nested paths. A `filetree` entry has a file destination if the backup
+  holds one file for it by itself: a regular file stands at the destination
+  here, or nothing does and the backed-up file has the destination's name.
+  The step's undo folder may be absent; if it's there, it has to be private
+  and empty. It replies with `phase`, `bytes_done` and `bytes_total`
   and adds `document_sha256` when prepared. A preparing reply can include SQLite
   `progress` once SQLite has reported a check callback; this count is not a
   completion fraction. A read or

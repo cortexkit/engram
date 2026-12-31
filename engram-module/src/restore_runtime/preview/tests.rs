@@ -1030,6 +1030,12 @@ fn restore_preview_real_worker_dispatch_reads_without_enrollment_or_writes() {
     assert_eq!(kind, FrameType::Response, "{sources}");
     let computer = &sources["result"]["computers"][0];
     assert_eq!(computer["name"], DEVICE_NAME);
+    // The hand-over of a restore takes the name from here once the computer left the account.
+    let device = crate::hex_to_16(computer["device"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        crate::enrollment::device_name::known(&device).as_deref(),
+        Some(DEVICE_NAME)
+    );
     assert_eq!(computer["device"], backups[1].device);
     assert_eq!(computer["more_backups"], true);
     assert_eq!(computer["newest"]["made_at_ms"], NOW_US / 1_000 + 50);
