@@ -912,14 +912,16 @@ refuses writing and backup there without changing the local history. If the
 account has no copy, its first backup of a shortened stream keeps the original
 sequence numbers and signs the nonzero floor; it waits for cloud format 3.
 
-The omitted prefix is not sent to the receiver. A completed shortened import
-can make matching older history unreadable below its new floor. A failed or
-aborted move need not undo effects on streams already imported. The existing
-receiver can also replace older records when its history ends at or before
-the incoming floor; protecting that older history, including when there is a
-gap, is separate receiver work that must be in place before shortening is
-activated. No participant should rely on a shortened transfer to preserve
-the receiver's only copy of older history.
+The omitted prefix is not sent to the receiver. The receiver keeps the
+incoming records apart from its own copy of the chat and switches to them only
+in `cut.accept`. A move that fails or is aborted before that leaves its own copy
+as it was. If its own copy reaches the new floor and agrees with the incoming
+records, its earlier part stays readable after the switch. If its own copy ends
+below the floor, nobody can tell what lies between: the door then reads only
+from the floor on, and the earlier records stay in the store until the module
+discards the stream. No call exports them yet. A receiver job that a version
+without this separation had already begun still imports in place and can replace
+such records.
 
 ### Shared pre-dispatch refusals
 
