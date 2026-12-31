@@ -1,0 +1,177 @@
+{
+  "admin.recovery_lock_confirm": {
+    "op_body": {
+      "entry_sha256": "1e2d124df954a5a56bbdd5a21a6683b9429bb0c925f33373825aac97f2d21655",
+      "op": "admin.recovery_lock_confirm",
+      "recovery_key_id": "bfa829a4525da3402bed54c7e1a2d588",
+      "v": 1
+    },
+    "response": {
+      "result": {
+        "recovery_key_id": "bfa829a4525da3402bed54c7e1a2d588"
+      }
+    },
+    "status": {
+      "recovery_opens_with": [
+        "ec6a224f51624fcb0da9f4f8cb2fd9dd",
+        "bfa829a4525da3402bed54c7e1a2d588"
+      ]
+    }
+  },
+  "recovery.lock_sync": [
+    {
+      "request": {
+        "method": "recovery.lock_sync",
+        "params": {
+          "account_id": "01K00000000000000000000080",
+          "can_add": false,
+          "copy_recovery_key_id": null,
+          "entries": [],
+          "purpose": "engram/recovery-lock/v1"
+        }
+      },
+      "response": {
+        "result": {
+          "opens_with": [
+            "ec6a224f51624fcb0da9f4f8cb2fd9dd"
+          ],
+          "state": "waiting"
+        }
+      },
+      "status": {
+        "recovery_opens_with": [
+          "ec6a224f51624fcb0da9f4f8cb2fd9dd"
+        ]
+      }
+    },
+    {
+      "request": {
+        "method": "recovery.lock_sync",
+        "params": {
+          "account_id": "01K00000000000000000000080",
+          "can_add": true,
+          "copy_recovery_key_id": "ec6a224f51624fcb0da9f4f8cb2fd9dd",
+          "entries": [],
+          "purpose": "engram/recovery-lock/v1"
+        }
+      },
+      "response": {
+        "result": {
+          "add": {
+            "body_b64url": "eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwODAiLCJsb2NrX21sX2tlbV83NjgiOiJwRW1TaF9GN18wTjlkb3lwenlERXZQTWNONXd5cVpRMjRHT2FhUUFwMlFtREVhbGR1Y3NYc0dmRGNlUnh3b20xNm9aaVpBQUZkS0pIUlpsTmVSWEpKbFVjVUF0Y3dpYUJocW1yT3J0a0tyRU1oangzQWtMTXA4dWg3T2RuSGVxRTVCeTI5MnRNUDFRX3ZmbDhReWhrX3ZKVTN4Qk9EM0tXYVlKNnhGT3BUbmpJLUFaZ3JBSmVHdU5TUjFDNXhYWUhKbHhENHdHLV9kR2wyT293aWpzQzR6RWFtbXEya1ZsTnpId2FvaHR5T25HV3NGVEc1cktzanVGRmZEQUR3MUZ3cU1Oclh1ZGJwZUE4VF9semhmcklMOXdUbXJLbVRkc3NoTXFvUU9wT1V0YXZLNEVOcHV3MGJRa1JVT1YwZTNySjA4bWozV0I3VTlrRkZsdk01NWpMYWtkVGhMc0lWWmNRNkJWajRKYXNzX1NNVEJra2M0ZzZLMkNWMmxpeXNrbkJKUkNTNjdERU0zSEJvMWFJNXJQUG1LRExSamV6SHNnUGhGU0gzRFY0bUFrajBpaGFsY2FoaVR0Q0pUQmhIZnR3QWJSWWU3VV85REhQWjZkZlRsUkVXRVhIY3Fsb1cwUVNGd1NUanBJVmozVWlLNGZPT0xhdUswUkZid2drekFORjJNSzg2TWNZbHlpSHk1QTFSelZOUXFYTkdVZXloWlJYVW9Bcld5YWQzQVZYM2xNa1M2cHprQ2E3TFVvWXQ3SXphc0tONEhkTGNYY0ZTZmNkTFp5b0wzZ09zNXdBMWZ6RV9hSnA5OE9mQjV3Tk16ZTRUaUNETE9jMlkzQ0RGQ0tQVFdJb0FERk9vRnNyUUZFSm9kQlF3YnlrbEVXeGJYcE1adVFDYmRTcWFlSWRPbmdtSFFjMkNhT19sbHhuS3NaZkNqQ3FDUU5PX29NYnBYUW1MWGVTUURxazNzRWtxcnB3cGtWOWowbXV6bUNyMlhPSUozSTlEd0xGdU1lWlJrdW5oU2FNbmJodUxRZ0lZZkY2bUF5VlFTWk5QYmNYcmlaSEhSa21uMklIaERaM0g2UEp1d0lYVkxxU3NFck96c2FPTkJ2Q2hDSXd5R2tJNVFwWkpCUzNmckpqQkd3bWFJSEU2S3NQNXdDNjBFRzFwT2NIbG9YSkVXVnBLZ05PUXVhQ0hnV2NPbmVrdTloQlZyR2hSUGhhN3VsV2FtaE5vYVdXUmZFekx3b0VrRE1jSU5OMnVYb1BpVEdwWmNkUU5GbHZOemNNcWZlV0x4cUNKQ3ZQcFFWYk1Fb3FpblYtTHZXcXhqaW1uS0Z0THFJbmJLR28wbGtyUUZzOEUzRjBHNWtrMlNNbnNtSzVYeFlXdHFtVElmQkRmZkNDODN0YWFUbDEwVWhJVUlOa1lpTWdIS1EtZXZxbXFWa1FXUkpNUnVVeVc3Y21VM1NySWJrSXBCaEYzeHljMnNhZUp4SVo0LUV4SmFTVUhOYXBTSWVfNE9RWk9LUWZIbk9mV1hDdkQ3TWNmX1MxcVdFVjYzTzF5aUp2MnRYREhYdWVIVkREdW5zWVJDcEJ1U2N5WmhkNWpPTkxZYmNxYlBNTkdZRVpHQUJEVnNLSGkwZXdvMGxNb1FQSkJtZU9tbk9uOEZ0NmNyQ2lMY0o2QU5HeTVuVWV3V3Bld0R3MzhtUV9LU0dlOFdtaGZxVENfN1NMRVZvRTl5ZU56VVZZa0NsdGZKQzhwQmw3Z1JLaVQ2RlBwR09zUHlXaWk4REJHV3k5YzB6TWdBaFRrN0FTdnJHUndJeTZIV050dHdnWGc5aEl2Ym1JMlpTMXBlSk1vemEyUUVLU0g0QWZ6UE92WGpkdVJVUTBpWWRZOF95RjZxbWg3c0tZMDlKVFdSTjJQOFVWMEZRMnd2RlplRW5NS2p2SWxlVTRPQUNrQm54M2RHbWZiTVpRbkxNbUUtd2hFOFFZMm9oMWRwZ0VDUHF0NUNNb05Nb2drUHRjTVBBRkJNVjgxVnBUbW9LLW84ak4xNFNVSWZ3bnhfWUVBTlNJdTNtRmtna3prRTZVSGlZcmwzWm9aV2Zad280OGlib3ppZURRdUpJIiwibG9ja194MjU1MTkiOiJ1OTJMcXhneFlJbzBfcEdoaUtaMC0xQU8xVzBfejlianhpVTdjdklMSVhJIiwicHJldmlvdXNfc2hhMjU2IjpudWxsLCJyZWNvdmVyeV9rZXlfaWQiOiJlYzZhMjI0ZjUxNjI0ZmNiMGRhOWY0ZjhjYjJmZDlkZCIsInNpZ25fZWQyNTUxOSI6IjNPRS1vTzE1bm9ZNGNpVmZSalo0d0NjdVhoLXlnUmc3dnFtWkt1eXVFRUkiLCJ2IjoiY2stcmVjb3ZlcnktbG9jay92MSJ9",
+            "previous_signature_b64url": null,
+            "signature_b64url": "H0RouTx1qP1krMuC0yOjr2Vh7bzdseajsv-Ql1TCRj0lU5M-OtunlfVhpDcNIrr8NXfmMZUSobOPTWch5RGXDw"
+          },
+          "opens_with": [
+            "ec6a224f51624fcb0da9f4f8cb2fd9dd"
+          ],
+          "state": "waiting"
+        }
+      },
+      "status": {
+        "recovery_opens_with": [
+          "ec6a224f51624fcb0da9f4f8cb2fd9dd"
+        ]
+      }
+    },
+    {
+      "request": {
+        "method": "recovery.lock_sync",
+        "params": {
+          "account_id": "01K00000000000000000000080",
+          "can_add": false,
+          "copy_recovery_key_id": null,
+          "entries": [
+            {
+              "body_b64url": "eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwODAiLCJsb2NrX21sX2tlbV83NjgiOiJwRW1TaF9GN18wTjlkb3lwenlERXZQTWNONXd5cVpRMjRHT2FhUUFwMlFtREVhbGR1Y3NYc0dmRGNlUnh3b20xNm9aaVpBQUZkS0pIUlpsTmVSWEpKbFVjVUF0Y3dpYUJocW1yT3J0a0tyRU1oangzQWtMTXA4dWg3T2RuSGVxRTVCeTI5MnRNUDFRX3ZmbDhReWhrX3ZKVTN4Qk9EM0tXYVlKNnhGT3BUbmpJLUFaZ3JBSmVHdU5TUjFDNXhYWUhKbHhENHdHLV9kR2wyT293aWpzQzR6RWFtbXEya1ZsTnpId2FvaHR5T25HV3NGVEc1cktzanVGRmZEQUR3MUZ3cU1Oclh1ZGJwZUE4VF9semhmcklMOXdUbXJLbVRkc3NoTXFvUU9wT1V0YXZLNEVOcHV3MGJRa1JVT1YwZTNySjA4bWozV0I3VTlrRkZsdk01NWpMYWtkVGhMc0lWWmNRNkJWajRKYXNzX1NNVEJra2M0ZzZLMkNWMmxpeXNrbkJKUkNTNjdERU0zSEJvMWFJNXJQUG1LRExSamV6SHNnUGhGU0gzRFY0bUFrajBpaGFsY2FoaVR0Q0pUQmhIZnR3QWJSWWU3VV85REhQWjZkZlRsUkVXRVhIY3Fsb1cwUVNGd1NUanBJVmozVWlLNGZPT0xhdUswUkZid2drekFORjJNSzg2TWNZbHlpSHk1QTFSelZOUXFYTkdVZXloWlJYVW9Bcld5YWQzQVZYM2xNa1M2cHprQ2E3TFVvWXQ3SXphc0tONEhkTGNYY0ZTZmNkTFp5b0wzZ09zNXdBMWZ6RV9hSnA5OE9mQjV3Tk16ZTRUaUNETE9jMlkzQ0RGQ0tQVFdJb0FERk9vRnNyUUZFSm9kQlF3YnlrbEVXeGJYcE1adVFDYmRTcWFlSWRPbmdtSFFjMkNhT19sbHhuS3NaZkNqQ3FDUU5PX29NYnBYUW1MWGVTUURxazNzRWtxcnB3cGtWOWowbXV6bUNyMlhPSUozSTlEd0xGdU1lWlJrdW5oU2FNbmJodUxRZ0lZZkY2bUF5VlFTWk5QYmNYcmlaSEhSa21uMklIaERaM0g2UEp1d0lYVkxxU3NFck96c2FPTkJ2Q2hDSXd5R2tJNVFwWkpCUzNmckpqQkd3bWFJSEU2S3NQNXdDNjBFRzFwT2NIbG9YSkVXVnBLZ05PUXVhQ0hnV2NPbmVrdTloQlZyR2hSUGhhN3VsV2FtaE5vYVdXUmZFekx3b0VrRE1jSU5OMnVYb1BpVEdwWmNkUU5GbHZOemNNcWZlV0x4cUNKQ3ZQcFFWYk1Fb3FpblYtTHZXcXhqaW1uS0Z0THFJbmJLR28wbGtyUUZzOEUzRjBHNWtrMlNNbnNtSzVYeFlXdHFtVElmQkRmZkNDODN0YWFUbDEwVWhJVUlOa1lpTWdIS1EtZXZxbXFWa1FXUkpNUnVVeVc3Y21VM1NySWJrSXBCaEYzeHljMnNhZUp4SVo0LUV4SmFTVUhOYXBTSWVfNE9RWk9LUWZIbk9mV1hDdkQ3TWNmX1MxcVdFVjYzTzF5aUp2MnRYREhYdWVIVkREdW5zWVJDcEJ1U2N5WmhkNWpPTkxZYmNxYlBNTkdZRVpHQUJEVnNLSGkwZXdvMGxNb1FQSkJtZU9tbk9uOEZ0NmNyQ2lMY0o2QU5HeTVuVWV3V3Bld0R3MzhtUV9LU0dlOFdtaGZxVENfN1NMRVZvRTl5ZU56VVZZa0NsdGZKQzhwQmw3Z1JLaVQ2RlBwR09zUHlXaWk4REJHV3k5YzB6TWdBaFRrN0FTdnJHUndJeTZIV050dHdnWGc5aEl2Ym1JMlpTMXBlSk1vemEyUUVLU0g0QWZ6UE92WGpkdVJVUTBpWWRZOF95RjZxbWg3c0tZMDlKVFdSTjJQOFVWMEZRMnd2RlplRW5NS2p2SWxlVTRPQUNrQm54M2RHbWZiTVpRbkxNbUUtd2hFOFFZMm9oMWRwZ0VDUHF0NUNNb05Nb2drUHRjTVBBRkJNVjgxVnBUbW9LLW84ak4xNFNVSWZ3bnhfWUVBTlNJdTNtRmtna3prRTZVSGlZcmwzWm9aV2Zad280OGlib3ppZURRdUpJIiwibG9ja194MjU1MTkiOiJ1OTJMcXhneFlJbzBfcEdoaUtaMC0xQU8xVzBfejlianhpVTdjdklMSVhJIiwicHJldmlvdXNfc2hhMjU2IjpudWxsLCJyZWNvdmVyeV9rZXlfaWQiOiJlYzZhMjI0ZjUxNjI0ZmNiMGRhOWY0ZjhjYjJmZDlkZCIsInNpZ25fZWQyNTUxOSI6IjNPRS1vTzE1bm9ZNGNpVmZSalo0d0NjdVhoLXlnUmc3dnFtWkt1eXVFRUkiLCJ2IjoiY2stcmVjb3ZlcnktbG9jay92MSJ9",
+              "previous_signature_b64url": null,
+              "signature_b64url": "H0RouTx1qP1krMuC0yOjr2Vh7bzdseajsv-Ql1TCRj0lU5M-OtunlfVhpDcNIrr8NXfmMZUSobOPTWch5RGXDw"
+            }
+          ],
+          "purpose": "engram/recovery-lock/v1"
+        }
+      },
+      "response": {
+        "result": {
+          "opens_with": [
+            "ec6a224f51624fcb0da9f4f8cb2fd9dd"
+          ],
+          "state": "covered"
+        }
+      },
+      "status": {
+        "recovery_opens_with": [
+          "ec6a224f51624fcb0da9f4f8cb2fd9dd"
+        ]
+      }
+    },
+    {
+      "request": {
+        "method": "recovery.lock_sync",
+        "params": {
+          "account_id": "01K00000000000000000000080",
+          "can_add": false,
+          "copy_recovery_key_id": null,
+          "entries": [
+            {
+              "body_b64url": "eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwODAiLCJsb2NrX21sX2tlbV83NjgiOiI2X3hyRmxFT3FDYWdrZ1ZwMU93Q1JmSnU5WloxYmNmTkctSERLeEZMZHRrckZNb1V2NlM2Vy1XWklxbWh4X09ZTW1KLUktV3ByMGtIVnNJM1RmcG9TbmNwYnlPamNiWkxyeVF2eExvNUNMQm5XV0JXY2VNU0Vsc3BkVWF3VlF4VTZ1QWw4eVBMWXB0Q1NuV0ZxdW9VVUZTdGhMZDd6NlU4c0VzTFFmeURJYWczRm9WMEZBS1FXeHFKMmhEUFVEeGpxTkt4cmZxMW0wSnllNEdmWHNhbm9MWWZtNUZmU2Rac2FHeERkeFcxLTZBbmNlWVlHanNjbENCRHpnSjJQYXM0bWtFOW01UmRDMm81UDVtQWtWQ1Z0M0VvZWpJTm16bzMxUGlJMFJlcmpzTWZ4TUkyTXpLS0xhYTZ1UmRMT2ZRZTZaVS10UGtzSWptX2UzbVBBWnBSUEZGR196bHlWWGV1aUF4QUZYT1laRG5JQzl2Si1XTndBZ2hUclN1TXdibXlEYk5Gbkx1ekpJc2pfeWc0cHJxenM0azNQeXdBaWRBWFpIUjV3LUpldXp5V04zdXo1NGR6WnBLdmxQTlp6a2RiZ2xDY1RVY0s4TFdwZFl3ZTFmcDQxS0p4UDdvMDl6Q1JuUVJVdGpsSkNSUVRrLXB2U05sWTZ4Sk44andyLWJYSEd5S2dwQXlSQzhvOUt2T3NSdU1ldXBVVlgwVXpjdHVSRElnUUp6dGEwTFYwMGJzamJGSUdRLVV3YUloLVNRRENuNmRqYXlsWE05U1psYkRHZzZRQmNlS2lSOWdnM29GX2FneXBhMWRsQlFBOW5RdGJoWlJOU1lvWXdDR2IwQWlSOXRLZ3lxb3NZVFlMTW15eklFYVJoZ0VqamdkNXBPR0w1NHBmLUNDb2xxVnBTMElkQ2ZkS2tDRkY5MFZrVUdoV3B5ZWR3RW13ZnVWd1l0S21LdlZCUFlJZ1Nna2tPQmN5RFpXcTVTWU96MVFsTWFwVDk5dUtVLVpiZENFbFY4eURxcnRrTjJtNGtFcUtITmFCNFJDNVhMTXctMmNvU0JNUTdRZW9GYXNUUE1Ga3QyV2kxa1RIWkVQTnNZcXMtNHFBZTJlOGhObTJ0VmM1Q25VNnNvaDZGT1daTXFFRHhacE9pVmgwc1NCcWpxZFFWam1FMW5nUXppQlBqYUxLdTNBX3dZWnJ1MmlSVnlscDdkZzFLd0ZfU3VHSGpjbXRZUGg3V0ZxcE0zdFF0bUdvTHpDQnNod1NtZVRLcERzMGdCVnd4OFNiQU9RRGFNUjFxWmFGb01WSldBcVBRUEtpZVdORm03Sl95WkpxX2diQ3VmUXM5Q0ppcGJtMFg2S3BzcUd6TmNOMGJDY1ZTeUpNdDhtU2NjaVF1c3A2RGlJOEtKYkFWWFY2bzJDX001UW1UdU9paUZ6S2FkU21tU2dPUFFjTEQtQ1AxdEF0RWdxRDZMWjVISktNMmZtUjgzSlVWREprVldRUFpHckFhMEdDdnJXUmZNVjZLU1pMRHV3Unp3a0Q0QnV2d1RJTmhORkxiZFZ4bkZyQjl3aURrMlpwaWFpeGU2b0stR1lmSmx1bnF2RzBNQVM0ZDNrYzFnWjdjSFZBYmVaNHB4VTRWcmxIaTVGdUp4TWZaYU8wYjZvaF8xQjMwS2h4VFZzbS1ISTlNblFaX2VTMGZaY21ZOG1POG5QQzctazF2WHFLTzd5aEotdzEtVkpFdWJ1TUxwbTgxdXduUTdaeE5CdkQyV2wxVzRVQXdPWFBPVE9UdzBxS0FUeFMzVHk3TktSak1RYWVoeEJsRGNyRFJXWm9Zd0NwbXFacEd3eFBNQWhIOFVNVW1nUk5FWW5MLUVGS25NSWhyREN3c0hObXZhdHpNS3hkeHdBSkg2cGFGQXRyTHFITjVGaXJETUdMQWxWdXA0ekx6ektYc3JSUzVzWXBZZGZPREN4Tk5pREdvUE1BWElnb2FaaFhwLVZqT0RPelJhQ3ZWTXlvX1ZCWndzUVJ5dVZJZ2ZWWEl5cTZycVo2TzBSVXJCQVhESG5KNU1rX0xza0c4RHZXMHRXczFCc04zQ1lfbnU0aEpjSUZFempGZVFFIiwibG9ja194MjU1MTkiOiJZYmFDM1ZYRm8xN0szSWJhZ0tUUHZlZXgtWm9sM1h6NkJ6YUZUZ1pCQmlJIiwicHJldmlvdXNfc2hhMjU2IjpudWxsLCJyZWNvdmVyeV9rZXlfaWQiOiJlYzZhMjI0ZjUxNjI0ZmNiMGRhOWY0ZjhjYjJmZDlkZCIsInNpZ25fZWQyNTUxOSI6IlkxVnBIQmVLal9rUUI2ZEhpdnVWWHZjMUxHUG5zbGNEbUV6M2l5YmlHbFkiLCJ2IjoiY2stcmVjb3ZlcnktbG9jay92MSJ9",
+              "previous_signature_b64url": null,
+              "signature_b64url": "K2GbnsR4mmQq459S3IbGLZy0zr12hEZ-kuwLBkI4tEBIeZqC3kzoavC4HcIWDJJwiTqDYNMQO0NGHN1ztj_SBg"
+            }
+          ],
+          "purpose": "engram/recovery-lock/v1"
+        }
+      },
+      "response": {
+        "result": {
+          "opens_with": [
+            "ec6a224f51624fcb0da9f4f8cb2fd9dd"
+          ],
+          "state": "wrong_entry"
+        }
+      },
+      "status": {
+        "recovery_lock": "wrong_entry",
+        "recovery_opens_with": [
+          "ec6a224f51624fcb0da9f4f8cb2fd9dd"
+        ]
+      }
+    },
+    {
+      "request": {
+        "method": "recovery.lock_sync",
+        "params": {
+          "account_id": "01K00000000000000000000080",
+          "can_add": false,
+          "copy_recovery_key_id": null,
+          "entries": [
+            {
+              "body_b64url": "eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwODAiLCJsb2NrX21sX2tlbV83NjgiOiI2X3hyRmxFT3FDYWdrZ1ZwMU93Q1JmSnU5WloxYmNmTkctSERLeEZMZHRrckZNb1V2NlM2Vy1XWklxbWh4X09ZTW1KLUktV3ByMGtIVnNJM1RmcG9TbmNwYnlPamNiWkxyeVF2eExvNUNMQm5XV0JXY2VNU0Vsc3BkVWF3VlF4VTZ1QWw4eVBMWXB0Q1NuV0ZxdW9VVUZTdGhMZDd6NlU4c0VzTFFmeURJYWczRm9WMEZBS1FXeHFKMmhEUFVEeGpxTkt4cmZxMW0wSnllNEdmWHNhbm9MWWZtNUZmU2Rac2FHeERkeFcxLTZBbmNlWVlHanNjbENCRHpnSjJQYXM0bWtFOW01UmRDMm81UDVtQWtWQ1Z0M0VvZWpJTm16bzMxUGlJMFJlcmpzTWZ4TUkyTXpLS0xhYTZ1UmRMT2ZRZTZaVS10UGtzSWptX2UzbVBBWnBSUEZGR196bHlWWGV1aUF4QUZYT1laRG5JQzl2Si1XTndBZ2hUclN1TXdibXlEYk5Gbkx1ekpJc2pfeWc0cHJxenM0azNQeXdBaWRBWFpIUjV3LUpldXp5V04zdXo1NGR6WnBLdmxQTlp6a2RiZ2xDY1RVY0s4TFdwZFl3ZTFmcDQxS0p4UDdvMDl6Q1JuUVJVdGpsSkNSUVRrLXB2U05sWTZ4Sk44andyLWJYSEd5S2dwQXlSQzhvOUt2T3NSdU1ldXBVVlgwVXpjdHVSRElnUUp6dGEwTFYwMGJzamJGSUdRLVV3YUloLVNRRENuNmRqYXlsWE05U1psYkRHZzZRQmNlS2lSOWdnM29GX2FneXBhMWRsQlFBOW5RdGJoWlJOU1lvWXdDR2IwQWlSOXRLZ3lxb3NZVFlMTW15eklFYVJoZ0VqamdkNXBPR0w1NHBmLUNDb2xxVnBTMElkQ2ZkS2tDRkY5MFZrVUdoV3B5ZWR3RW13ZnVWd1l0S21LdlZCUFlJZ1Nna2tPQmN5RFpXcTVTWU96MVFsTWFwVDk5dUtVLVpiZENFbFY4eURxcnRrTjJtNGtFcUtITmFCNFJDNVhMTXctMmNvU0JNUTdRZW9GYXNUUE1Ga3QyV2kxa1RIWkVQTnNZcXMtNHFBZTJlOGhObTJ0VmM1Q25VNnNvaDZGT1daTXFFRHhacE9pVmgwc1NCcWpxZFFWam1FMW5nUXppQlBqYUxLdTNBX3dZWnJ1MmlSVnlscDdkZzFLd0ZfU3VHSGpjbXRZUGg3V0ZxcE0zdFF0bUdvTHpDQnNod1NtZVRLcERzMGdCVnd4OFNiQU9RRGFNUjFxWmFGb01WSldBcVBRUEtpZVdORm03Sl95WkpxX2diQ3VmUXM5Q0ppcGJtMFg2S3BzcUd6TmNOMGJDY1ZTeUpNdDhtU2NjaVF1c3A2RGlJOEtKYkFWWFY2bzJDX001UW1UdU9paUZ6S2FkU21tU2dPUFFjTEQtQ1AxdEF0RWdxRDZMWjVISktNMmZtUjgzSlVWREprVldRUFpHckFhMEdDdnJXUmZNVjZLU1pMRHV3Unp3a0Q0QnV2d1RJTmhORkxiZFZ4bkZyQjl3aURrMlpwaWFpeGU2b0stR1lmSmx1bnF2RzBNQVM0ZDNrYzFnWjdjSFZBYmVaNHB4VTRWcmxIaTVGdUp4TWZaYU8wYjZvaF8xQjMwS2h4VFZzbS1ISTlNblFaX2VTMGZaY21ZOG1POG5QQzctazF2WHFLTzd5aEotdzEtVkpFdWJ1TUxwbTgxdXduUTdaeE5CdkQyV2wxVzRVQXdPWFBPVE9UdzBxS0FUeFMzVHk3TktSak1RYWVoeEJsRGNyRFJXWm9Zd0NwbXFacEd3eFBNQWhIOFVNVW1nUk5FWW5MLUVGS25NSWhyREN3c0hObXZhdHpNS3hkeHdBSkg2cGFGQXRyTHFITjVGaXJETUdMQWxWdXA0ekx6ektYc3JSUzVzWXBZZGZPREN4Tk5pREdvUE1BWElnb2FaaFhwLVZqT0RPelJhQ3ZWTXlvX1ZCWndzUVJ5dVZJZ2ZWWEl5cTZycVo2TzBSVXJCQVhESG5KNU1rX0xza0c4RHZXMHRXczFCc04zQ1lfbnU0aEpjSUZFempGZVFFIiwibG9ja194MjU1MTkiOiJZYmFDM1ZYRm8xN0szSWJhZ0tUUHZlZXgtWm9sM1h6NkJ6YUZUZ1pCQmlJIiwicHJldmlvdXNfc2hhMjU2IjpudWxsLCJyZWNvdmVyeV9rZXlfaWQiOiJiZmE4MjlhNDUyNWRhMzQwMmJlZDU0YzdlMWEyZDU4OCIsInNpZ25fZWQyNTUxOSI6IjRyNEs2d2xoc0tKVDBJX01JVVpvZVUtajBMdElrU3FpTWZRMkw3blVDZnMiLCJ2IjoiY2stcmVjb3ZlcnktbG9jay92MSJ9",
+              "previous_signature_b64url": null,
+              "signature_b64url": "lNI-OlNH_THkG5z82exOuMjPM70IdRvPgd87A-86DIctwww5Z8TCNBLVSWWcb-Wq-R9-3vIJ29So6DGNoV1nAQ"
+            }
+          ],
+          "purpose": "engram/recovery-lock/v1"
+        }
+      },
+      "response": {
+        "result": {
+          "opens_with": [
+            "ec6a224f51624fcb0da9f4f8cb2fd9dd"
+          ],
+          "state": "needs_person"
+        }
+      },
+      "status": {
+        "recovery_lock": "needs_person",
+        "recovery_lock_waiting": {
+          "entry_sha256": "1e2d124df954a5a56bbdd5a21a6683b9429bb0c925f33373825aac97f2d21655",
+          "recovery_key_id": "bfa829a4525da3402bed54c7e1a2d588"
+        },
+        "recovery_opens_with": [
+          "ec6a224f51624fcb0da9f4f8cb2fd9dd"
+        ]
+      }
+    }
+  ]
+}

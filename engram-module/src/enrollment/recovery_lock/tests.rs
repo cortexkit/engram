@@ -569,3 +569,60 @@ fn recovery_lock_uses_only_the_matching_verified_tail_and_bounds_the_serialized_
 }
 
 mod worker;
+
+/// `recorded_by_the_vault.json` was recorded from a running Credential Vault with
+/// made-up keys. Don't edit it; take a new recording when the contract changes.
+#[test]
+fn the_vaults_recorded_calls_are_made_and_read_the_same_here() {
+    let recorded: Value = serde_json::from_str(include_str!("recorded_by_the_vault.json")).unwrap();
+    let calls = recorded[vault::METHOD].as_array().unwrap();
+    let mut states = Vec::new();
+    let mut offered = None;
+    for call in calls {
+        let params = &call["request"]["params"];
+        // The entries as they lie in the account's history.
+        let entries: Vec<_> = params["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let (entry, damaged) =
+                    vault::Entry::from_history(&serde_json::to_vec(entry).unwrap());
+                assert!(!damaged);
+                entry
+            })
+            .collect();
+        let request = vault::request(
+            engram_core::ulid::decode(params["account_id"].as_str().unwrap()).unwrap(),
+            params["copy_recovery_key_id"]
+                .as_str()
+                .map(|id| engram_core::wire_hex::decode(id).unwrap()),
+            &entries,
+            params["can_add"].as_bool().unwrap(),
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request).unwrap(),
+            call["request"]
+        );
+
+        let answer = vault::decode(&serde_json::to_vec(&call["response"]).unwrap())
+            .ok()
+            .unwrap();
+        assert_eq!(
+            json!(answer.opens_with),
+            call["response"]["result"]["opens_with"]
+        );
+        states.push(answer.state);
+        if let Some(add) = answer.add {
+            let stored = vault::Entry::compact_add(&add).ok().unwrap();
+            offered = Some(serde_json::from_slice::<Value>(&stored).unwrap());
+        }
+    }
+    use LockState::*;
+    assert_eq!(states, [Waiting, Waiting, Covered, WrongEntry, NeedsPerson]);
+    // What the vault offered is what it later finds in the history as its own.
+    assert_eq!(
+        offered.unwrap(),
+        calls[2]["request"]["params"]["entries"][0]
+    );
+}

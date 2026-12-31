@@ -8,7 +8,7 @@ use subc_protocol::{BindIdentity, RouteTarget};
 
 const MODULE: &str = "claustrum";
 const CAPABILITY: &str = "recovery-lock/v1";
-const METHOD: &str = "recovery.lock_sync";
+pub(super) const METHOD: &str = "recovery.lock_sync";
 const PURPOSE: &str = "engram/recovery-lock/v1";
 const ENTRY_MAX: usize = 8_192;
 const REQUEST_MAX: usize = 512 * 1_024 - 8 * 1_024;
