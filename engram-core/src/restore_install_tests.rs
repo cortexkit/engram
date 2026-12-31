@@ -57,7 +57,9 @@ fn file_install_refuses_a_save_at_the_vacated_live_name() {
 
 #[test]
 fn putting_the_original_back_does_not_replace_a_new_save() {
-    for stopped_halfway in [false, true] {
+    // The original goes back after a refused check, on the second try after a
+    // failed one, or at the next start.
+    for (failed_tries, stopped_halfway) in [(0, false), (1, false), (0, true)] {
         let base = tempdir("file-rollback-owner-save");
         let live = base.join("tool.sh");
         let id = "repo/2f7265706f/file/746f6f6c2e7368";
@@ -82,8 +84,13 @@ fn putting_the_original_back_does_not_replace_a_new_save() {
             fs::rename(&live, &undo).unwrap();
         }
         let (hook_live, hook_undo) = (live.clone(), undo.clone());
+        let mut tries = 0;
         crate::restore_fs::set_fault(Some(Box::new(move |operation, from, to| {
             if operation == "rename" && from == hook_undo && to == Some(hook_live.as_path()) {
+                tries += 1;
+                if tries <= failed_tries {
+                    return Err(std::io::Error::from_raw_os_error(5));
+                }
                 assert!(!hook_live.exists());
                 fs::write(&hook_live, b"owner's intervening save")?;
             }
