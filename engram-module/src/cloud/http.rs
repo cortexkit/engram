@@ -7,7 +7,11 @@ use super::{
 };
 use crate::https::LocalFault;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+mod upload;
+mod upload_priority;
+pub(super) use upload::UploadClient;
+
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(super) fn client_builder() -> ClientBuilder {
     Client::builder()
@@ -31,31 +35,36 @@ pub(super) fn gateway_retry_detail(error: &CloudError) -> String {
 /// A fault of this computer's proxy or clock is a connection loss too, although the
 /// server can't have received anything: the network may be another one soon, and
 /// somebody may set the clock.
-pub(super) fn classify_send_error(error: reqwest::Error) -> AttemptError {
-    classify_send_error_with_fault(error, &mut None)
-}
-
 pub(super) fn classify_send_error_with_fault(
     error: reqwest::Error,
     observed_fault: &mut Option<LocalFault>,
 ) -> AttemptError {
+    classify_error(&error, error.url(), error.is_builder(), observed_fault)
+}
+
+fn classify_error(
+    error: &(dyn std::error::Error + 'static),
+    url: Option<&reqwest::Url>,
+    invalid_request: bool,
+    observed_fault: &mut Option<LocalFault>,
+) -> AttemptError {
     let mut chain = error.to_string();
-    let mut source = std::error::Error::source(&error);
+    let mut source = error.source();
     while let Some(cause) = source {
         chain.push_str(": ");
         chain.push_str(&cause.to_string());
         source = cause.source();
     }
     // First, because the certificate of an `https://` proxy isn't the server's.
-    if let Some(fault) = LocalFault::of(&error) {
+    if let Some(fault) = LocalFault::of(error) {
         *observed_fault = Some(fault);
-        fault.log(error.url());
+        fault.log(url);
         AttemptError::Transport(fault.mark(&chain))
     } else if chain.contains("invalid peer certificate")
         || chain.contains("certificate verify failed")
     {
         AttemptError::Answered(CloudError::CertificateUnverified)
-    } else if error.is_builder() {
+    } else if invalid_request {
         AttemptError::Answered(CloudError::Http(chain))
     } else {
         AttemptError::Transport(chain)
@@ -76,12 +85,9 @@ pub(super) fn send_and_read_with_fault(
     read_reply(status, headers, body)
 }
 
-/// The same client for requests that can be cut off (see `cut_off`).
-pub(super) fn upload_client() -> reqwest::Result<reqwest::Client> {
-    crate::https::client_builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS))
-        .build()
+/// A separate pool for the requests that carry an upload's data.
+pub(super) fn upload_client(cut: &tokio_util::sync::CancellationToken) -> UploadClient {
+    UploadClient::new(cut)
 }
 
 impl CloudTarget {
@@ -112,6 +118,8 @@ impl CloudTarget {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod line_measurement;
 #[cfg(test)]
 mod proxy_tests;
 #[cfg(test)]

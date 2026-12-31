@@ -21,7 +21,10 @@ use fixtures::{CA_DER, EXPIRED_DER, SERVER_DER, SERVER_KEY};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 
-fn start_server(cert: &str) -> (SocketAddr, JoinHandle<Option<Vec<u8>>>) {
+fn start_server(
+    cert: &str,
+    expected_method: &'static [u8; 4],
+) -> (SocketAddr, JoinHandle<Option<Vec<u8>>>) {
     let mut tls = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -53,7 +56,7 @@ fn start_server(cert: &str) -> (SocketAddr, JoinHandle<Option<Vec<u8>>>) {
         let mut socket = StreamOwned::new(ServerConnection::new(Arc::new(tls)).unwrap(), tcp);
         let mut method = [0; 4];
         socket.read_exact(&mut method).ok()?;
-        assert_eq!(&method, b"GET ");
+        assert_eq!(&method, expected_method);
         socket
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             .unwrap();
@@ -147,7 +150,7 @@ fn cloud_https_child() {
     } else {
         SERVER_DER
     };
-    let (address, server) = start_server(certificate);
+    let (address, server) = start_server(certificate, b"GET ");
     let host = if scenario == "wrong-name" {
         "127.0.0.1"
     } else {
@@ -159,13 +162,14 @@ fn cloud_https_child() {
     let alpn = server.join().unwrap();
 
     // Uploads have a client of their own, which has to judge the same way.
-    let (address, server) = start_server(certificate);
+    let (address, server) = start_server(certificate, b"PUT ");
     let uploads = CutOffClient::new().unwrap();
     let upload = uploads
         .send(
             uploads
                 .client()
-                .get(format!("https://{host}:{}", address.port())),
+                .put(format!("https://{host}:{}", address.port()))
+                .body("object"),
         )
         .unwrap();
     assert_eq!(server.join().unwrap(), alpn);
@@ -223,7 +227,7 @@ fn cloud_https_child() {
 
 fn check_untrusted_certificate_messages() {
     let start = || {
-        let (address, server) = start_server(SERVER_DER);
+        let (address, server) = start_server(SERVER_DER, b"GET ");
         let target = CloudTarget::new(
             format!("https://localhost:{}", address.port()),
             String::new(),
@@ -254,4 +258,18 @@ fn check_untrusted_certificate_messages() {
         (CERTIFICATE_UNVERIFIED_CODE, CERTIFICATE_UNVERIFIED_MESSAGE)
     );
     assert!(!cortexkit_tls::used_computer_list());
+
+    let (address, server) = start_server(SERVER_DER, b"PUT ");
+    let uploads = CutOffClient::new().unwrap();
+    let request = uploads
+        .client()
+        .put(format!("https://localhost:{}", address.port()))
+        .body("object");
+    assert!(matches!(
+        uploads.send(request),
+        Some(Err(super::AttemptError::Answered(
+            super::CloudError::CertificateUnverified
+        )))
+    ));
+    assert_eq!(server.join().unwrap(), None);
 }

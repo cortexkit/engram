@@ -8,6 +8,7 @@ use crate::cloud::{
     exchange, retry_on_upload, retrying, AttemptError, CloudError, CloudTarget, TRANSPORT_ATTEMPTS,
 };
 use crate::https::{name_local_fault, test_proxy::*, LocalFault};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 const CHILDREN: &str = "cloud::http::proxy_tests";
 
@@ -28,26 +29,37 @@ fn put(wire: &CutOffClient, base: &str) -> Result<u16, AttemptError> {
 
 #[test]
 fn requests_and_uploads_go_through_the_proxy() {
-    let server = server();
-    let proxy = proxy_to(server.address);
-    let url = proxy.proxy_url("http");
-    child("reaches_the_server", &server, &[("HTTPS_PROXY", &url)]);
+    for authenticated in [false, true] {
+        let server = server();
+        let proxy = proxy_to(server.address);
+        let url = if authenticated {
+            proxy.proxy_url("http")
+        } else {
+            format!("http://{}", proxy.address)
+        };
+        child("reaches_the_server", &server, &[("HTTPS_PROXY", &url)]);
 
-    let place = format!("{SERVER}:{}", server.address.port());
-    let asked = proxy.requests();
-    assert_eq!(asked.len(), 2, "{asked:?}");
-    for head in &asked {
-        assert!(
-            head.starts_with(&format!("CONNECT {place} HTTP/1.1\r\n")),
-            "{head}"
-        );
-        assert!(head.contains("\r\nProxy-Authorization: Basic "), "{head}");
+        let place = format!("{SERVER}:{}", server.address.port());
+        let asked = proxy.requests();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        for head in &asked {
+            assert!(
+                head.starts_with(&format!("CONNECT {place} HTTP/1.1\r\n")),
+                "{head}"
+            );
+            if authenticated {
+                let auth = STANDARD.encode(format!("{NAME}:{PASSWORD}"));
+                assert!(head.contains(&format!("\r\nProxy-Authorization: Basic {auth}\r\n")));
+            } else {
+                assert!(!head.to_ascii_lowercase().contains("proxy-authorization:"));
+            }
+        }
+        let got = server.requests();
+        assert!(got[0].starts_with("GET /health HTTP/1.1\r\n"), "{got:?}");
+        assert!(got[1].starts_with("PUT /upload HTTP/1.1\r\n"), "{got:?}");
+        assert_eq!(got.len(), 2);
+        got.iter().for_each(|head| assert_no_sign_in(head));
     }
-    let got = server.requests();
-    assert!(got[0].starts_with("GET /health HTTP/1.1\r\n"), "{got:?}");
-    assert!(got[1].starts_with("PUT /upload HTTP/1.1\r\n"), "{got:?}");
-    assert_eq!(got.len(), 2);
-    got.iter().for_each(|head| assert_no_sign_in(head));
 }
 
 /// Without its support for SOCKS, `reqwest` would leave such a proxy out and connect
@@ -69,6 +81,45 @@ fn reaches_the_server() {
     target(server_url()).ensure_cloud_plane_version().unwrap();
     let status = put(&CutOffClient::new().unwrap(), &server_url()).unwrap();
     assert_eq!(status, 200);
+}
+
+#[test]
+fn a_proxy_lost_mid_upload_is_one_transport_loss() {
+    let server = server();
+    let proxy = proxy_that_loses_the_body();
+    let url = proxy.proxy_url("http");
+    child("loses_an_upload_body", &server, &[("HTTP_PROXY", &url)]);
+    let requests = proxy.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].starts_with(&format!(
+        "CONNECT {SERVER}:{} HTTP/1.1\r\n",
+        server.address.port()
+    )));
+    assert!(requests[1].starts_with("PUT /upload HTTP/1.1\r\n"));
+    assert_no_sign_in(&requests[1]);
+    assert_eq!(requests[2], "xxxxxxxx");
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+#[ignore = "runs in a child process with a proxy"]
+fn loses_an_upload_body() {
+    let wire = CutOffClient::new().unwrap();
+    let url = server_url().replace("https://", "http://") + "/upload";
+    let request = wire
+        .client()
+        .put(url)
+        .timeout(std::time::Duration::from_secs(8))
+        .body(vec![b'x'; 32 * 1024 * 1024]);
+    let loss = wire
+        .send(request)
+        .unwrap()
+        .map(|reply| reply.status)
+        .unwrap_err();
+    assert!(matches!(loss, AttemptError::Transport(_)), "{loss:?}");
+    let detail = format!("{loss:?}");
+    assert_no_sign_in(&detail);
+    assert_eq!(LocalFault::marked_in(&detail), None);
 }
 
 #[test]

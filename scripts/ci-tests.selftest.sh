@@ -20,6 +20,7 @@ case "$1" in
     echo '{"packages":[{"name":"engram-module","version":"1.2.3","targets":[
       {"name":"ck-engram","kind":["bin"]},{"name":"it","kind":["test"]},
       {"name":"directory_only","kind":["test"]},
+      {"name":"upload_socket","kind":["test"]},
       {"name":"doctor_conformance","kind":["test"],"required-features":["doctor-conformance"]}
     ]}]}'
     exit 0 ;;
@@ -66,7 +67,7 @@ if [ "${MOCK_NATIVE_STAGE:-}" = run ] && [ "$list" = yes ]; then
 fi
 
 case "$target" in
-  *_samples|*_conformance|*_credentials|*_enable|*_reserve|*_signed|cli_help|v3_*|directory_only)
+  *_samples|*_conformance|*_credentials|*_enable|*_reserve|*_signed|cli_help|v3_*|directory_only|upload_socket)
     if [ "$serial" != yes ]; then echo 'integration tests must run serially' >&2; exit 99; fi
     for selected in "${targets[@]}"; do
       if [ "$selected" = "${MOCK_MISSING_TARGET:-}" ]; then continue; fi
@@ -267,7 +268,7 @@ done
 
 for part in 1/2 2/2; do windows module-targets "$part"; done > "$tmp/windows-run"
 awk '/^ran / { print $2 }' "$tmp/windows-run" | sort > "$tmp/sorted"
-printf 'directory_only\ndoctor_conformance\n' | diff -u - "$tmp/sorted"
+printf 'directory_only\ndoctor_conformance\nupload_socket\n' | diff -u - "$tmp/sorted"
 echo 'self-test passed: Windows auxiliary targets come from Cargo metadata and use their required features'
 windows core > "$tmp/windows-run"
 grep '^ran engram-core$' "$tmp/windows-run"
@@ -285,7 +286,7 @@ require_failure() {
 
 require_failure 'requires a part for module-unit' windows module-unit
 require_failure 'empty test part 99/99 for module-unit' windows module-unit 99/99
-require_failure 'empty test part 3/3 for module-targets' windows module-targets 3/3
+require_failure 'empty test part 4/4 for module-targets' windows module-targets 4/4
 MOCK_UNPARSED=1 require_failure 'could not read every test listed' windows module-it 1/3
 MOCK_RESULT_ZERO=yes require_failure 'did not report every selected daemon test' windows module-it 1/3
 MOCK_MISSING_NAME=cloud_v2::a_packed_filetree_publishes_pins_its_packs_and_restores_from_the_cloud \

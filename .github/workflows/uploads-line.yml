@@ -1,0 +1,36 @@
+name: Uploads on a shaped line
+
+on:
+  push:
+    branches: [train/uploads-line]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  uploads-line:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: engram
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: engram
+      - uses: ./engram/.github/actions/setup-ci
+        with:
+          cache-key: uploads-line
+      - name: Install traffic shaping tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 ethtool
+      - name: Build the measurement client
+        run: |
+          cargo test --locked -p engram-module --bin ck-engram --no-run --message-format=json > "$RUNNER_TEMP/uploads-line-build.json"
+          binary=$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "ck-engram" and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/uploads-line-build.json")
+          echo "UPLOADS_LINE_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Measure both clients in network namespaces
+        timeout-minutes: 14
+        run: bash scripts/check-uploads-line.sh "$UPLOADS_LINE_BINARY"

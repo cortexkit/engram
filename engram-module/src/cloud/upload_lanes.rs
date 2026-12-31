@@ -137,6 +137,11 @@ impl LaneLimit {
         self.current
     }
 
+    fn cap(&mut self, ceiling: usize) {
+        self.most = self.most.min(ceiling);
+        self.current = self.current.min(self.most);
+    }
+
     /// An upload that started under `limit` timed out or lost its connection.
     ///
     /// Uploads that fail together started under the same limit, so they halve
@@ -246,7 +251,7 @@ impl<'a> UploadLanes<'a> {
                 one_lane_timeout: policy.one_lane_timeout,
                 token: TokenRefresh::default(),
             },
-            limit: LaneLimit::new(policy.lanes),
+            limit: LaneLimit::new(policy.lanes.min(wire.lane_ceiling())),
         }
     }
 
@@ -362,6 +367,7 @@ where
     ) -> Result<Sent, CloudError> {
         let stopped = || CloudError::Http("the upload lanes stopped".into());
         loop {
+            self.limit.cap(self.lane.wire.lane_ceiling());
             let pause = (self.pause)();
             self.paused |= pause.now || pause.stop_since.is_some();
             if cut_off_due(pause.stop_since) {

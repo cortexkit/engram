@@ -184,6 +184,20 @@ pub(crate) fn proxy_to(server: SocketAddr) -> Listener {
     })
 }
 
+/// A cleartext tunnel that closes only after part of the object has arrived.
+pub(crate) fn proxy_that_loses_the_body() -> Listener {
+    Listener::start(move |mut stream, seen| {
+        let mut requests = Vec::new();
+        requests.push(read_head(&mut stream).unwrap());
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        requests.push(read_head(&mut stream).unwrap());
+        let mut piece = [0; 8];
+        stream.read_exact(&mut piece).unwrap();
+        requests.push(String::from_utf8(piece.to_vec()).unwrap());
+        seen.lock().unwrap().extend(requests);
+    })
+}
+
 /// Stands before the plain HTTP `server` and passes everything on, but answers that
 /// what has `missing` in its address isn't there.
 pub(crate) fn server_without(server: SocketAddr, missing: String) -> Listener {

@@ -139,6 +139,14 @@ Worker.
   it, while the daemon and the hub are reached without it (`https.rs`). A proxy's
   fault counts as an unreachable cloud everywhere inside: retries, schedule and
   offline reads. Only what people read names it.
+- **Bulk uploads give way to interactive traffic.** Backup objects and publish
+  pages, and chat object batches from 1 MiB, use a separate HTTP/1.1 pool with
+  the same proxy and TLS rules. These requests don't follow redirects. macOS
+  selects the system background socket class, Windows selects outbound Low
+  Extra Delay Background Transport (LEDBAT), and Linux adjusts one pacing
+  budget for the open upload sockets using their own TCP round-trip times.
+  Unsupported systems keep uploading with at most two simultaneous transfers.
+  Smaller chat saves and other cloud requests remain on the ordinary client.
 - **Reference admission uses edge upload receipts, not per-object R2 HEADs.**
   A claim receipt permits a PUT; the upload receipt returned after storage or
   verification of an identical stored binding proves that upload to commit or

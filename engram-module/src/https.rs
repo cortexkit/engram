@@ -47,7 +47,7 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
         .proxy(proxy())
 }
 
-fn proxy_for(url: &reqwest::Url) -> Option<proxy::Proxy> {
+pub(crate) fn proxy_for(url: &reqwest::Url) -> Option<proxy::Proxy> {
     proxy::for_target(url.scheme(), url.host_str()?, url.port_or_known_default()?)
 }
 
@@ -72,6 +72,10 @@ pub(crate) enum LocalFault {
     CertificateDate,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("the proxy could not be reached")]
+pub(crate) struct ProxyUnavailable(#[source] pub(crate) std::io::Error);
+
 impl LocalFault {
     const ALL: [Self; 5] = [
         Self::Unreachable,
@@ -83,6 +87,13 @@ impl LocalFault {
 
     /// The fault behind a request that failed without an answer from the server.
     pub(crate) fn of(error: &(dyn Error + 'static)) -> Option<Self> {
+        let mut cause = Some(error);
+        while let Some(error) = cause {
+            if error.is::<ProxyUnavailable>() {
+                return Some(Self::Unreachable);
+            }
+            cause = error.source();
+        }
         match cortexkit_tls::fault(error) {
             Fault::ProxyUnreachable => Some(Self::Unreachable),
             Fault::ProxyRefused => Some(Self::Refused),

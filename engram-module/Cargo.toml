@@ -61,14 +61,26 @@ async-trait = "0.1"
 base64 = "0.22"
 fs4 = "=1.1.0"
 futures-util = "0.3"
+http-body-util = "=0.1.4"
+hyper = { version = "=1.10.1", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.20", features = ["client-legacy", "client-proxy", "http1", "tokio"] }
+percent-encoding = "=2.3.2"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
+tokio-rustls = { version = "=0.26.4", default-features = false }
 tokio-util = { workspace = true }
+tower-service = "=0.3.3"
 tracing = { workspace = true }
 zeroize = { workspace = true, features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "=0.2.186"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
 
 [build-dependencies]
 cortexkit-windows-program-info = "=0.1.2"
@@ -84,6 +96,7 @@ engram-worker-harness = { path = "../engram-worker-harness" }
 cortexkit-test-support = "0.1.14"
 hpke = { workspace = true }
 nkeys = "0.4.5"
+socket2 = "=0.6.4"
 tokio = { workspace = true, features = ["test-util"] }
 subc-daemon = { workspace = true, features = ["test-support"] }
 tempfile = "3"

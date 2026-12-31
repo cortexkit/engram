@@ -32,7 +32,7 @@ mod lifecycle;
 mod outage;
 mod session_upload;
 mod sync;
-use self::http::{classify_send_error, client_builder, send_and_read_with_fault};
+use self::http::{client_builder, send_and_read_with_fault};
 pub(crate) use session_upload::SessionUploadBatch;
 pub(crate) use sync::SetupLanding;
 
@@ -2120,7 +2120,7 @@ fn send_and_read(request: reqwest::blocking::RequestBuilder) -> Result<HttpReply
 fn read_reply(
     status: u16,
     headers: reqwest::header::HeaderMap,
-    body: reqwest::Result<Vec<u8>>,
+    body: Result<Vec<u8>, impl std::fmt::Display>,
 ) -> Result<HttpReply, AttemptError> {
     let body = match body {
         Ok(body) => body,

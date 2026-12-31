@@ -1,11 +1,15 @@
 use super::*;
 use crate::session::writer::{session_claim_client_key, TailUpload};
+use cut_off::CutOffClient;
 use engram_core::client_ops::PublishClaim;
 use engram_core::cloud::v3::{
     claim::{ClaimHeader, CLAIM_HEADER},
     session::{Hex, Uploaded},
     session_wire::{Envelope, Reply, Request},
 };
+use std::sync::{Arc, OnceLock};
+
+const BACKGROUND_CHAT_BYTES: u64 = 1024 * 1024;
 
 /// The Worker's claim MACs are positional, in sorted object ID order. Bind each
 /// to the exact claimed object before any PUT; PUT replies can arrive in any order.
@@ -15,7 +19,35 @@ pub(crate) struct SessionUploadBatch {
     pub(crate) expires_at: u64,
     claims: Vec<PublishClaim>,
     macs: Vec<Hex<16>>,
+    // Replayed claims keep the same receipts, not an old connection or runtime.
+    #[serde(skip)]
+    wire: Arc<OnceLock<Result<CutOffClient, String>>>,
 }
+
+impl SessionUploadBatch {
+    fn wire(&self, stoppable: bool) -> Result<Option<&CutOffClient>, CloudError> {
+        // A batch can reach the background-upload threshold even when each
+        // of its objects is small.
+        let total = self
+            .claims
+            .iter()
+            .map(|claim| claim.wire_len)
+            .fold(0, u64::saturating_add);
+        let background = total >= BACKGROUND_CHAT_BYTES;
+        if !background && !stoppable {
+            // Small saves can reuse the ordinary cloud client's connections.
+            return Ok(None);
+        }
+        self.wire
+            .get_or_init(|| CutOffClient::start(background))
+            .as_ref()
+            .map(Some)
+            .map_err(|detail| CloudError::Http(detail.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests;
 
 fn binding(upload: &TailUpload) -> Result<PublishClaim, CloudError> {
     let metadata = engram_core::envelope::parse_header(&upload.bytes)
@@ -110,6 +142,7 @@ impl CloudTarget {
             expires_at,
             claims,
             macs,
+            wire: Default::default(),
         })
     }
 
@@ -139,34 +172,34 @@ impl CloudTarget {
             mac: mac.0,
         }
         .encode();
-        let stoppable = self
-            .upload_stop
-            .as_ref()
-            .map(|stop| Ok::<_, CloudError>((stop, cut_off::CutOffClient::new()?)))
-            .transpose()?;
+        let wire = batch.wire(self.upload_stop.is_some())?;
         let bytes = Bytes::copy_from_slice(&upload.bytes);
         let (stored, _) = retry_on_upload(
             "v3 session upload",
             |_| Ok(()),
             || {
                 let url = format!("{}/o/{}", self.base_url, hex(&upload.object_id));
-                let reply = if let Some((stop, wire)) = &stoppable {
-                    // A partial request is sent again on the next pass.
-                    self.refuse_stopped_upload()?;
+                // A partial request is sent again on the next pass.
+                self.refuse_stopped_upload()?;
+                let bearer = self.bearer()?;
+                let reply = if let Some(wire) = wire {
                     let request = wire
                         .client()
                         .put(url)
-                        .bearer_auth(self.bearer()?)
+                        .bearer_auth(bearer)
                         .header(CLAIM_HEADER, &header)
                         .body(bytes.clone());
-                    wire.send_unless_stopped(request, || stop.since())
-                        .ok_or(CloudError::SteppedAside)?
-                        .and_then(refuse_edge_loss)?
+                    let reply = if let Some(stop) = &self.upload_stop {
+                        wire.send_unless_stopped(request, || stop.since())
+                    } else {
+                        wire.send(request)
+                    };
+                    refuse_edge_loss(reply.ok_or(CloudError::SteppedAside)??)?
                 } else {
                     exchange(
                         self.client()
                             .put(url)
-                            .bearer_auth(self.bearer()?)
+                            .bearer_auth(bearer)
                             .header(CLAIM_HEADER, &header)
                             .body(bytes.clone()),
                     )?
