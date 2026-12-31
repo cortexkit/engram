@@ -510,7 +510,9 @@ fn restart_retries_a_lost_lease_cas_without_new_wal_real_worker() {
             assert!(store.compare_lease_state(&before, &concurrent).unwrap());
         })));
     });
-    let mut scheduler = SessionWriterScheduler::default();
+    // The hook above is thread-local. With a second session to recover, the
+    // tick would move both to threads that don't have it.
+    let mut scheduler = SessionWriterScheduler::without_idle_lapse_recovery();
     state.session_writer_scheduler_tick(&target, &mut scheduler);
     AFTER_RECOVERY_DRIVER_LOAD.with(|hook| hook.borrow_mut().take());
     assert_eq!(store.get_lease_state(id).unwrap(), Some(updated.clone()));
