@@ -396,6 +396,10 @@ An otherwise eligible non-fold head gets an on-demand final fold, confirmed on
 a later scheduler tick. Other negative cloud checks restart the quiet window
 instead of polling for release on every tick.
 
+If the reply to an idle release is unclear, admission answers `lease_acquiring`
+and wakes the scheduler to reconcile the release without waiting for its usual
+backoff. A real handoff continues to refuse `lease_not_writable`.
+
 A session whose signed cloud history fails its check is parked: a record was
 signed by a computer that wasn't in the account at that point, or the records
 contradict each other. A record stays good after its computer was removed from

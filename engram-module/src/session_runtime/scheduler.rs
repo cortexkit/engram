@@ -2417,6 +2417,36 @@ fn idle_release_backing_off(store: &engram_store::EngramStore, id: [u8; 16], now
         .is_some_and(|retry| writer_wait_running(retry.not_before_unix_ms, now))
 }
 
+/// A writer returning to a conversation should not wait out an idle release's
+/// backoff. Only a release marked for the current term may be retried this way.
+pub(crate) fn wake_uncertain_idle_release(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+) -> Result<bool, String> {
+    let _journal = FOLD_RECOVERY_LANE.lock().map_err(|e| e.to_string())?;
+    let Some(row) = store
+        .get_lease_state(session_ref)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    if !matches!(
+        row.state,
+        engram_store::LeaseState::Handoff | engram_store::LeaseState::Ambiguous
+    ) {
+        return Ok(false);
+    }
+    let mut journal = read_fold_journal(store, session_ref)?;
+    if journal.idle_release_term.is_none() || journal.idle_release_term != row.classification_term {
+        return Ok(false);
+    }
+    if journal.idle_release_retry.take().is_some() {
+        write_fold_journal(store, session_ref, &journal)?;
+    }
+    SESSION_WRITER_WAKE.notify_one();
+    Ok(true)
+}
+
 /// Replace the idle release backoff, writing the journal only if it changes.
 fn update_idle_release_retry(
     store: &engram_store::EngramStore,
