@@ -1,5 +1,5 @@
 use super::test_cloud::TestCloud;
-use crate::enrollment::recovery_renewal::{check, RecoveryHealth};
+use crate::enrollment::recovery_renewal::{check, health, RecoveryHealth};
 use crate::enrollment::recovery_seal::{vault_genesis, with_test_reply, RecoverySealKey};
 use crate::test_support::{ceremony_test_state, ceremony_test_state_at, kdf};
 use crate::*;
@@ -92,6 +92,82 @@ fn fake_worker(ks: &keystore::Keystore) -> (TestCloud, cloud::CloudTarget) {
         .insert(hex32(&ks.wrapper_locator), ks.wrapper_wire.clone());
     let target = cloud::CloudTarget::new(server.url.clone(), String::new(), None);
     (server, target)
+}
+
+fn record_local_key(local: &Local, local_key_id: Option<[u8; 16]>) -> keystore::PersistedState {
+    let ks = local.load();
+    local
+        .kf()
+        .record_completed_recovery_check(
+            ks.account_id,
+            ks.device_pseudonym,
+            ks.keyset_id,
+            keystore::CompletedRecoveryCheck {
+                at_ms: 1,
+                local_key_id,
+            },
+        )
+        .unwrap();
+    local.load().persisted()
+}
+
+#[test]
+fn no_recovery_key_health_requires_a_current_format_two_cloud_copy() {
+    let local = Local::format_two();
+    let absent = record_local_key(&local, None);
+    assert_eq!(health(&absent), Some(RecoveryHealth::NoLocalKey));
+
+    let mut purged = absent.clone();
+    purged.cloud_purged = true;
+    assert_eq!(health(&purged), None);
+
+    let mut local_only = absent.clone();
+    local_only.cloud_account = false;
+    assert_eq!(health(&local_only), None);
+
+    let mut stale_copy = absent;
+    stale_copy.wrapper_locator = [0; 32];
+    assert_eq!(health(&stale_copy), None);
+    local.clear();
+
+    let _kdf = kdf();
+    let legacy = Local::new();
+    legacy
+        .state
+        .enroll_legacy(&json!({"localOnly": true}))
+        .unwrap();
+    let mut old_cloud = record_local_key(&legacy, None);
+    old_cloud.cloud_account = true;
+    assert!(old_cloud
+        .current_recovery_frame()
+        .unwrap()
+        .recovery_key_id
+        .is_none());
+    assert_eq!(health(&old_cloud), None);
+    legacy.clear();
+}
+
+#[test]
+fn no_recovery_key_health_yields_to_the_observed_different_key() {
+    let local = Local::format_two();
+    let ks = local.load();
+    let different = keystore::RecoveryRenewalState {
+        different_key: true,
+        ..Default::default()
+    };
+    local
+        .kf()
+        .update_recovery_renewal(&ks, ks.wrapper_locator, ks.recovery_renewal(), different)
+        .unwrap();
+    assert_eq!(
+        health(&record_local_key(&local, None)),
+        Some(RecoveryHealth::NoLocalKey)
+    );
+    assert_eq!(
+        health(&record_local_key(&local, Some([2; 16]))),
+        Some(RecoveryHealth::DifferentKey)
+    );
+    local.clear();
 }
 
 #[test]

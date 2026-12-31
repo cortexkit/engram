@@ -35,13 +35,18 @@ pub(crate) enum Checked {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RecoveryHealth {
     DifferentKey,
+    NoLocalKey,
     Due,
 }
+
+pub(crate) const NO_LOCAL_KEY_CODE: &str = "recovery_key_none";
+pub(crate) const NO_LOCAL_KEY_SENTENCE: &str = "This computer has no recovery key. If it's lost, its sign-ins and saved keys can't come back from the backup.";
 
 impl RecoveryHealth {
     pub(crate) fn detail(self) -> &'static str {
         match self {
             Self::DifferentKey => "Your backups open with the recovery key of another computer, not with this one's, so keep that key or import it here.",
+            Self::NoLocalKey => NO_LOCAL_KEY_SENTENCE,
             Self::Due => "Backup recovery uses an old recovery key",
         }
     }
@@ -50,6 +55,16 @@ impl RecoveryHealth {
 pub(crate) fn health(state: &PersistedState) -> Option<RecoveryHealth> {
     if state.cloud_purged || !state.cloud_account {
         return None;
+    }
+    if state
+        .unknown
+        .completed_recovery_check()
+        .is_some_and(|check| check.local_key_id.is_none())
+        && state
+            .current_recovery_frame()
+            .is_some_and(|frame| frame.recovery_key_id.is_some())
+    {
+        return Some(RecoveryHealth::NoLocalKey);
     }
     let copy_id = parse_wrapper_frame(&state.wrapper_wire)
         .ok()?
@@ -101,6 +116,9 @@ pub(crate) async fn run(state: Arc<EngramState>) {
                 state.finish_owed_key_change();
             }
             state.refresh_health_cache();
+            if result == Ok(Checked::Done) {
+                state.backup_activity.notify();
+            }
             result
         })
         .await

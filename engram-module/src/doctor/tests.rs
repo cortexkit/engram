@@ -136,6 +136,42 @@ fn doctor_key_names_only_across_the_whole_document() {
 }
 
 #[test]
+fn doctor_warns_about_no_recovery_key_from_the_state_file() {
+    use crate::enrollment::recovery_seal::{vault_genesis, RecoverySealKey};
+    use serde_json::json;
+
+    let env = Sandbox::new();
+    let seal = RecoverySealKey {
+        id: [1; 16],
+        key: zeroize::Zeroizing::new([2; 32]),
+    };
+    let mut ks = vault_genesis([3; 16], Some(10_000_000), seal).unwrap();
+    ks.cloud_account = true;
+    let file = env.homes.data.join(local::KEYSTORE);
+    let mut state = serde_json::to_value(ks.persisted()).unwrap();
+    let id = "keys.recovery_key_none";
+
+    fs::write(&file, state.to_string()).unwrap();
+    assert!(!has(&env.check(Mode::Quick), id));
+    state["completed_recovery_check"] = json!({"at_ms": 1, "local_key_id": null});
+    let bytes = state.to_string();
+    fs::write(&file, &bytes).unwrap();
+    let finding = env.finding(id);
+    assert_eq!(finding.severity(), Severity::Warning);
+    assert_eq!(finding.fix().class(), FixClass::None);
+    assert!(finding.summary().contains("This computer has no recovery key. If it's lost, its sign-ins and saved keys can't come back from the backup."));
+    assert!(finding
+        .summary()
+        .contains("ck auth recovery-key import --from-other-computer"));
+    assert!(has(&env.check(Mode::Full), id));
+    assert_eq!(fs::read_to_string(&file).unwrap(), bytes);
+
+    state["completed_recovery_check"] = json!({"at_ms": 2, "local_key_id": vec![1; 16]});
+    fs::write(&file, state.to_string()).unwrap();
+    assert!(!has(&env.check(Mode::Quick), id));
+}
+
+#[test]
 fn doctor_detects_unfinished_erase_and_restore_work() {
     let env = Sandbox::new();
     let restore = env.homes.data.join("restore");

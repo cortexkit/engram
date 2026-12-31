@@ -930,6 +930,7 @@ route and no implemented server reconstruction from R2 mirrors. See
   while the copy at the verified locator is unavailable. At the start-up and
   daily checks, only the computer whose vault key changed from the matching key
   renews without approval; other computers ask the person to import that key.
+  A format-2 cloud enrollment warns when the last completed check found no recovery key in this computer's vault.
 - **Recovery on a new computer.** `engram.recover` takes `accountId`,
   `accountJwt` and an unpadded base64url `derivedKey`, or the old `recoveryCode`
   for an unmoved account. It opens the chain-named copy before changing local

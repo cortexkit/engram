@@ -710,6 +710,7 @@ fn clean_health_summary_text(text: &str) -> String {
         backup_app::METERED_SENTENCE,
         COPIED_COMPUTER_SENTENCE,
         ACCOUNT_GONE_SENTENCE,
+        crate::enrollment::recovery_renewal::NO_LOCAL_KEY_SENTENCE,
         // The end of the sentence depends on who has to act.
         "the backup keys haven't changed yet. ",
     ]
@@ -1059,7 +1060,7 @@ fn health_text_with_publish_reason(
         conditions.push(HealthReason::plain("Create your recovery key"));
     }
     if let Some(recovery) = snap.recovery_health {
-        conditions.push(HealthReason::plain(recovery.detail()));
+        conditions.push(HealthReason::plain(recovery.detail().trim_end_matches('.')));
     }
     if let Some(line) = &snap.recovery_move_health {
         let summary = if line == crate::enrollment::recovery_move::READY_LINE

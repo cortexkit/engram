@@ -509,6 +509,64 @@ fn scheduled_recovery_check_keeps_its_last_completion_and_checks_a_changed_key_e
 }
 
 #[test]
+fn no_recovery_key_warns_in_health_and_overview_without_changing_the_backup_state() {
+    use crate::backup_app::with_test_clock;
+    use recovery_renewal::{Checked, RecoveryHealth};
+
+    let (server, _, key) = format_two_cloud();
+    let fresh = Fresh::new();
+    fresh
+        .state
+        .recover(&key_request(&server.url, &key))
+        .unwrap();
+    let _device = serve_recovered(&fresh, &server);
+    let start = 1_800_000_000_000;
+    let hour = 60 * 60 * 1000;
+    let check = |now| {
+        with_test_clock(now, || {
+            recovery_renewal::check_scheduled(&fresh.state, false)
+        })
+    };
+    let overview = || with_test_clock(start, || fresh.state.backup_overview(&json!({})).unwrap());
+
+    assert_eq!(recovery_health(&fresh), None, "no completed check");
+    let unavailable = include_bytes!("recovery-derived-key-v1/recovery_key_unreadable.json");
+    assert!(recovery_seal::with_test_reply(unavailable, || check(start)).is_err());
+    assert_eq!(
+        recovery_health(&fresh),
+        None,
+        "the vault did not report absence"
+    );
+    let before = overview();
+    assert_eq!(before["state"], "behind");
+    assert!(before["nextBackupAt"].is_u64());
+
+    assert_eq!(check(start).unwrap(), Checked::Done);
+    assert_eq!(recovery_health(&fresh), Some(RecoveryHealth::NoLocalKey));
+    let sentence = "This computer has no recovery key. If it's lost, its sign-ins and saved keys can't come back from the backup.";
+    let health = fresh.state.current_health_report();
+    assert!(health.detail.contains(sentence), "{}", health.detail);
+    assert_eq!(health.summary.as_deref(), Some(sentence));
+    let warned = overview();
+    assert_eq!(warned["code"], "recovery_key_none");
+    assert_eq!(warned["sentence"], sentence);
+    assert_eq!(warned["state"], before["state"]);
+    assert_eq!(warned["nextBackupAt"], before["nextBackupAt"]);
+
+    assert!(recovery_seal::with_test_reply(unavailable, || check(start + hour / 2)).is_err());
+    assert_eq!(recovery_health(&fresh), Some(RecoveryHealth::NoLocalKey));
+    let matching = include_bytes!("recovery-derived-key-v1/success.json");
+    assert_eq!(
+        recovery_seal::with_test_reply(matching, || check(start + hour)).unwrap(),
+        Checked::Done,
+        "the changed key must be checked before the daily interval"
+    );
+    assert_eq!(recovery_health(&fresh), None);
+    assert_ne!(overview()["code"], "recovery_key_none");
+    fresh.cleanup();
+}
+
+#[test]
 fn a_recovered_computer_with_a_new_recovery_key_can_lock_out_the_lost_one() {
     let (server, source, key) = format_two_cloud();
     let fresh = Fresh::new();

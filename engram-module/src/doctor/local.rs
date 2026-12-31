@@ -15,18 +15,23 @@ use serde::de::IgnoredAny;
 use zeroize::Zeroizing;
 
 use super::{disk, evidence, path_evidence, report, summaries};
+use crate::enrollment::recovery_renewal::{self, RecoveryHealth};
+use crate::keystore::PersistedState;
 
 pub(super) const KEYSTORE: &str = "keystore.json";
 const SETTINGS: &str = "engram.jsonc";
 const SETTINGS_LIMIT: u64 = disk::MIB;
 const CATALOG_LIMIT: u64 = 256 * 1024;
 const KEYSTORE_LIMIT: u64 = 4 * disk::MIB;
+const IMPORT_RECOVERY_KEY_COMMAND: &str = "ck auth recovery-key import --from-other-computer";
 
 pub(super) fn check_data(data: &Path, findings: &mut Vec<Finding>) -> Result<(), CheckError> {
     let keystore = data.join(KEYSTORE);
+    let erasure = crate::keystore::erasure_path(&keystore);
+    let erasing = disk::exists(&erasure).map_err(|_| CheckError)?;
     if let Ok(Some(file)) = disk::open(&keystore) {
-        // Only deserialize names from the top-level object. Neither the parser's
-        // error nor bytes read from a value belong in a finding or in the logs.
+        // Check the names before reading state so legacy secrets are never
+        // deserialized into the state's catch-all for unknown fields.
         let mut bytes = Zeroizing::new(Vec::new());
         if disk::read_limited(file, &mut bytes, KEYSTORE_LIMIT).is_ok() {
             if let Ok(fields) =
@@ -44,12 +49,25 @@ pub(super) fn check_data(data: &Path, findings: &mut Vec<Finding>) -> Result<(),
                         summaries::KEYS_ON_DISK,
                         members,
                     )?);
+                } else if !erasing
+                    && serde_json::from_slice::<PersistedState>(&bytes).is_ok_and(|state| {
+                        recovery_renewal::health(&state) == Some(RecoveryHealth::NoLocalKey)
+                    })
+                {
+                    findings.push(report(
+                        "keys.recovery_key_none",
+                        Severity::Warning,
+                        &format!(
+                            "{} Run `{IMPORT_RECOVERY_KEY_COMMAND}` to import your key.",
+                            RecoveryHealth::NoLocalKey.detail()
+                        ),
+                        Vec::new(),
+                    )?);
                 }
             }
         }
     }
-    let erasure = crate::keystore::erasure_path(&keystore);
-    if disk::exists(&erasure).map_err(|_| CheckError)? {
+    if erasing {
         findings.push(report(
             "unenroll.unfinished",
             Severity::Warning,

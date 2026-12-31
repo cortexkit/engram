@@ -379,6 +379,11 @@
       "about": "The new storage limit is below the amount already in use."
     },
     {
+      "code": "recovery_key_none",
+      "group": "not_found",
+      "about": "This computer has no recovery key. If it's lost, its sign-ins and saved keys can't come back from the backup. Get your recovery key from another computer, or enter it here."
+    },
+    {
       "code": "recovery_key_wrong",
       "group": "input",
       "about": "The recovery key didn’t open this backup. Check that the key belongs to this backup."

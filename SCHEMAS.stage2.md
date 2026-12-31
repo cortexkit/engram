@@ -1333,6 +1333,12 @@ action result.
   accompany a format-1 cloud copy and reports whether it can be resealed with
   the vault's recovery key (`ready`, `waiting`, or `declined`); `waitingFor`
   names blocking computers when known.
+  `recovery_key_none` is a warning for a computer in cloud backup whose latest
+  completed check found no local vault recovery key for a format-2 copy. A
+  locked or unreachable vault makes no new observation. The warning supplies
+  `code` and `sentence` if there is no other reason, or adds to the other
+  reason's `sentence`; paired apps also get it in `causes` on overview and its
+  watch. It doesn't change the backup state or the next scheduled backup.
   `credit` mirrors account status when present: `{mode, state, sinceMs,
   deleteAfterMs, deletedForCreditAtMs?, neverFunded?}`. `mode` is `not_billed` or `prepaid`;
   its `state` is `ok` or `out_of_credit`. The grace period dates are integer

@@ -1,5 +1,6 @@
 use super::usage::{UsageReading, STATE_FRESH_MS};
 use super::{now_ms, EngramState, Refusal};
+use crate::enrollment::recovery_renewal::{self, RecoveryHealth, NO_LOCAL_KEY_CODE};
 use cortexkit_causes::{Cause, MAX_CAUSES};
 use engram_module::causes::{self, Observations, OuterCode};
 use engram_store::BackupPause;
@@ -89,6 +90,23 @@ impl OverviewReply {
             json!({"state": "failing", "code": code, "sentence": sentence}),
             classified_cause(code).into_iter().collect(),
         )
+    }
+
+    fn warn_no_local_recovery_key(&mut self) {
+        let warning = RecoveryHealth::NoLocalKey.detail();
+        let sentence = self.value["sentence"].as_str().map_or_else(
+            || warning.to_owned(),
+            |sentence| format!("{sentence} {warning}"),
+        );
+        self.value["sentence"] = json!(sentence);
+        if self.value.get("code").is_none() {
+            self.value["code"] = json!(NO_LOCAL_KEY_CODE);
+        }
+        if self.causes.problem.len() < MAX_CAUSES {
+            self.causes
+                .problem
+                .extend(classified_cause(NO_LOCAL_KEY_CODE));
+        }
     }
 
     pub(super) fn set_setup(&mut self, setup: Option<crate::backup_enable::Setup>) {
@@ -457,7 +475,12 @@ impl EngramState {
         if let Some(setup) = crate::backup_enable::overview_setup(self) {
             reply.set_setup(Some(setup));
         }
-        if let Some(key) = super::recovery_key_status(Some(&ks.persisted())) {
+        let persisted = ks.persisted();
+        if recovery_renewal::health(&persisted) == Some(RecoveryHealth::NoLocalKey) {
+            // A missing recovery key does not stop backups or change their schedule.
+            reply.warn_no_local_recovery_key();
+        }
+        if let Some(key) = super::recovery_key_status(Some(&persisted)) {
             reply.value["recoveryKey"] = key;
             if let Some(recovery_move) = crate::enrollment::recovery_move::overview(&ks) {
                 reply.value["recoveryMove"] = recovery_move;

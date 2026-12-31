@@ -299,6 +299,11 @@
     "sent_at": "engram.quota_set, Error detail.causes",
     "evidence": "engram-module/src/enrollment/lifecycle.rs: quota_below_used_refusal; backup_app/contract_samples.rs: quota-below-used"
   },
+  "recovery_key_none": {
+    "condition": "This computer is enrolled in cloud backup with a format-2 recovery copy, and its latest completed recovery-key check found no key in the local vault.",
+    "sent_at": "backup.overview result.causes and backup.overview_watch causes; the backup's state and schedule are unchanged",
+    "evidence": "engram-module/src/enrollment/tests/recovery_renewal.rs: no_recovery_key_warns_in_health_and_overview_without_changing_the_backup_state; engram-module/src/backup_app/overview_tests.rs: no_recovery_key_warning_reaches_a_paired_overview_watch"
+  },
   "recovery_key_wrong": {
     "condition": "The supplied key cannot open the recovery copy.",
     "sent_at": "engram.recover, Error detail.causes",

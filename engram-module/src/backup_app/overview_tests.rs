@@ -229,9 +229,17 @@ impl Route {
 }
 
 fn cloud_fixture() -> (std::path::PathBuf, crate::EngramState, [u8; 16]) {
+    cloud_fixture_with(|state| {
+        state.keystore.as_ref().unwrap().enroll_for_test();
+        crate::test_support::mark_cloud_enrollment(state);
+    })
+}
+
+fn cloud_fixture_with(
+    enroll: impl FnOnce(&crate::EngramState),
+) -> (std::path::PathBuf, crate::EngramState, [u8; 16]) {
     let (path, state) = crate::test_support::ceremony_test_state();
-    state.keystore.as_ref().unwrap().enroll_for_test();
-    crate::test_support::mark_cloud_enrollment(&state);
+    enroll(&state);
     // Refuse the background membership check explicitly. On Windows a closed
     // port can keep the database open through several TCP connection retries.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -259,6 +267,63 @@ fn cloud_fixture() -> (std::path::PathBuf, crate::EngramState, [u8; 16]) {
         snap.last_publish_unix = Some(super::now_ms() / 1000);
     }
     (path, state, account)
+}
+
+#[tokio::test]
+async fn no_recovery_key_warning_reaches_a_paired_overview_watch() {
+    use crate::enrollment::recovery_seal::{vault_genesis, RecoverySealKey};
+    use crate::keystore::CompletedRecoveryCheck;
+
+    let (path, state, _) = cloud_fixture_with(|state| {
+        let seal = RecoverySealKey {
+            id: [1; 16],
+            key: zeroize::Zeroizing::new([2; 32]),
+        };
+        let mut ks = vault_genesis([3; 16], Some(10_000_000), seal).unwrap();
+        ks.cloud_account = true;
+        state.keystore.as_ref().unwrap().install(&ks).unwrap();
+    });
+    state.record_capture_failure_gate_evaluation(false);
+    let mut route = Route::new(state).await;
+    let first = route.request(WATCH, FrameType::StreamData, 62).await;
+    assert!(first.get("code").is_none());
+
+    let state = Arc::clone(&route.state);
+    let ks = state.enrollment().unwrap();
+    let record = |at_ms, local_key_id| {
+        state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .record_completed_recovery_check(
+                ks.account_id,
+                ks.device_pseudonym,
+                ks.keyset_id,
+                CompletedRecoveryCheck {
+                    at_ms,
+                    local_key_id,
+                },
+            )
+            .unwrap();
+        state.backup_activity.notify();
+    };
+    record(1, None);
+    let warned = route.next(FrameType::StreamData, 62).await;
+    let expected = json!([{"code":"recovery_key_none", "group":"not_found"}]);
+    assert_eq!(warned["code"], "recovery_key_none");
+    assert_eq!(warned["causes"], expected);
+    assert_eq!(warned["state"], first["state"]);
+    assert!(first["nextBackupAt"].is_u64());
+    assert!(warned["nextBackupAt"].is_u64());
+    let overview = route.request(OVERVIEW, FrameType::Response, 61).await;
+    assert_eq!(overview["result"]["causes"], expected);
+    record(2, Some([1; 16]));
+    let cleared = route.next(FrameType::StreamData, 62).await;
+    assert!(cleared.get("code").is_none());
+    assert!(cleared.get("causes").is_none());
+
+    drop(state);
+    crate::test_support::close_watched_route(Arc::clone(&route.state), route, &path).await;
 }
 
 #[tokio::test]
