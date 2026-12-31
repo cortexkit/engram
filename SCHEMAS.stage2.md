@@ -869,7 +869,9 @@ scratch tree beside the target failed.
 ### Restore preview (not enabled)
 
 `engram.restore_sources` lists computers or, with a `device` selector, that
-device's backup history. It does not choose a backup. `engram.restore_inventory`
+device's backup history. It does not choose a backup. A computer that no longer
+belongs to the backup has `removed: true`; its backups can still be restored.
+`engram.restore_inventory`
 reads the exact `device`, `manifest_id` and `commit_hash`, and takes an optional
 `cursor` from the last page for that selection.
 

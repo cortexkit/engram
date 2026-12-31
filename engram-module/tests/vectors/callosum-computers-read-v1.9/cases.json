@@ -1108,6 +1108,112 @@
           ]
         }
       }
+    },
+    {
+      "caller": "reserved:engram",
+      "name": "engram_pair_again",
+      "reply": {
+        "computers": [
+          {
+            "connected": false,
+            "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+            "machine_id": "22222222222222222222222222222222",
+            "name": "Studio",
+            "pair_again": true,
+            "same_account": true,
+            "verified_by_person": true
+          },
+          {
+            "connected": false,
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "machine_id": "33333333333333333333333333333333",
+            "name": "Laptop",
+            "pair_again": true,
+            "same_account": true,
+            "verified_by_person": true
+          }
+        ],
+        "removed": [],
+        "self": {
+          "fingerprint": "a0289810032eb417274eebc4a38e6899",
+          "machine_id": "11111111111111111111111111111111"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:engram",
+      "name": "engram_pair_again_only_after_the_return",
+      "reply": {
+        "computers": [
+          {
+            "connected": false,
+            "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+            "last_seen_ms": 1790000000000,
+            "machine_id": "22222222222222222222222222222222",
+            "name": "Studio",
+            "pair_again": true,
+            "same_account": true,
+            "verified_by_person": true
+          },
+          {
+            "connected": false,
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "last_seen_ms": 1790000000000,
+            "machine_id": "33333333333333333333333333333333",
+            "name": "Laptop",
+            "same_account": true,
+            "verified_by_person": true
+          }
+        ],
+        "removed": [],
+        "self": {
+          "fingerprint": "a0289810032eb417274eebc4a38e6899",
+          "machine_id": "11111111111111111111111111111111"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:engram",
+      "name": "engram_connected_after_the_return",
+      "reply": {
+        "computers": [
+          {
+            "connected": true,
+            "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+            "last_seen_ms": 1790000000000,
+            "machine_id": "22222222222222222222222222222222",
+            "name": "Studio",
+            "same_account": true,
+            "verified_by_person": true
+          },
+          {
+            "connected": true,
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "last_seen_ms": 1790000000000,
+            "machine_id": "33333333333333333333333333333333",
+            "name": "Laptop",
+            "same_account": true,
+            "verified_by_person": true
+          }
+        ],
+        "removed": [],
+        "self": {
+          "fingerprint": "a0289810032eb417274eebc4a38e6899",
+          "machine_id": "11111111111111111111111111111111"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {}
+      }
     }
   ],
   "version": 1

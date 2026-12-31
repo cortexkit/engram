@@ -1402,6 +1402,51 @@ fn restore_preview_unreadable_roots_do_not_hide_other_backups() {
             {"op":SOURCES,"params":device,"reply":history},
         ]),
     );
+
+    assert!(computers["result"]["computers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row.get("removed").is_none()));
+    let removal = control::sign_record(
+        head,
+        3,
+        &signer,
+        control::RecordBody::RosterRevoke {
+            revoked_pubkey: right_key.verifying_key().to_bytes(),
+            reason_class: 0,
+            ts: 4,
+        },
+    );
+    let mut client = worker.client_for_account(account_id()).unwrap();
+    client
+        .mint_worker_token(account_id(), &signer, head, 1)
+        .unwrap();
+    let response = client
+        .post_v2(
+            account_id(),
+            "roster",
+            &json!({
+                "operation":"control_head_cas", "expected_head":head,
+                "new_head":control::record_hash(&removal), "seq":removal.seq,
+                "record":control::record_to_bytes(&removal), "devices":[middle, left],
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(response.status, 200, "{}", response.text());
+    let (kind, after) = call(SOURCES, json!({}));
+    assert_eq!(kind, FrameType::Response, "{after}");
+    let mut expected = computers["result"]["computers"].clone();
+    expected[2]["removed"] = json!(true);
+    // The middle computer's newest backup is another one by now.
+    expected[1] = after["result"]["computers"][1].clone();
+    assert!(expected[1].get("removed").is_none());
+    assert_eq!(after["result"]["computers"], expected);
+    call_vectors(
+        "removed",
+        &json!([{"op":SOURCES,"params":{},"reply":after}]),
+    );
 }
 
 #[tokio::test]

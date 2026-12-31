@@ -45,6 +45,10 @@ pub(crate) struct ListedComputer {
     same_account: Option<bool>,
     #[serde(default)]
     removed: bool,
+    /// The pairing is over on the other side, so this computer can't reach the
+    /// other one even if it is on. Older versions never say so.
+    #[serde(default)]
+    pair_again: bool,
     pub(crate) connected: Option<bool>,
     pub(crate) last_seen_ms: Option<u64>,
 }
@@ -106,7 +110,11 @@ impl ListedComputer {
     }
 
     pub(crate) fn require_pairing(&self) -> Result<(), Refusal> {
-        if self.paired() != Some(true) || self.removed || self.same_account == Some(false) {
+        if self.paired() != Some(true)
+            || self.removed
+            || self.pair_again
+            || self.same_account == Some(false)
+        {
             return Err(not_paired());
         }
         if self.same_account.is_none() {
@@ -117,6 +125,7 @@ impl ListedComputer {
 
     pub(crate) fn pairing_unknown(&self) -> bool {
         !self.removed
+            && !self.pair_again
             && self.paired() != Some(false)
             && self.same_account != Some(false)
             && (self.paired().is_none() || self.same_account.is_none())

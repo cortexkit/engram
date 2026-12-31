@@ -268,6 +268,12 @@ async fn has_older(gateway: &Gateway, proof: &Proof, newest: &CloudBackup) -> Re
     }
 }
 
+/// Whether the signed history still lists the computer. One that was set up
+/// anew has another entry and counts as removed under its old one.
+fn in_backup(opened: &Opened, device: &str) -> bool {
+    hex_id(device).is_some_and(|device| opened.roster.devices.values().any(|id| *id == device))
+}
+
 fn name(names: &[SealedName], opened: &Opened, device: &str) -> Option<String> {
     let name = names.iter().find(|row| row.device == device)?;
     if name.sealed.len() > device_name::MAX_SEALED_LEN * 2 {
@@ -339,6 +345,11 @@ pub(super) async fn read(
         }
         if let Some(name) = name(&page.device_names, opened, &row.ids.device) {
             computer["name"] = json!(name);
+        }
+        // Its backups can still be restored. Without this, two computers with
+        // the same name can't be told apart.
+        if !in_backup(opened, &row.ids.device) {
+            computer["removed"] = json!(true);
         }
         if let Some(source) = root.and_then(|root| root.source) {
             let machine_id = crate::hex16(&source.machine_id);

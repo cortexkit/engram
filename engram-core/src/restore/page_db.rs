@@ -347,6 +347,9 @@ mod tests {
             assert!(
                 matches!(result, Err(RestoreError::PageMap(PageMapError::ChainBroken(message))) if message.contains(problem))
             );
+            let (_, failed) = fetch_page_map_attributed(&source, &tip).unwrap_err();
+            assert_eq!(failed, children[0].object_id);
+            source.windows.borrow_mut().truncate(1);
             assert_eq!(*source.windows.borrow(), vec![(1..=8).collect::<Vec<_>>()]);
             source
                 .objects
@@ -360,6 +363,8 @@ mod tests {
         assert!(
             matches!(result, Err(RestoreError::PageMap(PageMapError::ChainBroken(message))) if message.contains("test map unavailable from cloud"))
         );
+        let (_, failed) = fetch_page_map_attributed(&source, &tip).unwrap_err();
+        assert_eq!(failed, last_in_window);
     }
 
     #[test]
