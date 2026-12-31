@@ -621,6 +621,12 @@ fn cloud_only_discard_retries_offline_and_deletes_when_reachable() {
         .proxy
         .set_fault(Some(Box::new(|_| Some(ProxyFault::InternalError))));
     pin("10-cloud-unreachable.json");
+    // The same if the sign-in works and only the look at the chat fails.
+    computer.proxy.set_fault(Some(Box::new(|request| {
+        (!request.path.ends_with("/auth") && !request.path.contains("/sync"))
+            .then_some(ProxyFault::InternalError)
+    })));
+    pin("10-cloud-unreachable.json");
     computer.proxy.set_fault(None);
     assert_cloud_records(&computer, &[(0, PREFIX), (PREFIX.len() as u64, SECOND)]);
     pin("11-cloud-only.json");
