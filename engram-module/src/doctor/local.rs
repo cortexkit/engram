@@ -49,20 +49,27 @@ pub(super) fn check_data(data: &Path, findings: &mut Vec<Finding>) -> Result<(),
                         summaries::KEYS_ON_DISK,
                         members,
                     )?);
-                } else if !erasing
-                    && serde_json::from_slice::<PersistedState>(&bytes).is_ok_and(|state| {
-                        recovery_renewal::health(&state) == Some(RecoveryHealth::NoLocalKey)
-                    })
-                {
-                    findings.push(report(
-                        "keys.recovery_key_none",
-                        Severity::Warning,
-                        &format!(
-                            "{} Run `{IMPORT_RECOVERY_KEY_COMMAND}` to import your key.",
-                            RecoveryHealth::NoLocalKey.detail()
-                        ),
-                        Vec::new(),
-                    )?);
+                } else if !erasing {
+                    if let Ok(state) = serde_json::from_slice::<PersistedState>(&bytes) {
+                        match recovery_renewal::health(&state) {
+                            Some(RecoveryHealth::NoLocalKey) => findings.push(report(
+                                "keys.recovery_key_none",
+                                Severity::Warning,
+                                &format!(
+                                    "{} Run `{IMPORT_RECOVERY_KEY_COMMAND}` to import your key.",
+                                    RecoveryHealth::NoLocalKey.detail()
+                                ),
+                                Vec::new(),
+                            )?),
+                            Some(RecoveryHealth::WrongLock) => findings.push(report(
+                                "keys.recovery_lock_wrong",
+                                Severity::Warning,
+                                RecoveryHealth::WrongLock.detail(),
+                                Vec::new(),
+                            )?),
+                            _ => {}
+                        }
+                    }
                 }
             }
         }

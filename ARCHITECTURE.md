@@ -873,7 +873,11 @@ route and no implemented server reconstruction from R2 mirrors. See
   roster, or key epoch. The Worker admits it in ordinary slots only after
   every active computer reports control reader 3. This version reads kind 9
   and advertises reader 3 at sign-in but does not append it. A new history
-  starts without lock entries.
+  starts without lock entries. The recovery-copy task gives the newest entries
+  to a vault that advertises `recovery-lock/v1`. It uses the locally verified
+  history, calls again on a new head or copy, and checks at least daily while
+  idle. A waiting vault is checked hourly. The last completed observation is
+  kept with the enrollment; the entry that the vault offers to append is not.
 - **Backup wipe.** `engram.backup_wipe` runs the signed `BackupWipe` act and
   resumable server wipe, then migrates the daemon's backup/session state.
   Pre-v3 accounts refuse publish, claim and session operations with

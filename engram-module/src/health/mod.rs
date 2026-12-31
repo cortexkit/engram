@@ -704,13 +704,14 @@ const SESSION_RENEWAL_OVERDUE_HEALTH_SUMMARY: &str = "A session lease renewal is
 
 /// Remove wire-forbidden punctuation and controls before bounding the summary.
 /// Internal sentence boundaries become clauses so the result is one sentence.
-/// Texts whose wording is fixed keep their two sentences.
+/// Texts whose wording is fixed keep their sentences.
 fn clean_health_summary_text(text: &str) -> String {
     let fixed = [
         backup_app::METERED_SENTENCE,
         COPIED_COMPUTER_SENTENCE,
         ACCOUNT_GONE_SENTENCE,
         crate::enrollment::recovery_renewal::NO_LOCAL_KEY_SENTENCE,
+        crate::enrollment::recovery_renewal::WRONG_LOCK_SENTENCE,
         // The end of the sentence depends on who has to act.
         "the backup keys haven't changed yet. ",
     ]
@@ -1059,7 +1060,11 @@ fn health_text_with_publish_reason(
     if snap.missing_recovery_key {
         conditions.push(HealthReason::plain("Create your recovery key"));
     }
-    if let Some(recovery) = snap.recovery_health {
+    // A wrong entry for the recovery key is a problem of its own, added by the caller.
+    if let Some(recovery) = snap
+        .recovery_health
+        .filter(|health| *health != crate::enrollment::recovery_renewal::RecoveryHealth::WrongLock)
+    {
         conditions.push(HealthReason::plain(recovery.detail().trim_end_matches('.')));
     }
     if let Some(line) = &snap.recovery_move_health {
@@ -1850,6 +1855,10 @@ impl EngramState {
             ),
         ];
         let composite_holds = composite.iter().any(|(holds, _)| *holds);
+        // The backups themselves work, so this is no backup problem on the page of
+        // the backups. That page adds the warning to its own text.
+        let wrong_recovery_lock = snap.recovery_health
+            == Some(crate::enrollment::recovery_renewal::RecoveryHealth::WrongLock);
         let otherwise_healthy = recovery_pending.is_none()
             && ambiguities.is_empty()
             && !composite_holds
@@ -1867,6 +1876,7 @@ impl EngramState {
             && !snap.account_gone
             && key_change_owed.is_none()
             && !account_removal_ambiguous
+            && !wrong_recovery_lock
             && key_failure.is_none()
             && snap.session_history_errors.is_empty()
             && !disk_space_held
@@ -1977,6 +1987,11 @@ impl EngramState {
         if account_removal_ambiguous {
             detail = format!("{AMBIGUOUS_SENTENCE} {detail}");
             summary_reasons.insert(0, AMBIGUOUS_SENTENCE.into());
+        }
+        if wrong_recovery_lock {
+            let sentence = crate::enrollment::recovery_renewal::WRONG_LOCK_SENTENCE;
+            detail = format!("{sentence} {detail}");
+            summary_reasons.insert(0, sentence.into());
         }
         let missing_keys = self.key_refresh.sentence();
         if snap.keys_out_of_date {

@@ -1,0 +1,16 @@
+{
+  "covered": {"result":{"state":"covered","opens_with":["01010101010101010101010101010101"]}},
+  "waiting": {"result":{"state":"waiting","opens_with":[]}},
+  "needs_person": {"result":{"state":"needs_person","opens_with":[]}},
+  "wrong_entry": {"result":{"state":"wrong_entry","opens_with":[]}},
+  "add": {"result":{"state":"waiting","opens_with":[],"add":{"body_b64url":"YQ","signature_b64url":"Yg","previous_signature_b64url":null}}},
+  "other_add": {"result":{"state":"waiting","opens_with":[],"add":{"body_b64url":"Yw","signature_b64url":"ZA","previous_signature_b64url":"ZQ"}}},
+  "not_found": {"result":{"error":{"code":"not_found"}}},
+  "unknown_method": {"result":{"error":{"code":"unknown_method"}}},
+  "invalid_params": {"result":{"error":{"code":"invalid_params"}}},
+  "recovery_change_unfinished": {"result":{"error":{"code":"recovery_change_unfinished"}}},
+  "account_unknown": {"result":{"error":{"code":"account_unknown"}}},
+  "account_mismatch": {"result":{"error":{"code":"account_mismatch"}}},
+  "recovery_key_unreadable": {"result":{"error":{"code":"recovery_key_unreadable"}}},
+  "store_error": {"result":{"error":{"code":"store_error"}}}
+}

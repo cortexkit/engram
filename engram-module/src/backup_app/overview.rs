@@ -1,6 +1,6 @@
 use super::usage::{UsageReading, STATE_FRESH_MS};
 use super::{now_ms, EngramState, Refusal};
-use crate::enrollment::recovery_renewal::{self, RecoveryHealth, NO_LOCAL_KEY_CODE};
+use crate::enrollment::recovery_renewal::{self, RecoveryHealth};
 use cortexkit_causes::{Cause, MAX_CAUSES};
 use engram_module::causes::{self, Observations, OuterCode};
 use engram_store::BackupPause;
@@ -92,20 +92,18 @@ impl OverviewReply {
         )
     }
 
-    pub(super) fn warn_no_local_recovery_key(&mut self) {
-        let warning = RecoveryHealth::NoLocalKey.detail();
+    pub(super) fn warn_about_recovery(&mut self, health: RecoveryHealth, code: &str) {
+        let warning = health.detail();
         let sentence = self.value["sentence"].as_str().map_or_else(
             || warning.to_owned(),
             |sentence| format!("{sentence} {warning}"),
         );
         self.value["sentence"] = json!(sentence);
         if self.value.get("code").is_none() {
-            self.value["code"] = json!(NO_LOCAL_KEY_CODE);
+            self.value["code"] = json!(code);
         }
         if self.causes.problem.len() < MAX_CAUSES {
-            self.causes
-                .problem
-                .extend(classified_cause(NO_LOCAL_KEY_CODE));
+            self.causes.problem.extend(classified_cause(code));
         }
     }
 
@@ -476,9 +474,11 @@ impl EngramState {
             reply.set_setup(Some(setup));
         }
         let persisted = ks.persisted();
-        if recovery_renewal::health(&persisted) == Some(RecoveryHealth::NoLocalKey) {
-            // A missing recovery key does not stop backups or change their schedule.
-            reply.warn_no_local_recovery_key();
+        if let Some(health) = recovery_renewal::health(&persisted) {
+            if let Some(code) = health.warning_code() {
+                // Recovery warnings do not stop backups or change their schedule.
+                reply.warn_about_recovery(health, code);
+            }
         }
         if let Some(key) = super::recovery_key_status(Some(&persisted)) {
             reply.value["recoveryKey"] = key;

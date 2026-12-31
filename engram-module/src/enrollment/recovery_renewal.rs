@@ -1,3 +1,4 @@
+use super::recovery_lock::{self, LockState};
 use super::recovery_seal::{clear_moved_recovery_state, current_copy, RecoverySealKey};
 use super::revoke::read_revoke_chain;
 use super::{admit_control_record, cloud_route_error, ensure_worker_token_resyncing, fill_random};
@@ -34,6 +35,7 @@ pub(crate) enum Checked {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RecoveryHealth {
+    WrongLock,
     DifferentKey,
     NoLocalKey,
     Due,
@@ -41,13 +43,24 @@ pub(crate) enum RecoveryHealth {
 
 pub(crate) const NO_LOCAL_KEY_CODE: &str = "recovery_key_none";
 pub(crate) const NO_LOCAL_KEY_SENTENCE: &str = "This computer has no recovery key. If it's lost, its sign-ins and saved keys can't come back from the backup.";
+pub(crate) const WRONG_LOCK_CODE: &str = "recovery_lock_wrong";
+pub(crate) const WRONG_LOCK_SENTENCE: &str = "The entry for your recovery key in the cloud backup isn't yours. Somebody may control one of your computers. Check the computers in your backup, and remove any that you don't know.";
 
 impl RecoveryHealth {
     pub(crate) fn detail(self) -> &'static str {
         match self {
+            Self::WrongLock => WRONG_LOCK_SENTENCE,
             Self::DifferentKey => "Your backups open with the recovery key of another computer, not with this one's, so keep that key or import it here.",
             Self::NoLocalKey => NO_LOCAL_KEY_SENTENCE,
             Self::Due => "Backup recovery uses an old recovery key",
+        }
+    }
+
+    pub(crate) fn warning_code(self) -> Option<&'static str> {
+        match self {
+            Self::WrongLock => Some(WRONG_LOCK_CODE),
+            Self::NoLocalKey => Some(NO_LOCAL_KEY_CODE),
+            _ => None,
         }
     }
 }
@@ -56,13 +69,25 @@ pub(crate) fn health(state: &PersistedState) -> Option<RecoveryHealth> {
     if state.cloud_purged || !state.cloud_account {
         return None;
     }
+    let lock = state.completed_recovery_lock();
+    if lock
+        .as_ref()
+        .is_some_and(|call| call.state == LockState::WrongEntry)
+    {
+        return Some(RecoveryHealth::WrongLock);
+    }
     if state
         .unknown
         .completed_recovery_check()
         .is_some_and(|check| check.local_key_id.is_none())
         && state
             .current_recovery_frame()
-            .is_some_and(|frame| frame.recovery_key_id.is_some())
+            .and_then(|frame| frame.recovery_key_id)
+            .is_some_and(|id| {
+                !lock
+                    .as_ref()
+                    .is_some_and(|call| call.opens_current_copy(state, id))
+            })
     {
         return Some(RecoveryHealth::NoLocalKey);
     }
@@ -83,28 +108,33 @@ pub(crate) fn health(state: &PersistedState) -> Option<RecoveryHealth> {
 }
 
 pub(crate) async fn run(state: Arc<EngramState>) {
-    let mut delay = Duration::ZERO;
+    let timer = wait_for_check(Duration::ZERO);
+    tokio::pin!(timer);
     let mut retry = FIRST_RETRY;
     let mut startup = true;
+    let mut lock_startup = true;
     let mut enrollment = state
         .keystore
         .as_ref()
         .map(KeystoreFile::subscribe_enrollment_changes);
+    let mut history = state
+        .keystore
+        .as_ref()
+        .map(|kf| kf.recovery_lock.subscribe());
     loop {
-        let changed = tokio::select! {
-            _ = wait_for_check(delay) => false,
-            _ = async {
-                if let Some(enrollment) = &mut enrollment { let _ = enrollment.changed().await; }
-                else { std::future::pending::<()>().await; }
-            } => true,
+        let wake = tokio::select! {
+            _ = &mut timer => Some(false),
+            _ = watch_change(enrollment.as_mut()) => Some(true),
+            _ = watch_change(history.as_mut()) => None,
         };
         let for_check = Arc::clone(&state);
         let result = tokio::task::spawn_blocking(move || {
             let state = for_check;
-            let result = check_scheduled(&state, changed);
+            let result = wake.map(|changed| check_scheduled(&state, changed));
+            let lock_called = recovery_lock::look(&state, lock_startup);
             // These other maintenance steps keep their startup and daily cadence,
             // rather than making cloud requests on each local recovery-key check.
-            if startup || changed || result == Ok(Checked::Done) {
+            if wake.is_some() && (startup || wake == Some(true) || result == Some(Ok(Checked::Done))) {
                 if let Err((code, detail)) = state.take_old_entry_off() {
                     tracing::warn!(
                         code = %code,
@@ -116,20 +146,27 @@ pub(crate) async fn run(state: Arc<EngramState>) {
                 state.finish_owed_key_change();
             }
             state.refresh_health_cache();
-            if result == Ok(Checked::Done) {
+            if lock_called || result == Some(Ok(Checked::Done)) {
                 state.backup_activity.notify();
             }
-            result
+            (result, lock_called)
         })
         .await
-        .unwrap_or_else(|error| Err(("recovery_check_stopped".into(), error.to_string())));
+        .unwrap_or_else(|error| (Some(Err(("recovery_check_stopped".into(), error.to_string()))), false));
+        let (result, lock_called) = result;
+        lock_startup &= !lock_called;
+        let Some(result) = result else {
+            // Seeing new verified history wakes only the lock check; it
+            // neither fetches the copy nor moves the renewal timer.
+            continue;
+        };
         if result == Ok(Checked::Done) {
             if let Some(published) = super::device_name::publish_in_background(&state) {
                 let _ = published.await;
             }
         }
         startup = false;
-        delay = match result {
+        let delay = match result {
             Ok(Checked::RecoveryUnfinished) => AFTER_RECOVERY,
             Ok(Checked::Done | Checked::NotDue) => {
                 retry = FIRST_RETRY;
@@ -142,6 +179,15 @@ pub(crate) async fn run(state: Arc<EngramState>) {
                 delay
             }
         };
+        timer.set(wait_for_check(delay));
+    }
+}
+
+async fn watch_change(watch: Option<&mut tokio::sync::watch::Receiver<()>>) {
+    if let Some(watch) = watch {
+        let _ = watch.changed().await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -239,7 +285,13 @@ fn check_enrollment_inner(
             Err(error) => return Err(error.clone()),
         };
         let last = ks.persisted().unknown.completed_recovery_check();
-        if !force && !recovery_check_due(last, id, crate::backup_app::now_ms()) {
+        // The vault is told about the recovery locks from the history that this
+        // check reads. Without it, or after this computer changed the history
+        // itself, the vault would otherwise wait for the next daily check.
+        if !force
+            && !recovery_check_due(last, id, crate::backup_app::now_ms())
+            && !recovery_lock::needs_history(kf, &ks.control_head)
+        {
             return Ok(Checked::NotDue);
         }
         Some((key, id))
@@ -374,6 +426,11 @@ pub(super) fn check(
     ks: Keystore,
     get_key: impl FnOnce() -> Result<RecoverySealKey, Refusal>,
 ) -> Result<(), Refusal> {
+    let _renewal = kf
+        .recovery_lock
+        .renewal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (chain, roster) = read_revoke_chain(target, &ks)?;
     // A computer with paused backups and no active conversation may read the
     // signed history nowhere else.
@@ -385,6 +442,11 @@ pub(super) fn check(
     }
     super::key_change::observe(kf, ks.account_id, &chain);
     let frame = cache_copy(target, kf, store, &ks, &chain, &roster)?;
+    kf.recovery_lock.remember(
+        &chain,
+        &roster,
+        ks.wrapper_locator != roster.wrapper_locator,
+    );
     let Some(copy_id) = frame.recovery_key_id else {
         return Ok(());
     };
@@ -453,7 +515,7 @@ pub(super) fn check(
         chain: &chain,
         roster: &roster,
     };
-    renew(at, recovery, next, row, key).map_err(RenewFailure::into_refusal)
+    renew_inner(at, recovery, next, row, key).map_err(RenewFailure::into_refusal)
 }
 
 /// The verified account state a renewal starts from.
@@ -518,6 +580,22 @@ pub(super) fn renew(
     row: RecoveryRenewalJournal,
     key: RecoverySealKey,
 ) -> Result<(), RenewFailure> {
+    let _renewal = at
+        .kf
+        .recovery_lock
+        .renewal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    renew_inner(at, recovery, next, row, key)
+}
+
+fn renew_inner(
+    at: Current<'_>,
+    recovery: RecoveryRenewalState,
+    next: RecoveryRenewalState,
+    row: RecoveryRenewalJournal,
+    key: RecoverySealKey,
+) -> Result<(), RenewFailure> {
     let Current {
         target,
         kf,
@@ -552,6 +630,11 @@ pub(super) fn renew(
     }
 
     let current_frame = cache_copy(target, kf, store, ks, &current_chain, &current_roster)?;
+    kf.recovery_lock.remember(
+        &current_chain,
+        &current_roster,
+        ks.wrapper_locator != current_roster.wrapper_locator,
+    );
     if landed || current_frame.recovery_key_id == Some(row.recovery_key_id) {
         kf.update_recovery_renewal(
             ks,

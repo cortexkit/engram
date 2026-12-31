@@ -300,7 +300,7 @@
     "evidence": "engram-module/src/enrollment/lifecycle.rs: quota_below_used_refusal; backup_app/contract_samples.rs: quota-below-used"
   },
   "recovery_key_none": {
-    "condition": "This computer is enrolled in cloud backup with a format-2 recovery copy, and its latest completed recovery-key check found no key in the local vault.",
+    "condition": "This computer is enrolled in cloud backup with a format-2 recovery copy, the local vault has no recovery key, and the vault has not confirmed that its lock opens with this copy's key.",
     "sent_at": "backup.overview result.causes and backup.overview_watch causes; the backup's state and schedule are unchanged",
     "evidence": "engram-module/src/enrollment/tests/recovery_renewal.rs: no_recovery_key_warns_in_health_and_overview_without_changing_the_backup_state; engram-module/src/backup_app/overview_tests.rs: no_recovery_key_warning_reaches_a_paired_overview_watch"
   },
@@ -308,6 +308,11 @@
     "condition": "The supplied key cannot open the recovery copy.",
     "sent_at": "engram.recover, Error detail.causes",
     "evidence": "engram-module/src/enrollment/lifecycle.rs: RecoverError::WrongKey"
+  },
+  "recovery_lock_wrong": {
+    "condition": "The vault reported that the signed recovery history names a recovery key with public halves that do not belong to it.",
+    "sent_at": "backup.overview result.causes and backup.overview_watch causes; the backup's state and schedule are unchanged",
+    "evidence": "engram-module/src/backup_app/overview_tests.rs: wrong_recovery_lock_warns_in_paired_overview_and_watch"
   },
   "restore_database_damaged_as_is": {
     "condition": "A database that was restored had a check that found damage; after restart, only committed journal entries count.",

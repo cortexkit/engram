@@ -29,7 +29,10 @@ fn no_recovery_key_warning_stands_after_a_problem_that_is_there_already() {
         ..OverviewInputs::default()
     }
     .render_overview();
-    reply.warn_no_local_recovery_key();
+    reply.warn_about_recovery(
+        crate::enrollment::recovery_renewal::RecoveryHealth::NoLocalKey,
+        "recovery_key_none",
+    );
     let reply = with_causes(reply);
     assert_eq!(reply["code"], "keys_missing");
     let sentence = reply["sentence"].as_str().unwrap();
@@ -344,6 +347,68 @@ async fn no_recovery_key_warning_reaches_a_paired_overview_watch() {
     let overview = route.request(OVERVIEW, FrameType::Response, 61).await;
     assert_eq!(overview["result"]["causes"], expected);
     record(2, Some([1; 16]));
+    let cleared = route.next(FrameType::StreamData, 62).await;
+    assert!(cleared.get("code").is_none());
+    assert!(cleared.get("causes").is_none());
+
+    drop(state);
+    crate::test_support::close_watched_route(Arc::clone(&route.state), route, &path).await;
+}
+
+#[tokio::test]
+async fn wrong_recovery_lock_warns_in_paired_overview_and_watch() {
+    use crate::enrollment::recovery_lock::{record_for_test, LockState};
+    use crate::enrollment::recovery_seal::{vault_genesis, RecoverySealKey};
+
+    let (path, state, _) = cloud_fixture_with(|state| {
+        let seal = RecoverySealKey {
+            id: [1; 16],
+            key: zeroize::Zeroizing::new([2; 32]),
+        };
+        let mut ks = vault_genesis([3; 16], Some(10_000_000), seal).unwrap();
+        ks.cloud_account = true;
+        state.keystore.as_ref().unwrap().install(&ks).unwrap();
+    });
+    // A recent full capture gives both snapshots the same future due time.
+    // If the capture were already due, each snapshot would instead say "now".
+    let store = state.store.as_ref().unwrap();
+    store
+        .record_generation_full(
+            store.reserve_generation().unwrap(),
+            [1; 16],
+            [1; 32],
+            [1; 16],
+            0,
+            engram_store::ChunkPolicy::ContentDefined,
+            1,
+            1,
+            &[],
+            None,
+        )
+        .unwrap();
+    state.record_capture_failure_gate_evaluation(false);
+    let mut route = Route::new(state).await;
+    let first = route.request(WATCH, FrameType::StreamData, 62).await;
+    let state = Arc::clone(&route.state);
+    let record = |lock| {
+        record_for_test(state.keystore.as_ref().unwrap(), lock, Vec::new());
+        state.backup_activity.notify();
+    };
+    record(LockState::WrongEntry);
+    let warned = route.next(FrameType::StreamData, 62).await;
+    let expected = json!([{"code":"recovery_lock_wrong", "group":"other"}]);
+    assert_eq!(warned["code"], "recovery_lock_wrong");
+    assert_eq!(warned["causes"], expected);
+    assert_eq!(warned["state"], first["state"]);
+    assert!(first["nextBackupAt"].is_u64());
+    assert_eq!(warned["nextBackupAt"], first["nextBackupAt"]);
+    assert!(warned["sentence"]
+        .as_str()
+        .unwrap()
+        .contains("Check the computers in your backup, and remove any that you don't know."));
+    let overview = route.request(OVERVIEW, FrameType::Response, 61).await;
+    assert_eq!(overview["result"]["causes"], expected);
+    record(LockState::NeedsPerson);
     let cleared = route.next(FrameType::StreamData, 62).await;
     assert!(cleared.get("code").is_none());
     assert!(cleared.get("causes").is_none());

@@ -389,6 +389,11 @@
       "about": "The recovery key didn’t open this backup. Check that the key belongs to this backup."
     },
     {
+      "code": "recovery_lock_wrong",
+      "group": "other",
+      "about": "The entry for your recovery key in the cloud backup isn't yours. Somebody may control one of your computers. Check the computers in your backup, and remove any that you don't know."
+    },
+    {
       "code": "restore_database_check_problem",
       "group": "other",
       "about": "A database was damaged or couldn’t be checked. Keep the original and check the restore result.",

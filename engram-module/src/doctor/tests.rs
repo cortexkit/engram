@@ -57,7 +57,8 @@ fn doctor_header_findings_and_wal_never_open_sqlite() {
     fs::write(env.db(), b"not SQLite").unwrap();
     assert!(!has(&env.check(Mode::Quick), "store.missing"));
     let finding = env.finding("store.not_sqlite");
-    assert!(finding.summary().contains("can't back up"));
+    assert!(finding.summary().contains("can't be read"));
+    assert!(finding.summary().contains("help@cortexkit.io"));
     assert_eq!(fs::read(env.db()).unwrap(), b"not SQLite");
 
     fixtures::sparse_freelist(&env.db()).unwrap();
@@ -173,6 +174,45 @@ fn doctor_warns_about_no_recovery_key_from_the_state_file() {
 
     state["completed_recovery_check"] = json!({"at_ms": 2, "local_key_id": vec![1; 16]});
     fs::write(&file, state.to_string()).unwrap();
+    assert!(!has(&env.check(Mode::Quick), id));
+}
+
+#[test]
+fn doctor_warns_about_a_wrong_recovery_lock_without_an_import_command() {
+    use crate::enrollment::recovery_lock::{record_for_test, LockState};
+    use crate::enrollment::recovery_seal::{vault_genesis, RecoverySealKey};
+
+    let env = Sandbox::new();
+    let kf = crate::keystore::KeystoreFile::new(&env.homes.data);
+    let mut ks = vault_genesis(
+        [3; 16],
+        Some(10_000_000),
+        RecoverySealKey {
+            id: [1; 16],
+            key: zeroize::Zeroizing::new([2; 32]),
+        },
+    )
+    .unwrap();
+    ks.cloud_account = true;
+    kf.install(&ks).unwrap();
+    kf.record_completed_recovery_check(
+        ks.account_id,
+        ks.device_pseudonym,
+        ks.keyset_id,
+        crate::keystore::CompletedRecoveryCheck {
+            at_ms: 1,
+            local_key_id: None,
+        },
+    )
+    .unwrap();
+    record_for_test(&kf, LockState::WrongEntry, Vec::new());
+    let id = "keys.recovery_lock_wrong";
+    let finding = env.finding(id);
+    assert_eq!(finding.severity(), Severity::Warning);
+    assert_eq!(finding.fix().class(), FixClass::None);
+    assert_eq!(finding.summary(), "The entry for your recovery key in the cloud backup isn't yours. Somebody may control one of your computers. Check the computers in your backup, and remove any that you don't know.");
+    assert!(!has(&env.check(Mode::Full), "keys.recovery_key_none"));
+    record_for_test(&kf, LockState::Covered, vec![[1; 16]]);
     assert!(!has(&env.check(Mode::Quick), id));
 }
 

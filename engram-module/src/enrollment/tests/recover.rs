@@ -477,6 +477,13 @@ fn scheduled_recovery_check_keeps_its_last_completion_and_checks_a_changed_key_e
     );
     let fresh = fresh.restart();
     let _device = serve_recovered(&fresh, &server);
+    // The history that the vault is told about isn't kept across a start.
+    let start = start + 60_000;
+    assert_eq!(
+        check(&fresh, start).unwrap(),
+        recovery_renewal::Checked::Done,
+        "a start reads the history once"
+    );
     let reads = || server.state.lock().unwrap().requests.len();
     let before = reads();
     let hour = 60 * 60 * 1000;
@@ -563,6 +570,26 @@ fn no_recovery_key_warns_in_health_and_overview_without_changing_the_backup_stat
     );
     assert_eq!(recovery_health(&fresh), None);
     assert_ne!(overview()["code"], "recovery_key_none");
+
+    use crate::enrollment::recovery_lock::{record_for_test, LockState};
+    record_for_test(
+        fresh.state.keystore.as_ref().unwrap(),
+        LockState::WrongEntry,
+        Vec::new(),
+    );
+    fresh.state.refresh_health_cache();
+    let sentence = "The entry for your recovery key in the cloud backup isn't yours. Somebody may control one of your computers. Check the computers in your backup, and remove any that you don't know.";
+    let report = fresh.state.current_health_report();
+    assert_eq!(report.summary.as_deref(), Some(sentence));
+    assert_eq!(
+        report.status,
+        subc_protocol::session::HealthStatus::Degraded
+    );
+    assert_eq!(
+        overview()["state"],
+        before["state"],
+        "the backup itself works"
+    );
     fresh.cleanup();
 }
 

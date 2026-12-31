@@ -191,7 +191,11 @@ impl CeremonyGuard {
     ) -> Result<(), KeystoreError> {
         file.require_no_erasure()?;
         file.require_no_replacement()?;
-        let body = serde_json::to_vec_pretty(&ks.persisted()).expect("keystore state serializes");
+        let mut state = ks.persisted();
+        state
+            .unknown
+            .remove(crate::enrollment::recovery_lock::OBSERVATION_FIELD);
+        let body = serde_json::to_vec_pretty(&state).expect("keystore state serializes");
         let _mutation = mutation_guard();
         let temporary = file.write_temp(&body)?;
         file.commit_enrollment_change(|| {

@@ -69,6 +69,15 @@ pub(crate) struct PersistedState {
 }
 
 impl PersistedState {
+    pub(crate) fn completed_recovery_lock(
+        &self,
+    ) -> Option<crate::enrollment::recovery_lock::CompletedCall> {
+        use crate::enrollment::recovery_lock::{CompletedCall, OBSERVATION_FIELD};
+        CompletedCall::deserialize(self.unknown.0.get(OBSERVATION_FIELD)?)
+            .ok()
+            .filter(|call| call.belongs_to(self))
+    }
+
     /// The recovery copy this computer last read, unless it already knows that
     /// the account has another one now.
     pub(crate) fn cached_recovery_frame(&self) -> Option<engram_core::wrapper::WrapperFrame> {

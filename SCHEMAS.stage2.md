@@ -712,7 +712,7 @@ and reported without preventing startup.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `meteredUploadOptin` | `false` | Allow scheduled backups and conversations to upload on metered networks. |
+| `meteredUploadOptin` | `false` | Allow scheduled backups and chats to upload on metered networks. |
 | `backupHour` | unset | Preferred local hour (`0`–`23`) to start a scheduled backup; unset runs every 24 hours. |
 
 Only `meteredUploadOptin` and `backupHour` are settings. Managed settings
@@ -1353,6 +1353,12 @@ action result.
   `code` and `sentence` if there is no other reason, or adds to the other
   reason's `sentence`; paired apps also get it in `causes` on overview and its
   watch. It doesn't change the backup state or the next scheduled backup.
+  A vault that confirms it can open its backup with the current copy's key
+  suppresses `recovery_key_none`, even without the key on this computer.
+  `recovery_lock_wrong` takes precedence when the vault reports a lock that
+  does not belong to the recovery key named in the history. It also makes
+  health `degraded` and is a warning in `ck doctor`, but it doesn't change the
+  backup state or the backup schedule.
   `credit` mirrors account status when present: `{mode, state, sinceMs,
   deleteAfterMs, deletedForCreditAtMs?, neverFunded?}`. `mode` is `not_billed` or `prepaid`;
   its `state` is `ok` or `out_of_credit`. The grace period dates are integer

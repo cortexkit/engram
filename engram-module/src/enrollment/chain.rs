@@ -438,6 +438,7 @@ fn sync_chain_from(
     let moved = wrapper
         .as_ref()
         .is_some_and(|(_, frame)| frame.recovery_key_id.is_some());
+    let copy_refreshed = wrapper.is_some();
     if roster.head_seq > ks.control_seq
         || synced_generation != ks.account_generation
         || ks.verified_key_epoch != Some(roster.key_epoch)
@@ -458,6 +459,7 @@ fn sync_chain_from(
         )
         .map_err(crate::keystore::ceremony_failure)?;
     }
+    kf.recovery_lock.remember(&chain, &roster, copy_refreshed);
     if moved {
         target.cleanup_synced_recovery_copy(ks.account_id)?;
     }

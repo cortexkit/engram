@@ -657,6 +657,7 @@ pub struct KeystoreFile {
     custody: Arc<Custody>,
     enrollment_fence: Arc<std::sync::RwLock<()>>,
     enrollment_changes: tokio::sync::watch::Sender<()>,
+    pub(crate) recovery_lock: Arc<crate::enrollment::recovery_lock::Runtime>,
     roster_additions: Arc<Mutex<Option<roster_additions::RosterAdditions>>>,
     cloud_wipe_waiting: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -678,6 +679,7 @@ impl KeystoreFile {
             custody: Arc::new(Custody::new(vault)),
             enrollment_fence: Arc::default(),
             enrollment_changes: tokio::sync::watch::channel(()).0,
+            recovery_lock: Arc::default(),
             roster_additions: Arc::default(),
             cloud_wipe_waiting: Arc::default(),
         }
@@ -713,6 +715,7 @@ impl KeystoreFile {
             custody: memory_vault::custody_for(data_dir).0,
             enrollment_fence: Arc::default(),
             enrollment_changes: tokio::sync::watch::channel(()).0,
+            recovery_lock: Arc::default(),
             roster_additions: Arc::default(),
             cloud_wipe_waiting: Arc::default(),
         }
@@ -741,6 +744,7 @@ impl KeystoreFile {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = commit();
+        self.recovery_lock.forget();
         // A failed directory barrier can still leave a changed file visible.
         self.enrollment_changes.send_replace(());
         result
@@ -1602,6 +1606,9 @@ impl KeystoreFile {
         let _guard = mutation_guard();
         let mut state = self.settled_state()?;
         state.cloud_purged = true;
+        state
+            .unknown
+            .remove(crate::enrollment::recovery_lock::OBSERVATION_FIELD);
         self.commit_enrollment_change(|| self.write_state(&state))
     }
 
@@ -1831,6 +1838,24 @@ impl KeystoreFile {
                 ));
             }
             state.unknown.record_completed_recovery_check(check);
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn record_completed_recovery_lock(
+        &self,
+        call: crate::enrollment::recovery_lock::CompletedCall,
+    ) -> Result<(), KeystoreError> {
+        self.update_state(|state| {
+            if !call.belongs_to(state) || state.cloud_purged {
+                return Err(KeystoreError::Conflict(
+                    "the enrollment changed during the recovery lock check",
+                ));
+            }
+            state.unknown.insert(
+                crate::enrollment::recovery_lock::OBSERVATION_FIELD,
+                serde_json::to_value(call).expect("fixed recovery lock observation fields"),
+            );
             Ok(true)
         })
     }
