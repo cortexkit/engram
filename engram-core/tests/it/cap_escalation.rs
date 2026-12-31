@@ -658,3 +658,26 @@ fn a_page_db_whose_own_consolidated_closure_cannot_fit_is_refused_typed_with_not
         minimum
     );
 }
+
+/// When a backup is over its limit, the databases' slack decides whether they
+/// can make room or a project folder has to stay out.
+#[test]
+fn a_scattered_database_reports_what_packing_it_anew_would_save() {
+    let mut fleet = fleet("slack", 3);
+    let mut slack = |heads: &mut dyn PageDbHeadMaps| {
+        let budget =
+            PageDbClosureBudget::new(65_536, &BTreeMap::new(), Default::default()).unwrap();
+        let mut budgeted = BudgetedHeadMaps::new(heads, budget);
+        capture_pass(
+            &fleet.stage,
+            &fleet.source,
+            &fleet.plan,
+            &mut budgeted,
+            CapturePass::PageDbOnly,
+        )
+        .unwrap();
+        budgeted.fragmentation_slack()
+    };
+    assert!(slack(&mut fleet.heads) > 0);
+    assert_eq!(slack(&mut Heads::default()), 0);
+}
