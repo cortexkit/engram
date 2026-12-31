@@ -530,7 +530,7 @@ fn damage_wal_index(fixture: &Fixture) {
         .unwrap();
     let root_page: u32 = conn
         .query_row(
-            "SELECT rootpage FROM sqlite_schema WHERE name='sqlite_autoindex_session_wal_records_1'",
+            "SELECT rootpage FROM sqlite_schema WHERE name='sqlite_autoindex_session_original_wal_records_1'",
             [],
             |row| row.get(0),
         )
