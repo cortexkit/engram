@@ -10,6 +10,24 @@ fn age_last_write(rig: &Rig) -> rusqlite::Connection {
     db
 }
 
+impl Rig {
+    /// What a person does on the backup page.
+    pub(super) fn pause(&self, on: bool) {
+        self.store()
+            .with_backup_app_write(self.ks().account_id, |write| {
+                if on {
+                    write.put_pause(engram_store::BackupPause {
+                        started_at_ms: cloud::SESSION_TEST_NOW_MS.get().unwrap(),
+                        until_at_ms: None,
+                    })
+                } else {
+                    write.clear_pause().map(drop)
+                }
+            })
+            .unwrap();
+    }
+}
+
 #[test]
 fn a_lapsed_idle_chat_releases_for_the_other_computer_real_worker() {
     let _kdf = kdf();
@@ -22,13 +40,30 @@ fn a_lapsed_idle_chat_releases_for_the_other_computer_real_worker() {
     drop(age_last_write(&rig));
     session_fix_acquire(&rig.state, &rig.target, *b"other-lease-chat");
     let start = cloud::SESSION_TEST_NOW_MS.get().unwrap();
-    let mut scheduler = SessionWriterScheduler::default();
-    for seconds in [0, 31, 62, 93] {
-        cloud::SESSION_TEST_NOW_MS.set(Some(start + seconds * 1_000));
-        rig.state
-            .session_writer_scheduler_tick(&rig.target, &mut scheduler);
-    }
+    let ticks = |start: u64| {
+        let mut scheduler = SessionWriterScheduler::default();
+        for seconds in [0, 31, 62, 93] {
+            cloud::SESSION_TEST_NOW_MS.set(Some(start + seconds * 1_000));
+            rig.state
+                .session_writer_scheduler_tick(&rig.target, &mut scheduler);
+        }
+    };
+    ticks(start);
     assert_eq!(rig.lease(), Some(engram_store::LeaseState::Inactive));
+
+    // If the answer to that release had been lost, the next look finds that
+    // nobody holds the chat, and doesn't bind it only to release it again.
+    rusqlite::Connection::open(rig.path.join("store.db"))
+        .unwrap()
+        .execute(
+            "UPDATE lease_state SET state='local_only',loss_cause='expired' WHERE session_ref=?1",
+            [rig.id],
+        )
+        .unwrap();
+    let sent = rig.requests(|| ticks(start + 100_000));
+    let sent: Vec<_> = sent.iter().filter_map(operation).collect();
+    assert!(!sent.is_empty());
+    assert!(!sent.contains(&"v3.container_bind"), "{sent:?}");
     rig.switch(&mut second);
     rig.bound();
     rig.admit((OLD + 1) * LEN, &said(OLD + 1, OLD + 2));
@@ -101,23 +136,9 @@ fn lapsed_idle_recovery_paces_600_chats_and_obeys_upload_holds_real_worker() {
             .is_empty());
         assert_eq!(rig.lease(), Some(engram_store::LeaseState::LocalOnly));
     };
-    let pause = |on| {
-        rig.store()
-            .with_backup_app_write(account, |write| {
-                if on {
-                    write.put_pause(engram_store::BackupPause {
-                        started_at_ms: start,
-                        until_at_ms: None,
-                    })
-                } else {
-                    write.clear_pause().map(drop)
-                }
-            })
-            .unwrap()
-    };
-    pause(true);
+    rig.pause(true);
     assert_held();
-    pause(false);
+    rig.pause(false);
     *rig.state.signals.test_network.lock().unwrap() = Some(Box::new(|| signals::Network::Metered));
     rig.state.signals.last.lock().unwrap().take();
     assert_held();

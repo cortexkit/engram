@@ -296,6 +296,35 @@ fn unqueued_discards_are_repaired_in_bounded_pages_only_for_backed_up_sessions()
 }
 
 #[test]
+fn only_lapsed_chats_that_have_been_quiet_are_due_newest_first() {
+    let f = Fixture::new();
+    f.store
+        .inner
+        .with_conn_fenced(|conn| {
+            for (id, written_at_ms) in [(1u8, 100), (2, 200), (3, 300), (4, 200)] {
+                conn.execute(
+                    "INSERT INTO lease_state(session_ref,state,classification_term,updated_at,loss_cause)
+                     VALUES(?1,'local_only',1,0,'expired')",
+                    [[id; 16]],
+                )?;
+                conn.execute(
+                    "INSERT INTO session_activity_v3(session_ref,written_at_ms) VALUES(?1,?2)",
+                    params![[id; 16], written_at_ms],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut due = Vec::new();
+    let mut after = None;
+    while let Some(next) = f.store.next_idle_lapsed_session(200, after).unwrap() {
+        due.push((next.0, next.1[0]));
+        after = Some(next);
+    }
+    assert_eq!(due, [(200, 2), (200, 4), (100, 1)]);
+}
+
+#[test]
 fn an_unqueued_discard_of_a_chat_that_was_handed_over_stays_local() {
     let f = Fixture::new();
     let s = &f.store;
