@@ -1462,14 +1462,12 @@ fn writable_using(
     // A higher term in a signed cloud read supersedes our locally recorded
     // lease term, but a released or expired lease still leaves the container
     // free. The driver records foreign_holder only for another device's
-    // unexpired lease, so retry once when no such loss was recorded.
+    // unexpired lease, so retry once unless it did.
     if retry_acquire
         && acquired.is_err()
         && driver.state().lease == engram_core::cloud::session_lease::LeaseState::LocalOnly
-        && store
-            .lease_loss_cause(session_ref)
-            .map_err(storage)?
-            .is_none()
+        && store.lease_loss_cause(session_ref).map_err(storage)?
+            != Some(engram_store::LeaseLossCause::ForeignHolder)
     {
         acquired = driver.acquire(false);
     }

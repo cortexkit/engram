@@ -466,11 +466,17 @@ impl<T: LeaseTransport> LeaseDriver<T> {
             }
             AcquireDecision::Superseded => {
                 let read = readback.ok_or(DriverError::Ambiguous)?;
-                let foreign = read.unexpired && read.holder != self.transport.holder();
-                self.store.put_lease_loss_cause(
-                    self.session_ref,
-                    foreign.then_some(engram_store::LeaseLossCause::ForeignHolder),
-                )?;
+                let ours = read.holder == self.transport.holder() || read.holder == [0; 16];
+                let foreign = read.unexpired && !ours;
+                // Another binding of this computer won, or nobody holds the
+                // chat. Then it is still this computer's to recover, as after
+                // an expiry, without waiting for somebody to write in it.
+                let cause = if foreign {
+                    Some(engram_store::LeaseLossCause::ForeignHolder)
+                } else {
+                    ours.then_some(engram_store::LeaseLossCause::Expired)
+                };
+                self.store.put_lease_loss_cause(self.session_ref, cause)?;
                 self.state =
                     session_lease::transition(self.state, LeaseEvent::AcquireSuperseded).state;
                 self.state.term = read.term;
@@ -2454,11 +2460,14 @@ mod tests {
 
     #[test]
     fn superseded_acquire_requires_a_live_foreign_holder() {
-        for (holder, unexpired, foreign) in [
-            ([9; 16], false, false),
-            ([1; 16], true, false),
-            ([9; 16], true, true),
+        use engram_store::LeaseLossCause::{Expired, ForeignHolder};
+        for (holder, unexpired, cause) in [
+            ([9; 16], false, None),
+            ([1; 16], true, Some(Expired)),
+            ([0; 16], false, Some(Expired)),
+            ([9; 16], true, Some(ForeignHolder)),
         ] {
+            let foreign = cause == Some(ForeignHolder);
             let (_dir, store) = store();
             let calls = Arc::new(Mutex::new(Vec::new()));
             let read = LeaseRead {
@@ -2479,7 +2488,7 @@ mod tests {
             assert_eq!(driver.state().term, 7);
             assert_eq!(
                 store.lease_loss_cause([8; 16]).unwrap(),
-                foreign.then_some(engram_store::LeaseLossCause::ForeignHolder),
+                cause,
                 "holder={holder:?} unexpired={unexpired}"
             );
             if !foreign {
