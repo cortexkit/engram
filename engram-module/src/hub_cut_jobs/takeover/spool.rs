@@ -67,14 +67,13 @@ pub(super) fn check_free_space(
     needed: u64,
     free_space: impl FnOnce(&Path) -> io::Result<u64>,
 ) -> Result<()> {
-    #[cfg(windows)]
     let file_directory;
     let path = match fs::symlink_metadata(root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => root.parent().unwrap_or(root),
-        #[cfg(windows)]
         Ok(metadata) if !metadata.is_dir() => {
-            // Windows queries free space with a directory. Resolve the file
-            // first so a link still measures the volume containing the DB.
+            // Windows queries free space with a directory, and on Linux only a
+            // directory answers with the limit of an XFS project quota. Resolve
+            // the file first so a link still measures the volume containing the DB.
             file_directory = fs::canonicalize(root).map_err(disk_error)?;
             file_directory.parent().unwrap_or(root)
         }

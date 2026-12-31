@@ -21,15 +21,13 @@ async fn staged_disk_shortfall_and_full_chunk_leave_live_history_untouched() {
         unreachable!()
     };
     let path = Path::new(path);
-    let measured_database = if cfg!(windows) {
-        path.parent().unwrap()
-    } else {
-        path
-    };
+    // Never the file: only its folder answers on Windows, and on Linux only the
+    // folder knows of a limit that is set for it.
+    let folder = path.parent().unwrap();
     tick(&state, store, &hub, &dir.0, |measured: &Path| {
         assert_eq!(
             measured.canonicalize().unwrap(),
-            measured_database.canonicalize().unwrap()
+            folder.canonicalize().unwrap()
         );
         // Check the real API accepts the resolved directory, including Windows
         // verbatim paths, before simulating a shortfall.
