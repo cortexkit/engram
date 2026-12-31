@@ -798,7 +798,7 @@ fn loss_below_start_refuses_but_a_missing_prefix_payload_without_loss_is_skipped
     registered(&state, CUT, &item, 3);
     let sql = db(&dir);
     sql.execute(
-        "INSERT INTO session_lost_prefixes VALUES(?1,?2,1)",
+        "INSERT INTO session_lost_prefixes(session_ref,stream,lost_through) VALUES(?1,?2,1)",
         params![SESSION, A],
     )
     .unwrap();
