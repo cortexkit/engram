@@ -132,6 +132,8 @@ pub(crate) struct SessionWriterScheduler {
     /// with yet, by `session_wait_now_ms`.
     wipe_recheck_at: Option<u64>,
     released_containers: super::container_removal::ReleasedContainers,
+    discard_scan_done: bool,
+    discard_scan_after: Option<([u8; 16], String)>,
     #[cfg(test)]
     pub(crate) before_verification: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -188,14 +190,15 @@ fn needs_lease_recovery(store: &engram_store::EngramStore, row: &engram_store::L
             .session_discard_upload_pending(row.session_ref)
             .unwrap_or(false))
         || (row.state == LeaseState::LocalOnly
-            && store.lease_loss_cause(row.session_ref).ok().flatten()
-                == Some(LeaseLossCause::Expired)
-            && store.session_wal_watermark(row.session_ref).unwrap_or(0)
-                > store
-                    .writer_uploaded_through(row.session_ref)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0))
+            && match store.lease_loss_cause(row.session_ref) {
+                Ok(Some(LeaseLossCause::Expired)) => {
+                    has_records_to_upload(store, row.session_ref)
+                        || store
+                            .session_discard_upload_pending(row.session_ref)
+                            .unwrap_or(false)
+                }
+                _ => false,
+            })
 }
 
 pub(super) fn refresh_renewal_deadlines<'a>(
@@ -268,6 +271,28 @@ impl VerificationPlan {
 }
 
 impl SessionWriterScheduler {
+    fn requeue_startup_discards(&mut self, store: &engram_store::EngramStore) {
+        if self.discard_scan_done {
+            return;
+        }
+        match store.requeue_unqueued_session_discards(
+            self.discard_scan_after
+                .as_ref()
+                .map(|(id, stream)| (*id, stream.as_str())),
+        ) {
+            Ok(after) => {
+                self.discard_scan_done = after.is_none();
+                self.discard_scan_after = after;
+            }
+            Err(error) => {
+                static LIMIT: LogLimit = LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(%error, "could not recover unqueued cloud discards");
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn age_binding_repair_rescan(&mut self, elapsed: std::time::Duration) {
         self.binding_repair_rescan_at = self
@@ -425,15 +450,20 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
             let writer_state = Arc::clone(&state);
             let scheduler = Arc::clone(&scheduler);
             retry_at = tokio::task::spawn_blocking(move || {
-                if let Some(store) = writer_state.store.as_ref() {
-                    prune_session_discards(store);
-                }
-                let target = writer_state.cloud_target(&json!({}))?;
                 let mut scheduler = scheduler.lock().unwrap_or_else(|error| {
                     log_recovered_lock("session_scheduler");
                     scheduler.clear_poison();
                     error.into_inner()
                 });
+                if let Some(store) = writer_state.store.as_ref() {
+                    scheduler.requeue_startup_discards(store);
+                    // Give any unqueued cloud discard its chance to retain the
+                    // WAL before letting local pruning resume.
+                    if scheduler.discard_scan_done {
+                        prune_session_discards(store);
+                    }
+                }
+                let target = writer_state.cloud_target(&json!({}))?;
                 let target = match &scheduler.target {
                     Some(cached)
                         if cached.base_url == target.base_url && cached.jwt == target.jwt =>
@@ -1911,6 +1941,9 @@ impl EngramState {
         target: &cloud::CloudTarget,
         scheduler: &mut SessionWriterScheduler,
     ) {
+        if let Some(store) = self.store.as_ref() {
+            scheduler.requeue_startup_discards(store);
+        }
         let spawner = background::InlineSpawner {
             state: self,
             pending: Default::default(),
@@ -1995,6 +2028,16 @@ impl EngramState {
         // can take a look at the network.
         let hold = || *hold.get_or_init(|| gate.hold(account));
         let only_waits = |row: &engram_store::LeaseRow| {
+            if matches!(
+                row.state,
+                engram_store::LeaseState::LocalOnly | engram_store::LeaseState::Inactive
+            ) && store
+                .session_discard_upload_pending(row.session_ref)
+                .unwrap_or(false)
+                && hold().is_some()
+            {
+                return true;
+            }
             row.state == engram_store::LeaseState::Active
                 && (has_records_to_upload(store, row.session_ref)
                     || session_trim_pending(store, row.session_ref).unwrap_or(false)
@@ -2096,7 +2139,8 @@ impl EngramState {
                 self.session_lane_for(row.session_ref)
                     .has_queued_verification()
                     || (!history_errors.contains_key(&row.session_ref)
-                        && (needs_lease_recovery(store, row) || self.parked_check_due(&ks, row))
+                        && ((needs_lease_recovery(store, row) && !only_waits(row))
+                            || self.parked_check_due(&ks, row))
                         && (!matches!(
                             row.state,
                             engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain

@@ -1495,6 +1495,20 @@ impl EngramState {
                 .map_err(|error| session_writer_error(error, "writer_upload_failed"))?
         };
         let completed = writer.take_completed_uploads();
+        // A discard beyond the folded end can only be signed after its tails
+        // are folded. Once the fold covers it, leave the floor to compaction.
+        let fold_for_discard = first_copy_through.is_none()
+            && (!completed.is_empty()
+                || base
+                    .token
+                    .as_ref()
+                    .is_some_and(|(_, token)| !token.body.tails.is_empty()))
+            && store
+                .session_discard_needs_covering_fold(session_ref, writer.fold_last_seq())
+                .map_err(store_error)?
+            && session_plane_version(target).is_ok_and(|version| {
+                engram_core::session_plane::require_session_retention_plane(version).is_ok()
+            });
         // Unfinished trim work needs ordinary folds even when no new tails
         // arrive. Each compaction step adds a header to the cloud's header
         // interval, and once the interval is full only a fold, whose marker
@@ -1509,6 +1523,7 @@ impl EngramState {
             && completed.is_empty()
             && !force_fold
             && !fold_for_trim
+            && !fold_for_discard
         {
             writer.persist_fold_state(store).map_err(store_error)?;
             // No ordinary fold is due, so this pass may take one bounded
@@ -1626,6 +1641,7 @@ impl EngramState {
             || local_backlog.is_some()
             || writer.fold_due(now)
             || force_fold
+            || fold_for_discard
             || header_interval_full(&status);
         if fold_due {
             // A direct local fold covers its bounded durable suffix, whereas a

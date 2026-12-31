@@ -452,9 +452,29 @@ pub(crate) fn verify_local_session_extension(
         },
     )
     .map_err(takeover_mismatch)?;
+    let mut discard_above_head = false;
     for (label, (floor, _)) in local_floors {
-        if floor > heads.get(label).copied().unwrap_or(0) {
-            return Err(takeover_mismatch("local floor is above the cloud head"));
+        let cloud_end = heads.get(label).copied().unwrap_or(0);
+        if floor > cloud_end {
+            let cloud = running.get(label).cloned().unwrap_or_default();
+            let local = store
+                .session_discard_cloud_prefix(
+                    session_ref,
+                    label,
+                    floor,
+                    cloud_end,
+                    token.body.last_seq,
+                )
+                .map_err(store_error)?;
+            if local.is_none_or(|local| {
+                local.sha_chaining != cloud.chaining_value() || local.sha_tail != cloud.tail()
+            }) {
+                return Err(takeover_mismatch(format!(
+                    "local floor is above the cloud head for {label}: no matching discard and indexed cloud prefix"
+                )));
+            }
+            discard_above_head = true;
+            continue;
         }
         let cloud_floor = retention
             .iter()
@@ -466,6 +486,15 @@ pub(crate) fn verify_local_session_extension(
                 "local floor is not a cloud record boundary",
             ));
         }
+    }
+    if discard_above_head
+        && !store
+            .session_discard_suffix_is_contiguous(session_ref, token.body.last_seq)
+            .map_err(store_error)?
+    {
+        return Err(takeover_mismatch(
+            "local discard is above the cloud head and unsent history is missing",
+        ));
     }
     for label in local_ends.keys() {
         // A local suffix must start after the cloud sequence head, not occupy

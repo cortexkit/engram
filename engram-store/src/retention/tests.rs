@@ -259,6 +259,59 @@ fn inactive_cloud_discard_queues_new_work_and_upgrades_local_only_replays() {
 }
 
 #[test]
+fn unqueued_discards_are_repaired_in_bounded_pages_only_for_backed_up_sessions() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let streams: Vec<_> = (0..65).map(|i| format!("reserved:s{i:02}")).collect();
+    for stream in &streams {
+        append(s, stream, b"message");
+        s.discard_session_stream(SESSION, stream, false, false)
+            .unwrap();
+    }
+    assert_eq!(s.requeue_unqueued_session_discards(None).unwrap(), None);
+    assert!(!s.session_discard_upload_pending(SESSION).unwrap());
+
+    s.put_writer_uploaded_through(SESSION, 65).unwrap();
+    let mut after = None;
+    for bound in [32, 64, 65] {
+        after = s
+            .requeue_unqueued_session_discards(
+                after
+                    .as_ref()
+                    .map(|(id, stream): &([u8; 16], String)| (*id, stream.as_str())),
+            )
+            .unwrap();
+        for (i, stream) in streams.iter().enumerate() {
+            assert_eq!(
+                s.session_cloud_discard_target(SESSION, stream).unwrap(),
+                (i < bound).then_some(7)
+            );
+        }
+    }
+    assert!(after.is_none());
+    assert!(s.requeue_unqueued_session_discards(None).unwrap().is_none());
+}
+
+#[test]
+fn a_discard_requests_a_covering_fold_only_for_an_uploaded_unfolded_target() {
+    let f = Fixture::new();
+    let s = &f.store;
+    append(s, STREAM, b"a");
+    mirror(s, &state(1, 1));
+    append(s, STREAM, b"b");
+    append(s, STREAM, b"c");
+    s.discard_session_stream(SESSION, STREAM, true, false)
+        .unwrap();
+    append(s, "reserved:peer", b"still local");
+
+    assert!(!s.session_discard_needs_covering_fold(SESSION, 2).unwrap());
+    assert!(s.session_discard_needs_covering_fold(SESSION, 3).unwrap());
+    mirror(s, &state(3, 3));
+    assert!(s.session_discard_upload_pending(SESSION).unwrap());
+    assert!(!s.session_discard_needs_covering_fold(SESSION, 3).unwrap());
+}
+
+#[test]
 fn discard_handed_off_source_still_respects_local_hub_reservations() {
     let f = Fixture::new();
     let s = &f.store;

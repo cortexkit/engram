@@ -13,6 +13,10 @@ pub(crate) const DISCARD_MIGRATION: Migration = Migration {
 };
 
 const PRUNE_BATCH: u32 = 64;
+const DISCARD_REQUEUE_BATCH: u32 = 32;
+const QUEUED_DISCARDS_SQL: &str = "SELECT stream,target FROM session_discard_requests d
+    JOIN session_trim_requests t USING(session_ref,stream)
+    WHERE d.session_ref=?1 AND t.requested_floor>=d.target";
 
 /// Let the clean-up of a deleted stream, if there is one, start over.
 pub(crate) fn restart_discard(
@@ -258,7 +262,7 @@ impl EngramStore {
                     Some("takeover_verify" | "acquire_ambiguous" | "ambiguous" | "uncertain") if !same_floor => {
                         return Err(store_conflict("lease_acquiring"));
                     }
-                    Some("active" | "inactive" | "parked") => true,
+                    Some("active" | "inactive" | "parked" | "local_only") => true,
                     _ => false,
                 }
             } else {
@@ -309,17 +313,121 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// Requeue an older discard that hid bytes locally in a backed-up session
+    /// without recording a cloud request. Continue from the returned key.
+    pub fn requeue_unqueued_session_discards(
+        &self,
+        after: Option<([u8; 16], &str)>,
+    ) -> Result<Option<([u8; 16], String)>, EngramStoreError> {
+        // An empty blob sorts before any valid session reference, including zero.
+        let (after_session, after_stream) = after
+            .as_ref()
+            .map_or((&[][..], ""), |(id, stream)| (id.as_slice(), *stream));
+        self.with_conn_fenced(|conn| {
+            let mut query = conn.prepare(
+                "SELECT d.session_ref,d.stream,d.target FROM session_discard_requests d
+                 JOIN session_local_only_floors o USING(session_ref,stream)
+                 JOIN session_stream_floors f USING(session_ref,stream)
+                 JOIN writer_upload_watermarks w USING(session_ref)
+                 WHERE (d.session_ref,d.stream)>(?1,?2) AND f.floor=d.target
+                   AND w.uploaded_through>0 AND NOT EXISTS (
+                     SELECT 1 FROM session_trim_requests t WHERE t.session_ref=d.session_ref
+                     AND t.stream=d.stream AND t.requested_floor>=d.target)
+                 ORDER BY d.session_ref,d.stream LIMIT ?3",
+            )?;
+            let rows = query
+                .query_map(
+                    params![after_session, after_stream, DISCARD_REQUEUE_BATCH],
+                    |r| {
+                        Ok((
+                            fixed_bytes(r.get(0)?, "bad discard session")?,
+                            r.get::<_, String>(1)?,
+                            get_unsigned(r, 2)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (session, stream, target) in &rows {
+                if !cut_fence(conn, *session)?.is_some_and(|(_, handed_off)| handed_off) {
+                    request_floor(conn, *session, stream, *target)?;
+                }
+            }
+            if rows.len() < DISCARD_REQUEUE_BATCH as usize {
+                return Ok(None);
+            }
+            Ok(rows
+                .into_iter()
+                .last()
+                .map(|(session, stream, _)| (session, stream)))
+        })
+    }
+
+    /// Proof for taking over a discard whose local floor is past the cloud
+    /// end. Ordinary reads must still hide index entries below that floor.
+    pub fn session_discard_cloud_prefix(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        floor: u64,
+        cloud_end: u64,
+        cloud_last_seq: u64,
+    ) -> Result<Option<SessionStreamMidstate>, EngramStoreError> {
+        self.with_visible_hub_history(session, |conn| {
+            if cloud_target(conn, session, stream)? != Some(floor) {
+                return Ok(None);
+            }
+            if cloud_end == 0 {
+                return Ok(Some(SessionStreamMidstate {
+                    sha_chaining: engram_core::session_index::RunningSha256::new().chaining_value(),
+                    sha_tail: Vec::new(),
+                }));
+            }
+            conn.query_row(
+                "SELECT sha_chaining,sha_tail FROM session_record_index
+                 WHERE session_ref=?1 AND stream=?2 AND end_offset=?3 AND seq<=?4",
+                params![
+                    session,
+                    stream,
+                    sql_u64(cloud_end)?,
+                    sql_u64(cloud_last_seq)?
+                ],
+                |row| {
+                    Ok(SessionStreamMidstate {
+                        sha_chaining: fixed_bytes(row.get(0)?, "bad chaining")?,
+                        sha_tail: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// A discard can leave a local sequence floor past the last retained WAL
+    /// row. Do not promise to upload such a suffix if an old prune removed it.
+    pub fn session_discard_suffix_is_contiguous(
+        &self,
+        session: [u8; 16],
+        after: u64,
+    ) -> Result<bool, EngramStoreError> {
+        self.with_visible_hub_history(session, |conn| {
+            let end: u64 =
+                conn.query_row(SESSION_WAL_HEAD_SQL, [session], |row| get_unsigned(row, 0))?;
+            let count: u64 = conn.query_row(
+                "SELECT COUNT(*) FROM session_wal_records WHERE session_ref=?1 AND seq>?2",
+                params![session, sql_u64(after)?],
+                |row| get_unsigned(row, 0),
+            )?;
+            Ok(end > after && count == end - after)
+        })
+    }
+
     pub fn session_discard_upload_pending(
         &self,
         session: [u8; 16],
     ) -> Result<bool, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
-                let mut q = conn.prepare(
-                    "SELECT stream,target FROM session_discard_requests d
-                JOIN session_trim_requests t USING(session_ref,stream)
-                WHERE d.session_ref=?1 AND t.requested_floor>=d.target",
-                )?;
+                let mut q = conn.prepare(QUEUED_DISCARDS_SQL)?;
                 let mut targets = q.query_map(params![session], |r| {
                     Ok((r.get::<_, String>(0)?, get_unsigned(r, 1)?))
                 })?;
@@ -345,6 +453,47 @@ impl EngramStore {
                     "SELECT EXISTS(SELECT 1 FROM writer_fold_state WHERE session_ref=?1 AND compaction_cursor IS NOT NULL)",
                     [session], |r| r.get(0),
                 )
+            })
+            .map_err(Into::into)
+    }
+
+    /// Compaction can sign a discard only once a fold covers the stream end
+    /// it names. Check whether the uploaded suffix can provide that coverage.
+    pub fn session_discard_needs_covering_fold(
+        &self,
+        session: [u8; 16],
+        uploaded_through: u64,
+    ) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut query = conn.prepare_cached(QUEUED_DISCARDS_SQL)?;
+                let mut rows = query.query(params![session])?;
+                let Some(mut row) = rows.next()? else {
+                    return Ok(false);
+                };
+                let confirmed = confirmed_state(conn, session)?;
+                let wal_end: u64 =
+                    conn.query_row(SESSION_WAL_HEAD_SQL, [session], |row| get_unsigned(row, 0))?;
+                loop {
+                    let stream: String = row.get(0)?;
+                    let target: u64 = get_unsigned(row, 1)?;
+                    let folded = confirmed
+                        .as_ref()
+                        .and_then(|state| state.streams.iter().find(|s| s.label == stream))
+                        .map_or(0, |s| s.end);
+                    if folded < target
+                        && (uploaded_through >= wal_end
+                            || covered_offset(conn, session, &stream, uploaded_through)?
+                                .unwrap_or(0)
+                                >= target)
+                    {
+                        return Ok(true);
+                    }
+                    let Some(next) = rows.next()? else {
+                        return Ok(false);
+                    };
+                    row = next;
+                }
             })
             .map_err(Into::into)
     }

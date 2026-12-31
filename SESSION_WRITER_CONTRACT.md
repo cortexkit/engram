@@ -647,14 +647,17 @@ Pinned requests and replies are in
 A discard without backup or on a closed handed-off source stays local. A
 handed-off source respects its local hub reservations; it does not wait for
 another holder to update its old signed cloud mirror. With backup, an active,
-inactive or parked writer queues a cloud discard. It signs the floor in a
+inactive, local-only or parked writer queues a cloud discard. It signs the floor in a
 format-3 retention fold once it holds the lease. The call does not take a lease,
 wait for the cloud or probe its format version. Replaying at the same end
 repairs a missing cloud request for a prior local discard when the lease state
 allows it and no cut reserves the container; it does not reset local pruning.
 A new discard while lease authority is uncertain still refuses `lease_acquiring`.
-Signing waits until format 3 is available. The local prune runs in bounded
-batches and resumes after restart.
+Signing waits until format 3 is available. A waiting discard brings a lapsed
+lease back without waiting for the idle window or the idle recovery cadence.
+At startup the writer requeues older unqueued discards in backed-up sessions in
+bounded batches. The local prune also runs in bounded batches and resumes after
+restart.
 
 The queued cloud discard can wait for days while another computer holds the
 session. If that computer goes on with the stream, the discard loses. When this
@@ -672,6 +675,15 @@ case:
   a new container since then.
 - The discard was never queued for the cloud. It hides the stream here and
   deletes nothing there.
+
+A queued discard can be ahead of the cloud because some discarded records had
+not uploaded. Takeover may continue if the local index proves the same running
+hash at the cloud end and the unsent WAL suffix is intact. If an earlier
+unqueued discard already pruned that history, takeover refuses when the proof
+or the suffix is missing; it does not guess about what the cloud should delete.
+Once uploaded tails cover a discard beyond the folded end, the writer folds
+them without waiting for its usual fold timer, then signs the floor in
+compaction. Both steps still obey the upload holds.
 
 A `session.trim` above the discarded end stays requested. One below it was
 replaced by the discard and isn't requested again. The replies of

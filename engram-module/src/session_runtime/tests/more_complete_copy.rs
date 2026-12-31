@@ -57,8 +57,24 @@ macro_rules! computers {
     }};
 }
 
+mod lapsed_deletion;
 mod stopped_import;
 mod unconfirmed_deletion;
+
+impl Rig {
+    /// Simulate waking after expiry, with renewal noticing the lapse before the writer.
+    fn lapse(&self) {
+        let account = self.ks().account_id;
+        let status = self.target.session_status(account, self.id).unwrap();
+        let expiry = status["expiryDoMs"].as_u64().unwrap();
+        cloud::SESSION_TEST_NOW_MS.set(Some(expiry + 1_000));
+        let runtime = self.target.session_runtime(account).unwrap();
+        runtime.lock().unwrap().expire_for_test();
+        self.state
+            .session_scheduler_tick_with_target(|| Some(self.target.clone()));
+        assert_eq!(self.lease(), Some(engram_store::LeaseState::LocalOnly));
+    }
+}
 
 impl Rig {
     /// Go on with the conversation as its module does, up to record `to`, and
