@@ -457,6 +457,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_switched_chat_without_records_does_not_count_its_retired_ones() {
+        let (dir, store) = crate::tests::store();
+        store.with_conn_fenced(|conn| conn.execute_batch(
+            "INSERT INTO session_history_generations(generation_id,session_ref) VALUES(1,X'01010101010101010101010101010101');
+             INSERT INTO session_live_generations(session_ref,generation_id) VALUES(X'01010101010101010101010101010101',1);
+             INSERT INTO session_original_wal_records(session_ref,seq,bytes) VALUES(X'01010101010101010101010101010101',5,X'01');
+             INSERT INTO lease_state(session_ref,state,classification_term,updated_at,loss_cause)
+                 VALUES(X'01010101010101010101010101010101','local_only',1,0,'expired');",
+        )).unwrap();
+        assert_eq!(
+            store.next_idle_lapsed_session(100, None).unwrap(),
+            Some((0, [1; 16])),
+            "nothing of the live history waits for an upload"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn scheduler_history_probes_seek_when_the_store_has_both_layouts() {
         let (dir, store) = crate::tests::store();
         store.with_conn_fenced(|conn| {

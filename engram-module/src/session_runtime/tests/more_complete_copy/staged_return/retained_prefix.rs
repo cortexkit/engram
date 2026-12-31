@@ -1,6 +1,7 @@
 use super::*;
 use crate::archive::{cleanup::Paths, open_with_current_keys};
 use engram_core::archive_file::ArchiveReader;
+use rusqlite::params;
 
 fn assert_archive_has_the_local_range(rig: &Rig, to: usize) {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -56,6 +57,42 @@ fn assert_archive_has_the_local_range(rig: &Rig, to: usize) {
     // Releasing an archive hands the chat off. Abort after reading the file
     // so the same computer can still trim and discard the chat.
     assert_eq!(cut("cut.abort")["reservationDropped"], true);
+}
+
+/// Without the last record before the cloud's start, a read must not go on with
+/// the cloud's bytes as if they followed.
+fn assert_a_gap_before_the_cloud_part_is_not_skipped(rig: &Rig, start: usize) {
+    let db = rusqlite::Connection::open(rig.path.join("store.db")).unwrap();
+    let row = params![rig.id, start as i64];
+    let bytes: Vec<u8> = db
+        .query_row(
+            "SELECT bytes FROM session_generation_wal_records WHERE session_ref=?1 AND seq=?2",
+            row,
+            |row| row.get(0),
+        )
+        .unwrap();
+    let set = |bytes: Option<&[u8]>| {
+        let sql = match bytes {
+            Some(_) => {
+                "INSERT INTO session_generation_wal_records(generation_id,session_ref,seq,bytes)
+                 SELECT generation_id,session_ref,?2,?3 FROM session_live_generations WHERE session_ref=?1"
+            }
+            None => {
+                "DELETE FROM session_generation_wal_records WHERE session_ref=?1 AND seq=?2 AND ?3 IS NULL"
+            }
+        };
+        let changed = db
+            .execute(sql, params![rig.id, start as i64, bytes])
+            .unwrap();
+        assert_eq!(changed, 1);
+    };
+    set(None);
+    let read = rig.door(
+        "session.read",
+        json!({"fromOffset":(start - 2) * LEN,"limit":3 * LEN}),
+    );
+    assert_eq!(read["error"], "unavailable", "{read}");
+    set(Some(&bytes));
 }
 
 #[test]
@@ -203,6 +240,24 @@ fn returning_session(start: usize) {
             rig.door("session.read", json!({"fromOffset":LEN,"limit":LEN}))["bytes"],
             hex_bytes(&said(1, 2))
         );
+        assert_a_gap_before_the_cloud_part_is_not_skipped(&rig, start);
+
+        // A trim beyond the cloud's start ends the difference between the two.
+        let start = start + 1;
+        rig.door(
+            "session.checkpoint",
+            json!({"start":start * LEN,"end":(END + 2) * LEN}),
+        );
+        rig.door("session.trim", json!({"floor":start * LEN}));
+        rig.settle();
+        rig.tick();
+        assert_eq!(rig.signed_floor(), start);
+        assert_eq!(rig.floor(), start);
+        assert!(rig
+            .store()
+            .read_held_session_wal(rig.id, 2)
+            .unwrap()
+            .is_none());
     }
 
     assert_eq!(

@@ -297,6 +297,28 @@ fn unqueued_discards_are_repaired_in_bounded_pages_only_for_backed_up_sessions()
 }
 
 #[test]
+fn a_later_cloud_start_is_familiar_only_with_the_same_running_hash() {
+    let signed = |chaining: u8, tail: &[u8]| SessionStream {
+        label: STREAM.into(),
+        floor: 100,
+        end: 200,
+        sha_chaining: [chaining; 32],
+        sha_tail: tail.to_vec(),
+    };
+    let state = SessionConfirmedState {
+        last_seq: 2,
+        streams: vec![signed(1, b"tail")],
+        reservations: Vec::new(),
+    };
+    let familiar = |other: &SessionStream| {
+        confirmed_split_start(Some(&state), STREAM, 40, Some(other)).is_some()
+    };
+    assert!(familiar(&signed(1, b"tail")));
+    assert!(!familiar(&signed(2, b"tail")));
+    assert!(!familiar(&signed(1, b"other")));
+}
+
+#[test]
 fn a_discard_requests_a_covering_fold_only_for_an_uploaded_unfolded_target() {
     let f = Fixture::new();
     let s = &f.store;
