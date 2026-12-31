@@ -387,18 +387,16 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(error) => return Some(crate::internal_error(&path, &error)),
     };
     // Daemons wait for every active computer to read RecoveryRenew before they
-    // offer to move backup recovery to the vault's recovery key. Older daemons
-    // ignore this member.
-    let recovery_renew_readers_pending = match rows
-        .devices_below_control_reader(rows_sql::control_reader::RECOVERY_RENEW_CONTROL_READER)
-    {
-        Ok(devices) => devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
-        Err(error) => return Some(crate::internal_error(&path, &error)),
-    };
-    let recovery_lock_readers_pending = match rows
-        .devices_below_control_reader(rows_sql::control_reader::RECOVERY_LOCK_CONTROL_READER)
-    {
-        Ok(devices) => devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
+    // offer to move backup recovery to the vault's recovery key, and to read
+    // RecoveryLock before one is added. Older daemons ignore these members.
+    let [recovery_renew_readers_pending, recovery_lock_readers_pending] = match rows
+        .devices_below_control_readers([
+            rows_sql::control_reader::RECOVERY_RENEW_CONTROL_READER,
+            rows_sql::control_reader::RECOVERY_LOCK_CONTROL_READER,
+        ]) {
+        Ok(pending) => {
+            pending.map(|devices| devices.iter().map(|device| hex(device)).collect::<Vec<_>>())
+        }
         Err(error) => return Some(crate::internal_error(&path, &error)),
     };
     let (sweep_halted, v3, state_counts, backup_wipe_draining) =

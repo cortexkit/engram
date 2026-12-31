@@ -242,8 +242,9 @@ fn g1a_ordinary_request_reads_do_not_grow_with_schema_inventory() {
     // data; the check itself looks up the device's one roster row, which is
     // part of the count. Then come the
     // state registers, roster, control head and pending reseed acknowledgments.
-    // The RecoveryRenew compatibility check adds two reads: the device's
-    // v2_roster row and its v2_roster_keys binding. It has not reported a
+    // What each device's program can read is one query for both kinds of
+    // record that need it. It adds two reads: the device's v2_roster row and its
+    // v2_roster_keys binding. It has not reported a
     // control reader, so v2_control_readers contributes no row. Bookkeeping
     // reads one account snapshot; alarm rearm rechecks the incarnation after
     // reading runtime alarm and purge state. Object counts reuse the

@@ -1,4 +1,5 @@
-use super::{fixed, RowsError, SqlBackend, SqlParam, SqlRows, V2RosterSqlRow, R};
+use super::{fixed, RowsError, SqlBackend, SqlParam, SqlRows, R};
+use serde::Deserialize;
 
 /// First control-chain reader that can decode `DeleteGenerations`.
 pub const DELETE_GENERATIONS_CONTROL_READER: u32 = 1;
@@ -38,18 +39,43 @@ impl<B: SqlBackend> SqlRows<B> {
 
     /// An unbound device or a device whose current key has not reported also blocks the append.
     pub(crate) fn devices_below_control_reader(&self, minimum: u32) -> R<Vec<[u8; 16]>> {
+        let [devices] = self.devices_below_control_readers([minimum])?;
+        Ok(devices)
+    }
+
+    /// The same for several minimums with one read of the roster.
+    pub(crate) fn devices_below_control_readers<const N: usize>(
+        &self,
+        minimums: [u32; N],
+    ) -> R<[Vec<[u8; 16]>; N]> {
+        let highest = minimums.iter().copied().max().unwrap_or(0);
         let rows = self
             .counting()
-            .query_typed::<V2RosterSqlRow>(
-                "SELECT r.device FROM v2_roster r \
+            .query_typed::<ReaderRow>(
+                "SELECT r.device,COALESCE(c.control_reader,0) AS control_reader FROM v2_roster r \
                  LEFT JOIN v2_roster_keys k ON k.device=r.device \
                  LEFT JOIN v2_control_readers c ON c.pubkey=k.pubkey \
-                 WHERE c.control_reader IS NULL OR c.control_reader<? ORDER BY r.device",
-                &[SqlParam::Integer(i64::from(minimum))],
+                 WHERE COALESCE(c.control_reader,0)<? ORDER BY r.device",
+                &[SqlParam::Integer(i64::from(highest))],
             )
             .map_err(RowsError::Storage)?;
-        rows.iter()
-            .map(|row| fixed(row.device.clone(), "device"))
-            .collect()
+        let mut below = [const { Vec::new() }; N];
+        for row in rows {
+            let device = fixed(row.device.clone(), "device")?;
+            for (devices, minimum) in below.iter_mut().zip(minimums) {
+                if row.control_reader < i64::from(minimum) {
+                    devices.push(device);
+                }
+            }
+        }
+        Ok(below)
     }
+}
+
+#[derive(Deserialize)]
+struct ReaderRow {
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+    /// 0 for an unbound device and for one that has not reported.
+    control_reader: i64,
 }
