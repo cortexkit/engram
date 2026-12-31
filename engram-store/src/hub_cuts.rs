@@ -2643,6 +2643,7 @@ pub(crate) fn prune_uploaded_wal(
     conn: &rusqlite::Connection,
     session: [u8; 16],
     retention_floor: u64,
+    local_prefixes: &[retention::LocalWalPrefix],
 ) -> rusqlite::Result<()> {
     let history = resolve_history(conn, HistoryScope::Live(session))?;
     let HistoryTables {
@@ -2691,9 +2692,22 @@ pub(crate) fn prune_uploaded_wal(
     } else {
         String::new()
     };
-    conn.execute(
-        &format!(
-            "DELETE FROM {target} AS w WHERE {generation}w.session_ref=?1 AND w.seq<?2
+    let keep_prefixes = if local_prefixes.is_empty() {
+        String::new()
+    } else {
+        // The signed head cannot supply these records when a reader needs them.
+        format!(
+            "AND NOT EXISTS (
+            SELECT 1 FROM {index} i JOIN json_each(?3) p
+              ON i.stream=json_extract(p.value,'$.stream')
+            WHERE i.session_ref=w.session_ref AND i.seq=w.seq
+              AND i.end_offset>json_extract(p.value,'$.from')
+              AND i.end_offset<=json_extract(p.value,'$.through')
+        )"
+        )
+    };
+    let mut prune = conn.prepare(&format!(
+        "DELETE FROM {target} AS w WHERE {generation}w.session_ref=?1 AND w.seq<?2
         AND NOT EXISTS (SELECT 1 FROM session_hub_payload_pins p WHERE p.session_ref=w.session_ref)
         AND NOT EXISTS (
             SELECT 1 FROM session_cut_containers i
@@ -2702,12 +2716,18 @@ pub(crate) fn prune_uploaded_wal(
             WHERE i.session_ref=w.session_ref AND i.cut_id IN ({pinning_cuts})
                  {same_generation}
                 AND r.end_offset>COALESCE(f.floor,0)
-        )",
-            target = wal.table,
-            generation = wal.filter("w")
-        ),
-        params![session, sql_u64(retention_floor)?],
-    )?;
+         ) {keep_prefixes}",
+        target = wal.table,
+        generation = wal.filter("w")
+    ))?;
+    let floor = sql_u64(retention_floor)?;
+    if local_prefixes.is_empty() {
+        prune.execute(params![session, floor])?;
+    } else {
+        let prefixes = serde_json::to_string(local_prefixes)
+            .map_err(|error| index_error(&error.to_string()))?;
+        prune.execute(params![session, floor, prefixes])?;
+    }
     Ok(())
 }
 
@@ -3514,18 +3534,10 @@ impl EngramStore {
                 }
                 return Ok(HubManifestInstall::Ready);
             }
-            let mode = receiver_mode::mode_for_install(conn, id)?;
+            let mode = receiver_mode::mode_for_install(conn, id, &sessions)?;
             let jobs = mode.jobs();
             let streams = mode.streams();
             for &session in &sessions {
-                let replaced: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_live_generations WHERE session_ref=?1)",
-                    params![session],
-                    |r| r.get(0),
-                )?;
-                if mode == ReceiverMode::InPlace && replaced {
-                    return Err(store_conflict("cut_import_conflict"));
-                }
                 if retention::has_compaction_plan(conn, session)? {
                     return Ok(HubManifestInstall::CompactionInFlight);
                 }

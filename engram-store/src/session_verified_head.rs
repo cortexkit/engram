@@ -127,8 +127,51 @@ pub(crate) fn matches_head_and_index(
         "SELECT EXISTS(SELECT 1 FROM session_protected_unions WHERE session_ref=?1 AND token_seq=?2 AND token_object_id=?3)",
         params![session, sql_u64(receipt.token_seq)?, receipt.token_id], |r| r.get(0),
     )?;
-    Ok(union_matches
-        && index_streams(conn, session, receipt.covered_seq)?.as_ref() == Some(&receipt.streams))
+    if !union_matches {
+        return Ok(false);
+    }
+    let Some(local) = index_streams(conn, session, receipt.covered_seq)? else {
+        return Ok(false);
+    };
+    if local == receipt.streams {
+        return Ok(true);
+    }
+    if local.len() != receipt.streams.len() {
+        return Ok(false);
+    }
+    let mut confirmed = None;
+    for (local, proof) in local.iter().zip(&receipt.streams) {
+        if local.label != proof.label || local.end != proof.end || local.digest != proof.digest {
+            return Ok(false);
+        }
+        if local.floor == proof.floor {
+            continue;
+        }
+        let Some((floor, state)) = &proof.floor else {
+            return Ok(false);
+        };
+        let local_floor = local.floor.as_ref().map_or(0, |(floor, _)| *floor);
+        if local_floor >= *floor {
+            return Ok(false);
+        }
+        if confirmed.is_none() {
+            confirmed = Some(retention::confirmed_state(conn, session)?);
+        }
+        if retention::confirmed_split_start(
+            confirmed.as_ref().and_then(Option::as_ref),
+            &local.label,
+            local_floor,
+            None,
+        )
+        .is_none_or(|signed| {
+            signed.floor != *floor
+                || signed.sha_chaining != state.sha_chaining
+                || signed.sha_tail != state.sha_tail
+        }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn install(

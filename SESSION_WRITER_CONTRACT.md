@@ -1112,6 +1112,12 @@ report a higher floor. An accepted import that brought back a part below the
 floor of the signed cloud commit drops this computer's cloud records of the
 session, so that the next bind compares the two copies before anything is
 written. Clients reading an older reply with no `floor` treat it as `0`.
+If the copies agree and only the cloud copy starts later, the staged receiver
+continues that backup with its signed start unchanged. The earlier records
+stay readable on this computer and go into a later move or archive from here,
+but folds and lease reacquisition do not put them back in the cloud. A trim
+here up to that signed start removes the local records without another cloud
+trim; a trim beyond it follows the normal signed trim path.
 If the floor has already moved past an accepted cut's end, holding that stream in
 a later accept does not make the older `cut.read` readable: it still answers
 `unavailable`.
