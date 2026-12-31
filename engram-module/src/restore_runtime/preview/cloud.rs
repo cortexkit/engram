@@ -134,7 +134,19 @@ impl Gateway {
             (StatusCode::TOO_MANY_REQUESTS, _) => {
                 Failure::RateLimited(error.and_then(|e| e.retry_after_ms))
             }
-            _ => Failure::Unreachable,
+            // The probe asks without a proof and is refused this way.
+            (StatusCode::FORBIDDEN, _) => Failure::Unreachable,
+            _ => {
+                static LIMIT: engram_store::LogLimit = engram_store::LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(
+                        status = status.as_u16(),
+                        code = code.unwrap_or("none"),
+                        "the cloud refused a restore preview; it counts as unreachable"
+                    );
+                }
+                Failure::Unreachable
+            }
         }
     }
 

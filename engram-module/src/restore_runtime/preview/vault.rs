@@ -1,6 +1,7 @@
 use super::{Backup, Failure, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use engram_core::restore_preview::TOKEN_AUD;
+use engram_store::LogLimit;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -69,9 +70,9 @@ impl Vault {
 pub(super) async fn connect(path: &Path) -> Result<Vault> {
     tokio::time::timeout(VAULT_CALL, crate::hub_keys::connect_claimed(path))
         .await
-        .map_err(|_| Failure::Unreachable)?
+        .map_err(|_| no_answer("timed out while connecting to CortexKit"))?
         .map(Vault::Live)
-        .map_err(|_| Failure::Unreachable)
+        .map_err(|_| no_answer("no connection to CortexKit"))
 }
 
 async fn call(vault: &Vault, request: Value) -> Result<Zeroizing<Vec<u8>>> {
@@ -104,7 +105,7 @@ async fn call(vault: &Vault, request: Value) -> Result<Zeroizing<Vec<u8>>> {
                     .as_ref()
                     .and_then(|v| v["retry_after_ms"].as_u64()),
             ),
-            _ => Failure::Unreachable,
+            error => no_answer(&error.to_string()),
         })
 }
 
@@ -257,6 +258,23 @@ fn refusal(code: &str, retry_after_ms: Option<u64>) -> Failure {
         "account_deletion_pending" | "account_deletion_requested" => Failure::DeletionPending,
         "not_found" | "unknown_method" => Failure::OldVault,
         "rate_limited" | "account_rate_limited" => Failure::RateLimited(retry_after_ms),
-        _ => Failure::Unreachable,
+        code => {
+            static LIMIT: LogLimit = LogLimit::new();
+            if LIMIT.allow() {
+                tracing::warn!(
+                    code,
+                    "the vault refused what a restore preview needs; it counts as unreachable"
+                );
+            }
+            Failure::Unreachable
+        }
     }
+}
+
+fn no_answer(error: &str) -> Failure {
+    static LIMIT: LogLimit = LogLimit::new();
+    if LIMIT.allow() {
+        tracing::warn!(error, "the vault did not answer a restore preview");
+    }
+    Failure::Unreachable
 }
