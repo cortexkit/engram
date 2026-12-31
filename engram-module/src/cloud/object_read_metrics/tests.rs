@@ -36,9 +36,10 @@ fn object_read_counts_isolate_every_caller_and_session_cache_hits_skip_gets() {
 
     let metrics = server.target.object_read_metrics();
     let mut expected = Snapshot::default();
+    let mut gets = 0;
     for (i, caller) in ObjectReadCaller::ALL.into_iter().enumerate() {
         cache.clear().unwrap();
-        for hits in [0, 1] {
+        for again in [false, true] {
             let fetched = session::state::read_reference_cached(
                 &server.target,
                 &ks,
@@ -49,13 +50,18 @@ fn object_read_counts_isolate_every_caller_and_session_cache_hits_skip_gets() {
             )
             .unwrap();
             assert_eq!(fetched, raw);
-            expected[i] = Counts {
-                get_attempts: 1,
-                cache_hits: hits,
-                bytes: reference.wire_len,
-            };
+            // A replacement is read back from the cloud every time.
+            let cached = again && !matches!(caller, ObjectReadCaller::ReplacementReadback);
+            let count = &mut expected[i];
+            if cached {
+                count.cache_hits += 1;
+            } else {
+                gets += 1;
+                count.get_attempts += 1;
+                count.bytes += reference.wire_len;
+            }
             assert_eq!(metrics.snapshot(), expected, "{}", caller.name());
-            assert_eq!(server.requests.lock().unwrap().len(), i + 1);
+            assert_eq!(server.requests.lock().unwrap().len(), gets);
         }
     }
     assert!(server

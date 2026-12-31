@@ -2297,7 +2297,11 @@ fn sql_conformance<B: SqlBackend>(store: &SqlStore<B>) -> Result<()> {
         .chain(activation::ALARM_INDEXES)
         .map(|(name, _)| *name)
         .collect::<BTreeSet<_>>();
-    for sql in inline_indexes {
+    let replacement_indexes = [
+        activation::REPLACEMENT_DEADLINE_INDEX,
+        activation::REPLACEMENT_RECEIPT_INDEX,
+    ];
+    for sql in inline_indexes.into_iter().chain(replacement_indexes) {
         let name = sql
             .strip_prefix(CREATE_INDEX)
             .and_then(|ddl| ddl.split_whitespace().next())

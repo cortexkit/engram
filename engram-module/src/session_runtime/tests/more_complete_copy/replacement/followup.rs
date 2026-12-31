@@ -9,9 +9,14 @@ fn tick_at(rig: &Rig, scheduler: &mut SessionWriterScheduler, now: u64) {
         .session_writer_scheduler_tick(&rig.target, scheduler);
 }
 
-/// Leave the token, and at least one referenced object, readable. Every retry
-/// of the selected object gets the same fault until the proxy rule is removed.
+/// Leave the token, and at least one referenced object, readable.
 fn interrupt_walk(rig: &Rig, fault: ProxyFault, once: bool) {
+    interrupt_walk_at(rig, 3, fault, once);
+}
+
+/// Every retry of the object that is read in place `nth` gets the same fault
+/// until the proxy rule is removed.
+fn interrupt_walk_at(rig: &Rig, nth: usize, fault: ProxyFault, once: bool) {
     let mut objects = BTreeSet::new();
     let mut blocked = None;
     rig.proxy.set_fault(Some(Box::new(move |request| {
@@ -21,7 +26,7 @@ fn interrupt_walk(rig: &Rig, fault: ProxyFault, once: bool) {
         if blocked.as_ref() == Some(&request.path) {
             return (!once).then_some(fault);
         }
-        if blocked.is_none() && objects.insert(request.path.clone()) && objects.len() == 3 {
+        if blocked.is_none() && objects.insert(request.path.clone()) && objects.len() == nth {
             blocked = Some(request.path.clone());
             return Some(fault);
         }
@@ -80,6 +85,47 @@ fn an_unanswered_replacement_readback_waits_instead_of_uploading_again_real_work
     assert!(!sent.iter().any(is_replace));
     assert!(!sent.iter().any(|request| request.method == "PUT"));
     assert_eq!(rig.replacement_intent(), None);
+    assert_eq!(rig.container().unwrap().head, head);
+    rig.proxy.set_fault(None);
+    second.close();
+    rig.close();
+}
+
+#[test]
+fn an_unanswered_read_of_any_object_keeps_the_replacement_open_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _folds = SmallFolds::new();
+    let _clock = RecoveryClock;
+    let now = session_wall_now_ms();
+    cloud::SESSION_TEST_NOW_MS.set(Some(now));
+    let (mut rig, mut second) = computers!(*b"repl-any-object-");
+    prepare(&mut rig, &mut second);
+    rig.bound();
+    rig.settle();
+    let intent = rig.replacement_intent().unwrap();
+    let head = rig.container().unwrap().head;
+    let mut scheduler = SessionWriterScheduler::default();
+    let fault = ProxyFault::Status(503);
+    let mut interrupted = 0;
+    for tick in 0.. {
+        assert!(tick < 60, "stopped after {interrupted} objects");
+        interrupt_walk_at(&rig, interrupted + 1, fault, false);
+        // Half a minute is the shortest time between two looks.
+        let at = now + tick * 31_000;
+        let sent = rig.requests(|| tick_at(&rig, &mut scheduler, at));
+        if sent.iter().any(|request| request.fault == Some(fault)) {
+            assert_eq!(rig.replacement_intent(), Some(intent.clone()), "{sent:?}");
+            interrupted += 1;
+            // The pause between two looks has its own test.
+            let mut health = rig.state.session_progress_health.lock().unwrap();
+            health.replacement_readback_retries.clear();
+        } else if rig.replacement_intent().is_none() {
+            break;
+        }
+    }
+    // The token, its commit, the history's index and the records themselves.
+    assert!(interrupted >= 4, "only {interrupted} objects were read");
     assert_eq!(rig.container().unwrap().head, head);
     rig.proxy.set_fault(None);
     second.close();
@@ -148,6 +194,9 @@ fn unenroll_abandons_an_unsent_replacement_and_local_discard_prunes_real_worker(
     });
     assert_eq!(rig.lease(), None);
     rig.proxy.set_fault(None);
+    // Closing the state can't find the cached lease once the enrollment is
+    // gone, and Windows deletes no folder with an open file.
+    test_support::release_store_device_leases(&rig.state);
     // The erasure of the cloud account is already known locally; the
     // management operation still has to clear the enrollment and its rows.
     rig.state

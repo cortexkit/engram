@@ -4622,6 +4622,11 @@ pub(crate) mod tests {
             result.is_err(),
             "the request outlived its deadline: {result:?}"
         );
+        // On a slow computer the deadline can pass before the second request is
+        // sent; the server would then wait for it forever.
+        if let Ok(mut stream) = std::net::TcpStream::connect(address) {
+            let _ = stream.write_all(b"GET / HTTP/1.1\r\n\r\n");
+        }
         server.join().unwrap();
     }
 

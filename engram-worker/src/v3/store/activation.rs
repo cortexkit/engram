@@ -48,8 +48,8 @@ const ADD_REPLACEMENT_DEADLINE: &str =
     "ALTER TABLE v3_containers ADD COLUMN replacement_deadline INTEGER";
 const ADD_REPLACEMENT_ATTEMPT: &str =
     "ALTER TABLE v3_containers ADD COLUMN replacement_attempt BLOB";
-const REPLACEMENT_DEADLINE_INDEX: &str = "CREATE INDEX IF NOT EXISTS v3_replacement_deadline ON v3_containers(replacement_deadline,session_ref) WHERE replacement_deadline IS NOT NULL";
-const REPLACEMENT_RECEIPT_INDEX: &str = "CREATE INDEX IF NOT EXISTS v3_replacement_receipt_due ON v3_session_headers(replacement_receipt_due,session_ref) WHERE replacement_receipt_due IS NOT NULL";
+pub(super) const REPLACEMENT_DEADLINE_INDEX: &str = "CREATE INDEX IF NOT EXISTS v3_replacement_deadline ON v3_containers(replacement_deadline,session_ref) WHERE replacement_deadline IS NOT NULL";
+pub(super) const REPLACEMENT_RECEIPT_INDEX: &str = "CREATE INDEX IF NOT EXISTS v3_replacement_receipt_due ON v3_session_headers(replacement_receipt_due,session_ref) WHERE replacement_receipt_due IS NOT NULL";
 
 fn schema_error(error: Refusal) -> RowsError {
     RowsError::Storage(format!("claim schema: {}", error.code()))
