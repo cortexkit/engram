@@ -1471,6 +1471,9 @@ pub fn missing_candidates_page(
 }
 
 pub fn missing_from(s: &impl Store, candidates: Vec<Candidate>) -> Result<Vec<Candidate>> {
+    if candidates.is_empty() {
+        return Ok(vec![]);
+    }
     let mut ids: Vec<_> = candidates.iter().map(|c| c.object.id).collect();
     ids.sort_unstable();
     let mark = s.mark_for(&ids)?.ok_or(Refusal::SetCorrupt)?;

@@ -430,6 +430,185 @@ fn a_backup_that_waits_for_a_week_keeps_what_it_uploaded() {
 }
 
 #[test]
+fn unreadable_pieces_keep_their_backups_without_blocking_a_good_sibling() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xd5) else { return };
+    let stage = json!({"captureOnly": true});
+    for (seq, len) in [(3, 210_000), (4, 220_000)] {
+        f.write_module(len);
+        f.run(stage.clone()).unwrap();
+        let params = f.with(json!({"generation": seq, "testStopAfterFirstUpload": true}));
+        f.state.backup_publish(&params).unwrap_err();
+        let row = f.store().generation(Some(seq)).unwrap().unwrap();
+        let attempt = f.store().publication_attempt(seq).unwrap().unwrap();
+        let piece = super::unconfirmed_piece(f.store(), row.manifest_object_id, attempt.pub_id);
+        let wire = staging_dir_of(&f.state, &row).join(hex16(&piece));
+        std::fs::rename(&wire, wire.with_extension("saved")).unwrap();
+        std::fs::create_dir(wire).unwrap();
+    }
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert!(runtime.block_on(drain_staged_backlog(Arc::clone(&f.state), f.params.clone())));
+    assert_eq!(f.ledger(), [(1, true), (2, true), (3, false), (4, false)]);
+    assert_eq!(
+        f.store()
+            .last_publish_failure()
+            .unwrap()
+            .unwrap()
+            .generation_seq,
+        4
+    );
+
+    // The source is missing now. Carry it from the sibling that actually
+    // published, not a newer waiting backup that could not read its own data.
+    std::fs::remove_dir_all(f.home.join("mod-a/tree")).unwrap();
+    f.run(stage.clone()).unwrap();
+    assert_eq!(f.module_bytes(5), Some(200_000));
+    f.state.refresh_health_cache();
+    assert_eq!(
+        f.state.health_report().2["captureBackpressureHalted"],
+        false
+    );
+    assert_eq!(
+        f.state
+            .backup_publish(&f.with(json!({"generation": 5})))
+            .unwrap()["published"],
+        true
+    );
+    assert_eq!(f.ledger(), [(1, true), (2, true), (5, true)]);
+
+    // Three unreadable rows still close the gate, so disk problems cannot
+    // cause an unbounded queue of captures.
+    for _ in 0..3 {
+        f.run(stage.clone()).unwrap();
+    }
+    for row in f.store().list_unpublished_generations().unwrap() {
+        let journal = staging_dir_of(&f.state, &row).join("journal.bin");
+        std::fs::rename(&journal, journal.with_extension("saved")).unwrap();
+        std::fs::create_dir(journal).unwrap();
+    }
+    assert!(!runtime.block_on(drain_staged_backlog(Arc::clone(&f.state), f.params.clone())));
+    assert_eq!(f.store().unpublished_count().unwrap(), 3);
+    assert_eq!(f.state.health_report().2["captureBackpressureHalted"], true);
+}
+
+#[test]
+fn a_long_offline_resume_does_not_reopen_a_pruned_reservation() {
+    use std::sync::atomic::AtomicU64;
+
+    let _guards = serial();
+    let Some(mut f) = Fixture::new(0xd4) else {
+        return;
+    };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    f.state.settings.test_cloud_url(&proxy.url());
+    let params = f.with(json!({"workerUrl": proxy.url()}));
+    proxy.set_refusal(Some(Box::new(|r| {
+        r.json_body
+            .as_ref()
+            .and_then(|b| b["request"]["op"].as_str())
+            == Some("v3.commit_begin")
+    })));
+    f.state.backup_publish(&params).unwrap_err();
+    let rows = f.store().waiting_publication_reservations().unwrap();
+    assert_eq!(rows.len(), 1);
+    let old = &rows[0].reservation;
+    let receipts = f.store().publication_upload_receipts(old.pub_id).unwrap();
+    assert!(!receipts.is_empty());
+    let requests = proxy.take_requests();
+    assert!(requests.iter().any(|r| r.refused));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path.starts_with("/o/"))
+            .count(),
+        receipts.len()
+    );
+    proxy.set_refusal(None);
+
+    let ks = f.state.enrollment().unwrap();
+    let mut client = f.worker.client_for_account(ks.account_id).unwrap();
+    client
+        .mint_worker_token(
+            ks.account_id,
+            &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+            ks.control_head,
+            ks.account_generation,
+        )
+        .unwrap();
+    let http = engram_worker_harness::local_http_client().build().unwrap();
+    let hook = |at, body: Value| {
+        let response = http
+            .post(format!(
+                "{}/a/{}/test-v3",
+                f.worker.base_url(),
+                hex16(&ks.account_id)
+            ))
+            .bearer_auth(client.worker_token().unwrap())
+            .header("x-engram-test-now-ms", at)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 200, "{}", response.text().unwrap());
+    };
+    let offline = old.expires_at + 8 * 24 * 60 * 60 * 1_000;
+    hook(
+        old.expires_at,
+        json!({"operation":"run_alarm", "task":"PublishExpiry"}),
+    );
+    hook(
+        offline,
+        json!({"operation":"run_alarm", "task":"ResolveAbandoned"}),
+    );
+    hook(
+        offline,
+        json!({"operation":"run_alarm", "task":"PublishExpiry"}),
+    );
+    let gone = f
+        .worker
+        .account_rows(
+            ks.account_id,
+            &format!(
+                "SELECT pub_id FROM v3_reservations WHERE pub_id=x'{}'",
+                hex16(&old.pub_id),
+            ),
+        )
+        .unwrap();
+    assert!(
+        gone.is_empty(),
+        "the Worker has pruned the former reservation"
+    );
+
+    struct ResetClock;
+    impl Drop for ResetClock {
+        fn drop(&mut self) {
+            cloud::TEST_RESERVATION_CLOCK.set(None);
+        }
+    }
+    let _reset = ResetClock;
+    cloud::TEST_RESERVATION_CLOCK.set(Some(Arc::new(AtomicU64::new(offline))));
+    proxy.set_fault(Some(Box::new(move |r| {
+        (r.path.ends_with("/publish") || r.path.starts_with("/o/"))
+            .then_some(ProxyFault::ForwardAt(offline))
+    })));
+    let (code, _) = f.state.backup_publish(&params).unwrap_err();
+    assert!(
+        !proxy
+            .take_requests()
+            .iter()
+            .any(|r| r.path.ends_with("/publish")),
+        "resuming a pruned reservation must not ask the Worker to reopen it"
+    );
+    assert_eq!(code, engram_store::RESERVATION_ENDED_CODE);
+    assert_eq!(
+        f.run(json!({"workerUrl": proxy.url()})).unwrap()["published"],
+        true
+    );
+    assert_eq!(f.ledger(), [(1, true), (3, true)]);
+}
+
+#[test]
 fn an_upload_that_ran_out_of_time_never_counts_as_a_stale_dedup_map() {
     let _guards = serial();
     let Some(f) = Fixture::new(0xc9) else { return };
@@ -448,6 +627,45 @@ fn an_upload_that_ran_out_of_time_never_counts_as_a_stale_dedup_map() {
     proxy.set_fault(None);
     let reply = f.run(json!({ "workerUrl": proxy.url() })).unwrap();
     assert_eq!(reply["published"], true);
+}
+
+#[test]
+fn failed_waiting_upload_reads_quota_once_without_signing_in_again() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xd6) else { return };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    f.state.settings.test_cloud_url(&proxy.url());
+    proxy.set_refusal(Some(Box::new(|request| {
+        request
+            .json_body
+            .as_ref()
+            .and_then(|b| b["request"]["op"].as_str())
+            == Some("v3.commit_begin")
+    })));
+    let params = f.with(json!({"workerUrl": proxy.url()}));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert!(!runtime.block_on(drain_staged_backlog(Arc::clone(&f.state), params)));
+
+    let failure = f.store().last_publish_failure().unwrap().unwrap();
+    assert_eq!(failure.generation_seq, 2);
+    assert!(failure.used_bytes.is_some() && failure.quota_bytes.is_some());
+    let requests = proxy.take_requests();
+    let refused = requests
+        .iter()
+        .rposition(|request| request.refused)
+        .unwrap();
+    let after_refusal = &requests[refused + 1..];
+    let count = |method, suffix| {
+        after_refusal
+            .iter()
+            .filter(|r| r.method == method && r.path.split('?').next().unwrap().ends_with(suffix))
+            .count()
+    };
+    assert_eq!(
+        (count("GET", "/state"), count("POST", "/auth")),
+        (1, 0),
+        "{after_refusal:?}"
+    );
 }
 
 #[test]
@@ -489,6 +707,58 @@ fn repeated_upload_lapses_report_progress_until_an_upload_finishes() {
     );
     let (_, detail, _, _) = f.state.health_report_with_summary();
     assert!(!detail.contains(notice), "{detail}");
+}
+
+#[test]
+fn resumed_upload_lapse_notice_counts_already_confirmed_objects_in_the_total() {
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xd7) else { return };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    let params = f.with(json!({"workerUrl": proxy.url()}));
+    proxy.set_fault(Some(Box::new(|request| {
+        (request.method == "PUT").then_some(ProxyFault::ClaimExpired)
+    })));
+    let (code, _) = f.state.backup_publish(&params).unwrap_err();
+    assert_eq!(code, engram_store::RESERVATION_ENDED_CODE);
+    proxy.set_fault(None);
+    proxy.take_requests();
+
+    f.write_module(200_001);
+    let staged = f.run(json!({"captureOnly": true})).unwrap();
+    let seq = staged["generation"].as_u64().unwrap();
+    let mut stop = params.clone();
+    stop["testStopAfterFirstUpload"] = json!(true);
+    f.state.backup_publish(&stop).unwrap_err();
+    let claims = proxy
+        .take_requests()
+        .into_iter()
+        .filter_map(|request| request.json_body)
+        .filter(|b| b["request"]["op"] == "v3.claim_batch")
+        .map(|b| b["request"]["claims"].as_array().unwrap().len())
+        .sum::<usize>();
+    let attempt = f.store().publication_attempt(seq).unwrap().unwrap();
+    let confirmed = f
+        .store()
+        .publication_upload_receipts(attempt.pub_id)
+        .unwrap()
+        .len();
+    assert_eq!(confirmed, 1);
+    assert!(claims > confirmed);
+
+    let mut resume = params.clone();
+    resume["testLapseStoredReservation"] = json!(true);
+    let (code, _) = f.state.backup_publish(&resume).unwrap_err();
+    assert_eq!(code, engram_store::RESERVATION_ENDED_CODE);
+    assert!(proxy
+        .take_requests()
+        .iter()
+        .all(|request| request.method != "PUT"));
+    let overview = f.state.backup_overview(&f.params).unwrap();
+    let sentence = overview["sentence"].as_str().unwrap();
+    assert!(
+        sentence.contains(&format!("The last upload sent {confirmed} of {claims} ")),
+        "{sentence}"
+    );
 }
 
 #[test]

@@ -2,6 +2,74 @@ use crate::test_support::*;
 use crate::*;
 
 #[test]
+fn restore_reports_a_legacy_empty_repo_file_without_touching_its_target() {
+    use engram_core::commit::{Entry, Item, ItemKind};
+
+    let _kdf = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    let project = repos::tests::unlinked_dir(&data_home).join("shop");
+    std::fs::create_dir_all(&project).unwrap();
+    let large = project.join("large.bin");
+    std::fs::write(&large, b"already here").unwrap();
+    register_test_roots(&state, vec![project.clone()]);
+    let missing = repos::file_entry_id(&project, "large.bin");
+    let entries = [
+        Entry {
+            entry_id: missing.clone(),
+            adapter_version: 1,
+            class: 2,
+            capture_stamp: 1,
+            cursor_authority: 0,
+            items: vec![],
+        },
+        Entry {
+            entry_id: repos::file_entry_id(&project, "note.txt"),
+            adapter_version: 1,
+            class: 2,
+            capture_stamp: 1,
+            cursor_authority: 0,
+            items: vec![Item {
+                path: "note.txt".into(),
+                kind: ItemKind::File,
+                mode: 0o644,
+                raw_len: 0,
+                digest: *blake3::hash(b"").as_bytes(),
+                data: vec![],
+                symlink_target: String::new(),
+            }],
+        },
+    ];
+    let generation = stage_historical_manifest(&state, &entries).device_seq;
+    for dry_run in [true, false] {
+        let reply = state
+            .restore_run(&json!({"generation": generation, "dryRun": dry_run}))
+            .expect("an old oversized-file entry must not block other files");
+        assert!(
+            reply["report"].as_array().unwrap().iter().any(|message| {
+                message
+                    .as_str()
+                    .is_some_and(|text| text.contains("large.bin") && text.contains("too large"))
+            }),
+            "{reply}"
+        );
+        assert_eq!(std::fs::read(&large).unwrap(), b"already here");
+        assert_eq!(project.join("note.txt").is_file(), !dry_run);
+    }
+    let (code, message) = state
+        .restore_run(&json!({"generation": generation, "entry": missing}))
+        .unwrap_err();
+    assert_eq!(code, "not_found", "{message}");
+    assert!(
+        message.contains("large.bin") && message.contains("holds no copy"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(&large).unwrap(), b"already here");
+
+    drop(state);
+    std::fs::remove_dir_all(data_home).unwrap();
+}
+
+#[test]
 fn restore_refuses_colliding_normalized_keys_before_work_or_journal() {
     let _kdf_slot = crate::test_support::kdf();
     let (data_home, state) = fleet_backup_test_fixture();

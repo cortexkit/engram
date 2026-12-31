@@ -807,7 +807,15 @@ impl EngramState {
             GenerationScope::Partial
         };
         let mut absent_sources: Vec<AbsentPortableSource> = Vec::new();
+        let restore_scratch_dirs = Arc::new(
+            crate::restore_runtime::scratch::journaled_sibling_dirs(
+                store,
+                &kf.data_dir().join("restore"),
+            )
+            .map_err(store_error)?,
+        );
         for (module_id, plan, source_root) in &mut capture_set {
+            plan.restore_scratch_dirs = Arc::clone(&restore_scratch_dirs);
             // A restore marker is local to the module's data root. Omit it before
             // preflight so an absent or unreadable marker can't trigger carry.
             // Earlier backups don't record source placement; an item with this
@@ -822,6 +830,14 @@ impl EngramState {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
                     .with_workspaces(&repo_discovery.roots);
+            plan.include.retain(|entry| {
+                roots.resolve(entry.root).map_or(true, |root| {
+                    !root
+                        .join(&entry.rel_path)
+                        .ancestors()
+                        .any(|path| restore_scratch_dirs.contains(path))
+                })
+            });
             self.check_restore_recovery_paths(plan.include.iter().filter_map(|entry| {
                 roots
                     .resolve(entry.root)
@@ -872,6 +888,7 @@ impl EngramState {
                 &ks,
                 &published_base,
                 &repo_discovery.roots,
+                &mut repo_budget.carry_objects,
             )?;
             repo_budget.protected_entries = carried
                 .entries
@@ -1262,21 +1279,7 @@ impl EngramState {
                         });
                     }
                     if wants_carry_sizes {
-                        repo_budget.carry_objects = Some(
-                            base.journal
-                                .entries
-                                .iter()
-                                .filter(|(entry_id, _)| entry_id.starts_with("repo/"))
-                                .map(|(entry_id, items)| {
-                                    let objects = engram_core::staging::entry_closure(items)
-                                        .map(|reference| reference.object_id)
-                                        .collect::<std::collections::BTreeSet<_>>()
-                                        .len()
-                                        as u64;
-                                    (entry_id.clone(), objects)
-                                })
-                                .collect(),
-                        );
+                        repo_budget.carry_objects = Some(base.repo_object_counts());
                     }
                 }
                 Ok(None) => {}
@@ -1580,12 +1583,17 @@ impl EngramState {
                             refusal.used = closure_limit
                                 .saturating_add(refusal.used.saturating_sub(refusal.limit));
                             refusal.limit = closure_limit;
-                            repo_budget.refusal(
+                            let needed = refusal.used.saturating_sub(refusal.limit);
+                            let failure = repo_budget.refusal(
                                 repo_budget::RefusalGate::EntryCapture,
                                 &projection,
                                 &captured,
                                 refusal,
-                            )
+                            );
+                            if pass == engram_core::staging::CapturePass::PageDbOnly {
+                                repo_budget.omit_repo_pieces(journal, needed);
+                            }
+                            failure
                         }
                         e => (
                             "capture_failed".to_string(),
@@ -1784,6 +1792,7 @@ impl EngramState {
                 exclusion_carry.insert(entry_id.clone(), carried);
             }
         }
+        let project_file_counts = project.map(|_| super::project::file_counts(&journal));
         super::set_aside::keep_unreadable_files(&mut journal, &settings_exclusions, |entries| {
             self.carry_base_journal(store, &ks, &published_base, entries)
         });
@@ -1945,8 +1954,15 @@ impl EngramState {
             &staging_dir,
             |journal| Ok(final_projection(journal).values().sum()),
         )?;
-        let projection = final_projection(&journal);
         let mut omitted_in_place = std::collections::BTreeSet::new();
+        repo_budget::fit_entry_count(
+            &mut journal,
+            repo_budget,
+            capture_set.iter().flat_map(|(_, plan, _)| &plan.include),
+            &staging_dir,
+            &mut omitted_in_place,
+        )?;
+        let projection = final_projection(&journal);
         let repo_payload = projection
             .iter()
             .filter(|(id, _)| repo_budget.may_omit(id))
@@ -2641,11 +2657,11 @@ impl EngramState {
         let page_db_status = std::mem::take(&mut journal.page_db);
         let page_db_exclusions = std::mem::take(&mut journal.page_db_exclusions);
         let filetree_status = std::mem::take(&mut journal.filetree);
-        let project_folders = project.map(|_| {
+        let project_folders = project_file_counts.map(|counts| {
             super::project::folder_report(
                 &repo_discovery.roots,
                 &repo_discovery.unlisted_roots,
-                &journal.entries,
+                &counts,
                 &filetree_status,
                 &capture_skips,
             )

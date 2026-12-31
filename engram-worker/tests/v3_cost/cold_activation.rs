@@ -25,6 +25,60 @@ pub(super) fn logged_session_cost(harness: &WorkerHarness, request: impl FnOnce(
     panic!("the Worker logged no session invocation");
 }
 
+#[test]
+fn v3_cost_store_schema_is_prepared_once_per_object_start() {
+    let mut h = WorkerHarness::start(
+        runtime_or_skip().expect("schema costs require workerd"),
+        &[],
+    )
+    .unwrap();
+    let mut acct = open(&h, [0x5c; 16], [0x6c; 32]);
+    let schema_calls = |acct: &Acct| -> u64 {
+        acct.fixture(json!({"action":"trace"}))["reads_by_statement_calls_rows"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|by_sql| {
+                by_sql
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(sql, _)| sql.starts_with("CREATE TABLE IF NOT EXISTS v3_candidates "))
+                    .map(|(_, counts)| counts[0].as_u64().unwrap())
+                    .sum::<u64>()
+            })
+            .sum()
+    };
+    assert_eq!(
+        schema_calls(&acct),
+        1,
+        "genesis already installed the store schema"
+    );
+    assert_eq!(
+        schema_calls(&acct),
+        0,
+        "repeat construction must not execute DDL"
+    );
+    acct.fixture(json!({"action":"sql","sql":"DROP TABLE v3_candidates"}));
+    h.restart().unwrap();
+    acct.base = h.base_url();
+    assert_eq!(
+        schema_calls(&acct),
+        0,
+        "cold activation prepares the schema before constructing the store"
+    );
+    assert_eq!(
+        acct.fixture(json!({"action":"query","sql":"SELECT COUNT(*) AS n FROM v3_candidates"})),
+        json!([{"n":0}]),
+        "a new object startup repaired the missing table"
+    );
+    assert_eq!(
+        schema_calls(&acct),
+        0,
+        "the readiness belongs to the new object"
+    );
+}
+
 /// A device lease renews every two minutes, so an idle account object is
 /// often evicted between renewals and activates again on the next one.
 /// Activation must not scan the schema catalog: `sqlite_master` has no index,

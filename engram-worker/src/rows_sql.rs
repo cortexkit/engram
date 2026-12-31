@@ -221,11 +221,21 @@ pub fn wall_clock_ms() -> u64 {
 pub struct PhaseTally {
     pub sql_statements: AtomicU64,
     pub apply_ms: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    pub cleanup_chunk_bytes: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    pub mark_verified_bytes: AtomicU64,
 }
 
 impl PhaseTally {
     fn count_statement(&self) {
         self.sql_statements.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn count_cleanup_chunk(&self, bytes: usize) {
+        self.cleanup_chunk_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 }
 
@@ -1014,6 +1024,19 @@ fn fixed<const N: usize>(value: Vec<u8>, field: &'static str) -> R<[u8; N]> {
         .map_err(|_| RowsError::InvalidInput(format!("{field} must be {N} bytes")))
 }
 
+#[derive(Default)]
+pub struct SchemaReady {
+    publish: std::sync::atomic::AtomicBool,
+    v3_store: std::sync::atomic::AtomicBool,
+}
+
+impl SchemaReady {
+    pub fn clear(&self) {
+        self.publish.store(false, Ordering::Release);
+        self.v3_store.store(false, Ordering::Release);
+    }
+}
+
 /// SqlRows implementation of AccountRows trait holding CountingSql.
 pub struct SqlRows<B: SqlBackend> {
     request_now: u64,
@@ -1021,7 +1044,7 @@ pub struct SqlRows<B: SqlBackend> {
     product_test_clock: bool,
     counting: CountingSql<B>,
     usage_meta_write: Arc<Mutex<usage_rows::MetaWrite>>,
-    schema_ready: Arc<std::sync::atomic::AtomicBool>,
+    schema_ready: Arc<SchemaReady>,
     fence_registers: Arc<Mutex<Option<(u64, V2RegistersSqlRow)>>>,
     wrapper_refund_mismatch: Mutex<Option<WrapperRefundMismatch>>,
 }
@@ -1111,7 +1134,7 @@ impl<B: SqlBackend> SqlRows<B> {
             request_now: 0,
             product_meters: false,
             product_test_clock: false,
-            schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            schema_ready: Arc::default(),
             fence_registers: Arc::new(Mutex::new(None)),
             wrapper_refund_mismatch: Mutex::new(None),
         }
@@ -1156,9 +1179,17 @@ impl<B: SqlBackend> SqlRows<B> {
             .map(|row| row.account.clone()))
     }
 
-    pub fn with_schema_state(mut self, ready: Arc<std::sync::atomic::AtomicBool>) -> Self {
+    pub fn with_schema_state(mut self, ready: Arc<SchemaReady>) -> Self {
         self.schema_ready = ready;
         self
+    }
+
+    pub(crate) fn v3_store_schema_ready(&self) -> bool {
+        self.schema_ready.v3_store.load(Ordering::Acquire)
+    }
+
+    pub fn confirm_v3_store_schema_ready(&self) {
+        self.schema_ready.v3_store.store(true, Ordering::Release);
     }
 
     pub fn with_request_time(mut self, now: u64) -> Self {
@@ -1467,9 +1498,10 @@ impl<B: SqlBackend> SqlRows<B> {
             wrapper_refund_mismatch: Mutex::new(None),
             // Forks can be rolled back by an outer storage transaction; do not
             // publish their schema-readiness guesses to the parent instance.
-            schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(
-                self.schema_ready.load(Ordering::Acquire),
-            )),
+            schema_ready: Arc::new(SchemaReady {
+                publish: self.schema_ready.publish.load(Ordering::Acquire).into(),
+                v3_store: self.v3_store_schema_ready().into(),
+            }),
             counting: CountingSql::new(
                 Arc::clone(&self.counting.backend),
                 self.counting.counters.clone(),
@@ -1623,7 +1655,7 @@ impl<B: SqlBackend> SqlRows<B> {
     /// Migrations and metering wait until a signed genesis record has been applied.
     pub fn prepare_unenrolled_schema(&self) -> R<()> {
         self.atomic(|| self.ensure_publish_schema())?;
-        self.schema_ready.store(true, Ordering::Release);
+        self.schema_ready.publish.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -1634,11 +1666,11 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     pub fn invalidate_schema_state(&self) {
-        self.schema_ready.store(false, Ordering::Release);
+        self.schema_ready.publish.store(false, Ordering::Release);
     }
 
     pub fn prepare_publish_schema(&self) -> R<()> {
-        if self.schema_ready.load(Ordering::Acquire) {
+        if self.schema_ready.publish.load(Ordering::Acquire) {
             return Ok(());
         }
         self.atomic(|| {
@@ -1657,7 +1689,7 @@ impl<B: SqlBackend> SqlRows<B> {
                 .map_err(RowsError::Storage)?;
             Ok(())
         })?;
-        self.schema_ready.store(true, Ordering::Release);
+        self.schema_ready.publish.store(true, Ordering::Release);
         Ok(())
     }
 

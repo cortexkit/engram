@@ -28,24 +28,32 @@ pub(crate) struct RestoreJournalDetail {
 
 impl RestoreJournalDetail {
     pub(crate) fn target(&self, entry_id: &str) -> Result<PathBuf, String> {
-        if self.targets.is_empty() {
-            return engram_core::restore::restore_entry_key(entry_id)
-                .map(|key| self.target_root.join(key))
-                .map_err(|error| format!("{error:?}"));
-        }
-        self.targets
-            .get(entry_id)
-            .filter(|path| path.is_absolute())
-            .cloned()
-            .ok_or_else(|| format!("journal lacks an absolute target for {entry_id}"))
+        journal_target(&self.target_root, &self.targets, entry_id)
     }
+}
+
+fn journal_target(
+    target_root: &Path,
+    targets: &std::collections::BTreeMap<String, PathBuf>,
+    entry_id: &str,
+) -> Result<PathBuf, String> {
+    if targets.is_empty() {
+        return engram_core::restore::restore_entry_key(entry_id)
+            .map(|key| target_root.join(key))
+            .map_err(|error| format!("{error:?}"));
+    }
+    targets
+        .get(entry_id)
+        .filter(|path| path.is_absolute())
+        .cloned()
+        .ok_or_else(|| format!("journal lacks an absolute target for {entry_id}"))
 }
 
 /// Store-backed restore journal: every state lands durably in the
 /// module store before the corresponding filesystem step.
 pub(crate) struct StoreJournal<'a> {
     pub(crate) job: Option<&'a crate::backup_app::jobs::Job>,
-    pub(crate) origin: Option<super::source::RestoreOrigin>,
+    pub(super) origin: Option<(super::source::RestoreOrigin, &'a super::ScopedPaths)>,
     pub(crate) store: &'a engram_store::EngramStore,
     pub(crate) restore_id: [u8; 16],
     pub(crate) detail: RestoreJournalDetail,
@@ -160,18 +168,35 @@ pub(crate) fn restore_detail_work_dir(
     row: &engram_store::RestoreRow,
     legacy: &std::path::Path,
 ) -> Result<PathBuf, String> {
-    if detail.scratch_dirs.is_empty() {
+    journal_work_dir(
+        &detail.target_root,
+        &detail.scratch_dirs,
+        &detail.targets,
+        row,
+        legacy,
+    )
+}
+
+fn journal_work_dir(
+    target_root: &Path,
+    scratch_dirs: &std::collections::BTreeMap<String, PathBuf>,
+    targets: &std::collections::BTreeMap<String, PathBuf>,
+    row: &engram_store::RestoreRow,
+    legacy: &Path,
+) -> Result<PathBuf, String> {
+    if scratch_dirs.is_empty() {
         return Ok(legacy.to_path_buf());
     }
-    let expected = engram_core::restore::target_scratch_dir(
-        &detail.target(&row.entry_id)?,
+    let recorded = scratch_dirs
+        .get(&row.entry_id)
+        .ok_or("journal scratch location does not match target sibling")?;
+    engram_core::restore::validate_target_scratch_dir(
+        &journal_target(target_root, targets, &row.entry_id)?,
         &hex16(&row.restore_id),
+        recorded,
     )
     .map_err(|error| format!("{error:?}"))?;
-    if detail.scratch_dirs.get(&row.entry_id) != Some(&expected) {
-        return Err("journal scratch location does not match target sibling".into());
-    }
-    Ok(expected)
+    Ok(recorded.clone())
 }
 
 /// Keep shared recovery metadata decoded once, even when a run has thousands
@@ -255,19 +280,18 @@ impl RestoreRunRows {
 /// so the evidence of each restored file stays in the store. Recovery needs that
 /// evidence and must load [`RestoreRunRows`]; the rows are private here because
 /// writing one of them back would erase it.
-pub(crate) struct RestoreRunLocations(RestoreRunRows);
+pub(crate) struct RestoreRunLocations(engram_store::RestoreLocationRows);
 
 impl RestoreRunLocations {
     pub(crate) fn load(
         store: &engram_store::EngramStore,
         restore_id: [u8; 16],
     ) -> Result<Self, engram_store::EngramStoreError> {
-        let rows = store.restore_rows_without_evidence(restore_id)?;
-        Ok(Self(RestoreRunRows::decode(rows)))
+        Ok(Self(store.restore_location_rows(restore_id)?))
     }
 
     pub(crate) fn states(&self) -> std::collections::BTreeSet<String> {
-        self.0.iter().map(|row| row.state.clone()).collect()
+        self.0.rows.iter().map(|row| row.state.clone()).collect()
     }
 
     /// The scratch directory of every entry. Several entries can share one.
@@ -275,34 +299,26 @@ impl RestoreRunLocations {
         &'a self,
         legacy: &'a std::path::Path,
     ) -> impl Iterator<Item = Result<PathBuf, String>> + 'a {
-        self.0.iter().map(move |row| self.0.work_dir(row, legacy))
+        self.0.rows.iter().map(move |row| {
+            let Some(detail) = self.0.detail(&row.entry_id) else {
+                return Ok(legacy.to_path_buf());
+            };
+            let detail = detail.as_ref().map_err(Clone::clone)?;
+            journal_work_dir(
+                &detail.target_root,
+                &detail.scratch_dirs,
+                &detail.targets,
+                row,
+                legacy,
+            )
+        })
     }
 
     /// Whether the journal positively records that the user agreed to a
     /// temporary copy of the originals (`keepBackup: true`). Only that answer
     /// lets the copy expire; every legacy row has to say so for itself.
     pub(crate) fn records_backup_retention(&self) -> Result<bool, String> {
-        if self.0.is_empty() {
-            return Ok(false);
-        }
-        if let Some(detail) = &self.0.detail {
-            return detail
-                .as_ref()
-                .map(|detail| detail.keep_backup)
-                .map_err(Clone::clone);
-        }
-        for row in self.0.iter() {
-            let blob = row
-                .detail_blob
-                .as_deref()
-                .ok_or("restore retention consent unavailable")?;
-            let detail: RestoreJournalDetail =
-                serde_json::from_slice(blob).map_err(|error| error.to_string())?;
-            if !detail.keep_backup {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        self.0.records_backup_retention()
     }
 }
 
@@ -337,6 +353,13 @@ impl engram_core::restore::ChunkSource for StartupRecoverySource {
 }
 
 impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
+    fn record_preparation_started(
+        &mut self,
+        entry_id: &str,
+    ) -> Result<(), engram_core::restore::RestoreError> {
+        self.record(entry_id, engram_core::restore::RestoreState::Prepared)
+    }
+
     fn preparation(&self, entry_id: &str) -> Option<engram_core::restore::PreparedEntry> {
         self.detail.preparations.get(entry_id).cloned()
     }
@@ -348,7 +371,7 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
         preparation: engram_core::restore::PreparedEntry,
     ) -> Result<(), engram_core::restore::RestoreError> {
         use engram_core::restore::{RestoreError, RestoreState};
-        let state = match state {
+        let state_str = match state {
             RestoreState::Prepared => "prepared",
             RestoreState::Installing => "installing",
             _ => {
@@ -359,11 +382,17 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
         };
         let blob = serde_json::to_vec(&preparation)
             .map_err(|error| RestoreError::JournalWrite(std::io::Error::other(error)))?;
-        self.store
-            .record_restore_preparation(self.restore_id, entry_id, state, &blob, || {
-                serde_json::to_vec(&self.detail)
-            })
-            .map_err(|error| RestoreError::JournalWrite(std::io::Error::other(error)))?;
+        let write = || {
+            self.store
+                .record_restore_preparation(self.restore_id, entry_id, state_str, &blob, || {
+                    serde_json::to_vec(&self.detail)
+                })
+                .map_err(|error| RestoreError::JournalWrite(std::io::Error::other(error)))
+        };
+        match self.job {
+            Some(job) => job.journal_transition(state, write)?,
+            None => write()?,
+        }
         self.detail
             .preparations
             .insert(entry_id.into(), preparation);
@@ -389,8 +418,9 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
         let write = || {
             let detail = || serde_json::to_vec(&self.detail);
             let association = match (state, self.origin) {
-                (S::Committed, Some(origin)) => origin
-                    .restored_module(entry_id)
+                // A selected child's generated swap ID doesn't name its module.
+                (S::Committed, Some((origin, labels))) => origin
+                    .restored_module(labels.original_entry(entry_id))
                     .map(|module| (module, origin.author)),
                 _ => None,
             };

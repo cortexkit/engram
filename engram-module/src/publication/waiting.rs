@@ -46,6 +46,14 @@ impl EngramState {
             return;
         };
         for waiting in &waiting {
+            // Keep the staged backup until its replacement lands, but do
+            // not keep storage reserved for a key the cloud no longer takes.
+            if ks
+                .verified_key_epoch
+                .is_some_and(|epoch| waiting.key_epoch < epoch)
+            {
+                continue;
+            }
             target.extend_waiting_reservation(ks.account_id, ks.control_head, store, waiting);
         }
     }

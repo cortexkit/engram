@@ -197,6 +197,10 @@ fn real_worker_rechecks_the_binding_and_replays_a_lost_reply_across_restart() {
     );
     let ks = state.enrollment().unwrap();
     let computer = hex16(&ks.device_pseudonym);
+    let kf = state.keystore.as_ref().unwrap();
+    let target = cloud::CloudTarget::new(worker.base_url(), String::new(), None);
+    target.ensure_worker_token(&ks).unwrap();
+    device_name::publish_name(&target, kf, &ks, "Kitchen table", None);
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
     let stage = path.join("staging").join(hex16(&first.pub_id));
     std::fs::create_dir_all(&stage).unwrap();
@@ -229,7 +233,7 @@ fn real_worker_rechecks_the_binding_and_replays_a_lost_reply_across_restart() {
 
         act["requestKey"] = json!("changed-after-prompt");
         let mut call = Call::route(&state, act.clone(), false).await;
-        let prompt = call.confirm(&computer).await;
+        let prompt = call.confirm(&format!("\"Kitchen table\" ({computer})")).await;
         tokio::task::block_in_place(|| change_manifest(&worker, &ks, rank, [0x46; 16]));
         approve(&state, prompt);
         assert_eq!(call.reply(FrameType::Error).await["code"], "restore_point_changed");

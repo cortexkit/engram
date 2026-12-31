@@ -338,6 +338,16 @@ fn count(value: i64) -> R<u64> {
 }
 
 impl<B: SqlBackend> SqlRows<B> {
+    pub fn in_usage_meta_transaction(&self) -> bool {
+        !matches!(
+            *self
+                .usage_meta_write
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            MetaWrite::Immediate
+        )
+    }
+
     /// Combine the gauge fold and fact-count changes in the outermost SQL
     /// transaction. A nested savepoint that fails restores its staged value
     /// just as SQLite restores its rows.

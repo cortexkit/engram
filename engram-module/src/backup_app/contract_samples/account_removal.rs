@@ -9,6 +9,7 @@ pub(super) fn replies(
     source: &Value,
 ) {
     const ACCOUNT: [u8; 16] = [0x68; 16];
+    const OWN_NAME: &str = "Kitchen table";
     const NAME: &str = "Travel laptop";
     const MACHINE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     const FINGERPRINT: &str = "123456789012345678901234567890ab";
@@ -43,7 +44,7 @@ pub(super) fn replies(
     let identity = account_removal::identity(&state.enrollment().unwrap());
     let account_list = |removed: bool| {
         serde_json::from_value(json!({
-            "self":{"machine_id":"11111111111111111111111111111111","fingerprint":"local-fingerprint"},
+            "self":{"machine_id":"11111111111111111111111111111111","fingerprint":"local-fingerprint","name":OWN_NAME},
             "computers":if removed { json!([]) } else { json!([{"machine_id":MACHINE,"fingerprint":FINGERPRINT,"same_account":true,"verified_by_person":true}]) },
             "removed":if removed { json!([{"machine_id":MACHINE,"fingerprint":FINGERPRINT,"enrollment_id":ENROLLMENT}]) } else { json!([]) },
         })).unwrap()
@@ -68,6 +69,7 @@ pub(super) fn replies(
         .find(|row| row["computer"] == other)
         .unwrap();
     assert_eq!(row["leavesWithAccount"], true);
+    assert_eq!(row["fingerprint"], FINGERPRINT);
 
     account_removal::check(&route.state, identity, Some(account_list(true))).unwrap();
     let lookup = runtime.block_on(route.call(

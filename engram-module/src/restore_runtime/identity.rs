@@ -10,6 +10,22 @@ use crate::*;
 
 type Refusal = (String, String);
 
+pub(crate) fn generation_number(params: &serde_json::Value) -> Result<Option<u64>, Refusal> {
+    match params.get("generation") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(rank) => rank
+            .as_u64()
+            .filter(|&n| (1..=i64::MAX as u64).contains(&n))
+            .map(Some)
+            .ok_or_else(|| {
+                (
+                    "invalid_request".into(),
+                    "generation must be a positive generation number".into(),
+                )
+            }),
+    }
+}
+
 /// How a call names the backup that it wants.
 pub(crate) struct Choice {
     /// Without a number, the call means this computer's newest backup.

@@ -98,51 +98,6 @@ pub(crate) fn commit_generation_after_staging_barrier(
     Ok((sequence, journal_bytes))
 }
 
-/// Log the account's cloud quota (usedBytes / quotaBytes) to stderr.
-/// Diagnostic for publishes refused at the account's storage safety ceiling
-/// (`storage_ceiling_exceeded`): surfaces the real
-/// numbers in the supervisor log instead of guessing whether the account
-/// is genuinely full or the reserve is inflated by duplicate objects from
-/// an empty-map capture.
-///
-/// Mints a worker token before reading. `/state` is bearer-gated, and under
-/// the collapsed device-auth profile the account JWT on disk is expired by
-/// design, so a target built without a token falls back to that dead JWT and
-/// the read fails 401 on every scheduler tick. Publishing is unaffected,
-/// because it mints first, so a 401 here once read as a credential outage
-/// while publishing was actually blocked by something else. A diagnostic that
-/// cannot read is worse than none: it reports a failure of itself in the
-/// vocabulary of the thing it was watching.
-pub(crate) fn log_cloud_quota(state: &EngramState) {
-    let Some(ks) = state.enrollment() else {
-        tracing::debug!(reason = "not_enrolled", "the cloud storage use is not read");
-        return;
-    };
-    let Some(target) = state.cloud_worker_target(&json!({}), &ks, state.keystore.as_ref()) else {
-        tracing::debug!(
-            reason = "cloud_not_ready",
-            "the cloud storage use is not read"
-        );
-        return;
-    };
-    match target.get_state(&ks.account_id) {
-        Ok(st) => match (
-            st.get("used_bytes").and_then(serde_json::Value::as_u64),
-            st.get("quota_bytes").and_then(serde_json::Value::as_u64),
-        ) {
-            (Some(used), Some(quota)) => {
-                tracing::info!(
-                    used_bytes = used,
-                    quota_bytes = quota,
-                    "read the cloud storage use"
-                )
-            }
-            _ => tracing::warn!("the cloud did not report its storage use"),
-        },
-        Err(e) => tracing::warn!(error = ?e, "could not read the cloud storage use"),
-    }
-}
-
 /// Publish at most one healthy staged generation, preferring the freshest full
 /// snapshot while continuing past plans that delete themselves as unpublishable.
 /// Keeping the walk here makes the queue progress rule directly testable without
@@ -208,17 +163,10 @@ pub(crate) async fn drain_staged_backlog(
                     detail = %message,
                     "could not upload a waiting backup"
                 );
-                // CloudTarget uses reqwest's blocking client. Keep its quota
-                // diagnostic on the blocking pool too; dropping that client's
-                // private runtime on this async task panics and kills the drain.
-                let quota_state = Arc::clone(&state);
-                if let Err(join) =
-                    tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await
-                {
-                    tracing::warn!(
-                        error = %join,
-                        "reading the cloud storage use stopped unexpectedly"
-                    );
+                if code == "staging_missing" {
+                    // This could be a transient local read failure. Leave the
+                    // row and its files alone and try the other backups.
+                    continue;
                 }
                 if code != "stale_dedup_plan" && code != engram_store::RESERVATION_ENDED_CODE {
                     break;
@@ -490,6 +438,18 @@ impl EngramState {
         }
         let activity = scope.map(|(_, account)| self.backup_activity.start(account, false));
         let mut result = self.backup_publish_inner_observed(params, observation);
+        if caller == engram_store::CaptureCaller::Scheduler
+            && result
+                .as_ref()
+                .is_err_and(|(code, _)| code == "staging_missing")
+        {
+            if let Some(seq) = params["generation"].as_u64() {
+                self.unreadable_waiting_backups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(seq);
+            }
+        }
         if let (Some((store, account)), Some(activity)) = (scope, &activity) {
             if activity.history().1.is_some() {
                 backup_app::history::completed(
@@ -770,6 +730,9 @@ impl EngramState {
         }
         let mut journal = match resume_publication_journal(&ks, &bmk, generation.key_epoch, &staging_dir) {
             Ok(journal) => journal,
+            Err(engram_core::staging::StageError::JournalMissing) => {
+                return self.recover_unusable_staging(params, generation, UnusableStaging::MissingJournal);
+            }
             Err(engram_core::staging::StageError::Envelope(_)) => {
                 return self.recover_unusable_staging(params, generation, UnusableStaging::DamagedJournal);
             }
@@ -785,9 +748,9 @@ impl EngramState {
         // Journals written before publication could be resumed do not have an immutable cloud plan.
         let Some(engram_core::staging::PublicationPlan {
             mut declaration,
+            upload_ids,
             pin_ids: reused_object_ids,
             expected_head: planned_head,
-            ..
         }) = journal.publication.take()
         else {
             return self.recover_unusable_staging(
@@ -796,6 +759,10 @@ impl EngramState {
                 UnusableStaging::LegacyJournal,
             );
         };
+        // The sealed plan lists every upload except the root manifest. This
+        // total includes objects confirmed before the current attempt started.
+        let upload_total = upload_ids.len() as u64 + 1;
+        drop(upload_ids);
         // The journal lists every file of the backup. That can be tens of
         // megabytes, and an upload can take hours, so what is needed from it
         // later is taken now. The manifest takes its file and database items
@@ -874,6 +841,34 @@ impl EngramState {
         }
         let newest = store.newest_publication_head().map_err(store_error)?;
         if Self::base_is_stale(planned_head.as_ref(), newest.as_ref()) {
+            if newest
+                .as_ref()
+                .is_some_and(|head| head.device_seq < generation.device_seq)
+            {
+                if self.keeps_unreadable_waiting_backup(generation.device_seq) {
+                    return Err((
+                        "staging_missing".into(),
+                        "the unreadable backup is kept until a newer full backup is uploaded"
+                            .into(),
+                    ));
+                }
+                if let Some(attempt) = &attempt_before {
+                    // A previous drain may have uploaded an older sibling and
+                    // then restarted. Its unconfirmed pieces still need checking
+                    // before a now-obsolete plan can be removed.
+                    match recovery::read_unconfirmed_pieces(store, attempt.pub_id, &staging_dir)? {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            return self.recover_unusable_staging(
+                                params,
+                                generation,
+                                UnusableStaging::MissingPiece,
+                            );
+                        }
+                        Err(error) => return Err(("staging_missing".into(), error.to_string())),
+                    }
+                }
+            }
             if Self::superseded_only_by_a_partial_backup(store, generation, newest.as_ref()) {
                 return Err(("stale_publication_base".into(), "a partial backup was published after this full one was staged; the full one is kept until a new full backup is published".into()));
             }
@@ -1249,13 +1244,8 @@ impl EngramState {
                         .publication_upload_receipts(attempt.pub_id)
                         .ok()
                         .map(|receipts| receipts.len() as u64);
-                    let total = self
-                        .backup_activity
-                        .snapshot(Some(ks.account_id))
-                        .and_then(|progress| progress["objectsToUpload"].as_u64())
-                        .filter(|&total| {
-                            total > 0 && uploaded.is_none_or(|uploaded| uploaded <= total)
-                        });
+                    let total = Some(upload_total)
+                        .filter(|&total| uploaded.is_none_or(|uploaded| uploaded <= total));
                     self.update_upload_lapses(kf, &ks, |before| {
                         // Retrying local cleanup of this generation isn't a new lapse.
                         if before.count > 0 && before.generation == generation.device_seq {
@@ -1324,6 +1314,13 @@ impl EngramState {
                 UnusableStaging::MissingManifest,
             );
         }
+        if matches!(result, Err(cloud::CloudError::StagingPieceMissing)) {
+            return self.recover_unusable_staging(
+                params,
+                generation,
+                UnusableStaging::MissingPiece,
+            );
+        }
         if let Err(cloud::CloudError::StagingRootInvalid(detail)) = &result {
             tracing::warn!(
                 generation_ref = generation.device_seq,
@@ -1344,6 +1341,7 @@ impl EngramState {
             if capacity::could_be_a_size_refusal(error) {
                 self.check_publication_capacity(&target, closure_objects)?;
             }
+            // Use this target's sign-in for both the diagnostic and the health notice.
             match target.get_state(&ks.account_id) {
                 Ok(st) => match (
                     st.get("used_bytes").and_then(serde_json::Value::as_u64),
@@ -1552,6 +1550,12 @@ impl EngramState {
         // longer matches (head CAS would refuse) and its pins may reference
         // objects that never reached the cloud. Sweep those rows + dirs now.
         self.sweep_stale_generations(store, kf);
+        if generation.full_backup {
+            self.unreadable_waiting_backups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|&seq| seq > generation.device_seq);
+        }
     }
 
     /// The staleness predicate (Bug 1). A staged UNPUBLISHED generation is
@@ -1640,7 +1644,7 @@ fn resume_publication_journal(
         key_epoch,
         dir: dir.to_path_buf(),
     }
-    .resume()
+    .resume_for_publication()
 }
 
 #[cfg(test)]

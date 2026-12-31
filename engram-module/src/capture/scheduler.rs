@@ -679,13 +679,6 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
     })
     .await;
     match outcome {
-        Ok(Ok(_)) => {}
-        // A manual run is in flight; the next tick retries.
-        Ok(Err((code, _)))
-            if code == "busy"
-                || code == backup_app::pause::PAUSED
-                || code == "capture_halted"
-                || code == "restore_in_progress" => {}
         Ok(Err((code, _)))
             if matches!(
                 code.as_str(),
@@ -694,23 +687,9 @@ pub(crate) async fn capture_scheduler_tick_with_evaluation(
         {
             crate::restore_runtime::confirmed::log_activity_outage(&state);
         }
-        // Asked every few minutes until there is room, so no cloud request.
-        Ok(Err((code, _))) if code == engram_store::NOT_ENOUGH_DISK_SPACE_CODE => {}
-        // The refusal came with the account's state.
-        Ok(Err((code, _))) if code == engram_store::BACKUP_WIPE_DRAINING_PUBLISH_CODE => {}
-        // `backup_run` has logged the failure itself.
-        Ok(Err(_)) => {
-            // CloudTarget owns a blocking reqwest runtime. Construct and
-            // drop it on the blocking pool; dropping it on this async task
-            // panics and would kill the scheduler after a capture failure.
-            let quota_state = Arc::clone(&state);
-            if let Err(join) =
-                tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await
-            {
-                tracing::warn!(error = %join, "reading the cloud storage use stopped unexpectedly");
-            }
-        }
         Err(join) => tracing::error!(error = %join, "the scheduled backup stopped unexpectedly"),
+        // The backup itself handles capture failures and any cloud refusal.
+        Ok(_) => {}
     }
 }
 
@@ -800,6 +779,7 @@ fn current_key_epoch(ks: &keystore::Keystore) -> Option<u32> {
 /// them, so only a new backup gets past them, and its upload clears them away.
 /// They stay here until then.
 pub(crate) fn backlog_holds_captures(
+    state: &EngramState,
     store: &engram_store::EngramStore,
     ks: Option<&keystore::Keystore>,
     waiting: u64,
@@ -810,10 +790,21 @@ pub(crate) fn backlog_holds_captures(
     let Some(epoch) = ks.and_then(current_key_epoch) else {
         return Ok(true);
     };
-    Ok(store
-        .list_unpublished_generations()?
+    let rows = store.list_unpublished_generations()?;
+    let unreadable = state
+        .unreadable_waiting_backups
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let skipped = rows
         .iter()
-        .any(|row| row.key_epoch >= epoch))
+        .filter(|row| unreadable.contains(&row.device_seq))
+        .count() as u64;
+    // Let a fresh full backup replace unreadable staging, without allowing a
+    // failing disk or a permanently unreadable path to grow the queue unchecked.
+    if skipped > 0 && skipped <= 2 && waiting.saturating_sub(skipped) < BACKPRESSURE_CAPTURE_LIMIT {
+        return Ok(false);
+    }
+    Ok(rows.iter().any(|row| row.key_epoch >= epoch))
 }
 
 /// The number of waiting backups and whether they hold back new ones, or `None`
@@ -823,7 +814,7 @@ fn staged_backlog(state: &EngramState) -> Option<(u64, bool)> {
     let Some(store) = &state.store else {
         return Some((waiting, false));
     };
-    match backlog_holds_captures(store, state.enrollment().as_ref(), waiting) {
+    match backlog_holds_captures(state, store, state.enrollment().as_ref(), waiting) {
         Ok(held) => Some((waiting, held)),
         Err(error) => {
             tracing::warn!(error = %error, "could not list the backups that wait to upload");

@@ -1,6 +1,6 @@
 # Restore preview management calls v1
 
-`cases.json` and `unreadable.json` record actual management replies, with the `result` envelope on
+`cases.json`, `unreadable.json` and `removed.json` record actual management replies, with the `result` envelope on
 success and the error body on refusal. The fixtures use a synthetic account,
 signed roots and encrypted test objects. No words, bearer tokens, recovery
 keys, seeds or backup contents are recorded here. The tests replace the
@@ -16,6 +16,10 @@ readers should accept future reason codes. The capture times are signed, not
 the dates the cloud received the uploads. Earlier copies carried forward into
 a backup keep their original `read_at_ms`. Conversations' streams are outside
 the backup inventory.
+
+`computers[].removed` is `true` for a computer that was taken out of the backup
+or was set up anew under another entry. Its backups can be restored like any
+other. The member is left out for a computer that still belongs to the backup.
 
 A root that cannot be read or verified does not hide the rest of the list.
 `computers[].newest.unreadable` or `backups[].unreadable` is `true` for that
@@ -41,6 +45,5 @@ ENGRAM_TEST_WORKER_BUILD_CACHE=$(mktemp -d) ENGRAM_RECORD_RESTORE_PREVIEW=1 \
   restore_runtime::preview::tests
 ```
 
-Take `backup-seen.received.json`, `cases.received.json` and
-`unreadable.received.json` from that run, review them, remove `.received` from
+Take the `.received.json` files from that run, review them, remove `.received` from
 the names, and refresh `SHA256SUMS`.

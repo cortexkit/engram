@@ -800,7 +800,9 @@ example because of a missing extension or collation, so nothing is known about
 the database; otherwise the member is absent. `damaged` is absent when there is
 nothing to name. A finished `restore.start` job has `damaged` in its `result`
 and beside it. A job that finished after a restart has no `result` but still has
-`damaged`. A wrong digest, length or signature fails the restore as before.
+`damaged`. A failed job also names damaged databases in the entries already
+committed before it stopped, including after a daemon restart. A wrong digest,
+length or signature fails the restore as before.
 
 With `privateTarget:true` such a database is refused instead, with
 `restored_database_damaged` and the same list in `detail.damaged`, and nothing
@@ -867,7 +869,9 @@ scratch tree beside the target failed.
 ### Restore preview (not enabled)
 
 `engram.restore_sources` lists computers or, with a `device` selector, that
-device's backup history. It does not choose a backup. `engram.restore_inventory`
+device's backup history. It does not choose a backup. A computer that no longer
+belongs to the backup has `removed: true`; its backups can still be restored.
+`engram.restore_inventory`
 reads the exact `device`, `manifest_id` and `commit_hash`, and takes an optional
 `cursor` from the last page for that selection.
 
@@ -1504,14 +1508,19 @@ without being degraded for it. `git_unavailable` and `repo_git_refused`: a
   Each row has `computer` and `thisComputer`, plus `addedAt` when the signed
   addition time is known. Any row can have an optional `name` (up to 64 Unicode
   scalar values) and has `machine`, the daemon's 32-character lowercase hex
-  machine ID or `null` when unknown. Each enrolled computer seals its own OS name and machine ID with a key
-  derived from the account backup key. Other computers open it locally when
-  they hold that key epoch. When no name is available, `name` is omitted and
-  the app can fall back to `addedAt`. Each other computer still in the backup
+  machine ID or `null` when unknown. Each enrolled computer seals its own name
+  and machine ID with a key derived from the account backup key. It uses its
+  name in Connected Devices when available, otherwise its OS name. If Connected
+  Devices doesn't answer, an already published name is kept. Other computers
+  open it locally when they hold that key epoch. When no name is available,
+  `name` is omitted and the app can fall back to `addedAt`. Each other computer still in the backup
   has `leavesWithAccount`. It is `true` when this computer knows the other's
   account registration and its pairing, so an account removal also takes it
   out of the backup automatically. `false` means it may have to be removed
-  from the backup separately. The registration is never returned.
+  from the backup separately. A row with `true` also has `fingerprint`, the
+  same 32 lowercase hex characters as in `callosum.devices_read`, so that an app
+  can tell which computer of the account it is; go by it, not by the name. The
+  rest of the registration is never returned.
   `lastBackupAt`, `lastGeneration`, and
   `state` come from local data for this computer and from a bounded cloud read
   for the others. `restorePoints` counts the restore points the cloud keeps,

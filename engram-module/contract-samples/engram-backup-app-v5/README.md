@@ -6,7 +6,8 @@ Worker. `SHA256SUMS` records the checksum of that file.
 The computer list includes examples of a computer paired with the account
 (`leavesWithAccount: true`) and one taken out of the backup after an account
 removal (`removedBecause: "account"`). A missing `removedBecause` means this
-computer doesn't know the reason.
+computer doesn't know the reason. The local computer's name in these examples
+comes from the Connected Devices reply.
 
 To record a fresh file, run from the repository root with a local Worker
 runtime installed:

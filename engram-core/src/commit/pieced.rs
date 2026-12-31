@@ -452,7 +452,7 @@ pub fn encode_pieced_root(root: &PiecedRoot) -> Result<Vec<u8>, &'static str> {
         return Err("manifest_entry_count_over_cap");
     }
     for entry in &root.entries {
-        if entry.entry_id.len() > 4096 {
+        if entry.entry_id.len() > super::MANIFEST_STRING_BYTES {
             return Err("manifest_string_over_cap");
         }
         if entry.item_count as usize > 1 << 20 {

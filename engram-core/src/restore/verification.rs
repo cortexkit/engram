@@ -2,7 +2,7 @@ use super::{
     check_object_bytes, data_piece_range, data_ref_parts, hex_id, ChunkSource, RestoreError,
 };
 #[cfg(feature = "capture-db")]
-use super::{fetch_page_map, page_map_row, page_map_tip};
+use super::{page_db::fetch_page_map_attributed, page_map_row, page_map_tip};
 use crate::{
     commit::{Entry, ObjRef},
     envelope::ObjectType,
@@ -285,10 +285,10 @@ fn plan_page_db_item(
     tip: &ObjRef,
     source: &dyn ChunkSource,
 ) {
-    let map = match fetch_page_map(source, tip) {
+    let map = match fetch_page_map_attributed(source, tip) {
         Ok(map) => map,
-        Err(error) => {
-            let mut failure = VerifyFailure::from_restore(item_path, tip.object_id, &error);
+        Err((error, object_id)) => {
+            let mut failure = VerifyFailure::from_restore(item_path, object_id, &error);
             if failure.read_source.is_none() {
                 failure.problem = format!("page map did not materialize: {}", failure.problem);
             }

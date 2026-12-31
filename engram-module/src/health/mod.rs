@@ -221,6 +221,10 @@ pub(crate) struct PublishFailure {
 }
 
 impl PublishFailure {
+    fn is_unreadable_staging(&self) -> bool {
+        self.code == "staging_missing"
+    }
+
     /// Whether the upload found a backup that another computer made under this
     /// one's entry. Only `end_copied_state` ends that.
     fn is_of_a_copy(&self) -> bool {
@@ -2351,7 +2355,7 @@ impl EngramState {
             let Ok(mut snap) = self.health_cache.write() else {
                 return;
             };
-            match event {
+            let progressed = match event {
                 // A fresh reservation (initial, replayed, or rotated) restarts
                 // the batch counters; the loop re-emits every already-durable
                 // batch as it walks, so the prefix counts rebuild immediately.
@@ -2360,8 +2364,6 @@ impl EngramState {
                     expires_at_ms,
                     total_batches,
                 } => {
-                    clear_failure = true;
-                    snap.last_publish_failure = None;
                     snap.publish = PublishHealth {
                         in_flight: true,
                         generation: Some(generation),
@@ -2370,6 +2372,7 @@ impl EngramState {
                         total_batches: Some(total_batches),
                         reservation_expires_at_ms: Some(expires_at_ms),
                     };
+                    Some(generation)
                 }
                 // Events from a superseded publication (an older generation
                 // resumed late) must not scribble over the current one.
@@ -2378,24 +2381,33 @@ impl EngramState {
                     expires_at_ms,
                 } if snap.publish.generation == Some(generation) => {
                     snap.publish.reservation_expires_at_ms = Some(expires_at_ms);
+                    None
                 }
                 P::Claimed {
                     generation,
                     claimed,
                 } if snap.publish.generation == Some(generation) => {
-                    clear_failure = true;
-                    snap.last_publish_failure = None;
                     snap.publish.claimed_batches = claimed;
+                    Some(generation)
                 }
                 P::Uploaded {
                     generation,
                     uploaded,
                 } if snap.publish.generation == Some(generation) => {
-                    clear_failure = true;
-                    snap.last_publish_failure = None;
                     snap.publish.uploaded_batches = uploaded;
+                    Some(generation)
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(generation) = progressed {
+                // Progress on another backup says nothing about unreadable
+                // staging. Keep that failure until it is retried or replaced.
+                clear_failure = !snap.last_publish_failure.as_ref().is_some_and(|failure| {
+                    failure.generation_seq != generation && failure.is_unreadable_staging()
+                });
+                if clear_failure {
+                    snap.last_publish_failure = None;
+                }
             }
         }
         if clear_failure {
@@ -2503,6 +2515,11 @@ impl EngramState {
         result: &Result<Option<serde_json::Value>, (String, String)>,
         quota: Option<(u64, u64)>,
     ) {
+        let newer_unreadable = self.health_cache.read().is_ok_and(|snap| {
+            snap.last_publish_failure.as_ref().is_some_and(|failure| {
+                failure.is_unreadable_staging() && failure.generation_seq > generation_seq
+            })
+        });
         match result {
             Err((code, _))
                 if code == backup_app::credit::PAUSED
@@ -2519,6 +2536,11 @@ impl EngramState {
                 }
             }
             Err(error) => {
+                // The drain can try an older backup without losing the notice
+                // about the newest waiting backup it could not read.
+                if newer_unreadable {
+                    return;
+                }
                 let (code, _) = crate::https::name_local_fault(publish_phase_error(error.clone()));
                 if engram_store::waits_for_a_wipe(&code) {
                     // A wipe takes the other computer's backup along, and it has
@@ -2550,7 +2572,22 @@ impl EngramState {
             }
             Ok(Some(_)) => {
                 self.end_copied_state();
-                self.update_last_publish_failure(None);
+                let unreadable = self.health_cache.read().ok().and_then(|snap| {
+                    snap.last_publish_failure
+                        .as_ref()
+                        .filter(|failure| failure.is_unreadable_staging())
+                        .map(|failure| failure.generation_seq)
+                });
+                let still_waiting = unreadable.is_some_and(|seq| {
+                    self.store.as_ref().is_some_and(|store| {
+                        store
+                            .unpublished_generation(Some(seq))
+                            .map_or(true, |row| row.is_some())
+                    })
+                });
+                if !still_waiting {
+                    self.update_last_publish_failure(None);
+                }
             }
             Ok(None) => {}
         }
@@ -3005,7 +3042,7 @@ impl EngramState {
                     .as_ref()
                     .and_then(|enrollment| enrollment.keys.as_ref());
                 // Unreadable counts as held, as it does for the scheduler.
-                backlog_holds_captures(store, keys, stats.staged_unpublished).unwrap_or(true)
+                backlog_holds_captures(self, store, keys, stats.staged_unpublished).unwrap_or(true)
             }),
             capture_failure_count,
             capture_failure_streak_started_at,

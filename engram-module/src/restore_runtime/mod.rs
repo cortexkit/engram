@@ -11,6 +11,7 @@ pub(crate) mod preview;
 pub(crate) mod private_target;
 pub(crate) mod recovery;
 pub(crate) mod repeated_reads;
+pub(crate) mod scratch;
 mod selection;
 pub(crate) mod source;
 pub(crate) use job_plan::validate_job_params;
@@ -834,6 +835,34 @@ impl EngramState {
                 format!("restore entry IDs cannot derive unique filesystem keys: {error:?}"),
             )
         })?;
+        // A legacy empty file entry names no material to install. Discard it
+        // before selecting targets or writing any restore work for the file.
+        let mut skipped = Vec::new();
+        entries.retain(|entry| {
+            let Some(name) = entry.legacy_empty_repo_file() else {
+                return true;
+            };
+            let path = crate::decode_repo_entry_id(&entry.entry_id)
+                .map_or(name, |(checkout, relative, _)| {
+                    Path::new(&checkout).join(relative).display().to_string()
+                });
+            skipped.push(format!(
+                "Skipped '{path}': this file was too large for the backup, so the backup holds no copy of it."
+            ));
+            false
+        });
+        if entries.is_empty() {
+            return Err(("not_found".into(), skipped.join(" ")));
+        }
+        let reply = |mut result: serde_json::Value| {
+            if !skipped.is_empty() {
+                result["report"]
+                    .as_array_mut()
+                    .expect("a restore reports what happened to the selected files")
+                    .extend(skipped.iter().cloned().map(serde_json::Value::String));
+            }
+            reply(result)
+        };
 
         let restore_id = if let Some(job) = job {
             job.id()
@@ -913,7 +942,11 @@ impl EngramState {
                 target_root.map(std::path::Path::new),
                 &database_names,
             )?,
-            None => (entries, ScopedPaths::default()),
+            None => {
+                // Whole entries can still name nested targets in separate projects.
+                selection::refuse_overlapping_targets(targets.values())?;
+                (entries, ScopedPaths::default())
+            }
         };
         for entry in &entries {
             refuse_mixed_database(&entry.entry_id, &targets, &labels)?;
@@ -1021,7 +1054,7 @@ impl EngramState {
             store,
             restore_id,
             job: job.map(Arc::as_ref),
-            origin: Some(origin),
+            origin: Some((origin, &labels)),
             detail: RestoreJournalDetail {
                 paths: requested_paths.clone(),
                 target_root: target_root.map(PathBuf::from).unwrap_or_default(),
@@ -1048,6 +1081,20 @@ impl EngramState {
             }
             Err(engram_core::restore::RestoreError::ObjectReadUnavailable(error)) => {
                 return Err(object_read_refusal(&error, "prepare"));
+            }
+            Err(engram_core::restore::RestoreError::PackedFileRead {
+                entry_id,
+                path,
+                source,
+            }) => {
+                let (entry, path) = labels.item(&entry_id, &path);
+                let context = format!("prepare: {entry}/{path}");
+                return Err(match *source {
+                    engram_core::restore::RestoreError::ObjectReadUnavailable(error) => {
+                        object_read_refusal(&error, &context)
+                    }
+                    error => ("restore_failed".into(), format!("{context}: {error:?}")),
+                });
             }
             // Plain I/O errors at this stage come from writing the scratch
             // tree beside the target; reads of backup objects are typed.

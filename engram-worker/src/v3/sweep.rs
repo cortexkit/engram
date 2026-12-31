@@ -902,6 +902,7 @@ pub(crate) async fn alarm<B: SqlBackend + 'static>(
     account: &EngramAccountDo,
     now: u64,
 ) -> Result<Response> {
+    let before = sweep_cost(rows);
     if task(rows)
         .map_err(error_to_worker)?
         .is_some_and(|t| t.deadline > now)
@@ -912,7 +913,30 @@ pub(crate) async fn alarm<B: SqlBackend + 'static>(
         super::alarms::consume_for_test(rows, SWEEP_TASK, "", now).map_err(error_to_worker)?;
     let (response, next) = page(rows, account, now).await?;
     super::alarms::finish(rows, SWEEP_TASK, "", retry, next).map_err(error_to_worker)?;
+    let after = sweep_cost(rows);
+    let mut response = response;
+    response.headers_mut().set(
+        "x-engram-test-sweep-cost",
+        &serde_json::to_string(&std::array::from_fn::<_, 7, _>(|i| after[i] - before[i]))?,
+    )?;
     Ok(response)
+}
+
+#[cfg(feature = "test-hooks")]
+fn sweep_cost<B: SqlBackend>(rows: &SqlRows<B>) -> [u64; 7] {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let counters = rows.counting().counters();
+    let usage = counters.metered_usage();
+    [
+        usage.do_sql_rows_read,
+        usage.do_sql_rows_written,
+        counters.phases.cleanup_chunk_bytes.load(Relaxed),
+        counters.phases.sql_statements.load(Relaxed),
+        counters.phases.mark_verified_bytes.load(Relaxed),
+        usage.r2_class_a_ops,
+        usage.r2_class_b_ops,
+    ]
 }
 
 fn error_to_worker(error: RowsError) -> worker::Error {
@@ -1168,19 +1192,30 @@ async fn scan_step<B: SqlBackend + 'static>(
     if !p.listed_end {
         // The service can return a short, truncated page. Only truncated=false
         // completes a listing; the cursor advances even across foreign keys.
-        let mut list = bucket
-            .list()
-            .prefix(prefix.clone())
-            .delimiter("/")
-            .limit(1000);
+        let limit = 1000;
         #[cfg(feature = "test-hooks")]
-        if let Some(limit) = account.v3_hooks.borrow().sweep_list_limit {
-            list = list.limit(limit);
-        }
-        if !p.cursor.is_empty() {
-            list = list.start_after(p.cursor.clone());
-        }
-        let page = list.execute().await.map_err(error)?;
+        let (limit, fixture) = {
+            let controls = account.v3_hooks.borrow();
+            (
+                controls.sweep_list_limit.unwrap_or(limit),
+                controls.sweep_list_fixture,
+            )
+        };
+        #[cfg(not(feature = "test-hooks"))]
+        let fixture: Option<(u32, u32)> = None;
+        let page = if fixture.is_some() {
+            None
+        } else {
+            let mut list = bucket
+                .list()
+                .prefix(prefix.clone())
+                .delimiter("/")
+                .limit(limit);
+            if !p.cursor.is_empty() {
+                list = list.start_after(p.cursor.clone());
+            }
+            Some(list.execute().await.map_err(error)?)
+        };
         // One list call is one Class A operation, however many keys the page holds.
         rows.counting()
             .counters()
@@ -1194,23 +1229,50 @@ async fn scan_step<B: SqlBackend + 'static>(
         }
         let mut objects = Vec::new();
         let mut cursor = p.cursor.clone();
-        for object in page.objects() {
-            let key = object.key();
-            cursor = cursor.max(key.clone());
-            if let Some(id) = direct_id(&prefix, &key) {
-                objects.push(Object {
-                    id,
-                    wire_len: object.size(),
-                    uploaded_at: object.uploaded().as_millis(),
-                });
-            } else {
-                worker::console_error!("engram_sweep_foreign_key {key}");
+        let truncated = if let Some(page) = page {
+            for object in page.objects() {
+                let key = object.key();
+                cursor = cursor.max(key.clone());
+                if let Some(id) = direct_id(&prefix, &key) {
+                    objects.push(Object {
+                        id,
+                        wire_len: object.size(),
+                        uploaded_at: object.uploaded().as_millis(),
+                    });
+                } else {
+                    worker::console_error!("engram_sweep_foreign_key {key}");
+                }
             }
-        }
-        for common in page.delimited_prefixes() {
-            cursor = cursor.max(common);
-        }
-        if page.truncated() && cursor <= p.cursor {
+            for common in page.delimited_prefixes() {
+                cursor = cursor.max(common);
+            }
+            page.truncated()
+        } else {
+            #[cfg(feature = "test-hooks")]
+            if let Some((start, end)) = fixture {
+                // Generate a sorted R2 listing without 100,000 fixture PUTs.
+                let start = direct_id(&prefix, &cursor).map_or(start, |id| {
+                    u32::from_be_bytes(id[12..].try_into().unwrap()).saturating_add(1)
+                });
+                let stop = start.saturating_add(limit).min(end);
+                for n in start..stop {
+                    objects.push(Object {
+                        id: seed_id(n),
+                        wire_len: 7,
+                        uploaded_at: 0,
+                    });
+                }
+                if let Some(last) = objects.last() {
+                    cursor = format!("{prefix}{}", crate::hex(&last.id));
+                }
+                stop < end
+            } else {
+                return Err(error("missing listing fixture"));
+            }
+            #[cfg(not(feature = "test-hooks"))]
+            return Err(error("missing listing page"));
+        };
+        if truncated && cursor <= p.cursor {
             return Err(error("R2 listing cursor did not advance"));
         }
         // Listing awaits are over. Classification, the retry claim check and
@@ -1242,7 +1304,7 @@ async fn scan_step<B: SqlBackend + 'static>(
             p.listed = listed;
             p.list_steps += 1;
             p.cursor = cursor;
-            p.listed_end = !page.truncated();
+            p.listed_end = !truncated;
             exec(
                 rows,
                 "UPDATE v3_sweep SET scan_cursor=? WHERE id=1",
@@ -1301,6 +1363,10 @@ async fn scan_step<B: SqlBackend + 'static>(
         p.missing_after = range_end;
         return save(rows, &p, now);
     }
+    // The final range is classified too. Save its cursor with the history
+    // progress. Between wakes settlement can add abandoned candidates, but
+    // they are never eligible for missing confirmation.
+    let missing_after = range_end.or(p.missing_after);
     if let Some(d) = store.deletion_page(p.verified_after, true).map_err(core)? {
         if is_alarm {
             crate::do_rows::route("sweep-scan-verify-history");
@@ -1340,6 +1406,7 @@ async fn scan_step<B: SqlBackend + 'static>(
                 }
                 p.verified_batch = Some(d.batch_id);
                 p.verified_members.extend(observed);
+                p.missing_after = missing_after;
                 audit_observe(rows, &mut p)?;
                 save(rows, &p, now)
             });
@@ -1371,6 +1438,7 @@ async fn scan_step<B: SqlBackend + 'static>(
             p.verified_after = Some(d.batch_id);
             p.verified_batch = None;
             p.verified_members.clear();
+            p.missing_after = missing_after;
             audit_observe(rows, &mut p)?;
             save(rows, &p, now)
         })?;
@@ -2070,6 +2138,10 @@ enum Fixture {
     ListLimit {
         limit: u32,
     },
+    ListFixture {
+        start: u32,
+        count: u32,
+    },
     Objects {
         #[serde(default)]
         start: u32,
@@ -2325,6 +2397,10 @@ pub(crate) async fn fixture<B: SqlBackend + 'static>(
                 store.apply(&[Effect::Deletion(Deletion{batch_id:[90;16],members,state:DeleteState::Deleted,decremented:true,deleted_at:Some(0)})]).map_err(core)?;
             }
             Fixture::ListLimit{limit}=>{account.v3_hooks.borrow_mut().sweep_list_limit=Some(limit);}
+            Fixture::ListFixture{start,count}=>{
+                let end = start.checked_add(count).ok_or_else(|| error("invalid listing fixture"))?;
+                account.v3_hooks.borrow_mut().sweep_list_fixture=Some((start,end));
+            }
             Fixture::Objects{start,count}=>{
                 let bucket=account.env.bucket("ENGRAM_OBJECTS").map_err(error)?;
                 let prefix=prefix(rows)?;

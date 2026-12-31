@@ -48,6 +48,12 @@ fn extension_due(expires_at: u64) -> bool {
         >= expires_at
 }
 
+pub(super) fn reservation_may_still_be_open(expires_at: u64, now: u64) -> bool {
+    // A reply may have been lost, but no previous extension could have kept
+    // the reservation open for more than one extra period.
+    expires_at.saturating_add(PUBLICATION_RESERVATION_TTL_MS) > now
+}
+
 /// Whether claim receipts with this end last until well after the next
 /// extension, which brings the next chance to renew them.
 pub(super) fn receipts_outlast_an_extension(expires_at: u64) -> bool {
@@ -112,13 +118,7 @@ pub(crate) fn waiting_reservations_to_extend(
     refused.retain(|_, until| *until > now);
     waiting.retain(|waiting| {
         let reservation = &waiting.reservation;
-        // If the last answer was lost, the cloud holds the place for longer than
-        // is stored here, but never by more than one whole period.
-        let may_be_open = reservation
-            .expires_at
-            .saturating_add(PUBLICATION_RESERVATION_TTL_MS)
-            > now;
-        may_be_open
+        reservation_may_still_be_open(reservation.expires_at, now)
             && extension_due(reservation.expires_at)
             && !refused.contains_key(&reservation.pub_id)
     });

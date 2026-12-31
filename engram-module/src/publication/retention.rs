@@ -1,6 +1,20 @@
 use crate::*;
 
 impl EngramState {
+    pub(crate) fn keeps_unreadable_waiting_backup(&self, seq: u64) -> bool {
+        let skipped = self
+            .unreadable_waiting_backups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&seq);
+        skipped
+            || self.health_cache.read().is_ok_and(|health| {
+                health.last_publish_failure.as_ref().is_some_and(|failure| {
+                    failure.generation_seq == seq && failure.code == "staging_missing"
+                })
+            })
+    }
+
     /// At boot, remove generation-shaped staging directories that no ledger
     /// row can reach. Generation rows are committed only after the complete
     /// journal, so a missing row proves capture never crossed its commit point.
@@ -71,13 +85,27 @@ impl EngramState {
             Err(_) => return,
         };
         for generation in &unpublished {
+            let unreadable = self.keeps_unreadable_waiting_backup(generation.device_seq);
+            if unreadable
+                && !newest_published.as_ref().is_some_and(|head| {
+                    head.device_seq > generation.device_seq
+                        && store
+                            .generation(Some(head.device_seq))
+                            .is_ok_and(|row| row.is_some_and(|row| row.full_backup))
+                })
+            {
+                continue;
+            }
             // Read the sealed staging journal the same way publish_generation
             // does: resume under the generation's capture-time BMK + epoch.
             let staging_dir = kf
                 .data_dir()
                 .join("staging")
                 .join(hex16(&generation.pub_id));
-            let journal = match ks.bmk_for_epoch(generation.key_epoch) {
+            let journal = match ks
+                .bmk_for_epoch(generation.key_epoch)
+                .filter(|_| !unreadable)
+            {
                 None => None,
                 Some(bmk) => {
                     let staging = engram_core::staging::Staging {

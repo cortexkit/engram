@@ -107,7 +107,7 @@ fn recover_scoped(state: &EngramState, scope: Scope) -> Result<(), Refusal> {
 
 /// The damaged databases among the entries that the interrupted restore put in
 /// place. Journals of older builds name none.
-fn installed_damaged(
+pub(super) fn installed_damaged(
     entries: &[engram_store::RestoreRow],
     detail: Option<&[u8]>,
 ) -> Vec<crate::restore_runtime::damaged::DamagedDatabase> {

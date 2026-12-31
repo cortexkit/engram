@@ -537,6 +537,29 @@ fn probe_requires_no_sharing_even_for_a_delete_sharing_reader() {
 }
 
 #[test]
+fn probe_reads_paths_that_are_longer_than_windows_takes_by_default() {
+    let base = tempdir("probe-long");
+    let folder = base.join("f".repeat(150));
+    fs::create_dir(&folder).unwrap();
+    let held = folder.join("n".repeat(150));
+    fs::write(&held, b"original").unwrap();
+    crate::restore_windows::probe(&base, false).unwrap();
+    crate::restore_windows::probe(&held, true).unwrap();
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&held)
+        .unwrap();
+    for (path, single_file) in [(&base, false), (&held, true)] {
+        let (path, error) = crate::restore_windows::probe(path, single_file).unwrap_err();
+        assert_eq!(path, held);
+        assert_eq!(error.raw_os_error(), Some(32));
+    }
+    drop(handle);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn junction_probe_never_opens_an_external_descendant() {
     let base = tempdir("probe-junction");
     let live = base.join("live");

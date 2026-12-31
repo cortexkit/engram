@@ -80,6 +80,44 @@ fn make_db(path: &Path, rows: u32) {
     }
 }
 
+#[test]
+fn first_page_db_staging_computes_the_content_minimum_once() {
+    let dir = tempdir("first-minimum");
+    make_db(&dir.join("state.db"), 20);
+    let plan = crate::catalog::plan(
+        r#"{"schema_version":1,"module_id":"example","entries":[
+            {"entry_id":"example/db","class":"portable","mechanism":"page-db","writer_interaction":"read-transaction-live","path":"state.db"}
+        ]}"#,
+    )
+    .unwrap();
+    let bmk = [0x42; 32];
+    let staging = Staging {
+        bmk: &bmk,
+        chunker_bmk_epoch0: &bmk,
+        account_id: [0xa1; 16],
+        keyset_id: [0xb2; 16],
+        key_epoch: 0,
+        dir: dir.join("staging"),
+    };
+    let mut next = 0u128;
+    let before = CONTENT_MINIMUM_CALLS.with(std::cell::Cell::get);
+    let journal = staging
+        .capture_filetrees(
+            &plan,
+            CaptureRoots::data(&dir),
+            &mut || {
+                next += 1;
+                next.to_le_bytes()
+            },
+            None,
+        )
+        .unwrap();
+    let calls = CONTENT_MINIMUM_CALLS.with(std::cell::Cell::get) - before;
+    assert!(journal.page_db["example/db"].closure_objects >= 2);
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(calls, 1, "consolidated layout computations per capture");
+}
+
 /// A database large enough that content-defined chunking produces several
 /// chunks (CDC targets ~1 MiB), for tests that must observe per-chunk
 /// behaviour rather than a single whole-file chunk.

@@ -10,6 +10,7 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingReservation {
     pub reservation: PublicationReservationRow,
+    pub key_epoch: u32,
     /// The published generations it may reuse, as they were sent to the cloud.
     pub sources_json: Vec<u8>,
 }
@@ -132,7 +133,7 @@ impl EngramStore {
     ) -> Result<Vec<WaitingReservation>, EngramStoreError> {
         Ok(self.inner.with_conn(|conn| {
             let mut statement = conn.prepare(
-                "SELECT r.pub_id,r.bytes,r.expires_at,s.sources_json
+                "SELECT r.pub_id,r.bytes,r.expires_at,s.sources_json,g.key_epoch
                  FROM generations AS g
                  LEFT JOIN publication_attempts AS a ON a.generation_seq=g.device_seq
                  JOIN publication_reservations AS r ON r.pub_id=COALESCE(a.pub_id,g.pub_id)
@@ -149,6 +150,7 @@ impl EngramStore {
                         expires_at: row.get::<_, i64>(2)? as u64,
                     },
                     sources_json: row.get(3)?,
+                    key_epoch: row.get(4)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>()

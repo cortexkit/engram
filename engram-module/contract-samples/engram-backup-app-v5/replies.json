@@ -226,12 +226,14 @@
               "addedAt": 1799999940000,
               "computer": "00000000000000000000000000000001",
               "machine": null,
+              "name": "Example computer",
               "restorePoints": 0,
               "state": "behind",
               "thisComputer": true
             },
             {
               "computer": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "fingerprint": "123456789012345678901234567890ab",
               "lastBackupAt": 1800000000000,
               "lastGeneration": 1,
               "leavesWithAccount": true,

@@ -522,6 +522,34 @@ fn restored_single_file(
     (generation, root, file)
 }
 
+#[test]
+fn restores_long_file_names_individually_without_scratch_collisions() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let tree = home.join("long-names");
+    std::fs::create_dir(&tree).unwrap();
+    let prefix = format!("{}é{}", "a".repeat(188), "b".repeat(49));
+    let files = [format!("{prefix}x"), format!("{prefix}y")];
+    for (name, bytes) in files.iter().zip([b"first!", b"second"]) {
+        std::fs::write(tree.join(name), bytes).unwrap();
+    }
+    let (generation, root, _) = restored_single_file(&home, &state, &tree, "filetree");
+    let folder = root.join("single_data");
+    for name in &files {
+        std::fs::write(folder.join(name), b"changed").unwrap();
+    }
+    state
+        .restore_run(&json!({
+            "generation": generation, "targetRoot": root, "overwrite": true,
+            "paths": files.iter().map(|name| format!("single/data/{name}")).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+    assert_eq!(std::fs::read(folder.join(&files[0])).unwrap(), b"first!");
+    assert_eq!(std::fs::read(folder.join(&files[1])).unwrap(), b"second");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// SQLite replays whatever write-ahead log it finds beside a database file, so
 /// putting a database back must not leave the old log there. Only a restore of
 /// the whole entry takes it away, and the caller has to ask for that.
@@ -731,6 +759,177 @@ fn a_file_out_of_a_folder_is_not_put_beside_an_old_log() {
     restore(&["deep/state", "deep/state-journal"]).unwrap();
     assert_eq!(read("deep/state"), b"backed up");
     assert_eq!(read("deep/state-journal"), b"backed up");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn original_restore_refuses_whole_entries_with_overlapping_nested_project_targets() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let outer = repos::tests::unlinked_dir(&home).join("outer");
+    repos::tests::init_repo(&outer, "project/\n");
+    let inner = outer.join("project");
+    repos::tests::init_repo(&inner, "note.txt\n");
+    let note = inner.join("note.txt");
+    std::fs::write(&note, "backed up").unwrap();
+    register_test_roots(&state, vec![outer.clone(), inner.clone()]);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    std::fs::write(&note, "live edit").unwrap();
+    let paths = [
+        repos::entry_id(&outer, "project"),
+        repos::file_entry_id(&inner, "note.txt"),
+    ];
+
+    for dry_run in [false, true] {
+        let refusal = state
+            .restore_run(&json!({
+                "generation": captured["generation"], "paths": paths,
+                "overwrite": true, "dryRun": dry_run,
+            }))
+            .expect_err("the targets overlap");
+        assert_eq!(
+            refusal,
+            ("invalid_request".into(), "restore targets overlap".into())
+        );
+        assert_eq!(std::fs::read(&note).unwrap(), b"live edit");
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .restore_run_summaries()
+            .unwrap()
+            .is_empty());
+    }
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn backup_after_an_original_file_restore_omits_retained_sibling_copies_but_keeps_lookalikes() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("project");
+    repos::tests::init_repo(&root, "docs/\n");
+    let docs = root.join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    let note = docs.join("note.txt");
+    std::fs::write(&note, "backed up").unwrap();
+    register_test_roots(&state, vec![root.clone()]);
+    let capture = || {
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap()
+    };
+    let entry = repos::entry_id(&root, "docs");
+    let first = capture();
+    std::fs::write(&note, "original before restore").unwrap();
+    let restored = state
+        .restore_run(&json!({
+            "generation": first["generation"], "paths": [format!("{entry}/note.txt")],
+            "overwrite": true,
+        }))
+        .unwrap();
+    let kept = PathBuf::from(restored["preRestoreBackup"].as_str().unwrap());
+    let journal = state
+        .store
+        .as_ref()
+        .unwrap()
+        .restore_run_summaries()
+        .unwrap();
+    assert_eq!(journal.len(), 1);
+    let scratch =
+        engram_core::restore::target_scratch_dir(&note, &hex16(&journal[0].restore_id)).unwrap();
+    let local_copy = scratch.join("restore-backups");
+    if local_copy != kept {
+        // Put the actual undo bytes where a restore on another volume keeps them,
+        // without requiring a second volume on every test machine.
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::rename(kept, &local_copy).unwrap();
+    }
+    let original = std::fs::read_dir(&local_copy)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::read(&original).unwrap(),
+        b"original before restore"
+    );
+
+    let similar_dir = ".note.txt.engram-restore-11111111111111111111111111111111";
+    let similar_file = ".note.txt.engram-restore-22222222222222222222222222222222";
+    std::fs::create_dir(docs.join(similar_dir)).unwrap();
+    std::fs::write(docs.join(similar_dir).join("personal.txt"), "not scratch").unwrap();
+    std::fs::write(docs.join(similar_file), "also not scratch").unwrap();
+    let second = capture();
+    let staged = run_journal(&state, &second);
+    let mut files: Vec<_> = staged.entries[&entry]
+        .iter()
+        .map(|item| item.path.clone())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            format!("{similar_dir}/personal.txt"),
+            similar_file.into(),
+            "note.txt".into()
+        ]
+    );
+    assert_eq!(std::fs::read(original).unwrap(), b"original before restore");
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A folder of an unfinished restore can end up in a project's own list, by
+/// name or because somebody listed what lay there.
+#[test]
+fn a_listed_path_inside_a_kept_restore_copy_is_not_backed_up() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let root = repos::tests::unlinked_dir(&home).join("project");
+    repos::tests::init_repo(&root, "note.txt\n");
+    let note = root.join("note.txt");
+    std::fs::write(&note, "backed up").unwrap();
+    register_test_roots(&state, vec![root.clone()]);
+    let capture = || {
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap()
+    };
+    let first = capture();
+    std::fs::write(&note, "original before restore").unwrap();
+    state
+        .restore_run(&json!({
+            "generation": first["generation"],
+            "paths": [repos::file_entry_id(&root, "note.txt")],
+            "overwrite": true,
+        }))
+        .unwrap();
+    let journal = state
+        .store
+        .as_ref()
+        .unwrap()
+        .restore_run_summaries()
+        .unwrap();
+    let scratch =
+        engram_core::restore::target_scratch_dir(&note, &hex16(&journal[0].restore_id)).unwrap();
+    std::fs::create_dir_all(scratch.join("kept")).unwrap();
+    std::fs::write(scratch.join("kept").join("old.txt"), "a copy").unwrap();
+    let name = scratch.file_name().unwrap().to_str().unwrap();
+    std::fs::write(root.join(".engram"), format!("note.txt\n{name}/kept/\n")).unwrap();
+
+    let staged = run_journal(&state, &capture());
+    let from_project: Vec<_> = staged
+        .entries
+        .keys()
+        .filter(|id| id.starts_with("repo/"))
+        .collect();
+    assert_eq!(from_project, [&repos::file_entry_id(&root, "note.txt")]);
     drop(state);
     std::fs::remove_dir_all(home).unwrap();
 }
@@ -985,6 +1184,43 @@ fn restored_authors_follow_only_the_committed_entries_in_a_partial_restore() {
     let own = state.enrollment().unwrap().device_pseudonym;
     assert_eq!(store.restored_authors("mod-a").unwrap(), [own].into());
     assert!(store.restored_authors("mod-b").unwrap().is_empty());
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_selected_module_file_records_its_original_module_only_after_commit() {
+    let _kdf_slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    write_fleet_module(&home, "mod-a", "mod-a/tree", 1);
+    let captured = state
+        .backup_run_management(&json!({"captureOnly": true}))
+        .unwrap();
+    let target = home.join("restored");
+    let params = json!({
+        "generation": captured["generation"], "paths": ["mod-a/tree/data.bin"],
+        "targetRoot": target,
+    });
+    let store = state.store.as_ref().unwrap();
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|_, _| {
+            Err("injected: replacement failed validation".into())
+        }));
+    });
+    let failed = state.restore_run(&params);
+    RESTORE_AFTER_ENTRY_SWAP.with(|hook| hook.borrow_mut().take());
+    assert_eq!(failed.unwrap_err().0, "restore_failed");
+    assert!(store.restored_authors("mod-a").unwrap().is_empty());
+
+    let restored = state.restore_run(&params).unwrap();
+    assert_eq!(restored["restored"], json!(["mod-a/tree/data.bin"]));
+    assert_eq!(
+        std::fs::read(target.join("mod-a_tree/data.bin")).unwrap(),
+        vec![1; 96_000]
+    );
+    let own = state.enrollment().unwrap().device_pseudonym;
+    assert_eq!(store.restored_authors("mod-a").unwrap(), [own].into());
+    assert!(store.restored_authors("repo").unwrap().is_empty());
     drop(state);
     std::fs::remove_dir_all(home).unwrap();
 }

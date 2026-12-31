@@ -26,30 +26,44 @@ pub fn fetch_page_map(
     source: &dyn ChunkSource,
     tip_ref: &ObjRef,
 ) -> Result<MaterializedPageMap, RestoreError> {
+    fetch_page_map_attributed(source, tip_ref).map_err(|(error, _)| error)
+}
+
+/// Also report the reference that failed: the tip named in the manifest can
+/// depend on earlier maps or on separate objects that hold its rows.
+pub(super) fn fetch_page_map_attributed(
+    source: &dyn ChunkSource,
+    tip_ref: &ObjRef,
+) -> Result<MaterializedPageMap, (RestoreError, [u8; 16])> {
     let reader = RestoreMapReader {
         source,
         missing_epoch: Cell::new(None),
+        failed_object: Cell::new(None),
         cache: SlabCache::default(),
     };
     materialize_page_map_with_reader(tip_ref, &reader, None).map_err(|error| {
+        let object_id = reader.failed_object.get().unwrap_or(tip_ref.object_id);
         if let PageMapError::ReadUnavailable(error) = error {
-            return RestoreError::ObjectReadUnavailable(error);
+            return (RestoreError::ObjectReadUnavailable(error), object_id);
         }
-        reader
+        let error = reader
             .missing_epoch
             .get()
-            .map_or(RestoreError::PageMap(error), RestoreError::KeyUnavailable)
+            .map_or(RestoreError::PageMap(error), RestoreError::KeyUnavailable);
+        (error, object_id)
     })
 }
 
 struct RestoreMapReader<'a> {
     source: &'a dyn ChunkSource,
     missing_epoch: Cell<Option<u32>>,
+    failed_object: Cell<Option<[u8; 16]>>,
     cache: SlabCache,
 }
 
 impl RestoreMapReader<'_> {
-    fn map_fetch_error(&self, error: RestoreError) -> PageMapError {
+    fn map_fetch_error(&self, object_id: [u8; 16], error: RestoreError) -> PageMapError {
+        self.failed_object.set(Some(object_id));
         if let RestoreError::ObjectReadUnavailable(error) = error {
             return PageMapError::ReadUnavailable(error);
         }
@@ -63,7 +77,7 @@ impl RestoreMapReader<'_> {
 impl PageMapReader for RestoreMapReader<'_> {
     fn fetch(&self, object: &ObjRef) -> Result<Vec<u8>, PageMapError> {
         fetch_verified_object(self.source, object, ObjectType::PageMap)
-            .map_err(|error| self.map_fetch_error(error))
+            .map_err(|error| self.map_fetch_error(object.object_id, error))
     }
 
     fn chunks<'a>(
@@ -81,7 +95,7 @@ impl PageMapReader for RestoreMapReader<'_> {
             match ahead.next_verified(self.source, &self.cache, child, ObjectType::PageMap) {
                 Ok(Some(bytes)) => Ok(bytes),
                 Ok(None) => self.fetch(child).map(Rc::new),
-                Err(error) => Err(self.map_fetch_error(error)),
+                Err(error) => Err(self.map_fetch_error(child.object_id, error)),
             }
         })
     }
@@ -333,6 +347,9 @@ mod tests {
             assert!(
                 matches!(result, Err(RestoreError::PageMap(PageMapError::ChainBroken(message))) if message.contains(problem))
             );
+            let (_, failed) = fetch_page_map_attributed(&source, &tip).unwrap_err();
+            assert_eq!(failed, children[0].object_id);
+            source.windows.borrow_mut().truncate(1);
             assert_eq!(*source.windows.borrow(), vec![(1..=8).collect::<Vec<_>>()]);
             source
                 .objects
@@ -346,6 +363,8 @@ mod tests {
         assert!(
             matches!(result, Err(RestoreError::PageMap(PageMapError::ChainBroken(message))) if message.contains("test map unavailable from cloud"))
         );
+        let (_, failed) = fetch_page_map_attributed(&source, &tip).unwrap_err();
+        assert_eq!(failed, last_in_window);
     }
 
     #[test]

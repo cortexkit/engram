@@ -663,7 +663,13 @@ impl Lane<'_> {
         } else {
             std::fs::read(self.staging_dir.join(hex(&claim.object_id)))
                 .map(Bytes::from)
-                .map_err(|e| CloudError::StagingMissing(e.to_string()))?
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::NotFound {
+                        CloudError::StagingPieceMissing
+                    } else {
+                        CloudError::StagingMissing(e.to_string())
+                    }
+                })?
         };
         if wire.len() as u64 != claim.wire_len || blake3::hash(&wire).as_bytes() != &claim.wire_b3 {
             return Err(CloudError::Http("staged object differs from claim".into()));

@@ -65,7 +65,9 @@ mod shared_connection;
 use shared_connection::SharedConnection;
 mod compaction;
 pub mod container_removal;
+mod restore_journal;
 mod restore_progress;
+pub use restore_journal::{RestoreLocationDetail, RestoreLocationRows};
 mod restored_authors;
 pub use compaction::{Compaction, PageUsage};
 pub use container_removal::PendingContainerRemoval;
@@ -2471,6 +2473,7 @@ pub struct EngramStore {
     enrollment_generation: Option<i64>,
     session_changes: std::sync::Arc<session_changes::SessionChanges>,
     renewable_lease_hint: std::sync::Arc<session_local_state::RenewableLeaseHint>,
+    restore_locations: std::sync::Arc<restore_journal::LocationCache>,
 }
 
 mod session_changes;
@@ -2741,6 +2744,7 @@ impl EngramStore {
             enrollment_generation: None,
             session_changes: Default::default(),
             renewable_lease_hint: Default::default(),
+            restore_locations: Default::default(),
         })
     }
 
@@ -2770,6 +2774,7 @@ impl EngramStore {
             enrollment_generation: Some(generation),
             session_changes: std::sync::Arc::clone(&self.session_changes),
             renewable_lease_hint: std::sync::Arc::clone(&self.renewable_lease_hint),
+            restore_locations: std::sync::Arc::clone(&self.restore_locations),
         })
     }
 
@@ -3963,219 +3968,6 @@ impl EngramStore {
             EngramStoreError::InvalidData("dedup map body digest is not 32 bytes".into())
         })?;
         Ok(Some((object_id, chunks, body_digest)))
-    }
-
-    // ---- restore journal ----------------------------------------------
-
-    /// Bind the finalized consented plan once, after preparation and before
-    /// any Installing intent. Preparation's metadata has no consented plan yet.
-    pub fn finalize_restore_plan(
-        &self,
-        restore_id: [u8; 16],
-        detail: &[u8],
-    ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            let changed = conn.execute(
-                "UPDATE restore_run_details SET detail_blob=?2,plan_recorded=1
-                 WHERE restore_id=?1 AND plan_recorded=0
-                 AND EXISTS(SELECT 1 FROM restore_journal WHERE restore_id=?1)
-                 AND NOT EXISTS(SELECT 1 FROM restore_journal WHERE restore_id=?1 AND state!='prepared')",
-                params![restore_id,detail],
-            )?;
-            if changed != 1 {
-                return Err(store_conflict("restore plan already finalized or installation started"));
-            }
-            Ok(())
-        })
-    }
-
-    /// Record an entry's restore state. The caller owns transition ordering;
-    /// the table owns durability.
-    pub fn put_restore_state(&self, row: &RestoreRow) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            conn.execute(
-                "INSERT INTO restore_journal (restore_id, entry_id, state, detail_blob, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, unixepoch())
-                 ON CONFLICT(restore_id, entry_id) DO UPDATE SET
-                   state = excluded.state,
-                   detail_blob = excluded.detail_blob,
-                   updated_at = excluded.updated_at",
-                params![row.restore_id, row.entry_id, row.state, row.detail_blob],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    /// All rows of a restore run — crash recovery reads this to decide
-    /// what rolls back (Installed but not Committed).
-    pub fn restore_rows(&self, restore_id: [u8; 16]) -> Result<Vec<RestoreRow>, EngramStoreError> {
-        let (mut rows, detail) = self.restore_rows_shared(restore_id)?;
-        if let Some(detail) = detail {
-            for row in &mut rows {
-                row.detail_blob = Some(detail.clone());
-            }
-        }
-        Ok(rows)
-    }
-
-    /// Read progress and its shared metadata in one snapshot without expanding
-    /// the run plan into every entry. Legacy runs return their original blobs.
-    pub fn restore_rows_shared(
-        &self,
-        restore_id: [u8; 16],
-    ) -> Result<(Vec<RestoreRow>, Option<Vec<u8>>), EngramStoreError> {
-        self.read_restore_rows(restore_id, true)
-    }
-
-    /// Like [`Self::restore_rows_shared`], but leaves out the evidence of each
-    /// entry when the run has shared metadata. That evidence grows with every
-    /// restored file and is needed only to recover an interrupted restore.
-    /// Legacy runs still return their blobs, which hold the run's locations.
-    ///
-    /// Never write one of these rows back with [`Self::put_restore_state`]: a
-    /// missing blob would erase the stored evidence.
-    pub fn restore_rows_without_evidence(
-        &self,
-        restore_id: [u8; 16],
-    ) -> Result<(Vec<RestoreRow>, Option<Vec<u8>>), EngramStoreError> {
-        self.read_restore_rows(restore_id, false)
-    }
-
-    fn read_restore_rows(
-        &self,
-        restore_id: [u8; 16],
-        with_evidence: bool,
-    ) -> Result<(Vec<RestoreRow>, Option<Vec<u8>>), EngramStoreError> {
-        self.inner
-            .with_conn(|conn| {
-                let tx = conn.unchecked_transaction()?;
-                let detail: Option<Vec<u8>> = tx
-                    .query_row(
-                        "SELECT detail_blob FROM restore_run_details WHERE restore_id=?1",
-                        params![restore_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let mut stmt = tx.prepare(
-                    "SELECT entry_id, state, CASE WHEN ?2 THEN detail_blob END
-                 FROM restore_journal WHERE restore_id = ?1 ORDER BY entry_id",
-                )?;
-                let rows = stmt
-                    .query_map(
-                        params![restore_id, with_evidence || detail.is_none()],
-                        |r| {
-                            Ok(RestoreRow {
-                                restore_id,
-                                entry_id: r.get(0)?,
-                                state: r.get(1)?,
-                                detail_blob: r.get(2)?,
-                            })
-                        },
-                    )?
-                    .collect::<Result<Vec<_>, _>>()?;
-                drop(stmt);
-                tx.commit()?;
-                Ok((rows, detail))
-            })
-            .map_err(Into::into)
-    }
-
-    /// Restore runs whose durable states can require boot-time recovery.
-    /// `committed` remains a candidate because that state is recorded before
-    /// the undo tree is retired; the filesystem decides whether that final
-    /// bookkeeping step was interrupted.
-    pub fn restore_recovery_candidates(&self) -> Result<Vec<[u8; 16]>, EngramStoreError> {
-        self.inner
-            .with_conn(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT DISTINCT restore_id FROM restore_journal
-                     WHERE state IN ('installing','installed','validated_offline','committed')
-                     ORDER BY restore_id",
-                )?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        fixed_bytes(row.get::<_, Vec<u8>>(0)?, "invalid restore id")
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            })
-            .map_err(Into::into)
-    }
-
-    /// Every restore run in the journal, one summary per `restore_id`, ordered
-    /// by `restore_id`.
-    pub fn restore_run_summaries(&self) -> Result<Vec<RestoreRunSummary>, EngramStoreError> {
-        self.inner
-            .with_conn(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT restore_id, state, MAX(updated_at), MAX(expiry_seen_at)
-                     FROM restore_journal
-                     GROUP BY restore_id, state ORDER BY restore_id",
-                )?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((
-                            fixed_bytes(row.get::<_, Vec<u8>>(0)?, "invalid restore id")?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, Option<i64>>(3)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut summaries: Vec<RestoreRunSummary> = Vec::new();
-                for (restore_id, state, updated_at, expiry_seen_at) in rows {
-                    match summaries.last_mut() {
-                        Some(last) if last.restore_id == restore_id => {
-                            last.states.insert(state);
-                            last.last_updated_at = last.last_updated_at.max(updated_at);
-                            last.expiry_seen_at = last.expiry_seen_at.max(expiry_seen_at);
-                        }
-                        _ => summaries.push(RestoreRunSummary {
-                            restore_id,
-                            states: std::collections::BTreeSet::from([state]),
-                            last_updated_at: updated_at,
-                            expiry_seen_at,
-                        }),
-                    }
-                }
-                Ok(summaries)
-            })
-            .map_err(Into::into)
-    }
-
-    /// Remember when a look first found that the originals kept by this run had
-    /// expired, or forget it with `None`. They are deleted only if a later look
-    /// agrees, because the clock can be wrong for a single one.
-    pub fn set_restore_expiry_seen(
-        &self,
-        restore_id: [u8; 16],
-        seen_at: Option<i64>,
-    ) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            conn.execute(
-                "UPDATE restore_journal SET expiry_seen_at=?2 WHERE restore_id=?1",
-                params![restore_id, seen_at],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Delete every journal row of one restore run. The caller decides the run
-    /// is finished and past retention; this only removes the rows.
-    pub fn delete_restore_run(&self, restore_id: [u8; 16]) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            conn.execute(
-                "DELETE FROM restore_journal WHERE restore_id = ?1",
-                params![restore_id],
-            )?;
-            conn.execute(
-                "DELETE FROM restore_run_details WHERE restore_id = ?1",
-                params![restore_id],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
     }
 
     // ---- cross-module unit restore ---------------------------------------
@@ -10109,8 +9901,9 @@ mod tests {
     fn restore_preparation_evidence_and_progress_update_atomically() {
         let (_dir, s) = store();
         let id = [0x43; 16];
+        let paths = br#"{"targetRoot":"destination","keepBackup":true}"#;
         s.record_restore_preparation(id, "a", "prepared", b"first expectation", || {
-            Ok(b"shared paths".to_vec())
+            Ok(paths.to_vec())
         })
         .unwrap();
         s.inner
@@ -10137,15 +9930,16 @@ mod tests {
             rows[0].detail_blob.as_deref(),
             Some(b"first expectation".as_slice())
         );
-        assert_eq!(detail.as_deref(), Some(b"shared paths".as_slice()));
-        let (rows, detail) = s.restore_rows_without_evidence(id).unwrap();
+        assert_eq!(detail.as_deref(), Some(paths.as_slice()));
+        let locations = s.restore_location_rows(id).unwrap();
+        let rows = &locations.rows;
         assert_eq!(rows.len(), 1);
         assert_eq!(
             (rows[0].entry_id.as_str(), rows[0].state.as_str()),
             ("a", "prepared")
         );
         assert!(rows[0].detail_blob.is_none());
-        assert_eq!(detail.as_deref(), Some(b"shared paths".as_slice()));
+        assert_eq!(locations.records_backup_retention(), Ok(true));
         s.inner
             .with_conn_fenced(|conn| conn.execute_batch("DROP TRIGGER refuse_preparation"))
             .unwrap();
@@ -10154,13 +9948,12 @@ mod tests {
             restore_id: [0x44; 16],
             entry_id: "a".into(),
             state: "committed".into(),
-            detail_blob: Some(b"legacy detail".to_vec()),
+            detail_blob: Some(paths.to_vec()),
         };
         s.put_restore_state(&legacy).unwrap();
-        assert_eq!(
-            s.restore_rows_without_evidence(legacy.restore_id).unwrap(),
-            (vec![legacy], None)
-        );
+        let locations = s.restore_location_rows(legacy.restore_id).unwrap();
+        assert!(locations.rows[0].detail_blob.is_none());
+        assert_eq!(locations.records_backup_retention(), Ok(true));
         s.record_restore_preparation(
             id,
             "b",

@@ -41,9 +41,9 @@ mod payload;
 pub use faults::{RefuseSourceFaults, SourceFault, SourceFaults};
 pub(crate) use filetree_walk::foreign_settings_paths;
 use filetree_walk::{
-    bounded_path_report, check_workspace_root_kind, declared_filetree_basename, filetree_item_path,
-    filetree_source_root, is_engram_settings, non_regular_skip_reason, read_open_file,
-    walk_files_pruning, FiletreeSource, SealRead,
+    bounded_path_report, check_workspace_root_kind, declared_filetree_basename, empty_item,
+    filetree_item_path, filetree_source_root, is_engram_settings, non_regular_skip_reason,
+    read_open_file, walk_files_pruning, FiletreeSource, SealRead,
 };
 pub use filetree_walk::{
     settings_without_a_copy, share_settings_exclusions, SettingsExclusions, SettingsMissing,
@@ -888,10 +888,8 @@ pub fn page_db_closure_need(
     }
 }
 
-/// The smallest closure the pages `capture` read could have had: one slot per
-/// distinct page digest under a Base map of every page. The page size is not
-/// in the capture status, but the staged item's length is exactly page count
-/// times page size.
+/// A capture against a head can keep more objects than a fully packed Base.
+/// Its page size is the staged item's length divided by its page count.
 #[cfg(feature = "capture-db")]
 fn captured_content_minimum(entry_id: &str, capture: &crate::capture_db::PageDbCapture) -> u64 {
     let page_count = u64::from(capture.status.page_count);
@@ -1129,6 +1127,9 @@ pub enum StageError {
     },
     /// Journal missing or its `complete` flag unset — partial staging.
     Incomplete,
+    /// A committed journal component was not found. Only publication needs to
+    /// distinguish this from a journal that exists but is incomplete.
+    JournalMissing,
     GenerationClosureOverCap(GenerationClosureOverCap),
     /// Writing more of a folder that people fill would spend the disk reserve.
     FilledDiskFull {
@@ -1576,9 +1577,15 @@ impl Staging<'_> {
                     source.approved_digest =
                         plan.approved_file_digests.get(&entry.entry_id).copied();
                     source.disk_room = disk_room;
-                    let mut walked =
-                        walk_files_pruning(&source, &root, report_links, &prunes, expected_file)
-                            .map_err(|error| error.at_source(&root))?;
+                    let mut walked = walk_files_pruning(
+                        &source,
+                        &root,
+                        report_links,
+                        &prunes,
+                        &plan.restore_scratch_dirs,
+                        expected_file,
+                    )
+                    .map_err(|error| error.at_source(&root))?;
                     journal.record_pruned(
                         &entry.entry_id,
                         &root,
@@ -1688,27 +1695,25 @@ impl Staging<'_> {
                             std::mem::take(&mut source.without_disk_room),
                         );
                     }
-                    if report_links {
-                        // A vanished root must not become an empty restorable
-                        // entry, even when the walker tolerates disappearing files.
-                        refuse_symlink_root(base, &entry.rel_path)
-                            .map_err(|error| error.at_source(&root))?;
-                        if expected_file.is_some() {
-                            let kind = source
-                                .kind(&root)
-                                .map_err(|error| StageError::Io(error).at_source(&root))?;
-                            check_workspace_root_kind(&root, kind, expected_file)?;
-                            if walked.refused.contains(&root)
-                                || (expected_file == Some(true)
-                                    && items.is_empty()
-                                    && !source.skipped_oversized_file())
-                            {
-                                return Err(StageError::Io(std::io::ErrorKind::NotFound.into())
-                                    .at_source(&root));
-                            }
+                    // The walker tolerates vanishing children, not loss of the declared source.
+                    filetree_source_root(base, &entry.rel_path)?;
+                    if report_links && expected_file.is_some() {
+                        let kind = source
+                            .kind(&root)
+                            .map_err(|error| StageError::Io(error).at_source(&root))?;
+                        check_workspace_root_kind(&root, kind, expected_file)?;
+                        if walked.refused.contains(&root)
+                            || (expected_file == Some(true)
+                                && items.is_empty()
+                                && !source.skipped_oversized_file())
+                        {
+                            return Err(StageError::Io(std::io::ErrorKind::NotFound.into())
+                                .at_source(&root));
                         }
                     }
-                    let omit_empty = source.approved_digest.is_some() && items.is_empty();
+                    let omit_empty = items.is_empty()
+                        && (source.approved_digest.is_some()
+                            || (expected_file == Some(true) && source.skipped_oversized_file()));
                     source.report_oversized_files(journal, &entry.entry_id);
                     head_maps
                         .record_closure(&entry.entry_id, &items)
@@ -1819,11 +1824,12 @@ impl Staging<'_> {
                     head_maps
                         .record_closure(&entry.entry_id, &capture.items)
                         .map_err(StageError::GenerationClosureOverCap)?;
-                    head_maps.record_page_db_minimum(
-                        &entry.entry_id,
-                        closure_objects,
-                        captured_content_minimum(&entry.entry_id, &capture),
+                    // A capture without a head already checked that it emitted the minimum.
+                    let minimum = head.as_ref().map_or_else(
+                        || capture.status.closure_objects,
+                        |_| captured_content_minimum(&entry.entry_id, &capture),
                     );
+                    head_maps.record_page_db_minimum(&entry.entry_id, closure_objects, minimum);
                     journal.capture_cost.merge(capture.capture_cost);
                     let mut status = capture.status;
                     status.head_map_source = head.as_ref().map(|(_, source)| *source);
@@ -2015,8 +2021,8 @@ impl Staging<'_> {
                 None => to_pack.push(member),
             }
         }
-        #[cfg(test)]
-        between_filetree_passes::run();
+        #[cfg(any(test, feature = "test-support"))]
+        between_filetree_passes::run(entry_id);
 
         // Sealing pass, first part: the files that are not pack members by
         // their stat. A large one is chunked now, so its exact chunk count is
@@ -2568,77 +2574,6 @@ impl Staging<'_> {
         Ok((wire.len() as u64).saturating_add(20))
     }
 
-    /// Resume: decrypt + validate the journal. A definitely missing or partial
-    /// journal (or `complete=false`) is `Incomplete`. Other filesystem errors
-    /// remain `Io` so callers can defer destructive cleanup when state is unknown.
-    pub fn resume(&self) -> Result<Journal, StageError> {
-        self.resume_with_sizes().map(|(journal, _)| journal)
-    }
-
-    /// Return the same validated journal as `resume`, with its measured sizes.
-    /// This lets status reuse its journal read instead of re-encoding a mirror.
-    pub fn resume_with_sizes(&self) -> Result<(Journal, JournalSizes), StageError> {
-        let jf = self.dir.join("journal.bin");
-        let idf = self.dir.join("journal.id");
-        let committed = |read: std::io::Result<Vec<u8>>| {
-            read.map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    StageError::Incomplete
-                } else {
-                    StageError::Io(error)
-                }
-            })
-        };
-        let framed = committed(journal_codec::read_journal_file(&jf))?;
-        let compact = framed.starts_with(b"EJ03");
-        let (object_id, wire): ([u8; 16], &[u8]) = if compact || framed.starts_with(b"EJ02") {
-            (
-                framed
-                    .get(4..20)
-                    .ok_or(StageError::Incomplete)?
-                    .try_into()
-                    .map_err(|_| StageError::Incomplete)?,
-                &framed[20..],
-            )
-        } else {
-            // Read-only compatibility with journals committed before framing.
-            (
-                committed(journal_codec::read_id_sidecar(&idf))?
-                    .try_into()
-                    .map_err(|_| StageError::Incomplete)?,
-                &framed,
-            )
-        };
-        let body = open(
-            self.bmk,
-            &self.ctx(object_id, ObjectType::StagingJournal),
-            wire,
-        )?;
-        let journal: Journal = if compact {
-            journal_codec::decode(&body)?
-        } else {
-            serde_json::from_slice(&body).map_err(|error| {
-                StageError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-            })?
-        };
-        if !journal.complete {
-            return Err(StageError::Incomplete);
-        }
-        for items in journal.entries.values() {
-            validate_page_db_closure(items).map_err(StageError::PublicationClosureUnavailable)?;
-        }
-        // A prior writer may have renamed the complete journal but failed its
-        // parent barrier. Reconfirm the name before accepting it for publication.
-        crate::durability::directory_barrier(&self.dir)?;
-        Ok((
-            journal,
-            JournalSizes {
-                plaintext_bytes: body.len() as u64,
-                sealed_bytes: wire.len() as u64,
-            },
-        ))
-    }
-
     /// Read one locally staged payload object back, verifying its complete
     /// plaintext before a caller selects a slab range.
     pub fn read_chunk(&self, r: &ChunkRef) -> Result<Vec<u8>, StageError> {
@@ -2862,19 +2797,19 @@ fn refuse_symlink_root(base: &Path, declared_rel_path: &Path) -> Result<PathBuf,
     Ok(root)
 }
 
-/// Lets a test change the tree between the hash pass and the sealing pass,
-/// which is the window a live writer can use.
-#[cfg(test)]
-mod between_filetree_passes {
+/// Lets a test change a tree between hashing and sealing, as a live writer can.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
+pub mod between_filetree_passes {
     use std::cell::RefCell;
 
-    type Hook = Box<dyn FnMut()>;
+    type Hook = Box<dyn FnMut(&str)>;
 
     thread_local! {
         static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
     }
 
-    pub fn set(hook: impl FnMut() + 'static) {
+    pub fn set(hook: impl FnMut(&str) + 'static) {
         HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
 
@@ -2882,10 +2817,10 @@ mod between_filetree_passes {
         HOOK.with(|slot| *slot.borrow_mut() = None);
     }
 
-    pub fn run() {
+    pub(super) fn run(entry_id: &str) {
         HOOK.with(|slot| {
             if let Some(hook) = slot.borrow_mut().as_mut() {
-                hook();
+                hook(entry_id);
             }
         });
     }
@@ -2914,19 +2849,6 @@ struct ReusedMember {
     member: PackMember,
     digest: [u8; 32],
     row: crate::dedup::MemberRow,
-}
-
-/// A zero-byte file: an item with no data references.
-fn empty_item(path: String) -> StagedItem {
-    StagedItem {
-        path,
-        mode: 0o644,
-        raw_len: 0,
-        digest: *blake3::hash(&[]).as_bytes(),
-        is_db: false,
-        chunks: Vec::new(),
-        closure_only: Vec::new(),
-    }
 }
 
 /// The pack being filled by one packing stream.
@@ -3860,6 +3782,7 @@ mod sweep_tests {
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
             settings_exclusions: Default::default(),
+            restore_scratch_dirs: Default::default(),
             approved_file_digests: Default::default(),
         };
         let bmk = [0x42u8; 32];
@@ -4890,6 +4813,7 @@ mod capture_hold_tests {
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
             settings_exclusions: Default::default(),
+            restore_scratch_dirs: Default::default(),
             approved_file_digests: Default::default(),
         }
     }

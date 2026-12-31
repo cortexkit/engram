@@ -158,3 +158,30 @@ fn the_size_of_the_first_backup_does_not_hold_back_the_second() {
     drop(state);
     std::fs::remove_dir_all(data_home).unwrap();
 }
+
+#[test]
+fn the_first_page_database_backup_needs_room_for_the_spool_and_slabs() {
+    let _kdf_slot = kdf();
+    let (data_home, state) = fleet_backup_test_fixture();
+    drop(write_fleet_sparse_page_db_module(
+        &data_home, "spending", 60, 60,
+    ));
+    let database_bytes = std::fs::metadata(data_home.join("spending/store.db"))
+        .unwrap()
+        .len();
+    assert!(database_bytes > 0);
+    let with_room = |free: u64| {
+        state.backup_run_management(&json!({"captureOnly": true, "testFreeDiskBytes": free}))
+    };
+    assert_eq!(
+        with_room(GIB + database_bytes + database_bytes / 2)
+            .expect_err("one and a half copies do not leave room for staging")
+            .0,
+        "not_enough_disk_space"
+    );
+    assert_eq!(backups(&state), 0);
+    with_room(GIB + 2 * database_bytes).unwrap();
+
+    drop(state);
+    std::fs::remove_dir_all(data_home).unwrap();
+}

@@ -641,6 +641,52 @@ fn p5_scan_page_and_its_fenced_retry_commit_together_and_survive_a_delete_crash(
 }
 
 #[test]
+fn scan_replays_uncommitted_page_after_eviction_without_changing_sightings() {
+    let mut c = Case::new();
+    c.hook(json!({"operation":"manual_alarms","paused":true}));
+    for n in [1, 2, 3] {
+        c.fixture(json!({"action":"object","key":c.key(id(n)),"bytes":vec![1;7]}));
+    }
+    let set_limits = |c: &Case| {
+        c.fixture(json!({"action":"list_limit","limit":1}));
+        c.fixture(json!({"action":"step_limit","steps":1}));
+    };
+    let scan = |c: &Case| c.fixture(json!({"action":"stats"}))["scan"].clone();
+    let cursor = |c: &Case| c.query("SELECT scan_cursor FROM v3_sweep");
+    set_limits(&c);
+    c.run("Mark");
+    c.run("Scan");
+    let epoch = c.at;
+    let first = json!([{"id":id(1),"first_seen":epoch}]);
+    assert_eq!(scan(&c), first);
+    let first_cursor = cursor(&c);
+
+    // Interrupt the second page after its effects ran but before its cursor
+    // could commit. Restarting must list from the first cursor again.
+    c.sql("CREATE TRIGGER reject_scan_cursor BEFORE UPDATE OF scan_cursor ON v3_sweep BEGIN SELECT RAISE(ABORT,'interrupted listing'); END");
+    assert_eq!(c.phase("Scan").status(), 500);
+    assert_eq!(cursor(&c), first_cursor);
+    assert_eq!(scan(&c), first);
+
+    c.h.restart().unwrap();
+    c.at += 60_000;
+    set_limits(&c);
+    c.sql("DROP TRIGGER reject_scan_cursor");
+    c.run("Scan");
+    assert_eq!(
+        scan(&c),
+        json!([
+            {"id":id(1),"first_seen":epoch},
+            {"id":id(2),"first_seen":epoch},
+        ])
+    );
+    assert!(cursor(&c)[0]["scan_cursor"]
+        .as_str()
+        .unwrap()
+        .ends_with(&hex(&id(2))));
+}
+
+#[test]
 fn p6_pending_claim_protects_put_until_expiry_and_resolution() {
     use engram_core::cloud::v3::decide::MAX_EDGE_UPLOAD_MS;
     let mut c = Case::new();

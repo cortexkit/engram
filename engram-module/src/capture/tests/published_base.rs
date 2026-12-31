@@ -70,6 +70,7 @@ impl Uploaded {
             &ks,
             &base,
             &[PathBuf::from("/project")],
+            &mut None,
         )
     }
 
@@ -128,6 +129,44 @@ fn an_unreadable_page_map_costs_only_its_own_database() {
     );
     assert!(!kept.contains("is missing"), "{kept}");
     uploaded.close();
+}
+
+#[test]
+fn capture_rebuilds_dedup_from_the_cloud_when_a_staged_index_piece_is_damaged() {
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, home, state, params)) = fleet_worker_fixture([0xde; 16]) else {
+        return;
+    };
+    write_fleet_module(&home, "alpha", "alpha/tree", 0x11);
+    let first = state.backup_run_management(&params).unwrap();
+    assert_eq!(first["published"], true, "{first}");
+    let recorded = run_journal(&state, &first);
+    let store = state.store.as_ref().unwrap();
+    let row = store.newest_published_generation().unwrap().unwrap();
+    let root = pieced_root_for_row(&state, &row);
+    let piece = root.pieces.first().expect("the backup has an index piece");
+    std::fs::write(
+        staging_dir_of(&state, &row).join(hex16(&piece.object_id)),
+        b"damaged",
+    )
+    .unwrap();
+
+    let second = state
+        .backup_run_management(&params)
+        .expect("a healthy cloud copy must not stop the next backup");
+    assert_eq!(second["published"], true, "{second}");
+    let made = run_journal(&state, &second);
+    assert_eq!(
+        made.entries["alpha/tree"],
+        carried_items(&recorded.entries["alpha/tree"], row.key_epoch)
+    );
+
+    drop(state);
+    drop(worker);
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 /// It becomes the newest backup, so nothing may be missing from it without a trace.

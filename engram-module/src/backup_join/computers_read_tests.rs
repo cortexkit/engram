@@ -1,9 +1,9 @@
 use super::*;
 
 #[test]
-fn reads_published_engram_computers_read_v18_vectors() {
+fn reads_published_engram_computers_read_v19_vectors() {
     let vectors: Value = serde_json::from_str(include_str!(
-        "../../tests/vectors/callosum-computers-read-v1.8/cases.json"
+        "../../tests/vectors/callosum-computers-read-v1.9/cases.json"
     ))
     .unwrap();
     let mut read = 0;
@@ -31,6 +31,17 @@ fn reads_published_engram_computers_read_v18_vectors() {
                 assert!(list.computers[0].eligible());
                 assert!(!list.computers[1].eligible());
             }
+            "engram_pair_again" => {
+                assert!(!list.computers.iter().any(ListedComputer::eligible));
+                assert!(!list.computers.iter().any(ListedComputer::pairing_unknown));
+            }
+            "engram_pair_again_only_after_the_return" => {
+                assert!(!list.computers[0].eligible());
+                assert!(list.computers[1].eligible());
+            }
+            "engram_connected_after_the_return" => {
+                assert!(list.computers.iter().all(ListedComputer::eligible));
+            }
             "engram_removed" | "engram_removed_and_unpaired" => {
                 let removed = &list.removed.unwrap()[0];
                 let removed = removed.registration().unwrap();
@@ -47,7 +58,7 @@ fn reads_published_engram_computers_read_v18_vectors() {
         }
         read += 1;
     }
-    assert!(read >= 20);
+    assert!(read >= 23);
 }
 
 #[tokio::test(start_paused = true)]

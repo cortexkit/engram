@@ -11,7 +11,7 @@ use std::time::Duration;
 
 type Refusal = (String, String);
 type Device = [u8; 16];
-type Identity = ([u8; 16], [u8; 16], Device);
+pub(super) type Identity = ([u8; 16], [u8; 16], Device);
 type Digest = [u8; 32];
 const INTERVAL: Duration = Duration::from_secs(5 * 60);
 const HOUR_MS: u64 = 60 * 60 * 1_000;
@@ -377,6 +377,9 @@ pub(super) fn check_with_sender(
     let Some(ks) = enrollment_for_check(state).filter(|ks| identity(ks) == expected) else {
         return Ok(());
     };
+    if let Some(list) = list.as_ref() {
+        device_name::refresh_from_account(state, &ks, list);
+    }
     let now_ms = crate::backup_app::now_ms();
     let round = state.account_removal.observe(&ks, list, now_ms);
     if round.cleared_ambiguity {
