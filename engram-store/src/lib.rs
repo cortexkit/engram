@@ -76,6 +76,7 @@ pub use container_replacement::*;
 mod enrollment;
 pub use enrollment::*;
 mod earlier_copy;
+pub mod fragments;
 mod generation_skip;
 mod publication_extension;
 pub use generation_skip::{
@@ -1408,6 +1409,7 @@ const MIGRATIONS: &[Migration] = &[
     session_history::GENERATIONS_MIGRATION,
     container_replacement::MIGRATION,
     container_replacement::PREFIX_MIGRATION,
+    fragments::MIGRATION,
 ];
 /// The `release-manifest.json` store format is the oldest format whose program
 /// can still use this database, not the newest migration.
@@ -1420,7 +1422,7 @@ const MIGRATIONS: &[Migration] = &[
 /// Raise this to a migration's version only if the previous release cannot
 /// safely read and write the migrated database. Release-format tests check the
 /// migrations after this number.
-pub const RELEASE_STORE_FORMAT: u32 = container_replacement::PREFIX_MIGRATION.version;
+pub const RELEASE_STORE_FORMAT: u32 = fragments::MIGRATION.version;
 
 #[cfg(test)]
 #[path = "release_format_tests.rs"]
@@ -8722,15 +8724,7 @@ mod tests {
         conn.execute_batch("PRAGMA ignore_check_constraints=ON;")?;
         let mut tables = module_tables(conn)?;
         // Parents first, so every foreign key in the seeded rows resolves.
-        const PARENTS: &[&str] = &[
-            "session_cuts",
-            "session_hub_takeover_jobs",
-            "session_archive_jobs",
-            "session_history_generations",
-            "session_cut_generations",
-            "session_container_deletion_numbers",
-            "session_staged_takeover_jobs",
-        ];
+        use session_history::tests::INVENTORY_FOREIGN_KEY_PARENTS as PARENTS;
         tables.sort_by_key(|table| {
             PARENTS
                 .iter()
@@ -8762,12 +8756,15 @@ mod tests {
                 .join(",");
             let values = columns
                 .iter()
-                .map(|(_, kind)| match kind.to_ascii_uppercase().as_str() {
-                    "INTEGER" | "INT" => "1",
-                    "REAL" => "1.0",
-                    "TEXT" => "'x'",
-                    _ => "zeroblob(16)",
-                })
+                .map(
+                    |(name, kind)| match (name.as_str(), kind.to_ascii_uppercase().as_str()) {
+                        ("fragment_part", _) => "NULL",
+                        (_, "INTEGER" | "INT") => "1",
+                        (_, "REAL") => "1.0",
+                        (_, "TEXT") => "'x'",
+                        _ => "zeroblob(16)",
+                    },
+                )
                 .collect::<Vec<_>>()
                 .join(",");
             conn.execute(

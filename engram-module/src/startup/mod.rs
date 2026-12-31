@@ -73,6 +73,11 @@ pub(crate) fn start_store_tasks(
         background_task("hub jobs", (Arc::clone(state), data_dir), |(state, dir)| {
             hub_cut_jobs::run(state, dir)
         }),
+        background_task(
+            "fragment deletion watch",
+            Arc::clone(state),
+            crate::fragment_deletions::run,
+        ),
     ]
 }
 

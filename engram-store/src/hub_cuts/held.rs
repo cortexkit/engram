@@ -44,6 +44,9 @@ pub(crate) fn retire(
     session: [u8; 16],
     stream: Option<&str>,
 ) -> rusqlite::Result<()> {
+    if stream.is_none() {
+        crate::fragments::retire_current_bindings(conn, session)?;
+    }
     if unexplained_ready(conn)? {
         conn.execute(
             "DELETE FROM session_unexplained_prefix_records
@@ -165,6 +168,7 @@ fn hold_unexplained_range(
     ),
         params![session, stream, sql_u64(from)?, sql_u64(through)?, held_since],
     )?;
+    crate::fragments::attach_unexplained(conn, session, stream, through)?;
     let wal = history.records.write()?;
     conn.execute(&format!(
         "DELETE FROM {target} AS w WHERE {generation}w.session_ref=?1 AND w.seq IN (

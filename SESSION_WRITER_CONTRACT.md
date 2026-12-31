@@ -1546,6 +1546,78 @@ when batch-floor backpressure interrupts a backlog. An admission containing a
 new record cannot report that record already covered by the preceding token.
 Unknown cloud observations never prove durability.
 
+## Held session fragments
+
+When Engram advertises `session-fragments/v1`, a participant can inspect its
+own stream's held parts through the session door. Use a route without a project
+scope; Engram takes the caller's module ID from the daemon, not the request.
+The calls do not require a lease or cloud backup and do not contact cloud
+backup. They do not merge a part into live history. The participant decodes
+the opaque records and writes the readable file; it must verify the listed
+digest before making the file visible and abandon the file on any refusal.
+
+- `session.fragment_bind {sessionRef, lifetime, header, alive_since_ms}` →
+  `{accepted: true}`. `lifetime` is 1–64 ASCII characters from `[a-z0-9_-]`;
+  keep it over moves, restores and upgrades. `header` is an opaque JSON object
+  of at most 4 KiB when serialized. `alive_since_ms` is the chat's start time
+  in Unix milliseconds. It can claim unbound parts held at or after that time;
+  it never claims an undated part or detaches a part already bound. A new
+  header affects future holds, not the header of a part already bound. A new
+  lifetime does not rename or delete older parts. A bind of a deleted lifetime
+  cannot claim another part or change the current binding.
+- `session.fragment_delete {sessionRef, lifetime}` → `{accepted: true}` even
+  for an unknown lifetime or a repeat. The local deletion is durable before
+  the call returns; publication to the hub can wait. A late repeat does not
+  touch a newer lifetime in the same container.
+- `session.fragments {after?}` → `{rows, nextAfter}`. Omit `after` or pass
+  `null` on the first page; pass `nextAfter` unchanged for the next page, even
+  if `rows` is empty. `nextAfter: null` marks the end. Each row has `sessionRef`, `part`,
+  `lifetime`, `header`, `start`, `end`, `digest`, `missing: {from, to}`,
+  `reason`, `held_since_ms`, and `readable`. `part` is a stable 32-character
+  lowercase hex ID. Offsets describe the half-open range `[start, end)` and
+  the gap that follows it (`to: null` means the far edge isn't known). `digest`
+  is the lowercase hex SHA-256 of exactly that range. The part is only the
+  consecutive run of records from its beginning, starting at offset zero or
+  at a checkpoint declared by the participant by the time the part was held
+  or selected by a later trim. The reasons are `unproven_gap` and
+  `unexplained_start_in_cloud`. Unbound rows have `lifetime: null`,
+  `header: null` and `readable: {code: "not_bound"}`; the hold time can also be
+  `null` on older rows. For a bound row, `readable` is `true` or
+  `{code: "deletion_unknown"}`. Deleted parts aren't listed.
+- `session.fragment_read {sessionRef, part, start, limit}` →
+  `{bytes, fromOffset, endOffset, streamEnd}`. Use a stream offset from
+  `start` through `end` in the selected row, and a positive limit of at most
+  1 MiB. Like `session.read`, `bytes` is hex. `streamEnd` is the end of the
+  part, not the live stream. The check runs on every page, including a retry.
+- `session.fragment_drop {sessionRef, part}` → `{dropped: bool}`. Drop just
+  this local part, including an unbound part. No chat lifetime is deleted and
+  nothing is written to the hub.
+
+Read refusals include `deletion_unknown` (retry later), `not_bound` (the chat's
+lifetime has not claimed this part), `fragment_gone` (discard the incomplete
+file), and `offset_out_of_range` (`detail.streamEnd` bounds the read). The
+other refusals are `invalid_request`, `caller_forbidden`,
+`stream_label_too_long` and `unavailable`. Trim, discard, removal of the chat
+and verified return of its records can also make a held part disappear. A
+part does not expire merely because it was held for a long time.
+
+If Connected Devices confirms that the account has no other computer and none
+was removed, the permanent local deletion list decides, even if this computer
+once used a hub. A paired computer of another account doesn't count. Otherwise,
+an absent deletion only counts once every current or known removed computer has
+a known box ID and has seeded the current hub; an unreachable hub or unknown
+membership makes the read return `deletion_unknown`. Connected Devices
+reports only removed computers that were paired with this computer. A read
+can only know what the current hub knows. A deletion made offline counts on
+other computers from the moment the deleting computer reaches the hub.
+
+Hub subjects are in the `engram-deletions` bucket: `s.<box id>` records a
+computer's seed and `d.<64 hex>` records a deletion. The deletion key is
+SHA-256 of `engram/fragment-delete/v1` followed by the attested module ID
+(UTF-8), raw 16-byte session reference, and lifetime (ASCII), each preceded
+by its unsigned 32-bit big-endian byte length. It is not scoped to the
+chosen hub or backup account. See the [recorded replies](contract-samples/engram-fragments-v1/).
+
 ## Checkpoints, folds, and bounded roots
 
 Here "checkpoint" in the writer's upload state means a confirmed cloud

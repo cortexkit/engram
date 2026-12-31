@@ -14,6 +14,9 @@ use engram_store::{DoorAppend, LeaseState, SessionRecordAppend};
 use serde_json::{json, Value};
 use subc_protocol::Principal;
 
+mod fragments;
+#[cfg(test)]
+pub(crate) use fragments::fragment_tests as fragment_fixture;
 pub(crate) mod metrics;
 pub(crate) mod place;
 pub(crate) mod transfer_start;
@@ -54,6 +57,7 @@ pub fn methods() -> impl Iterator<Item = &'static str> {
     METHODS
         .iter()
         .copied()
+        .chain(fragments::METHODS.iter().copied())
         .chain(transfer_start::RELEASE_ENABLED.then_some(TRANSFER_START))
 }
 type Result<T> = std::result::Result<T, Value>;
@@ -704,6 +708,7 @@ fn documented(method: &str, code: &str) -> bool {
         .iter()
         .chain(STREAM_REFUSALS)
         .chain(CUT_REFUSALS)
+        .chain(fragments::REFUSALS)
         .any(|r| r.code == code && r.methods.contains(&method))
 }
 
@@ -2432,6 +2437,9 @@ pub async fn serve(
                 );
             }
             match label {
+                Ok(label) if fragments::METHODS.contains(&request.method.as_str()) => {
+                    fragments::execute(state, &label, &request.method, &request.params).await
+                }
                 Ok(label) => {
                     let state = std::sync::Arc::clone(state);
                     tokio::task::spawn_blocking(move || {
@@ -2485,7 +2493,7 @@ pub(crate) mod tests {
     }
     mod range_read;
     use super::*;
-    pub(super) fn local_fixture() -> (session::TestDirectory, EngramState) {
+    pub(crate) fn local_fixture() -> (session::TestDirectory, EngramState) {
         let mut id = [0; 16];
         getrandom::getrandom(&mut id).unwrap();
         let unique = crate::hex16(&id);

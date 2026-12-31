@@ -1,0 +1,264 @@
+[
+  {
+    "name": "bind",
+    "reply": {
+      "result": {
+        "accepted": true
+      }
+    },
+    "request": {
+      "method": "session.fragment_bind",
+      "params": {
+        "alive_since_ms": 100,
+        "header": {
+          "version": 1
+        },
+        "lifetime": "inc_one",
+        "sessionRef": "11111111111111111111111111111111"
+      }
+    }
+  },
+  {
+    "name": "repeat bind",
+    "reply": {
+      "result": {
+        "accepted": true
+      }
+    },
+    "request": {
+      "method": "session.fragment_bind",
+      "params": {
+        "alive_since_ms": 100,
+        "header": {
+          "version": 1
+        },
+        "lifetime": "inc_one",
+        "sessionRef": "11111111111111111111111111111111"
+      }
+    }
+  },
+  {
+    "name": "new header",
+    "reply": {
+      "result": {
+        "accepted": true
+      }
+    },
+    "request": {
+      "method": "session.fragment_bind",
+      "params": {
+        "alive_since_ms": 100,
+        "header": {
+          "version": 2
+        },
+        "lifetime": "inc_one",
+        "sessionRef": "11111111111111111111111111111111"
+      }
+    }
+  },
+  {
+    "name": "new lifetime",
+    "reply": {
+      "result": {
+        "accepted": true
+      }
+    },
+    "request": {
+      "method": "session.fragment_bind",
+      "params": {
+        "alive_since_ms": 120,
+        "header": {},
+        "lifetime": "inc_two",
+        "sessionRef": "11111111111111111111111111111111"
+      }
+    }
+  },
+  {
+    "name": "delete unknown lifetime",
+    "reply": {
+      "result": {
+        "accepted": true
+      }
+    },
+    "request": {
+      "method": "session.fragment_delete",
+      "params": {
+        "lifetime": "inc_unknown",
+        "sessionRef": "22222222222222222222222222222222"
+      }
+    }
+  },
+  {
+    "name": "held parts",
+    "reply": {
+      "result": {
+        "nextAfter": null,
+        "rows": [
+          {
+            "digest": "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721",
+            "end": 6,
+            "header": {
+              "version": 1
+            },
+            "held_since_ms": 110,
+            "lifetime": "inc_one",
+            "missing": {
+              "from": 6,
+              "to": 9
+            },
+            "part": "33333333333333333333333333333333",
+            "readable": true,
+            "reason": "unproven_gap",
+            "sessionRef": "11111111111111111111111111111111",
+            "start": 0
+          },
+          {
+            "digest": "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282",
+            "end": 3,
+            "header": {
+              "version": 2
+            },
+            "held_since_ms": 112,
+            "lifetime": "inc_one",
+            "missing": {
+              "from": 3,
+              "to": 7
+            },
+            "part": "44444444444444444444444444444444",
+            "readable": true,
+            "reason": "unexplained_start_in_cloud",
+            "sessionRef": "11111111111111111111111111111111",
+            "start": 0
+          },
+          {
+            "digest": "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282",
+            "end": 3,
+            "header": null,
+            "held_since_ms": 99,
+            "lifetime": null,
+            "missing": {
+              "from": 3,
+              "to": 7
+            },
+            "part": "55555555555555555555555555555555",
+            "readable": {
+              "code": "not_bound"
+            },
+            "reason": "unexplained_start_in_cloud",
+            "sessionRef": "22222222222222222222222222222222",
+            "start": 0
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "session.fragments",
+      "params": {
+        "after": null
+      }
+    }
+  },
+  {
+    "name": "unbound read",
+    "reply": {
+      "code": "not_bound",
+      "message": "not_bound"
+    },
+    "request": {
+      "method": "session.fragment_read",
+      "params": {
+        "limit": 3,
+        "part": "55555555555555555555555555555555",
+        "sessionRef": "22222222222222222222222222222222",
+        "start": 0
+      }
+    }
+  },
+  {
+    "name": "unconfirmed deletion state",
+    "reply": {
+      "code": "deletion_unknown",
+      "message": "deletion_unknown"
+    },
+    "request": {
+      "method": "session.fragment_read",
+      "params": {
+        "limit": 3,
+        "part": "33333333333333333333333333333333",
+        "sessionRef": "11111111111111111111111111111111",
+        "start": 0
+      }
+    }
+  },
+  {
+    "name": "read page",
+    "reply": {
+      "result": {
+        "bytes": "616263",
+        "endOffset": 3,
+        "fromOffset": 0,
+        "streamEnd": 6
+      }
+    },
+    "request": {
+      "method": "session.fragment_read",
+      "params": {
+        "limit": 3,
+        "part": "33333333333333333333333333333333",
+        "sessionRef": "11111111111111111111111111111111",
+        "start": 0
+      }
+    }
+  },
+  {
+    "name": "read page",
+    "reply": {
+      "result": {
+        "bytes": "646566",
+        "endOffset": 6,
+        "fromOffset": 3,
+        "streamEnd": 6
+      }
+    },
+    "request": {
+      "method": "session.fragment_read",
+      "params": {
+        "limit": 50,
+        "part": "33333333333333333333333333333333",
+        "sessionRef": "11111111111111111111111111111111",
+        "start": 3
+      }
+    }
+  },
+  {
+    "name": "read after deletion arrived",
+    "reply": {
+      "code": "fragment_gone",
+      "message": "fragment_gone"
+    },
+    "request": {
+      "method": "session.fragment_read",
+      "params": {
+        "limit": 3,
+        "part": "33333333333333333333333333333333",
+        "sessionRef": "11111111111111111111111111111111",
+        "start": 3
+      }
+    }
+  },
+  {
+    "name": "drop the unbound held part",
+    "reply": {
+      "result": {
+        "dropped": true
+      }
+    },
+    "request": {
+      "method": "session.fragment_drop",
+      "params": {
+        "part": "55555555555555555555555555555555",
+        "sessionRef": "22222222222222222222222222222222"
+      }
+    }
+  }
+]

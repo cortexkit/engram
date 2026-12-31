@@ -750,6 +750,20 @@ drives the [cut lifecycle](SESSION_WRITER_CONTRACT.md#archive-cuts-and-restores)
 the desktop app uses [archive management operations](SCHEMAS.stage2.md#agent-archives)
 to list, copy, import and delete the files.
 
+### Held session fragments
+
+The store presents held prefixes from both moves and unexplained cloud
+starts through one local fragment reader. It freezes the participant's
+lifetime, header and checkpoint declarations at the hold; it caches the part's
+digest and record locations on the first read or list. The participant, not
+Engram, writes the export. Permanent deletion keys are separate from backup
+and enrollment. The hub watch imports peer deletions and uses each new snapshot
+to publish only the keys the hub is missing.
+The [session door](SESSION_WRITER_CONTRACT.md#held-session-fragments) checks
+deletion before listing a part as readable and on every page, refusing if the
+current hub cannot establish the answer. Fragments are not put back into the
+live stream or uploaded as backup data.
+
 ## Reclamation and retention
 
 Retention policy in core `cloud/v3/decide.rs` and worker `v3/retention.rs`

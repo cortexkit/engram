@@ -851,7 +851,6 @@ fn the_store_step_takes_floors_that_a_module_asked_for_and_no_lost_ones() {
 #[test]
 fn undo_uses_the_pre_upgrade_store_not_the_open_replacement() {
     let previous = &MIGRATIONS[..MIGRATIONS.len() - 1];
-    assert_eq!(crate::RELEASE_STORE_FORMAT, PREFIX_MIGRATION.version);
     assert!(previous.last().unwrap().version < crate::RELEASE_STORE_FORMAT);
     let directory = store_dir();
     let descriptor = descriptor_at(&directory);

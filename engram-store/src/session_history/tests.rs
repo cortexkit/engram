@@ -5,6 +5,13 @@ use rusqlite::{params, Connection};
 mod switched;
 
 pub(crate) const KEPT_LOCAL_TABLES: &[&str] = &[
+    "session_fragment_binds",
+    "session_fragment_parts",
+    "session_fragment_checkpoints",
+    "session_fragment_move_records",
+    "fragment_deletion_keys",
+    "fragment_seeded_hub",
+    "fragment_computer_boxes",
     ORIGINAL.records,
     ORIGINAL.offsets,
     ORIGINAL.floors,
@@ -50,6 +57,18 @@ pub(crate) const KEPT_LOCAL_TABLES: &[&str] = &[
     "session_staged_takeover_streams",
     "session_staged_archive_restore_links",
     "session_in_place_takeovers",
+];
+
+pub(crate) const INVENTORY_FOREIGN_KEY_PARENTS: &[&str] = &[
+    "session_cuts",
+    "session_fragment_binds",
+    "session_fragment_parts",
+    "session_hub_takeover_jobs",
+    "session_archive_jobs",
+    "session_history_generations",
+    "session_cut_generations",
+    "session_container_deletion_numbers",
+    "session_staged_takeover_jobs",
 ];
 
 /// A pending receiver job written before jobs recorded which storage they use.

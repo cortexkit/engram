@@ -251,6 +251,13 @@ pub(crate) const SEALED_KEY_SCHEME_MIGRATION: Migration = Migration {
 /// clears preserve it. Shared cloud/hub cut tables are handled row-by-row by
 /// `clear_cloud_cut_coordination` instead.
 pub(crate) const KEPT_LOCAL_SESSION_TABLES: &[&str] = &[
+    "session_fragment_binds",
+    "session_fragment_parts",
+    "session_fragment_checkpoints",
+    "session_fragment_move_records",
+    "fragment_deletion_keys",
+    "fragment_seeded_hub",
+    "fragment_computer_boxes",
     session_history::ORIGINAL.records,
     session_history::ORIGINAL.offsets,
     session_history::ORIGINAL.floors,

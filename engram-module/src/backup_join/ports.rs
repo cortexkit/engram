@@ -197,6 +197,9 @@ pub(crate) async fn account_computers_at(connection: &std::path::Path) -> Option
     account_computers_with(LiveModules::at(connection).computers()).await
 }
 
+mod fragment_computers;
+pub(crate) use fragment_computers::fragment_boxes;
+
 async fn account_computers_with(
     read: impl std::future::Future<Output = Result<ComputerList, Refusal>>,
 ) -> Option<ComputerList> {

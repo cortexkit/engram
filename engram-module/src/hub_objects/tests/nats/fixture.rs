@@ -197,6 +197,13 @@ impl Federation {
         NatsHubObjects::direct(self.engram(box_id).await.0, box_id)
     }
 
+    pub(crate) fn fragment_credentials(&self, box_id: &BoxId, inbox: String) -> (String, String) {
+        (
+            self.leaf_addr.clone(),
+            self.engram_creds_for_inbox(box_id, Some(inbox)),
+        )
+    }
+
     /// Connect engram to the leaf through a local proxy that paces
     /// engram-to-leaf bytes at `bits_per_second`, like a slow uplink between a
     /// computer and its hub. Replies from the leaf are not limited.
@@ -211,7 +218,15 @@ impl Federation {
     }
 
     fn engram_creds(&self, box_id: &BoxId) -> String {
+        self.engram_creds_for_inbox(box_id, None)
+    }
+
+    fn engram_creds_for_inbox(&self, box_id: &BoxId, inbox: Option<String>) -> String {
         let grant = hub_module_grant(box_id, "engram").unwrap();
+        let subscribe = inbox.map_or_else(
+            || grant.subscribe.clone(),
+            |prefix| vec![format!("{prefix}.>")],
+        );
         let denies_for = |operation| {
             grant
                 .denies
@@ -222,7 +237,7 @@ impl Federation {
         };
         self.operator.user(json!({
             "pub": {"allow": grant.publish, "deny": denies_for("publish")},
-            "sub": {"allow": grant.subscribe, "deny": denies_for("subscribe")},
+            "sub": {"allow": subscribe, "deny": denies_for("subscribe")},
         }))
     }
 
@@ -277,9 +292,23 @@ fn assert_pinned_grant() {
         .iter()
         .map(|deny| json!({"operation": deny.operation.as_str(), "subject": deny.subject}))
         .collect();
+    // The pinned vector predates the deletion bucket and the removal of the
+    // stream-wide consumer delete grant, which could delete others' watches.
+    // Compare the other permissions without granting that subject back.
+    let removed = "$JS.hub.API.CONSUMER.DELETE.OBJ_cuts.>";
+    let old = &fixture["grants"]["engram"];
+    let old_publish: Vec<_> = old["publish"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|value| value.as_str() != Some(removed))
+        .collect();
+    assert!(!grant.publish.iter().any(|subject| subject == removed));
+    let unchanged = |subject: &String| !subject.to_ascii_lowercase().contains("engram-deletions");
     assert_eq!(
-        fixture["grants"]["engram"],
-        json!({"publish": grant.publish, "subscribe": grant.subscribe, "denies": denies})
+        json!({"publish":old_publish,"subscribe":old["subscribe"],"denies":old["denies"]}),
+        json!({"publish": grant.publish.iter().filter(|s| unchanged(s)).collect::<Vec<_>>(),
+               "subscribe": grant.subscribe.iter().filter(|s| unchanged(s)).collect::<Vec<_>>(), "denies": denies})
     );
 }
 

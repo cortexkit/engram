@@ -1476,6 +1476,7 @@ mod transport_tests {
             session_handoff_fence: Default::default(),
             session_progress_health: Default::default(),
             session_background: Default::default(),
+            fragment_deletions: Default::default(),
             session_door_stale_head: Default::default(),
             hub_cuts: Default::default(),
             archive_tickets: Default::default(),

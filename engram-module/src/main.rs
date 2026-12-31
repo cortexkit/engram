@@ -41,6 +41,7 @@ mod doctor;
 mod entry_floors;
 mod export;
 mod fleet;
+mod fragment_deletions;
 mod generation_deletions;
 mod https;
 mod hub_cut_jobs;
@@ -1683,6 +1684,7 @@ fn manifest_with_restore_preview(module_id: &str, preview: bool) -> ModuleManife
             "doctor/v1".to_string(),
             BIND_NO_PROJECT_CAPABILITY.to_string(),
             "engram-hub-cuts/v1".to_string(),
+            "session-fragments/v1".to_string(),
             subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
             subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY.to_string(),
         ],
