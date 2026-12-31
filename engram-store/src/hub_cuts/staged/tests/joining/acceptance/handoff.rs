@@ -376,7 +376,13 @@ fn staged_handoff_moves_write_authority_and_a_return_ends_the_earlier_latch() {
         false,
     );
     finish(&a, onward, false);
+    a.with_conn_fenced(|conn| {
+        crate::container_replacement::archive_restore::accept(conn, SESSION, CUT, true)
+    })
+    .unwrap();
     assert!(matches!(handoff(&a, onward, false), CutOutcome::Row(_)));
+    // The next computer decides about the cloud's copy from here on.
+    assert!(!a.has_archive_restore_proof(SESSION).unwrap());
 
     queue(&b, CUT);
     taken(&b, CUT, &[first()], &[b"a"]);
