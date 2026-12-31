@@ -464,7 +464,8 @@ fn prepare_params(module: &str, check_only: bool) -> Value {
 fn step(root: &Path, module: &str) -> (PathBuf, PathBuf, Value) {
     let folder = root.join("prepared").join(module);
     let undo = root.join("undo").join(module);
-    for path in [folder.parent().unwrap(), undo.parent().unwrap(), &undo] {
+    // The service makes the module's own undo folder only when it places the module.
+    for path in [folder.parent().unwrap(), undo.parent().unwrap()] {
         if !path.exists() {
             private_fs::create_dir(path).unwrap();
         }
@@ -801,7 +802,7 @@ async fn check_only_without_open_step_counts_a_recorded_folder_and_changes_nothi
         descriptor_before
     );
     assert!(state.confirmed_restore.jobs.lock().unwrap().is_empty());
-    assert_eq!(fs::read_dir(undo).unwrap().count(), 0);
+    assert!(!undo.exists());
     assert!(core
         .lock()
         .unwrap()
@@ -1460,7 +1461,9 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
         }
         assert_eq!(fs::read_dir(alternate_undo).unwrap().count(), 0);
 
-        fs::remove_dir(&first_undo).unwrap();
+        // An undo folder in which something lies belongs to another attempt.
+        private_fs::create_dir(&first_undo).unwrap();
+        fs::write(first_undo.join("left"), b"left").unwrap();
         assert_eq!(
             samples
                 .invoke(
@@ -1474,7 +1477,7 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
             "preparing"
         );
         wait_for_unobserved_failure(&state, MODULE).await;
-        private_fs::create_dir(&first_undo).unwrap();
+        fs::remove_file(first_undo.join("left")).unwrap();
         assert_eq!(
             invoke(&state, READY, ready.clone()).await.unwrap()["ready"],
             true
@@ -1843,7 +1846,7 @@ fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_an
             .any(|request| pin_operation(request, "pin_release")
                 && request.json_body.as_ref().unwrap()["pin_id"] == json!(newly_held.pin_id)));
         assert!(ledger::lookup(&state, RUN).unwrap().is_none());
-        assert!(first.is_dir() && second.is_dir() && first_undo.is_dir() && second_undo.is_dir());
+        assert!(first.is_dir() && second.is_dir() && first_undo.is_dir() && !second_undo.exists());
         samples.service_examples(&core.lock().unwrap());
         join::record_refusals(&mut samples).await;
         samples.check();

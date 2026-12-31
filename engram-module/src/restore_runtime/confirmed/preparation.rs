@@ -178,6 +178,22 @@ fn paths_from_step(step: &Step) -> Answer<ModuleRecord> {
     })
 }
 
+/// Whether nothing lies in the module's undo folder yet. The service may make the
+/// folder only when it places the module, so an absent one counts, if its parent
+/// is there and private.
+fn undo_is_unused(undo: &Path) -> bool {
+    match fs::symlink_metadata(undo) {
+        Ok(_) => {
+            check_private_dir(undo)
+                && fs::read_dir(undo).is_ok_and(|mut children| children.next().is_none())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            undo.parent().is_some_and(check_private_dir)
+        }
+        Err(_) => false,
+    }
+}
+
 fn verified_folder(
     run: &str,
     module: &PlanModule,
@@ -505,9 +521,7 @@ fn materialize(
     if work.service_digest.is_some() {
         return Err(FolderIssue::Changed.refusal());
     }
-    if !check_private_dir(&work.paths.undo)
-        || !fs::read_dir(&work.paths.undo).is_ok_and(|mut children| children.next().is_none())
-    {
+    if !undo_is_unused(&work.paths.undo) {
         return Err(FolderIssue::Io.refusal());
     }
     let data_dir = state
