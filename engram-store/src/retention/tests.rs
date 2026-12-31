@@ -296,6 +296,34 @@ fn unqueued_discards_are_repaired_in_bounded_pages_only_for_backed_up_sessions()
 }
 
 #[test]
+fn an_unqueued_discard_of_a_chat_that_was_handed_over_stays_local() {
+    let f = Fixture::new();
+    let s = &f.store;
+    append(s, STREAM, b"message");
+    s.discard_session_stream(SESSION, STREAM, false, false)
+        .unwrap();
+    s.put_writer_uploaded_through(SESSION, 1).unwrap();
+    let handed_off = |sql: &str| {
+        s.inner
+            .with_conn_fenced(|conn| conn.execute(sql, params![SESSION, [40u8; 16]]))
+            .unwrap()
+    };
+    handed_off("INSERT INTO session_handed_off(session_ref,cut_id) VALUES(?1,?2)");
+    s.requeue_unqueued_session_discards(None).unwrap();
+    assert_eq!(
+        s.session_cloud_discard_target(SESSION, STREAM).unwrap(),
+        None
+    );
+
+    handed_off("DELETE FROM session_handed_off WHERE session_ref=?1 AND cut_id=?2");
+    s.requeue_unqueued_session_discards(None).unwrap();
+    assert_eq!(
+        s.session_cloud_discard_target(SESSION, STREAM).unwrap(),
+        Some(7)
+    );
+}
+
+#[test]
 fn a_discard_requests_a_covering_fold_only_for_an_uploaded_unfolded_target() {
     let f = Fixture::new();
     let s = &f.store;

@@ -301,6 +301,16 @@ impl SessionWriterScheduler {
         }
     }
 
+    /// A deletion that isn't on its way to the cloud yet clears its records
+    /// here at once, but the cloud may still need them. So first queue every
+    /// one that was left out, and only then go on clearing.
+    pub(crate) fn continue_discards(&mut self, store: &engram_store::EngramStore) {
+        self.requeue_startup_discards(store);
+        if self.discard_scan_done {
+            prune_session_discards(store);
+        }
+    }
+
     fn requeue_startup_discards(&mut self, store: &engram_store::EngramStore) {
         if self.discard_scan_done {
             return;
@@ -494,12 +504,7 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
                     error.into_inner()
                 });
                 if let Some(store) = writer_state.store.as_ref() {
-                    scheduler.requeue_startup_discards(store);
-                    // Give any unqueued cloud discard its chance to retain the
-                    // WAL before letting local pruning resume.
-                    if scheduler.discard_scan_done {
-                        prune_session_discards(store);
-                    }
+                    scheduler.continue_discards(store);
                 }
                 let target = writer_state.cloud_target(&json!({}))?;
                 let target = match &scheduler.target {
