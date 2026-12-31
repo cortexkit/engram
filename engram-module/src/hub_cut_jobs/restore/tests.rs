@@ -260,6 +260,44 @@ fn assert_archived_read(state: &EngramState, stream: &str, content: &[u8], archi
     assert_eq!(reply["sourceCutId"], crate::hex16(&archive_id));
 }
 
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn an_archive_restore_retries_a_failed_open_but_not_a_missing_file() {
+    for missing in [false, true] {
+        let (dir, state) = setup();
+        import_copy(&dir.0, ARCHIVE, &password_archive(ARCHIVE), "password");
+        let ticket = issue(&state, Purpose::Restore(ARCHIVE), WRAP_KEY);
+        let params = request(RESTORE, ARCHIVE, Some(&ticket));
+        call(&state, "cut.takeover", &params).unwrap();
+        let path = Paths::new(&dir.0, ARCHIVE).published;
+        let saved = path.with_extension("saved");
+        fs::rename(&path, &saved).unwrap();
+        if !missing {
+            // A symlink loop makes open fail independently of the test user's
+            // permissions; chmod would still let a privileged runner open it.
+            std::os::unix::fs::symlink(&path, &path).unwrap();
+        }
+        assert_eq!(
+            File::open(&path).unwrap_err().kind() == std::io::ErrorKind::NotFound,
+            missing
+        );
+
+        let takeover = || call(&state, "cut.status", &params).unwrap()["takeover"].take();
+        drive(&state, &dir.0, u64::MAX).await;
+        if missing {
+            assert_eq!(takeover()["state"], "failed");
+            assert_eq!(takeover()["code"], "verify_failed");
+        } else {
+            assert_eq!(takeover()["state"], "in_progress");
+            fs::rename(&saved, &path).unwrap();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            drive(&state, &dir.0, u64::MAX).await;
+            assert_eq!(takeover()["state"], "taken");
+            assert_archived_read(&state, A, PAYLOAD, ARCHIVE);
+        }
+    }
+}
+
 #[tokio::test]
 async fn password_restore_imports_without_enrollment_and_replays_after_release() {
     let (source_dir, source) = setup();

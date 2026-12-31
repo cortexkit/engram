@@ -46,20 +46,26 @@ impl EngramStore {
         self.with_conn_fenced(|_| Ok(()))
     }
 
-    /// Omit only idle releases with no durable recovery or retention work and
-    /// no handoff state to report. Keep unrecognized journals in the scan.
+    /// Omit settled idle releases and expired leases with nothing to upload.
+    /// Idle expiry has its own paced scan; it does not need per-session work on
+    /// every writer wake.
     pub fn session_writer_candidates(&self) -> Result<Vec<LeaseRow>, EngramStoreError> {
         self.inner.with_conn(|conn| {
             let mut query = conn.prepare(&format!("{LEASE_SELECT}
-                WHERE state <> 'inactive' OR acquire_id IS NOT NULL
-                    OR NOT EXISTS (
+                WHERE (state <> 'inactive' AND NOT (state='local_only' AND loss_cause IS 'expired'))
+                    OR acquire_id IS NOT NULL
+                    OR (state='inactive' AND NOT EXISTS (
                         SELECT 1 FROM writer_fold_state f WHERE f.session_ref=lease_state.session_ref
                         AND f.pending_fold IS NULL AND f.compaction_cursor IS NULL
                         AND CASE WHEN json_valid(CAST(f.fold_recovery_journal AS TEXT)) THEN
                             json_extract(CAST(f.fold_recovery_journal AS TEXT), '$.idle_release_term')=lease_state.classification_term
                             AND json_extract(CAST(f.fold_recovery_journal AS TEXT), '$.history_unrepairable') IS NULL
                         ELSE 0 END
-                    )
+                    ))
+                    OR (state='local_only' AND EXISTS (
+                        SELECT 1 FROM writer_fold_state f WHERE f.session_ref=lease_state.session_ref
+                        AND (f.pending_fold IS NOT NULL OR f.compaction_cursor IS NOT NULL)
+                    ))
                     OR EXISTS (SELECT 1 FROM session_discard_requests d WHERE d.session_ref=lease_state.session_ref)
                     OR EXISTS (SELECT 1 FROM session_cas_intents_v3 i WHERE i.session_ref=lease_state.session_ref)
                     OR EXISTS (SELECT 1 FROM pending_tail_claims p WHERE p.session_ref=lease_state.session_ref)
@@ -74,6 +80,47 @@ impl EngramStore {
             let rows = query.query_map([], decode_lease_row)?;
             rows.collect()
         }).map_err(Into::into)
+    }
+
+    /// Find one expired lease whose chat has been quiet, most recently written
+    /// first. Advance past a failed candidate without loading the idle set.
+    pub fn next_idle_lapsed_session(
+        &self,
+        idle_before: u64,
+        after: Option<(u64, [u8; 16])>,
+    ) -> Result<Option<(u64, [u8; 16])>, EngramStoreError> {
+        let (after_ms, after_id) = after.unzip();
+        self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(a.written_at_ms,0),l.session_ref FROM lease_state l
+                 LEFT JOIN session_activity_v3 a USING(session_ref)
+                 WHERE l.state='local_only' AND l.loss_cause='expired' AND l.acquire_id IS NULL
+                   AND COALESCE(a.written_at_ms,0)<=?1
+                   AND (?2 IS NULL OR COALESCE(a.written_at_ms,0)<?2
+                      OR (COALESCE(a.written_at_ms,0)=?2 AND l.session_ref>?3))
+                   AND MAX(
+                      COALESCE((SELECT MAX(w.seq) FROM session_wal_records w WHERE w.session_ref=l.session_ref),0),
+                      COALESCE((SELECT f.floor FROM session_sequence_floors f WHERE f.session_ref=l.session_ref),0)
+                   ) <= COALESCE((SELECT u.uploaded_through FROM writer_upload_watermarks u WHERE u.session_ref=l.session_ref),0)
+                 ORDER BY 1 DESC,l.session_ref LIMIT 1",
+                rusqlite::params![sql_u64(idle_before)?, after_ms.map(sql_u64).transpose()?, after_id],
+                |row| Ok((get_unsigned(row, 0)?, super::fixed_bytes(row.get(1)?, "bad lease session")?)),
+            ).optional()
+        }).map_err(Into::into)
+    }
+
+    pub fn session_last_write_ms(&self, session: [u8; 16]) -> Result<u64, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT written_at_ms FROM session_activity_v3 WHERE session_ref=?1",
+                    [session],
+                    |row| get_unsigned(row, 0),
+                )
+                .optional()
+                .map(|written| written.unwrap_or(0))
+            })
+            .map_err(Into::into)
     }
 
     /// A cheap probe before loading any renewal rows. A local-only read floor
@@ -137,6 +184,14 @@ impl EngramStore {
                 let rows = query.query_map([], decode_lease_row)?;
                 rows.collect()
             })
+            .map_err(Into::into)
+    }
+
+    #[cfg(feature = "test-sql-trace")]
+    #[doc(hidden)]
+    pub fn test_sql_total_changes(&self) -> Result<u64, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| Ok(conn.total_changes()))
             .map_err(Into::into)
     }
 
