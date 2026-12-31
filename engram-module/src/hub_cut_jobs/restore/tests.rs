@@ -1221,7 +1221,9 @@ async fn disk_check_needs_room_for_the_whole_archive_and_restore_writes_no_spool
     let enough = contents + 64 * 1024;
     assert_eq!(
         admit(&state, store, RESTORE, &params, |path| {
-            assert!(path.starts_with(&dir.0));
+            // Windows can spell the store's folder in two ways.
+            let path = fs::canonicalize(path).unwrap();
+            assert!(path.starts_with(fs::canonicalize(&dir.0).unwrap()));
             Ok(one_stream)
         })
         .unwrap_err(),
