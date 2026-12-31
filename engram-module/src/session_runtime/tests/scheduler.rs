@@ -546,6 +546,62 @@ fn restart_retries_a_lost_lease_cas_without_new_wal_real_worker() {
 }
 
 #[test]
+fn deletions_are_queued_for_the_cloud_before_their_records_are_cleared() {
+    const ID: [u8; 16] = *b"order-of-discard";
+    let _kdf = kdf();
+    let (path, state) = ceremony_test_state();
+    let store = state.store.as_ref().unwrap();
+    // One more than the queue takes in one step.
+    let streams: Vec<_> = (0..33).map(|i| format!("reserved:s{i:02}")).collect();
+    for stream in &streams {
+        store
+            .append_session_record(ID, stream, None, 1, |offset| {
+                session::records::encode(&session::records::Record {
+                    stream: stream.clone(),
+                    offset,
+                    bytes: vec![7],
+                })
+            })
+            .unwrap();
+        store
+            .discard_session_stream(ID, stream, false, false)
+            .unwrap();
+    }
+    store.put_writer_uploaded_through(ID, 33).unwrap();
+    let database = rusqlite::Connection::open(path.join("store.db")).unwrap();
+    let kept = || -> i64 {
+        database
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM {}",
+                    engram_store::test_history_tables().records
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    let mut scheduler = SessionWriterScheduler::default();
+    for queued in [32, 33] {
+        scheduler.continue_discards(store);
+        let targets = streams
+            .iter()
+            .filter(|stream| {
+                store
+                    .session_cloud_discard_target(ID, stream)
+                    .unwrap()
+                    .is_some()
+            })
+            .count();
+        assert_eq!((targets, kept()), (queued, 33));
+    }
+
+    drop(database);
+    close_state_and_remove_dir(state, &path);
+}
+
+#[test]
 fn restart_recovery_acquire_ambiguous_real_worker() {
     recover_previous_instance(engram_store::LeaseState::AcquireAmbiguous, true);
 }

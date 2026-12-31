@@ -14,6 +14,15 @@ fn discard_on_either_side_of_a_lapse(id: [u8; 16], discard_first: bool) {
     if !discard_first {
         rig.door("session.discard", json!({}));
     }
+    // A deletion is an upload, too, so it waits as long as uploads are paused.
+    rig.pause(true);
+    let sent = rig.requests(|| {
+        for _ in 0..3 {
+            rig.tick();
+        }
+    });
+    assert!(sent.is_empty(), "{} requests", sent.len());
+    rig.pause(false);
     for _ in 0..5 {
         rig.tick();
     }

@@ -231,11 +231,14 @@ fn discard_prune_resumes_from_its_saved_cursor_after_restart() {
 }
 
 #[test]
-fn inactive_cloud_discard_queues_new_work_and_upgrades_local_only_replays() {
-    for replay in [true, false] {
+fn cloud_discard_without_a_live_lease_queues_new_work_and_upgrades_local_only_replays() {
+    for (held, replay) in [LeaseState::Inactive, LeaseState::LocalOnly]
+        .into_iter()
+        .flat_map(|held| [(held, true), (held, false)])
+    {
         let f = Fixture::new();
         let s = &f.store;
-        lease(s, LeaseState::Inactive);
+        lease(s, held);
         append(s, STREAM, b"already durable");
         if replay {
             s.discard_session_stream(SESSION, STREAM, false, false)
@@ -250,7 +253,7 @@ fn inactive_cloud_discard_queues_new_work_and_upgrades_local_only_replays() {
         );
         assert!(
             s.session_discard_upload_pending(SESSION).unwrap(),
-            "replay={replay}"
+            "{held:?} replay={replay}"
         );
         assert_eq!(
             s.session_cloud_discard_target(SESSION, STREAM).unwrap(),
@@ -316,6 +319,63 @@ fn a_later_cloud_start_is_familiar_only_with_the_same_running_hash() {
     assert!(familiar(&signed(1, b"tail")));
     assert!(!familiar(&signed(2, b"tail")));
     assert!(!familiar(&signed(1, b"other")));
+}
+
+#[test]
+fn only_lapsed_chats_that_have_been_quiet_are_due_newest_first() {
+    let f = Fixture::new();
+    f.store
+        .inner
+        .with_conn_fenced(|conn| {
+            for (id, written_at_ms) in [(1u8, 100), (2, 200), (3, 300), (4, 200)] {
+                conn.execute(
+                    "INSERT INTO lease_state(session_ref,state,classification_term,updated_at,loss_cause)
+                     VALUES(?1,'local_only',1,0,'expired')",
+                    [[id; 16]],
+                )?;
+                conn.execute(
+                    "INSERT INTO session_activity_v3(session_ref,written_at_ms) VALUES(?1,?2)",
+                    params![[id; 16], written_at_ms],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut due = Vec::new();
+    let mut after = None;
+    while let Some(next) = f.store.next_idle_lapsed_session(200, after).unwrap() {
+        due.push((next.0, next.1[0]));
+        after = Some(next);
+    }
+    assert_eq!(due, [(200, 2), (200, 4), (100, 1)]);
+}
+
+#[test]
+fn an_unqueued_discard_of_a_chat_that_was_handed_over_stays_local() {
+    let f = Fixture::new();
+    let s = &f.store;
+    append(s, STREAM, b"message");
+    s.discard_session_stream(SESSION, STREAM, false, false)
+        .unwrap();
+    s.put_writer_uploaded_through(SESSION, 1).unwrap();
+    let handed_off = |sql: &str| {
+        s.inner
+            .with_conn_fenced(|conn| conn.execute(sql, params![SESSION, [40u8; 16]]))
+            .unwrap()
+    };
+    handed_off("INSERT INTO session_handed_off(session_ref,cut_id) VALUES(?1,?2)");
+    s.requeue_unqueued_session_discards(None).unwrap();
+    assert_eq!(
+        s.session_cloud_discard_target(SESSION, STREAM).unwrap(),
+        None
+    );
+
+    handed_off("DELETE FROM session_handed_off WHERE session_ref=?1 AND cut_id=?2");
+    s.requeue_unqueued_session_discards(None).unwrap();
+    assert_eq!(
+        s.session_cloud_discard_target(SESSION, STREAM).unwrap(),
+        Some(7)
+    );
 }
 
 #[test]
