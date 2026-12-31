@@ -707,6 +707,53 @@ fn backup_publish_reports_missing_staging_with_recapture_guidance() {
     let _ = std::fs::remove_dir_all(path);
 }
 
+/// The list of this computer can be older than the cloud's, after an undone
+/// update for example. So a backup without its files goes only once the cloud
+/// has said that it doesn't have it.
+#[test]
+fn a_backup_without_files_is_kept_until_the_cloud_answers() {
+    use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+
+    let _kdf_slot = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, other_path, other, _)) = upload_retry_fixture([0xb1; 16]) else {
+        return;
+    };
+    // This computer's own account doesn't exist in the cloud yet.
+    let (path, state, source, descriptor) = backup_test_fixture();
+    state
+        .backup_run_management(&json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        }))
+        .unwrap();
+    let store = state.store.as_ref().unwrap();
+    let generation = store.unpublished_generation(None).unwrap().unwrap();
+    std::fs::remove_dir_all(path.join("staging").join(hex16(&generation.pub_id))).unwrap();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let params = json!({"workerUrl": proxy.url(), "accountJwt": "unused"});
+
+    proxy.set_fault(Some(Box::new(|request| {
+        (request.path != "/health").then_some(ProxyFault::Status(403))
+    })));
+    let (code, detail) = state.backup_publish(&params).unwrap_err();
+    assert_ne!(code, STAGED_GENERATION_RETIRED, "{detail}");
+    assert!(proxy.take_requests().iter().any(|r| r.path != "/health"));
+    assert_eq!(store.unpublished_count().unwrap(), 1, "{code}: {detail}");
+
+    proxy.set_fault(None);
+    let (code, detail) = state.backup_publish(&params).unwrap_err();
+    assert_eq!(code, STAGED_GENERATION_RETIRED, "{detail}");
+    assert_eq!(store.unpublished_count().unwrap(), 0);
+
+    drop((state, other, worker));
+    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(other_path).unwrap();
+}
+
 #[test]
 fn backlog_drains_past_missing_staging_and_unblocks_capture() {
     let _kdf_slot = crate::test_support::kdf();
