@@ -543,6 +543,17 @@ fn cleanup_scan_appends_without_replacing_prior_rows() {
 }
 
 #[test]
+fn cleanup_scan_sorts_a_page_that_is_out_of_order() {
+    let rows = rows();
+    let store = SqlStore::new(&rows).unwrap();
+    let [first, second, third] = [0, 1, 2].map(candidate);
+    store
+        .apply(&[&second, &third, &first].map(|c| Effect::ScanCandidate(c.clone())))
+        .unwrap();
+    assert_eq!(store.scan_candidates().unwrap(), [first, second, third]);
+}
+
+#[test]
 fn cleanup_temporary_rows_are_invisible_and_atomic() {
     let rows = rows();
     let sql = SqlStore::new(&rows).unwrap();
