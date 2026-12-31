@@ -1148,6 +1148,8 @@ release or abort. `cut.status`, `cut.read`, `cut.accept`, `cut.abort` and
 `cut.release` otherwise follow the receiver lifecycle above, including the
 `floor` in each `cut.read` item. Acceptance marks the archive `spent`; this is
 informational and does not prevent another restore.
+During an admitted restore, a missing archive fails verification; other errors
+opening the file wait for a later attempt.
 Account-key jobs can resume after a restart. Password tickets do not survive a
 restart: an interrupted password restore reports `archive_ticket_unknown` in
 status and refuses it on `cut.accept` and `cut.read`. Abort and obtain a fresh
