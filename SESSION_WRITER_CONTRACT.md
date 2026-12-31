@@ -396,6 +396,14 @@ An otherwise eligible non-fold head gets an on-demand final fold, confirmed on
 a later scheduler tick. Other negative cloud checks restart the quiet window
 instead of polling for release on every tick.
 
+A session whose lease lapsed with nothing to upload can also be released. The
+writer waits until it has been locally quiet for the idle window, then attempts
+at most one such non-forced recovery a minute, starting with the most recently
+used eligible session. A live foreign holder keeps the lease. Once the history
+is verified, the normal idle-release checks still apply; admitting another
+record restarts the quiet window. The writer does not start these idle
+recoveries while uploads wait for pause, credit or metering.
+
 If the reply to an idle release is unclear, admission answers `lease_acquiring`
 and wakes the scheduler to reconcile the release without waiting for its usual
 backoff. A real handoff continues to refuse `lease_not_writable`.

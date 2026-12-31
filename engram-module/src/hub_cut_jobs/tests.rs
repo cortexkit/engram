@@ -51,6 +51,15 @@ async fn delayed_hub_acks_fill_but_do_not_exceed_the_upload_window() {
 
 #[test]
 fn idle_daemon_with_600_settled_sessions_runs_under_50_statements_per_minute() {
+    idle_daemon_with_600_sessions("inactive", None);
+}
+
+#[test]
+fn idle_daemon_with_600_lapsed_sessions_runs_under_50_statements_per_minute() {
+    idle_daemon_with_600_sessions("local_only", Some("expired"));
+}
+
+fn idle_daemon_with_600_sessions(lease_state: &str, loss_cause: Option<&str>) {
     use rusqlite::trace::TraceEvent;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -63,7 +72,12 @@ fn idle_daemon_with_600_settled_sessions_runs_under_50_statements_per_minute() {
     for session in 0..600u16 {
         let mut id = [0xaa; 16];
         id[..2].copy_from_slice(&session.to_le_bytes());
-        tx.execute("INSERT INTO lease_state(session_ref,state,classification_term,updated_at) VALUES(?1,'inactive',1,0)", [id]).unwrap();
+        tx.execute(
+            "INSERT INTO lease_state(session_ref,state,classification_term,updated_at,loss_cause)
+             VALUES(?1,?2,1,0,?3)",
+            rusqlite::params![id, lease_state, loss_cause],
+        )
+        .unwrap();
         tx.execute(
             "INSERT INTO writer_fold_state(session_ref,fold_recovery_journal) VALUES(?1,?2)",
             rusqlite::params![id, b"{\"idle_release_term\":1}".as_slice()],
@@ -119,7 +133,7 @@ fn idle_daemon_with_600_settled_sessions_runs_under_50_statements_per_minute() {
         )
         .unwrap();
     let statements = count.load(Ordering::Relaxed);
-    println!("{statements} SQLite statements in 605 simulated idle seconds");
+    println!("{statements} SQLite statements in 605 simulated idle seconds ({lease_state})");
     assert!(statements > 0, "the trace did not see daemon SQL");
     assert!(statements * 60 < 50 * duration.as_secs() as usize);
 

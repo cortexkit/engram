@@ -58,6 +58,7 @@ macro_rules! computers {
 }
 
 mod lapsed_deletion;
+mod lapsed_idle;
 mod stopped_import;
 mod unconfirmed_deletion;
 
