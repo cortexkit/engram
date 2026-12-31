@@ -224,6 +224,14 @@ read -r checksum archive
 test "$1:$checksum:$archive" = '-c:b202c46689a56b17e88939b6c53a25294021b000b9c7225209bcb1bbda347bad:nats-server-v2.15.3-windows-amd64.zip'
 echo "$archive: OK"
 EOF
+# On a Mac the script checks the archive with shasum.
+cat > "$tmp/shasum" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+test "$1 $2" = '-a 256'
+shift 2
+exec "$(dirname "$0")/sha256sum" "$@"
+EOF
 cat > "$tmp/cygpath" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$2"
@@ -237,7 +245,7 @@ server=nats-server-v2.15.3-windows-amd64/nats-server.exe
 printf '#!/usr/bin/env bash\necho "nats-server: v%s"\n' "${MOCK_NATS_VERSION:-2.15.3}" > "$server"
 chmod +x "$server"
 EOF
-chmod +x "$tmp/curl" "$tmp/sha256sum" "$tmp/cygpath" "$tmp/windows/System32/tar.exe"
+chmod +x "$tmp/curl" "$tmp/sha256sum" "$tmp/shasum" "$tmp/cygpath" "$tmp/windows/System32/tar.exe"
 
 windows() {
   local plan="$tmp/native plan.json"
