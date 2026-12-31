@@ -57,6 +57,7 @@ macro_rules! computers {
     }};
 }
 
+mod staged_return;
 mod stopped_import;
 mod unconfirmed_deletion;
 
