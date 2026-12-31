@@ -712,6 +712,56 @@ fn history_receipt_survives_own_restart_but_is_rechecked_atomically_at_activatio
 }
 
 #[test]
+fn an_exact_rebind_keeps_a_restore_only_while_its_comparison_waits_for_this_head() {
+    use crate::container_replacement::archive_restore;
+    for waits_for_this_head in [true, false] {
+        let f = Fixture::new();
+        let s = &f.store;
+        let receipt = install_history_receipt(s);
+        let head = if waits_for_this_head {
+            receipt.token_id
+        } else {
+            [0x11; 16]
+        };
+        s.with_conn_fenced(|conn| {
+            let cut = [0x73; 16];
+            crate::hub_cuts::insert_takeover(
+                conn,
+                cut,
+                &crate::HubTakeoverRequest {
+                    author: [0; 16],
+                    manifest_sha256: [3; 32],
+                    sealed_key: vec![0; 81],
+                },
+                [1; 16],
+                crate::hub_cuts::receiver_mode::ReceiverMode::Staged,
+            )?;
+            archive_restore::accept(conn, SESSION, cut, true)?;
+            conn.execute(
+                "INSERT INTO session_deferred_receiver_replacements VALUES(?1,?2)",
+                params![SESSION, head],
+            )
+        })
+        .unwrap();
+        lease(s, LeaseState::TakeoverVerify);
+        assert!(s
+            .finish_verified_takeover_with_history(
+                SESSION,
+                1,
+                None,
+                Some(1),
+                LeasePubOk::Ok,
+                Some(TakeoverHistory::Exact(&receipt))
+            )
+            .unwrap());
+        assert_eq!(
+            s.has_archive_restore_proof(SESSION).unwrap(),
+            waits_for_this_head
+        );
+    }
+}
+
+#[test]
 fn history_receipt_is_deleted_after_ownership_or_history_changes() {
     for action in [
         "handoff",

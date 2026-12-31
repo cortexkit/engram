@@ -161,6 +161,11 @@ fn old_container_comparison_binds_unchanged_prefix_but_not_after_discard() {
                 .seq,
             1
         );
+        store
+            .with_conn_fenced(|conn| {
+                crate::container_replacement::archive_restore::accept(conn, SESSION, CUT, true)
+            })
+            .unwrap();
         let frame = engram_core::session_index::encode_record_frame(STREAM, 1, b"b").unwrap();
         let appended = store
             .append_isolated_session_record(SESSION, STREAM, Some(1), 1, |_| Ok(frame.clone()))
@@ -208,6 +213,9 @@ fn old_container_comparison_binds_unchanged_prefix_but_not_after_discard() {
         assert_eq!(store.session_has_old_container(SESSION).unwrap(), discard);
         assert_eq!(store.get_lease_state(SESSION).unwrap().is_some(), !discard);
         if !discard {
+            // The comparison is over. A later trim by another computer must not meet a
+            // restore that still counts.
+            assert!(!store.has_archive_restore_proof(SESSION).unwrap());
             // Until the first fold, an enrolled seal must use the live index
             // to verify payloads that have to be fetched from the bound head.
             assert!(store

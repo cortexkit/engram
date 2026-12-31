@@ -106,18 +106,8 @@ fn cloud(streams: &[(&str, u64, u64)]) -> Cloud {
 
 impl Cloud {
     fn start(&self, store: &EngramStore) -> bool {
-        use engram_core::cloud::v3::session::{Head, Hex};
-        let fence = ReplacementFence {
-            head: Head {
-                seq: 4,
-                token_object_id: Some(Hex(TOKEN)),
-                token_digest: Some(Hex([1; 32])),
-                header_hash: Some(Hex([2; 32])),
-            },
-            bind_gen: 3,
-        };
         store
-            .begin_container_replacement(SESSION, TERM, &self.compared(), &fence, [0x88; 16])
+            .begin_container_replacement(SESSION, TERM, &self.compared(), &fence(), [0x88; 16])
             .unwrap()
     }
 
@@ -129,6 +119,19 @@ impl Cloud {
             ends: &self.ends,
             proofs: &self.proofs,
         }
+    }
+}
+
+fn fence() -> ReplacementFence {
+    use engram_core::cloud::v3::session::{Head, Hex};
+    ReplacementFence {
+        head: Head {
+            seq: 4,
+            token_object_id: Some(Hex(TOKEN)),
+            token_digest: Some(Hex([1; 32])),
+            header_hash: Some(Hex([2; 32])),
+        },
+        bind_gen: 3,
     }
 }
 
@@ -825,6 +828,38 @@ fn a_deferred_archive_restore_survives_an_append_but_not_a_later_trim() {
     );
     s.observe_archive_restore_head(SESSION, &trimmed.state)
         .unwrap();
+    assert!(!s.has_archive_restore_proof(SESSION).unwrap());
+}
+
+#[test]
+fn a_restore_is_spent_once_its_copy_takes_the_clouds_place() {
+    let (_dir, s) = store();
+    verifying(&s);
+    accepted_archive(&s, 0, 3);
+    lease(&s, LeaseState::Active, TERM);
+    let mut shorter = cloud(&[(A, 1, 4), (B, 0, 4)]);
+    shorter.proofs.clear();
+    s.observe_archive_restore_head(SESSION, &shorter.state)
+        .unwrap();
+    s.with_conn_fenced(|conn| {
+        conn.execute(
+            "INSERT INTO session_deferred_receiver_replacements VALUES(?1,?2)",
+            params![SESSION, TOKEN],
+        )
+    })
+    .unwrap();
+    // The head has changed since the comparison, so only the replacement itself can
+    // spend the restore here.
+    let replaced = s
+        .finish_deferred_receiver_replacement(
+            SESSION,
+            TOKEN,
+            TERM,
+            false,
+            Some((&shorter.compared(), &fence(), [0x88; 16])),
+        )
+        .unwrap();
+    assert!(replaced);
     assert!(!s.has_archive_restore_proof(SESSION).unwrap());
 }
 
