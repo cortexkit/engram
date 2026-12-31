@@ -68,6 +68,51 @@ pub(crate) fn record_module_trim(
     Ok(())
 }
 
+pub(crate) fn module_trim_state(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<Option<RunningSha256>> {
+    conn.query_row(
+        "SELECT floor,sha_chaining,sha_tail FROM session_module_trims
+         WHERE session_ref=?1 AND stream=?2",
+        params![session, stream],
+        |r| {
+            let floor = get_unsigned(r, 0)?;
+            let chaining = crate::fixed_bytes(r.get(1)?, "invalid module trim hash")?;
+            let tail: Vec<u8> = r.get(2)?;
+            RunningSha256::from_parts(chaining, &tail, floor)
+                .ok_or_else(|| index_error("invalid module trim hash"))
+        },
+    )
+    .optional()
+}
+
+/// A deliberate request can lie below the current readable floor. Record its
+/// own state, not the higher floor that a reader or cloud commit must use.
+pub(super) fn record_request(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+    floor: u64,
+) -> rusqlite::Result<bool> {
+    if floor == 0
+        || module_trim_state(conn, session, stream)?.is_some_and(|trim| trim.len() >= floor)
+    {
+        return Ok(false);
+    }
+    let history = resolve_history(conn, HistoryScope::Live(session))?;
+    let (_, chaining, tail) = trim_checkpoint_state(conn, &history, session, stream, floor)?
+        .ok_or_else(|| store_conflict("trim_checkpoint_unknown"))?;
+    conn.execute(
+        "INSERT INTO session_module_trims(session_ref,stream,floor,sha_chaining,sha_tail)
+         VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_ref,stream) DO UPDATE SET
+         floor=excluded.floor,sha_chaining=excluded.sha_chaining,sha_tail=excluded.sha_tail",
+        params![session, stream, sql_u64(floor)?, chaining, tail],
+    )?;
+    Ok(true)
+}
+
 /// A person brought back the part from `floor` on.
 pub(crate) fn forget_module_trim(
     conn: &rusqlite::Connection,

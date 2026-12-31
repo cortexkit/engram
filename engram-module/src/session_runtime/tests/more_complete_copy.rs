@@ -35,6 +35,8 @@ impl Drop for SmallFolds {
     fn drop(&mut self) {
         WRITER_FOLD_LIMITS.set(None);
         BEFORE_REPLACEMENT.with(|hook| hook.borrow_mut().take());
+        crate::session_runtime::container_replacement::AFTER_REPLACEMENT_INTENT
+            .with(|hook| hook.borrow_mut().take());
     }
 }
 
@@ -59,6 +61,7 @@ macro_rules! computers {
 
 mod lapsed_deletion;
 mod lapsed_idle;
+mod prefix_proof;
 mod replacement;
 mod staged_return;
 mod stopped_import;
@@ -346,11 +349,13 @@ fn the_older_part_survives_a_short_first_copy_by_the_other_computer_real_worker(
         WipedByFirst,
         WipedBySecond,
         NewAccount,
+        ReplacedEnrollment,
     }
     for (n, (how, behind)) in [
         (Lost::WipedByFirst, false),
         (Lost::WipedBySecond, false),
         (Lost::NewAccount, false),
+        (Lost::ReplacedEnrollment, false),
         (Lost::WipedByFirst, true),
         (Lost::NewAccount, true),
     ]
@@ -369,6 +374,7 @@ fn the_older_part_survives_a_short_first_copy_by_the_other_computer_real_worker(
                 rig.switch(&mut second);
             }
             Lost::NewAccount => rig.new_account(&mut second),
+            Lost::ReplacedEnrollment => rig.enter_other_account(&mut second, true),
         }
         rig.makes_a_short_copy(&second);
         let mut end = OLD;
@@ -394,10 +400,9 @@ fn the_older_part_survives_a_short_first_copy_by_the_other_computer_real_worker(
     }
 }
 
-/// A module's own trim stays, also in a container that starts again. What was
-/// trimmed on the other computer comes back once, because it is still here.
+/// A deliberate trim stays on both computers, even if one still has the bytes.
 #[test]
-fn a_trim_here_stays_and_one_elsewhere_comes_back_until_the_next_real_worker() {
+fn a_trim_here_or_elsewhere_stays_real_worker() {
     let _kdf = kdf();
     let _serial = serial();
     let _folds = SmallFolds::new();
@@ -440,24 +445,28 @@ fn a_trim_here_stays_and_one_elsewhere_comes_back_until_the_next_real_worker() {
     trim(&rig, 3, OLD + 2);
     rig.released();
     rig.switch(&mut second);
-    rig.bound();
+    let sent = rig.requests(|| rig.bound());
+    assert!(!sent.iter().any(replacement::is_replace));
     rig.goes_on(OLD + 2, OLD + 3);
-    rig.assert_whole(OLD + 3);
-    assert_eq!(rig.signed_floor(), 0);
+    assert_eq!(
+        rig.door("session.read", json!({"fromOffset":0,"limit":LEN}))["error"],
+        "below_floor"
+    );
+    assert_eq!((rig.floor(), rig.signed_floor()), (3, 3));
     rig.released();
-    // First's own trim holds there, and the cloud follows with the next one.
+    // Both computers keep the same floor, and the next trim can advance it.
     rig.switch(&mut second);
     rig.goes_on(OLD + 3, OLD + 4);
-    assert_eq!((rig.floor(), rig.signed_floor()), (3, 0));
+    assert_eq!((rig.floor(), rig.signed_floor()), (3, 3));
     trim(&rig, 5, OLD + 4);
     second.close();
     rig.close();
 }
 
 /// Neither copy can take the other one's place, so the cloud's stays, once and
-/// for all, and the loss is on record.
+/// for all, and the earlier bytes are held apart.
 #[test]
-fn copies_that_cannot_be_joined_keep_the_clouds_and_note_the_loss_real_worker() {
+fn copies_that_cannot_be_joined_keep_the_clouds_and_hold_its_prefix_real_worker() {
     let _kdf = kdf();
     let _serial = serial();
     let _folds = SmallFolds::new();
@@ -720,6 +729,18 @@ fn an_ordinary_takeover_asks_the_cloud_nothing_more_real_worker() {
         .map(|request| operation(request).unwrap_or(&request.method).to_owned())
         .collect();
     assert!(!sent.iter().any(is_remove));
+    assert_eq!(
+        sent.iter()
+            .filter(|request| {
+                operation(request) == Some("v3.container_read")
+                    && request
+                        .json_body
+                        .as_ref()
+                        .is_some_and(|body| body["with_note"] == true)
+            })
+            .count(),
+        1
+    );
     assert!(
         operations.len() <= ORDINARY_TAKEOVER,
         "{} {operations:?}",
@@ -731,4 +752,4 @@ fn an_ordinary_takeover_asks_the_cloud_nothing_more_real_worker() {
 
 /// How many requests the same takeover took before computers compared which copy
 /// is the more complete one.
-const ORDINARY_TAKEOVER: usize = 32;
+const ORDINARY_TAKEOVER: usize = 33;

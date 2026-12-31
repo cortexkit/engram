@@ -270,6 +270,7 @@ pub(super) fn commit_held_range(
     item: &CutItem,
     live: &ResolvedHistory<'_>,
     manifest_floor: u64,
+    held_since: i64,
 ) -> rusqlite::Result<(u64, bool)> {
     let saved = StreamBaseline::load(conn, cut, item)?;
     let current = retention::floor_state_in(conn, live, item.session_ref, &item.stream)?;
@@ -280,12 +281,12 @@ pub(super) fn commit_held_range(
     {
         conn.execute(
             "INSERT INTO session_held_ranges(generation_id,session_ref,stream,live_floor,arrived_end,arrived_digest,
-                 missing_end,cut_id,reason,payload_present_from,payload_present_count,payload_present_bytes)
+                 missing_end,cut_id,reason,payload_present_from,payload_present_count,payload_present_bytes,held_since_ms)
              SELECT ?4,session_ref,stream,?5,arrived_end,?6,?7,cut_id,'unproven_gap',
-                 payload_present_from,payload_present_count,payload_present_bytes
+                 payload_present_from,payload_present_count,payload_present_bytes,?8
              FROM session_cut_stream_baselines WHERE cut_id=?1 AND session_ref=?2 AND stream=?3",
             params![cut, item.session_ref, item.stream, live.generation().sql_id().unwrap_or(0), sql_u64(live_floor)?,
-                saved.arrived.as_ref().map(RunningSha256::finish), sql_u64(manifest_floor)?],
+                saved.arrived.as_ref().map(RunningSha256::finish), sql_u64(manifest_floor)?, held_since],
         )?;
     }
     Ok((

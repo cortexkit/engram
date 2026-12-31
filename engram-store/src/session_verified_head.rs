@@ -387,6 +387,7 @@ impl EngramStore {
             if current.as_deref().is_some_and(|bytes| bytes != request) { return Err(store_conflict("session CAS intent changed")); }
             let changed = conn.execute("INSERT INTO session_protected_unions(session_ref,token_object_id,token_seq,roots) VALUES(?1,?2,?3,?4) ON CONFLICT(session_ref) DO UPDATE SET token_object_id=excluded.token_object_id,token_seq=excluded.token_seq,roots=excluded.roots WHERE excluded.token_seq>token_seq OR (excluded.token_seq=token_seq AND excluded.token_object_id=token_object_id AND excluded.roots=roots)", params![session,token,sql_u64(seq)?,roots])?;
             if changed != 1 { return Err(store_conflict("session protected union changed")); }
+            crate::container_replacement::confirm_note(conn, session, token)?;
             conn.execute("INSERT INTO writer_fold_state(session_ref,fold_recovery_journal) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET fold_recovery_journal=excluded.fold_recovery_journal", params![session,journal])?;
             conn.execute("DELETE FROM session_cas_intents_v3 WHERE session_ref=?1 AND request=?2", params![session,request])?;
             if let Some(history) = history {

@@ -10,8 +10,10 @@ use engram_core::cloud::token::{AncestryHeader, SignedToken, TokenBlob};
 use engram_store::{ComparedCloudCopy, CopyComparison, ReplacementFence};
 
 mod lifecycle;
+pub(super) use lifecycle::head_in_status;
 pub(crate) mod pacing;
 mod readback;
+mod receiver;
 pub(crate) mod room;
 
 type VerifyError = (String, String);
@@ -153,8 +155,7 @@ impl EngramState {
     /// touching this computer's floors. `before_write` proves that the lease and
     /// the compared head are still current.
     ///
-    /// Returns the number of bytes that are lost here if the cloud's copy stays,
-    /// and an error that asks for another attempt if it doesn't.
+    /// Ask for another bind if the cloud's copy is about to be replaced.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn settle_copies(
         &self,
@@ -168,15 +169,14 @@ impl EngramState {
         import: impl FnOnce(
             &mut dyn FnMut(bool) -> Result<Option<serde_json::Value>, VerifyError>,
         ) -> Result<(), VerifyError>,
-    ) -> Result<u64, VerifyError> {
+    ) -> Result<(), VerifyError> {
         let compare = |behind| {
             store
                 .compare_session_copies(session, cloud, behind)
                 .map_err(store_error)
         };
         match compare(behind)? {
-            CopyComparison::Cloud => return Ok(0),
-            CopyComparison::Kept { lost_bytes } => return Ok(lost_bytes),
+            CopyComparison::Cloud | CopyComparison::Kept { .. } => return Ok(()),
             CopyComparison::CutPending => {
                 self.session_progress_health
                     .lock()
@@ -204,9 +204,6 @@ impl EngramState {
                 "this computer has more of the session than the cloud, and the cloud has no \
                  credit or room for a new copy yet",
             ));
-        }
-        if self.upload_gate().hold(ks.account_id).is_some() {
-            return Err(compare_again("uploads are waiting"));
         }
         if behind {
             before_write(true)?;
@@ -252,6 +249,12 @@ impl EngramState {
         }
         drop(fence);
         drop(_lease);
+        #[cfg(test)]
+        AFTER_REPLACEMENT_INTENT.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         self.clear_released_session_health(session);
         self.advance_replacement(target, ks, store, session, false)?;
         SESSION_WRITER_WAKE.notify_one();
@@ -271,17 +274,22 @@ impl EngramState {
         )
     }
 
-    /// Say once that records were lost here because the cloud's copy stays.
-    pub(super) fn log_lost_records(session: [u8; 16], lost_bytes: u64) {
-        if lost_bytes > 0 {
+    /// Say once that records were held aside because the cloud's copy stays.
+    pub(super) fn log_held_records(session: [u8; 16], held_bytes: u64) {
+        if held_bytes > 0 {
             tracing::warn!(
                 session = %hex16(&session),
-                lost_bytes,
-                "an older part of a session was only on this computer, and the cloud's copy \
-                 couldn't be joined with it; the session goes on with the cloud's copy"
+                held_bytes,
+                "the session goes on with the cloud's copy; older records without proof of why \
+                 the cloud starts later are kept apart on this computer"
             );
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_REPLACEMENT_INTENT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]

@@ -370,6 +370,22 @@ impl EngramStore {
         binding: Option<&ComparedContainerBinding>,
         state: Option<&crate::SessionConfirmedState>,
     ) -> Result<bool, EngramStoreError> {
+        self.activate_compared_container_with_note(attempt, lease, binding, state, None, None)
+    }
+
+    pub fn activate_compared_container_with_note(
+        &self,
+        attempt: &ContainerComparison,
+        lease: &crate::LeaseRow,
+        binding: Option<&ComparedContainerBinding>,
+        state: Option<&crate::SessionConfirmedState>,
+        note: Option<&[u8]>,
+        replacement: Option<(
+            &crate::ComparedCloudCopy<'_>,
+            &crate::ReplacementFence,
+            Option<[u8; 16]>,
+        )>,
+    ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(attempt.session), |conn| {
             let through = binding.map_or(0, |binding| binding.last_seq);
             // A deletion note blocks activation even if the discard moved no
@@ -401,6 +417,21 @@ impl EngramStore {
                     binding.is_some(), sql_u64(through)?, lease.pub_ok.as_str(), lease.renewal_deadline_unix_ms.map(sql_u64).transpose()?])?;
             conn.execute("DELETE FROM session_container_records WHERE session_ref=?1 AND cut_id=?2", params![attempt.session, attempt.cut])?;
             conn.execute("DELETE FROM session_accepted_hub_imports WHERE session_ref=?1", [attempt.session])?;
+            if let Some((cloud, fence, start)) = replacement {
+                if let Some(id) = start {
+                    if crate::container_replacement::begin_compared_replacement(conn, attempt.session, cloud, fence, id, true)? {
+                        return Ok(true);
+                    }
+                } else if crate::container_replacement::can_replace_compared_copy(conn, attempt.session, cloud, true)? {
+                    conn.execute(
+                        "INSERT INTO session_deferred_receiver_replacements(session_ref,token_id) VALUES(?1,?2)",
+                        params![attempt.session, cloud.token_object_id],
+                    )?;
+                }
+            }
+            if let Some(binding) = binding {
+                crate::container_replacement::save_note(conn, attempt.session, binding.token_id, note)?;
+            }
             Ok(true)
         })
     }

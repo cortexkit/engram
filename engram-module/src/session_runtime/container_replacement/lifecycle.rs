@@ -16,7 +16,7 @@ pub(super) fn new_attempt() -> Result<[u8; 16], VerifyError> {
     Ok(attempt)
 }
 
-pub(super) fn head_in_status(status: &Value) -> Option<Head> {
+pub(in crate::session_runtime) fn head_in_status(status: &Value) -> Option<Head> {
     Some(Head {
         seq: status["tokenSeq"].as_u64()?,
         token_object_id: status["currentObjectId"]
@@ -199,9 +199,6 @@ impl Work<'_> {
         }
         if fence(&view.container) != intent.start {
             return self.refresh_start_fence(intent, &view.container);
-        }
-        if self.state.upload_gate().hold(self.ks.account_id).is_some() {
-            return Ok(());
         }
         let result = self.send(
             &view,

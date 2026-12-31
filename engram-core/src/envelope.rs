@@ -24,6 +24,7 @@ pub enum Role {
     Journal,
     DeviceName,
     BackupSource,
+    SessionPrefixNote,
 }
 
 impl Role {
@@ -35,6 +36,7 @@ impl Role {
             Role::Journal => "journal",
             Role::DeviceName => "device-name",
             Role::BackupSource => crate::backup_source::METADATA_KEY,
+            Role::SessionPrefixNote => "session-prefix-note",
         }
     }
 }

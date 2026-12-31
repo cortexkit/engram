@@ -7,9 +7,10 @@ use super::*;
 pub(crate) const UNSUPPORTED_RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Feature {
+pub(in crate::session) enum Feature {
     ContainerDiscard,
     ContainerReplace,
+    PrefixNote,
     /// `moved` on a release, and `with_moved` on a read.
     Moved,
 }
@@ -26,14 +27,21 @@ fn answers() -> std::sync::MutexGuard<'static, Answers> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(super) fn note(target: &CloudTarget, feature: Feature, supported: bool) {
+pub(in crate::session) fn note(target: &CloudTarget, feature: Feature, supported: bool) {
     let refused = (!supported).then(|| GrantTime::now().instant);
     answers().insert((target.base_url.clone(), feature), refused);
 }
 
 /// The Worker's last answer, unless there is none or it is too old.
-pub(super) fn known(target: &CloudTarget, feature: Feature) -> Option<bool> {
+pub(in crate::session) fn known(target: &CloudTarget, feature: Feature) -> Option<bool> {
     known_within(target, feature, UNSUPPORTED_RECHECK)
+}
+
+/// How a Worker answers a request with a member that it doesn't know.
+pub(in crate::session) fn unknown_member(error: &CloudError) -> bool {
+    matches!(error, CloudError::Rejected(400, body)
+        if serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|body| body["code"] == "invalid_input"))
 }
 
 /// Like `known`, for a caller to whom a "no" is worth asking again after `age`.

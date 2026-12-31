@@ -16,14 +16,17 @@ use super::{
     store_conflict, EngramStore, EngramStoreError, HistoryScope, HistoryTables,
     SessionConfirmedState,
 };
+use engram_core::session_prefix_note::PrefixProofs;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod intent;
+mod prefix;
 pub(crate) use intent::{
     clear_replacements, defer_fold_pruning, finished_cloud_copy, replacement_data, MIGRATION, TABLE,
 };
 pub use intent::{ReplacementFence, ReplacementIntent, ReplacementOutcome, ReplacementWork};
+pub(crate) use prefix::{confirm_note, refresh_note, save_note, PREFIX_MIGRATION};
 
 /// A cloud head whose records agree with the ones held here.
 pub struct ComparedCloudCopy<'a> {
@@ -33,6 +36,8 @@ pub struct ComparedCloudCopy<'a> {
     pub state: &'a SessionConfirmedState,
     /// Every stream's end, together with the records that no fold has covered.
     pub ends: &'a BTreeMap<String, u64>,
+    /// Proofs authenticated for this exact head, or an empty map if unknown.
+    pub proofs: &'a PrefixProofs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,9 +50,9 @@ pub enum CopyComparison {
     /// Like `Here`, but a cut that was sealed here still needs the session.
     CutPending,
     /// Records are held here below the cloud's floors, but the two copies can't
-    /// be joined, or each one lacks something. The cloud's copy stays, and these
-    /// bytes are lost here.
-    Kept { lost_bytes: u64 },
+    /// be joined, or each one lacks something. The cloud's copy stays; the
+    /// earlier records here are held apart from live history.
+    Kept { held_bytes: u64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,14 +85,22 @@ fn local_stream(
             |row| get_unsigned(row, 0),
         )
         .optional()?;
-    let trim = conn
+    let requested = conn
         .query_row(
             "SELECT requested_floor FROM session_trim_requests WHERE session_ref=?1 AND stream=?2",
             params![session, stream],
             |row| get_unsigned(row, 0),
         )
-        .optional()?
-        .filter(|requested| *requested > floor.unwrap_or(0));
+        .optional()?;
+    let confirmed = retention::confirmed_state(conn, session)?;
+    let confirmed_floor = confirmed
+        .as_ref()
+        .and_then(|state| state.streams.iter().find(|signed| signed.label == stream))
+        .map_or(0, |signed| signed.floor);
+    let trim = retention::module_trim_state(conn, session, stream)?
+        .map(|state| state.len())
+        .max(requested.filter(|requested| *requested > confirmed_floor))
+        .filter(|trim| *trim > floor.unwrap_or(0));
     Ok(LocalStream {
         known: floor.is_some() || end.is_some_and(|end| end > 0),
         floor: floor.unwrap_or(0),
@@ -153,7 +166,8 @@ pub(crate) fn held_below(
     conn: &Connection,
     session: [u8; 16],
     state: &SessionConfirmedState,
-) -> rusqlite::Result<Vec<(String, u64, u64)>> {
+    include_split: bool,
+) -> rusqlite::Result<Vec<(String, u64, u64, u64)>> {
     let mut below = Vec::new();
     let mut confirmed = None;
     for stream in state.streams.iter().filter(|stream| stream.floor > 0) {
@@ -161,22 +175,24 @@ pub(crate) fn held_below(
         if local.floor >= stream.floor || local.trim.is_some_and(|trim| trim >= stream.floor) {
             continue;
         }
-        let bytes = held_bytes(conn, session, &stream.label, local.floor, stream.floor)?;
+        let from = local.floor.max(local.trim.unwrap_or(0));
+        let bytes = held_bytes(conn, session, &stream.label, from, stream.floor)?;
         if bytes > 0 {
             if confirmed.is_none() {
                 confirmed = Some(retention::confirmed_state(conn, session)?);
             }
-            if retention::confirmed_split_start(
-                confirmed.as_ref().and_then(Option::as_ref),
-                &stream.label,
-                local.floor,
-                Some(stream),
-            )
-            .is_some()
+            if !include_split
+                && retention::confirmed_split_start(
+                    confirmed.as_ref().and_then(Option::as_ref),
+                    &stream.label,
+                    local.floor,
+                    Some(stream),
+                )
+                .is_some()
             {
                 continue;
             }
-            below.push((stream.label.clone(), stream.floor, bytes));
+            below.push((stream.label.clone(), from, stream.floor, bytes));
         }
     }
     Ok(below)
@@ -187,17 +203,40 @@ fn compare(
     session: [u8; 16],
     cloud: &ComparedCloudCopy<'_>,
     stage: Stage,
+    include_split: bool,
 ) -> rusqlite::Result<CopyComparison> {
     let HistoryTables { offsets, .. } = resolve_history(conn, HistoryScope::Live(session))?;
-    let below = held_below(conn, session, cloud.state)?;
+    let below = held_below(conn, session, cloud.state, include_split)?;
     if below.is_empty() {
         return Ok(CopyComparison::Cloud);
     }
     let kept = CopyComparison::Kept {
-        lost_bytes: below.iter().map(|(_, _, bytes)| bytes).sum(),
+        held_bytes: below.iter().map(|(_, _, _, bytes)| bytes).sum(),
     };
     if !cloud.state.reservations.is_empty() {
         return Ok(kept);
+    }
+    // A familiar split start alone doesn't trigger a replacement. If another
+    // stream does, its first copy would also carry these local records, so the
+    // split streams must have proof too.
+    let below = if include_split {
+        below
+    } else {
+        held_below(conn, session, cloud.state, true)?
+    };
+    let mut deliberate_floors = BTreeMap::new();
+    for (label, _, floor, _) in &below {
+        let Some(proof) = cloud.proofs.get(label) else {
+            return Ok(kept);
+        };
+        if *floor > proof.readable_from
+            || *floor < proof.deliberate.len()
+            || prefix::running_state(conn, session, label, proof.deliberate.len())?.as_ref()
+                != Some(&proof.deliberate)
+        {
+            return Ok(kept);
+        }
+        deliberate_floors.insert(label.as_str(), proof.deliberate.len());
     }
     let floors: BTreeMap<&str, u64> = cloud
         .state
@@ -231,7 +270,12 @@ fn compare(
             continue;
         }
         // What the module gives up anyway doesn't have to be here.
-        let start = local.trim.unwrap_or(0).max(local.floor).min(local.end);
+        let start = local
+            .trim
+            .unwrap_or(0)
+            .max(local.floor)
+            .max(deliberate_floors.get(label.as_str()).copied().unwrap_or(0))
+            .min(local.end);
         let needed = match stage {
             Stage::BeforeImport => cloud_floor,
             Stage::Complete => cloud_end.unwrap_or(0).max(cloud_floor),
@@ -275,7 +319,11 @@ fn holds_verifying_lease(
 
 /// Trims that a module asked for don't wait for a cloud commit any more. A new
 /// container starts at them, so that no trimmed record comes back.
-fn apply_trims(conn: &Connection, session: [u8; 16]) -> rusqlite::Result<()> {
+fn apply_trims(
+    conn: &Connection,
+    session: [u8; 16],
+    cloud: &ComparedCloudCopy<'_>,
+) -> rusqlite::Result<()> {
     let HistoryTables {
         offsets, floors, ..
     } = resolve_history(conn, HistoryScope::Live(session))?;
@@ -286,11 +334,19 @@ fn apply_trims(conn: &Connection, session: [u8; 16]) -> rusqlite::Result<()> {
         ))?
         .query_map([session], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    let below = held_below(conn, session, cloud.state, true)?;
     for stream in streams {
-        let Some(trim) = local_stream(conn, session, &stream)?.trim else {
+        let local = local_stream(conn, session, &stream)?;
+        let deliberate = below
+            .iter()
+            .find(|(label, ..)| label == &stream)
+            .and_then(|_| cloud.proofs.get(&stream))
+            .map_or(0, |proof| proof.deliberate.len());
+        let trim = local.trim.unwrap_or(0).max(deliberate);
+        if trim <= local.floor {
             continue;
-        };
-        let (_, chaining, tail) = retention::indexed_state(conn, session, &stream, trim)?
+        }
+        let hash = prefix::running_state(conn, session, &stream, trim)?
             .ok_or_else(|| store_conflict("checkpoint_unindexed"))?;
         conn.execute(
             &format!(
@@ -302,9 +358,17 @@ fn apply_trims(conn: &Connection, session: [u8; 16]) -> rusqlite::Result<()> {
                 ),
                 floors.key("stream")
             ),
-            params![session, stream, sql_u64(trim)?, chaining, tail],
+            params![
+                session,
+                stream,
+                sql_u64(trim)?,
+                hash.chaining_value(),
+                hash.tail()
+            ],
         )?;
-        retention::record_module_trim(conn, session, &stream)?;
+        if local.trim == Some(trim) {
+            retention::record_module_trim(conn, session, &stream)?;
+        }
         if hub_cuts::lost::lost_through(conn, session, &stream)?.is_some_and(|lost| lost <= trim) {
             hub_cuts::lost::forget(conn, session, &stream)?;
         }
@@ -312,7 +376,110 @@ fn apply_trims(conn: &Connection, session: [u8; 16]) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// A staged receiver has verified its common history and bound the exact
+/// head. Its one comparison may replace a cloud copy that starts later than
+/// the records received over the hub. Ordinary rebinds leave that gap alone.
+pub(crate) fn begin_compared_replacement(
+    conn: &Connection,
+    session: [u8; 16],
+    cloud: &ComparedCloudCopy<'_>,
+    fence: &ReplacementFence,
+    attempt: [u8; 16],
+    include_split: bool,
+) -> rusqlite::Result<bool> {
+    if fence.head.token_object_id.map(|id| id.0) != Some(cloud.token_object_id)
+        || !finished_cloud_copy(conn, session)?
+        || !can_replace_compared_copy(conn, session, cloud, include_split)?
+    {
+        return Ok(false);
+    }
+    let history = resolve_history(conn, HistoryScope::Live(session))?;
+    let head: u64 = conn.query_row(&history.wal_head_sql(), [session], |row| {
+        get_unsigned(row, 0)
+    })?;
+    hub_cuts::raise_sequence_floor(conn, session, head.max(cloud.last_seq))?;
+    apply_trims(conn, session, cloud)?;
+    hub_cuts::clear_cloud_records_of(conn, session, false)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO session_local_authority(session_ref) VALUES(?1)",
+        [session],
+    )?;
+    intent::insert(conn, session, fence, head, attempt)?;
+    Ok(true)
+}
+
+pub(crate) fn can_replace_compared_copy(
+    conn: &Connection,
+    session: [u8; 16],
+    cloud: &ComparedCloudCopy<'_>,
+    include_split: bool,
+) -> rusqlite::Result<bool> {
+    Ok(compare(conn, session, cloud, Stage::Complete, include_split)? == CopyComparison::Here)
+}
+
+fn local_copy_bytes(conn: &Connection, session: [u8; 16]) -> rusqlite::Result<u64> {
+    let HistoryTables { records, .. } = resolve_history(conn, HistoryScope::Live(session))?;
+    conn.query_row(
+        &format!("SELECT COALESCE(SUM(length(bytes)),0) FROM {records} WHERE session_ref=?1"),
+        [session],
+        |row| get_unsigned(row, 0),
+    )
+}
+
 impl EngramStore {
+    pub fn deferred_receiver_replacement(
+        &self,
+        session: [u8; 16],
+    ) -> Result<Option<[u8; 16]>, EngramStoreError> {
+        self.require_session_scope(session)?;
+        self.inner
+            .with_conn_snapshot(|conn| {
+                conn.query_row(
+            "SELECT token_id FROM session_deferred_receiver_replacements WHERE session_ref=?1",
+            [session], |r| crate::fixed_bytes(r.get(0)?, "invalid deferred receiver head"),
+        ).optional()
+            })
+            .map_err(Into::into)
+    }
+
+    /// Consume the receiver's one deferred comparison, or leave it untouched
+    /// if the local active lease has changed. A different authenticated head
+    /// cannot authorize reuse of the comparison made during the move.
+    pub fn finish_deferred_receiver_replacement(
+        &self,
+        session: [u8; 16],
+        token: [u8; 16],
+        term: u64,
+        replacement: Option<(&ComparedCloudCopy<'_>, &ReplacementFence, [u8; 16])>,
+    ) -> Result<bool, EngramStoreError> {
+        self.with_session_change(Some(session), |conn| {
+            hub_cuts::old_container::check_cloud_writer(conn, session)?;
+            hub_cuts::check_hub_writer(conn, session)?;
+            let active = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM lease_state
+                 WHERE session_ref=?1 AND state='active' AND classification_term=?2)",
+                params![session, sql_u64(term)?], |r| r.get::<_, bool>(0),
+            )?;
+            if !active || conn.execute(
+                "DELETE FROM session_deferred_receiver_replacements WHERE session_ref=?1 AND token_id=?2",
+                params![session, token],
+            )? == 0 {
+                return Ok(false);
+            }
+            if let Some((cloud, fence, id)) = replacement {
+                return begin_compared_replacement(conn, session, cloud, fence, id, true);
+            }
+            Ok(false)
+        })
+    }
+
+    pub fn local_copy_bytes(&self, session: [u8; 16]) -> Result<u64, EngramStoreError> {
+        self.require_session_scope(session)?;
+        self.inner
+            .with_conn_snapshot(|conn| local_copy_bytes(conn, session))
+            .map_err(Into::into)
+    }
+
     /// Compare a cloud head with the history here, whose common records agree.
     /// `behind` is whether the head has records that are still missing here.
     pub fn compare_session_copies(
@@ -328,7 +495,7 @@ impl EngramStore {
             Stage::Complete
         };
         self.inner
-            .with_conn_snapshot(|conn| compare(conn, session, cloud, stage))
+            .with_conn_snapshot(|conn| compare(conn, session, cloud, stage, false))
             .map_err(Into::into)
     }
 
@@ -342,16 +509,7 @@ impl EngramStore {
         self.require_session_scope(session)?;
         self.inner
             .with_conn_snapshot(|conn| {
-                let HistoryTables { records, .. } =
-                    resolve_history(conn, HistoryScope::Live(session))?;
-                let mut bytes: u64 = conn.query_row(
-                    &format!(
-                        "SELECT COALESCE(SUM(length(bytes)),0) FROM {records}
-                     WHERE session_ref=?1"
-                    ),
-                    [session],
-                    |row| get_unsigned(row, 0),
-                )?;
+                let mut bytes = local_copy_bytes(conn, session)?;
                 for (label, end) in cloud.ends {
                     let floor = cloud
                         .state
@@ -381,7 +539,7 @@ impl EngramStore {
         self.with_session_change(Some(session), |conn| {
             let HistoryTables { floors, offsets, .. } = resolve_history(conn, HistoryScope::Live(session))?;
             if !holds_verifying_lease(conn, session, None)?
-                || compare(conn, session, cloud, Stage::BeforeImport)? != CopyComparison::Here
+                || compare(conn, session, cloud, Stage::BeforeImport, false)? != CopyComparison::Here
             {
                 return Ok(false);
             }
@@ -434,26 +592,10 @@ impl EngramStore {
         attempt: [u8; 16],
     ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
-            let history = resolve_history(conn, HistoryScope::Live(session))?;
-            if !holds_verifying_lease(conn, session, Some(term))?
-                || compare(conn, session, cloud, Stage::Complete)? != CopyComparison::Here
-                || !finished_cloud_copy(conn, session)?
-                || fence.head.token_object_id.map(|id| id.0) != Some(cloud.token_object_id)
-            {
+            if !holds_verifying_lease(conn, session, Some(term))? {
                 return Ok(false);
             }
-            let head: u64 = conn.query_row(&history.wal_head_sql(), [session], |row| {
-                get_unsigned(row, 0)
-            })?;
-            hub_cuts::raise_sequence_floor(conn, session, head.max(cloud.last_seq))?;
-            apply_trims(conn, session)?;
-            hub_cuts::clear_cloud_records_of(conn, session, false)?;
-            conn.execute(
-                "INSERT OR IGNORE INTO session_local_authority(session_ref) VALUES(?1)",
-                [session],
-            )?;
-            intent::insert(conn, session, fence, head, attempt)?;
-            Ok(true)
+            begin_compared_replacement(conn, session, cloud, fence, attempt, false)
         })
     }
 

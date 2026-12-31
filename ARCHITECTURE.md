@@ -664,6 +664,9 @@ retained closure members are handovers, not new uploads.
 **Cloud replacement.** The account Durable Object can set the old copy of a
 conversation aside, leaving the same writer to build the new copy through
 ordinary compare-and-swap (CAS).
+Earlier messages are restored only with an account-sealed proof tied to the
+exact cloud head; without it, a takeover holds the earlier local payload apart
+from live history instead of deleting it.
 Only that device reads the unfinished copy; everyone else sees the old head
 and its headers until the writer confirms the new one. An authorized take or
 14 idle days returns the old head with a higher bind generation. After a

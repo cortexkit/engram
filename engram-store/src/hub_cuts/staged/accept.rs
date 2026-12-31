@@ -13,8 +13,9 @@ pub(in crate::hub_cuts) fn switch_live_generations(
     baseline::check_accept_baselines(conn, cut)?;
     retention::cancel_unplanned_floors(conn, items)?;
 
+    let held_since = held::wall_now_ms();
     for item in items {
-        commit_stream(conn, row, item)?;
+        commit_stream(conn, row, item, held_since)?;
     }
     for &session in sessions {
         let generation = candidate(conn, cut, session)?;
@@ -114,6 +115,7 @@ fn commit_stream(
     conn: &rusqlite::Connection,
     row: &CutRow,
     item: &CutItem,
+    held_since: i64,
 ) -> rusqlite::Result<()> {
     let session = item.session_ref;
     let cut = row.cut_id;
@@ -132,7 +134,7 @@ fn commit_stream(
         .ok_or_else(|| index_error("missing staged stream floor"))?;
     let joined = baseline::receiver_floor(conn, row, item, staged)?;
     let (old_floor, cleared_loss) =
-        baseline::commit_held_range(conn, cut, item, &current, manifest_floor)?;
+        baseline::commit_held_range(conn, cut, item, &current, manifest_floor, held_since)?;
 
     if joined > staged {
         let point = floor_start(conn, &bound, item, seq_head, Some(joined))?

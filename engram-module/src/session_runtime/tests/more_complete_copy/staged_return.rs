@@ -18,7 +18,7 @@ fn trim_cloud(rig: &Rig) {
     assert_eq!(rig.signed_floor(), TRIM);
 }
 
-fn staged_receive(rig: &Rig, start: usize) {
+pub(super) fn staged_receive(rig: &Rig, start: usize) {
     let cut = [0x92; 16];
     let store = rig.store();
     let request = HubTakeoverRequest {
@@ -67,6 +67,38 @@ fn staged_receive(rig: &Rig, start: usize) {
         store.session_old_container_status(rig.id).unwrap(),
         Some(false)
     );
+}
+
+#[test]
+fn staged_return_replaces_a_proven_short_cloud_copy_without_releasing_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _folds = SmallFolds::new();
+    let (mut rig, mut second) = computers!(*b"return-with-note");
+    rig.on_both(&mut second);
+    rig.wipes(&second.state);
+    let floor = rig.makes_a_short_copy(&second);
+    rig.goes_on(OLD, END);
+    assert_eq!(rig.signed_floor(), floor);
+    let short = rig.container().unwrap().head;
+    rig.released();
+    rig.switch(&mut second);
+    staged_receive(&rig, 0);
+    let sent = rig.requests(|| {
+        for _ in 0..8 {
+            rig.tick();
+        }
+        rig.goes_on(END, END + 1);
+    });
+    assert!(sent.iter().any(replacement::is_replace));
+    assert!(!sent
+        .iter()
+        .any(|r| operation(r) == Some("v3.container_release")));
+    assert_ne!(rig.container().unwrap().head, short);
+    assert_eq!((rig.floor(), rig.signed_floor()), (0, 0));
+    rig.assert_whole(END + 1);
+    second.close();
+    rig.close();
 }
 
 #[test]

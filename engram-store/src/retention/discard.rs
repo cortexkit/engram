@@ -285,6 +285,9 @@ impl EngramStore {
                 Ok::<_, rusqlite::Error>(())
             };
             hub_cuts::lost::forget(conn, session, stream)?;
+            if same_floor && module_trims::record_request(conn, session, stream, end)? {
+                crate::container_replacement::refresh_note(conn, session)?;
+            }
             // Only repair a missing cloud request for a prior discard. A floor
             // can also come from a cloud commit or an imported move or archive.
             if same_floor && (!cloud_backup

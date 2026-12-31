@@ -642,7 +642,7 @@ pub(crate) fn import_verified_session_head(
     let import = store
         .begin_takeover_import(session_ref, confirmed.as_ref(), ends)
         .map_err(store_error)?;
-    EngramState::log_lost_records(session_ref, import.lost_bytes);
+    EngramState::log_held_records(session_ref, import.held_bytes);
     if import.reopened {
         tracing::info!(
             session = %hex16(&session_ref),

@@ -1224,6 +1224,15 @@ impl EngramState {
         // uploads can defer until the independent renewal job resolves doubt.
         let row =
             self.session_writer_lease_row_in_store(target, ks, session_ref, force_fold, store)?;
+        if row.state == engram_store::LeaseState::Active {
+            if let Some(term) = row.classification_term {
+                if let Some(outcome) =
+                    self.resume_receiver_replacement(target, ks, store, session_ref, term)?
+                {
+                    return Ok(outcome);
+                }
+            }
+        }
         {
             if let Some(plan) = store
                 .pending_writer_fold_plan(session_ref)
@@ -1624,6 +1633,10 @@ impl EngramState {
             && !force_fold
             && !fold_for_trim
             && !fold_for_discard
+            && store
+                .session_prefix_note_refresh(session_ref)
+                .map_err(store_error)?
+                .is_none()
         {
             writer.persist_fold_state(store).map_err(store_error)?;
             // No ordinary fold is due, so this pass may take one bounded

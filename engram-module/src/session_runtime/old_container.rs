@@ -19,6 +19,9 @@ const LEASE_EXPIRY_MARGIN_MS: u64 = 3_000;
 struct Agrees {
     binding: ComparedContainerBinding,
     state: Option<SessionConfirmedState>,
+    ends: std::collections::BTreeMap<String, u64>,
+    proofs: engram_core::session_prefix_note::PrefixProofs,
+    note: Option<Vec<u8>>,
 }
 
 enum Verdict {
@@ -200,7 +203,7 @@ fn compare_head(
         if differs {
             return Ok(Verdict::Differs(last));
         }
-        walked?;
+        let ends = walked?;
         if local.is_some()
             || floors
                 .iter()
@@ -222,6 +225,15 @@ fn compare_head(
                     .map(|reference| reference.object_id),
             );
         }
+        let Ok((proofs, note)) = session::lease_driver::prefix::verified_note(
+            target,
+            ks,
+            session_ref,
+            &blob,
+            &observed.head,
+        ) else {
+            return Ok(Verdict::Unavailable);
+        };
         Ok(Verdict::Agrees(Agrees {
             binding: ComparedContainerBinding {
                 token_id: blob.object_id,
@@ -230,6 +242,9 @@ fn compare_head(
                 roots,
             },
             state: retention.map(|state| super::fold::confirmed_session_state(state, last)),
+            ends,
+            proofs,
+            note,
         }))
     })();
     res.unwrap_or(Verdict::Unavailable)
@@ -569,62 +584,112 @@ impl EngramState {
                 quota["used_bytes"].as_u64().ok_or(())?,
                 quota["quota_bytes"].as_u64().ok_or(())?,
             );
+            let compared = agreed
+                .as_ref()
+                .and_then(|a| {
+                    Some(engram_store::ComparedCloudCopy {
+                        token_object_id: a.binding.token_id,
+                        last_seq: a.binding.last_seq,
+                        state: a.state.as_ref()?,
+                        ends: &a.ends,
+                        proofs: &a.proofs,
+                    })
+                })
+                .filter(|copy| !copy.proofs.is_empty());
+            let replacement = if let Some(copy) = compared.as_ref() {
+                let bytes = store.first_copy_bytes(session, copy).map_err(|_| ())?;
+                if self.upload_gate().hold(ks.account_id).is_none()
+                    && self
+                        .first_copy_fits(&target, &ks, &store, session, bytes)
+                        .map_err(|_| ())?
+                {
+                    let mut id = [0; 16];
+                    crate::enrollment::fill_random(&mut id).map_err(|_| ())?;
+                    Some(id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let lane = self.session_lane_for(session);
             let _lane = lane.lock().map_err(|_| ())?;
             let runtime = target.session_runtime(ks.account_id).map_err(|_| ())?;
-            let bind = (|| -> Result<(), ()> {
-                if !still_current() {
-                    return Err(());
-                }
-                if !store
-                    .prepare_compared_container_bind(&attempt, through)
-                    .map_err(|_| ())?
-                {
-                    return Err(());
-                }
-                let term = runtime
-                    .lock()
-                    .map_err(|_| ())?
-                    .bind_compared(&target, ks.account_id, session, container.as_ref())
-                    .map_err(|_| ())?;
-                #[cfg(test)]
-                AFTER_COMPARED_CONTAINER_GRANT
-                    .with(|hook| hook.borrow_mut().take().map(|hook| hook()));
-                let fence = self.session_handoff_fence_for(session);
-                let _fence = fence.lock().map_err(|_| ())?;
-                let _enrollment = kf.hold_enrollment();
-                let lease = runtime.lock().map_err(|_| ())?;
-                if !still_current() || !lease.has_live_binding(session, term) {
-                    return Err(());
-                }
-                let row = LeaseRow {
-                    session_ref: session,
-                    state: LeaseState::Active,
-                    classification_term: Some(term),
-                    classification_token_hash: container
-                        .as_ref()
-                        .and_then(|c| c.head.token_digest.map(|d| d.0)),
-                    classification_cloud_durable: Some(agreed.is_some()),
-                    pub_ok: if used < limit {
-                        LeasePubOk::Ok
-                    } else {
-                        LeasePubOk::QuotaBlocked
-                    },
-                    last_token_hash: None,
-                    acquire_id: None,
-                    ack_through_seq: through,
-                    renewal_deadline_unix_ms: lease.renewal_deadline_unix_ms(),
-                };
-                let binding = agreed.as_ref().map(|a| &a.binding);
-                let retention = agreed.as_ref().and_then(|a| a.state.as_ref());
-                if !store
-                    .activate_compared_container(&attempt, &row, binding, retention)
-                    .map_err(|_| ())?
-                {
-                    return Err(());
-                }
-                Ok(())
-            })();
+            let bind =
+                (|| -> Result<(), ()> {
+                    if !still_current() {
+                        return Err(());
+                    }
+                    if !store
+                        .prepare_compared_container_bind(&attempt, through)
+                        .map_err(|_| ())?
+                    {
+                        return Err(());
+                    }
+                    let term = runtime
+                        .lock()
+                        .map_err(|_| ())?
+                        .bind_compared(&target, ks.account_id, session, container.as_ref())
+                        .map_err(|_| ())?;
+                    #[cfg(test)]
+                    AFTER_COMPARED_CONTAINER_GRANT
+                        .with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+                    let fence = self.session_handoff_fence_for(session);
+                    let _fence = fence.lock().map_err(|_| ())?;
+                    let _enrollment = kf.hold_enrollment();
+                    let lease = runtime.lock().map_err(|_| ())?;
+                    if !still_current() || !lease.has_live_binding(session, term) {
+                        return Err(());
+                    }
+                    let row = LeaseRow {
+                        session_ref: session,
+                        state: LeaseState::Active,
+                        classification_term: Some(term),
+                        classification_token_hash: container
+                            .as_ref()
+                            .and_then(|c| c.head.token_digest.map(|d| d.0)),
+                        classification_cloud_durable: Some(agreed.is_some()),
+                        pub_ok: if used < limit {
+                            LeasePubOk::Ok
+                        } else {
+                            LeasePubOk::QuotaBlocked
+                        },
+                        last_token_hash: None,
+                        acquire_id: None,
+                        ack_through_seq: through,
+                        renewal_deadline_unix_ms: lease.renewal_deadline_unix_ms(),
+                    };
+                    let binding = agreed.as_ref().map(|a| &a.binding);
+                    let retention = agreed.as_ref().and_then(|a| a.state.as_ref());
+                    let fence = container.as_ref().zip(lease.bind_generation(session)).map(
+                        |(c, bind_gen)| engram_store::ReplacementFence {
+                            head: c.head.clone(),
+                            bind_gen,
+                        },
+                    );
+                    let note = agreed.as_ref().and_then(|a| a.note.as_deref());
+                    // The gate can change while the compared cloud head is
+                    // being bound. Do not leave an unsent intent blocking admits.
+                    let start_now =
+                        replacement.filter(|_| self.upload_gate().hold(ks.account_id).is_none());
+                    if !store
+                        .activate_compared_container_with_note(
+                            &attempt,
+                            &row,
+                            binding,
+                            retention,
+                            note,
+                            compared
+                                .as_ref()
+                                .zip(fence.as_ref())
+                                .map(|(copy, fence)| (copy, fence, start_now)),
+                        )
+                        .map_err(|_| ())?
+                    {
+                        return Err(());
+                    }
+                    Ok(())
+                })();
             if bind.is_err() {
                 if let Ok(mut runtime) = runtime.lock() {
                     runtime.invalidate(session);

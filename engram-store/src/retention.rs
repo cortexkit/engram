@@ -10,8 +10,8 @@ pub(crate) use discard::{
     DISCARD_MIGRATION,
 };
 pub(crate) use module_trims::{
-    forget_module_trim, record_module_trim, reopen_at_module_trim, MODULE_TRIMS_MIGRATION,
-    MODULE_TRIMS_TABLE,
+    forget_module_trim, module_trim_state, record_module_trim, reopen_at_module_trim,
+    MODULE_TRIMS_MIGRATION, MODULE_TRIMS_TABLE,
 };
 
 pub(crate) const RETENTION_MIGRATION: Migration = Migration {
@@ -92,7 +92,7 @@ pub struct SealSessionCut {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TakeoverImport {
     /// Bytes held here that the cloud's floors hide, see `adopt_confirmed_state`.
-    pub lost_bytes: u64,
+    pub held_bytes: u64,
     /// A stream that was deleted here goes on, because another computer did.
     pub reopened: bool,
 }
@@ -248,7 +248,6 @@ pub(crate) fn indexed_state_in(
     stream: &str,
     end: u64,
 ) -> rusqlite::Result<Option<IndexedState>> {
-    let index = history.index;
     let floor = floor_state_in(conn, history, session, stream)?;
     if let Some((offset, chaining, tail)) = floor {
         if end < offset {
@@ -260,7 +259,36 @@ pub(crate) fn indexed_state_in(
             return Ok(Some((0, chaining, tail)));
         }
     }
+    record_checkpoint_state(conn, history, session, stream, end)
+}
+
+fn record_checkpoint_state(
+    conn: &rusqlite::Connection,
+    history: &ResolvedHistory<'_>,
+    session: [u8; 16],
+    stream: &str,
+    end: u64,
+) -> rusqlite::Result<Option<IndexedState>> {
+    let index = history.index;
     conn.query_row(&format!("SELECT seq,sha_chaining,sha_tail FROM {index} WHERE session_ref=?1 AND stream=?2 AND end_offset=?3 ORDER BY seq LIMIT 1"),params![session,stream,sql_u64(end)?],|r| Ok((r.get::<_,i64>(0)? as u64,r.get(1)?,r.get(2)?))).optional()
+}
+
+fn trim_checkpoint_state(
+    conn: &rusqlite::Connection,
+    history: &ResolvedHistory<'_>,
+    session: [u8; 16],
+    stream: &str,
+    offset: u64,
+) -> rusqlite::Result<Option<IndexedState>> {
+    let live_floor = floor_state_in(conn, history, session, stream)?.map_or(0, |row| row.0);
+    if offset < live_floor
+        && hub_cuts::lost::lost_through(conn, session, stream)? == Some(live_floor)
+    {
+        // Only a trim can use a checkpoint inside a missing prefix. This does
+        // not make the records below the read floor visible to other callers.
+        return record_checkpoint_state(conn, history, session, stream, offset);
+    }
+    indexed_state_in(conn, history, session, stream, offset)
 }
 
 pub(crate) fn covered_offset(
@@ -649,9 +677,9 @@ fn has_local_wal_prefix(
     )
 }
 
-/// `write_confirmed_state_inner` for a takeover. What the adopted floors hide
-/// here is noted as lost, unless a module here had asked to trim that far.
-/// Returns how many bytes that is.
+/// A takeover keeps the payload the adopted floors would hide, outside live
+/// history and in the same transaction. The lost-prefix row records the
+/// resulting live gap, not evidence that these bytes were lost to pruning.
 fn adopt_confirmed_state(
     conn: &rusqlite::Connection,
     session: [u8; 16],
@@ -659,17 +687,16 @@ fn adopt_confirmed_state(
     preserve_floors: bool,
 ) -> rusqlite::Result<u64> {
     // Read this first: the trim requests are raised to the cloud's floors.
-    let below = container_replacement::held_below(conn, session, state)?;
+    let mut below = container_replacement::held_below(conn, session, state, false)?;
     let kept = write_confirmed_state_inner(conn, session, state, preserve_floors)?;
-    let mut lost = 0;
-    for (stream, floor, bytes) in below {
-        if kept.iter().any(|prefix| prefix.stream == stream) {
-            continue;
-        }
-        super::hub_cuts::lost::record_adopted_floor(conn, session, &stream, floor)?;
-        lost += bytes;
+    below.retain(|(stream, ..)| !kept.iter().any(|prefix| prefix.stream == *stream));
+    hub_cuts::held::hold_unexplained(conn, session, &below)?;
+    let mut held = 0;
+    for (stream, _, floor, bytes) in below {
+        hub_cuts::lost::record_adopted_floor(conn, session, &stream, floor)?;
+        held += bytes;
     }
-    Ok(lost)
+    Ok(held)
 }
 
 /// Local trim protection for trim admission, compaction and local pruning.
@@ -1311,11 +1338,11 @@ impl EngramStore {
             let reopened=forget_outrun_discards(conn,session,state,ends)?;
             let Some(state)=state else {
                 hub_cuts::lost::reopen_from_start(conn,session)?;
-                return Ok(TakeoverImport{lost_bytes:0,reopened});
+                return Ok(TakeoverImport{held_bytes:0,reopened});
             };
-            let lost_bytes=adopt_confirmed_state(conn,session,state,false)?;
+            let held_bytes=adopt_confirmed_state(conn,session,state,false)?;
             conn.execute("INSERT INTO writer_fold_state(session_ref,compaction_cursor) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET compaction_cursor=excluded.compaction_cursor",params![session,if state.streams.iter().any(|s|s.floor>0) {Some(1i64)} else {None}])?;
-            Ok(TakeoverImport{lost_bytes,reopened})
+            Ok(TakeoverImport{held_bytes,reopened})
         })
     }
 
@@ -1498,6 +1525,9 @@ impl EngramStore {
                 }
             }
             let end = frame.offset.checked_add(frame.payload.len() as u64).ok_or_else(||index_error("session stream offset overflow"))?;
+            if running.is_some() && end>floor_state(conn, session, frame.stream)?.map_or(0, |row| row.0) {
+                hub_cuts::held::retire_restored_record(conn, session, frame.stream, end, bytes)?;
+            }
             conn.execute(&format!("INSERT INTO {insertion} ON CONFLICT({key}) DO UPDATE SET end_offset=excluded.end_offset WHERE end_offset<excluded.end_offset", insertion = offsets.write()?.insert("session_ref,stream,end_offset", "?1,?2,?3"), key = offsets.write()?.key("stream")),params![session,frame.stream,sql_u64(end)?])?;
             Ok(())
         })
@@ -1523,18 +1553,23 @@ impl EngramStore {
     ) -> Result<(), EngramStoreError> {
         self.require_session_scope(session)?;
         self.with_conn_fenced(|conn| {
-            let HistoryTables { offsets, index, records, .. } = resolve_history(conn, HistoryScope::Live(session))?;
+            let history = resolve_history(conn, HistoryScope::Live(session))?;
+            let HistoryTables { offsets, index, records, .. } = history;
             plane(plane_version)?;
             hub_cuts::check_hub_writer(conn, session)?;
             let durable: Option<i64> = conn.query_row(&format!("SELECT end_offset FROM {offsets} WHERE session_ref=?1 AND stream=?2"),params![session,stream],|r|r.get(0)).optional()?;
             if start>=end || durable.is_none_or(|v|end>v as u64) { return Err(store_conflict("checkpoint_invalid_offsets")); }
-            if start>0 && indexed_state(conn,session,stream,start)?.is_none() { return Err(store_conflict("checkpoint_unindexed")); }
+            if start>0 && trim_checkpoint_state(conn,&history,session,stream,start)?.is_none() { return Err(store_conflict("checkpoint_unindexed")); }
             let floor = floor_state(conn,session,stream)?.map_or(0,|v|v.0);
-            if start<floor { return Err(store_conflict("checkpoint_invalid_offsets")); }
+            // A module may give up part of a live gap, even if its payload
+            // is no longer readable. Both boundaries must still be indexed.
+            if start<floor && hub_cuts::lost::lost_through(conn,session,stream)?!=Some(floor) {
+                return Err(store_conflict("checkpoint_invalid_offsets"));
+            }
             let mut start_boundary = false;
             let mut end_boundary = false;
             let mut q = conn.prepare(&format!("SELECT start_offset,end_offset FROM {index} WHERE session_ref=?1 AND stream=?2 AND end_offset>?3"))?;
-            for row in q.query_map(params![session,stream,sql_u64(floor)?],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64)))? {
+            for row in q.query_map(params![session,stream,sql_u64(floor.min(start))?],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64)))? {
                 let (a,b) = row?;
                 start_boundary |= a==start;
                 end_boundary |= b==end;
@@ -1630,11 +1665,19 @@ impl EngramStore {
             }
             let mut removed = 0u64;
             for (stream, floor) in &floors {
+                // A shortened copy may still need to publish a deliberate trim
+                // inside its missing prefix. Keep those indexed checkpoints,
+                // not the payload, until the module trims that far.
+                let indexed_floor = if hub_cuts::lost::lost_through(conn, session, stream)? == Some(*floor) {
+                    module_trim_state(conn, session, stream)?.map_or(0, |trim| trim.len()).min(*floor)
+                } else {
+                    *floor
+                };
                 removed += conn.execute(
                     &format!(
                         "DELETE FROM {target} WHERE {generation}session_ref=?1 AND stream=?2 AND end_offset<=?3", target = index.write()?.table, generation = index.write()?.filter(index.write()?.table)
                     ),
-                    params![session, stream, sql_u64(*floor)?],
+                    params![session, stream, sql_u64(indexed_floor)?],
                 )? as u64;
             }
             let below = {
@@ -1689,6 +1732,15 @@ impl EngramStore {
             plane(plane_version)?;
             let (_, confirmed) = check_trim(conn, session, stream, floor)?;
             request_floor(conn, session, stream, floor)?;
+            if module_trims::record_request(conn, session, stream, floor)?
+                && confirmed
+                    .streams
+                    .iter()
+                    .any(|signed| signed.label == stream && signed.floor >= floor)
+            {
+                container_replacement::refresh_note(conn, session)?;
+            }
+            hub_cuts::held::trim_unexplained(conn, session, stream, floor)?;
             if super::hub_cuts::lost::lost_through(conn, session, stream)?
                 .is_some_and(|lost| lost <= floor)
             {

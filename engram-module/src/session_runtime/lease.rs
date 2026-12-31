@@ -910,7 +910,6 @@ impl EngramState {
         let mut history_receipt = None;
         let mut exact_receipt = None;
         let mut cloud_ends = std::collections::BTreeMap::new();
-        let mut lost_bytes = 0;
         let verified = match read_verified_session_head(
             target,
             ks,
@@ -969,6 +968,30 @@ impl EngramState {
                         (&blob, &token, &ancestry),
                     )?;
                     let identity = (token.body.token_seq, blob.object_id, blob.object_b3());
+                    let expected = super::container_replacement::head_in_status(&ancestry_status)
+                        .ok_or_else(|| {
+                        (
+                            "lease_acquiring".into(),
+                            "waiting for the exact head's prefix proof".into(),
+                        )
+                    })?;
+                    let proofs = session::lease_driver::prefix::for_verified_head(
+                        target,
+                        ks,
+                        store,
+                        session_ref,
+                        &blob,
+                        &expected,
+                    )
+                    .map_err(|error| match error {
+                        session::lease_driver::prefix::HeadNoteError::Store(error) => {
+                            store_error(error)
+                        }
+                        session::lease_driver::prefix::HeadNoteError::Unavailable => (
+                            "lease_acquiring".into(),
+                            "waiting for the exact head's prefix proof".into(),
+                        ),
+                    })?;
                     let mut fence =
                         TakeoverImportFence::new(store, target, ks, session_ref, Some(identity));
                     let mut before_write = |force| {
@@ -1036,7 +1059,7 @@ impl EngramState {
                                 .map(|stream| (stream.label.clone(), stream.end))
                                 .collect();
                             if let Some(state) = &compared.cloud.state {
-                                let lost = self.settle_copies(
+                                self.settle_copies(
                                     target,
                                     ks,
                                     store,
@@ -1046,6 +1069,7 @@ impl EngramState {
                                         last_seq: compared.cloud.last_seq,
                                         state,
                                         ends: &cloud_ends,
+                                        proofs: &proofs,
                                     },
                                     compared.behind,
                                     &mut before_write,
@@ -1061,8 +1085,6 @@ impl EngramState {
                                         )
                                     },
                                 )?;
-                                // An import notes and logs the loss itself.
-                                lost_bytes = if compared.behind { 0 } else { lost };
                             }
                             let verified = (!compared.behind).then_some(compared.cloud);
                             if let (Ok(mut head), Some(verified)) =
@@ -1246,7 +1268,6 @@ impl EngramState {
                 "local history proof changed before activation".into(),
             ));
         }
-        Self::log_lost_records(session_ref, lost_bytes);
         if exact_receipt.is_some() {
             log_history_verification(session_ref, HistoryCheck::Newest);
         }

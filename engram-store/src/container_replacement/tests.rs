@@ -1,7 +1,9 @@
 use super::*;
 use crate::tests::{descriptor_at, store, store_dir};
 use crate::{LeasePubOk, LeaseRow, LeaseState, SessionRecordAppend, MIGRATIONS};
-use engram_core::{commit::SessionStream, session_index::RunningSha256};
+use engram_core::{
+    commit::SessionStream, session_index::RunningSha256, session_prefix_note::PrefixProof,
+};
 
 const SESSION: [u8; 16] = [0x61; 16];
 const TOKEN: [u8; 16] = [0x62; 16];
@@ -60,6 +62,7 @@ fn sha(stream: &str, records: u64) -> RunningSha256 {
 struct Cloud {
     state: SessionConfirmedState,
     ends: BTreeMap<String, u64>,
+    proofs: PrefixProofs,
 }
 
 fn cloud(streams: &[(&str, u64, u64)]) -> Cloud {
@@ -84,6 +87,19 @@ fn cloud(streams: &[(&str, u64, u64)]) -> Cloud {
         ends: streams
             .iter()
             .map(|(label, _, end)| ((*label).to_owned(), end * LEN))
+            .collect(),
+        proofs: streams
+            .iter()
+            .filter(|(_, floor, _)| *floor > 0)
+            .map(|(label, floor, _)| {
+                (
+                    (*label).into(),
+                    PrefixProof {
+                        deliberate: RunningSha256::new(),
+                        readable_from: floor * LEN,
+                    },
+                )
+            })
             .collect(),
     }
 }
@@ -111,6 +127,7 @@ impl Cloud {
             last_seq: self.state.last_seq,
             state: &self.state,
             ends: &self.ends,
+            proofs: &self.proofs,
         }
     }
 }
@@ -336,7 +353,7 @@ fn replacement_account_clears_grant_local_authority_without_applying_provisional
 
 #[test]
 fn upgrading_legacy_queues_recompares_replacements_but_keeps_intentional_deletions() {
-    let old_chain = &MIGRATIONS[..MIGRATIONS.len() - 1];
+    let old_chain = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < MIGRATION.version)];
     let directory = store_dir();
     let descriptor = descriptor_at(&directory);
     let old = EngramStore::open_with_chain(&descriptor, old_chain).unwrap();
@@ -385,32 +402,32 @@ fn a_container_stays_unless_everything_in_it_is_here_too() {
             "records only in the cloud",
             cloud(&[(A, 2, 5), (B, 0, 4)]),
             "",
-            CopyComparison::Kept { lost_bytes: 20 },
+            CopyComparison::Kept { held_bytes: 20 },
         ),
         (
             "a stream only in the cloud",
             cloud(&[(A, 2, 4), (B, 0, 4), ("reserved:c", 0, 1)]),
             "",
-            CopyComparison::Kept { lost_bytes: 20 },
+            CopyComparison::Kept { held_bytes: 20 },
         ),
         (
             "copies with a gap between them",
             cloud(&[(A, 6, 9), (B, 0, 4)]),
             "",
-            CopyComparison::Kept { lost_bytes: 40 },
+            CopyComparison::Kept { held_bytes: 40 },
         ),
         (
             "an older part of the other stream only in the cloud",
             cloud(&[(A, 2, 4), (B, 0, 4)]),
             &format!("INSERT INTO {floors} SELECT session_ref,stream,end_offset,sha_chaining,sha_tail
                FROM {index} WHERE seq=2;", floors = crate::test_history_tables().floors, index = crate::test_history_tables().index),
-            CopyComparison::Kept { lost_bytes: 20 },
+            CopyComparison::Kept { held_bytes: 20 },
         ),
         (
             "an index row without its payload",
             cloud(&[(A, 2, 4), (B, 0, 4)]),
             &format!("DELETE FROM {records} WHERE seq=6;", records = crate::test_history_tables().records),
-            CopyComparison::Kept { lost_bytes: 20 },
+            CopyComparison::Kept { held_bytes: 20 },
         ),
         (
             "only index rows below the floor",
@@ -449,7 +466,7 @@ fn a_container_stays_unless_everything_in_it_is_here_too() {
     reserved.state.reservations = vec![[7; 16]];
     assert_eq!(
         compared(&s, &reserved, false),
-        CopyComparison::Kept { lost_bytes: 20 }
+        CopyComparison::Kept { held_bytes: 20 }
     );
 }
 
@@ -507,7 +524,7 @@ fn an_import_before_a_replacement_keeps_the_floors_here() {
     let apart = self::cloud(&[(A, 6, 9), (B, 0, 4)]);
     assert_eq!(
         compared(&s, &apart, true),
-        CopyComparison::Kept { lost_bytes: 40 }
+        CopyComparison::Kept { held_bytes: 40 }
     );
     assert!(!s
         .begin_import_below_cloud_floors(SESSION, &apart.compared())
@@ -515,7 +532,13 @@ fn an_import_before_a_replacement_keeps_the_floors_here() {
 }
 
 #[test]
-fn a_floor_adopted_over_records_here_is_noted_as_lost_unless_they_were_trimmed() {
+fn a_floor_adopted_over_records_here_holds_them_unless_they_were_trimmed() {
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
     for behind in [false, true] {
         for trimmed in [false, true] {
             let (_dir, s) = store();
@@ -525,11 +548,12 @@ fn a_floor_adopted_over_records_here_is_noted_as_lost_unless_they_were_trimmed()
             }
             // The gap in the other stream keeps the cloud's copy.
             let cloud = cloud(&[(A, 2, 4), (B, 6, 9)]);
+            let before = now();
             if behind {
                 assert_eq!(
                     s.begin_takeover_import(SESSION, Some(&cloud.state), &cloud.ends)
                         .unwrap()
-                        .lost_bytes,
+                        .held_bytes,
                     if trimmed { 40 } else { 60 }
                 );
             } else {
@@ -546,10 +570,188 @@ fn a_floor_adopted_over_records_here_is_noted_as_lost_unless_they_were_trimmed()
             assert_eq!((floor(&s, A), floor(&s, B)), (2, 6), "{case}");
             assert_eq!(lost(&s, A), (!trimmed).then_some(2), "{case}");
             assert_eq!(lost(&s, B), Some(6), "{case}");
+            let (holds, matching_reason, earliest, latest): (u64, u64, u64, u64) = s
+                .inner
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT count(*),sum(reason='unexplained start in the cloud'),min(held_since_ms),max(held_since_ms)
+                 FROM session_unexplained_prefix_records WHERE session_ref=?1",
+                        [SESSION],
+                        |r| Ok((get_unsigned(r, 0)?, get_unsigned(r, 1)?, get_unsigned(r, 2)?, get_unsigned(r, 3)?)),
+                    )
+                })
+                .unwrap();
+            let count = if trimmed { 4 } else { 6 };
+            assert_eq!((holds, matching_reason), (count, count));
+            assert_eq!(
+                earliest, latest,
+                "one timestamp for the adoption, across streams"
+            );
+            assert!(
+                (before..=now()).contains(&earliest),
+                "held time is a wall-clock timestamp"
+            );
+            assert!(s.read_held_session_wal(SESSION, 2).unwrap().is_none());
             // Only once: the next takeover finds nothing below the floors.
             assert_eq!(compared(&s, &cloud, false), CopyComparison::Cloud, "{case}");
         }
     }
+}
+
+#[test]
+fn every_shortened_stream_needs_proof_with_a_matching_deliberate_boundary() {
+    let (_dir, s) = store();
+    verifying(&s);
+    let mut copy = cloud(&[(A, 2, 4), (B, 2, 4)]);
+    let proof_b = copy.proofs.remove(B).unwrap();
+    assert_eq!(
+        compared(&s, &copy, false),
+        CopyComparison::Kept { held_bytes: 40 }
+    );
+    copy.proofs.insert(
+        B.into(),
+        PrefixProof {
+            readable_from: LEN,
+            ..proof_b.clone()
+        },
+    );
+    assert_eq!(
+        compared(&s, &copy, false),
+        CopyComparison::Kept { held_bytes: 40 }
+    );
+    copy.proofs.insert(
+        B.into(),
+        PrefixProof {
+            deliberate: sha(A, 1),
+            ..proof_b.clone()
+        },
+    );
+    assert_eq!(
+        compared(&s, &copy, false),
+        CopyComparison::Kept { held_bytes: 40 }
+    );
+    copy.proofs.insert(
+        B.into(),
+        PrefixProof {
+            deliberate: sha(B, 1),
+            ..proof_b
+        },
+    );
+    assert_eq!(compared(&s, &copy, false), CopyComparison::Here);
+    assert!(copy.start(&s));
+    assert_eq!((floor(&s, A), floor(&s, B)), (0, 1));
+}
+
+#[test]
+fn a_replacement_includes_proof_for_a_familiar_split_start() {
+    let (_dir, s) = store();
+    verifying(&s);
+    let previous = cloud(&[(B, 2, 4)]);
+    s.with_conn_fenced(|conn| {
+        conn.execute(
+            "INSERT INTO session_confirmed_state VALUES(?1,?2)",
+            params![SESSION, serde_json::to_vec(&previous.state).unwrap()],
+        )
+    })
+    .unwrap();
+    let mut copy = cloud(&[(A, 2, 4), (B, 2, 4)]);
+    copy.proofs.remove(B);
+    assert_eq!(
+        compared(&s, &copy, false),
+        CopyComparison::Kept { held_bytes: 20 }
+    );
+    assert!(!copy.start(&s));
+}
+
+#[test]
+fn proof_migration_does_not_guess_at_lost_rows_or_alter_a_move_hold() {
+    let dir = store_dir();
+    let descriptor = descriptor_at(&dir);
+    let prev = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < PREFIX_MIGRATION.version)];
+    let old = EngramStore::open_with_chain(&descriptor, prev).unwrap();
+    verifying(&old);
+    old.with_conn_fenced(|conn| {
+        hub_cuts::lost::record_adopted_floor(conn, SESSION, A, LEN)?;
+        // Old stores had identical rows for a promoted missing payload and an
+        // adopted floor. Retain both, but treat neither as proof.
+        conn.execute("INSERT INTO session_lost_prefixes VALUES(?1,?2,?3)", params![SESSION,B,sql_u64(LEN)?])?;
+        conn.execute_batch("INSERT INTO session_cuts(cut_id,data) VALUES(zeroblob(16),x'');")?;
+        conn.execute("INSERT INTO session_held_ranges(generation_id,session_ref,stream,live_floor,arrived_end,
+              missing_end,cut_id,reason,payload_present_from,payload_present_count,payload_present_bytes)
+              VALUES(0,?1,?2,0,10,20,zeroblob(16),'quarantined',0,1,10)", params![SESSION,B])?;
+        Ok(())
+    }).unwrap();
+    drop(old);
+    let s = EngramStore::open(&descriptor).unwrap();
+    s.with_conn_fenced(|conn| {
+        for label in [A, B] {
+            assert_eq!(hub_cuts::lost::lost_through(conn, SESSION, label)?, Some(LEN));
+            assert_eq!(hub_cuts::lost::proof_through(conn, SESSION, label)?, None);
+        }
+        assert_eq!(conn.query_row("SELECT reason,arrived_end,missing_end,held_since_ms FROM session_active_held_ranges WHERE session_ref=?1 AND stream=?2",
+            params![SESSION,B], |r| Ok((r.get::<_, String>(0)?,get_unsigned::<u64>(r,1)?,get_unsigned::<u64>(r,2)?,r.get::<_,Option<i64>>(3)?)))?,
+            ("quarantined".into(), 10, 20, None));
+        Ok(())
+    }).unwrap();
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_later_prune_does_not_prove_an_adopted_prefix() {
+    let (_dir, s) = store();
+    verifying(&s);
+    let mut copy = cloud(&[(A, 2, 4), (B, 0, 4)]);
+    copy.proofs.clear();
+    s.begin_takeover_import(SESSION, Some(&copy.state), &copy.ends)
+        .unwrap();
+    sql(
+        &s,
+        &format!(
+            "DELETE FROM {} WHERE seq=5",
+            crate::test_history_tables().records
+        ),
+    );
+    s.clear_for_unenroll().unwrap();
+    assert_eq!((floor(&s, A), lost(&s, A)), (3, Some(3)));
+    assert!(s
+        .session_prefix_proofs_for_commit(
+            SESSION,
+            PrefixProofs::new(),
+            Some(&cloud(&[(A, 3, 4)]).state)
+        )
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_trim_can_use_a_hidden_checkpoint_without_making_it_readable() {
+    let (_dir, s) = store();
+    verifying(&s);
+    let copy = cloud(&[(A, 2, 4), (B, 0, 4)]);
+    s.begin_takeover_import(SESSION, Some(&copy.state), &copy.ends)
+        .unwrap();
+    lease(&s, LeaseState::Active, TERM);
+    assert!(s
+        .session_stream_midstate(SESSION, A, LEN)
+        .unwrap()
+        .is_none());
+    s.declare_session_checkpoint(SESSION, A, LEN, 4 * LEN, 3)
+        .unwrap();
+    s.request_session_trim(SESSION, A, LEN, 3).unwrap();
+    assert_eq!(floor(&s, A), 2);
+    assert!(s
+        .session_stream_midstate(SESSION, A, LEN)
+        .unwrap()
+        .is_none());
+    s.inner.with_conn_snapshot(|conn| {
+        assert_eq!(retention::module_trim_state(conn, SESSION, A)?, Some(sha(A, 1)));
+        assert_eq!(conn.query_row(
+            "SELECT count(*) FROM session_unexplained_prefix_records WHERE session_ref=?1 AND stream=?2",
+            params![SESSION, A], |r| r.get::<_, i64>(0),
+        )?, 1);
+        Ok(())
+    }).unwrap();
 }
 
 /// A part that was only in the cloud comes back with a more complete copy, but
@@ -644,12 +846,12 @@ fn the_store_step_takes_floors_that_a_module_asked_for_and_no_lost_ones() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// A program that doesn't compare the copies opens the same store after a
-/// downgrade.
+/// A program that doesn't understand detached history uses the saved copy of
+/// the database when an upgrade is undone.
 #[test]
 fn undo_uses_the_pre_upgrade_store_not_the_open_replacement() {
     let previous = &MIGRATIONS[..MIGRATIONS.len() - 1];
-    assert_eq!(crate::RELEASE_STORE_FORMAT, MIGRATION.version);
+    assert_eq!(crate::RELEASE_STORE_FORMAT, PREFIX_MIGRATION.version);
     assert!(previous.last().unwrap().version < crate::RELEASE_STORE_FORMAT);
     let directory = store_dir();
     let descriptor = descriptor_at(&directory);
@@ -760,7 +962,7 @@ fn a_deletion_that_lost_does_not_keep_a_replacement_from_joining_the_copies() {
     let same_end = cloud(&[(A, 2, 4), (B, 1, 4)]);
     assert_eq!(
         compared(&s, &same_end, true),
-        CopyComparison::Kept { lost_bytes: 20 },
+        CopyComparison::Kept { held_bytes: 20 },
         "the deletion still counts"
     );
 

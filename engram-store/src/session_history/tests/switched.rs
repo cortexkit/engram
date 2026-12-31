@@ -132,6 +132,7 @@ fn switched_consumers_use_only_live_history_and_leave_the_neighbour_alone() {
             reservations: vec![],
         },
         ends: &Default::default(),
+        proofs: &Default::default(),
     };
     assert_eq!(
         store.first_copy_bytes(SESSION, &cloud).unwrap(),

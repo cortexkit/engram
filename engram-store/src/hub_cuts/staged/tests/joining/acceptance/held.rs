@@ -224,7 +224,9 @@ fn a_later_hold_keeps_an_index_only_hold_and_removal_retires_both() {
         &[shortened(STREAM, b"wxyz", b"+", &[(3, 5)])],
         &[b"+"],
     );
+    let before_accept = crate::hub_cuts::held::wall_now_ms();
     store.accept_hub_takeover(CUT).unwrap();
+    let after_accept = crate::hub_cuts::held::wall_now_ms();
     store.release_hub_takeover(CUT).unwrap();
     append(&store, STREAM, 5, b"!");
     queue(&store, NEXT);
@@ -244,6 +246,11 @@ fn a_later_hold_keeps_an_index_only_hold_and_removal_retires_both() {
     );
     store.read_staging(|conn| {
         assert_eq!(count_rows(conn, "session_active_held_ranges")?, 2);
+        let held_since: i64 = conn.query_row(
+            "SELECT held_since_ms FROM session_active_held_ranges WHERE session_ref=?1 AND cut_id=?2",
+            params![SESSION, CUT], |r| r.get(0),
+        )?;
+        assert!((before_accept..=after_accept).contains(&held_since));
         let expected = (0, 1, 1, 0, 0);
         let actual: (i64, i64, i64, i64, i64) = conn.query_row(
             "SELECT live_floor,arrived_end,payload_present_from,payload_present_count,payload_present_bytes

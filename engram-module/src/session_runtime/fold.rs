@@ -246,6 +246,13 @@ pub(crate) fn session_trim_pending(
     session: [u8; 16],
 ) -> Result<bool, String> {
     if store
+        .session_prefix_note_refresh(session)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    if store
         .compaction_cursor(session)
         .map_err(|e| e.to_string())?
         .is_some()

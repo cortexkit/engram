@@ -1109,6 +1109,13 @@ impl EngramState {
         if row.state != LeaseState::Active {
             return Ok(None);
         }
+        if store
+            .deferred_receiver_replacement(session_ref)
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Ok(None);
+        }
         // The scheduled pass owns the pending work, including any final fold.
         // Idle release must not retry it ahead of the writer backoff.
         if journal.writer_retry.is_some() {
@@ -2648,7 +2655,10 @@ impl EngramState {
                 }
             };
             let reason = scheduler.record_deferral(&row);
-            if !idle && (reason.is_some() || writer_ready(store, row.session_ref, now).is_none()) {
+            if !idle
+                && (writer_deferral_blocks(store, row.session_ref, reason)
+                    || writer_ready(store, row.session_ref, now).is_none())
+            {
                 continue;
             }
             // Giving back an idle lease is no upload, unless one has to come first.
@@ -2915,7 +2925,7 @@ impl EngramState {
         let Ok(Some(row)) = store.get_lease_state(session_ref) else {
             return;
         };
-        if session::WriterDeferral::for_row(&row).is_some() {
+        if writer_deferral_blocks(store, session_ref, session::WriterDeferral::for_row(&row)) {
             return;
         }
         let Some(force_fold) = writer_ready(store, session_ref, session_recovery_now_ms()) else {
@@ -2998,6 +3008,24 @@ fn update_idle_release_retry(
     write_fold_journal(store, session_ref, &journal)
 }
 
+// A quota-blocked receiver still checks for room for the replacement it
+// deferred at activation; this does not enable ordinary quota-blocked uploads.
+fn writer_deferral_blocks(
+    store: &engram_store::EngramStore,
+    id: [u8; 16],
+    reason: Option<session::WriterDeferral>,
+) -> bool {
+    match reason {
+        None => false,
+        Some(session::WriterDeferral::PublicationBlocked(
+            engram_store::LeasePubOk::QuotaBlocked,
+        )) => !store
+            .deferred_receiver_replacement(id)
+            .is_ok_and(|mark| mark.is_some()),
+        Some(_) => true,
+    }
+}
+
 pub(super) fn writer_ready(
     store: &engram_store::EngramStore,
     id: [u8; 16],
@@ -3023,7 +3051,12 @@ pub(super) fn writer_ready(
     let pending = store.session_wal_watermark(id).unwrap_or(0) > journal.confirmed_last_seq;
     let recovering = journal.checkpoint_batch.is_some()
         || store.pending_writer_fold_plan(id).ok().flatten().is_some()
-        || store.session_cas_intent_v3(id).ok().flatten().is_some();
+        || store.session_cas_intent_v3(id).ok().flatten().is_some()
+        || store
+            .deferred_receiver_replacement(id)
+            .ok()
+            .flatten()
+            .is_some();
     // A takeover can set a compaction cursor to finish cleanup below a signed
     // floor. It needs a writer pass even with no new records or local discard.
     if journal.writer_retry.is_none()

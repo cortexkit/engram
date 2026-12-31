@@ -1422,6 +1422,8 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
     }
 }
 
+pub(crate) mod prefix;
+
 /// The token's upload receipt was not in memory after its upload. This is a
 /// retryable failure, not a writer defect: the CAS intent stays saved, so the
 /// next writer pass uploads the token again, or builds a fresh token if the
@@ -1465,9 +1467,7 @@ impl CloudTokenCasPublisher<'_> {
         }) {
             return self.record_v3_cas(&request, None);
         }
-        self.store
-            .put_session_cas_intent_v3(self.session_ref, &encoded)
-            .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
+        let note = self.prepare_prefix_note(&request, &encoded, previous.as_ref())?;
         let runtime = self
             .target
             .session_runtime(self.account_id)
@@ -1560,9 +1560,10 @@ impl CloudTokenCasPublisher<'_> {
             .filter_map(|id| held.get(id).cloned())
             .collect();
         let started = super::device_lease::GrantTime::now();
-        let reply = super::device_lease::send(
+        let reply = prefix::send_cas(
             &self.target,
             self.account_id,
+            self.session_ref,
             SessionRequest::SessionCas {
                 session_ref: Hex(self.session_ref),
                 term,
@@ -1580,6 +1581,7 @@ impl CloudTokenCasPublisher<'_> {
                 set: SetUpdate::Full(set.into_iter().map(Hex).collect()),
                 receipts,
             },
+            note,
         );
         match reply {
             Ok(SessionReply::SessionCasCommitted { .. }) => {

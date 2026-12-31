@@ -289,6 +289,7 @@ pub(crate) const KEPT_LOCAL_SESSION_TABLES: &[&str] = &[
     "session_cut_parts",
     "session_staged_live_revisions",
     "session_held_ranges",
+    "session_unexplained_prefix_records",
     "session_container_records",
     "session_container_deletion_numbers",
     "session_staged_takeover_jobs",

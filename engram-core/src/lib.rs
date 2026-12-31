@@ -74,6 +74,8 @@ pub mod saturation;
 pub mod scheduler;
 pub mod session_index;
 pub mod session_plane;
+#[cfg(feature = "client")]
+pub mod session_prefix_note;
 pub mod signed_req;
 #[cfg(feature = "client")]
 pub mod staging;

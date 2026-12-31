@@ -60,6 +60,32 @@ pub(super) fn record(
     if !ready(conn)? {
         return Ok(false);
     }
+    let has_cause = held::unexplained_ready(conn)?;
+    let proven = if has_cause {
+        let local = retention::floor_state(conn, session, stream)?.map_or(0, |state| state.0);
+        let signed = retention::confirmed_state(conn, session)?
+            .and_then(|state| {
+                state
+                    .streams
+                    .into_iter()
+                    .find(|signed| signed.label == stream)
+            })
+            .map_or(0, |signed| signed.floor);
+        let held = held::last_unexplained_end(conn, session, stream)?;
+        let from = local
+            .max(signed)
+            .max(lost_through(conn, session, stream)?.unwrap_or(0));
+        let deliberate =
+            retention::module_trim_state(conn, session, stream)?.map_or(0, |trim| trim.len());
+        // A receiver can read earlier records from its hub move than the cloud
+        // head includes. Pruning later payload doesn't explain why the cloud
+        // started late, or why other records were set aside.
+        held <= deliberate
+            && (from <= deliberate
+                || proof_through(conn, session, stream)?.is_some_and(|through| through >= from))
+    } else {
+        false
+    };
     let changed = conn.execute(
         "INSERT INTO session_lost_prefixes(session_ref,stream,lost_through)
          SELECT ?1,?2,?3 WHERE NOT EXISTS(
@@ -69,6 +95,18 @@ pub(super) fn record(
              lost_through=MAX(lost_through,excluded.lost_through)",
         params![session, stream, sql_u64(through)?],
     )?;
+    if has_cause && changed != 0 {
+        conn.execute(
+            "UPDATE session_lost_prefixes SET cause=?4
+             WHERE session_ref=?1 AND stream=?2 AND lost_through=?3",
+            params![
+                session,
+                stream,
+                sql_u64(through)?,
+                if proven { "payload_gone" } else { "unknown" }
+            ],
+        )?;
+    }
     Ok(changed != 0)
 }
 
@@ -86,8 +124,29 @@ pub(crate) fn record_adopted_floor(
              ON CONFLICT(session_ref,stream) DO UPDATE SET lost_through=excluded.lost_through",
             params![session, stream, sql_u64(floor)?],
         )?;
+        if held::unexplained_ready(conn)? {
+            conn.execute(
+                "UPDATE session_lost_prefixes SET cause='cloud_floor_adopted'
+                 WHERE session_ref=?1 AND stream=?2",
+                params![session, stream],
+            )?;
+        }
     }
     Ok(())
+}
+
+pub(crate) fn proof_through(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+) -> rusqlite::Result<Option<u64>> {
+    conn.query_row(
+        "SELECT lost_through FROM session_lost_prefixes
+         WHERE session_ref=?1 AND stream=?2 AND cause='payload_gone'",
+        params![session, stream],
+        |r| get_unsigned(r, 0),
+    )
+    .optional()
 }
 
 /// Where the lost part of the stream ends, if it has one.

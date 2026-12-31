@@ -1407,8 +1407,8 @@ const MIGRATIONS: &[Migration] = &[
     project_files::KEPT_FILES_MIGRATION,
     session_history::GENERATIONS_MIGRATION,
     container_replacement::MIGRATION,
+    container_replacement::PREFIX_MIGRATION,
 ];
-
 /// The `release-manifest.json` store format is the oldest format whose program
 /// can still use this database, not the newest migration.
 ///
@@ -1420,7 +1420,7 @@ const MIGRATIONS: &[Migration] = &[
 /// Raise this to a migration's version only if the previous release cannot
 /// safely read and write the migrated database. Release-format tests check the
 /// migrations after this number.
-pub const RELEASE_STORE_FORMAT: u32 = container_replacement::MIGRATION.version;
+pub const RELEASE_STORE_FORMAT: u32 = container_replacement::PREFIX_MIGRATION.version;
 
 #[cfg(test)]
 #[path = "release_format_tests.rs"]

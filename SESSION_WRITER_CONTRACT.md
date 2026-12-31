@@ -652,6 +652,8 @@ Door `session.checkpoint {sessionRef, start, end}` and `session.trim
 stream. Checkpoint ranges are declared locally, not inferred or transferred by
 takeover; `start` must be a record start, `end` a record end, and a nonzero
 start needs an indexed digest state there (`checkpoint_unindexed` otherwise).
+If the live history has a known gap, its indexed boundaries can still be used
+to declare a trim inside that gap.
 Checkpoint replies `{start, end}`. Repeating a declaration with the same
 `start` keeps and returns the largest end declared for that start.
 Trim accepts only a declared start with a cloud-covered checkpoint end and no
@@ -798,10 +800,10 @@ after a backup wipe: reads below that point answer `below_floor`.
 #### The most complete copy wins
 
 A floor in the cloud can also mean that the computer which made the first copy
-of a new container had dropped the older part after an earlier upload. Records
-on a computer go only if its own module trimmed or discarded them, or if the
-cloud's copy has them. So a takeover compares the two copies once their common
-records have been found equal, and before the lease opens for writing.
+of a new container had dropped the older part after an earlier upload. A floor
+alone does not say whether those records can be restored. A takeover compares
+the two copies once their common records have been found equal, before the lease
+opens for writing.
 
 The container is replaced by a new one, and everything that is here is uploaded
 as its first copy, if all of this is true:
@@ -812,9 +814,24 @@ as its first copy, if all of this is true:
   loses against newer records counts as starting at the cloud's floor.
 - At least one stream has records here below the cloud's floor, and no module on
   this computer asked to trim or discard that far.
+- Every such stream has proof on the exact cloud head. The proof covers the
+  interval from the deliberate floor through the cloud's start, and the running
+  hash at the deliberate floor matches the local history.
 - The cloud's head reserves no cut.
 
-A stream that was trimmed here starts in the new container where it was trimmed.
+A stream starts no earlier than the deliberate floor in its proof or the floor
+its module set here. The proof is in a sealed, versioned note bound to the
+account, key epoch, session and token object. A shortened first copy can attest
+to local payload loss, not an unexplained floor adopted from the cloud. A writer
+carries verified intervals forward, narrowing or dropping them on deliberate
+trim or discard. The sealed note is at most 4 KiB; a stream omitted for space,
+a note that cannot be authenticated, and a commit from an older writer without
+a note all mean unknown, not recoverable. A retry of the same commit sends the
+same note bytes. A note read without an answer, or one that returns a different
+head, retries the attempt instead of treating the prefix as unknown. If the
+Worker does not yet support notes, the writer can publish the same commit without
+one; the writer can still carry its own verified provenance forward when the
+Worker supports notes again.
 During comparison and binding, `session.admit` answers `lease_acquiring` and
 local reads go on. A move or an archive that already needs the unchanged
 conversation makes the takeover wait. The computer checks that both copies fit
@@ -835,23 +852,30 @@ A comparison failure keeps both copies, is reported in health, and retries with
 a new attempt after a delay starting at one hour and capped at a day. Another
 computer's take restores the old copy; the local writer forgets its unfinished
 cloud records, keeps its local history, and compares again after reacquiring.
-After a hub move during an open replacement, the records that precede the
-restored cloud copy stay only on the receiving computer until an ordinary take
-compares the copies and backs them up.
+Once after accepting a chat over the hub and binding its container, the receiver
+can replace a short cloud copy under the same proof rule without releasing its
+lease. If there is no proof, the earlier records from the move remain readable
+on the receiving computer and are not added to the cloud copy.
+If uploads are paused or there is not room for the replacement, the receiver
+admits new messages and defers the comparison against the same cloud head. An
+already recorded replacement can start during a pause; the start sends no
+conversation content.
 
-If the copies can't be joined, or each one lacks something, the cloud's copy
-stays. What that hides here is noted like a part that a backup wipe deleted: a
-hub or archive `cut.seal` refuses `cut_history_lost`, and the log has one warning
-with the number of bytes.
+If the copies can't be joined, each one lacks something, or there is no proof,
+the cloud's copy stays. Earlier local payload hidden by the new floor is held
+apart in the same transaction. It is not read, uploaded, moved, archived, or
+counted as coverage. A hub or archive `cut.seal` still refuses an incomplete
+live history with `cut_history_lost`. The log warns that the earlier records
+are held apart, not lost. They are removed on a deliberate trim or discard of
+that range, deletion of the chat, or verified restoration of the same records.
 
 Another computer that knew the old container finds one whose signed headers don't
 lead to the head in its records, or whose floors or ends went down. The floors
 and ends also show it to a computer whose first import of the session stopped.
 It forgets its cloud records of that session and compares its history with the
 new container. A part that was lost there is readable again if the new container has
-it, but not what a module on that computer had trimmed or discarded. A trim that
-another computer had signed can come back into the cloud this way if this
-computer still has the records; the next trim removes them.
+it, but not what a module on that computer had trimmed or discarded. A deliberate
+trim on another computer is not undone by a replacement.
 
 #### Where a conversation lives
 

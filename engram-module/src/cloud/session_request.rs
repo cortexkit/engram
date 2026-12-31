@@ -54,9 +54,7 @@ impl CloudTarget {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, CloudError> {
         if body["operation"] == "v3.session_cas" {
-            return self
-                .session_once(account, body)
-                .map_err(AttemptError::into_cloud_error);
+            return self.v3_session_request_once(account, body);
         }
         let claims = body["operation"] == "v3.session_claim_batch";
         if claims {
@@ -68,6 +66,15 @@ impl CloudTarget {
             self.observe_credit_upload(account, &result);
         }
         result
+    }
+
+    pub(crate) fn v3_session_request_once(
+        &self,
+        account: [u8; 16],
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, CloudError> {
+        self.session_once(account, body)
+            .map_err(AttemptError::into_cloud_error)
     }
 
     pub(crate) fn release_device_lease_once(

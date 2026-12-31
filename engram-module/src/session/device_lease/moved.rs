@@ -1,15 +1,8 @@
 //! Telling the cloud that a conversation moved to another computer, and
 //! reading whether it did.
 
-use super::worker_features::{known, note, Feature};
+use super::worker_features::{known, note, unknown_member, Feature};
 use super::*;
-
-/// How a Worker answers a request with a member that it doesn't know.
-fn unknown_member(error: &CloudError) -> bool {
-    matches!(error, CloudError::Rejected(400, body)
-        if serde_json::from_str::<serde_json::Value>(body)
-            .is_ok_and(|body| body["code"] == "invalid_input"))
-}
 
 /// The container with `Container::moved`, which stays `None` if the Worker
 /// doesn't know it.

@@ -2037,14 +2037,21 @@ fn prune_below_floor_waits_for_settled_attested_unreserved_head_and_keeps_stradd
         Ok(frame(STREAM, offset, &[b'a'; 50]))
     })
     .unwrap();
-    mirror(
-        s,
-        &SessionConfirmedState {
-            last_seq: 5,
-            streams: vec![stream(STREAM, &[b'a'; 75], 200), stream("other", b"", 10)],
-            reservations: vec![],
-        },
-    );
+    // Exercise pruning after our own writer signed the floor. A takeover from
+    // someone else's unknown floor holds the prefix out of live WAL instead.
+    s.inner
+        .with_conn_fenced(|conn| {
+            write_confirmed_state(
+                conn,
+                SESSION,
+                &SessionConfirmedState {
+                    last_seq: 5,
+                    streams: vec![stream(STREAM, &[b'a'; 75], 200), stream("other", b"", 10)],
+                    reservations: vec![],
+                },
+            )
+        })
+        .unwrap();
     s.inner.with_conn_fenced(|conn| {
         conn.execute("INSERT INTO writer_fold_watermarks(session_ref,covered_through,retention_floor,completed_token_seq,completed_header_hash) VALUES(?1,5,5,3,?2)",params![SESSION,[0u8;32]])?;
         Ok(())
@@ -2188,7 +2195,7 @@ fn newer_records_of_another_computer_win_against_a_deletion_the_cloud_never_got(
             s.begin_takeover_import(SESSION, head.as_ref(), &ends(150))
                 .unwrap(),
             TakeoverImport {
-                lost_bytes: 0,
+                held_bytes: 0,
                 reopened: true
             }
         );

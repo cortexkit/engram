@@ -926,7 +926,8 @@ impl DeviceLease {
         let expected = container.map(|c| c.head.clone()).unwrap_or_else(empty_head);
         let generation = container.map_or(0, |c| c.bind_gen);
         let own_replay = container.is_some_and(|c| self.holds_unreleased(c));
-        let request = if container.is_some_and(|c| Some(c.holder_device.0) != self.device()) {
+        let taking = container.is_some_and(|c| Some(c.holder_device.0) != self.device());
+        let request = if taking {
             let (_, current) = read(target, account, session)?;
             if !current.is_some_and(|current| {
                 current.head == expected
@@ -981,8 +982,21 @@ impl DeviceLease {
         // Removal and recreation could reuse a sequence and generation between
         // the read and take. Taking does not change the head or records; never
         // activate a binding on the strength of the reused numbers alone.
-        if head != expected || Some(observed) != bound_generation {
+        if head != expected {
             return Err(invalid("compared container changed before bind"));
+        }
+        if Some(observed) != bound_generation {
+            // Taking back a set-aside copy advances past both bindings. A
+            // larger generation is usable only if the exact compared head is
+            // now bound to this live writer.
+            let restored = taking
+                && bound_generation.is_some_and(|next| observed > next)
+                && read(target, account, session)?.1.is_some_and(|c| {
+                    c.head == expected && c.bind_gen == observed && self.holds_unreleased(&c)
+                });
+            if !restored {
+                return Err(invalid("compared container changed before bind"));
+            }
         }
         self.remember_binding(session, [0; 16], observed, started)
             .map(|(term, _)| term)
@@ -1115,9 +1129,21 @@ pub(crate) fn send(
     account: [u8; 16],
     request: SessionRequest,
 ) -> Result<SessionReply, CloudError> {
+    send_note(target, account, request, None)
+}
+
+pub(crate) fn send_note(
+    target: &CloudTarget,
+    account: [u8; 16],
+    request: SessionRequest,
+    note: Option<engram_core::cloud::v3::session_wire::HeadNote>,
+) -> Result<SessionReply, CloudError> {
     let mut body = serde_json::to_value(request).map_err(|_| invalid("invalid session request"))?;
     let op = body.as_object_mut().unwrap().remove("op").unwrap();
     body["operation"] = format!("v3.{}", op.as_str().unwrap()).into();
+    if let Some(note) = note {
+        body["note"] = serde_json::to_value(note).map_err(|_| invalid("invalid session note"))?;
+    }
     serde_json::from_value(target.v3_session_request(account, &body)?)
         .map_err(|_| invalid("invalid session reply"))
 }
