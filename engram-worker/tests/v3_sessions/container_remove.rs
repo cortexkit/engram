@@ -5,14 +5,14 @@ use super::*;
 const DAY: u64 = 86_400_000;
 
 impl Fixture {
-    fn head(&self) -> Value {
+    pub(crate) fn head(&self) -> Value {
         self.read()["container"]["head"].clone()
     }
-    fn remove(&self, head: Value, gen: u64) -> Value {
+    pub(crate) fn remove(&self, head: Value, gen: u64) -> Value {
         json!({"operation":"v3.container_remove","session_ref":hex(&SESSION),"term":1,
             "instance_id":hex(&INSTANCE),"expected_head":head,"expected_bind_gen":gen})
     }
-    fn hook(&self, body: Value) -> Value {
+    pub(crate) fn hook(&self, body: Value) -> Value {
         let reply = self
             .client
             .post_v2(ACCOUNT, "test-v3", &body, V2Credential::AccountJwt)
@@ -20,17 +20,17 @@ impl Fixture {
         assert_eq!(reply.status, 200, "{}", reply.text());
         reply.json().unwrap_or(Value::Null)
     }
-    fn fixture(&self, data: Value) -> Value {
+    pub(crate) fn fixture(&self, data: Value) -> Value {
         self.hook(json!({"operation":"sweep_fixture","data":data}))
     }
-    fn number(&self, sql: &str) -> u64 {
+    pub(crate) fn number(&self, sql: &str) -> u64 {
         let row = self.fixture(json!({"action":"query","sql":format!("SELECT ({sql}) AS n")}));
         row[0]["n"].as_u64().unwrap()
     }
-    fn used(&self) -> u64 {
+    pub(crate) fn used(&self) -> u64 {
         self.number("SELECT used_bytes FROM v2_registers WHERE id=1")
     }
-    fn stored(&self, id: u8) -> bool {
+    pub(crate) fn stored(&self, id: u8) -> bool {
         let key = format!("{}/{}", hex(&ACCOUNT), hex(&[id; 16]));
         self.fixture(json!({"action":"head","key":key}))["exists"] == true
     }
@@ -49,7 +49,7 @@ impl Fixture {
     fn day(&self, day: u64) {
         self.hook(json!({"operation":"clock_offset","offset_ms":day * DAY}));
     }
-    fn sweep(&self, day: u64) {
+    pub(crate) fn sweep(&self, day: u64) {
         self.day(day);
         for phase in ["Mark", "Scan", "Delete", "Verify"] {
             self.phase(phase);
@@ -72,7 +72,7 @@ impl Fixture {
         .sum()
     }
     /// A head whose set names one leaf index with one member.
-    fn indexed_head(&self) {
+    pub(crate) fn indexed_head(&self) {
         let objects = vec![
             self.object(1, ObjectType::Slab),
             self.object(2, ObjectType::PageMap),

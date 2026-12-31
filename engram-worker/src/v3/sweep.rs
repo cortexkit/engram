@@ -963,8 +963,14 @@ pub(super) async fn page<B: SqlBackend + 'static>(
         save(rows, &idle_progress(scheduled_slot(now)), now).map_err(error_to_worker)?;
     }
     let response = run(rows, account, now, None).await?;
+    let store = SqlStore::existing(rows);
+    let failed = |code: Refusal| worker::Error::RustError(code.code().into());
     let next = if !allowed(rows).map_err(error_to_worker)? {
         next_start(now)
+    } else if store.replacement_expiry_pending(now).map_err(failed)?
+        || store.replacement_receipts_due(now).map_err(failed)?
+    {
+        fresh(account, now)
     } else {
         match progress(rows).map_err(error_to_worker)? {
             Some(p) if !p.finished => fresh(account, now),
@@ -1036,6 +1042,14 @@ async fn run_inner<B: SqlBackend + 'static>(
         return Ok("sweep disabled");
     }
     let store = SqlStore::new(rows).map_err(core)?;
+    if matches!(requested, None | Some(SweepPhase::Mark)) {
+        if store.expire_replacements(now).map_err(core)? {
+            return Ok("sweep is expiring replacements");
+        }
+        if store.prune_replacement_receipts(now).map_err(core)? {
+            return Ok("sweep is pruning replacement receipts");
+        }
+    }
     if let Some(p) = progress(rows)? {
         if abandon_stale(rows, &store, p, now)? {
             return Ok("sweep abandoned");

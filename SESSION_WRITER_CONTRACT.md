@@ -180,10 +180,47 @@ needed for reconciliation or a fresh attempt. Claim expiry requires fresh
 claims, not replay of expired receipts. The fold's planned closure becomes the
 confirmed local closure only after the candidate is proven accepted. Committed
 head and closure membership protect objects independently of lease expiry;
-releasing or handing off a container does not delete its data. Only
-`container_remove` does. The writer sends it for a container in which every
-stream was discarded, and for one that it replaces because this computer has a
+releasing or handing off a container does not delete its data. The legacy
+writer sends `container_remove` for a container in which every stream was
+discarded, and for one that it replaces because this computer has a
 [more complete copy](#the-most-complete-copy-wins).
+
+### Cloud contract for a replacement-capable writer
+
+A writer using the replacement protocol never sends `container_remove` to
+start replacing a less complete copy. It first verifies the exact cloud head
+and checks its decrypted token has no cut reservations. It persists a fresh
+attempt ID and uses `container_replace` with the exact head and bind generation.
+If the Worker doesn't support replacement, keep the cloud copy; do not fall
+back to deletion. While replacement is unfinished only that device sees the
+new copy. Ordinary uploads can advance it, but it does not count as a backup
+until the writer has read it back without local caches and confirmed it with
+`container_replaced` using the same attempt ID and the exact new head. Other
+devices read the complete old copy. An authorized take or daily expiry after
+14 idle days can return that copy while a writer is offline; a returned head has
+a higher bind generation and does not inherit the unfinished writer's authority.
+After a restart, read with `with_replacement: true`. Only the replacing device
+gets `replacement_attempt`, and only while a copy remains set aside. To
+recover a lost start or confirmation reply, send the same operation, attempt
+ID and expected head for that session, with the current live lease. The term,
+instance and bind generation can change. A replayed start's reply is historical:
+read again for the current head and generation before writing. Receipt replay
+is retained while replacement is open; after it closes, receipts older than 30
+days may be removed by daily cleanup. Both copies count toward quota.
+
+If the copy doesn't pass that check, don't confirm it. Start again with
+`container_replace`, a new attempt ID and `previous_attempt`; the old copy stays
+set aside meanwhile.
+
+Use `container_discard` only if the chat was intentionally emptied. Pass a
+fresh attempt ID for a committed head, or the open replacement's attempt ID to
+discard a still-empty unfinished head and its set-aside copy. A plain empty
+binding has nothing to discard. Discarding an absent container succeeds and
+leaves no receipt. If a repeat is refused by the head or binding fence, reread
+to see which container is now there; do not retry deletion against a newer
+head that was not intentionally emptied. A writer may attach up to 4 KiB of
+opaque `note` bytes to a CAS; readers must opt in with `with_note`, and a later
+head without a note carries no proof from an earlier head.
 
 ## Durable pending claim
 

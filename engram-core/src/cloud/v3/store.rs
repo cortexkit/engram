@@ -316,6 +316,9 @@ pub trait Store {
     fn head(&self, device: Id) -> Result<Option<Id>>;
     fn lease(&self, device: Id) -> Result<Option<Lease>>;
     fn container(&self, id: Id) -> Result<Option<Container>>;
+    fn set_aside(&self, _session: Id) -> Result<Option<Container>> {
+        Ok(None)
+    }
     fn containers(&self) -> Result<Vec<Container>>;
     fn index(&self, id: Id) -> Result<Option<Index>>;
     /// Announces ids that this decision is about to pass to `index`, so a
@@ -489,6 +492,7 @@ pub struct MemStore {
     pub heads: BTreeMap<Id, Id>,
     pub leases: BTreeMap<Id, Lease>,
     pub containers: BTreeMap<Id, Container>,
+    pub set_asides: BTreeMap<Id, Container>,
     pub indexes: BTreeMap<Id, Index>,
     pub pins: BTreeMap<Id, Pin>,
     pub pin_events: Vec<PinEvent>,
@@ -700,8 +704,16 @@ impl Store for MemStore {
     fn container(&self, id: Id) -> Result<Option<Container>> {
         Ok(self.containers.get(&id).cloned())
     }
+    fn set_aside(&self, session: Id) -> Result<Option<Container>> {
+        Ok(self.set_asides.get(&session).cloned())
+    }
     fn containers(&self) -> Result<Vec<Container>> {
-        Ok(self.containers.values().cloned().collect())
+        Ok(self
+            .containers
+            .values()
+            .chain(self.set_asides.values())
+            .cloned()
+            .collect())
     }
     fn index(&self, id: Id) -> Result<Option<Index>> {
         Ok(self.indexes.get(&id).cloned())

@@ -37,6 +37,9 @@ mod commit_floors_tests;
 pub(super) mod cost_fixture;
 #[cfg(test)]
 mod memory_tests;
+mod replacement;
+pub(super) use replacement::set_aside_key;
+pub(super) use replacement::{ReplacementOp, ReplacementReceipt};
 mod stream;
 #[cfg(test)]
 mod stream_tests;
@@ -91,7 +94,7 @@ pub const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS v3_pin_events (event_seq INTEGER PRIMARY KEY, pin_id BLOB, device BLOB, rank INTEGER, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_uncharged (chunk INTEGER PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_device_leases (device BLOB PRIMARY KEY, term INTEGER NOT NULL, instance_id BLOB NOT NULL, expires_at INTEGER NOT NULL, renewed_at INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS v3_containers (session_ref BLOB PRIMARY KEY, holder_device BLOB NOT NULL, holder_term INTEGER NOT NULL, released INTEGER NOT NULL, bind_gen INTEGER NOT NULL, token_seq INTEGER NOT NULL, token_object_id BLOB, token_digest BLOB, header_hash BLOB, set_version INTEGER NOT NULL, closure_digest BLOB NOT NULL, plane INTEGER NOT NULL DEFAULT 3, handoff_to BLOB, cut_id BLOB, parked INTEGER NOT NULL DEFAULT 0, forked INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL, moved INTEGER) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_containers (session_ref BLOB PRIMARY KEY, holder_device BLOB NOT NULL, holder_term INTEGER NOT NULL, released INTEGER NOT NULL, bind_gen INTEGER NOT NULL, token_seq INTEGER NOT NULL, token_object_id BLOB, token_digest BLOB, header_hash BLOB, set_version INTEGER NOT NULL, closure_digest BLOB NOT NULL, plane INTEGER NOT NULL DEFAULT 3, handoff_to BLOB, cut_id BLOB, parked INTEGER NOT NULL DEFAULT 0, forked INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL, moved INTEGER, replacement_deadline INTEGER, replacement_attempt BLOB) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_index_sets (index_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, kind INTEGER NOT NULL, finalized INTEGER NOT NULL, declared_at INTEGER NOT NULL DEFAULT 0, expected_digest BLOB, expected_count INTEGER NOT NULL, last_named_at INTEGER, payload BLOB NOT NULL) WITHOUT ROWID",
     crate::rows_sql::DEVICE_NAMES_SCHEMA,
 ];
@@ -994,6 +997,13 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
             &[blob(id)],
         )?;
         container.map(|c| self.container_set(c)).transpose()
+    }
+    fn set_aside(&self, session: Id) -> Result<Option<Container>> {
+        let record = self.one::<ContainerRecord>(
+            "SELECT payload FROM v3_containers WHERE session_ref=?",
+            &[blob(set_aside_key(session))],
+        )?;
+        record.map(|c| self.container_set(c)).transpose()
     }
     fn containers(&self) -> Result<Vec<Container>> {
         self.pages::<ContainerRecord>(

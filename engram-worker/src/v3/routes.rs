@@ -36,6 +36,9 @@ pub enum Route {
     ContainerBind,
     ContainerRelease,
     ContainerRemove,
+    ContainerReplace,
+    ContainerReplaced,
+    ContainerDiscard,
     ContainerTake,
     ContainerRead,
     SessionClaimBatch,
@@ -73,6 +76,9 @@ pub(crate) const fn readiness_refusal(route: Route, ready: bool) -> Option<&'sta
         | Route::ContainerBind
         | Route::ContainerRelease
         | Route::ContainerRemove
+        | Route::ContainerReplace
+        | Route::ContainerReplaced
+        | Route::ContainerDiscard
         | Route::ContainerTake
         | Route::ContainerRead
         | Route::SessionClaimBatch
@@ -127,6 +133,9 @@ impl Route {
         Self::ContainerBind,
         Self::ContainerRelease,
         Self::ContainerRemove,
+        Self::ContainerReplace,
+        Self::ContainerReplaced,
+        Self::ContainerDiscard,
         Self::ContainerTake,
         Self::ContainerRead,
         Self::SessionClaimBatch,
@@ -163,6 +172,9 @@ impl Route {
             Self::ContainerBind => ("session", "v3.container_bind"),
             Self::ContainerRelease => ("session", "v3.container_release"),
             Self::ContainerRemove => ("session", "v3.container_remove"),
+            Self::ContainerReplace => ("session", "v3.container_replace"),
+            Self::ContainerReplaced => ("session", "v3.container_replaced"),
+            Self::ContainerDiscard => ("session", "v3.container_discard"),
             Self::ContainerTake => ("session", "v3.container_take"),
             Self::ContainerRead => ("session", "v3.container_read"),
             Self::SessionClaimBatch => ("session", "v3.session_claim_batch"),
@@ -217,6 +229,9 @@ impl Route {
             | Self::ContainerBind
             | Self::ContainerRelease
             | Self::ContainerRemove
+            | Self::ContainerReplace
+            | Self::ContainerReplaced
+            | Self::ContainerDiscard
             | Self::ContainerTake
             | Self::ContainerRead
             | Self::SessionClaimBatch
@@ -248,6 +263,9 @@ impl Route {
             | Self::ContainerBind
             | Self::ContainerRelease
             | Self::ContainerRemove
+            | Self::ContainerReplace
+            | Self::ContainerReplaced
+            | Self::ContainerDiscard
             | Self::ContainerTake
             | Self::ContainerRead
             | Self::SessionClaimBatch
@@ -306,6 +324,7 @@ pub const fn reference_kind(route: Route) -> ReferenceKind {
         | Route::DeviceLeaseRelease
         | Route::ContainerBind
         | Route::ContainerRelease
+        | Route::ContainerReplace
         | Route::ContainerTake
         | Route::CutHandoff
         | Route::CutTakeover => ReferenceKind::BindingOnly,
@@ -318,6 +337,8 @@ pub const fn reference_kind(route: Route) -> ReferenceKind {
         | Route::Generations
         // Removal only drops references; the objects stay until a sweep.
         | Route::ContainerRemove
+        | Route::ContainerReplaced
+        | Route::ContainerDiscard
         | Route::ContainerRead
         | Route::SessionClaimBatch
         | Route::IndexDeclare

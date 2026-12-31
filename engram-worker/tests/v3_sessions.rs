@@ -8,6 +8,7 @@ use engram_core::{
         token::{AncestryHeader, TokenHeaderBody},
         v3::{
             claim::{ClaimHeader, CLAIM_HEADER},
+            decide::empty_head,
             idset,
             session::{Header, Hex, SessionRequest, SetUpdate, Uploaded},
             session_wire::{Envelope, IndexKind, Reply, Request},
@@ -27,33 +28,39 @@ mod container_remove;
 #[path = "v3_sessions/moved.rs"]
 mod moved;
 
-const ACCOUNT: [u8; 16] = [0xe2; 16];
-const SESSION: [u8; 16] = [0x33; 16];
-const INSTANCE: [u8; 16] = [0x44; 16];
-fn hex(b: &[u8]) -> String {
+pub(crate) const ACCOUNT: [u8; 16] = [0xe2; 16];
+pub(crate) const SESSION: [u8; 16] = [0x33; 16];
+pub(crate) const INSTANCE: [u8; 16] = [0x44; 16];
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn ok(r: HttpResponse) -> Value {
+pub(crate) fn ok(r: HttpResponse) -> Value {
     assert_eq!(r.status, 200, "{}", r.text());
     r.json().unwrap()
 }
-fn refused(r: HttpResponse, code: &str) {
+pub(crate) fn refused(r: HttpResponse, code: &str) {
     assert_ne!(r.status, 200, "{}", r.text());
     assert_eq!(r.json().unwrap()["code"], code, "{}", r.text());
 }
-struct Fixture {
-    harness: WorkerHarness,
-    client: WorkerClient,
-    second: WorkerClient,
-    key: SigningKey,
+pub(crate) struct Fixture {
+    pub(crate) harness: WorkerHarness,
+    pub(crate) client: WorkerClient,
+    pub(crate) second: WorkerClient,
+    pub(crate) key: SigningKey,
     device: [u8; 16],
-    head: [u8; 32],
-    now: u64,
+    pub(crate) head: [u8; 32],
+    pub(crate) now: u64,
+    pub(crate) term: u64,
+    pub(crate) instance: [u8; 16],
 }
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let harness =
             WorkerHarness::start(runtime_or_skip().expect("workerd required"), &[]).unwrap();
+        Self::with_harness(harness)
+    }
+
+    pub(crate) fn with_harness(harness: WorkerHarness) -> Self {
         let key = SigningKey::from_bytes(&[0xe3; 32]);
         let device = device_pseudonym(&key.verifying_key().to_bytes());
         let second_key = SigningKey::from_bytes(&[0xe4; 32]);
@@ -106,9 +113,11 @@ impl Fixture {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64,
+            term: 1,
+            instance: INSTANCE,
         }
     }
-    fn send_with(&self, client: &WorkerClient, now: u64, body: Value) -> HttpResponse {
+    pub(crate) fn send_with(&self, client: &WorkerClient, now: u64, body: Value) -> HttpResponse {
         client
             .post_v2_with_header(
                 ACCOUNT,
@@ -120,16 +129,16 @@ impl Fixture {
             )
             .unwrap()
     }
-    fn send(&self, body: Value) -> HttpResponse {
+    pub(crate) fn send(&self, body: Value) -> HttpResponse {
         self.send_with(&self.client, self.now, body)
     }
     fn acquire(&self) {
-        ok(self.send(json!({"operation":"v3.device_lease","instance_id":hex(&INSTANCE)})));
+        ok(self.send(json!({"operation":"v3.device_lease","instance_id":hex(&self.instance)})));
     }
-    fn bind(&self) {
-        ok(self.send(json!({"operation":"v3.container_bind","session_ref":hex(&SESSION),"term":1,"instance_id":hex(&INSTANCE),"expected_bind_gen":0,"expected_head":{"seq":0,"token_object_id":null,"token_digest":null,"header_hash":null}})));
+    pub(crate) fn bind(&self) {
+        ok(self.send(json!({"operation":"v3.container_bind","session_ref":hex(&SESSION),"term":self.term,"instance_id":hex(&self.instance),"expected_bind_gen":0,"expected_head":{"seq":0,"token_object_id":null,"token_digest":null,"header_hash":null}})));
     }
-    fn setup(&self) {
+    pub(crate) fn setup(&self) {
         self.acquire();
         self.bind();
     }
@@ -145,16 +154,16 @@ impl Fixture {
             .unwrap();
         assert_eq!(ok(reply), json!({"active": count}));
     }
-    fn request(&self, request: Request) -> Value {
+    pub(crate) fn request(&self, request: Request) -> Value {
         serde_json::to_value(Envelope {
             session_ref: Hex(SESSION),
-            term: 1,
-            instance_id: Hex(INSTANCE),
+            term: self.term,
+            instance_id: Hex(self.instance),
             request,
         })
         .unwrap()
     }
-    fn read(&self) -> Value {
+    pub(crate) fn read(&self) -> Value {
         ok(self.send(json!({"operation":"v3.container_read","session_ref":hex(&SESSION)})))
     }
     fn assert_handoff_cleared(&mut self) {
@@ -170,7 +179,7 @@ impl Fixture {
             vec![vec![None, None]],
         );
     }
-    fn object(&self, n: u8, kind: ObjectType) -> (PublishClaim, Vec<u8>) {
+    pub(crate) fn object(&self, n: u8, kind: ObjectType) -> (PublishClaim, Vec<u8>) {
         let context = ObjectContext {
             account_id: ACCOUNT,
             keyset_id: [0xe5; 16],
@@ -190,13 +199,13 @@ impl Fixture {
             bytes,
         )
     }
-    fn claim(&self, key: u8, claims: Vec<PublishClaim>) -> Value {
+    pub(crate) fn claim(&self, key: u8, claims: Vec<PublishClaim>) -> Value {
         self.request(Request::ClaimBatch {
             client_key: Hex([key; 16]),
             claims,
         })
     }
-    fn upload(&self, key: u8, objects: &[(PublishClaim, Vec<u8>)]) -> Vec<Uploaded> {
+    pub(crate) fn upload(&self, key: u8, objects: &[(PublishClaim, Vec<u8>)]) -> Vec<Uploaded> {
         self.upload_for(SESSION, key, objects)
     }
     fn upload_for(
@@ -260,17 +269,28 @@ impl Fixture {
         set: Vec<[u8; 16]>,
         receipts: Vec<Uploaded>,
     ) -> Value {
+        self.cas_after(token, token_hash, set, receipts, empty_head())
+    }
+
+    pub(crate) fn cas_after(
+        &self,
+        token: &Uploaded,
+        token_hash: [u8; 32],
+        set: Vec<[u8; 16]>,
+        receipts: Vec<Uploaded>,
+        previous: engram_core::cloud::v3::session::Head,
+    ) -> Value {
         let header = AncestryHeader::sign(
             TokenHeaderBody {
                 fmt: 1,
                 account_id: ACCOUNT,
                 session_ref: SESSION,
-                term: 1,
+                term: self.term,
                 account_generation: 1,
                 holder: self.device,
-                token_seq: 1,
-                predecessor_token_hash: [0; 32],
-                predecessor_header_hash: [0; 32],
+                token_seq: previous.seq + 1,
+                predecessor_token_hash: previous.token_digest.map_or([0; 32], |hash| hash.0),
+                predecessor_header_hash: previous.header_hash.map_or([0; 32], |hash| hash.0),
                 control_head: self.head,
                 lineage_id: [0; 16],
                 last_seq: 0,
@@ -288,10 +308,10 @@ impl Fixture {
         closure.dedup();
         let r = SessionRequest::SessionCas {
             session_ref: Hex(SESSION),
-            term: 1,
-            instance_id: Hex(INSTANCE),
-            expected_seq: 0,
-            seq: 1,
+            term: self.term,
+            instance_id: Hex(self.instance),
+            expected_seq: previous.seq,
+            seq: previous.seq + 1,
             token: token.clone(),
             header: Box::new(Header(header)),
             fold_marker: None,
@@ -305,7 +325,7 @@ impl Fixture {
         value["operation"] = "v3.session_cas".into();
         value
     }
-    fn first(&self) -> (Value, Vec<Uploaded>) {
+    pub(crate) fn first(&self) -> (Value, Vec<Uploaded>) {
         let objects = vec![
             self.object(1, ObjectType::Slab),
             self.object(2, ObjectType::Token),

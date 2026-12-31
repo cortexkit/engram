@@ -36,6 +36,13 @@ const FIXTURE: &[(&str, &str, ReferenceKind)] = &[
         ReferenceKind::BindingOnly,
     ),
     ("session", "v3.container_remove", ReferenceKind::None),
+    (
+        "session",
+        "v3.container_replace",
+        ReferenceKind::BindingOnly,
+    ),
+    ("session", "v3.container_replaced", ReferenceKind::None),
+    ("session", "v3.container_discard", ReferenceKind::None),
     ("session", "v3.container_take", ReferenceKind::BindingOnly),
     ("session", "v3.container_read", ReferenceKind::None),
     ("session", "v3.session_claim_batch", ReferenceKind::None),

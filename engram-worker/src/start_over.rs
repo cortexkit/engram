@@ -225,7 +225,7 @@ fn describe<B: SqlBackend>(rows: &SqlRows<B>, genesis: &Genesis) -> R<Value> {
         "began_at_ms": genesis.began_at_ms,
         "computers": computers(rows)?,
         "backups": count("SELECT COUNT(*) AS n FROM v3_generations")?,
-        "sessions": count("SELECT COUNT(*) AS n FROM v3_containers")?,
+        "sessions": count("SELECT COUNT(*) AS n FROM v3_containers WHERE length(session_ref)=16")?,
         "used_bytes": number("SELECT used_bytes AS n FROM v2_registers WHERE id=1")?,
     }))
 }

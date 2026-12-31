@@ -630,7 +630,11 @@ See [`v3/leases.rs`](engram-worker/src/v3/leases.rs#L27-L190) and
   encrypted. The bound writer gains no power by it: it could already replace the
   head with an empty one. A Worker without this operation answers it like an
   unknown path, `404` with the text `not found`; every refusal of a known
-  operation is a JSON `code`.
+  operation is a JSON `code`, except that `ENGRAM_REFUSE_CONTAINER_REMOVE=1`
+  makes `container_remove` answer that same `404` before changing anything,
+  including lease renewal. An unset value or any other value leaves the route
+  enabled. If it names the unfinished copy during replacement, it returns the
+  set-aside copy as released instead of deleting the chat.
 
 See [`container_bind`](engram-core/src/cloud/v3/decide.rs#L105-L150),
 [`leases.rs`](engram-worker/src/v3/leases.rs#L192-L288), and the daemon's
@@ -640,6 +644,63 @@ before admitting new local writes; restarting does not inherit an old daemon
 instance's authority. Lease acquisition/lapse appears at the participant door
 as `lease_acquiring`, not writable authority inferred from local state. The
 participant API remains the contract in `SESSION_WRITER_CONTRACT.md`.
+
+### Replacing a container without deleting its backup
+
+These are device-authenticated `POST /session` operations. All three take
+`session_ref`, `term`, `instance_id`, `expected_bind_gen`, the complete
+`expected_head`, and a random 16-byte hex `attempt_id`:
+
+| `operation` | Successful reply (`ok`) and effect |
+| --- | --- |
+| `v3.container_replace` | `container_replacing` with `head` and `bind_gen`. Set the old container and its headers aside; bind an empty one to the same writer with a higher bind generation and set version. Refuse an open or resolving session claim batch or an outstanding handoff. |
+| `v3.container_replaced` | `container_replaced`. Use the replacement's existing attempt ID and the exact committed head of the new copy. Drop the set-aside row, headers and indexes the new copy doesn't need. |
+| `v3.container_discard` | `container_discarded`. Drop both copies and their headers and indexes. An absent container is already success. Otherwise use the exact current head and generation; use a fresh attempt ID for a committed head, or the open replacement's attempt ID if the unfinished head is still empty. A plain empty binding has nothing to discard and returns `head_conflict`. Only use discard for a chat the writer intentionally emptied. |
+
+A successful `container_replace` or `container_replaced` can be repeated by
+the same device with the same operation, session, attempt ID and expected head
+to get its saved reply without another effect. The request must present a live
+lease, but its term, instance and expected bind generation may differ from the
+original. For a known receipt a different device or expected head gets
+`claim_batch_conflict`. The saved reply records what succeeded; after replaying
+`container_replace`, read the container again for its current generation.
+Daily sweep prunes receipts older than 30 days in bounded pages, but not while
+the session has an open replacement. `container_discard` leaves no receipt;
+its ordinary head and generation fences decide whether it can still act.
+
+A writer whose finished upload failed its own check starts again with
+`container_replace` and `previous_attempt`, the open attempt's ID. The expected
+head and generation are then those of the unfinished copy. It is dropped, the
+set-aside copy stays, and the writer is bound to a new empty container under the
+new attempt ID. `taken_over` says that this attempt isn't open any more.
+
+The Worker cannot see cut reservations or intentional discards inside
+encrypted heads. The client must check those preconditions; adding a
+reservation changes the exact head. The Worker independently checks the lease,
+binding and head before applying a new operation.
+
+The replacing device reads the new copy, including after rebinding under a
+new lease term. Other devices read only the old copy, including its own headers.
+`container_read` with `with_replacement: true` includes `replacement_attempt`
+(the 16-byte hex ID) in the container only for the replacing device while the
+old copy is set aside. Without the opt-in the field is omitted.
+A different device still cannot bind. A take (including forced take) compares
+the sequence and generation shown to the taker and checks permission against
+the actual unfinished binding. On success it drops that copy and acquires the
+old one with a bind generation above both. A moved release is allowed; a cut
+handoff is refused with `head_conflict` until replacement ends. Daily
+sweep pages return the old copy as released after 14 days without a successful
+CAS on the unfinished copy, counting from the start until the first CAS.
+
+The set-aside SQL key is the sixteen-byte session reference followed by a zero
+byte. The payload retains the original session reference and chunk owner; the
+same daily mark, index cleanup, wipe, purge and erase protect or remove both
+copies. Neither dropping nor returning a copy touches R2 or refunds bytes:
+objects stay charged until a sweep deletes them. The oldest safe rollback is
+the Worker of 0.1.7, whose clean-up keeps a container's set also when its row lies
+under another key.
+Before going further back, stop starting replacements and check every account's
+DO: `SELECT COUNT(*) FROM v3_containers WHERE length(session_ref)=17` must be zero.
 
 ### Claims, indexes, token CAS and reads
 
@@ -657,6 +718,10 @@ claim owned by that session/writer; an id kept from the old closure is a
 handover. Claim naming, quota-register transitions, container head and a new
 set version are installed atomically. The Worker also verifies the signed
 header's device, term, account generation, control head and predecessor hash.
+CAS optionally carries `note`, up to 4 KiB of opaque bytes in lowercase hex.
+The bytes belong to that exact head; a successful CAS without a note clears the
+previous note. `container_read` includes the selected copy's `note` only when
+the request sets `with_note: true` and that head has one.
 See [`decide.rs::session_cas`](engram-core/src/cloud/v3/decide.rs#L655-L704)
 and [`sessions.rs::cas`](engram-worker/src/v3/sessions.rs#L241-L390).
 

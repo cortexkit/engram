@@ -44,6 +44,12 @@ const ADD_AUDIT_MUTATION_SEQ: &str =
 const ADD_GENERATION_NEW_BYTES: &str = "ALTER TABLE v3_generations ADD COLUMN new_bytes INTEGER";
 const ADD_GENERATION_SIZE_BYTES: &str = "ALTER TABLE v3_generations ADD COLUMN size_bytes INTEGER";
 const ADD_CONTAINER_MOVED: &str = "ALTER TABLE v3_containers ADD COLUMN moved INTEGER";
+const ADD_REPLACEMENT_DEADLINE: &str =
+    "ALTER TABLE v3_containers ADD COLUMN replacement_deadline INTEGER";
+const ADD_REPLACEMENT_ATTEMPT: &str =
+    "ALTER TABLE v3_containers ADD COLUMN replacement_attempt BLOB";
+const REPLACEMENT_DEADLINE_INDEX: &str = "CREATE INDEX IF NOT EXISTS v3_replacement_deadline ON v3_containers(replacement_deadline,session_ref) WHERE replacement_deadline IS NOT NULL";
+const REPLACEMENT_RECEIPT_INDEX: &str = "CREATE INDEX IF NOT EXISTS v3_replacement_receipt_due ON v3_session_headers(replacement_receipt_due,session_ref) WHERE replacement_receipt_due IS NOT NULL";
 
 fn schema_error(error: Refusal) -> RowsError {
     RowsError::Storage(format!("claim schema: {}", error.code()))
@@ -112,6 +118,16 @@ pub(crate) fn prepare_genesis_claim_schema<B: SqlBackend>(rows: &SqlRows<B>) -> 
         ("v3_generations", "new_bytes", ADD_GENERATION_NEW_BYTES),
         ("v3_generations", "size_bytes", ADD_GENERATION_SIZE_BYTES),
         ("v3_containers", "moved", ADD_CONTAINER_MOVED),
+        (
+            "v3_containers",
+            "replacement_deadline",
+            ADD_REPLACEMENT_DEADLINE,
+        ),
+        (
+            "v3_containers",
+            "replacement_attempt",
+            ADD_REPLACEMENT_ATTEMPT,
+        ),
     ] {
         match rows.counting().query_typed::<serde::de::IgnoredAny>(
             &format!("SELECT {column} FROM {table} LIMIT 0"),
@@ -135,9 +151,10 @@ pub(crate) fn prepare_genesis_claim_schema<B: SqlBackend>(rows: &SqlRows<B>) -> 
         )
         .map_err(schema_error)?;
     create_indexes(&store, ALARM_INDEXES).map_err(schema_error)?;
-    for sql in super::super::sessions::SCHEMA {
-        store.exec(sql, &[]).map_err(schema_error)?;
-    }
+    store
+        .exec(REPLACEMENT_DEADLINE_INDEX, &[])
+        .map_err(schema_error)?;
+    prepare_session_schema(&store).map_err(schema_error)?;
     prepare_audit_schema(&store).map_err(schema_error)
 }
 
@@ -186,6 +203,17 @@ pub(super) fn prepare_claim_schema<B: SqlBackend>(
     if !has_column(&store, "v3_containers", "moved").map_err(schema_error)? {
         store.exec(ADD_CONTAINER_MOVED, &[]).map_err(schema_error)?;
     }
+    for (column, alter) in [
+        ("replacement_deadline", ADD_REPLACEMENT_DEADLINE),
+        ("replacement_attempt", ADD_REPLACEMENT_ATTEMPT),
+    ] {
+        if !has_column(&store, "v3_containers", column).map_err(schema_error)? {
+            store.exec(alter, &[]).map_err(schema_error)?;
+        }
+    }
+    store
+        .exec(REPLACEMENT_DEADLINE_INDEX, &[])
+        .map_err(schema_error)?;
     // Each activation re-runs these idempotent statements instead of probing
     // `sqlite_master` first: the catalog has no index, so every probe reads
     // every table, index and trigger row, and a cold object pays that on its
@@ -198,14 +226,22 @@ pub(super) fn prepare_claim_schema<B: SqlBackend>(
     // Older accounts may not have opened a session yet. Prepare those tables
     // before dispatch so session requests and alarms don't repeat the DDL.
     store
-        .transaction(|| {
-            for sql in super::super::sessions::SCHEMA {
-                store.exec(sql, &[])?;
-            }
-            Ok(())
-        })
+        .transaction(|| prepare_session_schema(&store))
         .map_err(schema_error)?;
     prepare_audit_schema(&store).map_err(schema_error)
+}
+
+fn prepare_session_schema<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {
+    for sql in super::super::sessions::SCHEMA {
+        store.exec(sql, &[])?;
+    }
+    if !has_column(store, "v3_session_headers", "replacement_receipt_due")? {
+        store.exec(
+            "ALTER TABLE v3_session_headers ADD COLUMN replacement_receipt_due INTEGER",
+            &[],
+        )?;
+    }
+    store.exec(REPLACEMENT_RECEIPT_INDEX, &[])
 }
 
 fn prepare_audit_schema<B: SqlBackend>(store: &SqlStore<'_, B>) -> Result<()> {

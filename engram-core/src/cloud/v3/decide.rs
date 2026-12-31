@@ -19,6 +19,7 @@ pub const MAX_EDGE_UPLOAD_MS: u64 = 180_000;
 pub const QUARANTINE_GRACE_MS: u64 = 2 * 24 * 60 * 60 * 1000;
 pub const SIGHTING_GRACE_MS: u64 = MAX_RESERVATION_MS + MAX_EDGE_UPLOAD_MS + 5 * 60 * 1000;
 pub const SESSION_CLAIM_TTL_MS: u64 = 15 * 60 * 1000;
+pub const REPLACEMENT_IDLE_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 
 /// The first millisecond when quarantine no longer protects the full generation.
 pub fn quarantine_deadline(quarantined_at: u64) -> u64 {
@@ -131,6 +132,11 @@ pub fn container_bind(
 ) -> Result<Vec<Effect>> {
     device_fence(s, w, now)?;
     let Some(mut c) = s.container(session)? else {
+        // A rolled-back Worker may have removed the unfinished copy. The
+        // saved head can still be taken; a bind must not create over it.
+        if s.set_aside(session)?.is_some() {
+            return Err(Refusal::TakenOver);
+        }
         if gen != 0 || *expected != empty_head() {
             return Err(Refusal::HeadConflict);
         }
@@ -226,6 +232,166 @@ pub fn container_remove(
         set_version: c.set_version,
         indexes: indexes.into_iter().collect(),
     }])
+}
+
+#[derive(Clone, Copy)]
+pub struct ReplacementFence<'a> {
+    pub session: Id,
+    pub writer: Writer,
+    pub head: &'a Head,
+    pub bind_gen: u64,
+}
+
+impl ReplacementFence<'_> {
+    pub fn check(self, store: &impl Store, now: u64) -> Result<Container> {
+        let c = bound(store, self.session, self.writer, now)?;
+        if c.head != *self.head {
+            return Err(Refusal::HeadConflict);
+        }
+        if c.bind_gen != self.bind_gen {
+            return Err(Refusal::TakenOver);
+        }
+        Ok(c)
+    }
+
+    pub fn check_no_open_batch(self, store: &impl Store) -> Result<()> {
+        if store
+            .open_batches()?
+            .iter()
+            .any(|key| key.domain == Domain::Session && key.owner == self.session)
+        {
+            return Err(Refusal::ClaimBatchConflict);
+        }
+        Ok(())
+    }
+}
+
+pub fn container_replace(
+    store: &impl Store,
+    fence: ReplacementFence<'_>,
+    now: u64,
+) -> Result<Container> {
+    let c = fence.check(store, now)?;
+    fence.check_no_open_batch(store)?;
+    if store.set_aside(fence.session)?.is_some() {
+        return Err(Refusal::ClaimBatchConflict);
+    }
+    emptied(c)
+}
+
+/// Give up an unfinished copy for another empty one. The set-aside copy stays,
+/// and so do the indexes that it shares with the one that goes.
+pub fn container_replace_again(
+    store: &impl Store,
+    fence: ReplacementFence<'_>,
+    now: u64,
+) -> Result<(Container, DropCopy)> {
+    let current = fence.check(store, now)?;
+    fence.check_no_open_batch(store)?;
+    let old = store.set_aside(fence.session)?.ok_or(Refusal::TakenOver)?;
+    let drop = drop_copy(store, &current, Some(&old))?;
+    Ok((emptied(current)?, drop))
+}
+
+fn emptied(c: Container) -> Result<Container> {
+    Ok(Container {
+        bind_gen: add(c.bind_gen, 1)?,
+        head: empty_head(),
+        set: vec![],
+        set_version: c.set_version.checked_add(1).ok_or(Refusal::InvalidInput)?,
+        closure_digest: idset::content_digest(&[]),
+        ..c
+    })
+}
+
+pub struct DropCopy {
+    pub set_version: u32,
+    pub indexes: Vec<Id>,
+}
+
+fn drop_copy(store: &impl Store, c: &Container, keep: Option<&Container>) -> Result<DropCopy> {
+    let kept = keep
+        .map(|c| checked_closure(store, c))
+        .transpose()?
+        .unwrap_or_default();
+    let mut indexes = Vec::new();
+    for id in checked_closure(store, c)? {
+        if kept.binary_search(&id).is_err() && store.index(id)?.is_some() {
+            indexes.push(id);
+        }
+    }
+    Ok(DropCopy {
+        set_version: c.set_version,
+        indexes,
+    })
+}
+
+pub fn container_replaced(
+    store: &impl Store,
+    fence: ReplacementFence<'_>,
+    now: u64,
+) -> Result<DropCopy> {
+    let current = fence.check(store, now)?;
+    if current.head.token_object_id.is_none() {
+        return Err(Refusal::HeadConflict);
+    }
+    let old = store.set_aside(fence.session)?.ok_or(Refusal::TakenOver)?;
+    drop_copy(store, &old, Some(&current))
+}
+
+pub fn container_discard(
+    store: &impl Store,
+    fence: ReplacementFence<'_>,
+    open_attempt_matches: bool,
+    now: u64,
+) -> Result<Option<(DropCopy, Option<DropCopy>)>> {
+    device_fence(store, fence.writer, now)?;
+    if store.container(fence.session)?.is_none() {
+        if store.set_aside(fence.session)?.is_some() {
+            return Err(Refusal::TakenOver);
+        }
+        return Ok(None);
+    }
+    let current = fence.check(store, now)?;
+    let old = store.set_aside(fence.session)?;
+    // An ordinary empty bind can repeat its head and generation after deletion.
+    // Only the open attempt can identify an empty replacement unambiguously.
+    if current.head.token_object_id.is_none() {
+        if old.is_none() {
+            return Err(Refusal::HeadConflict);
+        }
+        if !open_attempt_matches {
+            return Err(Refusal::TakenOver);
+        }
+    }
+    fence.check_no_open_batch(store)?;
+    let active = drop_copy(store, &current, old.as_ref())?;
+    let saved = old
+        .as_ref()
+        .map(|c| drop_copy(store, c, None))
+        .transpose()?;
+    Ok(Some((active, saved)))
+}
+
+/// Return an untouched head, but never resurrect the previous writer's binding.
+pub fn restore_set_aside(
+    store: &impl Store,
+    mut old: Container,
+    current: Option<&Container>,
+    writer: Option<Writer>,
+) -> Result<(Container, Option<DropCopy>)> {
+    let drop = current
+        .map(|c| drop_copy(store, c, Some(&old)))
+        .transpose()?;
+    let previous_gen = current.map_or(add(old.bind_gen, 1)?, |c| c.bind_gen);
+    old.bind_gen = add(old.bind_gen.max(previous_gen), 1)?;
+    old.handoff_to = None;
+    old.released = writer.is_none();
+    if let Some(writer) = writer {
+        old.holder_device = writer.device;
+        old.holder_term = writer.term;
+    }
+    Ok((old, drop))
 }
 
 pub fn source_admission(s: &impl Store, sources: &[GenerationKey]) -> Result<()> {

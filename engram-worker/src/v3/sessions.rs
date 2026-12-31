@@ -33,7 +33,7 @@ const PAGE: usize = 256;
 pub(crate) const SESSION_BATCH_EXPIRY: i64 = crate::rows_sql::task_kinds::SESSION_BATCH_EXPIRY;
 pub(crate) const SESSION_INDEX_EXPIRY: i64 = crate::rows_sql::task_kinds::SESSION_INDEX_EXPIRY;
 pub(crate) const SCHEMA: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS v3_session_headers (session_ref BLOB PRIMARY KEY, payload BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS v3_session_headers (session_ref BLOB PRIMARY KEY, payload BLOB NOT NULL, replacement_receipt_due INTEGER) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_session_indexes (index_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, declared_at INTEGER NOT NULL, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_session_index_chunks (index_id BLOB NOT NULL, chunk INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(index_id,chunk)) WITHOUT ROWID",
 ];
@@ -255,6 +255,8 @@ struct Headers {
     last_fold: bool,
     cut_id: Option<Hex<16>>,
     sender: Option<Hex<16>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<wire::HeadNote>,
 }
 impl Headers {
     fn clear_handoff(&mut self) -> bool {
@@ -263,7 +265,7 @@ impl Headers {
         cut_id.is_some() || sender.is_some()
     }
 }
-fn headers<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<Headers> {
+fn headers<B: SqlBackend>(rows: &SqlRows<B>, id: impl AsRef<[u8]>) -> Decision<Headers> {
     Ok(load(
         rows,
         "SELECT payload FROM v3_session_headers WHERE session_ref=?",
@@ -355,7 +357,7 @@ fn closure_ids<B: SqlBackend>(store: &SqlStore<'_, B>, c: &Container) -> Decisio
     Ok(ids)
 }
 /// Whether the holder noted that the conversation moved to another computer.
-pub(super) fn moved<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<bool> {
+pub(super) fn moved<B: SqlBackend>(rows: &SqlRows<B>, id: impl AsRef<[u8]>) -> Decision<bool> {
     #[derive(Deserialize)]
     struct Row {
         moved: Option<i64>,
@@ -375,17 +377,30 @@ pub(super) fn mark_moved<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<(
         &[blob(id)],
     )
 }
+struct ReadOptions {
+    moved: bool,
+    note: bool,
+    replacement: bool,
+}
+
 fn read_container<B: SqlBackend>(
     rows: &SqlRows<B>,
     store: &SqlStore<'_, B>,
     id: Id,
-    with_moved: bool,
+    device: Id,
+    options: ReadOptions,
     now: u64,
-) -> Decision<SessionReply> {
-    let container = if let Some(c) = store.container(id)? {
+) -> Decision<wire::SessionNoteReply> {
+    let container = if let Some((c, saved)) = store.visible_container(id, device)? {
         let lease = store.lease(c.holder_device)?;
-        let h = headers(rows, id)?;
-        Some(session::Container {
+        let aside_key = super::store::set_aside_key(id);
+        let key = if saved {
+            aside_key.as_slice()
+        } else {
+            id.as_slice()
+        };
+        let h = headers(rows, key)?;
+        let container = session::Container {
             holder_device: Hex(c.holder_device),
             holder_term: c.holder_term,
             holder_instance_id: Hex(lease.as_ref().map_or([0; 16], |l| l.instance)),
@@ -405,16 +420,25 @@ fn read_container<B: SqlBackend>(
             cut_id: h.cut_id,
             parked: false,
             forked: false,
-            moved: if with_moved {
-                Some(moved(rows, id)?)
+            moved: if options.moved {
+                Some(moved(rows, key)?)
             } else {
                 None
             },
+        };
+        Some(wire::ContainerWithNote {
+            note: if options.note { h.note } else { None },
+            replacement_attempt: if options.replacement {
+                store.replacement_attempt_for(id, device)?.map(Hex)
+            } else {
+                None
+            },
+            container,
         })
     } else {
         None
     };
-    Ok(SessionReply::ContainerRead {
+    Ok(wire::SessionNoteReply::ContainerRead {
         now_do_ms: now,
         container,
     })
@@ -423,7 +447,7 @@ fn read_container<B: SqlBackend>(
 fn cas<B: SqlBackend>(
     rows: &SqlRows<B>,
     store: &SqlStore<'_, B>,
-    request: SessionRequest,
+    request: wire::SessionNoteRequest,
     writer: Writer,
     receipts: Receipts<'_>,
     generation: u32,
@@ -441,7 +465,7 @@ fn cas<B: SqlBackend>(
         new_set_digest,
         closure_digest,
         ..
-    } = request
+    } = request.request
     else {
         return Err(Refusal::InvalidInput);
     };
@@ -565,8 +589,10 @@ fn cas<B: SqlBackend>(
     }
     h.interval.push(*header);
     h.clear_handoff();
+    h.note = request.note;
     store.apply(&effects)?;
     save_headers(rows, session_ref.0, &h)?;
+    store.touch_replacement(session_ref.0, now)?;
     Ok(SessionReply::SessionCasCommitted {
         head,
         bind_gen: old.bind_gen,
@@ -824,6 +850,9 @@ fn mutate<B: SqlBackend>(
             if c.bind_gen != expected_bind_gen || receiver.0 == writer.device {
                 return Err(Refusal::TakenOver);
             }
+            if store.replacement_attempt(owner)?.is_some() {
+                return Err(Refusal::HeadConflict);
+            }
             c.handoff_to = Some(receiver.0);
             let mut h = headers(rows, owner)?;
             h.cut_id = Some(cut_id);
@@ -905,25 +934,42 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             return response::<Reply>(Err(Refusal::InvalidInput));
         }
         object.insert("op".into(), route.key().1.trim_start_matches("v3.").into());
-        let request = match serde_json::from_value::<SessionRequest>(body) {
+        let request = match serde_json::from_value::<wire::SessionNoteRequest>(body) {
             Ok(r) => r,
             Err(_) => return response::<Reply>(Err(Refusal::InvalidInput)),
         };
         if let SessionRequest::ContainerRead {
             session_ref,
             with_moved,
-        } = request
+        } = &request.request
         {
-            return response(
-                store.transaction(|| read_container(rows, &store, session_ref.0, with_moved, now)),
-            );
+            if request.note.is_some() {
+                return response::<Reply>(Err(Refusal::InvalidInput));
+            }
+            return response(store.transaction(|| {
+                read_container(
+                    rows,
+                    &store,
+                    session_ref.0,
+                    device,
+                    ReadOptions {
+                        moved: *with_moved,
+                        note: request.with_note,
+                        replacement: request.with_replacement,
+                    },
+                    now,
+                )
+            }));
         }
         let SessionRequest::SessionCas {
             term, instance_id, ..
-        } = &request
+        } = &request.request
         else {
             return response::<Reply>(Err(Refusal::InvalidInput));
         };
+        if request.with_note || request.with_replacement {
+            return response::<Reply>(Err(Refusal::InvalidInput));
+        }
         let writer = Writer {
             device,
             term: *term,
@@ -1058,7 +1104,7 @@ pub(crate) fn index_cleanup<B: SqlBackend>(
     })
 }
 
-fn remove_index<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<()> {
+pub(super) fn remove_index<B: SqlBackend>(rows: &SqlRows<B>, id: Id) -> Decision<()> {
     SetStore::prepared(rows).delete_set(OwnerKey::index(id))?;
     exec(
         rows,

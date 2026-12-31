@@ -651,7 +651,7 @@ door answer `lease_acquiring` until the daemon acquires a lease and binds the
 container. Admission also fences on the persisted wall-clock deadline and
 invalidates a grant when wall and monotonic time diverge by more than five
 seconds. The next admit call starts cloud lease recovery without treating the
-process as restarted. `container_bind` is the only creation path, and `bind_gen`
+process as restarted. `container_bind` is the ordinary creation path, and `bind_gen`
 prevents a delayed release from undoing a newer bind. `container_remove` deletes
 a container's rows for its bound writer; the daily sweep then deletes the objects
 that nothing names any more. A release after a move marks the container as given
@@ -660,6 +660,18 @@ CAS checks upload receipts, raw-set and expanded-closure digests, names the clai
 installs the new head/set atomically. There is no cross-DO outbox or later
 settlement step. Newly referenced token and index descendants need claims too;
 retained closure members are handovers, not new uploads.
+
+**Cloud replacement.** The account Durable Object can set the old copy of a
+conversation aside, leaving the same writer to build the new copy through
+ordinary compare-and-swap (CAS).
+Only that device reads the unfinished copy; everyone else sees the old head
+and its headers until the writer confirms the new one. An authorized take or
+14 idle days returns the old head with a higher bind generation. After a
+restart the writer can read the open attempt ID and recover lost start or
+confirmation replies under a new lease without acting twice. Both copies
+share the ordinary sweep, wipe and quota rules, so an unfinished upload never
+requires deleting a readable backup to make space. See
+[the cloud contract](CLOUD_PLANE_V3.md#replacing-a-container-without-deleting-its-backup).
 
 **Participant door.** Modules write their own streams through `session-door`.
 The stream label is `reserved:<module_id>` from the daemon-attested caller,

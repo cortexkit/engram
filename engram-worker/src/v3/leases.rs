@@ -1,4 +1,8 @@
-use super::{routes::Route, set_store::storage_error, store::SqlStore};
+use super::{
+    routes::Route,
+    set_store::storage_error,
+    store::{ReplacementOp, ReplacementReceipt, SqlStore},
+};
 use crate::account_do::{
     rows_sql::{AccountRows, SqlBackend, SqlParam, SqlRows},
     EngramAccountDo,
@@ -157,6 +161,19 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         return refusal(Refusal::InvalidInput);
     };
     account.test_v3_body_pause().await?;
+    if route == Route::ContainerRemove {
+        let refuse_remove = SqlStore::existing(rows).transaction(|| {
+            Ok(account
+                .env
+                .var("ENGRAM_REFUSE_CONTAINER_REMOVE")
+                .is_ok_and(|value| value.to_string() == "1"))
+        });
+        match refuse_remove {
+            Ok(true) => return Response::error("not found", 404),
+            Ok(false) => (),
+            Err(code) => return refusal(code),
+        }
+    }
     // No await follows until this request's transactions commit, so this
     // check is as current as one inside them; see `admission_refusal`.
     if let Some(refused) = super::admission_refusal(rows)? {
@@ -277,6 +294,15 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         | SessionRequest::ContainerRemove {
             term, instance_id, ..
         }
+        | SessionRequest::ContainerReplace {
+            term, instance_id, ..
+        }
+        | SessionRequest::ContainerReplaced {
+            term, instance_id, ..
+        }
+        | SessionRequest::ContainerDiscard {
+            term, instance_id, ..
+        }
         | SessionRequest::ContainerTake {
             term, instance_id, ..
         } => (*term, instance_id.0),
@@ -287,6 +313,15 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         term,
         instance,
     };
+    if matches!(
+        route,
+        Route::ContainerReplace | Route::ContainerReplaced | Route::ContainerDiscard
+    ) {
+        return match store.transaction(|| replace(&store, request, writer, now)) {
+            Ok(reply) => Response::from_json(&reply),
+            Err(code) => refusal(code),
+        };
+    }
     if let Err(code) = fence_and_renew(&store, writer, now, false) {
         return refusal(code);
     }
@@ -351,6 +386,20 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             expected_bind_gen,
             ..
         } => {
+            if let Some(old) = store.set_aside(session_ref.0)? {
+                let fence = decide::ReplacementFence {
+                    session: session_ref.0,
+                    writer,
+                    head: &expected_head,
+                    bind_gen: expected_bind_gen,
+                };
+                let current = fence.check(&store, now)?;
+                fence.check_no_open_batch(&store)?;
+                let (restored, drop) =
+                    decide::restore_set_aside(&store, old, Some(&current), None)?;
+                store.return_copy(restored, drop.as_ref())?;
+                return Ok(SessionReply::ContainerRemoved {});
+            }
             let effects = decide::container_remove(
                 &store,
                 session_ref.0,
@@ -370,9 +419,30 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             force,
             ..
         } => {
-            let c = store
-                .container(session_ref.0)?
-                .ok_or(Refusal::ContainerNotBound)?;
+            let current = store.container(session_ref.0)?;
+            if let Some(old) = store
+                .set_aside(session_ref.0)?
+                .filter(|old| old.holder_device != writer.device || current.is_none())
+            {
+                if let Some(current) = &current {
+                    let live = store
+                        .lease(current.holder_device)?
+                        .is_some_and(|l| l.expires_at > now);
+                    if !take_allowed(current, writer, live, force) {
+                        return Err(Refusal::TakenOver);
+                    }
+                }
+                expected(&old, expected_seq, expected_bind_gen)?;
+                let (restored, drop) =
+                    decide::restore_set_aside(&store, old, current.as_ref(), Some(writer))?;
+                let reply = SessionReply::ContainerTaken {
+                    head: restored.head.clone(),
+                    bind_gen: restored.bind_gen,
+                };
+                store.return_copy(restored, drop.as_ref())?;
+                return Ok(reply);
+            }
+            let c = current.ok_or(Refusal::ContainerNotBound)?;
             let holder_live = store
                 .lease(c.holder_device)?
                 .is_some_and(|l| l.expires_at > now);
@@ -397,6 +467,145 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         Ok(reply) => Response::from_json(&reply),
         Err(code) => refusal(code),
     }
+}
+
+fn replace<B: SqlBackend>(
+    store: &SqlStore<'_, B>,
+    request: SessionRequest,
+    writer: Writer,
+    now: u64,
+) -> Decision<SessionReply> {
+    if let SessionRequest::ContainerDiscard {
+        session_ref,
+        expected_head,
+        expected_bind_gen,
+        attempt_id,
+        ..
+    } = &request
+    {
+        let session = session_ref.0;
+        let fence = decide::ReplacementFence {
+            session,
+            writer,
+            head: expected_head,
+            bind_gen: *expected_bind_gen,
+        };
+        decide::device_fence(store, writer, now)?;
+        let open_attempt_matches = expected_head.token_object_id.is_none()
+            && store.replacement_attempt(session)? == Some(attempt_id.0);
+        if let Some((active, saved)) =
+            decide::container_discard(store, fence, open_attempt_matches, now)?
+        {
+            fence_and_renew(store, writer, now, false)?;
+            store.drop_copy(session, false, &active)?;
+            if let Some(saved) = saved {
+                store.drop_copy(session, true, &saved)?;
+            }
+        }
+        return Ok(SessionReply::ContainerDiscarded {});
+    }
+    let (op, session, head, bind_gen, attempt) = match &request {
+        SessionRequest::ContainerReplace {
+            session_ref,
+            expected_head,
+            expected_bind_gen,
+            attempt_id,
+            ..
+        } => (
+            ReplacementOp::Start,
+            session_ref.0,
+            expected_head,
+            *expected_bind_gen,
+            attempt_id.0,
+        ),
+        SessionRequest::ContainerReplaced {
+            session_ref,
+            expected_head,
+            expected_bind_gen,
+            attempt_id,
+            ..
+        } => (
+            ReplacementOp::Finish,
+            session_ref.0,
+            expected_head,
+            *expected_bind_gen,
+            attempt_id.0,
+        ),
+        _ => return Err(Refusal::InvalidInput),
+    };
+    decide::device_fence(store, writer, now)?;
+    if let Some(receipt) = store.replacement_receipt(op, session, attempt)? {
+        // The key already matches the operation, session and attempt. A new
+        // lease or rebind does not change what the successful request did.
+        let saved_head = match (op, &receipt.request) {
+            (ReplacementOp::Start, SessionRequest::ContainerReplace { expected_head, .. })
+            | (ReplacementOp::Finish, SessionRequest::ContainerReplaced { expected_head, .. }) => {
+                Some(expected_head)
+            }
+            _ => None,
+        };
+        return if receipt.device.0 == writer.device && saved_head == Some(head) {
+            Ok(receipt.reply)
+        } else {
+            Err(Refusal::ClaimBatchConflict)
+        };
+    }
+    fence_and_renew(store, writer, now, false)?;
+    let fence = decide::ReplacementFence {
+        session,
+        writer,
+        head,
+        bind_gen,
+    };
+    let reply = match op {
+        ReplacementOp::Start => {
+            let previous = match &request {
+                SessionRequest::ContainerReplace {
+                    previous_attempt, ..
+                } => *previous_attempt,
+                _ => None,
+            };
+            let replacing = |new: &Container| SessionReply::ContainerReplacing {
+                head: new.head.clone(),
+                bind_gen: new.bind_gen,
+            };
+            if let Some(previous) = previous {
+                if store.replacement_attempt(session)? != Some(previous.0) {
+                    return Err(Refusal::TakenOver);
+                }
+                let (new, drop) = decide::container_replace_again(store, fence, now)?;
+                let reply = replacing(&new);
+                store.drop_copy(session, false, &drop)?;
+                store.restart_replacement(new, attempt, now)?;
+                reply
+            } else {
+                let new = decide::container_replace(store, fence, now)?;
+                let reply = replacing(&new);
+                store.begin_replacement(new, attempt, now)?;
+                reply
+            }
+        }
+        ReplacementOp::Finish => {
+            let saved = decide::container_replaced(store, fence, now)?;
+            if store.replacement_attempt(session)? != Some(attempt) {
+                return Err(Refusal::TakenOver);
+            }
+            store.drop_copy(session, true, &saved)?;
+            SessionReply::ContainerReplaced {}
+        }
+    };
+    store.save_replacement_receipt(
+        op,
+        session,
+        attempt,
+        &ReplacementReceipt {
+            device: Hex(writer.device),
+            request,
+            reply: reply.clone(),
+        },
+        now,
+    )?;
+    Ok(reply)
 }
 
 fn holder(c: &Container, w: Writer) -> Decision<()> {
@@ -443,7 +652,7 @@ fn take_binding(
     // session.force_take and session.park_repair obtain operator approval
     // in the daemon's operator_confirm gate before sending force=true.
     // The cloud trusts that assertion from an enrolled device token.
-    if !force && !c.released && holder_live && c.handoff_to != Some(writer.device) {
+    if !take_allowed(&c, writer, holder_live, force) {
         return Err(Refusal::TakenOver);
     }
     expected(&c, seq, bind_gen)?;
@@ -453,6 +662,10 @@ fn take_binding(
     c.handoff_to = None;
     c.bind_gen = c.bind_gen.checked_add(1).ok_or(Refusal::InvalidInput)?;
     Ok(c)
+}
+
+fn take_allowed(c: &Container, writer: Writer, holder_live: bool, force: bool) -> bool {
+    force || c.released || !holder_live || c.handoff_to == Some(writer.device)
 }
 
 #[cfg(test)]

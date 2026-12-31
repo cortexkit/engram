@@ -2,6 +2,205 @@ use super::*;
 use crate::{cloud::v3::session::Hex, envelope::ObjectType};
 
 #[test]
+fn replacement_start_checks_lease_head_binding_batch_handoff_and_pending_copy() {
+    let mut s = store();
+    bind(&mut s, 9, 1, 0);
+    let head = empty_head();
+    let fence = ReplacementFence {
+        session: id(9),
+        writer: writer(1),
+        head: &head,
+        bind_gen: 1,
+    };
+    assert_eq!(
+        container_replace(
+            &s,
+            ReplacementFence {
+                writer: writer(3),
+                ..fence
+            },
+            0
+        ),
+        Err(Refusal::DeviceLeaseNotActive)
+    );
+    assert_eq!(
+        container_replace(
+            &s,
+            ReplacementFence {
+                writer: writer(2),
+                ..fence
+            },
+            0
+        ),
+        Err(Refusal::TakenOver)
+    );
+    assert_eq!(
+        container_replace(
+            &s,
+            ReplacementFence {
+                bind_gen: 0,
+                ..fence
+            },
+            0
+        ),
+        Err(Refusal::TakenOver)
+    );
+    let wrong = Head {
+        seq: 1,
+        ..head.clone()
+    };
+    assert_eq!(
+        container_replace(
+            &s,
+            ReplacementFence {
+                head: &wrong,
+                ..fence
+            },
+            0
+        ),
+        Err(Refusal::HeadConflict)
+    );
+    let batch = session_key(9, 3);
+    s.open_batches.insert(batch);
+    assert_eq!(
+        container_replace(&s, fence, 0),
+        Err(Refusal::ClaimBatchConflict)
+    );
+    s.open_batches.remove(&batch);
+    s.containers.get_mut(&id(9)).unwrap().handoff_to = Some(id(2));
+    assert_eq!(
+        container_replace(&s, fence, 0),
+        Err(Refusal::ContainerHandedOff)
+    );
+    s.containers.get_mut(&id(9)).unwrap().handoff_to = None;
+    let current = container_replace(&s, fence, 0).unwrap();
+    assert_eq!(current.bind_gen, 2);
+    assert_eq!(current.set_version, 1);
+    assert_eq!(current.head, empty_head());
+    s.set_asides
+        .insert(id(9), s.containers.insert(id(9), current).unwrap());
+    let fence = ReplacementFence {
+        bind_gen: 2,
+        ..fence
+    };
+    assert_eq!(
+        container_replace(&s, fence, 0),
+        Err(Refusal::ClaimBatchConflict)
+    );
+    assert_eq!(
+        container_replaced(&s, fence, 0).err(),
+        Some(Refusal::HeadConflict)
+    );
+    let old = s.set_aside(id(9)).unwrap().unwrap();
+    let (again, drop) = container_replace_again(&s, fence, 0).unwrap();
+    assert_eq!((again.bind_gen, again.set_version), (3, 2));
+    assert_eq!(drop.set_version, 1);
+    s.open_batches.insert(batch);
+    assert_eq!(
+        container_replace_again(&s, fence, 0).err(),
+        Some(Refusal::ClaimBatchConflict)
+    );
+    s.open_batches.remove(&batch);
+    s.set_asides.clear();
+    assert_eq!(
+        container_replace_again(&s, fence, 0).err(),
+        Some(Refusal::TakenOver)
+    );
+    s.set_asides.insert(id(9), old.clone());
+    assert_eq!(s.containers().unwrap().len(), 2);
+    let (restored, drop) =
+        restore_set_aside(&s, old.clone(), s.containers.get(&id(9)), Some(writer(2))).unwrap();
+    assert_eq!(restored.bind_gen, 3);
+    assert_eq!(restored.holder_device, id(2));
+    // An older Worker can have removed the unfinished copy.
+    s.containers.remove(&id(9));
+    assert_eq!(
+        container_bind(&s, id(9), writer(1), &head, 0, 0),
+        Err(Refusal::TakenOver)
+    );
+    assert_eq!(restored.head, old.head);
+    assert_eq!(restored.set_version, old.set_version);
+    assert_eq!(drop.unwrap().set_version, 1);
+}
+
+#[test]
+fn replacement_discard_empty_requires_its_open_attempt() {
+    let mut s = store();
+    let head = empty_head();
+    let fence = ReplacementFence {
+        session: id(9),
+        writer: writer(1),
+        head: &head,
+        bind_gen: 1,
+    };
+    assert!(container_discard(&s, fence, false, 0).unwrap().is_none());
+    bind(&mut s, 9, 1, 0);
+    assert_eq!(
+        container_discard(&s, fence, true, 0).err(),
+        Some(Refusal::HeadConflict)
+    );
+    let new = container_replace(&s, fence, 0).unwrap();
+    s.set_asides
+        .insert(id(9), s.containers.insert(id(9), new).unwrap());
+    let fence = ReplacementFence {
+        bind_gen: 2,
+        ..fence
+    };
+    assert_eq!(
+        container_discard(&s, fence, false, 0).err(),
+        Some(Refusal::TakenOver)
+    );
+    let (active, old) = container_discard(&s, fence, true, 0).unwrap().unwrap();
+    assert_eq!(active.set_version, 1);
+    assert_eq!(old.unwrap().set_version, 0);
+}
+
+#[test]
+fn replacement_never_drops_an_index_still_used_by_the_survivor() {
+    let mut s = store();
+    bind(&mut s, 9, 1, 0);
+    let mut old = s.container(id(9)).unwrap().unwrap();
+    old.head = Head {
+        seq: 1,
+        token_object_id: Some(Hex(id(4))),
+        token_digest: None,
+        header_hash: None,
+    };
+    old.set = vec![id(3)];
+    old.closure_digest = idset::content_digest(&[id(3), id(4), id(5)]);
+    s.indexes.insert(
+        id(3),
+        Index {
+            session_ref: id(9),
+            kind: IndexKind::Leaf,
+            finalized: true,
+            members: vec![id(5)],
+        },
+    );
+    let mut current = old.clone();
+    current.bind_gen = 5;
+    current.set_version = 3;
+    current.head.token_object_id = Some(Hex(id(6)));
+    current.closure_digest = idset::content_digest(&[id(3), id(5), id(6)]);
+    s.set_asides.insert(id(9), old.clone());
+    s.containers.insert(id(9), current.clone());
+    let fence = ReplacementFence {
+        session: id(9),
+        writer: writer(1),
+        head: &current.head,
+        bind_gen: 5,
+    };
+    assert!(container_replaced(&s, fence, 0).unwrap().indexes.is_empty());
+    let (restored, drop) = restore_set_aside(&s, old, Some(&current), None).unwrap();
+    assert!(drop.unwrap().indexes.is_empty());
+    assert!(restored.released);
+    assert_eq!(restored.bind_gen, 6);
+    let (active, old) = container_discard(&s, fence, false, 0).unwrap().unwrap();
+    assert!(active.indexes.is_empty());
+    assert_eq!(old.unwrap().indexes, [id(3)]);
+}
+
+#[test]
 fn reserve_zero_quota_uses_the_ten_gib_default() {
     let mut s = store();
     s.registers.quota_bytes = 0;

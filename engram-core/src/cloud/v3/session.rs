@@ -127,6 +127,35 @@ pub enum SessionRequest {
         expected_head: Head,
         expected_bind_gen: u64,
     },
+    ContainerReplace {
+        session_ref: Hex<16>,
+        term: u64,
+        instance_id: Hex<16>,
+        expected_head: Head,
+        expected_bind_gen: u64,
+        attempt_id: Hex<16>,
+        /// Start again: drop the unfinished copy of this open attempt, whose
+        /// head and generation are the expected ones, and keep the copy that
+        /// is set aside.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_attempt: Option<Hex<16>>,
+    },
+    ContainerReplaced {
+        session_ref: Hex<16>,
+        term: u64,
+        instance_id: Hex<16>,
+        expected_head: Head,
+        expected_bind_gen: u64,
+        attempt_id: Hex<16>,
+    },
+    ContainerDiscard {
+        session_ref: Hex<16>,
+        term: u64,
+        instance_id: Hex<16>,
+        expected_head: Head,
+        expected_bind_gen: u64,
+        attempt_id: Hex<16>,
+    },
     ContainerTake {
         session_ref: Hex<16>,
         term: u64,
@@ -192,6 +221,12 @@ pub enum SessionReply {
     /// The account has no such container, whether this request deleted it or
     /// an earlier one whose reply was lost.
     ContainerRemoved {},
+    ContainerReplacing {
+        head: Head,
+        bind_gen: u64,
+    },
+    ContainerReplaced {},
+    ContainerDiscarded {},
     ContainerTaken {
         head: Head,
         bind_gen: u64,
