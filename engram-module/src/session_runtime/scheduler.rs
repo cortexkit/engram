@@ -326,6 +326,14 @@ impl SessionWriterScheduler {
     }
 
     #[cfg(test)]
+    pub(crate) fn without_idle_lapse_recovery() -> Self {
+        Self {
+            idle_lapse_next_ms: u64::MAX,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn age_binding_repair_rescan(&mut self, elapsed: std::time::Duration) {
         self.binding_repair_rescan_at = self
             .binding_repair_rescan_at

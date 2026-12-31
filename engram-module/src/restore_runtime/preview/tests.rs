@@ -821,6 +821,9 @@ fn local_files(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
                 // SQLite's index of its log holds nothing of its own, changes
                 // when somebody reads, and Windows refuses its locked bytes.
                 && !path.to_string_lossy().ends_with("-shm")
+                // Windows also refuses to read the store's lease while it is
+                // held. The other systems read it here.
+                && !(cfg!(windows) && path.extension().is_some_and(|e| e == "lease"))
             {
                 out.push((
                     path.strip_prefix(root).unwrap().to_owned(),
