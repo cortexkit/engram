@@ -2,6 +2,47 @@
 //! so the cloud can hear of it only after the next takeover.
 use super::*;
 
+fn ready(rig: &Rig) {
+    session_fix_acquire(&rig.state, &rig.target, rig.id);
+    session_fix_pub(&rig.state, rig.id, engram_store::LeasePubOk::Ok);
+}
+
+#[test]
+fn discard_of_unsent_records_is_signed_after_restart_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let (rig, second) = computers!(*b"discard-unsent!!");
+    second.close();
+    ready(&rig);
+    rig.admit(0, &said(0, 1));
+    rig.settle();
+    door_admit(&rig.state, rig.id, LEN as u64, &said(1, 2)).unwrap();
+    assert_eq!(rig.door("session.discard", json!({}))["floor"], 2 * LEN);
+    assert!(rig.deletion_queued());
+
+    let mut rig = rig.restart();
+    let before = rig.store().test_sql_total_changes().unwrap();
+    let requests = rig.requests(|| {
+        rig.tick();
+        rig.ticks_until(|| rig.lease() == Some(engram_store::LeaseState::Active));
+        session_door::execute(
+            &rig.state,
+            "reserved:peer",
+            "session.admit",
+            &json!({"sessionRef":hex16(&rig.id),"fromOffset":0,"bytes":"6869"}),
+        )
+        .unwrap();
+        rig.ticks_until(|| rig.signed_floor() == 2);
+    });
+    let written = rig.store().test_sql_total_changes().unwrap() - before;
+    println!(
+        "unsent discard after restart: {} cloud requests, {written} local rows written",
+        requests.len()
+    );
+    assert_eq!(rig.read_from_cloud(0)["error"], "below_floor");
+    rig.close();
+}
+
 impl Rig {
     /// Second has the lease, and First deletes the conversation.
     fn deleted_while_held(&mut self, second: &mut Computer) {

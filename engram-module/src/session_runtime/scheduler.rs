@@ -3,6 +3,7 @@ use super::lane::{DoorVerification, SessionLane};
 use crate::*;
 
 pub(crate) const SESSION_WRITER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const IDLE_LAPSE_INTERVAL_MS: u64 = 60_000;
 
 #[cfg(test)]
 type AfterRecoveryDriverLoad = Box<dyn FnOnce(&EngramState)>;
@@ -134,6 +135,11 @@ pub(crate) struct SessionWriterScheduler {
     released_containers: super::container_removal::ReleasedContainers,
     old_containers: super::old_container::Comparisons,
     old_container_deletions: super::old_container::DeletionPasses,
+    discard_scan_done: bool,
+    discard_scan_after: Option<([u8; 16], String)>,
+    idle_lapse_after: Option<(u64, [u8; 16])>,
+    idle_lapse_next_ms: u64,
+    idle_lapse_selected: Option<(u64, [u8; 16])>,
     #[cfg(test)]
     pub(crate) before_verification: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -190,14 +196,15 @@ fn needs_lease_recovery(store: &engram_store::EngramStore, row: &engram_store::L
             .session_discard_upload_pending(row.session_ref)
             .unwrap_or(false))
         || (row.state == LeaseState::LocalOnly
-            && store.lease_loss_cause(row.session_ref).ok().flatten()
-                == Some(LeaseLossCause::Expired)
-            && store.session_wal_watermark(row.session_ref).unwrap_or(0)
-                > store
-                    .writer_uploaded_through(row.session_ref)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0))
+            && match store.lease_loss_cause(row.session_ref) {
+                Ok(Some(LeaseLossCause::Expired)) => {
+                    has_records_to_upload(store, row.session_ref)
+                        || store
+                            .session_discard_upload_pending(row.session_ref)
+                            .unwrap_or(false)
+                }
+                _ => false,
+            })
 }
 
 pub(super) fn refresh_renewal_deadlines<'a>(
@@ -270,6 +277,54 @@ impl VerificationPlan {
 }
 
 impl SessionWriterScheduler {
+    fn select_idle_lapse(
+        &mut self,
+        store: &engram_store::EngramStore,
+        can_upload: impl FnOnce() -> bool,
+    ) {
+        self.idle_lapse_selected = None;
+        let now = session_wait_now_ms();
+        if now < self.idle_lapse_next_ms {
+            return;
+        }
+        self.idle_lapse_next_ms = now.saturating_add(IDLE_LAPSE_INTERVAL_MS);
+        let quiet_before =
+            session_wall_now_ms().saturating_sub(session::writer::FOLD_IDLE.as_millis() as u64);
+        let Ok(next) = store.next_idle_lapsed_session(quiet_before, self.idle_lapse_after) else {
+            return;
+        };
+        if let Some(candidate) = next {
+            if can_upload() {
+                self.idle_lapse_after = next;
+                self.idle_lapse_selected = Some(candidate);
+            }
+        } else {
+            self.idle_lapse_after = None;
+        }
+    }
+
+    fn requeue_startup_discards(&mut self, store: &engram_store::EngramStore) {
+        if self.discard_scan_done {
+            return;
+        }
+        match store.requeue_unqueued_session_discards(
+            self.discard_scan_after
+                .as_ref()
+                .map(|(id, stream)| (*id, stream.as_str())),
+        ) {
+            Ok(after) => {
+                self.discard_scan_done = after.is_none();
+                self.discard_scan_after = after;
+            }
+            Err(error) => {
+                static LIMIT: LogLimit = LogLimit::new();
+                if LIMIT.allow() {
+                    tracing::warn!(%error, "could not recover unqueued cloud discards");
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn age_binding_repair_rescan(&mut self, elapsed: std::time::Duration) {
         self.binding_repair_rescan_at = self
@@ -430,15 +485,20 @@ pub(crate) async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
             let writer_state = Arc::clone(&state);
             let scheduler = Arc::clone(&scheduler);
             retry_at = tokio::task::spawn_blocking(move || {
-                if let Some(store) = writer_state.store.as_ref() {
-                    prune_session_discards(store);
-                }
-                let target = writer_state.cloud_target(&json!({}))?;
                 let mut scheduler = scheduler.lock().unwrap_or_else(|error| {
                     log_recovered_lock("session_scheduler");
                     scheduler.clear_poison();
                     error.into_inner()
                 });
+                if let Some(store) = writer_state.store.as_ref() {
+                    scheduler.requeue_startup_discards(store);
+                    // Give any unqueued cloud discard its chance to retain the
+                    // WAL before letting local pruning resume.
+                    if scheduler.discard_scan_done {
+                        prune_session_discards(store);
+                    }
+                }
+                let target = writer_state.cloud_target(&json!({}))?;
                 let target = match &scheduler.target {
                     Some(cached)
                         if cached.base_url == target.base_url && cached.jwt == target.jwt =>
@@ -1115,6 +1175,44 @@ impl EngramState {
         write_fold_journal(store, session_ref, &journal)
     }
 
+    /// The chat already sat quiet before its lease lapsed. Carry that time
+    /// into this term only while the same WAL end and local activity are visible.
+    fn carry_idle_lapse_observation(
+        &self,
+        store: &engram_store::EngramStore,
+        row: &engram_store::LeaseRow,
+        since: u64,
+    ) -> Result<(), String> {
+        let session = row.session_ref;
+        let fence = self.session_handoff_fence_for(session);
+        let _fence = fence.lock().map_err(|error| error.to_string())?;
+        if store
+            .get_lease_state(session)
+            .map_err(|error| error.to_string())?
+            .as_ref()
+            != Some(row)
+            || store
+                .session_last_write_ms(session)
+                .map_err(|error| error.to_string())?
+                != since
+        {
+            return Ok(());
+        }
+        let end = store
+            .session_wal_watermark(session)
+            .map_err(|error| error.to_string())?;
+        let _journal = FOLD_RECOVERY_LANE
+            .lock()
+            .map_err(|error| error.to_string())?;
+        let mut journal = read_fold_journal(store, session)?;
+        journal.idle_observation = Some(IdleSessionObservation {
+            term: row.classification_term.unwrap_or(0),
+            last_seq: end,
+            since_unix_ms: since,
+        });
+        write_fold_journal(store, session, &journal)
+    }
+
     /// Called with the upload lane held. Cloud preflight and the demanded
     /// final fold do not hold the global lease lane or the admission fence.
     #[cfg(test)]
@@ -1468,6 +1566,7 @@ impl EngramState {
         store: &engram_store::EngramStore,
         session: [u8; 16],
         retry_after: Option<u64>,
+        idle_since: Option<u64>,
     ) -> RecoveryAttempt {
         use engram_store::LeaseState;
         use session::lease_driver::{
@@ -1529,7 +1628,18 @@ impl EngramState {
                 RecoveryAttempt::Verify,
             );
         }
-        if !needs_lease_recovery(store, &row) && !self.parked_check_due(ks, &row) {
+        let ordinary = needs_lease_recovery(store, &row) || self.parked_check_due(ks, &row);
+        let idle_since = idle_since.filter(|_| {
+            !ordinary
+                && row.state == LeaseState::LocalOnly
+                && matches!(
+                    store.lease_loss_cause(session),
+                    Ok(Some(engram_store::LeaseLossCause::Expired))
+                )
+                && read_fold_journal(store, session)
+                    .is_ok_and(|journal| journal.writer_stop().is_none())
+        });
+        if !ordinary && idle_since.is_none() {
             return RecoveryAttempt::Ready;
         }
         let transport = CloudLeaseTransport {
@@ -1562,6 +1672,8 @@ impl EngramState {
             }
             if row.state == LeaseState::Inactive {
                 driver.acquire(false)?;
+            } else if idle_since.is_some() {
+                return driver.recover_idle_binding();
             } else {
                 driver.recover_binding()?;
             }
@@ -1576,7 +1688,15 @@ impl EngramState {
                 .get_lease_state(session)
                 .ok()
                 .flatten()
-                .and_then(|row| VerificationPlan::read(store, &row, queued))
+                .and_then(|row| {
+                    let plan = VerificationPlan::read(store, &row, queued)?;
+                    if let Some(since) = idle_since {
+                        if let Err(reason) = self.carry_idle_lapse_observation(store, &row, since) {
+                            self.log_session_recovery_failure(session, &reason);
+                        }
+                    }
+                    Some(plan)
+                })
                 .map_or(
                     RecoveryAttempt::Deferred(retry_after),
                     RecoveryAttempt::Verify,
@@ -1864,9 +1984,19 @@ impl EngramState {
         for batch in sessions.chunks(RECOVERY_WIDTH) {
             let run = |session| {
                 let retry_after = scheduler.retry_after.get(&session).copied();
+                let idle_since = scheduler
+                    .idle_lapse_selected
+                    .and_then(|(since, selected)| (selected == session).then_some(since));
                 (
                     session,
-                    self.recover_scheduled_session(target, ks, store, session, retry_after),
+                    self.recover_scheduled_session(
+                        target,
+                        ks,
+                        store,
+                        session,
+                        retry_after,
+                        idle_since,
+                    ),
                 )
             };
             let attempts = if let [session] = batch {
@@ -2078,6 +2208,9 @@ impl EngramState {
         target: &cloud::CloudTarget,
         scheduler: &mut SessionWriterScheduler,
     ) {
+        if let Some(store) = self.store.as_ref() {
+            scheduler.requeue_startup_discards(store);
+        }
         let spawner = background::InlineSpawner {
             state: self,
             pending: Default::default(),
@@ -2158,10 +2291,21 @@ impl EngramState {
         let gate = self.upload_gate();
         let account = ks.account_id;
         let hold = std::cell::OnceCell::new();
-        // Asked only for a conversation that has something to upload, because it
-        // can take a look at the network.
+        // Checking the gate can probe the network. Share the result across
+        // upload work and the paced idle recovery.
         let hold = || *hold.get_or_init(|| gate.hold(account));
+        scheduler.select_idle_lapse(store, || hold().is_none());
         let only_waits = |row: &engram_store::LeaseRow| {
+            if matches!(
+                row.state,
+                engram_store::LeaseState::LocalOnly | engram_store::LeaseState::Inactive
+            ) && store
+                .session_discard_upload_pending(row.session_ref)
+                .unwrap_or(false)
+                && hold().is_some()
+            {
+                return true;
+            }
             row.state == engram_store::LeaseState::Active
                 && (has_records_to_upload(store, row.session_ref)
                     || session_trim_pending(store, row.session_ref).unwrap_or(false)
@@ -2180,19 +2324,20 @@ impl EngramState {
                 })
                 && hold().is_some()
         };
-        let session_work = rows.iter().any(|row| {
-            self.session_lane_for(row.session_ref)
-                .has_queued_verification()
-                || (needs_lease_recovery(store, row) && !only_waits(row))
-                || self.parked_check_due(&ks, row)
-                || (matches!(
-                    row.state,
-                    engram_store::LeaseState::Handoff | engram_store::LeaseState::Ambiguous
-                ) && read_fold_journal(store, row.session_ref).is_ok_and(|journal| {
-                    journal.idle_release_term.is_some()
-                        && journal.idle_release_term == row.classification_term
-                }))
-        });
+        let session_work = scheduler.idle_lapse_selected.is_some()
+            || rows.iter().any(|row| {
+                self.session_lane_for(row.session_ref)
+                    .has_queued_verification()
+                    || (needs_lease_recovery(store, row) && !only_waits(row))
+                    || self.parked_check_due(&ks, row)
+                    || (matches!(
+                        row.state,
+                        engram_store::LeaseState::Handoff | engram_store::LeaseState::Ambiguous
+                    ) && read_fold_journal(store, row.session_ref).is_ok_and(|journal| {
+                        journal.idle_release_term.is_some()
+                            && journal.idle_release_term == row.classification_term
+                    }))
+            });
         let bind_work = || {
             store.locally_held_containers().is_ok_and(|held| {
                 held.into_iter()
@@ -2278,13 +2423,14 @@ impl EngramState {
         // Before publishing, each job checks its current lease and whether
         // the fold journal has since recorded an unrecoverable history error.
         let history_errors = self.session_history_errors_in_rows(&rows);
-        let sessions: Vec<_> = rows
+        let mut sessions: Vec<_> = rows
             .iter()
             .filter(|row| {
                 self.session_lane_for(row.session_ref)
                     .has_queued_verification()
                     || (!history_errors.contains_key(&row.session_ref)
-                        && (needs_lease_recovery(store, row) || self.parked_check_due(&ks, row))
+                        && ((needs_lease_recovery(store, row) && !only_waits(row))
+                            || self.parked_check_due(&ks, row))
                         && (!matches!(
                             row.state,
                             engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain
@@ -2301,6 +2447,11 @@ impl EngramState {
             })
             .map(|row| row.session_ref)
             .collect();
+        if let Some((_, session)) = scheduler.idle_lapse_selected {
+            if !sessions.contains(&session) {
+                sessions.push(session);
+            }
+        }
         self.retain_session_recovery_retries(&sessions);
         let attempted_recovery = !sessions.is_empty();
         let mut deferred =
@@ -2606,6 +2757,36 @@ fn idle_release_backing_off(store: &engram_store::EngramStore, id: [u8; 16], now
         .ok()
         .and_then(|journal| journal.idle_release_retry)
         .is_some_and(|retry| writer_wait_running(retry.not_before_unix_ms, now))
+}
+
+/// A writer returning to a conversation should not wait out an idle release's
+/// backoff. Only a release marked for the current term may be retried this way.
+pub(crate) fn wake_uncertain_idle_release(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+) -> Result<bool, String> {
+    let _journal = FOLD_RECOVERY_LANE.lock().map_err(|e| e.to_string())?;
+    let Some(row) = store
+        .get_lease_state(session_ref)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    if !matches!(
+        row.state,
+        engram_store::LeaseState::Handoff | engram_store::LeaseState::Ambiguous
+    ) {
+        return Ok(false);
+    }
+    let mut journal = read_fold_journal(store, session_ref)?;
+    if journal.idle_release_term.is_none() || journal.idle_release_term != row.classification_term {
+        return Ok(false);
+    }
+    if journal.idle_release_retry.take().is_some() {
+        write_fold_journal(store, session_ref, &journal)?;
+    }
+    SESSION_WRITER_WAKE.notify_one();
+    Ok(true)
 }
 
 /// Replace the idle release backoff, writing the journal only if it changes.

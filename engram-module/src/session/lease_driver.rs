@@ -994,6 +994,19 @@ impl LeaseDriver<CloudLeaseTransport> {
     }
 
     pub fn recover_binding(&mut self) -> Result<AcquireReply, DriverError> {
+        self.recover_binding_inner(false)?
+            .ok_or(DriverError::AdmissionRefused(
+                "lease has nothing to recover",
+            ))
+    }
+
+    /// Do not bind a missing or already released container just to release it.
+    pub fn recover_idle_binding(&mut self) -> Result<bool, DriverError> {
+        self.recover_binding_inner(true)
+            .map(|reply| reply.is_some())
+    }
+
+    fn recover_binding_inner(&mut self, idle: bool) -> Result<Option<AcquireReply>, DriverError> {
         match self.state.lease {
             LeaseState::LocalOnly => {
                 if self.store.lease_loss_cause(self.session_ref)?
@@ -1019,6 +1032,9 @@ impl LeaseDriver<CloudLeaseTransport> {
             .transport
             .signed_read(self.session_ref)
             .map_err(DriverError::Transport)?;
+        if idle && (read.released || read.holder == [0; 16]) {
+            return Ok(None);
+        }
         if read.holder != self.transport.holder() && read.holder != [0; 16] {
             self.store.invalidate_session_history(self.session_ref)?;
             if self.state.lease == LeaseState::Parked
@@ -1051,7 +1067,7 @@ impl LeaseDriver<CloudLeaseTransport> {
             .transport
             .bind(acquire_id, super::device_lease::BindMode::RecoverOwn)
         {
-            Ok(reply) => self.complete_acquire(reply),
+            Ok(reply) => self.complete_acquire(reply).map(Some),
             Err(error) => {
                 // No process-local acquire id can prove a previous process's
                 // bind. Retry the fenced bind without opening admission.

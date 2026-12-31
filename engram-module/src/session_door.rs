@@ -1273,7 +1273,9 @@ fn writable_using(
         return Err(refusal("lease_acquiring"));
     }
     let mut lease = row.as_ref().map_or(LeaseState::Inactive, |row| row.state);
-    let recover_grant = if lease != LeaseState::TakeoverVerify && lease_admits(lease)? {
+    let check_grant =
+        lease != LeaseState::TakeoverVerify && lease_admits(store, session_ref, lease)?;
+    let recover_grant = if check_grant {
         match check_door_grant(
             ks.account_id,
             ks.device_pseudonym,
@@ -1540,11 +1542,21 @@ fn writable_using(
 
 /// Whether a session in `lease` admits records now (`true`), needs its lease
 /// acquired or resumed from the cloud first (`false`), or refuses.
-fn lease_admits(lease: LeaseState) -> Result<bool> {
+fn lease_admits(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+    lease: LeaseState,
+) -> Result<bool> {
     match lease {
         LeaseState::Active | LeaseState::Uncertain => Ok(true),
         LeaseState::TakeoverVerify => Err(refusal("lease_acquiring")),
         LeaseState::Inactive | LeaseState::LocalOnly | LeaseState::AcquireAmbiguous => Ok(false),
+        LeaseState::Handoff | LeaseState::Ambiguous
+            if crate::session_runtime::wake_uncertain_idle_release(store, session_ref)
+                .map_err(storage)? =>
+        {
+            Err(refusal("lease_acquiring"))
+        }
         _ => Err(json!({"error":"lease_not_writable","state":format!("{lease:?}")})),
     }
 }
@@ -1726,7 +1738,7 @@ fn append_admitted_record_at<T>(
         // only for a lease that is not Active or Uncertain, so this either
         // refuses or sends the caller to acquire the lease.
         DoorAppend::LeaseNotWritable(lease) => {
-            lease_admits(lease.unwrap_or(LeaseState::Inactive)).map(|_| None)
+            lease_admits(store, session_ref, lease.unwrap_or(LeaseState::Inactive)).map(|_| None)
         }
         // Leave recovery to the next call; the failed append changed no state.
         DoorAppend::AuthorityLapsed => Err(refusal("lease_acquiring")),

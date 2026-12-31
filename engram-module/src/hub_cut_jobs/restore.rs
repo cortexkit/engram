@@ -229,7 +229,7 @@ enum Credentials {
 
 fn account_keys(
     keystore: &KeystoreFile,
-    path: &Path,
+    file: File,
     archive_id: Id,
 ) -> std::result::Result<AccountKeys, KeystoreError> {
     let current = keystore.load()?;
@@ -240,9 +240,8 @@ fn account_keys(
             KeystoreError::KeysUnavailable("a new setup is taking the place of the old one".into())
         })?;
     }
-    let opens = File::open(path)
+    let opens = ArchiveReader::read_header(file, Some(archive_id))
         .ok()
-        .and_then(|file| ArchiveReader::read_header(file, Some(archive_id)).ok())
         .is_some_and(|reader| open_with_current_keys(reader, current.as_ref()).is_ok());
     let earlier = if opens {
         Vec::new()
@@ -271,6 +270,16 @@ fn open_account(
 
 fn verify_failed<T>(_: T) -> Stop {
     Stop::code("verify_failed")
+}
+
+fn open_restore_file(path: &Path) -> Result<File> {
+    File::open(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            Stop::code("verify_failed")
+        } else {
+            Stop::defer("archive file", error)
+        }
+    })
 }
 
 /// Import one stream straight from its region of the archive file. A local
@@ -373,10 +382,11 @@ pub(super) async fn import(
             let archive_id = link.archive_id;
             match tokio::task::spawn_blocking(move || {
                 let path = Paths::new(&loading.data_dir(), archive_id).published;
-                account_keys(&loading, &path, archive_id)
+                let file = open_restore_file(&path)?;
+                Ok::<_, Stop>(account_keys(&loading, file, archive_id))
             })
             .await
-            .map_err(|error| Stop::defer("archive key task", error))?
+            .map_err(|error| Stop::defer("archive key task", error))??
             {
                 Ok(keys) => {
                     retries.lock().unwrap().progress(job.id, KEYS);
@@ -401,7 +411,7 @@ pub(super) async fn import(
     let path = Paths::new(&keystore.data_dir(), ids.frame_id).published;
     let manifest_sha256 = job.request.manifest_sha256;
     let (file, layout, key, items) = tokio::task::spawn_blocking(move || {
-        let file = File::open(path).map_err(verify_failed)?;
+        let file = open_restore_file(&path)?;
         let mut opened = match &credentials {
             Credentials::Account(keys) => open_account(&file, ids.frame_id, keys)?,
             Credentials::Password(key) => {

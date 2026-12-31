@@ -413,6 +413,46 @@ pub(super) fn serial() -> impl Drop {
 }
 
 #[test]
+fn a_lost_idle_release_reply_lets_the_module_try_again_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let rig = rig!(*b"lost-idle-reply!");
+    session_fix_acquire(&rig.state, &rig.target, rig.id);
+    session_fix_pub(&rig.state, rig.id, engram_store::LeasePubOk::Ok);
+    rig.admit(0, PAYLOAD);
+    rig.settle();
+
+    let active = rig.store().get_lease_state(rig.id).unwrap().unwrap();
+    let mut handoff = active.clone();
+    handoff.state = engram_store::LeaseState::Handoff;
+    rig.store().put_lease_state(&handoff).unwrap();
+    let write = || door_admit(&rig.state, rig.id, PAYLOAD.len() as u64, b"next");
+    assert_eq!(write().unwrap_err()["error"], "lease_not_writable");
+    rig.store().put_lease_state(&active).unwrap();
+
+    let mut down = false;
+    rig.proxy.set_fault(Some(Box::new(move |request| {
+        down |= operation(request) == Some("v3.container_release");
+        down.then_some(ProxyFault::DropRequest)
+    })));
+    assert!(rig.idle_pass().is_err());
+    assert!(matches!(
+        rig.lease(),
+        Some(engram_store::LeaseState::Handoff | engram_store::LeaseState::Ambiguous)
+    ));
+    let journal = || read_fold_journal(rig.store(), rig.id).unwrap();
+    assert!(journal().idle_release_retry.is_some());
+
+    let refused = write().unwrap_err();
+    rig.proxy.set_fault(None);
+    assert_eq!(refused["error"], "lease_acquiring");
+    assert!(journal().idle_release_retry.is_none());
+    rig.tick();
+    rig.admit(PAYLOAD.len(), b"next");
+    rig.close();
+}
+
+#[test]
 fn a_discarded_idle_session_leaves_nothing_in_the_cloud_real_worker() {
     let _kdf = kdf();
     let _serial = serial();
