@@ -65,7 +65,10 @@ impl EngramState {
                         "waiting for the exact head's prefix proof".into(),
                     ),
                 })?;
-            if proofs.is_empty() || replacement::known_unsupported(target) {
+            let restored = store
+                .has_archive_restore_proof(session_ref)
+                .map_err(store_error)?;
+            if (!restored && proofs.is_empty()) || replacement::known_unsupported(target) {
                 None
             } else {
                 let ends =
@@ -124,6 +127,7 @@ impl EngramState {
                 session_ref,
                 expected,
                 term,
+                candidate.is_some() || base.token.is_none(),
                 picked.as_ref().map(|(copy, fence, id)| (copy, fence, *id)),
             )
             .map_err(store_error)?;

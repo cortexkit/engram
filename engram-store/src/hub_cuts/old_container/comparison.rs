@@ -292,7 +292,11 @@ impl EngramStore {
     ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(attempt.session), |conn| {
             if attempt.set_aside || !matches(conn, attempt, Some(through))? { return Ok(false); }
-            Ok(conn.execute("UPDATE session_container_records SET state='set_aside' WHERE session_ref=?1 AND cut_id=?2", params![attempt.session, attempt.cut])? == 1)
+            let changed = conn.execute("UPDATE session_container_records SET state='set_aside' WHERE session_ref=?1 AND cut_id=?2", params![attempt.session, attempt.cut])? == 1;
+            if changed {
+                crate::container_replacement::archive_restore::consume(conn, attempt.session)?;
+            }
+            Ok(changed)
         })
     }
 
@@ -318,6 +322,7 @@ impl EngramStore {
             if !matches(conn, attempt, None)? {
                 return Ok(None);
             }
+            crate::container_replacement::archive_restore::consume(conn, attempt.session)?;
             sealed_cloud::save_fold_floor(conn, attempt.session)?;
             clear_cloud_records_of(conn, attempt.session, true)?;
             reset_gone(conn, attempt.account, Some(attempt.session))?;
@@ -417,17 +422,23 @@ impl EngramStore {
                     binding.is_some(), sql_u64(through)?, lease.pub_ok.as_str(), lease.renewal_deadline_unix_ms.map(sql_u64).transpose()?])?;
             conn.execute("DELETE FROM session_container_records WHERE session_ref=?1 AND cut_id=?2", params![attempt.session, attempt.cut])?;
             conn.execute("DELETE FROM session_accepted_hub_imports WHERE session_ref=?1", [attempt.session])?;
+            let mut deferred = false;
             if let Some((cloud, fence, start)) = replacement {
                 if let Some(id) = start {
                     if crate::container_replacement::begin_compared_replacement(conn, attempt.session, cloud, fence, id, true)? {
                         return Ok(true);
                     }
                 } else if crate::container_replacement::can_replace_compared_copy(conn, attempt.session, cloud, true)? {
+                    crate::container_replacement::archive_restore::observe(conn, attempt.session, cloud.state)?;
                     conn.execute(
                         "INSERT INTO session_deferred_receiver_replacements(session_ref,token_id) VALUES(?1,?2)",
                         params![attempt.session, cloud.token_object_id],
                     )?;
+                    deferred = true;
                 }
+            }
+            if !deferred {
+                crate::container_replacement::archive_restore::consume(conn, attempt.session)?;
             }
             if let Some(binding) = binding {
                 crate::container_replacement::save_note(conn, attempt.session, binding.token_id, note)?;

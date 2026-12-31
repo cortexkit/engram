@@ -270,7 +270,8 @@ impl EngramStore {
             if end == 0 {
                 return Ok(end);
             }
-            let prechecked = if !waiting_only && hub_cuts::held::needs_discard_check(conn, session)? {
+            let prechecked = if !waiting_only && (hub_cuts::held::needs_discard_check(conn, session)?
+                || crate::container_replacement::archive_restore::has_proof(conn, session)?) {
                 let handed_off = check_cuts(conn, session)?;
                 hub_cuts::held::retire(conn, session, Some(stream))?;
                 may_reclaim = true;

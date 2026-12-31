@@ -260,6 +260,7 @@ fn a_hub_move_transfers_all_local_records_while_the_old_copy_stays_readable_real
     let _clock = RecoveryClock;
     let (mut rig, mut second) = computers!(*b"repl-hub-move---");
     let short = prepare(&mut rig, &mut second);
+    assert!(prefix_proof::lookup_note(&rig).is_string());
     let old_head = rig.container().unwrap().head;
     let mut return_to = a_computer_with_the_early_records(&rig, &second);
     rig.switch(&mut second);
@@ -325,7 +326,9 @@ fn a_hub_move_transfers_all_local_records_while_the_old_copy_stays_readable_real
     let mut rig = rig.restart();
     assert_receiver_has_local_records(&rig);
     rig.goes_on(OLD, OLD + 1);
-    assert_eq!(rig.signed_floor(), short);
+    // The short copy was made after payload loss, so its proof lets the
+    // receiver replace it with the whole conversation from the move.
+    assert_eq!(rig.signed_floor(), 0);
     let handed = rig
         .state
         .session_handoff(&json!({
@@ -333,16 +336,52 @@ fn a_hub_move_transfers_all_local_records_while_the_old_copy_stays_readable_real
         }))
         .unwrap();
     assert_eq!(handed["leaseState"], "inactive", "{handed}");
-    observe(&mut rig, &mut second, short, OLD + 1);
+    observe(&mut rig, &mut second, 0, OLD + 1);
 
-    // A computer that didn't adopt the split through a hub import compares
-    // its local prefix with the old cloud copy in the ordinary take path.
+    // A computer that had never taken the short copy sees the whole one now.
     rig.switch(&mut return_to);
-    rig.goes_on(OLD + 1, OLD + 2);
+    let sent = rig.requests(|| rig.goes_on(OLD + 1, OLD + 2));
+    assert!(!sent.iter().any(is_replace));
     assert_eq!(rig.signed_floor(), 0);
     observe(&mut rig, &mut second, 0, OLD + 2);
     return_to.close();
     receiver.close();
+    second.close();
+    rig.close();
+}
+
+#[test]
+fn a_hub_move_without_proof_keeps_the_earlier_records_readable_only_here_real_worker() {
+    let _kdf = kdf();
+    let _serial = serial();
+    let _folds = SmallFolds::new();
+    let (mut rig, mut second) = computers!(*b"repl-move-legacy");
+    rig.on_both(&mut second);
+    rig.wipes(&second.state);
+    let short = rig.makes_a_short_copy(&second);
+    let end = OLD + 2;
+    crate::session::lease_driver::prefix::LEGACY_WITHOUT_NOTE.set(true);
+    rig.goes_on(OLD, end);
+    crate::session::lease_driver::prefix::LEGACY_WITHOUT_NOTE.set(false);
+    assert!(prefix_proof::lookup_note(&rig).is_null());
+    rig.released();
+
+    rig.switch(&mut second);
+    staged_return::staged_receive(&rig, 0);
+    let sent = rig.requests(|| {
+        for _ in 0..8 {
+            rig.tick();
+            if rig.lease() == Some(engram_store::LeaseState::Active) {
+                break;
+            }
+        }
+        assert_eq!(rig.lease(), Some(engram_store::LeaseState::Active));
+        rig.goes_on(end, end + 1);
+    });
+    assert!(!sent.iter().any(is_replace));
+    assert_eq!((rig.floor(), rig.signed_floor()), (0, short));
+    rig.assert_whole(end + 1);
+    assert_eq!(rig.read_from_cloud(0)["error"], "below_floor");
     second.close();
     rig.close();
 }

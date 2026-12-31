@@ -74,6 +74,7 @@ pub(crate) fn note_if_empty(
     if has_live_records(conn, history, session)? {
         return Ok(());
     }
+    crate::container_replacement::archive_restore::consume(conn, session)?;
     held::retire(conn, session, None)?;
     // Discard can retire bytes from a closed local copy, but the computer
     // that received the chat decides what to do with its backup.

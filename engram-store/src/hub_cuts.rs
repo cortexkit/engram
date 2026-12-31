@@ -324,8 +324,11 @@ pub(crate) fn local_session_schema_ready(conn: &rusqlite::Connection) -> rusqlit
 }
 
 pub(crate) fn is_kept_local_session_table(table: &str) -> bool {
+    // Account clears retire observed proofs separately; an archive that has
+    // not yet been compared is still local and survives.
     KEPT_LOCAL_SESSION_TABLES.contains(&table)
         || session_history::PRE_GENERATIONS.names().contains(&table)
+        || table == crate::container_replacement::archive_restore::TABLE
 }
 
 pub(crate) fn is_route_cleared_cut_table(table: &str) -> bool {
@@ -614,6 +617,7 @@ pub(crate) const RETIRE_CLOUD_CUTS: Migration = Migration {
 };
 
 pub(crate) fn clear_cloud_cut_coordination(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    crate::container_replacement::archive_restore::consume_observed(conn, None)?;
     conn.execute_batch(CLEAR_CLOUD_CUTS)
 }
 
@@ -3385,6 +3389,7 @@ impl EngramStore {
                 staged::switch_live_generations(conn, &row, &job.items, &sessions, account)?;
                 conn.execute("DELETE FROM session_staged_live_revisions WHERE cut_id=?1", [id])?;
             }
+            let restore = archives::session_cut_kind(conn, id)? == Some(SessionCutKind::Restore);
             let mut lifted = Vec::new();
             for session in sessions {
                 // The import left this out for streams that were whole here.
@@ -3415,6 +3420,7 @@ impl EngramStore {
                      ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id",
                     params![session, id],
                 )?;
+                crate::container_replacement::archive_restore::accept(conn, session, id, restore)?;
                 // This computer has to look at the cloud's copy afresh before
                 // it writes, and compare it with what the import brought back.
                 if mode == ReceiverMode::InPlace && old_container::exists(conn, session)? {

@@ -663,6 +663,171 @@ fn a_replacement_includes_proof_for_a_familiar_split_start() {
     assert!(!copy.start(&s));
 }
 
+use crate::hub_cuts::receiver_mode::ReceiverMode;
+
+fn accepted_archive(s: &EngramStore, floor: u64, end: u64) {
+    accepted_archive_in_mode(s, floor, end, ReceiverMode::Staged);
+}
+
+fn accepted_archive_in_mode(s: &EngramStore, floor: u64, end: u64, mode: ReceiverMode) {
+    use engram_core::cut::{encode_items, CutItem};
+
+    let cut = [0x73; 16];
+    s.with_conn_fenced(|conn| {
+        hub_cuts::insert_takeover(
+            conn,
+            cut,
+            &crate::HubTakeoverRequest {
+                author: [0; 16],
+                manifest_sha256: [3; 32],
+                sealed_key: vec![0; 81],
+            },
+            [1; 16],
+            mode,
+        )?;
+        let mut row = crate::cut_load(conn, cut)?.unwrap();
+        row.items = encode_items(&[CutItem {
+            session_ref: SESSION,
+            stream: A.into(),
+            end_offset: end * LEN,
+            digest: sha(A, end).finish(),
+        }])
+        .unwrap();
+        row.hub_floors
+            .insert(format!("{}/{A}", crate::cut_hex(&SESSION)), floor * LEN);
+        crate::cut_save(conn, &row)?;
+        conn.execute(
+            &format!(
+                "UPDATE {} SET phase='accepted',manifest_verified=1 WHERE cut_id=?1",
+                mode.jobs()
+            ),
+            [cut],
+        )?;
+        conn.execute(
+            &format!(
+                "INSERT INTO {} VALUES(?1,?2,'account_keys',NULL,'agent','[]')",
+                mode.restore_links()
+            ),
+            params![cut, [0x74u8; 16]],
+        )?;
+        conn.execute(
+            "INSERT INTO session_accepted_hub_imports VALUES(?1,?2)",
+            params![SESSION, cut],
+        )?;
+        archive_restore::accept(conn, SESSION, cut, true)?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn migration_95_arms_accepted_archives_that_still_wait_to_bind() {
+    for (mode, bound, is_archive) in [
+        (ReceiverMode::Staged, false, true),
+        (ReceiverMode::InPlace, false, true),
+        (ReceiverMode::Staged, true, true),
+        (ReceiverMode::Staged, false, false),
+    ] {
+        let dir = store_dir();
+        let descriptor = descriptor_at(&dir);
+        let old = EngramStore::open_with_chain(
+            &descriptor,
+            &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < 95)],
+        )
+        .unwrap();
+        accepted_archive_in_mode(&old, 0, 3, mode);
+        if bound {
+            sql(&old, "DELETE FROM session_accepted_hub_imports");
+        }
+        if !is_archive {
+            sql(&old, &format!("DELETE FROM {}", mode.restore_links()));
+        }
+        drop(old);
+        let s = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(
+            s.has_archive_restore_proof(SESSION).unwrap(),
+            is_archive && !bound
+        );
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn enrollment_and_backup_clears_keep_only_unobserved_archive_proof() {
+    for backup_wipe in [false, true] {
+        for observed in [false, true] {
+            let (_dir, s) = store();
+            accepted_archive(&s, 0, 3);
+            if observed {
+                s.observe_archive_restore_head(SESSION, &cloud(&[(A, 1, 3)]).state)
+                    .unwrap();
+            }
+            if backup_wipe {
+                s.wipe_backup_plane().unwrap();
+            } else {
+                s.clear_for_unenroll().unwrap();
+            }
+            assert_eq!(s.has_archive_restore_proof(SESSION).unwrap(), !observed);
+            assert!(s.accepted_hub_import_cut(SESSION).unwrap().is_some());
+        }
+    }
+}
+
+#[test]
+fn an_archive_proves_only_the_stream_and_range_in_its_manifest() {
+    for (from, a_floor, b_floor, expected) in [
+        (0, 2, 0, true),
+        (0, 3, 0, false),
+        (0, 2, 1, false),
+        (1, 2, 0, false),
+    ] {
+        let (_dir, s) = store();
+        verifying(&s);
+        accepted_archive(&s, from, 2);
+        let mut copy = cloud(&[(A, a_floor, 4), (B, b_floor, 4)]);
+        copy.proofs.clear();
+        assert_eq!(compared(&s, &copy, false) == CopyComparison::Here, expected);
+    }
+}
+
+#[test]
+fn a_deferred_archive_restore_survives_an_append_but_not_a_later_trim() {
+    let (_dir, s) = store();
+    verifying(&s);
+    accepted_archive(&s, 0, 3);
+    let observed = cloud(&[(A, 1, 3)]);
+    s.observe_archive_restore_head(SESSION, &observed.state)
+        .unwrap();
+    lease(&s, LeaseState::Active, TERM);
+    s.with_conn_fenced(|conn| {
+        conn.execute(
+            "INSERT INTO session_deferred_receiver_replacements VALUES(?1,?2)",
+            params![SESSION, TOKEN],
+        )
+    })
+    .unwrap();
+    assert!(!s
+        .finish_deferred_receiver_replacement(SESSION, TOKEN, TERM, false, None)
+        .unwrap());
+
+    let mut appended = cloud(&[(A, 1, 4)]);
+    appended.proofs.clear();
+    s.observe_archive_restore_head(SESSION, &appended.state)
+        .unwrap();
+    assert_eq!(compared(&s, &appended, false), CopyComparison::Here);
+
+    let mut trimmed = cloud(&[(A, 2, 4)]);
+    trimmed.proofs.clear();
+    assert_eq!(
+        compared(&s, &trimmed, false),
+        CopyComparison::Kept { held_bytes: 20 }
+    );
+    s.observe_archive_restore_head(SESSION, &trimmed.state)
+        .unwrap();
+    assert!(!s.has_archive_restore_proof(SESSION).unwrap());
+}
+
 #[test]
 fn proof_migration_does_not_guess_at_lost_rows_or_alter_a_move_hold() {
     let dir = store_dir();

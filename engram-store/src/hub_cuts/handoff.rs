@@ -95,6 +95,7 @@ pub(crate) fn latch_source(
             "DELETE FROM session_accepted_hub_imports WHERE session_ref=?1",
             [session],
         )?;
+        crate::container_replacement::archive_restore::consume(conn, session)?;
         conn.execute(
             "INSERT INTO session_hub_handoff_progress(cut_id,session_ref,state,lease_term)
              VALUES(?1,?2,?3,CASE WHEN ?4 THEN

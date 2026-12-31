@@ -6,7 +6,7 @@ use serde_json::Value;
 mod availability;
 mod pause;
 
-fn held_aside(rig: &Rig) -> usize {
+pub(super) fn held_aside(rig: &Rig) -> usize {
     rusqlite::Connection::open(rig.path.join("store.db"))
         .unwrap()
         .query_row(
@@ -18,7 +18,7 @@ fn held_aside(rig: &Rig) -> usize {
         .unwrap() as usize
 }
 
-fn lookup_note(rig: &Rig) -> Value {
+pub(super) fn lookup_note(rig: &Rig) -> Value {
     rig.target
         .v3_session_request(
             rig.ks().account_id,

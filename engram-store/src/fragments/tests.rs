@@ -164,6 +164,23 @@ fn retroactive_bind_respects_age_and_held_headers_and_late_deletes_are_lifetime_
 }
 
 #[test]
+fn a_new_chat_never_adopts_what_the_cloud_left_of_an_older_one() {
+    let dir = store_dir();
+    let store = EngramStore::open(&descriptor_at(&dir)).unwrap();
+    cloud(&store, 20, &[0, 3]);
+    for (alive_since, bound) in [(21, false), (20, true)] {
+        store
+            .bind_fragment(MODULE, STREAM, SESSION, "one", "{}", alive_since)
+            .unwrap();
+        let rows = store.held_fragments(STREAM, None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].binding.is_some(), bound, "{alive_since}");
+    }
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn deletion_before_binding_and_durable_owed_keys_survive_account_changes() {
     let dir = store_dir();
     let descriptor = descriptor_at(&dir);

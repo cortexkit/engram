@@ -20,6 +20,7 @@ use engram_core::session_prefix_note::PrefixProofs;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod archive_restore;
 mod intent;
 mod prefix;
 pub(crate) use intent::{
@@ -206,6 +207,8 @@ fn compare(
     include_split: bool,
 ) -> rusqlite::Result<CopyComparison> {
     let HistoryTables { offsets, .. } = resolve_history(conn, HistoryScope::Live(session))?;
+    let restored = archive_restore::ranges(conn, session, cloud.state)?;
+    let include_split = include_split || !restored.is_empty();
     let below = held_below(conn, session, cloud.state, include_split)?;
     if below.is_empty() {
         return Ok(CopyComparison::Cloud);
@@ -225,7 +228,13 @@ fn compare(
         held_below(conn, session, cloud.state, true)?
     };
     let mut deliberate_floors = BTreeMap::new();
-    for (label, _, floor, _) in &below {
+    for (label, from, floor, _) in &below {
+        if restored
+            .get(label)
+            .is_some_and(|range| range.start <= *from && *floor <= range.end)
+        {
+            continue;
+        }
         let Some(proof) = cloud.proofs.get(label) else {
             return Ok(kept);
         };
@@ -335,11 +344,17 @@ fn apply_trims(
         .query_map([session], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let below = held_below(conn, session, cloud.state, true)?;
+    let restored = archive_restore::ranges(conn, session, cloud.state)?;
     for stream in streams {
         let local = local_stream(conn, session, &stream)?;
         let deliberate = below
             .iter()
             .find(|(label, ..)| label == &stream)
+            .filter(|(_, from, floor, _)| {
+                !restored
+                    .get(&stream)
+                    .is_some_and(|range| range.start <= *from && *floor <= range.end)
+            })
             .and_then(|_| cloud.proofs.get(&stream))
             .map_or(0, |proof| proof.deliberate.len());
         let trim = local.trim.unwrap_or(0).max(deliberate);
@@ -399,6 +414,7 @@ pub(crate) fn begin_compared_replacement(
     })?;
     hub_cuts::raise_sequence_floor(conn, session, head.max(cloud.last_seq))?;
     apply_trims(conn, session, cloud)?;
+    archive_restore::consume(conn, session)?;
     hub_cuts::clear_cloud_records_of(conn, session, false)?;
     conn.execute(
         "INSERT OR IGNORE INTO session_local_authority(session_ref) VALUES(?1)",
@@ -450,6 +466,7 @@ impl EngramStore {
         session: [u8; 16],
         token: [u8; 16],
         term: u64,
+        same_head: bool,
         replacement: Option<(&ComparedCloudCopy<'_>, &ReplacementFence, [u8; 16])>,
     ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
@@ -467,7 +484,12 @@ impl EngramStore {
                 return Ok(false);
             }
             if let Some((cloud, fence, id)) = replacement {
-                return begin_compared_replacement(conn, session, cloud, fence, id, true);
+                if begin_compared_replacement(conn, session, cloud, fence, id, true)? {
+                    return Ok(true);
+                }
+            }
+            if same_head {
+                archive_restore::consume(conn, session)?;
             }
             Ok(false)
         })

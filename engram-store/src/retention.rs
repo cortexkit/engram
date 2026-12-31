@@ -1429,6 +1429,16 @@ impl EngramStore {
             if changed != 1 {
                 return Err(store_conflict("takeover_lease_changed"));
             }
+            // An exact rebind can reopen the lease without resolving the
+            // restore's deferred comparison, which still names this head.
+            let deferred_restore = if let Some(TakeoverHistory::Exact(receipt)) = history {
+                container_replacement::archive_restore::waiting_on(conn, session, receipt.token_id)?
+            } else {
+                false
+            };
+            if !deferred_restore {
+                container_replacement::archive_restore::consume(conn, session)?;
+            }
             if let Some(history) = replayed {
                 session_verified_head::install(conn, session, history)?;
             }

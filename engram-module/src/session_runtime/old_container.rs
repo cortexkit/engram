@@ -584,6 +584,7 @@ impl EngramState {
                 quota["used_bytes"].as_u64().ok_or(())?,
                 quota["quota_bytes"].as_u64().ok_or(())?,
             );
+            let restored = store.has_archive_restore_proof(session).map_err(|_| ())?;
             let compared = agreed
                 .as_ref()
                 .and_then(|a| {
@@ -595,7 +596,7 @@ impl EngramState {
                         proofs: &a.proofs,
                     })
                 })
-                .filter(|copy| !copy.proofs.is_empty());
+                .filter(|copy| restored || !copy.proofs.is_empty());
             let replacement = if let Some(copy) = compared.as_ref() {
                 let bytes = store.first_copy_bytes(session, copy).map_err(|_| ())?;
                 if self.upload_gate().hold(ks.account_id).is_none()

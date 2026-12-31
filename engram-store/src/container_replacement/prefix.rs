@@ -38,6 +38,26 @@ pub(crate) const PREFIX_MIGRATION: Migration = Migration {
             session_ref BLOB PRIMARY KEY CHECK(length(session_ref)=16),
             token_id BLOB NOT NULL CHECK(length(token_id)=16)
         ) STRICT;
+        CREATE TABLE session_archive_restore_proofs (
+            session_ref BLOB PRIMARY KEY CHECK(length(session_ref)=16),
+            cut_id BLOB NOT NULL REFERENCES session_cuts(cut_id) ON DELETE CASCADE,
+            observed_floors TEXT CHECK(observed_floors IS NULL OR json_valid(observed_floors))
+        ) STRICT;
+        INSERT INTO session_archive_restore_proofs(session_ref,cut_id)
+            SELECT a.session_ref,a.cut_id FROM session_accepted_hub_imports a
+            WHERE EXISTS(SELECT 1 FROM session_archive_restore_links l WHERE l.cut_id=a.cut_id)
+               OR EXISTS(SELECT 1 FROM session_staged_archive_restore_links l WHERE l.cut_id=a.cut_id);
+        CREATE TRIGGER session_archive_restore_proof_retired AFTER DELETE ON session_archive_restore_proofs
+            BEGIN
+                DELETE FROM session_deferred_receiver_replacements WHERE session_ref=OLD.session_ref;
+            END;
+        CREATE TRIGGER session_archive_restore_lost_lease AFTER UPDATE OF loss_cause,state ON lease_state
+            WHEN (NEW.loss_cause IS 'foreign_holder' AND OLD.loss_cause IS NOT 'foreign_holder')
+              OR (NEW.state='inactive' AND OLD.state IN ('handoff','ambiguous')
+                  AND NOT EXISTS(SELECT 1 FROM session_idle_release_guard WHERE session_ref=NEW.session_ref))
+            BEGIN
+                DELETE FROM session_archive_restore_proofs WHERE session_ref=NEW.session_ref;
+            END;
     ",
 };
 

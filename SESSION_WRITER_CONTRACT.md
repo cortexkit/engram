@@ -856,6 +856,16 @@ Once after accepting a chat over the hub and binding its container, the receiver
 can replace a short cloud copy under the same proof rule without releasing its
 lease. If there is no proof, the earlier records from the move remain readable
 on the receiving computer and are not added to the cloud copy.
+Accepting an archive restore is itself proof for the stream ranges in the file,
+through their archived ends, even if the first cloud head compared already
+includes a signed deletion. This proof survives a restart and is spent when the
+comparison finishes or records a replacement; while replacement waits, an
+append alone does not spend it, but a later trim, deletion, or replacement of
+the compared cloud copy does.
+Once bound, a deferred restore does not ask to take the lease: a handoff, loss
+to another computer, discard of the whole chat, or a new import ends its proof,
+and unenrollment or a backup wipe ends a proof only if it already compared a
+cloud head.
 If uploads are paused or there is not room for the replacement, the receiver
 admits new messages and defers the comparison against the same cloud head. An
 already recorded replacement can start during a pause; the start sends no
@@ -1185,8 +1195,8 @@ report a higher floor. An accepted import that brought back a part below the
 floor of the signed cloud commit drops this computer's cloud records of the
 session, so that the next bind compares the two copies before anything is
 written. Clients reading an older reply with no `floor` treat it as `0`.
-If the copies agree and only the cloud copy starts later, the staged receiver
-continues that backup with its signed start unchanged. The earlier records
+If the copies agree and only the cloud copy starts later, a staged hub receiver
+without proof continues that backup with its signed start unchanged. The earlier records
 stay readable on this computer and go into a later move or archive from here,
 but folds and lease reacquisition do not put them back in the cloud. A trim
 here up to that signed start removes the local records without another cloud

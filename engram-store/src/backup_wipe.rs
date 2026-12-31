@@ -186,6 +186,7 @@ impl EngramStore {
                 .collect::<rusqlite::Result<std::collections::BTreeMap<String, u64>>>()
             };
             let before = floors(conn)?;
+            crate::container_replacement::archive_restore::consume_observed(conn, Some(session))?;
             hub_cuts::clear_cloud_records_of(conn, session, true)?;
             // A lease that another computer once took is left out above, but
             // this one has been granted again.
@@ -243,6 +244,10 @@ impl EngramStore {
                 if session_cloud_record(conn, session)? != wiped.record {
                     return Err(super::store_conflict("session records changed"));
                 }
+                crate::container_replacement::archive_restore::consume_observed(
+                    conn,
+                    Some(session),
+                )?;
                 hub_cuts::clear_cloud_records_of(conn, session, wiped.held_here)?;
                 crate::container_replacement::clear_replacements(
                     conn,

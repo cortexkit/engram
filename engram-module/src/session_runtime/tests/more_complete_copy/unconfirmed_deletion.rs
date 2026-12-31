@@ -134,15 +134,21 @@ fn a_deletion_goes_through_before_newer_messages_from_here_real_worker() {
     assert_eq!((rig.floor(), rig.signed_floor()), (OLD, OLD));
     rig.released();
 
-    // Second still has every record, so the cloud gets a whole copy again.
+    // Second still has every record, but without proof of loss the signed
+    // deletion stands. The earlier records are held apart, not lost.
     rig.switch(&mut second);
     rig.goes_on(OLD + 1, OLD + 2);
-    rig.assert_whole(OLD + 2);
-    assert_eq!(rig.signed_floor(), 0);
+    assert_eq!((rig.floor(), rig.signed_floor()), (OLD, OLD));
+    assert_eq!(
+        rig.door("session.read", json!({"fromOffset":0,"limit":LEN}))["error"],
+        "below_floor"
+    );
+    assert_eq!(prefix_proof::held_aside(&rig), OLD);
     rig.released();
     rig.switch(&mut second);
     rig.goes_on(OLD + 2, OLD + 3);
-    assert_eq!((rig.floor(), rig.signed_floor()), (OLD, 0));
+    assert_eq!((rig.floor(), rig.signed_floor()), (OLD, OLD));
+    assert_eq!(rig.read_from_cloud(0)["error"], "below_floor");
     second.close();
     rig.close();
 }

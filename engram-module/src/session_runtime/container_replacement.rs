@@ -175,7 +175,20 @@ impl EngramState {
                 .compare_session_copies(session, cloud, behind)
                 .map_err(store_error)
         };
-        match compare(behind)? {
+        let comparison = compare(behind)?;
+        if matches!(
+            comparison,
+            CopyComparison::Here | CopyComparison::CutPending
+        ) && store
+            .has_archive_restore_proof(session)
+            .map_err(store_error)?
+        {
+            before_write(true)?;
+            store
+                .observe_archive_restore_head(session, cloud.state)
+                .map_err(store_error)?;
+        }
+        match comparison {
             CopyComparison::Cloud | CopyComparison::Kept { .. } => return Ok(()),
             CopyComparison::CutPending => {
                 self.session_progress_health
