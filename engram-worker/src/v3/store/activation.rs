@@ -59,12 +59,35 @@ pub(crate) fn activate_claim_schema<B: SqlBackend>(rows: &SqlRows<B>, now: u64) 
     // preparing the shared store schema. Do this before requests can fork
     // their row handle for an ownership transaction.
     super::install_legacy_floor_schema(rows)?;
-    SqlStore::existing(rows)
-        .prepare_store_schema()
-        .map_err(schema_error)?;
+    if !ready_account_lost_its_heads(rows)? {
+        SqlStore::existing(rows)
+            .prepare_store_schema()
+            .map_err(schema_error)?;
+    }
     let floor = now.saturating_add(MAX_RESERVATION_MS.max(SESSION_CLAIM_TTL_MS));
     prepare_claim_schema(rows, floor, now)?;
     Ok(true)
+}
+
+/// A ready account always has the table with each device's newest backup. If it
+/// is missing, creating an empty one here would make `/state` answer that no
+/// device has a backup; without it, `/state` fails as `unavailable`.
+fn ready_account_lost_its_heads<B: SqlBackend>(rows: &SqlRows<B>) -> R<bool> {
+    let store = SqlStore::existing(rows);
+    if has_column(&store, "v3_floors", "head").map_err(schema_error)? {
+        return Ok(false);
+    }
+    // Older accounts have no such column yet, so don't read the whole row.
+    if !has_column(&store, "v2_registers", "v3_ready").map_err(schema_error)? {
+        return Ok(false);
+    }
+    rows.counting()
+        .query_typed::<serde::de::IgnoredAny>(
+            "SELECT id FROM v2_registers WHERE id=1 AND v3_ready<>0",
+            &[],
+        )
+        .map(|ready| !ready.is_empty())
+        .map_err(RowsError::Storage)
 }
 
 /// A new incarnation cannot have outstanding receipts. On re-enrollment,
@@ -392,6 +415,38 @@ mod tests {
         store.prepare_store_schema().unwrap();
         assert!(rows.v3_store_schema_ready());
         assert!(has_column(&store, "v3_candidates", "epoch").unwrap());
+    }
+
+    #[test]
+    fn a_ready_account_without_its_heads_table_does_not_get_an_empty_one() {
+        for ready in [false, true] {
+            let backend = Arc::new(crate::test_sqlite::Sqlite::new());
+            let object = || {
+                SqlRows::new(CountingSql::new(
+                    Arc::clone(&backend),
+                    RequestCounters::new(Arc::new(InstanceGauge::new("missing heads".into()))),
+                ))
+            };
+            let rows = object();
+            rows.prepare_publish_schema().unwrap();
+            let store = SqlStore::existing(&rows);
+            store
+                .apply(&[Effect::Registers(Registers::default())])
+                .unwrap();
+            assert!(activate_claim_schema(&rows, 100).unwrap());
+            store
+                .exec(
+                    "UPDATE v2_registers SET v3_ready=? WHERE id=1",
+                    &[SqlParam::Integer(ready.into())],
+                )
+                .unwrap();
+            store.exec("DROP TABLE v3_floors", &[]).unwrap();
+
+            let restarted = object();
+            assert!(activate_claim_schema(&restarted, 200).unwrap());
+            assert_eq!(has_column(&store, "v3_floors", "head").unwrap(), !ready);
+            assert_eq!(restarted.v3_store_schema_ready(), !ready);
+        }
     }
 
     #[test]
