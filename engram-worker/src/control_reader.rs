@@ -5,6 +5,9 @@ pub const DELETE_GENERATIONS_CONTROL_READER: u32 = 1;
 /// First control-chain reader that can decode `RecoveryRenew`.
 #[allow(dead_code)] // Some SQL integration tests import this module without the roster route.
 pub const RECOVERY_RENEW_CONTROL_READER: u32 = 2;
+/// First control-chain reader that can decode `RecoveryLock`.
+#[allow(dead_code)] // Some SQL integration tests import this module without the roster route.
+pub const RECOVERY_LOCK_CONTROL_READER: u32 = 3;
 
 // Side table: a roster rewrite must not drop reports for unchanged keys, and
 // the previous Worker must still be able to read and write the roster rows.

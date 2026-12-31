@@ -558,3 +558,24 @@ fn vector_control_chain() {
         "§6.6 control-record encoding drifted — this requires fmt=2 + NEW vectors, never an edit"
     );
 }
+
+#[test]
+fn vector_control_recovery_lock() {
+    use engram_core::control::*;
+
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+    let record = sign_record(
+        [0x42; 32],
+        9,
+        &signer,
+        RecordBody::RecoveryLock {
+            number: 1,
+            entry: br#"{ "body_b64url":"YQ", "signature_b64url":"Yg", "previous_signature_b64url":null }"#.to_vec(),
+            ts: 0x0123_4567_89AB_CDEF,
+        },
+    );
+    let wire = record_to_bytes(&record);
+    let text = format!("wire={}\nhash={}\n", hex(&wire), hex(&record_hash(&record)));
+    check_pinned("control_recovery_lock.txt", &text);
+    assert_eq!(record_from_bytes(&wire), Some(record));
+}

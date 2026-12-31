@@ -57,6 +57,15 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(_) => return Some(typed_error(400, "malformed_roster_request")),
     };
     let candidate = request.decode_record();
+    let minimum_reader = match candidate.as_ref().map(|record| &record.body) {
+        Some(RecordBody::RecoveryRenew { .. }) => {
+            Some(rows_sql::control_reader::RECOVERY_RENEW_CONTROL_READER)
+        }
+        Some(RecordBody::RecoveryLock { .. }) => {
+            Some(rows_sql::control_reader::RECOVERY_LOCK_CONTROL_READER)
+        }
+        _ => None,
+    };
     let copy = match candidate.as_ref().map(|record| &record.body) {
         Some(RecordBody::RecoveryRenew {
             new_wrapper_locator,
@@ -97,13 +106,13 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 if let Some((locator, hash)) = rotation {
                     stored_copy(&*page, &locator, &hash)?;
                 }
-                if let Some(copy) = copy {
-                    let devices = page.devices_below_control_reader(
-                        rows_sql::control_reader::RECOVERY_RENEW_CONTROL_READER,
-                    )?;
+                if let Some(minimum) = minimum_reader {
+                    let devices = page.devices_below_control_reader(minimum)?;
                     if !devices.is_empty() {
                         return Ok(devices);
                     }
+                }
+                if let Some(copy) = copy {
                     copy?;
                 }
                 page.apply(&effects)?;
@@ -264,7 +273,8 @@ fn roster_effects_cached(
                 | RecordBody::RosterRevoke { .. }
                 | RecordBody::KeyRotate { .. }
                 | RecordBody::RosterRekey { .. }
-                | RecordBody::RecoveryRenew { .. } => {}
+                | RecordBody::RecoveryRenew { .. }
+                | RecordBody::RecoveryLock { .. } => {}
                 // Genesis cannot extend an enrolled roster. Keep the existing
                 // sequence and fold checks for its refusal.
                 RecordBody::Genesis { .. } => {}

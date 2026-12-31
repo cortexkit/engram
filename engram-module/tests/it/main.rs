@@ -17,6 +17,7 @@ mod operator_confirm_e2e;
 mod process_name;
 #[cfg(unix)]
 mod project_files;
+mod recovery_lock;
 mod skeleton_e2e;
 mod startup_readiness_e2e;
 mod v3_session_scenarios;

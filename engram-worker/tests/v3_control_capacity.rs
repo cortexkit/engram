@@ -2,7 +2,9 @@
 mod fixture;
 
 use ed25519_dalek::SigningKey;
-use engram_core::control::{record_hash, verify_append, RecordBody};
+use engram_core::control::{record_hash, verify_append, ControlRecord, RecordBody};
+use engram_core::signed_req::{req_to_bytes, sign_req, Operation};
+use engram_worker_harness::{hex, V2Credential, WorkerClient};
 use fixture::{
     assert_chain_tail, assert_head_and_roster, expect, genesis, key, next, pseudonym,
     recovery_append, roster_append, seed_history, start_worker, ACCOUNT,
@@ -48,6 +50,198 @@ fn gc_plan() -> RecordBody {
         sweep_epoch: 1,
         ts: 5,
     }
+}
+
+fn recovery_lock(number: u32, byte: u8) -> RecordBody {
+    RecordBody::RecoveryLock {
+        number,
+        entry: vec![byte],
+        ts: 8,
+    }
+}
+
+fn report_reader(
+    client: &mut WorkerClient,
+    signer: &SigningKey,
+    head: &ControlRecord,
+    reader: u32,
+) {
+    let nonce = client.next_nonce();
+    let mut resource = [0; 32];
+    resource[..13].copy_from_slice(b"controlReader");
+    resource[13..17].copy_from_slice(&reader.to_le_bytes());
+    let body = b"\x0dengram-worker\x84\x03\x00\x00";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let signed = req_to_bytes(&sign_req(
+        signer,
+        ACCOUNT,
+        Operation::DeviceAuth,
+        resource,
+        body,
+        nonce[..16].try_into().unwrap(),
+        nonce,
+        now + 120_000,
+        record_hash(head),
+        1,
+    ));
+    let mut wire = (signed.len() as u32).to_le_bytes().to_vec();
+    wire.extend_from_slice(&signed);
+    wire.extend_from_slice(body);
+    expect(
+        client.post_device_auth(ACCOUNT, wire).unwrap(),
+        200,
+        "",
+        "control reader report",
+    );
+}
+
+#[test]
+fn recovery_lock_requires_all_readers_to_report_three() {
+    let Some(mut worker) = start_worker() else {
+        return;
+    };
+    let mut client = worker.client_for_account(ACCOUNT).unwrap();
+    let mut peer_client = worker.client_for_account(ACCOUNT).unwrap();
+    let (owner, authority, peer) = (key(1), key(2), key(3));
+    let genesis = genesis(&client, &owner, &authority);
+    let head = next(&genesis, &owner, add(&peer));
+    seed_history(&mut worker, &[genesis, head.clone()]);
+    let devices = [pseudonym(&owner), pseudonym(&peer)];
+    client
+        .mint_worker_token(ACCOUNT, &owner, record_hash(&head), 1)
+        .unwrap();
+    report_reader(&mut client, &owner, &head, 3);
+    let candidate = next(&head, &owner, recovery_lock(1, b'1'));
+    let pending = serde_json::json!([hex(&pseudonym(&peer))]);
+    let state = |client: &WorkerClient| {
+        client
+            .get_v2(ACCOUNT, "state", V2Credential::AccountJwt)
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    for (reader, renew_pending) in [(None, pending.clone()), (Some(2), serde_json::json!([]))] {
+        if let Some(reader) = reader {
+            report_reader(&mut peer_client, &peer, &head, reader);
+        }
+        let response = expect(
+            roster_append(&client, &candidate, &devices),
+            409,
+            "readers_not_ready",
+            "recovery lock with unready peer",
+        );
+        assert_eq!(response.json().unwrap()["detail"]["computers"], pending);
+        let view = state(&client);
+        assert_eq!(view["recovery_lock_readers_pending"], pending);
+        assert_eq!(view["recovery_renew_readers_pending"], renew_pending);
+        assert_head_and_roster(&client, &head, &devices);
+        assert_chain_tail(&client, std::slice::from_ref(&head));
+    }
+    report_reader(&mut peer_client, &peer, &head, 3);
+    assert_eq!(
+        state(&client)["recovery_lock_readers_pending"],
+        serde_json::json!([])
+    );
+    expect(
+        roster_append(&client, &candidate, &devices),
+        200,
+        "",
+        "both readers are ready",
+    );
+    assert_head_and_roster(&client, &candidate, &devices);
+    assert_chain_tail(&client, &[candidate]);
+}
+
+#[test]
+fn recovery_lock_racing_appends_commit_once_and_replay_the_number_on_restart() {
+    let Some(mut worker) = start_worker() else {
+        return;
+    };
+    let mut client = worker.client_for_account(ACCOUNT).unwrap();
+    let owner = key(1);
+    let head = genesis(&client, &owner, &key(2));
+    client
+        .mint_worker_token(ACCOUNT, &owner, record_hash(&head), 1)
+        .unwrap();
+    report_reader(&mut client, &owner, &head, 3);
+    let devices = [pseudonym(&owner)];
+    let a = next(&head, &owner, recovery_lock(1, b'a'));
+    let b = next(&head, &owner, recovery_lock(1, b'b'));
+    let barrier = std::sync::Barrier::new(2);
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            barrier.wait();
+            roster_append(&client, &a, &devices)
+        });
+        barrier.wait();
+        let second = roster_append(&client, &b, &devices);
+        (first.join().unwrap(), second)
+    });
+    let (winner, success, stale) = if first.status == 200 {
+        (a, first, second)
+    } else {
+        (b, second, first)
+    };
+    expect(success, 200, "", "winning lock append");
+    expect(stale, 409, "control_head_mismatch", "losing lock append");
+    assert_head_and_roster(&client, &winner, &devices);
+    assert_chain_tail(&client, &[head, winner.clone()]);
+
+    worker.with_worker_stopped(|_| Ok(())).unwrap();
+    let repeated = next(&winner, &owner, recovery_lock(1, b'c'));
+    expect(
+        roster_append(&client, &repeated, &devices),
+        400,
+        "control_record_invalid",
+        "repeated number after replay",
+    );
+    let next_lock = next(&winner, &owner, recovery_lock(2, b'd'));
+    expect(
+        roster_append(&client, &next_lock, &devices),
+        200,
+        "",
+        "next number after replay",
+    );
+    assert_chain_tail(&client, &[winner, next_lock]);
+}
+
+#[test]
+fn recovery_lock_uses_ordinary_capacity_and_cannot_use_the_reserve() {
+    let Some(mut worker) = start_worker() else {
+        return;
+    };
+    let mut client = worker.client_for_account(ACCOUNT).unwrap();
+    let owner = key(1);
+    let mut chain = vec![genesis(&client, &owner, &key(2))];
+    while chain.len() < 4087 {
+        chain.push(next(chain.last().unwrap(), &owner, gc_plan()));
+    }
+    seed_history(&mut worker, &chain);
+    let head = chain.last().unwrap();
+    client
+        .mint_worker_token(ACCOUNT, &owner, record_hash(head), 1)
+        .unwrap();
+    report_reader(&mut client, &owner, head, 3);
+    let devices = [pseudonym(&owner)];
+    let last_ordinary = next(head, &owner, recovery_lock(1, b'a'));
+    expect(
+        roster_append(&client, &last_ordinary, &devices),
+        200,
+        "",
+        "recovery lock in final ordinary slot",
+    );
+    let reserved = next(&last_ordinary, &owner, recovery_lock(2, b'b'));
+    expect(
+        roster_append(&client, &reserved, &devices),
+        409,
+        "control_chain_full",
+        "recovery lock in reserve",
+    );
+    assert_head_and_roster(&client, &last_ordinary, &devices);
+    assert_chain_tail(&client, &[last_ordinary]);
 }
 
 fn reset(bootstrap: &SigningKey, recovery: &SigningKey, wrapper_epoch: u32) -> RecordBody {

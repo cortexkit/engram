@@ -11,7 +11,7 @@ use std::time::Duration;
 
 // Mirror the Worker's reader threshold and DeviceAuth resource ID. The
 // signed mint test checks the reported version and bytes against that contract.
-const RECOVERY_RENEW_CONTROL_READER: u32 = 2;
+const RECOVERY_LOCK_CONTROL_READER: u32 = 3;
 const CONTROL_READER_RESOURCE_TAG: &[u8; 13] = b"controlReader";
 const LEGACY_RESOURCE_ID: [u8; 32] = [0; 32];
 
@@ -92,7 +92,7 @@ fn a_late_sign_in_does_not_prove_a_wrong_clock() {
 fn control_reader_resource_id() -> [u8; 32] {
     let mut id = [0; 32];
     id[..13].copy_from_slice(CONTROL_READER_RESOURCE_TAG);
-    id[13..17].copy_from_slice(&RECOVERY_RENEW_CONTROL_READER.to_le_bytes());
+    id[13..17].copy_from_slice(&RECOVERY_LOCK_CONTROL_READER.to_le_bytes());
     id
 }
 

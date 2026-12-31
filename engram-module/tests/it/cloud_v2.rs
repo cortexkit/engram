@@ -3217,7 +3217,7 @@ const RECOVERY_NOTES: &[u8] = b"total-loss recovery fixture\n";
 
 /// Stage a legacy enrollment and publish one generation. Returns the code and
 /// keystore for recovering with the old backup code.
-async fn enroll_and_publish_for_recovery(
+pub(super) async fn enroll_and_publish_for_recovery(
     consumer: &mut tokio::net::TcpStream,
     route: (u16, u32),
     temp_dir: &std::path::Path,
@@ -3257,7 +3257,7 @@ async fn enroll_and_publish_for_recovery(
 }
 
 /// The Worker's chain, read with the account JWT, decoded and verified.
-fn worker_chain(
+pub(super) fn worker_chain(
     client: &engram_worker_harness::WorkerClient,
     account_id: [u8; 16],
 ) -> (Vec<Vec<u8>>, Vec<engram_core::control::ControlRecord>) {
@@ -4084,7 +4084,7 @@ fn assert_revocation_on_worker(
 /// B backs up a file after the rotation and restores it from the cloud byte
 /// for byte, and still restores A's pre-rotation generation.
 #[allow(clippy::too_many_arguments)]
-async fn back_up_and_restore_after_rotation(
+pub(super) async fn back_up_and_restore_after_rotation(
     consumer: &mut tokio::net::TcpStream,
     route: (u16, u32),
     temp_dir: &std::path::Path,

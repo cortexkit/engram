@@ -440,7 +440,8 @@ the intent can be retired; follow the returned message.
 ## Worker roster and recovery appends
 
 `POST /a/:id/roster` takes an enrolled device's worker token and appends only
-`RosterAdd`, `RosterRevoke`, `KeyRotate`, `RosterRekey` and `RecoveryRenew`. A recovery-authority
+`RosterAdd`, `RosterRevoke`, `KeyRotate`, `RosterRekey`, `RecoveryRenew` and
+`RecoveryLock`. A recovery-authority
 signature does not authorize a `RecoveryReset` on this route. Send the reset
 to `POST /a/:id/recovery` with the account JWT, then use `/roster` with the
 bootstrap device's worker token to append a `RosterRekey`.
@@ -463,11 +464,24 @@ retires and refunds it. All active roster computers must report control reader
 2 or later; an older, unreported or unbound reader blocks the append. The record
 uses ordinary capacity, not the recovery or rotation reserve.
 
+`RecoveryLock` (kind 9) carries an opaque vault entry: little-endian `number`
+(`u32`), `ts` (`u64`), entry length (`u32`), then exactly that many entry bytes
+(1–8,192). The active roster signer uses consecutive numbers starting at 1 in
+each history. The record leaves the roster, recovery authority, copy, and backup
+keys unchanged and uses ordinary capacity. Every active roster computer must
+report control reader 3 or later before it can be appended. This module version
+reports reader 3 and reads the record but does not write it.
+
+`GET /a/:id/state` lists the blocking computers separately in
+`recovery_renew_readers_pending` and `recovery_lock_readers_pending`. For the
+latter, an empty array means no blockers; an absent field means the Worker
+does not report readiness for `RecoveryLock`.
+
 | HTTP | Refusal code | Meaning |
 | --- | --- | --- |
 | 403 | `record_kind_not_allowed` | `/roster` does not accept `RecoveryReset` or `GcPlan`; recovery resets require the account JWT on `/recovery`. |
 | 409 | `control_chain_full` | The append has no eligible slot. The last eight of 4,096 slots are reserved for resets, rekeys, and rotations finishing a revoke by the same active signer. A reset needs two free slots; if a reset awaits confirmation, only a rekey of a pending bootstrap key can take the final slot. The refused append does not change the chain or roster. |
-| 409 | `readers_not_ready` | An active computer does not yet report a reader that understands `RecoveryRenew`. |
+| 409 | `readers_not_ready` | An active computer does not yet report a reader that understands the proposed `RecoveryRenew` or `RecoveryLock`. `detail` is `{computers: [hex pseudonym, ...]}`. |
 
 ## Removing a computer and recovery
 

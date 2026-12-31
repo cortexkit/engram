@@ -217,6 +217,10 @@ cannot decode `DeleteGenerations`, or enrolling or downgrading an Engram
 client to such a build, is unsupported. Those builds cannot read the account's
 control chain after the act is appended.
 
+On the roster route, the signed `controlReader` report gates `RecoveryRenew`
+at reader 2 and `RecoveryLock` at reader 3. The reader-3 rollout reads the new
+kind without writing it; it does not raise the minimum for either older kind.
+
 ## What a head move costs other devices
 
 Every publish begins with a sealed sync, which is JWT-free and moves the

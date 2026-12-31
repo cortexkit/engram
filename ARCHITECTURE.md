@@ -868,6 +868,12 @@ route and no implemented server reconstruction from R2 mirrors. See
   two free slots. If a bootstrap key still awaits confirmation after a reset,
   only a rekey of a pending bootstrap key may take the last slot. An exact
   replay of a committed record is not a new append.
+- **Recovery lock history.** A device-signed `RecoveryLock` (kind 9) holds
+  a vault's public recovery key entry without changing the authority, copy,
+  roster, or key epoch. The Worker admits it in ordinary slots only after
+  every active computer reports control reader 3. This version reads kind 9
+  and advertises reader 3 at sign-in but does not append it. A new history
+  starts without lock entries.
 - **Backup wipe.** `engram.backup_wipe` runs the signed `BackupWipe` act and
   resumable server wipe, then migrates the daemon's backup/session state.
   Pre-v3 accounts refuse publish, claim and session operations with

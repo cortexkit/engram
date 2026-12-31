@@ -96,7 +96,15 @@ pub enum RecordBody {
         wrapper_epoch: u32,
         ts: u64,
     },
+    /// An opaque vault entry carrying public recovery key material, not a change of authority.
+    RecoveryLock {
+        number: u32,
+        entry: Vec<u8>,
+        ts: u64,
+    },
 }
+
+const RECOVERY_LOCK_ENTRY_MAX: usize = 8_192;
 
 /// Most entries one batched lifecycle act may carry. Every list in a
 /// `LifecycleAct` is bounded by this, so the largest record (1,024 floors of
@@ -414,6 +422,7 @@ impl RecordBody {
             Self::RosterRekey { .. } => 6,
             Self::Lifecycle(_) => 7,
             Self::RecoveryRenew { .. } => 8,
+            Self::RecoveryLock { .. } => 9,
         }
     }
 }
@@ -531,6 +540,12 @@ pub fn encode_record(parent: &[u8; 32], seq: u64, signer: &[u8; 32], body: &Reco
             e.extend_from_slice(new_wrapper_ct_hash);
             e.extend_from_slice(&wrapper_epoch.to_le_bytes());
             e.extend_from_slice(&ts.to_le_bytes());
+        }
+        RecordBody::RecoveryLock { number, entry, ts } => {
+            e.extend_from_slice(&number.to_le_bytes());
+            e.extend_from_slice(&ts.to_le_bytes());
+            e.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+            e.extend_from_slice(entry);
         }
     }
     e
@@ -658,6 +673,20 @@ pub fn record_from_bytes(wire: &[u8]) -> Option<ControlRecord> {
             },
             108,
         ),
+        9 => {
+            let len = take_u32(b, 12)? as usize;
+            if !(1..=RECOVERY_LOCK_ENTRY_MAX).contains(&len) || b.len() != 16 + len {
+                return None;
+            }
+            (
+                RecordBody::RecoveryLock {
+                    number: take_u32(b, 0)?,
+                    entry: b[16..].to_vec(),
+                    ts: take_u64(b, 4)?,
+                },
+                16 + len,
+            )
+        }
         _ => return None,
     };
     if b.len() != body_len {
@@ -709,6 +738,7 @@ pub struct RosterState {
     pub wrapper_locator: [u8; 32],
     pub account_id: [u8; 16],
     pub keyset_id: [u8; 16],
+    pub last_recovery_lock_number: Option<u32>,
     /// Head hash + seq of the verified prefix.
     pub head: [u8; 32],
     pub head_seq: u64,
@@ -976,6 +1006,30 @@ impl RosterFold {
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
             }
+            RecordBody::RecoveryLock { number, entry, .. } => {
+                if !self.state.devices.contains_key(&r.signer_pubkey) {
+                    return Err(ChainError::UnauthorizedSigner { seq });
+                }
+                if self
+                    .state
+                    .last_recovery_lock_number
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    != Some(*number)
+                {
+                    return Err(ChainError::Invalid {
+                        seq,
+                        why: "recovery lock number must be consecutive, starting at one",
+                    });
+                }
+                if !(1..=RECOVERY_LOCK_ENTRY_MAX).contains(&entry.len()) {
+                    return Err(ChainError::Invalid {
+                        seq,
+                        why: "recovery lock entry must be nonempty and bounded",
+                    });
+                }
+                self.state.last_recovery_lock_number = Some(*number);
+            }
             RecordBody::RosterRekey {
                 old_pubkey,
                 new_pubkey,
@@ -1072,6 +1126,14 @@ fn replay_chain(
 /// remains valid.
 pub fn verify_chain(records: &[ControlRecord]) -> Result<RosterState, ChainError> {
     replay_chain(records, None).map(|(state, _)| state)
+}
+
+/// Entries in history order. Verify the records before trusting the entries.
+pub fn recovery_lock_entries(records: &[ControlRecord]) -> impl Iterator<Item = (u32, &[u8])> {
+    records.iter().filter_map(|record| match &record.body {
+        RecordBody::RecoveryLock { number, entry, .. } => Some((*number, entry.as_slice())),
+        _ => None,
+    })
 }
 
 /// Replay accepted history, then apply the stronger new-key admission policy
@@ -1306,6 +1368,143 @@ mod tests {
             new_wrapper_ct_hash: [0x66; 32],
             wrapper_epoch,
             ts: 4,
+        }
+    }
+
+    fn lock(number: u32) -> RecordBody {
+        RecordBody::RecoveryLock {
+            number,
+            entry: vec![number as u8],
+            ts: 4,
+        }
+    }
+
+    #[test]
+    fn recovery_lock_requires_consecutive_numbers_starting_at_one() {
+        let device = key(1);
+        let mut chain = recovery_renew_prefix(&device, &key(9));
+        for (prefix, invalid_numbers) in [(0, [0, 2]), (1, [1, 3])] {
+            for number in invalid_numbers {
+                let seq = chain.len() as u64;
+                let proposed = sign_record(
+                    record_hash(chain.last().unwrap()),
+                    seq,
+                    &device,
+                    lock(number),
+                );
+                assert!(
+                    matches!(verify_append(&chain, &proposed), Err(ChainError::Invalid { seq: bad, .. }) if bad == seq)
+                );
+                let mut history = chain.clone();
+                history.push(proposed);
+                assert!(
+                    matches!(verify_chain(&history), Err(ChainError::Invalid { seq: bad, .. }) if bad == seq)
+                );
+            }
+            extend(&mut chain, &device, lock(prefix + 1));
+        }
+        assert_eq!(
+            verify_chain(&chain).unwrap().last_recovery_lock_number,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn recovery_lock_refuses_removed_device_and_recovery_authority() {
+        let device = key(1);
+        let removed = key(2);
+        let authority = key(9);
+        let mut chain = recovery_renew_prefix(&device, &authority);
+        extend(&mut chain, &removed, lock(1));
+        extend(
+            &mut chain,
+            &device,
+            RecordBody::RosterRevoke {
+                revoked_pubkey: pk(&removed),
+                reason_class: 1,
+                ts: 5,
+            },
+        );
+        for signer in [&removed, &authority] {
+            let seq = chain.len() as u64;
+            let proposed = sign_record(record_hash(chain.last().unwrap()), seq, signer, lock(2));
+            assert_eq!(
+                verify_append(&chain, &proposed),
+                Err(ChainError::UnauthorizedSigner { seq })
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_lock_entries_are_ordered_and_leave_governance_unchanged() {
+        let device = key(1);
+        let recovery = key(9);
+        let mut original = recovery_renew_prefix(&device, &recovery);
+        let mut with_locks = original[..1].to_vec();
+        extend(&mut with_locks, &device, lock(1));
+        extend(&mut with_locks, &device, original[1].body.clone());
+        extend(&mut with_locks, &key(2), lock(2));
+        extend(&mut with_locks, &device, original[2].body.clone());
+        let renewal = renewal(pk(&key(10)), [0x55; 32], 1);
+        extend(&mut original, &device, renewal.clone());
+        extend(&mut with_locks, &device, renewal);
+
+        // Compare immediately after each lock, before a rotation or renewal
+        // could overwrite an unintended change to the authority or wrapper.
+        for (prefix_len, lock_index, number) in [(1, 1, 1), (2, 3, 2)] {
+            let before = verify_chain(&original[..prefix_len]).unwrap();
+            let head = record_hash(&with_locks[lock_index]);
+            assert_eq!(
+                roster_at(&with_locks, head).unwrap(),
+                RosterState {
+                    head,
+                    head_seq: lock_index as u64,
+                    last_recovery_lock_number: Some(number),
+                    ..before
+                }
+            );
+        }
+        let previous = verify_chain(&original).unwrap();
+        let current = verify_chain(&with_locks).unwrap();
+        assert_eq!(previous.last_recovery_lock_number, None);
+        assert_eq!(current.last_recovery_lock_number, Some(2));
+        assert_ne!(current.head, previous.head);
+        // The extra records advance the head without changing any other governance fields.
+        assert_eq!(
+            current,
+            RosterState {
+                head: record_hash(with_locks.last().unwrap()),
+                head_seq: previous.head_seq + 2,
+                last_recovery_lock_number: Some(2),
+                ..previous
+            }
+        );
+        assert_eq!(recovery_lock_entries(&original).next(), None);
+        assert_eq!(
+            recovery_lock_entries(&with_locks).collect::<Vec<_>>(),
+            vec![(1, &[1][..]), (2, &[2][..])]
+        );
+    }
+
+    #[test]
+    fn recovery_lock_rejects_bad_entry_sizes_in_typed_appends() {
+        let device = key(1);
+        let chain = vec![genesis(&device, &key(9))];
+        for len in [0, 8193] {
+            let mut candidate = chain.clone();
+            extend(
+                &mut candidate,
+                &device,
+                RecordBody::RecoveryLock {
+                    number: 1,
+                    entry: vec![0; len],
+                    ts: 2,
+                },
+            );
+            assert!(matches!(
+                verify_chain(&candidate),
+                Err(ChainError::Invalid { seq: 1, .. })
+            ));
         }
     }
 
@@ -2135,6 +2334,11 @@ mod wire_tests {
                 wrapper_epoch: 32,
                 ts: 33,
             },
+            RecordBody::RecoveryLock {
+                number: 1,
+                entry: vec![0xFF; 8192],
+                ts: 34,
+            },
         ];
         let bodies = bodies
             .into_iter()
@@ -2178,6 +2382,77 @@ mod wire_tests {
         let mut trailing = wire;
         trailing.push(0);
         assert!(record_from_bytes(&trailing).is_none());
+    }
+
+    #[test]
+    fn recovery_lock_has_exact_tag_9_wire_layout_and_length() {
+        let signer = SigningKey::from_bytes(&[1; 32]);
+        let record = sign_record(
+            [0x42; 32],
+            9,
+            &signer,
+            RecordBody::RecoveryLock {
+                number: 0x1234_5678,
+                entry: vec![0xFF, 0x00, b' '],
+                ts: 0x0123_4567_89AB_CDEF,
+            },
+        );
+        let wire = record_to_bytes(&record);
+        assert_eq!(wire[0], 9);
+        assert_eq!(
+            &wire[73..wire.len() - 64],
+            b"\x78\x56\x34\x12\xef\xcd\xab\x89\x67\x45\x23\x01\x03\0\0\0\xff\0 "
+        );
+        assert_eq!(record_from_bytes(&wire), Some(record));
+        assert!(record_from_bytes(&wire[..wire.len() - 1]).is_none());
+        let mut trailing = wire;
+        trailing.push(0);
+        assert!(record_from_bytes(&trailing).is_none());
+        for bad_len in [1_u32, 4, u32::MAX] {
+            let mut mismatch = trailing[..trailing.len() - 1].to_vec();
+            mismatch[85..89].copy_from_slice(&bad_len.to_le_bytes());
+            assert!(record_from_bytes(&mismatch).is_none());
+        }
+    }
+
+    #[test]
+    fn recovery_lock_decode_enforces_entry_size_bounds() {
+        let signer = SigningKey::from_bytes(&[1; 32]);
+        for len in [0, 1, 8192, 8193] {
+            let record = sign_record(
+                [0x42; 32],
+                9,
+                &signer,
+                RecordBody::RecoveryLock {
+                    number: 1,
+                    entry: vec![0; len],
+                    ts: 2,
+                },
+            );
+            let wire = record_to_bytes(&record);
+            assert_eq!(
+                record_from_bytes(&wire),
+                (1..=8192).contains(&len).then_some(record)
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_lock_does_not_make_unknown_kind_10_readable() {
+        let signer = SigningKey::from_bytes(&[1; 32]);
+        let record = sign_record(
+            [0x42; 32],
+            9,
+            &signer,
+            RecordBody::RecoveryLock {
+                number: 1,
+                entry: vec![0],
+                ts: 2,
+            },
+        );
+        let mut wire = record_to_bytes(&record);
+        wire[0] = 10;
+        assert!(record_from_bytes(&wire).is_none());
     }
 
     #[test]
