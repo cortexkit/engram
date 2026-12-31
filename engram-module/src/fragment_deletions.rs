@@ -257,11 +257,15 @@ pub(crate) async fn run(state: Arc<EngramState>) {
     };
     let lane = &state.fragment_deletions;
     let path = &state.connection_file_path;
-    let _ = tokio::time::timeout(DEADLINE, fragment_boxes(path, store)).await;
     let mut pause = FIRST_PAUSE;
     loop {
         let session = match connect(path).await {
-            Ok(hub) => live_watch(store, lane, Arc::new(hub)).await,
+            Ok(hub) => {
+                // Learn the box ids of today's computers while they are listed
+                // with one: a removed computer's row has only its fingerprint.
+                let _ = tokio::time::timeout(DEADLINE, fragment_boxes(path, store)).await;
+                live_watch(store, lane, Arc::new(hub)).await
+            }
             Err(Error::HubUnavailable(HubUnavailableReason::NotSetUp) | Error::HubNotGranted) => {
                 // In the absence of a hub there is no connection to keep
                 // alive. A later fragment read can check again.
