@@ -53,12 +53,29 @@ pub(super) fn receiver_jobs(conn: &rusqlite::Connection) -> rusqlite::Result<&'s
     })
 }
 
-/// Old programs can queue a receiver but cannot install a nonempty manifest:
-/// the original history tables they query no longer exist. Move that queue
-/// entry and its archive link, never its cut identifier, before installing.
+pub(super) fn requires_staging(
+    conn: &rusqlite::Connection,
+    sessions: impl IntoIterator<Item = [u8; 16]>,
+) -> rusqlite::Result<bool> {
+    let mut live = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM session_live_generations WHERE session_ref=?1)",
+    )?;
+    for session in sessions {
+        if live.query_row([session], |r| r.get(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A marked in-place receiver can write only the original history. If any
+/// chat has switched since the job was queued, move the whole job and its
+/// archive link before installing. Unmarked jobs from older programs also
+/// start staged: they could queue work but not install a nonempty manifest.
 pub(super) fn mode_for_install(
     conn: &rusqlite::Connection,
     id: [u8; 16],
+    sessions: &BTreeSet<[u8; 16]>,
 ) -> rusqlite::Result<ReceiverMode> {
     let mode = ReceiverMode::for_cut(conn, id)?;
     if mode == ReceiverMode::Staged
@@ -66,7 +83,7 @@ pub(super) fn mode_for_install(
             "SELECT EXISTS(SELECT 1 FROM session_in_place_takeovers WHERE cut_id=?1)",
             [id],
             |r| r.get(0),
-        )?
+        )? && !requires_staging(conn, sessions.iter().copied())?
     {
         return Ok(mode);
     }
@@ -76,7 +93,7 @@ pub(super) fn mode_for_install(
         [id], |r| r.get(0),
     )?;
     if dirty {
-        return Err(index_error("unmarked takeover already has a manifest"));
+        return Err(index_error("takeover already has a manifest"));
     }
     let job_columns = "cut_id,author,manifest_sha256,sealed_key,phase,job_state,manifest_verified,failure_index,failure_code,failure_detail,accept_outcome,release_outcome";
     conn.execute(&format!(
@@ -88,6 +105,10 @@ pub(super) fn mode_for_install(
     ), [id])?;
     conn.execute(
         "DELETE FROM session_archive_restore_links WHERE cut_id=?1",
+        [id],
+    )?;
+    conn.execute(
+        "DELETE FROM session_in_place_takeovers WHERE cut_id=?1",
         [id],
     )?;
     conn.execute(

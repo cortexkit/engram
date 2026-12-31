@@ -78,6 +78,64 @@ fn latch(conn: &rusqlite::Connection, session: [u8; 16], cut: [u8; 16]) -> rusql
 }
 
 #[test]
+fn an_in_place_job_can_receive_a_chat_that_was_already_received_staged() {
+    receive_a_switched_chat_again(true);
+}
+
+#[test]
+fn a_new_staged_job_can_receive_a_chat_that_was_already_received_staged() {
+    receive_a_switched_chat_again(false);
+}
+
+fn receive_a_switched_chat_again(legacy_job: bool) {
+    let dir = TestStore::new(if legacy_job {
+        "staged-receive-again-legacy"
+    } else {
+        "staged-receive-again-new"
+    });
+    let store = EngramStore::open(&dir.descriptor()).unwrap();
+    let request = HubTakeoverRequest {
+        author: [1; 16],
+        manifest_sha256: [2; 32],
+        sealed_key: vec![3; 81],
+    };
+    store.start_hub_takeover(CUT, &request, [6; 16]).unwrap();
+    assert_eq!(
+        store
+            .read_staging(|conn| ReceiverMode::for_cut(conn, CUT))
+            .unwrap(),
+        ReceiverMode::Staged
+    );
+    if legacy_job {
+        queue_mode(&store, NEXT, ReceiverMode::InPlace);
+    }
+    taken(&store, CUT, &[item(0, STREAM, &[(1, 1)], b"a")], &[b"a"]);
+    store.accept_hub_takeover(CUT).unwrap();
+    store.release_hub_takeover(CUT).unwrap();
+
+    if !legacy_job {
+        store.start_hub_takeover(NEXT, &request, [6; 16]).unwrap();
+        assert_eq!(
+            store
+                .read_staging(|conn| ReceiverMode::for_cut(conn, NEXT))
+                .unwrap(),
+            ReceiverMode::Staged
+        );
+    }
+    taken(
+        &store,
+        NEXT,
+        &[item(0, STREAM, &[(1, 1), (2, 2)], b"ab")],
+        &[b"ab"],
+    );
+    store.accept_hub_takeover(NEXT).unwrap();
+    store.release_hub_takeover(NEXT).unwrap();
+    let mut expected = engram_core::session_index::encode_record_frame(STREAM, 0, b"a").unwrap();
+    expected.extend(engram_core::session_index::encode_record_frame(STREAM, 1, b"b").unwrap());
+    assert_eq!(store.read_session_wal(SESSION, 1, 2).unwrap(), expected);
+}
+
+#[test]
 fn staged_accept_rolls_back_every_session_when_spending_the_archive_fails() {
     let dir = TestStore::new("staged-atomic-restore");
     let store = EngramStore::open(&dir.descriptor()).unwrap();

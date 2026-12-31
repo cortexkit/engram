@@ -261,14 +261,19 @@ fn new_takeover_is_staged_and_unmarked_legacy_jobs_convert_at_install() {
         records: &[],
         seq_head: 0,
     };
-    let before = store.hub_takeover(marked).unwrap();
-    assert!(matches!(store.install_hub_manifest(marked, &[item], None),
-        Err(crate::EngramStoreError::Conflict(conflict)) if conflict.reason == "cut_import_conflict"));
-    assert_eq!(store.hub_takeover(marked).unwrap(), before);
     assert_eq!(
-        store.install_hub_manifest(marked, &[], None).unwrap(),
+        store.install_hub_manifest(marked, &[item], None).unwrap(),
         HubManifestInstall::Ready
     );
+    store
+        .inner
+        .with_conn(|conn| {
+            assert!(table_rows(conn, "session_hub_takeover_jobs")?.is_empty());
+            assert!(table_rows(conn, "session_in_place_takeovers")?.is_empty());
+            assert_eq!(table_rows(conn, "session_staged_takeover_jobs")?.len(), 3);
+            Ok(())
+        })
+        .unwrap();
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }

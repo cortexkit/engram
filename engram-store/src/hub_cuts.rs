@@ -3514,18 +3514,10 @@ impl EngramStore {
                 }
                 return Ok(HubManifestInstall::Ready);
             }
-            let mode = receiver_mode::mode_for_install(conn, id)?;
+            let mode = receiver_mode::mode_for_install(conn, id, &sessions)?;
             let jobs = mode.jobs();
             let streams = mode.streams();
             for &session in &sessions {
-                let replaced: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_live_generations WHERE session_ref=?1)",
-                    params![session],
-                    |r| r.get(0),
-                )?;
-                if mode == ReceiverMode::InPlace && replaced {
-                    return Err(store_conflict("cut_import_conflict"));
-                }
                 if retention::has_compaction_plan(conn, session)? {
                     return Ok(HubManifestInstall::CompactionInFlight);
                 }
