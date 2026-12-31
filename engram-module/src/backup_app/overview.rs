@@ -92,7 +92,7 @@ impl OverviewReply {
         )
     }
 
-    fn warn_no_local_recovery_key(&mut self) {
+    pub(super) fn warn_no_local_recovery_key(&mut self) {
         let warning = RecoveryHealth::NoLocalKey.detail();
         let sentence = self.value["sentence"].as_str().map_or_else(
             || warning.to_owned(),

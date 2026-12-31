@@ -165,6 +165,11 @@ fn doctor_warns_about_no_recovery_key_from_the_state_file() {
         .contains("ck auth recovery-key import --from-other-computer"));
     assert!(has(&env.check(Mode::Full), id));
     assert_eq!(fs::read_to_string(&file).unwrap(), bytes);
+    // While the enrollment is being erased, this advice would lead nowhere.
+    let erasure = crate::keystore::erasure_path(&file);
+    fs::write(&erasure, "").unwrap();
+    assert!(!has(&env.check(Mode::Quick), id));
+    fs::remove_file(&erasure).unwrap();
 
     state["completed_recovery_check"] = json!({"at_ms": 2, "local_key_id": vec![1; 16]});
     fs::write(&file, state.to_string()).unwrap();

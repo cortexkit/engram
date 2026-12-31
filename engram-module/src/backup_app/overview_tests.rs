@@ -21,6 +21,32 @@ pub(crate) fn render_health_problem(problem: Option<Value>, causes: Vec<Cause>) 
 }
 
 #[test]
+fn no_recovery_key_warning_stands_after_a_problem_that_is_there_already() {
+    let mut reply = OverviewInputs {
+        health_problem: Some(json!({"code":"keys_missing", "sentence":"Missing keys."})),
+        health_causes: serde_json::from_value(json!([{"code":"keys_missing", "group":"sign_in"}]))
+            .unwrap(),
+        ..OverviewInputs::default()
+    }
+    .render_overview();
+    reply.warn_no_local_recovery_key();
+    let reply = with_causes(reply);
+    assert_eq!(reply["code"], "keys_missing");
+    let sentence = reply["sentence"].as_str().unwrap();
+    assert!(
+        sentence.starts_with("Missing keys. This computer has no recovery key."),
+        "{sentence}"
+    );
+    assert_eq!(
+        reply["causes"],
+        json!([
+            {"code":"keys_missing", "group":"sign_in"},
+            {"code":"recovery_key_none", "group":"not_found"},
+        ])
+    );
+}
+
+#[test]
 fn overview_causes_follow_only_the_displayed_problem() {
     for (last_backup_at, state, expected) in [
         (
