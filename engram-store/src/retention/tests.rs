@@ -227,11 +227,14 @@ fn discard_prune_resumes_from_its_saved_cursor_after_restart() {
 }
 
 #[test]
-fn inactive_cloud_discard_queues_new_work_and_upgrades_local_only_replays() {
-    for replay in [true, false] {
+fn cloud_discard_without_a_live_lease_queues_new_work_and_upgrades_local_only_replays() {
+    for (held, replay) in [LeaseState::Inactive, LeaseState::LocalOnly]
+        .into_iter()
+        .flat_map(|held| [(held, true), (held, false)])
+    {
         let f = Fixture::new();
         let s = &f.store;
-        lease(s, LeaseState::Inactive);
+        lease(s, held);
         append(s, STREAM, b"already durable");
         if replay {
             s.discard_session_stream(SESSION, STREAM, false, false)
@@ -246,7 +249,7 @@ fn inactive_cloud_discard_queues_new_work_and_upgrades_local_only_replays() {
         );
         assert!(
             s.session_discard_upload_pending(SESSION).unwrap(),
-            "replay={replay}"
+            "{held:?} replay={replay}"
         );
         assert_eq!(
             s.session_cloud_discard_target(SESSION, STREAM).unwrap(),
