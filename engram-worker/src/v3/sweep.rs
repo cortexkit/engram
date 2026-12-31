@@ -1474,6 +1474,14 @@ async fn scan_step<B: SqlBackend + 'static>(
             #[cfg(feature = "test-hooks")]
             super::hooks::after_await(account, super::hooks::CrashPoint::R2Delete)
                 .map_err(error)?;
+            #[cfg(feature = "test-hooks")]
+            if account.v3_hooks.borrow().verification_head_pause_only == Some(d.batch_id) {
+                account
+                    .test_verification_head_pause
+                    .wait()
+                    .await
+                    .map_err(error)?;
+            }
             let frozen = account.sweep_frozen().await.map_err(error)?;
             #[cfg(feature = "test-hooks")]
             super::hooks::after_await(account, super::hooks::CrashPoint::VerificationIntentFence)

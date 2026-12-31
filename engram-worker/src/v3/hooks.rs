@@ -141,6 +141,8 @@ enum Command {
     ResolutionPause {
         armed: Option<bool>,
     },
+    /// Pause after a HEAD of the deletion history, of every member or `only`
+    /// one; a batch's id in `only` pauses after its intent is deleted instead.
     VerificationHeadPause {
         armed: Option<bool>,
         only: Option<engram_core::cloud::v3::Id>,
@@ -232,8 +234,9 @@ pub(crate) async fn dispatch<B: SqlBackend + 'static>(
                         controls.verification_heads_received = 0;
                         controls.verification_head_pause_only = only;
                     }
-                    account.test_verification_head_pause.control(armed);
+                    let entered = account.test_verification_head_pause.control(armed);
                     return Response::from_json(&serde_json::json!({
+                        "entered": entered,
                         "started": controls.verification_heads_started,
                         "received": controls.verification_heads_received,
                     }));

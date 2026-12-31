@@ -285,6 +285,56 @@ fn v3_sweep_deletes_once_and_verifies_next_scan() {
 }
 
 #[test]
+fn v3_sweep_verification_drops_what_another_batch_had_observed() {
+    let (_h, t) = setup();
+    t.prepare_verification(260);
+    let mut old = t.inspect()["progress"].clone();
+    old["verified_members"] = json!((1000..1016)
+        .map(|i| json!([verification_id(i), null]))
+        .collect::<Vec<_>>());
+    t.sql(format!("UPDATE v2_tasks SET cursor='{old}' WHERE kind=110"));
+    t.run("Scan");
+    let progress = t.inspect()["progress"].clone();
+    assert_eq!(progress["verified_members"].as_array().unwrap().len(), 250);
+    t.run("Scan");
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+}
+
+#[test]
+fn v3_sweep_verification_keeps_the_history_when_a_wipe_starts_during_the_intent_delete() {
+    let (_h, t) = setup();
+    let intent = t.prepare_verification(35);
+    let pause = |armed| {
+        expect(
+            &t.hook(
+                json!({"operation":"verification_head_pause","armed":armed,"only":vec![90; 16]}),
+            ),
+            200,
+        )
+    };
+    pause(Some(true));
+    std::thread::scope(|scope| {
+        let scan = scope.spawn(|| t.phase("Scan"));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pause(None)["entered"] != true {
+            assert!(
+                std::time::Instant::now() < until,
+                "the intent wasn't deleted"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        t.sql("UPDATE v2_registers SET backup_wiping=1 WHERE id=1");
+        pause(Some(false));
+        expect(&scan.join().unwrap(), 200);
+    });
+    assert!(!t.exists(&intent));
+    assert_eq!(t.count("v3_deletion_batches"), 1);
+    t.sql("UPDATE v2_registers SET backup_wiping=0 WHERE id=1");
+    t.run("Scan");
+    assert_eq!(t.count("v3_deletion_batches"), 0);
+}
+
+#[test]
 fn v3_sweep_verified_intent_delete_is_retried_before_row_removal() {
     let (_h, t) = setup();
     t.prepare_delete();
