@@ -255,6 +255,11 @@ impl<'a> UploadLanes<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn most_at_once(&self) -> usize {
+        self.limit.current()
+    }
+
     /// Upload every object in `batch`, calling `confirmed` on this thread as
     /// soon as each one is stored.
     ///

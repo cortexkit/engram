@@ -1093,6 +1093,26 @@ fn a_publish_regains_its_lanes_after_stray_lost_connections() {
     assert_eq!(most(&after_drop[after_drop.len() - 80..]), UPLOAD_LANES);
 }
 
+/// Eight lanes that wait for two places would use up their own time limits.
+#[test]
+fn a_priority_refused_during_a_backup_leaves_two_lanes_for_its_rest() {
+    let (_edge, url) = Edge::answering(|_, _| PutReply::Stored);
+    let target = CloudTarget::new(url, "unused".into(), None);
+    *target.mint_creds.lock().unwrap() = Some(credentials_at_head([3; 32]));
+    let wire = CutOffClient::new().unwrap();
+    with_one_object_per_lane(&target, &wire, |lanes, objects| {
+        lanes
+            .send(&objects[..1], |_| Ok(()), Pause::default)
+            .unwrap();
+        assert_eq!(lanes.most_at_once(), UPLOAD_LANES);
+        wire.refuse_priority_for_test();
+        lanes
+            .send(&objects[1..], |_| Ok(()), Pause::default)
+            .unwrap();
+        assert_eq!(lanes.most_at_once(), 2);
+    });
+}
+
 /// Send one small object per lane through `UploadLanes` alone.
 fn send_one_object_per_lane(target: &CloudTarget) -> (usize, Result<(), CloudError>) {
     let (confirmed, sent) = send_one_object_per_lane_until(target, Pause::default);
@@ -1107,6 +1127,26 @@ fn send_one_object_per_lane_until(
     target: &CloudTarget,
     pause: impl FnMut() -> Pause,
 ) -> (usize, Result<Sent, CloudError>) {
+    let mut confirmed = 0;
+    let wire = CutOffClient::new().unwrap();
+    let result = with_one_object_per_lane(target, &wire, |lanes, objects| {
+        lanes.send(
+            objects,
+            |_| {
+                confirmed += 1;
+                Ok(())
+            },
+            pause,
+        )
+    });
+    (confirmed, result)
+}
+
+fn with_one_object_per_lane<T>(
+    target: &CloudTarget,
+    wire: &CutOffClient,
+    test: impl FnOnce(&mut UploadLanes<'_>, &[PendingUpload<'_>]) -> T,
+) -> T {
     let (directory, publication) = Publication::staged("mint", &[100; UPLOAD_LANES]);
     let claims: Vec<_> = (0..UPLOAD_LANES)
         .map(|n| {
@@ -1127,23 +1167,15 @@ fn send_one_object_per_lane_until(
             claim_expires_at: now_ms() + 3_600_000,
         })
         .collect();
-    let mut confirmed = 0;
-    let result = UploadLanes::new(
+    let staging = directory.0.join("staging");
+    let mut lanes = UploadLanes::new(
         target,
-        &CutOffClient::new().unwrap(),
-        &directory.0.join("staging"),
+        wire,
+        &staging,
         (MANIFEST_ID, Bytes::new()),
         UploadPolicy::current(),
-    )
-    .send(
-        &pending,
-        |_| {
-            confirmed += 1;
-            Ok(())
-        },
-        pause,
     );
-    (confirmed, result)
+    test(&mut lanes, &pending)
 }
 
 /// A moment so long ago that an upload asked to stop then has used up its time.

@@ -74,3 +74,14 @@ fn our_own_sentence_for_a_failed_read_keeps_the_proxys_fault() {
     assert_eq!(name_local_fault(refusal).0, "cloud_proxy_sign_in");
     assert_eq!(read_failure(&lost("reset".into()), sentence), sentence);
 }
+
+#[test]
+fn an_upload_that_gives_up_on_the_proxy_names_the_proxy() {
+    let waited_too_long = ProxyUnavailable(std::io::ErrorKind::TimedOut.into());
+    assert_eq!(
+        LocalFault::of(&waited_too_long),
+        Some(LocalFault::Unreachable)
+    );
+    let from_the_server: std::io::Error = std::io::ErrorKind::TimedOut.into();
+    assert_eq!(LocalFault::of(&from_the_server), None);
+}

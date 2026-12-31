@@ -308,3 +308,70 @@ fn learns_a_faster_route_without_waiting_for_the_old_minimum_to_expire() {
         Duration::from_millis(10)
     );
 }
+
+/// Not the shared one, which the uploads of other tests use at the same time.
+fn own_priority() -> Arc<Priority> {
+    Arc::new(Priority {
+        unavailable: false.into(),
+        linux: Pacing(Arc::new(Mutex::new(Controller {
+            sockets: HashMap::new(),
+            next_id: 0,
+            rate: START,
+            phase: Phase::Probe,
+            sampled_at: None,
+            last_cut: None,
+        }))),
+    })
+}
+
+#[tokio::test]
+async fn the_system_is_told_the_share_of_every_open_connection() {
+    use engram_module::upload_socket::pacing_rate;
+    let priority = own_priority();
+    let sockets = [(); 3].map(|()| TcpSocket::new_v4().unwrap());
+    let mut open: Vec<_> = sockets
+        .iter()
+        .map(|socket| priority.linux.register(socket, &priority).unwrap())
+        .collect();
+    let told = |sockets: &[TcpSocket]| -> u64 {
+        sockets
+            .iter()
+            .map(|socket| pacing_rate(socket.as_fd()).unwrap())
+            .sum()
+    };
+    assert_eq!(told(&sockets), u64::from(START));
+    // A closed connection leaves its share to the others.
+    open.pop();
+    assert_eq!(told(&sockets[..2]), u64::from(START));
+}
+
+#[tokio::test]
+async fn an_idle_connection_says_nothing_about_the_line() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let priority = own_priority();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = TcpSocket::new_v4().unwrap();
+    let _open = priority.linux.register(&socket, &priority).unwrap();
+    let mut stream = socket
+        .connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut edge, _) = listener.accept().await.unwrap();
+    stream.write_all(b"object").await.unwrap();
+    edge.read_exact(&mut [0; 6]).await.unwrap();
+    edge.write_all(b"ok").await.unwrap();
+    stream.read_exact(&mut [0; 2]).await.unwrap();
+
+    let start = Instant::now();
+    let rate_at = |ms| {
+        let mut controller = priority.linux.0.lock().unwrap();
+        controller.sample(start + Duration::from_millis(ms));
+        controller.rate
+    };
+    let while_it_sent = rate_at(0);
+    assert!(while_it_sent > START);
+    // Without this, a rest between two batches would let the rate grow until
+    // the next one floods the line.
+    assert_eq!(rate_at(200), while_it_sent);
+    assert_eq!(rate_at(400), while_it_sent);
+}
