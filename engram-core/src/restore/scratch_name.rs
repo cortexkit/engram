@@ -93,3 +93,44 @@ fn sibling_name(name: &OsStr, run_name: &str) -> OsString {
     sibling.push(run_name);
     sibling
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_names_with_the_same_start_get_folders_of_their_own() {
+        let parent = std::env::temp_dir();
+        let run = "0".repeat(32);
+        let long = "n".repeat(240);
+        let folder = |name: &str| target_scratch_dir(&parent.join(name), &run).unwrap();
+        let (one, other) = (folder(&format!("{long}x")), folder(&format!("{long}y")));
+        assert_ne!(one, other);
+        for folder in [one, other] {
+            let name = folder.file_name().unwrap();
+            assert!(name.len() <= MAX_COMPONENT);
+            assert!(is_target_scratch_name(name));
+        }
+    }
+
+    #[test]
+    fn a_recorded_folder_is_accepted_under_its_older_long_name_only() {
+        let parent = std::env::temp_dir();
+        let run = "0".repeat(32);
+        let name = "n".repeat(240);
+        let target = parent.join(&name);
+        let accepts = |recorded: &Path| validate_target_scratch_dir(&target, &run, recorded);
+        accepts(&target_scratch_dir(&target, &run).unwrap()).unwrap();
+        // Too long to exist here, so only its name can be checked.
+        let older = parent.join(sibling_name(OsStr::new(&name), &run));
+        assert!(!matches!(
+            accepts(&older),
+            Err(RestoreError::ValidationFailed(_))
+        ));
+        let foreign = parent.join(sibling_name(OsStr::new("another"), &run));
+        assert!(matches!(
+            accepts(&foreign),
+            Err(RestoreError::ValidationFailed(_))
+        ));
+    }
+}

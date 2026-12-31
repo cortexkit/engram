@@ -103,6 +103,20 @@ fn putting_the_original_back_does_not_replace_a_new_save() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_to_an_empty_folder_is_not_an_empty_folder() {
+    let base = tempdir("empty-folder-link");
+    let (empty, full, link) = (base.join("empty"), base.join("full"), base.join("link"));
+    fs::create_dir(&empty).unwrap();
+    fs::create_dir_all(full.join("child")).unwrap();
+    std::os::unix::fs::symlink(&empty, &link).unwrap();
+    assert!(rollback::is_real_empty_dir(&empty));
+    assert!(!rollback::is_real_empty_dir(&full));
+    assert!(!rollback::is_real_empty_dir(&link));
+    fs::remove_dir_all(base).unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn retention_rename_exdev_falls_back_during_install() {
