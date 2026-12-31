@@ -448,15 +448,8 @@ case "$suite" in
     cargo test -p engram-worker --lib --test it --locked
     ;;
   worker-real)
-    if [ "$mode" = full ]; then
-      cargo test -p engram-worker --test real_worker_e2e --locked -- --test-threads=1
-    else
-      for test in \
-        required_runtime_mode_missing_exits_nonzero \
-        destructive_lifecycle_acts_need_a_device_signature; do
-        exact_test engram-worker real_worker_e2e "$test"
-      done
-    fi
+    # One Worker serves these tests in turn; all of them take about three minutes.
+    cargo test -p engram-worker --test real_worker_e2e --locked -- --test-threads=1
     ;;
   worker-targets)
     # The cloud side's own rules, against the real local Worker: publish, quota,

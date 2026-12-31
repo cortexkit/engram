@@ -840,8 +840,9 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
     // Keyed floors add v3_entry_floors and v3_floor_migration (2 each), and
     // the active-rank and active-entry indexes (1 each). The cold wrapper
     // recovery probes also change the read count. The quota-audit sequence
-    // adds one column and its purge trigger, installed once on genesis.
-    assert_bounded(created.row_counters(), 18, 136, "lifecycle genesis")?;
+    // adds one column and its purge trigger, installed once on genesis. The
+    // indexes over set-aside chats and their receipts bring it to 137.
+    assert_bounded(created.row_counters(), 18, 137, "lifecycle genesis")?;
 
     let state = client.state(account)?;
     assert_response(&state, 200, "state after genesis")?;
@@ -3386,11 +3387,13 @@ fn invocation_row_log_includes_consumed_sql_and_kv(
                         "invocation SQL reads did not include route reads: {record}"
                     ));
                 }
-                for key in ["writes", "stmts", "kv_ops"] {
+                for key in ["stmts", "kv_ops"] {
                     if record[key].as_u64().unwrap_or(0) == 0 {
                         return Err(format!("invocation {key} was empty: {record}"));
                     }
                 }
+                // Usage of a request that only reads waits in memory.
+                assert_equal(record["writes"].as_u64(), Some(0), "writes of a read")?;
                 assert_equal(
                     record["outcome"].as_str(),
                     Some("complete"),
@@ -3906,8 +3909,7 @@ fn quiet_zero_storage_advances_the_ledger_and_old_empty_batches_back_off(
     let harness = harness.lock()?;
     let account = Account::create(&harness, 0xc7, 1_000_000)?;
     stub(&account, "reset", serde_json::json!({}))?;
-    let first = hour_of(now_ms()) + HOUR_MS + 60_000;
-    quiet_drain(&account, first)?;
+    let first = settled_drain(&account)?;
     for hour in 1..=2 {
         let at = first + hour * HOUR_MS;
         let report = quiet_drain(&account, at)?;
@@ -3958,8 +3960,7 @@ fn quiet_zero_storage_advances_the_ledger_and_old_empty_batches_back_off(
 
     let old = Account::create(&harness, 0xc8, 1_000_000)?;
     stub(&old, "rules", serde_json::json!({"emptyBatch": "reject"}))?;
-    let first = hour_of(now_ms()) + HOUR_MS + 60_000;
-    quiet_drain(&old, first)?;
+    let first = settled_drain(&old)?;
     let second = first + HOUR_MS;
     let report = quiet_drain(&old, second)?;
     assert_equal(
@@ -4005,6 +4006,16 @@ fn quiet_drain(account: &Account, now: u64) -> Result<serde_json::Value, String>
     )?;
     assert_response(&response, 200, "quiet usage drain")?;
     Ok(response.json()?["report"].clone())
+}
+
+/// Drain until nothing of the account's creation is left, and return the time
+/// of the last drain. The first one writes down what was still counted in
+/// memory, as usage of its own hour, and the next one sends that.
+fn settled_drain(account: &Account) -> Result<u64, String> {
+    let first = hour_of(now_ms()) + HOUR_MS + 60_000;
+    quiet_drain(account, first)?;
+    quiet_drain(account, first + HOUR_MS)?;
+    Ok(first + HOUR_MS)
 }
 
 /// Drain one more hour: a request made now counts into the open hour, and

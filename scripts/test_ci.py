@@ -222,14 +222,11 @@ if "--exact" in args:
                 tests = [args for args in run("module-it", mode) if args[0] == "test"]
                 self.assertEqual(tests, [["test", "-p", "engram-module", "--test", "it", "--locked",
                                           "--", "--test-threads=1"]])
-            smoke = [args for args in run("worker-real", "fast") if "--exact" in args]
-            self.assertEqual(len(smoke), 2)
-            for args in smoke:
-                self.assertIn("--test-threads=1", args)
-            full = run("worker-real", "full")[-1]
-            self.assertNotIn("--skip", full)
-            self.assertNotIn("--exact", full)
-            self.assertIn("--test-threads=1", full)
+            for mode in ("fast", "full"):
+                real = run("worker-real", mode)[-1]
+                self.assertNotIn("--skip", real)
+                self.assertNotIn("--exact", real)
+                self.assertIn("--test-threads=1", real)
 
     def test_every_test_file_runs_in_some_suite(self):
         script = (ROOT / "scripts/ci-tests.sh").read_text()
@@ -244,8 +241,11 @@ if "--exact" in args:
             cargo = Path(tmp) / "cargo"
             cargo.write_text("#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out'\n")
             cargo.chmod(0o755)
-            result = subprocess.run(["bash", str(ROOT / "scripts/ci-tests.sh"), "worker-real"], capture_output=True, text=True,
-                                    env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
+            cache = Path(tmp) / "cache"
+            cache.mkdir()
+            result = subprocess.run(["bash", str(ROOT / "scripts/ci-tests.sh"), "worker-prep"], capture_output=True, text=True,
+                                    env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
+                                             ENGRAM_ALLOW_WORKER_RUNTIME_SKIP="0", ENGRAM_TEST_WORKER_BUILD_CACHE=str(cache)))
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("didn't run", result.stderr)
 

@@ -25,8 +25,8 @@ On every branch push and pull request:
 - Parallel tests: core (including database and integration tests), store,
   module units except `tests::fold_scale_worker::` (8 parts), the complete
   `module-it` suite (8 parts), other module integration targets (2 parts), Worker native
-  units/integration, real-Worker smoke, every other Worker test file (4 parts), and
-  the Worker harness.
+  units/integration, the Worker scenarios of `real_worker_e2e`, every other Worker
+  test file (4 parts), and the Worker harness.
 - The module unit jobs also check that `ck-engram --version` prints the expected
   version with an optional Git commit suffix.
 
@@ -38,9 +38,7 @@ list and take turns picking from the sorted names; `module-targets` and
 `worker-targets` deal out whole test files instead, and find them in the package's
 `tests` folder, so a new file runs without being listed anywhere. Without a part, the script runs the whole selected
 slice. Module integration tests still run one at a time
-within each job. Worker smoke checks required-runtime refusal and device
-signatures, using `--exact` selection, and fails when a named test didn't run. Runtime skipping
-stays disabled.
+within each job. Runtime skipping stays disabled.
 
 For a bug fix, add a test that fails without the fix and record that failure once
 in the worker's delivery evidence. During development, run only the tests for the
@@ -55,7 +53,7 @@ then `npm ci --ignore-scripts`; `node_modules` is not treated as a lockfile chec
 
 `full-tests.yml` runs nightly at 02:17 UTC and on demand. It runs each suite
 without parts using `bash scripts/ci-tests.sh <suite> full`: no unit scale
-exclusion or real-Worker smoke selection. `module-it` runs the same test selection
+exclusion. `module-it` runs the same test selection
 as default CI. Ignored tests retain their existing semantics; live-cloud tests
 still require explicit setup.
 Module integration and real-Worker suites run with one test thread to avoid
