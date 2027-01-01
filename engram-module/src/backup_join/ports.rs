@@ -38,6 +38,10 @@ pub(crate) struct ComputerList {
 pub(crate) struct ListedComputer {
     pub(crate) machine_id: String,
     pub(crate) fingerprint: String,
+    #[serde(default, deserialize_with = "optional_account_id")]
+    account_id: Option<[u8; 16]>,
+    #[serde(default, deserialize_with = "optional_account_id")]
+    left_account_id: Option<[u8; 16]>,
     enrollment_id: Option<String>,
     pub(super) name: Option<String>,
     verified_by_person: Option<bool>,
@@ -51,6 +55,14 @@ pub(crate) struct ListedComputer {
     pair_again: bool,
     pub(crate) connected: Option<bool>,
     pub(crate) last_seen_ms: Option<u64>,
+}
+
+fn optional_account_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<[u8; 16]>, D::Error> {
+    Ok(Value::deserialize(deserializer)?
+        .as_str()
+        .and_then(engram_core::ulid::decode))
 }
 
 #[derive(Deserialize)]
@@ -191,6 +203,12 @@ impl ListedComputer {
 }
 
 impl ComputerList {
+    /// Only the entries about this computer say where it belongs. Peers and
+    /// removals describe the inventory, not this computer's account.
+    pub(crate) fn own_account(&self) -> (Option<[u8; 16]>, Option<[u8; 16]>) {
+        (self.here.account_id, self.here.left_account_id)
+    }
+
     pub(crate) fn same_account(&self) -> impl Iterator<Item = &ListedComputer> {
         std::iter::once(&self.here).chain(self.computers.iter().filter(|row| row.eligible()))
     }

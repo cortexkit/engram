@@ -15,6 +15,10 @@ unchanged and describe the pre-setup fields.
 the backup and fell out of it: its current setup, with the way back in. `when` is
 not part of a reply: it says when the state comes.
 
+`account-changed.json` records overview when the computer left the backup
+account, after it joined another account with or without a backup, and after
+it returned to its backup account.
+
 `invitation.json` records the Desktop-only `setup.invitation` field on overview
 replies and items from an already-open overview watch. It distinguishes pending
 or invalid evidence from a definite invitation or refusal. A fresh eligibility

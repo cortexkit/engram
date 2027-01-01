@@ -135,6 +135,69 @@ fn held_fixture(plane: u64, id: [u8; 16]) -> Option<SessionFixFixture> {
 }
 
 #[test]
+fn the_new_backup_receives_chats_written_before_and_after_leaving_the_old_account() {
+    use crate::backup_join::ports::computers_test_transport::Computers;
+    use crate::enrollment::account_change::tests::{apply, install, recording, NEW, OLD};
+
+    let _kdf = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((worker, source_path, source, target, _)) = held_fixture(3, NEW) else {
+        return;
+    };
+    let (path, receiver) = ceremony_test_state();
+    let continued = [0x62; 16];
+    let started_after_leaving = [0x63; 16];
+    admit(&receiver, continued, A, 0, b"before").unwrap();
+    install(&receiver, OLD);
+    apply(&receiver, recording("in_another_account"));
+    admit(&receiver, continued, A, 6, b"after").unwrap();
+    admit(&receiver, started_after_leaving, A, 0, b"new chat").unwrap();
+
+    let computers = Computers::install();
+    computers.answer(recording("in_another_account"));
+    receiver.set_old_setup_aside_for(Some(NEW)).unwrap();
+    let new_keys = source.enrollment().unwrap();
+    assert_eq!(new_keys.account_id, NEW);
+    receiver
+        .keystore
+        .as_ref()
+        .unwrap()
+        .install(&new_keys)
+        .unwrap();
+    receiver.settings.test_cloud_url(&worker.base_url());
+    receiver.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+
+    for (chat, expected) in [
+        (continued, b"beforeafter".as_slice()),
+        (started_after_leaving, b"new chat".as_slice()),
+    ] {
+        let (_, token) =
+            read_current_session_token(&target, &new_keys, chat, crate::ObjectReadCaller::Other)
+                .unwrap()
+                .expect("the new account has this chat");
+        let mut bytes = Vec::new();
+        session::state::visit_records(
+            &target,
+            &new_keys,
+            &token.body,
+            None,
+            crate::ObjectReadCaller::Other,
+            |_, record| {
+                assert_eq!(record.stream, A);
+                bytes.extend(record.bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes, expected);
+    }
+    close_state_and_remove_dir(receiver, &path);
+    close_state_and_remove_dir(source, &source_path);
+}
+
+#[test]
 fn later_enrollment_scheduler_publishes_local_writes_and_a_floor_only_stream() {
     let _kdf = kdf();
     let _serial = SESSION_FIX_TESTS

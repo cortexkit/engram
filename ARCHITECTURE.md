@@ -1152,6 +1152,18 @@ route and no implemented server reconstruction from R2 mirrors. See
   that nobody has to call unenroll to finish it. The attestation of a new
   account is saved after that, so a draft with one never lies beside an older
   enrollment, and one without was never sent.
+- **A computer that left the account.** Engram reads `callosum.computers_read`
+  at startup and when it checks every five minutes for computers removed from
+  the account. An explicit `self.account_id` matching the backup's account means
+  it belongs there. A different `self.account_id`, or `self.left_account_id`
+  matching the backup's account with no current account, means it left. Missing
+  information changes nothing. The verdict is held in memory; uploads give the
+  first read at most one minute. After a departure, Engram uses the same local-only
+  paths as for a deleted account, stops uploads as at a pause, and stops renewing
+  the device lease. It reports `account_changed` rather than saying the account
+  was deleted. Connected Devices, not the backup cloud, must confirm the
+  departure before the old setup is set aside. Returning to the backup account
+  clears the verdict and resumes backup, subject to the backup's own roster.
 - **Earlier keys.** The vault item `earlier-keys` (`keystore/earlier_keys.rs`)
   holds the backup keys of enrollments that were set aside, or replaced by one
   with another keyset, each with its account and keyset id. A new enrollment

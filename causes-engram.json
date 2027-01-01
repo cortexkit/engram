@@ -3,6 +3,11 @@
   "owner": "engram",
   "causes": [
     {
+      "code": "account_changed",
+      "group": "permission",
+      "about": "This computer isn't in the account of its backups any more, so it stopped backing up. The backups made before stay in that account."
+    },
+    {
       "code": "account_gone",
       "group": "not_found",
       "about": "The backup account and its cloud copies were deleted. This computer has stopped making backups. Keep your original files. Set up backup again to protect new changes."

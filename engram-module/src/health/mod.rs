@@ -313,6 +313,7 @@ pub(crate) struct HealthSnapshot {
     pub(crate) unfinished_join: Option<String>,
     /// The backup account doesn't exist any more.
     pub(crate) account_gone: bool,
+    pub(crate) account_changed: Option<crate::enrollment::account_change::MovedTo>,
     /// A computer was removed, and the backup keys haven't changed since.
     pub(crate) key_change_owed: Option<crate::enrollment::key_change::OwedKeyChange>,
     pub(crate) staged: u64,
@@ -1874,6 +1875,7 @@ impl EngramState {
             && !snap.keys_out_of_date
             && !removed
             && !snap.account_gone
+            && snap.account_changed.is_none()
             && key_change_owed.is_none()
             && !account_removal_ambiguous
             && !wrong_recovery_lock
@@ -1965,7 +1967,11 @@ impl EngramState {
             detail = format!("{sentence} {detail}");
             summary_reasons.insert(0, sentence.into());
         }
-        if let Some(notice) = snap.upload_lapses.notice().filter(|_| !snap.account_gone) {
+        if let Some(notice) = snap
+            .upload_lapses
+            .notice()
+            .filter(|_| !snap.account_gone && snap.account_changed.is_none())
+        {
             detail = format!("{detail} {notice}");
             summary_reasons.push(notice);
         }
@@ -2023,6 +2029,11 @@ impl EngramState {
         {
             detail = format!("{ACCOUNT_GONE_SENTENCE} {detail}");
             summary_reasons.insert(0, ACCOUNT_GONE_SENTENCE.into());
+        }
+        if let Some(place) = snap.account_changed {
+            let sentence = place.sentence();
+            detail = format!("{sentence} {detail}");
+            summary_reasons.insert(0, sentence.into());
         }
         if let Some(reason) = &config_error {
             detail = format!("Settings are invalid: {reason}. {detail}");
@@ -2091,7 +2102,10 @@ impl EngramState {
                 .then_some(("cloud_config_invalid", detail.as_str())),
         );
         problems.classified(
-            ((snap.enrolled || overview.is_some()) && !check_cloud_configured).then_some((
+            ((snap.enrolled || overview.is_some())
+                && !check_cloud_configured
+                && snap.account_changed.is_none())
+            .then_some((
                 crate::backup_app::NO_CLOUD_CODE,
                 crate::backup_app::NO_CLOUD_SENTENCE,
             )),
@@ -2116,6 +2130,10 @@ impl EngramState {
                 (!ambiguities.is_empty()).then_some(("restore_recovery_pending", detail)),
             );
             problems.classified(keystore_unreadable.then_some(("keystore_unreadable", detail)));
+            problems.classified(
+                snap.account_changed
+                    .map(|place| (crate::enrollment::account_change::CODE, place.sentence())),
+            );
             problems.classified(
                 snap.account_gone
                     .then_some((ACCOUNT_GONE_CODE, ACCOUNT_GONE_SENTENCE)),
@@ -3019,6 +3037,7 @@ impl EngramState {
                     .locally_held_containers()
                     .is_ok_and(|sessions| !sessions.is_empty())
             });
+        let account_changed = self.backup_account_changed();
         let snapshot = HealthSnapshot {
             account_id: enrollment
                 .as_ref()
@@ -3074,9 +3093,12 @@ impl EngramState {
                     let listed = &enrolled.state.roster_devices;
                     crate::backup_join::left_on_list(self.store.as_ref()?, listed)
                 }),
-            account_gone: enrollment
-                .as_ref()
-                .is_some_and(|enrollment| enrollment.state.cloud_purged),
+            account_gone: enrollment.as_ref().is_some_and(|enrollment| {
+                enrollment.state.cloud_purged && account_changed.is_none()
+            }) && self
+                .disconnected_backup_problem(None)
+                .is_some_and(|(code, _)| code == ACCOUNT_GONE_CODE),
+            account_changed,
             key_change_owed: enrollment
                 .as_ref()
                 .and_then(|enrollment| self.owed_key_change(&enrollment.state)),

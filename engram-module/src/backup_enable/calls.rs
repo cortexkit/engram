@@ -328,6 +328,12 @@ fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
 /// The setup of a computer without an enrollment. One that is just getting back
 /// in has none, either, until its new keys are in the vault.
 pub(crate) fn off_setup(state: &EngramState) -> Setup {
+    if !state.backup_setup.busy()
+        && state.backup_account_changed()
+            == Some(crate::enrollment::account_change::MovedTo::NoAccount)
+    {
+        return Setup::new(State::NeedsAccount);
+    }
     let getting_back = !state.backup_setup.joining()
         && state
             .keystore

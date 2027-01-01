@@ -32,6 +32,14 @@ impl CloudTarget {
         self
     }
 
+    pub(crate) fn with_default_upload_stop(
+        mut self,
+        stop: impl FnOnce() -> std::sync::Arc<crate::upload_gate::UploadStop>,
+    ) -> Self {
+        self.upload_stop.get_or_insert_with(stop);
+        self
+    }
+
     pub(super) fn refuse_stopped_upload(&self) -> Result<(), CloudError> {
         match self.upload_stop.as_ref().and_then(|stop| stop.since()) {
             Some(_) => Err(CloudError::SteppedAside),

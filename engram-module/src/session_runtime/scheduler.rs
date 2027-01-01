@@ -795,6 +795,9 @@ impl EngramState {
         let Some(ks) = self.enrollment() else {
             return Outcome::RetrySetup;
         };
+        if ks.cloud_purged {
+            return Outcome::Idle;
+        }
         // An inherited row can still say Active after its previous process
         // has stopped. Only restart recovery may reconcile that row. In
         // particular, a failed renewal must not demote it while recovery is

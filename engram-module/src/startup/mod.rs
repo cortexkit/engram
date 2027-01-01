@@ -59,6 +59,11 @@ pub(crate) fn start_store_tasks(
     data_dir: Option<PathBuf>,
 ) -> Vec<JoinHandle<()>> {
     vec![
+        background_task(
+            "first backup account check",
+            Arc::clone(state),
+            enrollment::account_change::check_at_startup,
+        ),
         backup_enable::start_recovery(state),
         tokio::spawn(Arc::clone(state).retry_vault()),
         tokio::spawn(enrollment::replace::resume(Arc::clone(state))),

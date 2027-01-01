@@ -1,3 +1,4 @@
+pub(crate) mod account_change;
 pub(crate) mod account_gone;
 pub(crate) mod account_removal;
 mod approval;

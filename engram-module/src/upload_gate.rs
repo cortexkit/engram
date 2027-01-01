@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 /// first one in this order counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UploadHold {
+    /// Connected Devices says this computer no longer belongs to the backup.
+    AccountChanged,
+    /// Give Connected Devices its first chance to answer before sending data.
+    CheckingAccount,
     /// The person paused backups.
     Paused,
     /// The cloud refused an upload for lack of credit, and it isn't time to
@@ -31,6 +35,8 @@ impl UploadHold {
     /// The code that the overview has for the same state.
     pub(crate) fn code(self) -> &'static str {
         match self {
+            Self::AccountChanged => crate::enrollment::account_change::CODE,
+            Self::CheckingAccount => "checking_account",
             Self::Paused => backup_app::pause::PAUSED,
             Self::OutOfCredit => credit::PAUSED,
             Self::MeteredNetwork => backup_app::METERED_CODE,
@@ -44,6 +50,7 @@ pub(crate) struct UploadGate {
     signals: Arc<SignalsSnapshot>,
     settings: Arc<settings::Current>,
     credit: credit::Tracker,
+    membership: crate::enrollment::membership::Membership,
     store: Option<EngramStore>,
 }
 
@@ -61,7 +68,11 @@ impl UploadGate {
     }
 
     fn answer(&self, account: [u8; 16], metered: impl FnOnce() -> bool) -> Option<UploadHold> {
-        if self.paused(account) {
+        if self.membership.account_holds_uploads(account) {
+            Some(UploadHold::AccountChanged)
+        } else if self.membership.waiting_at_startup() {
+            Some(UploadHold::CheckingAccount)
+        } else if self.paused(account) {
             Some(UploadHold::Paused)
         } else if self.credit.waiting(account, crate::session_wait_now_ms()) {
             Some(UploadHold::OutOfCredit)
@@ -110,6 +121,7 @@ pub(crate) fn metered_since() -> Instant {
 pub(crate) struct UploadStop {
     gate: UploadGate,
     account: [u8; 16],
+    automatic: bool,
     state: Mutex<StopState>,
 }
 
@@ -131,7 +143,9 @@ impl UploadStop {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let asked = state.asked_at.is_some_and(|at| at.elapsed() < ASK_EVERY);
-        if state.stop_since.is_none() && !asked {
+        if state.stop_since.is_none() && self.gate.membership.account_holds_uploads(self.account) {
+            state.stop_since = Some(Instant::now());
+        } else if self.automatic && state.stop_since.is_none() && !asked {
             state.stop_since = if self.gate.paused(self.account) {
                 Some(Instant::now())
             } else {
@@ -149,14 +163,24 @@ impl crate::EngramState {
             signals: Arc::clone(&self.signals),
             settings: Arc::clone(&self.settings),
             credit: self.backup_usage_cache.credit.clone(),
+            membership: self.membership.clone(),
             store: self.store.clone(),
         }
     }
 
     pub(crate) fn upload_stop(&self, account: [u8; 16]) -> Arc<UploadStop> {
+        self.upload_stop_for(account, true)
+    }
+
+    pub(crate) fn account_change_upload_stop(&self, account: [u8; 16]) -> Arc<UploadStop> {
+        self.upload_stop_for(account, false)
+    }
+
+    fn upload_stop_for(&self, account: [u8; 16], automatic: bool) -> Arc<UploadStop> {
         Arc::new(UploadStop {
             gate: self.upload_gate(),
             account,
+            automatic,
             state: Mutex::default(),
         })
     }

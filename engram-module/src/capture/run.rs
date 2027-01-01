@@ -190,6 +190,9 @@ impl EngramState {
             ),
         }
         .map_err(OperationRefusal::before)?;
+        if !restored_base::stage_only(params) {
+            self.wait_for_initial_account_check();
+        }
         let admission = admit_backup(self).map_err(OperationRefusal::before)?;
         admission
             .check_explicit(params)
@@ -527,6 +530,12 @@ impl EngramState {
     ) -> Result<serde_json::Value, (String, String)> {
         let admission = run.admission.as_ref().expect("capture has been admitted");
         self.check_global_restore_recovery()?;
+        if let Some((code, sentence)) = self
+            .disconnected_backup_problem(None)
+            .filter(|(code, _)| *code == crate::enrollment::account_change::CODE)
+        {
+            return Err((code.into(), sentence.into()));
+        }
         let ks = self
             .enrollment_checked()?
             .filter(|ks| project.is_none() || (ks.is_cloud_enrollment() && !ks.cloud_purged))

@@ -417,6 +417,45 @@ fn keystore_with(keyset_id: Id, bmk: [u8; 32], like: &Keystore) -> Keystore {
 }
 
 #[tokio::test]
+async fn the_old_archive_still_opens_after_setting_up_backup_in_the_new_account() {
+    use crate::backup_join::ports::computers_test_transport::Computers;
+    use crate::enrollment::account_change::tests::{apply, install, recording, NEW, OLD};
+
+    let (dir, state) = fixture();
+    install(&state, OLD);
+    let keyset = state.enrollment().unwrap();
+    let bmk = keyset.bmk_for_epoch(0).unwrap();
+    let bytes = archive_bytes(
+        ARCHIVE,
+        1,
+        SealProtection::AccountKeys(AccountKey {
+            account_id: OLD,
+            epoch: 0,
+            master_key: &bmk,
+        }),
+        b"",
+    );
+    seed_import(&dir, ARCHIVE, 1, "account_keys", false, &bytes);
+    bind(&state, desktop_management_bind_frame()).await;
+
+    apply(&state, recording("in_another_account"));
+    let other = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || {
+        let computers = Computers::install();
+        computers.answer(recording("in_another_account"));
+        other.set_old_setup_aside_for(Some(NEW)).unwrap();
+        assert_eq!(computers.calls(), 1);
+        install(&other, NEW);
+    })
+    .await
+    .unwrap();
+
+    let reply = result(&state, "archive.list", json!({})).await;
+    assert_eq!(reply["archives"][0]["locked"], false, "{reply}");
+    assert_eq!(reply["archives"][0]["label"], label());
+}
+
+#[tokio::test]
 async fn read_bounded_chunks_reassemble_to_the_record_hash() {
     const CHUNK: u64 = 1_048_576;
     let (dir, state) = fixture();

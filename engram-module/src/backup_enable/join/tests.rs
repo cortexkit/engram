@@ -754,7 +754,7 @@ async fn joins_behind_a_proxy() {
     // account of the old setup is gone.
     let (_directory, app) = account_gone_tests::gone().await;
     app.state.settings.test_cloud_url(&server_url());
-    let failure = jobs::blocking(&app.state, |state| state.make_room_for_a_join())
+    let failure = jobs::blocking(&app.state, |state| state.make_room_for_a_join(None))
         .await
         .unwrap()
         .unwrap_err();

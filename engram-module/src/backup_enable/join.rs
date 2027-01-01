@@ -13,7 +13,7 @@ use crate::{
         REQUEST, STATUS,
     },
     enrollment::{
-        account_gone::{ceremony_pending, ACCOUNT_EXISTS},
+        account_gone::{ceremony_pending, ACCOUNT_EXISTS, SETUP_ACCOUNT_CHANGED},
         key_refresh::HISTORY_MISMATCH,
         replace::BACKUP_ADDED,
     },
@@ -892,6 +892,9 @@ async fn step(
                 .await?;
             match token {
                 Ok(token) => {
+                    if !state.accepts_setup_account(token.account_id) {
+                        return Ok(Some(Setup::new(State::NeedsAccount)));
+                    }
                     if attempt.fell_out.is_some()
                         && calls::enrolled_account(state) != Some(token.account_id)
                     {
@@ -918,9 +921,13 @@ async fn step(
                 }
             }
         }
-        if let Err(failure) = jobs::blocking(state, |state| state.make_room_for_a_join()).await? {
+        let account = attempt.account;
+        if let Err(failure) =
+            jobs::blocking(state, move |state| state.make_room_for_a_join(account)).await?
+        {
             return Ok(match failure.0.as_str() {
                 ACCOUNT_EXISTS => Some(needs_approval("interrupted")),
+                SETUP_ACCOUNT_CHANGED => Some(Setup::new(State::NeedsAccount)),
                 OLD_KEYS_UNREADABLE => Some(needs_approval(OLD_KEYS_UNREADABLE)),
                 _ => keep_waiting(state, attempt, waiting_on(&failure)),
             });
@@ -1245,6 +1252,8 @@ pub(super) async fn cancel(state: &Arc<EngramState>, key: Option<&str>) -> Answe
     Ok(calls::reply(setup))
 }
 
+#[cfg(test)]
+mod account_changed_tests;
 #[cfg(test)]
 mod account_gone_tests;
 #[cfg(test)]

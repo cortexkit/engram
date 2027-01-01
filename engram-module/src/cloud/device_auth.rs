@@ -191,6 +191,7 @@ impl CloudTarget {
         ks: &crate::keystore::Keystore,
         worker_tokens: Arc<WorkerTokenCache>,
     ) -> Result<Self, CloudError> {
+        self.check_backup_account(ks.account_id, ks.device_pseudonym)?;
         let client = client_builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(5))
@@ -238,6 +239,17 @@ impl CloudTarget {
             .then(|| CloudError::Rejected(404, super::ACCOUNT_NOT_FOUND.into()))
     }
 
+    pub(super) fn check_backup_account(
+        &self,
+        account: [u8; 16],
+        device: [u8; 16],
+    ) -> Result<(), CloudError> {
+        if self.membership.left_backup_as(account, device) {
+            return Err(CloudError::SteppedAside);
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_membership(
         mut self,
         membership: crate::enrollment::membership::Membership,
@@ -281,6 +293,7 @@ impl CloudTarget {
         &self,
         keystore: &crate::keystore::Keystore,
     ) -> Result<String, MintFailure> {
+        self.check_backup_account(keystore.account_id, keystore.device_pseudonym)?;
         let creds = Self::mint_credentials(keystore);
         *self.mint_creds.lock().expect("mint creds mutex") = Some(creds.clone());
         if let Some(cached) = self.worker_tokens.fresh_for(&creds) {
@@ -313,6 +326,7 @@ impl CloudTarget {
     /// One mint, keeping a transport loss distinguishable from a refusal so
     /// the caller decides whether to retry.
     pub(super) fn mint_worker_token_once(&self, creds: &MintCreds) -> Result<String, AttemptError> {
+        self.check_backup_account(creds.account_id, creds.device_pseudonym)?;
         // A request can reuse a token refreshed while it waited for the lock.
         let _mint = self.lock_worker_token_mint()?;
         if let Some(token) = self.worker_tokens.fresh_for(creds) {
@@ -344,6 +358,7 @@ impl CloudTarget {
             &mut dyn FnMut() -> Result<HttpReply, AttemptError>,
         ) -> Result<HttpReply, CloudError>,
     ) -> Result<String, CloudError> {
+        self.check_backup_account(creds.account_id, creds.device_pseudonym)?;
         if let Some(refusal) = self.known_refusal() {
             return Err(refusal);
         }

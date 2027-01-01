@@ -1179,9 +1179,12 @@ impl EngramState {
         // A cloud status read can write a usage sample or resync the enrollment
         // while minting a token. Serve only local status during restore recovery.
         let recovery_refusal = self.recovery_request_refusal();
+        let disconnected = self.disconnected_backup_problem(None);
+        let account_changed =
+            disconnected.is_some_and(|(code, _)| code == crate::enrollment::account_change::CODE);
         let worker_target_or_reason = enrollment
             .as_ref()
-            .filter(|_| recovery_refusal.is_none())
+            .filter(|_| recovery_refusal.is_none() && !account_changed)
             .map(|ks| self.cloud_worker_target_or_reason(params, ks, self.keystore.as_ref()));
         let worker_target = worker_target_or_reason
             .as_ref()
@@ -1223,7 +1226,7 @@ impl EngramState {
         });
         // The keystore flag is authoritative when set; the store flag is the
         // second witness. A failed store read is reported, not read as false.
-        let cloud_purged = plain.as_ref().is_some_and(|ks| ks.cloud_purged)
+        let cloud_purged = (!account_changed && plain.as_ref().is_some_and(|ks| ks.cloud_purged))
             || store
                 .and_then(|store| {
                     status_read(&mut read_errors, "cloud purge marker", store.cloud_purged())
@@ -1512,6 +1515,9 @@ impl EngramState {
             unreadable_portable_sources_json(latest_full_row.as_ref());
         status["pageDbVersionAges"] = page_db_version_ages;
         status["configError"] = json!(config_error);
+        if let Some((code, sentence)) = disconnected {
+            status["backupProblem"] = json!({"code": code, "sentence": sentence});
+        }
         status["objectReads"] = cloud::object_read_metrics::cumulative_json();
         // The scheduler's last power and network-cost sample, with the
         // provider that produced each value. Reported from memory: a probe

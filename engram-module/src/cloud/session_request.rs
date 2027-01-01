@@ -86,6 +86,9 @@ impl CloudTarget {
         deadline: std::time::Instant,
     ) {
         use engram_core::cloud::v3::{lease_wire::DeviceLeaseRequest, session::Hex};
+        if self.check_backup_account(account, device).is_err() {
+            return;
+        }
         // Use the bearer for this exact lease owner. A reused target can now
         // hold a different account's credentials, and minting or syncing at
         // shutdown would compete with the release for the remaining budget.
@@ -141,6 +144,7 @@ impl CloudTarget {
             .ok_or_else(|| {
                 CloudError::Http("/session requires minted device credentials".into())
             })?;
+        self.check_backup_account(account_id, pseudonym)?;
         let wire = serde_json::to_vec(body).map_err(|error| CloudError::Http(error.to_string()))?;
         let bearer = self.bearer()?;
         let timeout = timeout()?;
@@ -152,6 +156,7 @@ impl CloudTarget {
         });
         let sent = device_lease::GrantTime::now().instant;
         self.check_container_work()?;
+        self.check_backup_account(account_id, pseudonym)?;
         let reply = exchange(request)?;
         if reply.status != 200 {
             self.worker_tokens

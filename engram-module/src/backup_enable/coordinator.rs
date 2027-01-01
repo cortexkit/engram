@@ -463,6 +463,26 @@ impl SetupCoordinator {
         }
     }
 
+    /// An answer for the account this computer just left cannot tell the page
+    /// which setup is available now.
+    pub(crate) fn check_new_account(&self) {
+        let mut current = self.current.lock().unwrap();
+        if current.active.is_some() || current.recovering || current.blocked {
+            return;
+        }
+        current.read_at = None;
+        current.forget_invitation();
+        current.join_read_at = None;
+        current.attempt_result = false;
+        self.broadcast(
+            &mut current,
+            Setup {
+                checking: true,
+                ..Setup::new(State::Off)
+            },
+        );
+    }
+
     pub(crate) fn offers_way_back(&self) -> bool {
         self.current.lock().unwrap().setup.state.is_way_back()
     }

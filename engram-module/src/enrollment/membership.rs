@@ -6,6 +6,8 @@
 //! and starts a way back. It never deletes or replaces anything here, because
 //! the cloud alone is no proof that a computer was removed.
 
+use super::account_change::{MovedTo, Verdict};
+use super::account_removal::Identity;
 use super::ensure_worker_token_resyncing;
 use crate::cloud::CloudError;
 use crate::keystore::{Keystore, KeystoreError, KeystoreFile};
@@ -50,6 +52,8 @@ pub(crate) struct Membership(Arc<Inner>);
 struct Inner {
     observed: watch::Sender<Observed>,
     looked_at: Mutex<Option<Instant>>,
+    startup_deadline: std::sync::OnceLock<Instant>,
+    accounts_reader: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -58,9 +62,89 @@ pub(crate) struct Observed {
     out: Option<(Id, Out)>,
     /// The last identity whose sign-in succeeded, if it has not since been refused.
     active: Option<Id>,
+    /// Independent of the backup roster: a cloud sign-in cannot take this back.
+    account_changed: Option<(Identity, MovedTo)>,
+    startup_checked: bool,
 }
 
 impl Membership {
+    pub(super) async fn account_read_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.accounts_reader.lock().await
+    }
+    pub(super) fn observe_account(&self, identity: Identity, verdict: Verdict) -> bool {
+        self.0.observed.send_if_modified(|noted| {
+            let next = match verdict {
+                Verdict::Belongs if noted.account_changed.is_some_and(|(id, _)| id == identity) => {
+                    None
+                }
+                Verdict::Left(place) => Some((identity, place)),
+                Verdict::Belongs | Verdict::Unknown => return false,
+            };
+            if next == noted.account_changed {
+                return false;
+            }
+            noted.account_changed = next;
+            true
+        })
+    }
+
+    pub(crate) fn account_changed(&self, identity: Identity) -> Option<MovedTo> {
+        self.account_departure()
+            .filter(|(id, _)| *id == identity)
+            .map(|(_, place)| place)
+    }
+
+    pub(super) fn account_departure(&self) -> Option<(Identity, MovedTo)> {
+        self.0.observed.borrow().account_changed
+    }
+
+    pub(crate) fn account_holds_uploads(&self, account: Id) -> bool {
+        self.0
+            .observed
+            .borrow()
+            .account_changed
+            .is_some_and(|(id, _)| id.0 == account)
+    }
+
+    pub(crate) fn left_backup_as(&self, account: Id, device: Id) -> bool {
+        self.0
+            .observed
+            .borrow()
+            .account_changed
+            .is_some_and(|(id, _)| (id.0, id.2) == (account, device))
+    }
+
+    pub(crate) fn begin_startup_check(&self, started: Instant) {
+        let _ = self
+            .0
+            .startup_deadline
+            .set(started + Duration::from_secs(60));
+    }
+
+    pub(super) fn finish_startup_check(&self) {
+        self.0.observed.send_if_modified(|noted| {
+            let changed = !noted.startup_checked;
+            noted.startup_checked = true;
+            changed
+        });
+    }
+
+    pub(crate) fn waiting_at_startup(&self) -> bool {
+        self.0
+            .startup_deadline
+            .get()
+            .is_some_and(|deadline| Instant::now() < *deadline)
+            && !self.0.observed.borrow().startup_checked
+    }
+
+    pub(crate) async fn wait_at_startup(&self) {
+        let Some(deadline) = self.0.startup_deadline.get() else {
+            return;
+        };
+        let mut observed = self.subscribe();
+        let _ = tokio::time::timeout_at(*deadline, observed.wait_for(|o| o.startup_checked)).await;
+    }
+
     /// Take note of how the cloud answered when `device` identified itself. An
     /// answer about its place is as good as a look, so a page that opens soon
     /// after doesn't ask again.
@@ -188,6 +272,9 @@ impl EngramState {
     pub(super) fn ask_about_place(
         &self,
     ) -> Result<Option<Result<(), CloudError>>, (String, String)> {
+        if self.backup_account_changed().is_some() {
+            return Ok(None);
+        }
         let Some(kf) = &self.keystore else {
             return Ok(None);
         };
@@ -308,12 +395,15 @@ impl EngramState {
         }
         let unavailable = from_cloud || looks_damaged;
         let ks = unavailable.then(|| self.enrollment()).flatten();
-        if (unavailable || refusal.0 == "gateway_refused")
-            && self
-                .setup_of_a_gone_account()
-                .is_some_and(|gone| gone.device_pseudonym == device)
+        if let Some(problem) = (unavailable || refusal.0 == "gateway_refused")
+            .then(|| self.disconnected_backup_problem(Some(device)))
+            .flatten()
         {
-            backup_app::backups_deleted()
+            if problem.0 == backup_app::ACCOUNT_GONE_CODE {
+                backup_app::backups_deleted()
+            } else {
+                (problem.0.into(), problem.1.into())
+            }
         } else if from_cloud && self.membership.is_removed(device) {
             backup_app::not_in_backup()
         } else if let Some(sentence) =

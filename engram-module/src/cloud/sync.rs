@@ -18,6 +18,7 @@ impl CloudTarget {
         &self,
         keystore: &crate::keystore::Keystore,
     ) -> Result<SyncStateView, CloudError> {
+        self.check_backup_account(keystore.account_id, keystore.device_pseudonym)?;
         if let Some(refusal) = self.known_refusal() {
             return Err(refusal);
         }

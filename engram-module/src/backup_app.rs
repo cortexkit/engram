@@ -96,6 +96,9 @@ pub(crate) const UPLOAD_PAUSED_SENTENCE: &str =
 pub(crate) fn stepped_aside_sentence(held: Option<crate::UploadHold>) -> &'static str {
     match held {
         Some(crate::UploadHold::Paused) => UPLOAD_PAUSED_SENTENCE,
+        Some(crate::UploadHold::AccountChanged) => {
+            "The upload stopped because this computer left the backup account."
+        }
         Some(_) => METERED_SENTENCE,
         None => STEPPED_ASIDE_SENTENCE,
     }

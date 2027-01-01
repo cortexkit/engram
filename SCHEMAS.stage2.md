@@ -215,6 +215,22 @@ confirms it once more; until then nothing changes. If the attempt ends after
 that, backup is simply off, and top level is `off`. Conversations go on, and
 archive files of the old account still open here.
 
+**When this computer is no longer in the backup account**, top level is also
+`failing`, with `account_changed` and this sentence: "This computer isn't in the
+account of its backups any more, so it stopped backing up. The backups made
+before stay in that account. You can turn on backup in the account it's in now."
+When it is in no account, the last sentence is "To back it up again, add it to an
+account first." `backup.status` and health report the same code and sentence in
+`backupProblem`. `cloudPurged` does not mean that this computer left.
+
+Setup uses the account the computer is in now, even if the setup in the old
+account was `removed`, `keys_lost` or `copied`. Before setting the old setup aside,
+Engram confirms the departure with Connected Devices instead of the backup cloud.
+It leaves the old backups alone and keeps their keys for archive files. If the
+computer returns to the old account, the old setup counts again without another
+question. A missing or unanswered Connected Devices report does not change the
+previous verdict. See the [account change samples](engram-module/contract-samples/engram-backup-enable-v1/account-changed.json).
+
 | `setup.state` | Meaning |
 | --- | --- |
 | `off` | Backup is off. While `setup` also has `checking: true`, Engram is still asking the account service whether the account has a backup already, so do not offer to turn one on. `checking` is left out once that is known, or when the service could not be asked. |

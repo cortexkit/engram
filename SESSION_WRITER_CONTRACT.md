@@ -971,6 +971,13 @@ with the last fold it needs. Only an idle release that would need another
 upload first waits as well. After a refusal for lack of credit, one session at
 a time finds out whether there is credit again.
 
+After startup, session uploads give Connected Devices up to one minute to say
+which account this computer is in. If it says the computer left the backup
+account, the current upload stops as at a pause, but the device lease is not
+renewed and expires within five minutes. Conversations continue locally. An
+explicit return to the backup account resumes uploads without setting up again;
+no answer or an older report from Connected Devices changes nothing.
+
 ### Private shortened transfers
 
 `session.transfer_start {cutId, sessionRef, start, end, digest}` is available

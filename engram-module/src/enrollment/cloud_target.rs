@@ -238,6 +238,11 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<Option<cloud::CloudTarget>, (String, String)> {
+        // Even a sign-in that has not expired cannot make this computer a
+        // member of the backup account again. Fresh setup uses its own target.
+        if self.backup_account_changed().is_some() {
+            return Ok(None);
+        }
         let requested = params["workerUrl"]
             .as_str()
             .filter(|_| cloud_address::REQUEST_OVERRIDE_ALLOWED);

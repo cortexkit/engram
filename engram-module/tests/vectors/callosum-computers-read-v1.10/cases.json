@@ -1,0 +1,72 @@
+{
+  "cases": [
+    {
+      "caller": "reserved:engram",
+      "name": "in_an_account",
+      "reply": {
+        "computers": [],
+        "removed": [],
+        "self": {
+          "account_id": "01J8Z3K4M5N6P7Q8R9S0T1V2W3",
+          "fingerprint": "a0289810032eb417274eebc4a38e6899",
+          "machine_id": "11111111111111111111111111111111"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:engram",
+      "name": "left_or_removed",
+      "reply": {
+        "computers": [],
+        "removed": [],
+        "self": {
+          "fingerprint": "a0289810032eb417274eebc4a38e6899",
+          "left_account_id": "01J8Z3K4M5N6P7Q8R9S0T1V2W3",
+          "machine_id": "11111111111111111111111111111111"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:engram",
+      "name": "in_another_account",
+      "reply": {
+        "computers": [],
+        "removed": [],
+        "self": {
+          "account_id": "01J8Z3K4M5N6P7Q8R9S0T1V2W4",
+          "fingerprint": "a0289810032eb417274eebc4a38e6899",
+          "machine_id": "11111111111111111111111111111111"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:engram",
+      "name": "account_deleted",
+      "reply": {
+        "computers": [],
+        "removed": [],
+        "self": {
+          "fingerprint": "a0289810032eb417274eebc4a38e6899",
+          "machine_id": "11111111111111111111111111111111"
+        }
+      },
+      "request": {
+        "method": "callosum.computers_read",
+        "params": {}
+      }
+    }
+  ],
+  "version": 1
+}

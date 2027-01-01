@@ -423,6 +423,13 @@ impl EngramState {
         observation: &mut Option<BackupObservation>,
     ) -> Result<serde_json::Value, (String, String)> {
         let guard = RunGuard::acquire(self, RunKind::Publish)?;
+        self.wait_for_initial_account_check();
+        if let Some((code, sentence)) = self
+            .disconnected_backup_problem(None)
+            .filter(|(code, _)| *code == crate::enrollment::account_change::CODE)
+        {
+            return Err((code.into(), sentence.into()));
+        }
         if caller == engram_store::CaptureCaller::Scheduler {
             guard.nobody_asked();
         }
@@ -1198,6 +1205,11 @@ impl EngramState {
                         // The pause may already be over by now, and the scheduler
                         // should then go on with this upload at once.
                         self.backup_activity.pause_changed.notify_one();
+                    }
+                    Some(UploadHold::AccountChanged) => {
+                        tracing::info!(
+                            "an upload stopped because this computer left the backup account"
+                        );
                     }
                     Some(_) => tracing::info!(
                         "an upload stopped because the network is metered now; it continues on \

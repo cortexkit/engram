@@ -123,6 +123,7 @@ enum Upload {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UploadStopReason {
     Paused,
+    AccountChanged,
     Metered,
     WaitingRequest,
     Unknown,
@@ -823,8 +824,18 @@ impl EngramState {
                 if run.upload == Upload::No {
                     // Read under the lock: somebody can pause since the look above.
                     let paused = run.stopped_by == Some(UploadHold::Paused) && !pause_is_over;
-                    run.stopped_by = paused.then_some(UploadHold::Paused);
-                    run.upload = if paused {
+                    let left = run.stopped_by == Some(UploadHold::AccountChanged);
+                    run.stopped_by = if left {
+                        Some(UploadHold::AccountChanged)
+                    } else {
+                        paused.then_some(UploadHold::Paused)
+                    };
+                    run.upload = if left {
+                        Upload::SteppingAside(
+                            std::time::Instant::now(),
+                            UploadStopReason::AccountChanged,
+                        )
+                    } else if paused {
                         Upload::SteppingAside(std::time::Instant::now(), UploadStopReason::Paused)
                     } else {
                         Upload::Sending
@@ -838,12 +849,21 @@ impl EngramState {
     /// Backups were just paused: the upload of the run in the slot steps aside,
     /// now or as soon as it would begin.
     pub(crate) fn pause_running_upload(&self) {
+        self.stop_running_upload(UploadHold::Paused, UploadStopReason::Paused);
+    }
+
+    pub(crate) fn stop_upload_for_account_change(&self) {
+        self.stop_running_upload(UploadHold::AccountChanged, UploadStopReason::AccountChanged);
+    }
+
+    fn stop_running_upload(&self, hold: UploadHold, reason: UploadStopReason) {
         if let Ok(mut slot) = self.run_slot.lock() {
             if let Some(run) = slot.run.as_mut() {
-                run.stopped_by = Some(UploadHold::Paused);
+                if run.stopped_by != Some(UploadHold::AccountChanged) {
+                    run.stopped_by = Some(hold);
+                }
                 if run.upload == Upload::Sending {
-                    run.upload =
-                        Upload::SteppingAside(std::time::Instant::now(), UploadStopReason::Paused);
+                    run.upload = Upload::SteppingAside(std::time::Instant::now(), reason);
                 }
             }
         }
@@ -984,8 +1004,12 @@ impl EngramState {
         // control head or key epoch.
         let mut enrollment = kf.load().map_err(enrollment_load_failure)?;
         if let Some(ks) = &mut enrollment {
-            ks.cloud_purged |=
-                ks.cloud_account && self.membership.account_is_gone(ks.device_pseudonym);
+            ks.cloud_purged |= ks.cloud_account
+                && self.membership.account_is_gone(ks.device_pseudonym)
+                || self
+                    .membership
+                    .account_changed((ks.account_id, ks.keyset_id, ks.device_pseudonym))
+                    .is_some();
         }
         Ok(enrollment)
     }

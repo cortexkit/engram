@@ -272,6 +272,51 @@ fn a_project_run_changes_nothing_when_the_waiting_backup_cannot_upload() {
     assert_eq!(f.ledger(), [(1, true), (2, true), (3, true)]);
 }
 
+#[test]
+fn leaving_the_backup_account_stops_a_put_in_flight_and_returning_can_resume_it() {
+    use crate::enrollment::account_change::tests::{apply, recording};
+
+    let _guards = serial();
+    let Some(f) = Fixture::new(0xca) else { return };
+    let proxy = RecordingProxy::start(f.worker.base_url()).unwrap();
+    f.state.settings.test_cloud_url(&proxy.url());
+    let state = Arc::clone(&f.state);
+    let saw_put = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw = Arc::clone(&saw_put);
+    const SLOW: Duration = Duration::from_secs(40);
+    proxy.set_fault(Some(Box::new(move |request| {
+        (request.method == "PUT" && !saw.swap(true, std::sync::atomic::Ordering::AcqRel)).then(
+            || {
+                apply(&state, recording("in_another_account"));
+                ProxyFault::DelayResponse(SLOW)
+            },
+        )
+    })));
+    let started = std::time::Instant::now();
+    let ended = f.project_run("left-during-upload").unwrap_err();
+    assert!(saw_put.load(std::sync::atomic::Ordering::Acquire));
+    assert!(started.elapsed() < SLOW, "the upload did not step aside");
+    assert_eq!(
+        ended.waiting_upload_stop,
+        Some(state::UploadStopReason::AccountChanged)
+    );
+    assert_eq!(
+        f.ledger(),
+        [(1, true), (2, false)],
+        "the staged backup is kept"
+    );
+    assert_eq!(
+        f.state.backup_overview(&Value::Null).unwrap()["code"],
+        "account_changed"
+    );
+    proxy.set_fault(None);
+    let mut back = recording("in_an_account");
+    back["self"]["account_id"] = json!(engram_core::ulid::encode(f.account()));
+    apply(&f.state, back);
+    assert!(f.project_run("after-returning").is_ok());
+    assert_eq!(f.ledger(), [(1, true), (2, true), (3, true)]);
+}
+
 /// Somebody asks for a project's backup and then pauses. That stops the full
 /// backup that is uploaded first, and also the project's own upload.
 #[test]

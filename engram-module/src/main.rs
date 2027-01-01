@@ -468,6 +468,7 @@ where
                             open = Some(startup.attempt(delay));
                         } else {
                             if state.store.is_some() {
+                                state.membership.begin_startup_check(tokio::time::Instant::now());
                                 boot_task = Some(start_boot_recovery(&state).await);
                             }
                             declare_ready(&writer, config).await?;

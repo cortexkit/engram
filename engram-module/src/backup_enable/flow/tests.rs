@@ -154,7 +154,10 @@ async fn a_yes_changes_nothing_if_the_account_is_there_after_all() {
     state.keystore.as_mut().unwrap().machine = Some(MACHINE.parse().unwrap());
     let state = Arc::new(state);
     let cancel = CancellationToken::new();
-    assert!(make_room(&state, &cancel).await.is_ok(), "nothing is here");
+    assert!(
+        make_room(&state, &cancel, None).await.is_ok(),
+        "nothing is here"
+    );
     let old = old_setup(&state);
     let refusal = |status, body: &str| crate::cloud::CloudError::Rejected(status, body.into());
     let gone = refusal(404, "account not found");
@@ -163,7 +166,7 @@ async fn a_yes_changes_nothing_if_the_account_is_there_after_all() {
         state.membership.observe([1; 16], Some(&gone));
         assert!(state.setup_of_a_gone_account().is_some());
         state.membership.observe([1; 16], word);
-        let ended = make_room(&state, &cancel).await.err().unwrap();
+        let ended = make_room(&state, &cancel, None).await.err().unwrap();
         assert!(ended.state == page);
         assert_eq!(std::fs::read(path.join("keystore.json")).unwrap(), old);
     }

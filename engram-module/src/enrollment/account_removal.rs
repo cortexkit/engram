@@ -1,5 +1,5 @@
-use super::{device_name, key_change, revoke, sync_cloud};
-use crate::backup_join::ports::{account_computers, ComputerList};
+use super::{account_change, device_name, key_change, revoke, sync_cloud};
+use crate::backup_join::ports::ComputerList;
 use crate::keystore::{Keystore, KeystoreFile};
 use crate::{cloud_route_error, hex_to_32, store_error, EngramState, RunGuard, RunKind};
 use ed25519_dalek::SigningKey;
@@ -358,18 +358,14 @@ pub(crate) async fn run(state: Arc<EngramState>) {
     loop {
         let checked = tokio::task::spawn_blocking({
             let state = Arc::clone(&state);
-            move || enrollment_for_check(&state).map(|ks| (identity(&ks), has_other(&ks)))
+            move || state.account_to_check()
         })
         .await
         .ok()
         .flatten();
         let mut delay = INTERVAL;
-        if let Some((expected, more_than_one)) = checked {
-            let list = if more_than_one {
-                account_computers(&state).await
-            } else {
-                None
-            };
+        if let Some(expected) = checked {
+            let list = account_change::read_and_note(&state, expected).await;
             let checked = tokio::task::spawn_blocking({
                 let state = Arc::clone(&state);
                 move || check(&state, expected, list)

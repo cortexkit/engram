@@ -289,7 +289,12 @@ impl EngramState {
         force_fold: bool,
         store: &engram_store::EngramStore,
     ) -> Result<session::WriterOutcome, (String, String)> {
-        self.run_session_writer_pass(target, ks, session_ref, force_fold, store, None)
+        // A foreground request may finish while automatic uploads wait, but
+        // it cannot keep sending records to an account this computer has left.
+        let target = target
+            .clone()
+            .with_default_upload_stop(|| self.account_change_upload_stop(ks.account_id));
+        self.run_session_writer_pass(&target, ks, session_ref, force_fold, store, None)
             .inspect_err(|(code, reason)| {
                 self.log_session_writer_failure(session_ref, code, reason)
             })
@@ -323,6 +328,19 @@ impl EngramState {
         store: &engram_store::EngramStore,
         scheduled_lane: Option<&super::lane::UploadGuard<'_>>,
     ) -> Result<session::WriterOutcome, (String, String)> {
+        if self
+            .membership
+            .left_backup_as(ks.account_id, ks.device_pseudonym)
+        {
+            return Ok(session::WriterOutcome::Held(
+                crate::UploadHold::AccountChanged,
+            ));
+        }
+        if self.membership.waiting_at_startup() {
+            return Ok(session::WriterOutcome::Held(
+                crate::UploadHold::CheckingAccount,
+            ));
+        }
         crate::state::with_session_history(store, session_ref, |store| {
             self.run_session_writer_pass_at(
                 target,

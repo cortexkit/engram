@@ -10,7 +10,9 @@ use crate::{
     backup_app::now_ms,
     cloud::{CloudTarget, SetupLanding, WriteVerdict},
     enrollment::{
-        account_gone::{ceremony_pending, ACCOUNT_EXISTS},
+        account_gone::{
+            ceremony_pending, ACCOUNT_EXISTS, ACCOUNT_MEMBERSHIP_UNAVAILABLE, SETUP_ACCOUNT_CHANGED,
+        },
         recovery_seal::{vault_genesis, RecoverySealKey},
     },
     https::{local_fault_behind, LocalFault},
@@ -92,6 +94,10 @@ async fn preflight(
     cancel: &CancellationToken,
     read_id: Option<u64>,
 ) -> Preflight {
+    if state.backup_account_changed() == Some(crate::enrollment::account_change::MovedTo::NoAccount)
+    {
+        return needs_setup_account();
+    }
     let key = recovery_key(state).await;
     let read = vault::account_token(
         &state.connection_file_path,
@@ -112,6 +118,9 @@ async fn preflight(
             };
         }
     };
+    if !state.accepts_setup_account(token.account_id) {
+        return needs_setup_account();
+    }
     if let Some(read_id) = read_id {
         state.backup_setup.scope_read(read_id, token.account_id);
     }
@@ -122,6 +131,16 @@ async fn preflight(
         .and_then(|credit| credit.offer(now_ms()))
         .map(Box::new);
     check
+}
+
+fn needs_setup_account() -> Preflight {
+    Preflight {
+        setup: Setup::new(State::NeedsAccount),
+        account: None,
+        key: None,
+        registering: false,
+        invitation: None,
+    }
 }
 
 fn preflight_answer(
@@ -397,7 +416,9 @@ async fn confirmed_write(
         if cancel.is_cancelled() {
             return Err(Setup::stopped("cancelled"));
         }
-        if token.account_id != pending.keys.account_id {
+        if token.account_id != pending.keys.account_id
+            || !state.accepts_setup_account(token.account_id)
+        {
             return Err(Setup::new(State::NeedsAccount));
         }
         let binding = account::FirstWrite {
@@ -407,7 +428,7 @@ async fn confirmed_write(
         };
         let attestation = request_enable(state, client, &token, &binding, cancel).await?;
         drop(token);
-        make_room(state, cancel).await?;
+        make_room(state, cancel, Some(pending.keys.account_id)).await?;
         Ok(attestation)
     }
     .await;
@@ -512,14 +533,19 @@ async fn request_enable(
 /// What the cloud needs to accept the new setup, a permit, is added to the draft
 /// after this. So a draft with a permit never lies beside an older setup, and one
 /// without a permit was never sent.
-async fn make_room(state: &Arc<EngramState>, cancel: &CancellationToken) -> Result<(), Setup> {
+async fn make_room(
+    state: &Arc<EngramState>,
+    cancel: &CancellationToken,
+    account: Option<[u8; 16]>,
+) -> Result<(), Setup> {
     let started = tokio::time::Instant::now();
     loop {
         if cancel.is_cancelled() {
             return Err(Setup::stopped("cancelled"));
         }
         let old = Arc::clone(state);
-        let Err((code, detail)) = blocking(move || old.set_old_setup_aside()).await else {
+        let Err((code, detail)) = blocking(move || old.set_old_setup_aside_for(account)).await
+        else {
             return Ok(());
         };
         match code.as_str() {
@@ -528,6 +554,8 @@ async fn make_room(state: &Arc<EngramState>, cancel: &CancellationToken) -> Resu
             ACCOUNT_EXISTS => {
                 return Err(super::calls::way_back(state).unwrap_or_else(|| Setup::new(State::On)))
             }
+            SETUP_ACCOUNT_CHANGED => return Err(Setup::new(State::NeedsAccount)),
+            ACCOUNT_MEMBERSHIP_UNAVAILABLE => return Err(Setup::failure("cloud_unavailable")),
             // A backup that began earlier is just ending.
             "busy" if started.elapsed() < SHORT_WAIT => pause(cancel, SHORT_RETRY).await?,
             "keys_unavailable" | "keys_missing" => return Err(Setup::failure("vault_unavailable")),

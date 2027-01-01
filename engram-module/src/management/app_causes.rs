@@ -31,6 +31,7 @@ impl UploadStopReason {
     fn cause(self, stage: Option<Stage>) -> Option<Cause> {
         let code = match self {
             Self::Paused => "upload_paused_by_person",
+            Self::AccountChanged => crate::enrollment::account_change::CODE,
             Self::Metered => "network_metered",
             Self::WaitingRequest => "upload_yielded",
             Self::Unknown => "upload_stepped_aside",

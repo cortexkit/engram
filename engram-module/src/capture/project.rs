@@ -2,7 +2,6 @@ use super::run::RunContext;
 use crate::backup_app::{
     jobs,
     request_keys::{Answer, Refusal, RequestKey, Scope},
-    ACCOUNT_GONE_CODE, ACCOUNT_GONE_SENTENCE,
 };
 use crate::https::LocalFault;
 use crate::publication::waiting::WAITING_BACKUP_CODE;
@@ -24,8 +23,8 @@ pub(super) struct ProjectCapture<'a> {
 pub(crate) async fn handle(state: &Arc<EngramState>, mut params: Value) -> Answer {
     let request = RequestKey::parse(OPERATION, &mut params)?;
     let scope = jobs::blocking(state, |state| {
-        if state.setup_of_a_gone_account().is_some() {
-            return Err(Refusal::new(ACCOUNT_GONE_CODE, ACCOUNT_GONE_SENTENCE));
+        if let Some((code, sentence)) = state.disconnected_backup_problem(None) {
+            return Err(Refusal::new(code, sentence));
         }
         state
             .enrollment_checked()?

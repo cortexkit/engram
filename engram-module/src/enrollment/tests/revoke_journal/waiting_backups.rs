@@ -147,3 +147,63 @@ fn the_schedule_makes_no_backup_once_the_account_is_gone() {
     f.state = Arc::into_inner(state).expect("the scheduler has stopped");
     f.finish();
 }
+
+#[test]
+fn the_schedule_stops_after_leaving_and_resumes_only_after_returning() {
+    use crate::enrollment::account_change::tests::{apply, recording};
+
+    let _kdf = kdf();
+    let mut f = Fixture::new(3);
+    crate::test_support::mark_cloud_enrollment(&f.state);
+    let (source, descriptor) = backup_test_source(&f.path);
+    let params = json!({
+        "workerUrl": f.cloud.url,
+        "descriptorPath": descriptor,
+        "sourceRoot": source,
+        "captureOnly": true,
+    });
+    let state = Arc::new(f.state);
+    let one_look = HOUR / 10;
+    apply(&state, recording("account_deleted"));
+    schedule(&state, &params, one_look);
+    assert_eq!(
+        waiting(&state).len(),
+        1,
+        "uncertainty did not stop a due backup"
+    );
+    count_generations_as_full(&state);
+    rusqlite::Connection::open(f.path.join("store.db"))
+        .unwrap()
+        .execute(
+            "UPDATE generations SET created_at = created_at - 172800",
+            [],
+        )
+        .unwrap();
+
+    apply(&state, recording("in_another_account"));
+    schedule(&state, &params, one_look);
+    assert_eq!(waiting(&state).len(), 1, "leaving stopped the schedule");
+    apply(&state, recording("account_deleted"));
+    schedule(&state, &params, one_look);
+    assert_eq!(
+        waiting(&state).len(),
+        1,
+        "uncertainty did not start it again"
+    );
+    let before_return = waiting(&state);
+
+    let mut back = recording("in_an_account");
+    back["self"]["account_id"] = json!(engram_core::ulid::encode(
+        state.enrollment().unwrap().account_id
+    ));
+    apply(&state, back);
+    schedule(&state, &params, one_look);
+    let resumed = waiting(&state);
+    assert!(resumed.starts_with(&before_return), "the old backup stays");
+    assert!(
+        resumed.len() > before_return.len(),
+        "returning resumed backup without setup: {resumed:?}"
+    );
+    f.state = Arc::into_inner(state).expect("the scheduler has stopped");
+    f.finish();
+}
