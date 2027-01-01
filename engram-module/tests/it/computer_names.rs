@@ -2,6 +2,7 @@ use super::*;
 use std::time::Duration;
 use tokio::time::{sleep, Instant};
 
+const START_LOG: &str = "the module is starting";
 const OLD_WORKER_LOG: &str = "the cloud does not support computer names yet";
 
 #[test]
@@ -46,18 +47,25 @@ fn older_worker_name_put_404_logs_once_without_failing_start() {
             for _ in 0..2 {
                 drop(consumer);
                 let log = support::ModuleLog::new(&daemon.temp_dir);
-                let logged = || {
-                    log.lines()
-                        .into_iter()
-                        .filter(|line| line.contains(OLD_WORKER_LOG))
-                        .count()
+                // Both runs of the module write to the same log, and the last
+                // lines of a killed one can reach it after the kill.
+                let starts = || {
+                    let lines = log.lines();
+                    let starts = lines.iter().filter(|line| line.contains(START_LOG)).count();
+                    let last = lines.iter().rposition(|line| line.contains(START_LOG));
+                    (starts, lines[last.map_or(0, |at| at + 1)..].to_vec())
                 };
-                // Both runs of the module write to the same log.
-                let before_restart = logged();
+                let (before_restart, _) = starts();
                 let route;
                 (module, consumer, route) =
                     support::crash_and_restart_engram_route(&daemon, module).await;
-                let matching_logs = || logged() - before_restart;
+                let matching_logs = || match starts() {
+                    (count, lines) if count > before_restart => lines
+                        .iter()
+                        .filter(|line| line.contains(OLD_WORKER_LOG))
+                        .count(),
+                    _ => 0,
+                };
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while matching_logs() == 0 {
                     assert!(
