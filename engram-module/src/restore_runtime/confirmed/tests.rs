@@ -1154,6 +1154,119 @@ async fn refuses_changed_open_step(
 }
 
 #[test]
+fn confirmed_run_and_browse_do_not_offer_plan_facts_as_restore_data() {
+    use crate::test_support::{
+        fleet_worker_fixture, kdf, write_fleet_module_entries, SESSION_FIX_TESTS,
+    };
+
+    let _slot = kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (worker, home, state, params) = fleet_worker_fixture([0x39; 16])
+        .expect("confirmed plan facts test needs a real local Worker");
+    let _cleanup = crate::ProvisionalDirectory::new(home.clone());
+    write_fleet_module_entries(
+        &home,
+        MODULE,
+        &[
+            ("first/store", "store", 0x11),
+            ("first/plan-facts", "facts", 0x22),
+        ],
+    );
+    let facts = home.join(MODULE).join("facts");
+    fs::remove_file(facts.join("data.bin")).unwrap();
+    let hint = b"{\"format\":3}";
+    fs::write(facts.join("plan-facts.json"), hint).unwrap();
+    assert_eq!(
+        state.backup_run_management(&params).unwrap()["published"],
+        true
+    );
+
+    let backup = state
+        .store
+        .as_ref()
+        .unwrap()
+        .generation(None)
+        .unwrap()
+        .unwrap();
+    let mut browse = json!({"workerUrl":worker.base_url(),"generation":backup.device_seq});
+    let visible = state.backup_browse(&browse).unwrap();
+    let ids = visible["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["entry"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["first/store"]);
+    browse["entry"] = json!("first/plan-facts");
+    assert_eq!(
+        state.backup_browse(&browse).unwrap_err().0,
+        "browse_path_not_found"
+    );
+
+    let ks = state.enrollment().unwrap();
+    let mut plan = plan();
+    plan["backup"]["account_id"] = json!(engram_core::ulid::encode(ks.account_id));
+    plan["backup"]["device"] = json!(crate::hex16(&ks.device_pseudonym));
+    plan["backup"]["manifest_id"] = json!(crate::hex16(&backup.manifest_object_id));
+    plan["backup"]["commit_hash"] = json!(crate::hex32(&backup.commit_hash));
+    plan["modules"][0]["entries"] = json!(["first/plan-facts", "first/store"]);
+    plan["modules"][0]["bytes"] = json!(96_000 + hint.len());
+    // A named facts entry that's not in the backup must not count as missing.
+    plan["modules"][1]["entries"] = json!(["second/plan-facts"]);
+    let core = Arc::new(Mutex::new(Core::new(plan)));
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let (folder, _, open) = step(&root_path, MODULE);
+    core.lock().unwrap().step = Some(open);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let state = connect(state, Arc::clone(&core));
+        assert_eq!(
+            invoke(&state, READY, json!({"restore_run":RUN}))
+                .await
+                .unwrap(),
+            json!({"ready":true})
+        );
+        let prepared = wait_for_publication(&state, MODULE).await.unwrap();
+        assert_eq!(prepared["bytes_total"], 96_000);
+        assert_eq!(prepared["bytes_done"], 96_000);
+        assert_eq!(
+            invoke(&state, PREPARE, prepare_params(MODULE, true))
+                .await
+                .unwrap()["prepared_bytes"],
+            96_000
+        );
+        let handoff = Handoff::open(&folder, MODULE).unwrap();
+        assert_eq!(handoff.entries.len(), 1);
+        assert_eq!(handoff.entries[0].id, "first/store");
+        assert!(folder
+            .join(&handoff.entries[0].path)
+            .join("data.bin")
+            .exists());
+
+        let (empty, _, open) = step(&root_path, "second");
+        core.lock().unwrap().step = Some(open);
+        assert_eq!(
+            wait_for_publication(&state, "second").await.unwrap()["bytes_total"],
+            0
+        );
+        assert_eq!(
+            invoke(&state, PREPARE, prepare_params("second", true))
+                .await
+                .unwrap()["phase"],
+            "prepared"
+        );
+        assert!(Handoff::open(&empty, "second").unwrap().entries.is_empty());
+    });
+}
+
+#[test]
 fn confirmed_run_holds_before_ready_reuses_after_restart_recovers_expired_pin_and_finishes_two_modules(
 ) {
     use crate::test_support::{

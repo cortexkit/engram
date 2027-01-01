@@ -96,6 +96,7 @@ async fn prove_with_vault(
         .await
         .map_err(cloud_refusal)?;
     for module in &plan.modules {
+        let module = super::super::restore_entries(module);
         if !module.entries.is_empty() {
             engram_core::restore_handoff::select_handoff_entries(
                 &root.manifest,
@@ -126,7 +127,7 @@ fn changed() -> (String, String) {
 
 fn vault_refusal(failure: Failure) -> (String, String) {
     match failure {
-        Failure::NeedsKey => (
+        Failure::NeedsKey(_) => (
             "needs_recovery_key".into(),
             "Enter the recovery key again.".into(),
         ),

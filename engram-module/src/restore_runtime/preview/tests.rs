@@ -12,6 +12,8 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 mod backup_seen;
+mod before_key;
+mod plan_facts;
 
 const RECORDINGS: &str =
     include_str!("../../../tests/vectors/claustrum-restore-key-v1-pretag/cases.json");
@@ -34,6 +36,8 @@ pub(super) struct RecordedVault {
     tokens: Mutex<Vec<String>>,
     requests: Mutex<Vec<Value>>,
     run_reply: Mutex<Option<Value>>,
+    read_account: Mutex<Option<([u8; 16], Duration)>>,
+    account_reads: AtomicU8,
 }
 
 impl RecordedVault {
@@ -46,7 +50,22 @@ impl RecordedVault {
             tokens: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
             run_reply: Mutex::new(None),
+            read_account: Mutex::new(None),
+            account_reads: 0.into(),
         })
+    }
+
+    pub(super) async fn read_account_token(
+        &self,
+    ) -> Option<crate::backup_enable::vault::AccountToken> {
+        self.account_reads.fetch_add(1, Ordering::SeqCst);
+        let (account, delay) = (*self.read_account.lock().unwrap())?;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let mut token = crate::backup_enable::vault::test_token();
+        token.account_id = account;
+        Some(token)
     }
 
     fn recorded(&self, section: &str, name: &str, field: &str) -> &str {
@@ -74,6 +93,9 @@ impl RecordedVault {
             let mode = self.token_mode.swap(0, Ordering::SeqCst);
             if mode == 2 {
                 return Ok(br#"{"result":{"error":{"code":"machine_revoked"}}}"#.to_vec());
+            }
+            if mode == 3 {
+                return Ok(br#"{"result":{"error":{"code":"needs_recovery_key"}}}"#.to_vec());
             }
             let mut tokens = self.tokens.lock().unwrap();
             let token = token(tokens.len() as u8 + 1, mode == 1);
@@ -355,10 +377,20 @@ fn make_backup(
     damage: Option<&str>,
     capture_stamp: u64,
 ) -> (Backup, Vec<R2Fixture>, commit::SignedCommit) {
-    use commit::{CommitHeader, Entry, Item, ItemKind, SignedCommit};
-    use envelope::{Encoding, ObjectContext, ObjectType};
-    let id = [object; 16];
-    let entries = (0..if rank == 2 { 51 } else { 1 })
+    make_backup_with_entries(
+        signer,
+        device,
+        head,
+        rank,
+        object,
+        damage,
+        example_entries(rank, capture_stamp),
+    )
+}
+
+fn example_entries(rank: u8, capture_stamp: u64) -> Vec<commit::Entry> {
+    use commit::{Entry, Item, ItemKind};
+    (0..if rank == 2 { 51 } else { 1 })
         .map(|i| Entry {
             entry_id: format!("example/unit-{i:02}"),
             adapter_version: 1,
@@ -375,7 +407,21 @@ fn make_backup(
                 symlink_target: String::new(),
             }],
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn make_backup_with_entries(
+    signer: &SigningKey,
+    device: [u8; 16],
+    head: [u8; 32],
+    rank: u8,
+    object: u8,
+    damage: Option<&str>,
+    entries: Vec<commit::Entry>,
+) -> (Backup, Vec<R2Fixture>, commit::SignedCommit) {
+    use commit::{CommitHeader, SignedCommit};
+    use envelope::{Encoding, ObjectContext, ObjectType};
+    let id = [object; 16];
     let packed = commit::pack_index(&entries).unwrap();
     let mut fixtures = Vec::new();
     let pieces = packed

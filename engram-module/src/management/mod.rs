@@ -687,7 +687,19 @@ async fn handle_management_request_with_policy(
             return refuse_restricted_caller(writer, &frame, binding.as_ref()).await;
         }
         let answer = preview::handle(state, &request.method, request.params).await;
-        return send_route_result(writer, ver, channel, epoch, corr, answer).await;
+        return match answer {
+            Ok(value) => send_route_result(writer, ver, channel, epoch, corr, Ok(value)).await,
+            Err(error) => {
+                let mut body = crate::route_error_body(&error.code, &error.message)?;
+                if let Some(detail) = error.detail {
+                    body["detail"] = detail;
+                }
+                let cause = app
+                    .filter(|_| error.code == "no_backup")
+                    .map(|app| app.classify(&error.code));
+                crate::send_route_error_body(writer, ver, channel, epoch, corr, body, cause).await
+            }
+        };
     }
     if state.confirmed_restore.handles(&request.method) {
         let allowed = binding.as_ref().is_some_and(|binding| {

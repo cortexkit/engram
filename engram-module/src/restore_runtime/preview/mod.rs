@@ -4,11 +4,14 @@ mod cloud;
 mod history;
 mod inventory;
 mod join;
+mod missing_key;
+mod plan_facts;
 mod sources;
 #[cfg(test)]
 pub(in crate::restore_runtime) mod tests;
 mod vault;
 
+use super::confirmed::Refusal;
 use crate::{session_offsets_watch::Binding, EngramState};
 use ed25519_dalek::{Signer, SigningKey};
 use engram_core::{account::WrapperPayload, commit::ManifestVerifier, control::RosterState};
@@ -35,7 +38,7 @@ const IDLE: Duration = Duration::from_secs(600);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Failure {
     Invalid,
-    NeedsKey,
+    NeedsKey(Option<[u8; 16]>),
     PlanChanged,
     OtherBackup,
     RunNotActive,
@@ -61,13 +64,22 @@ enum Failure {
 type Result<T> = std::result::Result<T, Failure>;
 
 impl Failure {
+    fn refusal(self) -> Refusal {
+        let (code, message) = self.answer();
+        Refusal {
+            code,
+            message,
+            detail: None,
+        }
+    }
+
     fn answer(self) -> (String, String) {
         let (code, message) = match self {
             Self::Invalid => (
                 "invalid_request",
                 "Choose a valid backup or start the list again.",
             ),
-            Self::NeedsKey => (
+            Self::NeedsKey(_) => (
                 "needs_recovery_key",
                 "Enter your recovery words to see your backups.",
             ),
@@ -135,6 +147,13 @@ impl Failure {
             Self::OldForm => json!({"state": "old_form"}),
             Self::Incomplete => json!({"state": "incomplete"}),
             _ => json!({"state": "unreachable"}),
+        }
+    }
+
+    fn for_account(self, account: [u8; 16]) -> Self {
+        match self {
+            Self::NeedsKey(_) => Self::NeedsKey(Some(account)),
+            _ => self,
         }
     }
 }
@@ -251,6 +270,10 @@ pub(crate) struct Runtime {
     retry: Mutex<Option<([u8; 16], Instant)>>,
     #[cfg(test)]
     recorded_vault: Option<Arc<tests::RecordedVault>>,
+    #[cfg(test)]
+    account_url: Option<String>,
+    #[cfg(test)]
+    read_deadline: Option<Duration>,
     history: history::History,
 }
 
@@ -363,14 +386,17 @@ pub(crate) async fn handle(
     state: &EngramState,
     method: &str,
     params: Value,
-) -> std::result::Result<Value, (String, String)> {
-    let request = Request::parse(method, params).map_err(Failure::answer)?;
+) -> std::result::Result<Value, Refusal> {
+    let request = Request::parse(method, params).map_err(Failure::refusal)?;
     let runtime = &state.restore_preview;
+    let read_deadline = READ_DEADLINE;
+    #[cfg(test)]
+    let read_deadline = runtime.read_deadline.unwrap_or(read_deadline);
     let deadline = Instant::now()
         + if method == TRY {
             TRY_DEADLINE
         } else {
-            READ_DEADLINE
+            read_deadline
         };
     let answer = tokio::select! {
         biased;
@@ -382,11 +408,12 @@ pub(crate) async fn handle(
         // Release the preview lane before waiting on a reply from CortexKit.
         Ok(Read::Inventory(page)) => tokio::select! {
             biased;
-            () = runtime.stopped.cancelled() => Err(Failure::Unreachable.answer()),
-            answer = page.answer(state) => answer.map_err(super::confirmed::Refusal::legacy),
+            () = runtime.stopped.cancelled() => Err(Failure::Unreachable.refusal()),
+            answer = page.answer(state, deadline) => answer.map_err(|error| Refusal { detail: None, ..error }),
         },
         Err(error) if method == TRY => Ok(error.try_reply()),
-        Err(error) => Err(error.answer()),
+        Err(Failure::NeedsKey(account)) => Err(missing_key::answer(state, account, deadline).await),
+        Err(error) => Err(error.refusal()),
     }
 }
 
@@ -397,7 +424,7 @@ async fn read(state: &EngramState, request: &Request, deadline: Instant) -> Resu
     let result = read_with_vault(state, request, &vault, deadline).await;
     if matches!(
         result,
-        Err(Failure::NeedsKey
+        Err(Failure::NeedsKey(_)
             | Failure::PlanChanged
             | Failure::OtherBackup
             | Failure::Removed
@@ -452,7 +479,8 @@ async fn read_with_vault(
     let mut token = Arc::new(
         runtime
             .remember_rate(key.account, vault::token(vault).await)
-            .inspect_err(|_| runtime.history.clear())?,
+            .inspect_err(|_| runtime.history.clear())
+            .map_err(|error| error.for_account(key.account))?,
     );
     let mut retried_token = false;
     let mut retried_head = false;
@@ -473,7 +501,8 @@ async fn read_with_vault(
                 token = Arc::new(
                     runtime
                         .remember_rate(key.account, vault::token(vault).await)
-                        .inspect_err(|_| runtime.history.clear())?,
+                        .inspect_err(|_| runtime.history.clear())
+                        .map_err(|error| error.for_account(key.account))?,
                 );
                 retried_token = true;
             }

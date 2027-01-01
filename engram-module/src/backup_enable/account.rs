@@ -12,7 +12,7 @@ const ACCOUNT_URL: &str = "https://account.cortexkit.io";
 const ENABLE_PATH: &str = "/v1/machine/backup-enable";
 const CREDIT_PATH: &str = "/v1/machine/credit";
 
-pub(super) fn process_address() -> String {
+pub(crate) fn process_address() -> String {
     #[cfg(debug_assertions)]
     if let Ok(value) = std::env::var("ENGRAM_DEV_ACCOUNT_URL") {
         return value.trim_end_matches('/').to_owned();
@@ -20,13 +20,13 @@ pub(super) fn process_address() -> String {
     ACCOUNT_URL.to_owned()
 }
 
-pub(super) struct Client {
+pub(crate) struct Client {
     http: reqwest::Client,
     base: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Error {
+pub(crate) enum Error {
     Unavailable,
     /// The account service can't be reached because of this computer's proxy or
     /// clock.
@@ -46,11 +46,11 @@ struct Refusal {
 }
 
 #[derive(Deserialize)]
-pub(super) struct Eligibility {
+pub(crate) struct Eligibility {
     #[serde(deserialize_with = "required_option")]
-    pub(super) refusal: Option<EarlyRefusal>,
+    pub(crate) refusal: Option<EarlyRefusal>,
     #[serde(deserialize_with = "required_option")]
-    pub(super) first_computer: Option<FirstComputer>,
+    pub(crate) first_computer: Option<FirstComputer>,
 }
 
 fn required_option<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
@@ -61,21 +61,21 @@ fn required_option<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum EarlyRefusal {
+pub(crate) enum EarlyRefusal {
     OutOfCredit,
     BackupExists,
     NotInvited,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(super) struct FirstComputer {
+pub(crate) struct FirstComputer {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) name: Option<String>,
+    pub(crate) name: Option<String>,
     #[serde(
         rename(serialize = "sinceMs", deserialize = "at_ms"),
         skip_serializing_if = "Option::is_none"
     )]
-    pub(super) since_ms: Option<u64>,
+    pub(crate) since_ms: Option<u64>,
     #[serde(
         default,
         deserialize_with = "crate::backup_join::ports::optional_fingerprint",
@@ -189,7 +189,7 @@ struct EnableReply<'a> {
 }
 
 impl Client {
-    pub(super) fn new(base: String) -> Result<Self, Error> {
+    pub(crate) fn new(base: String) -> Result<Self, Error> {
         let http = crate::https::client_builder()
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(20))
@@ -199,7 +199,7 @@ impl Client {
         Ok(Self { http, base })
     }
 
-    pub(super) async fn eligibility(&self, token: &AccountToken) -> Result<Eligibility, Error> {
+    pub(crate) async fn eligibility(&self, token: &AccountToken) -> Result<Eligibility, Error> {
         self.get(ENABLE_PATH, token).await
     }
 

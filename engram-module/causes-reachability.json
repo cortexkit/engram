@@ -234,6 +234,11 @@
     "sent_at": "Stopped upload result.causes or waiting backup refusal detail.causes on eligible management replies; degraded control HealthAnswer causes; backup.overview result.causes and backup.overview_watch causes",
     "evidence": "engram-module/src/state.rs: upload_must_step_aside; management::tests::refusal_causes::backup::upload_egress_uses_the_proven_stop_or_generic_fallback; health/tests/report_causes.rs: metered_hold_follows_the_branch_that_can_explain_it; backup_app/overview.rs: render_overview"
   },
+  "no_backup": {
+    "condition": "A restore preview finds that the account has no backup.",
+    "sent_at": "engram.restore_sources or engram.restore_inventory, Error detail.causes",
+    "evidence": "engram-module/src/restore_runtime/preview/mod.rs; restore_runtime/preview/missing_key.rs"
+  },
   "not_enough_disk_space": {
     "condition": "The free bytes are below the capture estimate.",
     "sent_at": "backup.run Error detail.causes; degraded control HealthAnswer causes without byte values; backup.overview result.causes and backup.overview_watch causes",

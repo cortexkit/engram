@@ -165,6 +165,7 @@ fn prove_backup(
     let epoch = signed.manifest.commit().header.key_epoch;
     let mut entries = BTreeSet::new();
     for module in &plan.modules {
+        let module = super::super::restore_entries(module);
         if !module.entries.is_empty() {
             engram_core::restore_handoff::select_handoff_entries(
                 &signed.manifest,

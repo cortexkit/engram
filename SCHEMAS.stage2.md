@@ -913,9 +913,31 @@ scratch tree beside the target failed.
 `engram.restore_sources` lists computers or, with a `device` selector, that
 device's backup history. It does not choose a backup. A computer that no longer
 belongs to the backup has `removed: true`; its backups can still be restored.
+If the key is missing, preview can spend up to five seconds checking the
+signed-in account, including getting its read token. If the account already
+has a backup, `needs_recovery_key` can include `detail.backup` with `startedBy`
+and `sinceMs` (Unix milliseconds). Unknown values are left out. `startedBy`
+is omitted if the computer's name is empty, longer than 64 characters, or
+contains a control character. A definite absence of a backup returns
+`no_backup` instead. If the account check does not answer, cannot tell,
+or is for a different account, the refusal is unchanged.
+
 `engram.restore_inventory`
 reads the exact `device`, `manifest_id` and `commit_hash`, and takes an optional
 `cursor` from the last page for that selection.
+
+On the first page, `plan_facts` can carry one JSON object per module, keyed by
+module id. The backup stores it in the module's portable filetree entry
+`<module>/plan-facts`, as one regular file named `plan-facts.json` of at most
+1,024 bytes. Engram checks the file against the signed index but does not
+interpret the object. If a file is absent, invalid or cannot be read in time,
+that module's facts are left out. The field is absent if none are available.
+The preview cloud route can return packed file data and older single-file
+chunks up to 8,192 bytes plus the object header, using the same authorization
+and limits as index reads.
+The reserved entry is not listed, counted or handed over as data to restore.
+Facts are a hint, not proof: the file can be a moment older or newer than the
+database in the same backup. A module checks its real data again later.
 
 Before answering each dated inventory page, Backup and Restore verifies the
 signed root and its index pieces, then tells CortexKit `restore.backup_seen`

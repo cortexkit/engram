@@ -160,6 +160,7 @@ impl EngramState {
         }
         let root = self.backup_browse_cache.root(&target, &ks, account, key)?;
         let mut ids = root.entry_ids();
+        ids.retain(|id| crate::restore_runtime::plan_facts_module(id).is_none());
         if let Some(entry) = browse.entry {
             if !ids.contains(&entry) {
                 return Err(path_not_found());

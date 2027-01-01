@@ -19,7 +19,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const REGISTRATION_GRACE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
-pub(super) enum Audience {
+pub(crate) enum Audience {
     Read,
     Enable,
 }
@@ -33,14 +33,14 @@ impl Audience {
     }
 }
 
-pub(super) struct AccountToken {
+pub(crate) struct AccountToken {
     pub(super) jwt: Zeroizing<String>,
     pub(super) received_at: Instant,
-    pub(super) account_id: [u8; 16],
+    pub(crate) account_id: [u8; 16],
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Error {
+pub(crate) enum Error {
     ConnectUnavailable,
     Unavailable,
     Cancelled,
@@ -54,7 +54,7 @@ pub(super) enum Error {
     },
 }
 
-pub(super) async fn account_token(
+pub(crate) async fn account_token(
     path: &Path,
     audience: Audience,
     started_at: Instant,
@@ -193,7 +193,7 @@ fn refusal(code: &str, detail: Option<&Value>, since_start: Duration) -> Error {
 }
 
 #[cfg(test)]
-pub(super) fn test_token() -> AccountToken {
+pub(crate) fn test_token() -> AccountToken {
     AccountToken {
         jwt: Zeroizing::new("fixture.read.token".into()),
         received_at: Instant::now(),

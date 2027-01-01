@@ -288,6 +288,11 @@
       "about": "Automatic uploads are waiting because this connection is metered. Use another network or allow uploads on metered networks."
     },
     {
+      "code": "no_backup",
+      "group": "settings",
+      "about": "There is no backup set up for this account."
+    },
+    {
       "code": "not_enough_disk_space",
       "group": "disk",
       "about": "There isn’t enough room on this computer to make the backup. Free some disk space. Automatic backups will try again.",

@@ -25,6 +25,29 @@ use crate::generation_deletions::{
     cloud_generation_row, cloud_read_error, generation_allows_offline, generation_manifest_id,
 };
 use crate::*;
+use cortexkit_restore::plan::PlanModule;
+use std::borrow::Cow;
+
+pub(crate) fn plan_facts_module(id: &str) -> Option<&str> {
+    let (module, entry) = id.split_once('/')?;
+    (!module.is_empty() && entry == "plan-facts").then_some(module)
+}
+
+fn restore_entries(module: &PlanModule) -> Cow<'_, PlanModule> {
+    if module
+        .entries
+        .iter()
+        .all(|id| plan_facts_module(id).is_none())
+    {
+        return Cow::Borrowed(module);
+    }
+    // Keep the service's plan and digest intact. Its total may include the
+    // reserved file, so preparation measures the selected items instead.
+    let mut visible = module.clone();
+    visible.entries.retain(|id| plan_facts_module(id).is_none());
+    visible.bytes = None;
+    Cow::Owned(visible)
+}
 
 /// Test seam: runs before each `restore.run` entry install with the entry ID
 /// and its live target, so a test can change the target between entries. For a

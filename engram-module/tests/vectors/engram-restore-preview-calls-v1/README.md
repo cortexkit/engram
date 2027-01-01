@@ -37,6 +37,11 @@ inventory management reply: success for an older service that doesn't know the
 operation, or refusal for an unexpected acknowledgement, a busy service, or
 an explicit `restore_unavailable` error. A refusal never includes the inventory.
 
+`before-key.json` records refusals when the account can say whether a backup
+exists before the recovery words are available. `plan-facts.json` records an
+inventory first page with optional hints from two modules, one packed and one
+stored in the older chunk format. The reserved files are not inventory entries.
+
 To regenerate against the local Worker on the build server:
 
 ```sh

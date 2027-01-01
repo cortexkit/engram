@@ -1,7 +1,7 @@
 use super::{
-    super::confirmed,
+    super::{confirmed, plan_facts_module},
     cloud::{Gateway, Proof},
-    sources, Backup, Failure, Opened, Result,
+    plan_facts, sources, Backup, Failure, Opened, Result,
 };
 use engram_core::{
     commit::{self, AuthenticatedManifest, Entry, LoadedManifest, ObjRef, PieceKeys, Selection},
@@ -11,7 +11,8 @@ use engram_core::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{convert::Infallible, sync::Arc};
+use std::{collections::BTreeSet, convert::Infallible, sync::Arc};
+use tokio::time::Instant;
 
 const PAGE: usize = 50;
 
@@ -69,15 +70,29 @@ fn cursor_selection(backup: &Backup) -> String {
 pub(super) struct Page {
     reply: Value,
     report: Option<Value>,
+    facts: Option<plan_facts::Files>,
 }
 
 impl Page {
     pub(super) async fn answer(
-        self,
+        mut self,
         state: &crate::EngramState,
+        deadline: Instant,
     ) -> std::result::Result<Value, confirmed::Refusal> {
         if let Some(report) = self.report {
             confirmed::backup_seen(state, report).await?;
+        }
+        if let Some(files) = self.facts {
+            let facts = files.read(deadline).await;
+            if !facts.is_empty() {
+                self.reply["plan_facts"] = Value::Object(facts);
+                // Optional hints must not turn a usable inventory into an oversized reply.
+                if serde_json::to_vec(&json!({"result": self.reply}))
+                    .is_ok_and(|bytes| bytes.len() > crate::reply::MAX_BODY_BYTES)
+                {
+                    self.reply.as_object_mut().unwrap().remove("plan_facts");
+                }
+            }
         }
         Ok(self.reply)
     }
@@ -92,14 +107,40 @@ pub(super) async fn read(
     let (row, _) = sources::exact(gateway, proof, &params.backup).await?;
     let root = row.root(gateway, &opened, proof).await?;
     let backup = row.display(&opened, &root.manifest, true);
-    let (root, loaded) = load_pieces(gateway, opened, proof, root).await?;
-    let entries = &loaded.entries;
     let offset = params.offset;
+    let mut facts = (offset == 0).then(|| plan_facts::Files::new(gateway, proof, opened.clone()));
+    let (root, mut loaded) = load_pieces(gateway, opened, proof, root).await?;
+    let mut entries = Vec::new();
+    for entry in std::mem::take(&mut loaded.entries) {
+        if let Some(module) = plan_facts_module(&entry.entry_id) {
+            if let Some(files) = &mut facts {
+                let module = module.to_owned();
+                files.add(module, entry);
+            }
+        } else {
+            entries.push(entry);
+        }
+    }
     if offset != 0 && offset >= entries.len() {
         return Err(Failure::Invalid);
     }
     let mut reply = json!({"backup": backup});
-    number_fields(&mut reply, (&loaded).into(), (root.id, root.len))?;
+    let visible_pieces = entries
+        .iter()
+        .try_fold(BTreeSet::new(), |mut pieces, entry| {
+            pieces.extend(entry_pieces(entry, &root.manifest)?);
+            Ok(pieces)
+        })?
+        .into_iter()
+        .collect::<Vec<_>>();
+    number_fields(
+        &mut reply,
+        InventorySelection {
+            entries: &entries,
+            selected_pieces: &visible_pieces,
+        },
+        (root.id, root.len),
+    )?;
     let end = offset.saturating_add(PAGE).min(entries.len());
     let rows = entries[offset..end]
         .iter()
@@ -123,7 +164,11 @@ pub(super) async fn read(
         }
         report
     });
-    Ok(Page { reply, report })
+    Ok(Page {
+        reply,
+        report,
+        facts,
+    })
 }
 
 pub(super) async fn load_pieces(
@@ -178,7 +223,20 @@ fn describe(
     if entry.capture_stamp != 0 {
         row["read_at_ms"] = json!(entry.capture_stamp / 1_000);
     }
-    let pieces = if let AuthenticatedManifest::Pieced(manifest) = manifest {
+    let pieces = entry_pieces(entry, manifest)?;
+    number_fields(
+        &mut row,
+        InventorySelection {
+            entries: std::slice::from_ref(entry),
+            selected_pieces: &pieces,
+        },
+        root,
+    )?;
+    Ok(row)
+}
+
+fn entry_pieces(entry: &Entry, manifest: &AuthenticatedManifest) -> Result<Vec<([u8; 16], u64)>> {
+    if let AuthenticatedManifest::Pieced(manifest) = manifest {
         let entry = manifest
             .root
             .entries
@@ -197,26 +255,17 @@ fn describe(
                     .ok_or(Failure::Corrupt)?;
                 Ok((piece.object_id, piece.wire_len))
             })
-            .collect::<Result<Vec<_>>>()?
+            .collect()
     } else {
-        Vec::new()
-    };
-    number_fields(
-        &mut row,
-        InventorySelection {
-            entries: std::slice::from_ref(entry),
-            selected_pieces: &pieces,
-        },
-        root,
-    )?;
-    Ok(row)
+        Ok(Vec::new())
+    }
 }
 
 struct MetadataOnly;
 
 impl ChunkSource for MetadataOnly {
     fn fetch(&self, object: &ObjRef, _: ObjectType) -> std::result::Result<Vec<u8>, RestoreError> {
-        // The preview route doesn't grant page-map or payload reads.
+        // Giving an inventory size never requires downloading data.
         Err(RestoreError::KeyUnavailable(object.key_epoch))
     }
 }

@@ -356,13 +356,14 @@ async fn handle_operation(state: &Arc<EngramState>, method: &str, params: Value)
                     "The module is not in this restore plan.",
                 )
             })?;
+        let visible_module = super::restore_entries(plan_module);
         let open = step.filter(|step| step.phase == Phase::Prepare && step.module == module);
         return preparation::prepare(
             state,
             preparation::Call {
                 run: &run,
                 plan,
-                module: plan_module,
+                module: &visible_module,
                 digest,
                 open,
                 record,

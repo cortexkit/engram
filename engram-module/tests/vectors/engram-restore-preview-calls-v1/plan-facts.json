@@ -1,0 +1,46 @@
+[
+  {
+    "op": "engram.restore_inventory",
+    "params": {
+      "commit_hash": "2d04cf2d80231073a89255af895b4a72bf60de088a3e89ed79c176f417b76a7a",
+      "device": "fef6dfa48b073924c436539010d7812f",
+      "manifest_id": "01010101010101010101010101010101"
+    },
+    "reply": {
+      "result": {
+        "backup": {
+          "account_id": "01JTESTACCT00000000000000Q",
+          "commit_hash": "2d04cf2d80231073a89255af895b4a72bf60de088a3e89ed79c176f417b76a7a",
+          "device": "fef6dfa48b073924c436539010d7812f",
+          "made_at_ms": 1798286400000,
+          "manifest_id": "01010101010101010101010101010101"
+        },
+        "disk_bytes": 0,
+        "download_bytes": 8278,
+        "entries": [
+          {
+            "disk_bytes": 0,
+            "download_bytes": 8278,
+            "id": "example/unit-00",
+            "module": "example",
+            "read_at_ms": 1798286400000
+          }
+        ],
+        "more": false,
+        "plan_facts": {
+          "example": {
+            "format": 3,
+            "supports": [
+              "blue",
+              false,
+              null
+            ]
+          },
+          "legacy": {
+            "legacy": true
+          }
+        }
+      }
+    }
+  }
+]

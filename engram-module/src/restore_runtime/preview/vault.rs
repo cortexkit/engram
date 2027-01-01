@@ -156,7 +156,11 @@ fn decode_key(reply: &[u8], selection: For<'_>) -> Result<Key> {
         })?
         .result;
     if let Some(error) = wire.error {
-        return Err(refusal(error.code, error.retry_after_ms));
+        let error = refusal(error.code, error.retry_after_ms);
+        return Err(match wire.account_id.and_then(engram_core::ulid::decode) {
+            Some(account) => error.for_account(account),
+            None => error,
+        });
     }
     if let For::Run {
         run,
@@ -248,7 +252,7 @@ fn decode_token(reply: &[u8]) -> Result<Token> {
 
 fn refusal(code: &str, retry_after_ms: Option<u64>) -> Failure {
     match code {
-        "needs_recovery_key" => Failure::NeedsKey,
+        "needs_recovery_key" => Failure::NeedsKey(None),
         "plan_changed" => Failure::PlanChanged,
         "restore_run_not_active" => Failure::RunNotActive,
         "account_login_required" | "not_signed_in" => Failure::SignIn,

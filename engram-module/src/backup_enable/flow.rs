@@ -1039,6 +1039,6 @@ pub(super) fn vault_failure(error: vault::Error) -> Setup {
 }
 
 #[cfg(test)]
-mod invitation_tests;
+pub(super) mod invitation_tests;
 #[cfg(test)]
 mod tests;

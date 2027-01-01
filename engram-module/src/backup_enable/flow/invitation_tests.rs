@@ -11,17 +11,18 @@ const WATCH: &str = "backup.overview_watch";
 const INVITED: &str = r#"{"refusal":null,"first_computer":null}"#;
 const DENIED: &str = r#"{"refusal":"not_invited","first_computer":null}"#;
 
-struct AccountServer {
+pub(crate) struct AccountServer {
     client: account::Client,
-    requests: Arc<AtomicUsize>,
+    pub(crate) url: String,
+    pub(crate) requests: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl AccountServer {
-    async fn start(method: &str, status: &str, reply: &str) -> Self {
+    pub(crate) async fn start(method: &str, status: &str, reply: &str) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client =
-            account::Client::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = account::Client::new(url.clone()).unwrap();
         let expected = format!("{method} /v1/machine/backup-enable HTTP/1.1\r\n");
         let reply = format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
@@ -54,6 +55,7 @@ impl AccountServer {
         });
         Self {
             client,
+            url,
             requests,
             task,
         }
