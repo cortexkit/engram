@@ -474,8 +474,8 @@ pub(crate) fn vault_failure(error: &KeystoreError) -> Option<(String, String)> {
         KeystoreError::KeysUnreadable(_) => (
             OLD_KEYS_UNREADABLE,
             "The Credential Vault holds backup keys from an earlier setup that this version can't \
-             read. Update CortexKit and try again. If that doesn't help, report it with \
-             `ck doctor --issue`."
+             read. Update CortexKit and try again. If that doesn't help, write to \
+             help@cortexkit.io."
                 .to_string(),
         ),
         KeystoreError::KeysMissing => (
@@ -1258,6 +1258,48 @@ impl KeystoreFile {
             keys: None,
             key_failure,
         }))
+    }
+
+    /// Read only the identity needed to decide what may still be in the cloud.
+    /// Don't assume there is no cloud copy while the account is being removed
+    /// or replaced. The state file may not describe the change yet.
+    pub(crate) fn repair_enrollment(
+        data: &Path,
+    ) -> Result<Option<engram_store::repair::EnrolledComputer>, KeystoreError> {
+        let path = data.join("keystore.json");
+        for marker in [erasure_path(&path), replacement::replacement_file(&path)] {
+            match marker.symlink_metadata() {
+                Ok(_) => return Err(KeystoreError::Malformed),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode & 0o077 != 0 {
+                        return Err(KeystoreError::BadMode(mode));
+                    }
+                }
+            }
+            Ok(_) => return Err(KeystoreError::Malformed),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        #[cfg(windows)]
+        crate::private_data::verify_private_file(&path).map_err(KeystoreError::NotPrivate)?;
+        let (state, _) = FileShape::read(&path)?
+            .split()
+            .map_err(|_| KeystoreError::Malformed)?;
+        Ok(state
+            .cloud_account
+            .then_some(engram_store::repair::EnrolledComputer {
+                account_id: state.account_id,
+                device: state.device_pseudonym,
+            }))
     }
 
     pub(crate) async fn wait_for_key_retry(&self) {

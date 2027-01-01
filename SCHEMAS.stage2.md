@@ -1000,6 +1000,9 @@ An older service without the restore activity query behaves as before.
 
 ## What capture does not record
 
+The `damaged-store/` directory beside Engram's database never becomes part of a
+backup, including when a project folder rule would otherwise include it.
+
 Capture does not record every kind of file metadata on any OS:
 
 - Access-control lists, owner and group, extended attributes and extended ACLs
@@ -1009,6 +1012,20 @@ Capture does not record every kind of file metadata on any OS:
 - Windows records no executable bit: a captured file is `0o444` when it is
   read-only and `0o644` otherwise, and a restored file is only as writable as
   its recorded owner-write bit says.
+
+## Local database repair
+
+`store.corrupt` is a risky doctor finding that requires Engram to stop. A
+quick check can read `store-damage.json`, a private note left when startup,
+a regular SQLite call, or a daily check found damage. A full check can also
+find damage directly. A passed check or completed repair clears the note; it never decides
+whether the repair may change the database. Applying the fix requires the
+doctor's confirmation and the store's exclusive lease. The repair uses
+`keystore.json` and `newest-backup.json` without opening the vault. If either is
+present but cannot be read, it does not start. Startup can report lost commits
+without refusing to open the store: health has the `storeLostCommits` metric and
+no problem, because nobody has to do anything. Kept copies are local and expire
+after 30 days.
 
 ## Private data on Windows
 

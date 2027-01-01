@@ -168,10 +168,10 @@ async fn damaged_store_registers_ready_and_refuses_work_through_the_daemon() {
     .await;
     assert_eq!(response.header.ty, FrameType::Response);
     let body: Value = serde_json::from_slice(&response.body).unwrap();
-    let sentence = "The database of Backup and Restore is damaged, so nothing is backed up right now. Your backups in the cloud are safe. Run `ck doctor`.";
+    let sentence = "The database of Backup and Restore is damaged, so nothing is backed up right now. Your backups in the cloud are safe. It can be repaired.";
     assert_eq!(
         body["result"],
-        json!({"state":"failing","code":"store_damaged","sentence":sentence})
+        json!({"causes":[{"code":"store_damaged","group":"disk"}],"state":"failing","code":"store_damaged","sentence":sentence})
     );
     let response = support::route_request(
         &mut client,
@@ -204,7 +204,7 @@ enum ReadinessReply {
 }
 
 /// Read frames from engram until one matches `wanted`, failing after 60s.
-async fn next_frame_where(
+pub(super) async fn next_frame_where(
     stream: &mut Box<dyn subc_client_rs::ModuleStream>,
     wanted: impl Fn(&Frame) -> bool,
 ) -> Frame {
@@ -223,7 +223,7 @@ async fn next_frame_where(
     .expect("engram did not send the expected frame within 60s")
 }
 
-fn control_frame(ty: FrameType, corr: u64, body: &impl serde::Serialize) -> Frame {
+pub(super) fn control_frame(ty: FrameType, corr: u64, body: &impl serde::Serialize) -> Frame {
     Frame::build(
         ty,
         Flags::new(false, Priority::Passive, false),

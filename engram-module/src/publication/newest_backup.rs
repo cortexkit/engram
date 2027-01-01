@@ -158,6 +158,27 @@ fn read(data_dir: &Path) -> std::io::Result<Option<NewestBackup>> {
     }
 }
 
+pub(crate) fn for_repair(
+    data_dir: &Path,
+) -> std::io::Result<Option<engram_store::repair::NotedBackup>> {
+    use engram_store::repair::{EnrolledComputer, NotedBackup};
+
+    // A broken link is a file we cannot read, not the absence of a note.
+    match data_dir.join(FILE).symlink_metadata() {
+        Ok(meta) if !meta.is_file() => return Err(std::io::Error::other("not a plain file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => (),
+    }
+    Ok(read(data_dir)?.map(|note| NotedBackup {
+        computer: EnrolledComputer {
+            account_id: note.account_id,
+            device: note.device_pseudonym,
+        },
+        number: note.backup.device_seq,
+    }))
+}
+
 /// Delete the note. Call it before the database's list of backups is cleared on
 /// purpose, or the next start would bring back the newest one.
 pub(crate) fn forget(kf: &keystore::KeystoreFile) -> Result<(), (String, String)> {

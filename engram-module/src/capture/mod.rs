@@ -3,6 +3,7 @@ mod backup_source;
 pub(crate) mod dedup;
 pub(crate) mod manifest;
 pub(crate) mod page_maps;
+mod private_paths;
 pub(crate) mod project;
 pub(crate) mod published_base;
 pub(crate) mod restored_base;

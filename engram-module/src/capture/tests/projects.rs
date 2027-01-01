@@ -66,6 +66,43 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
 
+#[test]
+fn a_folder_rule_cannot_back_up_the_kept_damaged_database() {
+    let _kdf = kdf();
+    let f = Fixture::new();
+    let data = f.state.keystore.as_ref().unwrap().data_dir();
+    let kept = data.join("damaged-store/20270101T120000Z");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("store.db"), b"chat that was deleted").unwrap();
+    std::fs::write(data.join("note"), b"a file that should be in the backup").unwrap();
+    std::fs::write(f.data_home.join(".engram"), "engram/\n").unwrap();
+    register_test_roots(&f.state, vec![f.data_home.clone()]);
+
+    let journal = f.back_up();
+    let dir = repos::entry_id(&f.data_home, "engram");
+    let files = contents(&journal, &dir);
+    assert!(files.iter().any(|(path, _)| path == "note"), "{files:?}");
+    assert!(
+        !files
+            .iter()
+            .any(|(path, _)| path.starts_with("damaged-store/")),
+        "{files:?}"
+    );
+    let path = "engram/damaged-store/20270101T120000Z/store.db";
+    std::fs::write(
+        f.data_home.join(".engram"),
+        format!("engram/note\n{path}\n"),
+    )
+    .unwrap();
+    let journal = f.back_up();
+    assert!(journal
+        .entries
+        .contains_key(&repos::file_entry_id(&f.data_home, "engram/note")));
+    assert!(!journal
+        .entries
+        .contains_key(&repos::file_entry_id(&f.data_home, path)));
+}
+
 fn git(root: &Path, args: &[&str]) {
     assert!(std::process::Command::new("git")
         .env_clear()

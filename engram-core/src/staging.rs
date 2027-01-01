@@ -46,12 +46,12 @@ use filetree_walk::{
     read_open_file, walk_files_pruning, FiletreeSource, SealRead,
 };
 pub use filetree_walk::{
-    settings_without_a_copy, share_settings_exclusions, SettingsExclusions, SettingsMissing,
+    path_is_local_only, settings_without_a_copy, share_settings_exclusions, SettingsExclusions,
+    SettingsMissing,
 };
 #[cfg(test)]
 use filetree_walk::{walk_files, walk_files_with_handoff};
 pub use filled::{last_copy_fits, LastCopy};
-
 /// A filetree member's range inside a pack, or a legacy database slab range.
 /// Current PageDb rows live in page maps and do not use this direct slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1582,7 +1582,7 @@ impl Staging<'_> {
                         &root,
                         report_links,
                         &prunes,
-                        &plan.restore_scratch_dirs,
+                        &plan.local_only_dirs,
                         expected_file,
                     )
                     .map_err(|error| error.at_source(&root))?;
@@ -3782,7 +3782,7 @@ mod sweep_tests {
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
             settings_exclusions: Default::default(),
-            restore_scratch_dirs: Default::default(),
+            local_only_dirs: Default::default(),
             approved_file_digests: Default::default(),
         };
         let bmk = [0x42u8; 32];
@@ -4813,7 +4813,7 @@ mod capture_hold_tests {
             excluded: Default::default(),
             excluded_filetrees: Vec::new(),
             settings_exclusions: Default::default(),
-            restore_scratch_dirs: Default::default(),
+            local_only_dirs: Default::default(),
             approved_file_digests: Default::default(),
         }
     }

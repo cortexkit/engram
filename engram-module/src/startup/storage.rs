@@ -2,6 +2,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use cortexkit_store::{LeaseError, StoreError};
 use cortexkit_store_types::{StorageBackend, StorageDescriptor};
+use engram_module::causes::{Observations, OuterCode};
 use engram_store::{EngramStore, EngramStoreError, LogLimit};
 use rusqlite::ErrorCode;
 use serde_json::{json, Value};
@@ -155,17 +156,17 @@ fn wait_named(message: &str) -> Option<Kind> {
 
 fn open_damage_sentence(local_only: bool) -> &'static str {
     if local_only {
-        "The database of Backup and Restore is damaged, so nothing is backed up right now. Run `ck doctor`."
+        "The database of Backup and Restore is damaged, so nothing is backed up right now. It can be repaired."
     } else {
-        "The database of Backup and Restore is damaged, so nothing is backed up right now. Your backups in the cloud are safe. Run `ck doctor`."
+        "The database of Backup and Restore is damaged, so nothing is backed up right now. Your backups in the cloud are safe. It can be repaired."
     }
 }
 
 fn runtime_damage_sentence(local_only: bool) -> &'static str {
     if local_only {
-        "The database of Backup and Restore is damaged. New backups may fail. Run `ck doctor`."
+        "The database of Backup and Restore is damaged. New backups may fail. It can be repaired."
     } else {
-        "The database of Backup and Restore is damaged. New backups may fail. Your backups in the cloud are safe. Run `ck doctor`."
+        "The database of Backup and Restore is damaged. New backups may fail. Your backups in the cloud are safe. It can be repaired."
     }
 }
 
@@ -201,9 +202,29 @@ impl EngramState {
                 "storeReady": self.store.is_some(),
                 "backupProblem": {"code": code, "sentence": sentence},
             }),
-            causes: Vec::new(),
+            causes: engram_module::causes::entry(
+                None,
+                Some(OuterCode::Classified(code)),
+                Observations::default(),
+                None,
+            )
+            .into_iter()
+            .collect(),
             last_saved_at: None,
         })
+    }
+
+    /// The parts that write chats send again what is missing, and the next backup
+    /// reads everything anew. So nobody has to do anything about it, and it only
+    /// stands in the numbers and the log.
+    pub(crate) fn report_lost_commits(&self, report: &mut crate::health::HealthReport) {
+        if self
+            .store
+            .as_ref()
+            .is_some_and(EngramStore::lost_commits_seen)
+        {
+            report.metrics["storeLostCommits"] = true.into();
+        }
     }
 
     pub(crate) fn absent_store_damage(&self) -> Option<&'static str> {
@@ -222,9 +243,25 @@ impl EngramState {
     }
 
     fn open_store_is_damaged(&self) -> bool {
-        self.store_check_damage
-            .load(std::sync::atomic::Ordering::Relaxed)
-            || self.store.as_ref().is_some_and(EngramStore::damage_seen)
+        use std::sync::atomic::Ordering;
+
+        if self.store_check_damage.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.store.as_ref().is_some_and(EngramStore::damage_seen) {
+            return false;
+        }
+        // A regular SQLite call can find damage before the daily scan does.
+        // Leave the same note before health sends the person to the doctor.
+        if let Some(dir) = self
+            .store_path
+            .as_deref()
+            .and_then(|path| std::path::Path::new(path).parent())
+        {
+            doctor::repair::notice_damage(dir);
+        }
+        self.store_check_damage.store(true, Ordering::Release);
+        true
     }
 
     pub(crate) fn absent_store_door_refusal(&self) -> Option<Value> {
@@ -309,6 +346,35 @@ impl Startup {
         self.data_dir.clone()
     }
 
+    pub(crate) fn start_damaged_copy_expiry(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let descriptor = self.descriptor.clone()?;
+        let data = self.data_dir.clone()?;
+        Some(crate::background_task(
+            "damaged database copy expiry",
+            (descriptor, data),
+            |(descriptor, data)| async move {
+                let mut days = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+                days.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    days.tick().await;
+                    let descriptor = descriptor.clone();
+                    let data = data.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        doctor::repair::expire(&descriptor, &data, std::time::SystemTime::now())
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(count)) if count > 0 => {
+                            tracing::info!(count, "expired damaged database copies were deleted")
+                        }
+                        Ok(Ok(_)) => (),
+                        _ => tracing::warn!("could not delete expired damaged database copies"),
+                    }
+                }
+            },
+        ))
+    }
+
     pub(crate) fn attempt(
         &self,
         delay: Duration,
@@ -358,6 +424,11 @@ impl Startup {
         let (store, failure, catalog_write_error) = match store {
             Ok(store) => {
                 if let Some(dir) = &self.data_dir {
+                    if doctor::repair::has_damage_note(dir)
+                        && crate::store_check::quick_check_passes(self.path())
+                    {
+                        doctor::repair::clear_damage_note(dir);
+                    }
                     doctor::compact_at_startup(&store, dir);
                 }
                 let catalog_error = self
@@ -372,6 +443,11 @@ impl Startup {
             Err(error) => {
                 let failure = StoreFailure::new(self.path().unwrap_or("store.db").into(), error);
                 failure.log();
+                if failure.damaged() {
+                    if let Some(dir) = &self.data_dir {
+                        doctor::repair::notice_damage(dir);
+                    }
+                }
                 (None, Some(failure), None)
             }
         };

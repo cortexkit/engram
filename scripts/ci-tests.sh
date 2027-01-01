@@ -426,7 +426,9 @@ case "$suite" in
   module-it)
     cargo build -p engram-module --locked
     cargo run -q -p engram-module --locked -- --version
-    test_target=(test -p engram-module --test it --locked)
+    # The tests of the doctor's repair answer its question to the person
+    # through a test hook that only this feature builds in.
+    test_target=(test -p engram-module --test it --features doctor-conformance --locked)
     test_options=(--test-threads=1)
     run_module_tests
     ;;

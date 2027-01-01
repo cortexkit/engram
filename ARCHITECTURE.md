@@ -244,6 +244,17 @@ without any list never said what it keeps back, so its settings folder is backed
 whole. That is also so after its data folder was deleted, until it writes its list
 again.
 Engram's own `store.db` is rebuildable and is not backed up.
+The capture plan also prunes the adjacent `damaged-store/` directory, even
+when a project folder rule would include it. It can hold deleted chats.
+
+The doctor offers a confirmed, stopped repair for a damaged local store.
+`engram-store::repair` judges what can be recovered; `cortexkit-store` holds
+the lease, copies the damaged files and exchanges the verified replacement.
+The next writable open can finish an interrupted database replacement. A normal open looks for
+lost commits before SQLite replays the log, counts a loss in health, and
+records a finished repair by counts before acknowledging it. Neither report
+logs a chat, a file path or a row. The daemon expires kept copies daily,
+independently of the read-only database check.
 
 **Classes and mechanisms** (`catalog.rs`). Only `portable` entries are
 captured; `device-local`, `rebuild` and `excluded` entries are not, and

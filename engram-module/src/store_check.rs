@@ -108,7 +108,12 @@ impl DailyCheck {
             let Some(dir) = path.parent() else {
                 return Attempt::Deferred;
             };
-            let last_pass_age = read_marker(dir).and_then(|last| day.checked_sub(last));
+            // A previous pass doesn't describe a database that has since been
+            // reported damaged. Check it at the next startup check, even if it
+            // is large and was checked earlier in the week.
+            let last_pass_age = (!crate::doctor::repair::has_damage_note(dir))
+                .then(|| read_marker(dir).and_then(|last| day.checked_sub(last)))
+                .flatten();
             if last_pass_age == Some(0) {
                 return Attempt::Finished;
             }
@@ -129,14 +134,18 @@ impl DailyCheck {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let finished_at = crate::unix_now_secs();
             match outcome {
-                Outcome::Ok => match write_marker(dir, day) {
+                Outcome::Ok => {
+                    crate::doctor::repair::clear_damage_note(dir);
+                    match write_marker(dir, day) {
                     Ok(()) => tracing::info!(elapsed_ms, "the local database passed its daily check"),
                     Err(error) => tracing::warn!(started_at, finished_at, elapsed_ms, error = %error,
                         "the local database passed its daily check but the result could not be saved"),
-                },
+                    }
+                }
                 Outcome::Damaged(error) => {
+                    crate::doctor::repair::notice_damage(dir);
                     if let Some(live) = state.upgrade() {
-                        live.store_check_damage.store(true, Ordering::Relaxed);
+                        live.store_check_damage.store(true, Ordering::Release);
                     }
                     tracing::warn!(code = crate::startup::storage::DAMAGED,
                         started_at, finished_at, elapsed_ms, error = %error,
@@ -157,6 +166,23 @@ impl DailyCheck {
             Some(Attempt::Deferred) | None => {}
         }
     }
+}
+
+pub(crate) fn quick_check_passes(path: Option<&str>) -> bool {
+    path.is_some_and(|path| {
+        matches!(
+            scan(
+                Path::new(path),
+                false,
+                LARGE_DATABASE_BYTES,
+                ScanControl {
+                    stop: Arc::default(),
+                    yield_to: None,
+                }
+            ),
+            Outcome::Ok
+        )
+    })
 }
 
 async fn on_thread<T: Send + 'static>(

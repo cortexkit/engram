@@ -1,8 +1,13 @@
 {
+  "account_changed": {
+    "condition": "Connected Devices says that this computer left the account of its backups or is in another one now.",
+    "sent_at": "backup.project_run Error detail.causes; degraded control HealthAnswer causes; backup.overview result.causes and backup.overview_watch causes; the cause of an upload that stopped for it",
+    "evidence": "engram-module/src/enrollment/account_gone.rs: disconnected_backup_problem; health/mod.rs: health_report_at; management/app_causes.rs: UploadStopReason::cause"
+  },
   "account_gone": {
     "condition": "The project backup account has been removed, the health snapshot records the account as gone, or the overview identifies a setup for a gone account.",
     "sent_at": "backup.project_run Error detail.causes; degraded control HealthAnswer causes; backup.overview result.causes and backup.overview_watch causes",
-    "evidence": "engram-module/src/capture/project.rs: handle; health/mod.rs: health_report_at; backup_app/overview.rs: overview_of_a_gone_account"
+    "evidence": "engram-module/src/capture/project.rs: handle; health/mod.rs: health_report_at; backup_app/overview.rs: overview_unchecked via enrollment/account_gone.rs: disconnected_backup_problem"
   },
   "account_removal_unclear": {
     "condition": "More than one computer in the backup matches a computer that was removed from the account.",
@@ -408,6 +413,11 @@
     "condition": "A private-target restore refused a database because its check found damage.",
     "sent_at": "restore.run Error detail.damaged[].causes and detail.causes",
     "evidence": "engram-module/src/restore_runtime/private_target.rs: PrivateTarget::restore; backup_app/contract_samples.rs: restore_run_sends_database_causes_for_findings_but_not_for_a_preview"
+  },
+  "store_damaged": {
+    "condition": "The database can't be opened because it is damaged, or the daily check or a later read found damage in it.",
+    "sent_at": "failing control HealthAnswer causes; backup.overview result.causes and backup.overview_watch causes",
+    "evidence": "engram-module/src/startup/storage.rs: store_health_report; backup_app/overview.rs: OverviewReply::failing with store_damage_sentence"
   },
   "target_in_use": {
     "condition": "The restore target is held open during installation.",

@@ -3,6 +3,7 @@
 mod disk;
 mod local;
 mod permissions;
+pub(crate) mod repair;
 mod store;
 mod summaries;
 #[cfg(test)]
@@ -24,6 +25,11 @@ use cortexkit_doctor::{
 const MANIFEST: &str = include_str!("../../doctor-manifest.json");
 
 pub(super) fn run(args: &[impl AsRef<OsStr>]) -> ExitCode {
+    if let [fix, help] = args {
+        if fix.as_ref() == "fix" && (help.as_ref() == "--help" || help.as_ref() == "-h") {
+            repair::say("Stop Backup and Restore before repairing its database.");
+        }
+    }
     let check = |mode| Homes::from_env()?.check(mode);
     let preflight = |finding: &Finding| {
         Homes::from_env()
@@ -35,21 +41,28 @@ pub(super) fn run(args: &[impl AsRef<OsStr>]) -> ExitCode {
         Err(_) => failed("invalid_homes"),
     };
     #[cfg(all(debug_assertions, feature = "doctor-conformance"))]
-    if std::env::var_os("CORTEXKIT_DOCTOR_CONFORMANCE").as_deref() == Some(OsStr::new("1"))
-        && std::env::var_os("CORTEXKIT_DOCTOR_TEST_PRESENCE").as_deref()
-            == Some(OsStr::new("no_presence"))
-    {
-        return module::run_with(
-            args,
-            check,
-            preflight,
-            fix,
-            MANIFEST,
-            module::Hooks {
-                presence: std::sync::Arc::new(|_, _| module::Outcome::NoPresence),
-                ..module::Hooks::default()
-            },
-        );
+    if std::env::var_os("CORTEXKIT_DOCTOR_CONFORMANCE").as_deref() == Some(OsStr::new("1")) {
+        let presence = std::env::var("CORTEXKIT_DOCTOR_TEST_PRESENCE");
+        if matches!(
+            presence.as_deref(),
+            Ok("no_presence" | "approved" | "declined")
+        ) {
+            return module::run_with(
+                args,
+                check,
+                preflight,
+                fix,
+                MANIFEST,
+                module::Hooks {
+                    presence: std::sync::Arc::new(move |_, _| match presence.as_deref() {
+                        Ok("approved") => module::Outcome::Approved,
+                        Ok("declined") => module::Outcome::Declined,
+                        _ => module::Outcome::NoPresence,
+                    }),
+                    ..module::Hooks::default()
+                },
+            );
+        }
     }
     module::run(args, check, preflight, fix, MANIFEST)
 }
@@ -97,6 +110,7 @@ impl Homes {
             store::check(&self.data, mode, &mut findings)?;
             permissions::check(&self.data, &mut findings)?;
             local::check_data(&self.data, &mut findings)?;
+            repair::copies::check(&self.data, &mut findings)?;
         } else {
             findings.push(store::missing()?);
         }
@@ -123,6 +137,11 @@ impl Homes {
         if !disk::directory(&self.fleet) || !disk::directory(&self.data) {
             return Err(PreflightError::Failed);
         }
+        // A stopped process can leave its SQLite write-ahead log behind. The repair
+        // checks the actual store lease, not the presence of that file.
+        if repair::copies::is_copy(finding) || finding.id().as_str() == repair::CORRUPT {
+            return Ok(());
+        }
         if store::in_use(&self.data).map_err(|_| PreflightError::Failed)? {
             return Err(PreflightError::ModuleRunning);
         }
@@ -138,7 +157,9 @@ impl Homes {
         }
         match finding.id().as_str() {
             store::FREE_SPACE => store::compact(&self.data, disk::space),
+            repair::CORRUPT => repair::apply(&self.data),
             permissions::NOT_OWNER_ONLY => permissions::tighten(&self.data, &finding),
+            _ if repair::copies::is_copy(&finding) => repair::copies::delete(&self.data, &finding),
             _ => FixOutcome::refused(FixRefusal::PlanChanged),
         }
     }
@@ -186,4 +207,26 @@ fn finding(
 
 fn failed(code: &'static str) -> FixOutcome {
     FixOutcome::failed(code, Vec::new()).expect("fixed failure code")
+}
+
+#[cfg(test)]
+pub(crate) fn check_store_for_test(data: &Path) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    store::check(data, Mode::Quick, &mut findings).unwrap();
+    findings
+}
+
+fn risky(
+    id: &str,
+    severity: Severity,
+    summary: &str,
+    evidence: Vec<Evidence>,
+    needs_stop: bool,
+    steps: &[&str],
+    timeout_ms: u64,
+) -> Result<Finding, CheckError> {
+    let id = FindingId::new(id).map_err(|_| CheckError)?;
+    let steps = steps.iter().map(|step| (*step).into()).collect();
+    let fix = Fix::risky(&id, needs_stop, steps, timeout_ms).map_err(|_| CheckError)?;
+    Finding::new(id, severity, summary, evidence, fix).map_err(|_| CheckError)
 }

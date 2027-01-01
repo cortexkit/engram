@@ -89,6 +89,19 @@ async fn unused_page_damage_is_latched_but_health_overview_and_other_calls_still
     assert_eq!(report.status, crate::HealthStatus::Failing);
     assert_eq!(report.metrics["backupProblem"]["code"], "store_damaged");
     assert_eq!(report.metrics["storeReady"], true);
+    let findings = crate::doctor::check_store_for_test(&fixture.dir.0);
+    let repair = findings
+        .iter()
+        .find(|f| f.id().as_str() == "store.corrupt")
+        .unwrap();
+    assert_eq!(repair.fix().class(), cortexkit_doctor::FixClass::Risky);
+    assert!(repair.fix().needs_stop());
+    assert_eq!(
+        crate::doctor::repair::apply_for_test(&fixture.dir.0),
+        cortexkit_doctor::module::FixOutcome::refused(
+            cortexkit_doctor::module::FixRefusal::ModuleRunning
+        )
+    );
     assert_eq!(
         state.backup_overview(&json!({})).unwrap()["code"],
         "store_damaged"
@@ -126,6 +139,21 @@ async fn unused_page_damage_is_latched_but_health_overview_and_other_calls_still
         restarted.store_health_report().unwrap().metrics["backupProblem"]["code"],
         "store_damaged"
     );
+}
+
+#[tokio::test]
+async fn a_damage_note_overrides_the_pass_marker_until_a_new_check_passes() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    write_marker(&fixture.dir.0, NOW / DAY_SECS).unwrap();
+    crate::doctor::repair::notice_damage(&fixture.dir.0);
+    daily()
+        .tick_with(&state, NOW, 1, |_, checked_this_week, _, _| {
+            assert!(!checked_this_week, "a large database must be checked too");
+            Outcome::Ok
+        })
+        .await;
+    assert!(!crate::doctor::repair::has_damage_note(&fixture.dir.0));
 }
 
 #[tokio::test]

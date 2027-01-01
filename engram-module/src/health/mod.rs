@@ -1545,7 +1545,9 @@ impl EngramState {
         if let Some(report) = self.store_health_report() {
             return report;
         }
-        self.health_report_at(backup_app::now_ms(), None)
+        let mut report = self.health_report_at(backup_app::now_ms(), None);
+        self.report_lost_commits(&mut report);
+        report
     }
 
     pub(crate) fn stopped_as_a_copy(&self) -> bool {

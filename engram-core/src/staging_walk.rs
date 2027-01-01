@@ -15,6 +15,28 @@ pub(super) use source::{read_open_file, FiletreeSource, SealRead};
 
 pub(super) type PrunedPaths = BTreeSet<Vec<OsString>>;
 
+fn is_local_only_dir(path: &Path, dirs: &BTreeSet<PathBuf>) -> bool {
+    dirs.contains(path)
+        || path.file_name().is_some_and(|name| {
+            dirs.iter().any(|dir| {
+                // A folder rule may spell the same directory differently on a
+                // case-insensitive disk. Don't exclude a different directory on
+                // a disk that actually distinguishes the two names.
+                dir.file_name()
+                    .is_some_and(|part| name.eq_ignore_ascii_case(part))
+                    && path.canonicalize().ok().is_some_and(|actual| {
+                        dir.canonicalize().is_ok_and(|private| actual == private)
+                    })
+            })
+        })
+}
+
+/// Whether the source is inside a directory that must stay on this computer.
+pub fn path_is_local_only(path: &Path, dirs: &BTreeSet<PathBuf>) -> bool {
+    path.ancestors()
+        .any(|ancestor| is_local_only_dir(ancestor, dirs))
+}
+
 /// A zero-byte file: an item with no data references.
 pub(super) fn empty_item(path: String) -> StagedItem {
     StagedItem {
@@ -384,7 +406,7 @@ impl CaptureRoots<'_> {
             &root,
             false,
             &prunes,
-            &plan.restore_scratch_dirs,
+            &plan.local_only_dirs,
             expected,
         )
         .map_err(|error| error.at_source(&root))?;
@@ -635,7 +657,7 @@ pub(super) fn walk_files_pruning(
     root: &Path,
     report_links: bool,
     prunes: &PrunedPaths,
-    restore_scratch_dirs: &BTreeSet<PathBuf>,
+    local_only_dirs: &BTreeSet<PathBuf>,
     expected_file: Option<bool>,
 ) -> Result<WalkedFiles, StageError> {
     walk_files_filtered(
@@ -643,7 +665,7 @@ pub(super) fn walk_files_pruning(
         root,
         report_links,
         prunes,
-        restore_scratch_dirs,
+        local_only_dirs,
         expected_file,
         |_| {},
     )
@@ -678,15 +700,12 @@ fn walk_files_filtered(
     root: &Path,
     report_links: bool,
     prunes: &PrunedPaths,
-    restore_scratch_dirs: &BTreeSet<PathBuf>,
+    local_only_dirs: &BTreeSet<PathBuf>,
     expected_file: Option<bool>,
     mut before_read_dir: impl FnMut(&Path),
 ) -> Result<WalkedFiles, StageError> {
     let mut walked = WalkedFiles::default();
-    if root
-        .ancestors()
-        .any(|path| restore_scratch_dirs.contains(path))
-    {
+    if path_is_local_only(root, local_only_dirs) {
         return Ok(walked);
     }
     if is_pruned(root, prunes) {
@@ -736,9 +755,7 @@ fn walk_files_filtered(
             match directory.child_kind(name) {
                 Ok(Kind::Link) if !report_links => {}
                 Ok(Kind::Link | Kind::Other) => walked.non_regular.push(path),
-                // Match the exact directory from the journal, not a folded
-                // alias that could be a different name on this filesystem.
-                Ok(Kind::Directory) if restore_scratch_dirs.contains(&path) => {}
+                Ok(Kind::Directory) if is_local_only_dir(&path, local_only_dirs) => {}
                 Ok(Kind::Directory) => stack.push(path),
                 Ok(Kind::File) => walked.regular.push(path),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

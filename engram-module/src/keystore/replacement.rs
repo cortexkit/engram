@@ -79,9 +79,13 @@ impl Keystore {
     }
 }
 
+pub(super) fn replacement_file(path: &std::path::Path) -> PathBuf {
+    path.with_extension("replacing.json")
+}
+
 impl KeystoreFile {
     fn replacement_path(&self) -> PathBuf {
-        self.path.with_extension("replacing.json")
+        replacement_file(&self.path)
     }
 
     pub(crate) fn replacement_pending(&self) -> Result<bool, KeystoreError> {

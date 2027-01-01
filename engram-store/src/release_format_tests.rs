@@ -468,6 +468,54 @@ fn the_previous_release_reads_and_writes_the_newest_database_as_its_own() {
 }
 
 #[test]
+fn the_previous_release_reads_and_writes_the_repaired_database() {
+    use crate::repair::{repair_store, Circumstances, StoreRepair};
+    use cortexkit_store::repair::kit::{Damager, PageUse};
+
+    let declared = &MIGRATIONS
+        [..MIGRATIONS.partition_point(|migration| migration.version <= RELEASE_STORE_FORMAT)];
+    let answers = [false, true].map(|damage| {
+        let dir = crate::tests::store_dir();
+        let descriptor = crate::tests::descriptor_at(&dir);
+        let old = EngramStore::open_with_chain(&descriptor, declared).unwrap();
+        run_previous_release(&old);
+        drop(old);
+        let current = EngramStore::open(&descriptor).unwrap();
+        current
+            .append_session_local_record(ID, "reserved:a", 0, 4, |offset| {
+                engram_core::session_index::encode_record_frame("reserved:a", offset, b"chat")
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        drop(current);
+        if damage {
+            let mut pages = Damager::new(&dir.join("store.db"), 1).unwrap();
+            let page = pages
+                .any_page_of("session_generation_record_index_stream", PageUse::Leaf)
+                .unwrap();
+            pages.zeros(page).unwrap();
+            let end = repair_store(&descriptor, Circumstances::default(), &mut |_| {}).unwrap();
+            assert!(
+                matches!(
+                    end,
+                    StoreRepair::Repaired {
+                        is_anything_missing: false,
+                        ..
+                    }
+                ),
+                "{end:?}"
+            );
+        }
+        let old = EngramStore::open_with_chain(&descriptor, declared).unwrap();
+        let answers = run_previous_release(&old);
+        drop(old);
+        std::fs::remove_dir_all(dir).unwrap();
+        answers
+    });
+    assert_eq!(answers[0], answers[1]);
+}
+
+#[test]
 fn tables_added_after_the_release_format_do_not_block_the_old_backup_wipe() {
     use crate::{has_session_ref_column, module_tables};
 

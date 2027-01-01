@@ -245,7 +245,15 @@ Backup and Restore keeps its data in one folder by default:
 
 The folder holds the local database (`store.db`), the setup file (`keystore.json`), a note about the newest uploaded backup (`newest-backup.json`), the `archives` folder for Fonso archive files and the `logs` folder. The setup file must stay readable only by you. If it isn't, Backup and Restore refuses to load it.
 
-If Backup and Restore cannot open its damaged database, it stays running and reports the damage. It leaves the refused database in place and releases it so `ck doctor` can check it. SQLite still replays a pending `-journal` or `-wal` as usual after an interruption; replay can change the files before SQLite reports any remaining damage. Restart Backup and Restore after replacing the database with a sound copy. If the database is busy, Backup and Restore retries quickly at first and then every 30 seconds. Other temporary problems, such as a full disk or missing permission, are retried every 30 seconds.
+### Repair a damaged database
+
+If Backup and Restore reports database damage, run `ck doctor --fix` and choose the database repair. Read the plan before you confirm. Backup and Restore must be stopped during the repair. Close any other program that has its database open, too.
+
+The repair builds a new database from what can still be read. The result tells you if any chats need to come back from the cloud, be sent again, or are missing an earlier part. Start Backup and Restore again afterwards. The damaged copy stays on this computer for 30 days, and `ck doctor` tells you when it was kept and how much space it uses. You can choose to delete it sooner. It isn't included in any backup.
+
+If there isn't enough free space, free the amount the doctor asks for and try again. If it says the database is from a newer version, update CortexKit first. If the doctor says it can't safely complete the repair, leave the files in place and write to help@cortexkit.io.
+
+Damage can stop new backups without damaging the copies already in the cloud. If Backup and Restore can't open the database, it stays available to report the problem. A busy database isn't damage: the program retries quickly at first and then every 30 seconds. It also retries temporary problems such as a full disk or missing permission.
 
 ### The log
 

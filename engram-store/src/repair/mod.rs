@@ -20,6 +20,7 @@ mod guarded;
 mod history;
 mod indexes;
 mod losses;
+pub mod notices;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -76,7 +77,7 @@ pub struct Circumstances {
 
 /// How many chats and backups a repair did something about. A chat is in one of the
 /// first five, and possibly in `missing_earlier_part` as well.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Counts {
     /// Chats that missed something that followed exactly from what was left.
     pub restored: u64,

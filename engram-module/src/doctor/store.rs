@@ -15,11 +15,15 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use super::{
     disk::{self, Space, MIB},
-    evidence, failed, finding, path_evidence, report, summaries,
+    evidence, failed, finding, path_evidence, repair, report, summaries,
 };
 
 pub(super) const DB: &str = "store.db";
 pub(super) const FREE_SPACE: &str = "store.free_space";
+/// The name that the CortexKit service gives every module's own store. The lease
+/// and the owner in the database carry it, so with another name the doctor would
+/// neither notice a running program nor recognize its database.
+const STORAGE_NAMESPACE: &str = "default";
 
 pub(super) fn missing() -> Result<Finding, CheckError> {
     report(
@@ -133,15 +137,24 @@ pub(super) fn check(
 ) -> Result<(), CheckError> {
     let path = data.join(DB);
     let busy = in_use(data).map_err(|_| CheckError)?;
+    let noted = repair::has_damage_note(data);
     match read_header(&path).map_err(|_| CheckError)? {
         Database::Missing => findings.push(missing()?),
+        Database::NotSqlite if noted => {
+            let bytes = path.metadata().map_or(0, |meta| meta.len());
+            findings.push(repair::finding(data, &path, bytes, true)?);
+        }
         Database::NotSqlite => findings.push(with_store_file(
             "store.not_sqlite",
             summaries::STORE_NOT_SQLITE,
             &path,
         )?),
         Database::Sqlite(header) => {
-            if header.pages.worth_compacting() {
+            if u64::from(header.user_version) > EngramStore::binary_schema_head() {
+                findings.push(newer(header.user_version.into())?);
+                return Ok(());
+            }
+            if !noted && header.pages.worth_compacting() {
                 findings.push(finding(
                     FREE_SPACE,
                     Severity::Warning,
@@ -161,9 +174,14 @@ pub(super) fn check(
                 // have started since the quick scan read the main file header.
                 if in_use(data).map_err(|_| CheckError)? {
                     findings.push(use_finding()?);
+                    if noted {
+                        findings.push(repair::finding(data, &path, header.pages.bytes, true)?);
+                    }
                 } else {
                     full(data, &path, &header, findings)?;
                 }
+            } else if noted {
+                findings.push(repair::finding(data, &path, header.pages.bytes, true)?);
             }
         }
     }
@@ -171,6 +189,15 @@ pub(super) fn check(
         findings.push(use_finding()?);
     }
     Ok(())
+}
+
+fn newer(version: u64) -> Result<Finding, CheckError> {
+    report(
+        "store.newer_than_program",
+        Severity::Warning,
+        summaries::STORE_NEWER_THAN_PROGRAM,
+        vec![evidence("schema_version", EvidenceValue::Count(version))?],
+    )
 }
 
 fn table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
@@ -187,7 +214,8 @@ fn full(
     header: &Header,
     findings: &mut Vec<Finding>,
 ) -> Result<(), CheckError> {
-    let checked = (|| -> rusqlite::Result<Option<_>> {
+    let mut owned = false;
+    let checked = (|| -> rusqlite::Result<_> {
         let url = reqwest::Url::from_file_path(path)
             .map_err(|_| rusqlite::Error::InvalidPath(path.into()))?;
         let conn = Connection::open_with_flags(
@@ -197,25 +225,43 @@ fn full(
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY;")?;
-        let result: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-        if result != "ok" {
-            return Ok(None);
+        use rusqlite::OptionalExtension as _;
+        let owner = if table(&conn, "cortexkit_owner")? {
+            conn.query_row(
+                "SELECT module_id, storage_namespace FROM cortexkit_owner WHERE id = 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        owned = owner.as_ref().is_some_and(|(module, namespace)| {
+            module == crate::DEFAULT_MODULE_ID && namespace == STORAGE_NAMESPACE
+        });
+        if owner.is_some() && !owned {
+            return Ok((conn, 0, true, true));
         }
         let recorded: i64 = if table(&conn, "cortexkit_schema_version")? {
             conn.query_row("SELECT COALESCE(MAX(version), 0) FROM cortexkit_schema_version WHERE namespace = 'engram'", [], |row| row.get(0))?
         } else {
             0
         };
-        Ok(Some((conn, recorded)))
+        let version = recorded.max(header.user_version.into());
+        let newer = version > EngramStore::binary_schema_head() as i64;
+        let healthy = newer
+            || conn.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))? == "ok";
+        Ok((conn, version, healthy, false))
     })();
-    let (conn, recorded) = match checked {
-        Ok(Some(checked)) => checked,
-        Ok(None) => {
-            findings.push(with_store_file(
-                "store.corrupt",
-                summaries::STORE_CORRUPT,
-                path,
-            )?);
+    let (conn, version, healthy, foreign) = match checked {
+        Ok(checked) => checked,
+        Err(error)
+            if matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+            ) =>
+        {
+            findings.push(use_finding()?);
             return Ok(());
         }
         Err(error)
@@ -224,26 +270,36 @@ fn full(
                 Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
             ) =>
         {
-            findings.push(with_store_file(
-                "store.corrupt",
-                summaries::STORE_CORRUPT,
+            findings.push(repair::finding(
+                data,
                 path,
+                header.pages.bytes,
+                owned && u64::from(header.user_version) <= EngramStore::binary_schema_head(),
             )?);
             return Ok(());
         }
         Err(_) => return Err(CheckError),
     };
-    let version =
-        u64::try_from(recorded.max(header.user_version.into())).map_err(|_| CheckError)?;
-    if version > EngramStore::binary_schema_head() {
-        findings.push(report(
-            "store.newer_than_program",
-            Severity::Warning,
-            summaries::STORE_NEWER_THAN_PROGRAM,
-            vec![evidence("schema_version", EvidenceValue::Count(version))?],
+    if foreign {
+        findings.push(with_store_file(
+            "store.foreign",
+            "This database belongs to another program.",
+            path,
         )?);
+        return Ok(());
+    }
+    let version = u64::try_from(version).map_err(|_| CheckError)?;
+    if version > EngramStore::binary_schema_head() {
+        findings.push(newer(version)?);
         // A newer store can change or drop the tables these checks know.
         return Ok(());
+    }
+    if !healthy {
+        findings.push(repair::finding(data, path, header.pages.bytes, owned)?);
+        return Ok(());
+    }
+    if !in_use(data).map_err(|_| CheckError)? {
+        repair::clear_damage_note(data);
     }
     let has_table = |name| table(&conn, name).map_err(|_| CheckError);
     if has_table("restore_journal")? {
@@ -296,7 +352,7 @@ fn full(
 pub(super) fn descriptor(data: &Path) -> Option<StorageDescriptor> {
     Some(StorageDescriptor {
         module_id: crate::DEFAULT_MODULE_ID.into(),
-        storage_namespace: crate::DEFAULT_MODULE_ID.into(),
+        storage_namespace: STORAGE_NAMESPACE.into(),
         isolation: Isolation::Module,
         backend: StorageBackend::Sqlite {
             path: data.join(DB).to_str()?.into(),

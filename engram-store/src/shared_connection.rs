@@ -57,6 +57,10 @@ impl SharedConnection {
         self.damaged.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn lost_commits_seen(&self) -> bool {
+        self.store.lost_commits().is_some()
+    }
+
     fn remember_damage<T>(&self, result: Result<T, StoreError>) -> Result<T, StoreError> {
         if result.as_ref().is_err_and(|error| error.is_damaged()) {
             self.mark_damaged();

@@ -134,7 +134,7 @@ fn doctor_cli_refuses_running_engram_before_confirmation() {
     let db = data.join("store.db");
     let descriptor = StorageDescriptor {
         module_id: "engram".into(),
-        storage_namespace: "engram".into(),
+        storage_namespace: "default".into(),
         isolation: Isolation::Module,
         backend: StorageBackend::Sqlite {
             path: db.to_str().unwrap().into(),

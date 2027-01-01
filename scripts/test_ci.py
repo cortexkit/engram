@@ -220,7 +220,8 @@ if "--exact" in args:
             self.assertNotIn("--skip", run("module-unit", "full")[-1])
             for mode in ("fast", "full"):
                 tests = [args for args in run("module-it", mode) if args[0] == "test"]
-                self.assertEqual(tests, [["test", "-p", "engram-module", "--test", "it", "--locked",
+                self.assertEqual(tests, [["test", "-p", "engram-module", "--test", "it",
+                                          "--features", "doctor-conformance", "--locked",
                                           "--", "--test-threads=1"]])
             for mode in ("fast", "full"):
                 real = run("worker-real", mode)[-1]

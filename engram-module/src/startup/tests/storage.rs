@@ -7,11 +7,11 @@ use tokio::io::{AsyncWriteExt, DuplexStream};
 
 use crate::{test_support, *};
 
-const DAMAGED_SENTENCE: &str = "The database of Backup and Restore is damaged, so nothing is backed up right now. Your backups in the cloud are safe. Run `ck doctor`.";
-const LOCAL_SENTENCE: &str = "The database of Backup and Restore is damaged, so nothing is backed up right now. Run `ck doctor`.";
-const RUNTIME_DAMAGE: &str = "The database of Backup and Restore is damaged. New backups may fail. Your backups in the cloud are safe. Run `ck doctor`.";
+const DAMAGED_SENTENCE: &str = "The database of Backup and Restore is damaged, so nothing is backed up right now. Your backups in the cloud are safe. It can be repaired.";
+const LOCAL_SENTENCE: &str = "The database of Backup and Restore is damaged, so nothing is backed up right now. It can be repaired.";
+const RUNTIME_DAMAGE: &str = "The database of Backup and Restore is damaged. New backups may fail. Your backups in the cloud are safe. It can be repaired.";
 const LOCAL_RUNTIME_DAMAGE: &str =
-    "The database of Backup and Restore is damaged. New backups may fail. Run `ck doctor`.";
+    "The database of Backup and Restore is damaged. New backups may fail. It can be repaired.";
 
 struct Fixture {
     dir: session::TestDirectory,
@@ -25,7 +25,7 @@ impl Fixture {
         let path = dir.0.join("store.db");
         let descriptor = StorageDescriptor {
             module_id: "engram".into(),
-            storage_namespace: "engram".into(),
+            storage_namespace: "default".into(),
             isolation: Isolation::Module,
             backend: StorageBackend::Sqlite {
                 path: path.to_str().unwrap().into(),
@@ -226,6 +226,17 @@ async fn assert_damaged(fixture: &Fixture, sentence: &str) {
         .unwrap()
         .contains(fixture.path.to_str().unwrap()));
     assert_eq!(health["metrics"]["storeReady"], false);
+    assert_eq!(
+        health["causes"],
+        json!([{"code":"store_damaged","group":"disk"}])
+    );
+    let findings = doctor::check_store_for_test(&fixture.dir.0);
+    let repair = findings
+        .iter()
+        .find(|f| f.id().as_str() == "store.corrupt")
+        .unwrap();
+    assert_eq!(repair.fix().class(), cortexkit_doctor::FixClass::Risky);
+    assert!(repair.fix().needs_stop());
     // The failed open must drop the lease even while the module stays up.
     drop(cortexkit_store::acquire_store_lease(&fixture.descriptor).unwrap());
     wire.bind_management().await;
@@ -251,7 +262,7 @@ async fn assert_damaged(fixture: &Fixture, sentence: &str) {
         assert_eq!(door["detail"]["cause"], "store_damaged", "{door}");
         assert_eq!(door["message"], sentence);
     }
-    let shape = json!({"state":"failing","code":"store_damaged","sentence":sentence});
+    let shape = json!({"causes":[{"code":"store_damaged","group":"disk"}],"state":"failing","code":"store_damaged","sentence":sentence});
     let (ty, overview) = wire.call(9, "backup.overview", json!({})).await;
     assert_eq!(ty, FrameType::Response, "{overview}");
     assert_eq!(overview["result"], shape);
@@ -276,6 +287,97 @@ async fn random_bytes_refuse_but_keep_the_module_ready() {
 }
 
 #[tokio::test]
+async fn lost_commits_stand_in_the_numbers_without_a_warning_that_nobody_can_act_on() {
+    use cortexkit_store::repair::kit::{damage_wal, wal_entries, Random};
+
+    let fixture = Fixture::new();
+    fixture.migrated();
+    let mut clean = Wire::start(&fixture).await;
+    clean.ready().await;
+    let before = clean.health().await;
+    assert!(before["metrics"]["storeLostCommits"].is_null());
+    clean.stop().await;
+
+    let store = EngramStore::open(&fixture.descriptor).unwrap();
+    for phase in ["staging", "sealing", "writing"] {
+        store.record_capture_phase(phase).unwrap();
+    }
+    let database = std::fs::read(&fixture.path).unwrap();
+    let wal = fixture.path.with_file_name("store.db-wal");
+    let log = std::fs::read(&wal).unwrap();
+    drop(store);
+    std::fs::write(&fixture.path, database).unwrap();
+    std::fs::write(&wal, log).unwrap();
+    let entries = wal_entries(&fixture.path).unwrap();
+    assert!(entries.iter().filter(|entry| entry.commits).count() >= 3);
+    damage_wal(
+        &fixture.path,
+        entries[0].content.clone(),
+        &mut Random::new(1),
+    )
+    .unwrap();
+
+    let mut wire = Wire::start(&fixture).await;
+    wire.ready().await;
+    let health = wire.health().await;
+    assert_eq!(health["status"], before["status"], "{health}");
+    assert_eq!(health["detail"], before["detail"]);
+    assert_eq!(health["metrics"]["storeLostCommits"], true);
+    assert!(health["metrics"]["sessionDoor"].is_object());
+    wire.stop().await;
+    let copies = cortexkit_store::repair::kept_damaged_copies(&fixture.descriptor).unwrap();
+    assert_eq!(copies.len(), 1);
+    assert!(fixture
+        .dir
+        .0
+        .join("damaged-store")
+        .join(&copies[0].name)
+        .join("acknowledged.json")
+        .is_file());
+
+    let mut restarted = Wire::start(&fixture).await;
+    restarted.ready().await;
+    assert!(restarted.health().await["metrics"]["storeLostCommits"].is_null());
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn expired_damaged_copies_are_removed_again_without_a_restart() {
+    fn add_copy(fixture: &Fixture, name: &str) -> PathBuf {
+        let dir = fixture.dir.0.join("damaged-store").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(&fixture.path, dir.join("store.db")).unwrap();
+        dir
+    }
+
+    async fn wait_until_deleted(dir: &Path) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while dir.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a running module should delete the expired copy");
+    }
+
+    let fixture = Fixture::new();
+    fixture.migrated();
+    let first = add_copy(&fixture, "20200101T010000Z");
+    let mut wire = Wire::start(&fixture).await;
+    wire.ready().await;
+    wait_until_deleted(&first).await;
+
+    tokio::time::pause();
+    let second = add_copy(&fixture, "20200102T010000Z");
+    tokio::time::advance(Duration::from_secs(23 * 60 * 60)).await;
+    assert!(second.is_dir());
+    tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;
+    tokio::time::resume();
+    wait_until_deleted(&second).await;
+    wire.stop().await;
+}
+
+#[tokio::test]
 async fn a_sound_replacement_is_used_only_after_module_restart() {
     let fixture = Fixture::new();
     let replacement = Fixture::new();
@@ -296,6 +398,7 @@ async fn a_sound_replacement_is_used_only_after_module_restart() {
     let (ty, status) = wire.call(9, "backup.status", json!({})).await;
     assert_eq!(ty, FrameType::Response);
     assert_eq!(status["result"]["storeReady"], true);
+    assert!(!doctor::repair::has_damage_note(&fixture.dir.0));
     wire.stop().await;
 }
 

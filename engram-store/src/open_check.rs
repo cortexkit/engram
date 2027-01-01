@@ -1,6 +1,8 @@
 use std::{io, path::Path, sync::OnceLock};
 
-use cortexkit_store::{acquire_store_lease, Migration, SqliteOpenOptions, StoreError};
+use cortexkit_store::{
+    acquire_store_lease, Migration, SqliteOpenOptions, SqliteOpener, StoreError,
+};
 use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use rusqlite::{Connection, Error, ErrorCode, OpenFlags};
 
@@ -37,22 +39,64 @@ pub(crate) fn open(
         .as_ref()
         .map_err(|error| StoreError::Backend(format!("sqlite initialization: {error}")))?;
     let lease = acquire_store_lease(descriptor)?;
-    if let StorageBackend::Sqlite { path } = &descriptor.backend {
+    let store = if let StorageBackend::Sqlite { path } = &descriptor.backend {
         // SQLite's write opener can claim an owner, change journal mode and
         // checkpoint. Refuse conclusive damage in a clean file before that.
         // A pending journal or WAL can supply the committed schema instead;
         // let SQLite do its normal replay before validating those files.
-        if !path.is_empty() && path != ":memory:" && !path.starts_with("file:") {
+        if path.is_empty()
+            || path == ":memory:"
+            || path.starts_with("file:")
+            || needs_recovery(path)
+        {
+            // The opener that checks for lost commits takes its own lease.
+            // It can also finish a replacement before SQLite sees the old file.
+            drop(lease);
+            SqliteOpener::new(descriptor)
+                .look_for_lost_commits()
+                .open()?
+        } else {
+            // Without a log or an outstanding report there is no loss to look
+            // for. Keep the lease from this check through the first write.
             if let Err(error) = inspect_clean_file(path, chain) {
                 if error.is_startup_damage() {
                     return Err(error);
                 }
             }
+            lease.open_live(SqliteOpenOptions::default())?
         }
-    }
-    let inner = SharedConnection::new(lease.open_live(SqliteOpenOptions::default())?);
+    } else {
+        lease.open_live(SqliteOpenOptions::default())?
+    };
+    crate::repair::notices::after_open(descriptor, &store);
+    let inner = SharedConnection::new(store);
     inner.with_conn(|conn| Ok(check_startup_schema(conn, chain)))??;
     Ok(inner)
+}
+
+fn needs_recovery(path: &str) -> bool {
+    fn may_exist(path: &Path) -> bool {
+        !std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    }
+    let has_log = match std::fs::symlink_metadata(format!("{path}-wal")) {
+        Ok(meta) => !meta.is_file() || meta.len() != 0,
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    };
+    if has_log || may_exist(Path::new(&format!("{path}.cortexkit-repair"))) {
+        return true;
+    }
+    // A previous open can have checkpointed the WAL before acknowledging its
+    // report. The library still reports that loss even though the WAL is gone.
+    let dir = Path::new(path).with_file_name(crate::repair::notices::DAMAGED_COPIES);
+    match dir.read_dir() {
+        Ok(mut entries) => entries.any(|entry| {
+            entry.map_or(true, |entry| {
+                entry.file_name().to_string_lossy().ends_with("-wal")
+                    && may_exist(&entry.path().join("lost-commits.json"))
+            })
+        }),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
 }
 
 fn inspect_clean_file(path: &str, chain: &[Migration]) -> Result<(), EngramStoreError> {

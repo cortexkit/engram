@@ -365,6 +365,16 @@ fn doctor_full_quick_check_detects_corruption_without_sidecars() {
 }
 
 #[test]
+fn a_full_check_of_a_healthy_database_clears_the_damage_note() {
+    let env = Sandbox::new();
+    drop(EngramStore::open(&store::descriptor(&env.homes.data).unwrap()).unwrap());
+    repair::notice_damage(&env.homes.data);
+    assert!(has(&env.check(Mode::Quick), repair::CORRUPT));
+    assert!(!has(&env.check(Mode::Full), repair::CORRUPT));
+    assert!(!has(&env.check(Mode::Quick), repair::CORRUPT));
+}
+
+#[test]
 fn doctor_full_finds_unrecovered_runs_and_missing_staging_only() {
     let env = Sandbox::new();
     let conn = Connection::open(env.db()).unwrap();

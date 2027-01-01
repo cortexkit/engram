@@ -544,6 +544,11 @@
       ]
     },
     {
+      "code": "store_damaged",
+      "group": "disk",
+      "about": "The database of Backup and Restore on this computer is damaged, so new backups stop or may fail. Backups in the cloud are not affected."
+    },
+    {
       "code": "target_in_use",
       "group": "wait",
       "about": "Another program is using the restore destination. Close the program or choose another folder."

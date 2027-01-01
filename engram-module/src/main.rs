@@ -474,6 +474,7 @@ where
                             declare_ready(&writer, config).await?;
                             log_ready(process_started_at);
                             background_tasks.extend(settings.start(Arc::clone(&state), writer.clone()));
+                            background_tasks.extend(startup.start_damaged_copy_expiry());
                             outgoing::mark_serving();
                             if state.store.is_some() {
                                 background_tasks.extend(start_store_tasks(&state, startup.data_dir()));
