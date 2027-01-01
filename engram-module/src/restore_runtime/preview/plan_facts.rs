@@ -8,9 +8,11 @@ use engram_core::{
     restore::{ChunkSource, FileItemReader, RestoreError},
 };
 use serde_json::{Map, Value};
-use std::{io::Cursor, sync::Arc};
+use std::{io::Cursor, sync::Arc, time::Duration};
 use tokio::{runtime::Handle, time::Instant};
 
+/// The person waits for the list of what the backup holds, not for these hints.
+const READ_LIMIT: Duration = Duration::from_secs(10);
 const MAX_FILE_BYTES: usize = 1_024;
 const MAX_OBJECT_BYTES: u64 = 8_192 + engram_core::fmt::OBJECT_HEADER_LEN as u64;
 
@@ -44,6 +46,7 @@ impl Files {
     }
 
     pub(super) async fn read(self, deadline: Instant) -> Map<String, Value> {
+        let deadline = deadline.min(Instant::now() + READ_LIMIT);
         let source = Arc::new(Source {
             handle: Handle::current(),
             gateway: self.gateway,
