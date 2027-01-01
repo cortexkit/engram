@@ -96,6 +96,7 @@ fn request_at_head(key: &SigningKey, nonce: u8, id: [u8; 32], head: [u8; 32]) ->
 
 fn mint(rows: &SqlRows<Sqlite>, wire: &[u8]) -> rows_sql::R<String> {
     rows.atomic(|| mint_and_record_auth(&mut rows.fork(), ACCOUNT, wire, Some([5; 32])))?
+        .map(|mint| mint.token)
         .ok_or_else(|| RowsError::Conflict("device_not_enrolled".into()))
 }
 

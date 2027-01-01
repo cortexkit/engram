@@ -810,6 +810,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn backup_wipe_keeps_account_keys_and_terminal_wipe_erases_them() {
+        use crate::rows_sql::{purge_rows, CountingSql, InstanceGauge, RequestCounters};
+        use std::sync::Arc;
+
+        let rows = SqlRows::new(CountingSql::new(
+            Arc::new(crate::test_sqlite::Sqlite::new()),
+            RequestCounters::new(Arc::new(InstanceGauge::new("wipe account keys".into()))),
+        ));
+        rows.prepare_publish_schema().unwrap();
+        super::super::store::SqlStore::new(&rows).unwrap();
+        let device = [0; 16];
+        exec(
+            &rows,
+            "INSERT INTO v2_roster(device) VALUES(zeroblob(16))",
+            &[],
+        )
+        .unwrap();
+        exec(
+            &rows,
+            "INSERT INTO v2_backup_account_keys(device,key_id) VALUES(zeroblob(16),zeroblob(16))",
+            &[],
+        )
+        .unwrap();
+        let mut backup = Progress::default();
+        while !rows.atomic(|| sql_page(&rows, &mut backup, 256)).unwrap().0 {}
+        assert_eq!(rows.backup_account_key(device).unwrap(), Some([0; 16]));
+
+        let mut terminal = purge_rows::WipeProgress::default();
+        while !terminal.sql_done {
+            rows.atomic(|| purge_rows::wipe_sql_page(&rows, &mut terminal))
+                .unwrap();
+        }
+        assert_eq!(rows.backup_account_key(device).unwrap(), None);
+    }
+
+    #[test]
     fn full_purge_invalidates_the_audit_before_removing_the_register() {
         use crate::rows_sql::{CountingSql, InstanceGauge, RequestCounters};
         use std::sync::Arc;

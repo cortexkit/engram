@@ -5,6 +5,10 @@ use engram_core::signed_req::{req_from_bytes, verify_req_signature, Operation};
 use rows_sql::{AccountRows, RowsError};
 use worker::{Method, Request, Response, Result};
 
+#[path = "backup_account_admission.rs"]
+mod backup_account_admission;
+use backup_account_admission::MintedAuth;
+
 /// A DeviceAuth resource ID is all zero for a legacy mint. A reporting mint
 /// uses this 13-byte tag, a little-endian `u32` reader version, and 15 zero bytes.
 /// The request signature binds the whole resource ID; the mint body is unchanged.
@@ -38,7 +42,15 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         })
         .await;
     Some(match result {
-        Ok(Some(token)) => Response::from_json(&serde_json::json!({"token": token})),
+        Ok(Some(mint)) => {
+            let header = req
+                .headers()
+                .get(crate::BACKUP_ACCOUNT_TOKEN_HEADER)
+                .ok()
+                .flatten();
+            backup_account_admission::admit(account_do, rows, account, mint, header.as_deref())
+                .await
+        }
         Ok(None) => typed_error(403, "device_not_enrolled"),
         Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => typed_error(409, &code),
         Err(error) => crate::internal_error("auth", &error),
@@ -65,7 +77,7 @@ fn mint_and_record_auth<B: rows_sql::SqlBackend>(
     account: [u8; 16],
     wire: &[u8],
     seed: Option<[u8; 32]>,
-) -> rows_sql::R<Option<String>> {
+) -> rows_sql::R<Option<MintedAuth>> {
     let length: [u8; 4] = wire
         .get(..4)
         .and_then(|value| value.try_into().ok())
@@ -125,9 +137,17 @@ fn mint_and_record_auth<B: rows_sql::SqlBackend>(
     roster.devices.insert(signed.signer_pubkey, pseudonym);
     let mint = mint_device_auth(&signed, &wire[signed_end..], &roster, generation, now, seed)
         .map_err(|error| RowsError::Conflict(format!("device_auth_refused:{error:?}")))?;
+    let saved_key = rows.backup_account_key(pseudonym)?;
     record_nonce(rows, signed.nonce, now)?;
     rows.store_control_reader(signed.signer_pubkey, reader)?;
-    Ok(Some(mint.token))
+    Ok(Some(MintedAuth {
+        token: mint.token,
+        device: pseudonym,
+        signer: signed.signer_pubkey,
+        generation,
+        saved_key,
+        now_unix_s: now / 1000,
+    }))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

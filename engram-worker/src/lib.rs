@@ -217,6 +217,7 @@ pub(crate) const V3_RECEIPT_CONTEXT_HEADER: &str = "x-engram-v3-receipt-context"
 ///
 pub(crate) const TEST_CLOCK_HEADER: &str = "x-engram-test-now-ms";
 pub(crate) const TEST_CLOCK_BINDING: &str = "TEST_CLOCK";
+pub(crate) const BACKUP_ACCOUNT_TOKEN_HEADER: &str = "x-engram-account-token";
 
 /// The edge cannot forward the inbound request object (Workers requests are
 /// immutable), so it constructs a fresh one and copies what the DO needs. That
@@ -231,6 +232,7 @@ pub(crate) const TEST_CLOCK_BINDING: &str = "TEST_CLOCK";
 /// while every individual component reads as correct.
 pub(crate) const FORWARDED_AUTHZ_HEADERS: &[&str] = &[
     auth::ATTESTATION_HEADER,
+    BACKUP_ACCOUNT_TOKEN_HEADER,
     TEST_CLOCK_HEADER,
     v3::routes::OPERATION_HEADER,
     "content-type",
@@ -243,7 +245,14 @@ pub(crate) const FORWARDED_AUTHZ_HEADERS: &[&str] = &[
 /// added to one is silently absent from the other, and any rebuild site added
 /// later inherits the omission by default.
 fn forward_authz_headers(source: &Request, forwarded: &mut Request, env: &Env) -> Result<()> {
+    let device_auth = forwarded.method() == Method::Post && forwarded.path().ends_with("/auth");
     for name in FORWARDED_AUTHZ_HEADERS {
+        // The backup credential belongs only to the bearer-less mint route.
+        if (*name == BACKUP_ACCOUNT_TOKEN_HEADER && !device_auth)
+            || (device_auth && ![BACKUP_ACCOUNT_TOKEN_HEADER, TEST_CLOCK_HEADER].contains(name))
+        {
+            continue;
+        }
         if *name == TEST_CLOCK_HEADER && !test_clock_enabled(env.var(TEST_CLOCK_BINDING).is_ok()) {
             continue;
         }
@@ -1769,6 +1778,7 @@ async fn forward_device_auth(mut req: Request, env: &Env, account_id: &str) -> R
     let mut forwarded =
         Request::new_with_init(&format!("https://do/account/{account_id}/auth"), &init)?;
     forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
+    forward_authz_headers(&req, &mut forwarded, env)?;
     let ns = env.durable_object("ENGRAM_ACCOUNT")?;
     let stub = ns.id_from_name(account_id)?.get_stub()?;
     // The edge marker makes the account DO include this request in its

@@ -633,6 +633,23 @@ worker token: an EdDSA JWS of at most 30 minutes, verified by the edge against
 `/.well-known/jwks.json`. A device the roster no longer lists is refused 403
 `device_not_enrolled`.
 
+After the device signature and nonce checks, `/auth` can use an optional
+`x-engram-account-token` to learn the computer's account-service key ID. This is
+an account-issued `ck-worker+jwt` with audience `cortexkit-engram:backup` and a
+lifetime of at most 15 minutes. It does not replace the device signature. A
+valid token for another account is refused with 403 `computer_left_account`;
+an invalid or expired token is treated as absent.
+
+Before releasing the worker token, the account object asks `computerCounts`
+about the key ID from the account token or, failing that, the saved key ID for
+the roster device. Only `counts: false` refuses the mint, also with 403
+`computer_left_account`. A waiting deletion with `counts: true`, an unavailable
+account service, or no answer within two seconds lets the mint through. If no
+key ID is known, there is no question. The account object saves a changed key ID
+only after a positive answer. Roster removal, purge and account erasure delete
+the association; a backup wipe keeps it. Already issued worker tokens retain
+their normal lifetime; a replay does not run the membership check again.
+
 ## Session plane
 
 **Writer.** A session container is identified by an opaque 16-byte

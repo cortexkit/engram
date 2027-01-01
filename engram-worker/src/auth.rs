@@ -423,18 +423,9 @@ pub(crate) async fn verify_restore_bearer(
     env: &Env,
     now_unix_s: u64,
 ) -> std::result::Result<engram_core::restore_preview::RestoreToken, Result<Response>> {
-    use engram_core::restore_preview::{self, TokenError};
+    use engram_core::restore_preview;
 
-    let token = token
-        .filter(|token| restore_preview::has_restore_type(token))
-        .ok_or_else(|| crate::typed_error(401, "invalid_restore_token"))?;
-    match verify_with_rotation_retry(env, |jwks| {
-        restore_preview::verify_token(token, jwks, now_unix_s).map_err(|why| match why {
-            TokenError::UnknownKid => JwtError::UnknownKid,
-            _ => JwtError::Malformed,
-        })
-    })
-    .await
+    match verify_account_service_token(token, env, now_unix_s, restore_preview::verify_token).await
     {
         Ok(claims) => Ok(claims),
         Err(VerifyFailure::Rejected(_)) => Err(crate::typed_error(401, "invalid_restore_token")),
@@ -443,6 +434,48 @@ pub(crate) async fn verify_restore_bearer(
             Err(crate::typed_error(503, "identity_backend_unavailable"))
         }
     }
+}
+
+pub(crate) async fn verify_backup_account_token(
+    token: &str,
+    env: &Env,
+    now_unix_s: u64,
+) -> Option<engram_core::restore_preview::RestoreToken> {
+    verify_account_service_token(
+        Some(token),
+        env,
+        now_unix_s,
+        engram_core::restore_preview::verify_backup_token,
+    )
+    .await
+    .ok()
+}
+
+async fn verify_account_service_token(
+    token: Option<&str>,
+    env: &Env,
+    now_unix_s: u64,
+    verify: impl Fn(
+        &str,
+        &[JwksKey],
+        u64,
+    ) -> std::result::Result<
+        engram_core::restore_preview::RestoreToken,
+        engram_core::restore_preview::TokenError,
+    >,
+) -> std::result::Result<engram_core::restore_preview::RestoreToken, VerifyFailure> {
+    use engram_core::restore_preview::{self, TokenError};
+
+    let token = token
+        .filter(|token| restore_preview::has_restore_type(token))
+        .ok_or(VerifyFailure::Rejected(JwtError::Malformed))?;
+    verify_with_rotation_retry(env, |jwks| {
+        verify(token, jwks, now_unix_s).map_err(|why| match why {
+            TokenError::UnknownKid => JwtError::UnknownKid,
+            _ => JwtError::Malformed,
+        })
+    })
+    .await
 }
 
 pub fn jwks_json(env: &Env) -> std::result::Result<String, String> {

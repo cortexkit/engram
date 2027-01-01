@@ -1124,6 +1124,18 @@ lease reducers and session-format readers are still used by v3; neither is a
 session DO or a second cloud protocol. The set backend is DO-BLOB only; no R2
 SetStore, paged mark or device cross-check audit is claimed here.
 
+## Account membership at worker-token mint
+
+`POST /a/:id/auth` still requires a device-signed request from the backup
+roster, without an `Authorization` bearer. The optional
+`x-engram-account-token` header carries an account-issued token with audience
+`cortexkit-engram:backup`. A verified token for another account or a negative
+`computerCounts` answer refuses the mint with 403 `computer_left_account`.
+Invalid or expired tokens are ignored. Without a verified token or a saved key
+ID, there is no account-service call. No answer within two seconds does not
+stop backups, and a waiting account deletion with `counts: true` does not stop
+them either. See [Sync and token mint](ARCHITECTURE.md#sync-and-token-mint).
+
 ## Restore preview before enrollment
 
 With `ENGRAM_RESTORE_PREVIEW=1`, a computer let into the account can list

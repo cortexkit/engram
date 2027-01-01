@@ -841,8 +841,9 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
     // the active-rank and active-entry indexes (1 each). The cold wrapper
     // recovery probes also change the read count. The quota-audit sequence
     // adds one column and its purge trigger, installed once on genesis. The
-    // indexes over set-aside chats and their receipts bring it to 137.
-    assert_bounded(created.row_counters(), 18, 137, "lifecycle genesis")?;
+    // indexes over set-aside chats and their receipts bring it to 137, and the
+    // table with each backup computer's account key to 140.
+    assert_bounded(created.row_counters(), 18, 140, "lifecycle genesis")?;
 
     let state = client.state(account)?;
     assert_response(&state, 200, "state after genesis")?;

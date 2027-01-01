@@ -27,6 +27,8 @@ use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "v3_cost/backup_account_admission.rs"]
+mod backup_account_admission;
 #[path = "v3_cost/cloud_writes.rs"]
 mod cloud_writes;
 #[path = "v3_cost/cold_activation.rs"]

@@ -11,6 +11,8 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "backup_account_key_rows.rs"]
+mod backup_account_key_rows;
 #[path = "control_reader.rs"]
 pub mod control_reader;
 #[path = "device_name_rows.rs"]
@@ -1723,6 +1725,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_roster_backfill_meta (id INTEGER PRIMARY KEY CHECK(id=1), control_head BLOB NOT NULL, missing_count INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_roster_keys (device BLOB PRIMARY KEY, pubkey BLOB NOT NULL UNIQUE)",
             control_reader::SCHEMA,
+            backup_account_key_rows::SCHEMA,
             "CREATE TABLE IF NOT EXISTS v2_session_meta (id INTEGER PRIMARY KEY CHECK(id = 1), reseed_unacked INTEGER NOT NULL)",
             // The devices that must still confirm the latest reseed. The
             // `reseed_unacked` flag above is kept equal to "this table is
@@ -1866,6 +1869,7 @@ impl<B: SqlBackend> SqlRows<B> {
                 .collect::<Vec<_>>();
             self.write_values("INSERT INTO v2_roster(device) VALUES", &values, "", false)?;
             self.remove_unused_device_names()?;
+            self.remove_unlisted_backup_account_keys()?;
             return Ok(());
         }
         if let Effect::SetReseedPending(devices) = effect {

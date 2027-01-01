@@ -221,7 +221,7 @@ fn orphan_reaper_accepts_recorded_process_instance_only() {
 // owned must be gone, which closes the socket.
 #[test]
 fn jwks_shutdown_wakes_idle_accept() {
-    let fixture = LocalJwks::start().unwrap();
+    let fixture = LocalJwks::start(&[]).unwrap();
     let listener = fixture.listener.clone();
     assert!(
         listener.upgrade().is_some(),

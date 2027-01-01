@@ -1203,12 +1203,27 @@ impl WorkerHarness {
         fixtures: &[R2Fixture],
         bindings: HarnessBindings,
     ) -> Result<Self, String> {
-        Self::start_configured(wrangler, fixtures, true, bindings.credit, bindings)
+        Self::start_configured(wrangler, fixtures, true, bindings.credit, bindings, &[])
+    }
+
+    /// Also trust the public account-service keys from a recorded wire fixture.
+    pub fn start_with_account_service_keys(
+        wrangler: PathBuf,
+        keys: &[serde_json::Value],
+    ) -> Result<Self, String> {
+        Self::start_configured(wrangler, &[], true, false, HarnessBindings::default(), keys)
     }
 
     /// Exercise the prepaid account contract without changing the deploy switch.
     pub fn start_with_credit(wrangler: PathBuf, fixtures: &[R2Fixture]) -> Result<Self, String> {
-        Self::start_configured(wrangler, fixtures, true, true, HarnessBindings::default())
+        Self::start_configured(
+            wrangler,
+            fixtures,
+            true,
+            true,
+            HarnessBindings::default(),
+            &[],
+        )
     }
 
     pub fn start_without_test_clock(
@@ -1229,6 +1244,7 @@ impl WorkerHarness {
             test_clock,
             false,
             HarnessBindings::default(),
+            &[],
         )
     }
 
@@ -1238,6 +1254,7 @@ impl WorkerHarness {
         test_clock: bool,
         credit: bool,
         bindings: HarnessBindings,
+        account_service_keys: &[serde_json::Value],
     ) -> Result<Self, String> {
         // Build before creating any state, so a build failure fails the test
         // with the build output rather than as a Wrangler startup error.
@@ -1274,7 +1291,7 @@ impl WorkerHarness {
                 None
             }
         };
-        let jwks = LocalJwks::start()?;
+        let jwks = LocalJwks::start(account_service_keys)?;
         let mut harness = Self {
             runtime_gate: Arc::new(RuntimeGate::default()),
             account_claims: AccountClaims::new(),
@@ -1966,17 +1983,19 @@ struct LocalJwks {
 }
 
 impl LocalJwks {
-    fn start() -> Result<Self, String> {
+    fn start(extra_keys: &[serde_json::Value]) -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|error| format!("bind local JWKS server: {error}"))?;
         let address = listener
             .local_addr()
             .map_err(|error| format!("read local JWKS address: {error}"))?;
         let key = SigningKey::from_bytes(&JWT_SEED);
-        let body = format!(
-            "{{\"keys\":[{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"kid\":\"{JWT_KID}\",\"x\":\"{}\"}}]}}",
-            engram_core::jwt::b64url_encode(&key.verifying_key().to_bytes())
-        );
+        let mut keys = vec![serde_json::json!({
+            "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": JWT_KID,
+            "x": engram_core::jwt::b64url_encode(&key.verifying_key().to_bytes()),
+        })];
+        keys.extend_from_slice(extra_keys);
+        let body = serde_json::json!({"keys":keys}).to_string();
         let listener = Arc::new(listener);
         #[cfg(test)]
         let listener_probe = Arc::downgrade(&listener);

@@ -979,7 +979,11 @@ fn signed_purge_keeps_its_alarm() {
     assert!(a.exists(&key));
 
     a.usage_op(json!({"op":"purge_list_failure","on":false}));
-    expect(&fire(), 200);
+    // Each of these calls is one alarm. Until the purge has ended, the account
+    // answers nothing else.
+    for _ in 0..32 {
+        expect(&fire(), 200);
+    }
     assert!(!a.exists(&key));
 }
 

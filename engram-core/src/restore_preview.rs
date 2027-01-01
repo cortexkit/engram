@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 pub const TOKEN_TYP: &str = "ck-worker+jwt";
 pub const TOKEN_AUD: &str = "cortexkit-engram:restore";
+pub const BACKUP_TOKEN_AUD: &str = "cortexkit-engram:backup";
 pub const TOKEN_MAX_LIFETIME_SECS: u64 = 900;
 pub const HEAD_HEADER: &str = "x-engram-restore-head";
 pub const SIGNATURE_HEADER: &str = "x-engram-restore-signature";
@@ -72,6 +73,24 @@ pub fn verify_token(
     jwks: &[JwksKey],
     now_unix_s: u64,
 ) -> Result<RestoreToken, TokenError> {
+    verify_token_for_audience(token, jwks, now_unix_s, TOKEN_AUD)
+}
+
+/// Backup mints use the same account credential profile with a separate audience.
+pub fn verify_backup_token(
+    token: &str,
+    jwks: &[JwksKey],
+    now_unix_s: u64,
+) -> Result<RestoreToken, TokenError> {
+    verify_token_for_audience(token, jwks, now_unix_s, BACKUP_TOKEN_AUD)
+}
+
+fn verify_token_for_audience(
+    token: &str,
+    jwks: &[JwksKey],
+    now_unix_s: u64,
+    audience: &str,
+) -> Result<RestoreToken, TokenError> {
     let (signed, sig) = token.rsplit_once('.').ok_or(TokenError::Malformed)?;
     let (header, payload) = signed.split_once('.').ok_or(TokenError::Malformed)?;
     let decode = |segment: &str| b64url_decode(segment).ok_or(TokenError::Malformed);
@@ -92,7 +111,7 @@ pub fn verify_token(
 
     let claims: Claims =
         serde_json::from_slice(&decode(payload)?).map_err(|_| TokenError::Malformed)?;
-    if claims.aud.as_str() != Some(TOKEN_AUD) {
+    if claims.aud.as_str() != Some(audience) {
         return Err(TokenError::WrongAudience);
     }
     if claims.exp <= claims.iat {
