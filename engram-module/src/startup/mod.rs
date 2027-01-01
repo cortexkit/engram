@@ -64,6 +64,11 @@ pub(crate) fn start_store_tasks(
             Arc::clone(state),
             enrollment::account_change::check_at_startup,
         ),
+        background_task(
+            "backup account admission",
+            Arc::clone(state),
+            enrollment::account_admission::run,
+        ),
         backup_enable::start_recovery(state),
         tokio::spawn(Arc::clone(state).retry_vault()),
         tokio::spawn(enrollment::replace::resume(Arc::clone(state))),

@@ -115,7 +115,8 @@ fn manifest_limits_paired_apps_to_projects_computers_and_backup_setup() {
         wire["provider_declarations"]["claustrum"],
         json!({"v":1,"grants":[
             {"audience":"cortexkit-account:backup-read", "operation":"account_token"},
-            {"audience":"cortexkit-account:backup-enable", "operation":"account_token"}
+            {"audience":"cortexkit-account:backup-enable", "operation":"account_token"},
+            {"audience":"cortexkit-engram:backup", "operation":"account_token"}
         ]})
     );
 }

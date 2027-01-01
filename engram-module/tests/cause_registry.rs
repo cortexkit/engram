@@ -26,14 +26,14 @@ fn registry_has_the_pinned_bytes_and_a_sorted_unique_shared_schema() {
     let bytes = registry_bytes().unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "2b5c3dffe34bbcea9250b0e8641004ddad547dd7bd68fbdd49161de71a40ae16"
+        "bae8dd01510c4925d6dceec5ac588e75b2d78925faa92fd0e3a75f7317e4d7ac"
     );
     let list = CauseList::parse(bytes).unwrap();
     assert_eq!(list.schema, "cortexkit.causes/v1");
     assert_eq!(list.owner, "engram");
     assert!(list.phrases.is_empty());
-    assert_eq!(list.causes.len(), 99);
-    assert_eq!(list.causes.iter().filter(|def| !def.retired).count(), 92);
+    assert_eq!(list.causes.len(), 100);
+    assert_eq!(list.causes.iter().filter(|def| !def.retired).count(), 93);
     assert!(list
         .causes
         .windows(2)

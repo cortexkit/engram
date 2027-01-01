@@ -13,11 +13,15 @@ pub(crate) mod tests;
 pub(crate) const CODE: &str = "account_changed";
 pub(crate) const IN_ANOTHER_ACCOUNT: &str = "This computer isn't in the account of its backups any more, so it stopped backing up. The backups made before stay in that account. You can turn on backup in the account it's in now.";
 pub(crate) const IN_NO_ACCOUNT: &str = "This computer isn't in the account of its backups any more, so it stopped backing up. The backups made before stay in that account. To back it up again, add it to an account first.";
+const SERVICE_ONLY: &str = "This computer isn't in the account of its backups any more, so it stopped backing up. The backups made before stay in that account.";
+pub(crate) const NOT_CONFIRMED: &str = "account_not_confirmed";
+const NOT_CONFIRMED_SENTENCE: &str = "This computer is back in its account, but the account doesn't let it back up yet. If it waits for approval, approve it on another computer or phone of the account.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MovedTo {
     NoAccount,
     Another([u8; 16]),
+    Unknown,
 }
 
 impl MovedTo {
@@ -29,6 +33,22 @@ impl MovedTo {
         match self {
             Self::NoAccount => IN_NO_ACCOUNT,
             Self::Another(_) => IN_ANOTHER_ACCOUNT,
+            Self::Unknown => SERVICE_ONLY,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Problem {
+    Changed(MovedTo),
+    NotConfirmed,
+}
+
+impl Problem {
+    pub(crate) fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Changed(place) => (CODE, place.sentence()),
+            Self::NotConfirmed => (NOT_CONFIRMED, NOT_CONFIRMED_SENTENCE),
         }
     }
 }
@@ -108,12 +128,7 @@ impl EngramState {
         }
         let verdict = verdict(expected.0, list);
         if self.membership.observe_account(expected, verdict) {
-            if matches!(verdict, Verdict::Left(_)) {
-                self.stop_upload_for_account_change();
-                self.backup_setup.check_new_account();
-            }
-            self.refresh_health_cache();
-            self.wake_after_account_check();
+            self.backup_account_updated(self.membership.account_problem(expected));
         }
         verdict
     }
@@ -128,13 +143,30 @@ impl EngramState {
     }
 
     pub(crate) fn backup_account_changed(&self) -> Option<MovedTo> {
-        let (expected, place) = self.membership.account_departure()?;
-        (self.account_to_check() == Some(expected)).then_some(place)
+        self.membership.account_changed(self.account_to_check()?)
+    }
+
+    pub(crate) fn backup_account_problem(&self) -> Option<Problem> {
+        self.membership.account_problem(self.account_to_check()?)
     }
 
     pub(crate) fn accepts_setup_account(&self, account: [u8; 16]) -> bool {
-        self.backup_account_changed()
-            .is_none_or(|place| place.is_account(account))
+        match self.backup_account_changed() {
+            Some(MovedTo::Unknown) => self.account_to_check().is_some_and(|id| id.0 != account),
+            Some(place) => place.is_account(account),
+            None => true,
+        }
+    }
+
+    pub(super) fn backup_account_updated(&self, problem: Option<Problem>) {
+        if problem.is_some() {
+            self.stop_upload_for_account_change();
+            if matches!(problem, Some(Problem::Changed(_))) {
+                self.backup_setup.check_new_account();
+            }
+        }
+        self.refresh_health_cache();
+        self.wake_after_account_check();
     }
 
     fn wake_after_account_check(&self) {

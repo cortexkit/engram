@@ -40,18 +40,30 @@ impl EngramState {
         let isolated = store
             .session_has_old_container(session_ref)
             .map_err(store_error)?;
-        let (enrollment, target) = if isolated {
+        let (enrollment, mut target) = if isolated {
             (None, None)
         } else {
             (self.enrollment_for_writing()?, self.cloud_target(params))
         };
         let wal_bytes = params.get("walBytes").and_then(serde_json::Value::as_str);
         match (&enrollment, &target) {
-            (Some(ks), Some(target)) => {
-                target.ensure_worker_token(ks).map_err(cloud_route_error)?;
-                if wal_bytes.is_none() {
-                    session_door::require_admit_lease(self, session_ref, Some(target.clone()))
-                        .map_err(operator_admit_error)?;
+            (Some(ks), Some(worker)) => {
+                match worker.ensure_worker_token(ks) {
+                    Ok(_) if wal_bytes.is_none() => {
+                        session_door::require_admit_lease(self, session_ref, Some(worker.clone()))
+                            .map_err(operator_admit_error)?;
+                    }
+                    Ok(_) => {}
+                    Err(cloud::CloudError::SteppedAside)
+                        if self
+                            .membership
+                            .left_backup_as(ks.account_id, ks.device_pseudonym) =>
+                    {
+                        // The first refusal can arrive on the mint for this very record.
+                        // Admit it under local authority, just like the next record.
+                        target = None;
+                    }
+                    Err(error) => return Err(cloud_route_error(error)),
                 }
             }
             (Some(ks), None)

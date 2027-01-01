@@ -67,6 +67,24 @@ async fn backup_account_change_samples_match_management_frames() {
         app.send(OVERVIEW, json!({})).await,
     );
 
+    let (_dir, mut app) = enrolled().await;
+    let old = app.state.enrollment().unwrap();
+    app.state
+        .membership
+        .note_admission((old.account_id, old.keyset_id, old.device_pseudonym), false);
+    tell_eligibility(&app.state, Setup::new(State::Off));
+    samples.add(
+        "service_reports_departure",
+        "Only the backup service says this computer left the backup account.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+    apply(&app.state, recording("in_an_account"));
+    samples.add(
+        "service_has_not_confirmed_return",
+        "Connected Devices says the computer is back, but the backup service has not let it back up.",
+        app.send(OVERVIEW, json!({})).await,
+    );
+
     let actual = json!({"contract": "engram-backup-enable-v1", "replies": samples.0});
     let expected: Value = serde_json::from_str(include_str!(
         "../../../contract-samples/engram-backup-enable-v1/account-changed.json"

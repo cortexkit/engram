@@ -313,7 +313,7 @@ pub(crate) struct HealthSnapshot {
     pub(crate) unfinished_join: Option<String>,
     /// The backup account doesn't exist any more.
     pub(crate) account_gone: bool,
-    pub(crate) account_changed: Option<crate::enrollment::account_change::MovedTo>,
+    pub(crate) account_changed: Option<crate::enrollment::account_change::Problem>,
     /// A computer was removed, and the backup keys haven't changed since.
     pub(crate) key_change_owed: Option<crate::enrollment::key_change::OwedKeyChange>,
     pub(crate) staged: u64,
@@ -2032,8 +2032,8 @@ impl EngramState {
             detail = format!("{ACCOUNT_GONE_SENTENCE} {detail}");
             summary_reasons.insert(0, ACCOUNT_GONE_SENTENCE.into());
         }
-        if let Some(place) = snap.account_changed {
-            let sentence = place.sentence();
+        if let Some(problem) = snap.account_changed {
+            let (_, sentence) = problem.words();
             detail = format!("{sentence} {detail}");
             summary_reasons.insert(0, sentence.into());
         }
@@ -2134,7 +2134,7 @@ impl EngramState {
             problems.classified(keystore_unreadable.then_some(("keystore_unreadable", detail)));
             problems.classified(
                 snap.account_changed
-                    .map(|place| (crate::enrollment::account_change::CODE, place.sentence())),
+                    .map(crate::enrollment::account_change::Problem::words),
             );
             problems.classified(
                 snap.account_gone
@@ -3039,7 +3039,7 @@ impl EngramState {
                     .locally_held_containers()
                     .is_ok_and(|sessions| !sessions.is_empty())
             });
-        let account_changed = self.backup_account_changed();
+        let account_changed = self.backup_account_problem();
         let snapshot = HealthSnapshot {
             account_id: enrollment
                 .as_ref()

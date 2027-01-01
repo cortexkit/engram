@@ -1262,9 +1262,10 @@ fn manifest_with_restore_preview(module_id: &str, preview: bool) -> ModuleManife
     let mut grants = vec![
         json!({"audience":"cortexkit-account:backup-read", "operation":"account_token"}),
         json!({"audience":"cortexkit-account:backup-enable", "operation":"account_token"}),
+        json!({"audience":enrollment::account_admission::AUDIENCE, "operation":"account_token"}),
     ];
-    // Older versions of Credential Vault reject the entire declaration if
-    // any audience is unknown, including the two audiences they support.
+    // Older vaults skip an audience they don't support. Restore only needs
+    // its grant when restore preview is enabled.
     if preview {
         grants.push(json!({"audience":engram_core::restore_preview::TOKEN_AUD, "operation":"account_token"}));
     }

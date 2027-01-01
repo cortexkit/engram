@@ -6,7 +6,7 @@
 //! and starts a way back. It never deletes or replaces anything here, because
 //! the cloud alone is no proof that a computer was removed.
 
-use super::account_change::{MovedTo, Verdict};
+use super::account_change::{MovedTo, Problem, Verdict};
 use super::account_removal::Identity;
 use super::ensure_worker_token_resyncing;
 use crate::cloud::CloudError;
@@ -22,6 +22,7 @@ type Id = [u8; 16];
 
 /// How often an open app may make this computer ask the cloud.
 const LOOK_INTERVAL: Duration = Duration::from_secs(300);
+const ADMISSION_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Why the cloud refuses an identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +55,7 @@ struct Inner {
     looked_at: Mutex<Option<Instant>>,
     startup_deadline: std::sync::OnceLock<Instant>,
     accounts_reader: tokio::sync::Mutex<()>,
+    admission_mint: Mutex<()>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -62,9 +64,32 @@ pub(crate) struct Observed {
     out: Option<(Id, Out)>,
     /// The last identity whose sign-in succeeded, if it has not since been refused.
     active: Option<Id>,
-    /// Independent of the backup roster: a cloud sign-in cannot take this back.
-    account_changed: Option<(Identity, MovedTo)>,
+    /// Keep the last definite Connected Devices answer even while it is silent.
+    connected: Option<(Identity, Verdict)>,
+    service_refused: Option<(Identity, Instant)>,
+    probe_needs_head: Option<Identity>,
+    token_round: u64,
+    token_read: Option<(Identity, u64)>,
     startup_checked: bool,
+}
+
+impl Observed {
+    fn problem(self, identity: Identity) -> Option<Problem> {
+        let refused = self.service_refused.is_some_and(|(id, _)| id == identity);
+        match self.connected.filter(|(id, _)| *id == identity) {
+            Some((_, Verdict::Left(place))) => Some(Problem::Changed(place)),
+            Some((_, Verdict::Belongs)) if refused => Some(Problem::NotConfirmed),
+            _ if refused => Some(Problem::Changed(MovedTo::Unknown)),
+            _ => None,
+        }
+    }
+
+    fn affected(self) -> impl Iterator<Item = Identity> {
+        self.connected
+            .map(|(id, _)| id)
+            .into_iter()
+            .chain(self.service_refused.map(|(id, _)| id))
+    }
 }
 
 impl Membership {
@@ -72,46 +97,118 @@ impl Membership {
         self.0.accounts_reader.lock().await
     }
     pub(super) fn observe_account(&self, identity: Identity, verdict: Verdict) -> bool {
+        let mut changed_problem = false;
         self.0.observed.send_if_modified(|noted| {
-            let next = match verdict {
-                Verdict::Belongs if noted.account_changed.is_some_and(|(id, _)| id == identity) => {
-                    None
-                }
-                Verdict::Left(place) => Some((identity, place)),
-                Verdict::Belongs | Verdict::Unknown => return false,
-            };
-            if next == noted.account_changed {
+            if verdict == Verdict::Unknown || noted.connected == Some((identity, verdict)) {
                 return false;
             }
-            noted.account_changed = next;
+            let before = noted.problem(identity);
+            // The first affirmative answer after a start is not an account change.
+            if noted.connected.is_some_and(|(id, _)| id == identity)
+                || matches!(verdict, Verdict::Left(_))
+            {
+                noted.token_round = noted.token_round.wrapping_add(1);
+            }
+            noted.connected = Some((identity, verdict));
+            changed_problem = before != noted.problem(identity);
             true
-        })
+        });
+        changed_problem
     }
 
     pub(crate) fn account_changed(&self, identity: Identity) -> Option<MovedTo> {
-        self.account_departure()
-            .filter(|(id, _)| *id == identity)
-            .map(|(_, place)| place)
+        match self.account_problem(identity)? {
+            Problem::Changed(place) => Some(place),
+            Problem::NotConfirmed => None,
+        }
     }
 
-    pub(super) fn account_departure(&self) -> Option<(Identity, MovedTo)> {
-        self.0.observed.borrow().account_changed
+    pub(crate) fn account_problem(&self, identity: Identity) -> Option<Problem> {
+        self.0.observed.borrow().problem(identity)
     }
 
     pub(crate) fn account_holds_uploads(&self, account: Id) -> bool {
-        self.0
-            .observed
-            .borrow()
-            .account_changed
-            .is_some_and(|(id, _)| id.0 == account)
+        let noted = *self.0.observed.borrow();
+        noted
+            .affected()
+            .any(|id| id.0 == account && noted.problem(id).is_some())
     }
 
     pub(crate) fn left_backup_as(&self, account: Id, device: Id) -> bool {
-        self.0
-            .observed
-            .borrow()
-            .account_changed
-            .is_some_and(|(id, _)| (id.0, id.2) == (account, device))
+        let noted = *self.0.observed.borrow();
+        noted
+            .affected()
+            .any(|id| (id.0, id.2) == (account, device) && noted.problem(id).is_some())
+    }
+
+    pub(crate) fn lock_admission_mint(
+        &self,
+        defer: bool,
+    ) -> Result<std::sync::MutexGuard<'_, ()>, CloudError> {
+        if defer {
+            return self
+                .0
+                .admission_mint
+                .try_lock()
+                .map_err(|_| CloudError::Http("worker token mint in progress".into()));
+        }
+        Ok(self.0.admission_mint.lock().expect("admission mint mutex"))
+    }
+
+    pub(crate) fn token_round(&self, identity: Identity) -> Option<u64> {
+        let noted = self.0.observed.borrow();
+        (noted.token_read != Some((identity, noted.token_round))).then_some(noted.token_round)
+    }
+
+    pub(crate) fn finished_token_read(&self, identity: Identity, round: u64) {
+        self.0.observed.send_if_modified(|noted| {
+            noted.token_read = Some((identity, round));
+            false
+        });
+    }
+
+    pub(crate) fn note_admission(&self, identity: Identity, admitted: bool) {
+        self.0.observed.send_if_modified(|noted| {
+            if admitted {
+                if noted.service_refused.is_none_or(|(id, _)| id != identity) {
+                    return false;
+                }
+                noted.service_refused = None;
+                noted.probe_needs_head = None;
+            } else {
+                noted.service_refused = Some((identity, Instant::now() + ADMISSION_RETRY_INTERVAL));
+                noted.token_round = noted.token_round.wrapping_add(1);
+            }
+            true
+        });
+    }
+
+    pub(super) fn admission_retry(&self) -> Option<(Identity, Instant)> {
+        self.0.observed.borrow().service_refused
+    }
+
+    pub(crate) fn admission_probe_needs_head(&self, identity: Identity) -> bool {
+        self.0.observed.borrow().probe_needs_head == Some(identity)
+    }
+
+    pub(crate) fn note_stale_admission_probe(&self, identity: Identity) {
+        self.0.observed.send_if_modified(|noted| {
+            noted.probe_needs_head = Some(identity);
+            false
+        });
+    }
+
+    pub(crate) fn begin_admission_probe(&self, identity: Identity, scheduled: bool) -> bool {
+        self.0.observed.send_if_modified(|noted| {
+            if !noted
+                .service_refused
+                .is_some_and(|(id, at)| id == identity && (!scheduled || at <= Instant::now()))
+            {
+                return false;
+            }
+            noted.service_refused = Some((identity, Instant::now() + ADMISSION_RETRY_INTERVAL));
+            true
+        })
     }
 
     pub(crate) fn begin_startup_check(&self, started: Instant) {
@@ -272,7 +369,7 @@ impl EngramState {
     pub(super) fn ask_about_place(
         &self,
     ) -> Result<Option<Result<(), CloudError>>, (String, String)> {
-        if self.backup_account_changed().is_some() {
+        if self.backup_account_problem().is_some() {
             return Ok(None);
         }
         let Some(kf) = &self.keystore else {

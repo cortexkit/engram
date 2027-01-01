@@ -40,6 +40,8 @@ pub struct ProxiedRequest {
     pub binary_publish_page: Option<Vec<u8>>,
     /// Request body bytes, including ciphertext PUTs, excluding HTTP headers.
     pub request_body_bytes: u64,
+    /// Record the presence of the credential, never its value.
+    pub has_backup_account_token: bool,
     /// Buffered response body bytes, excluding HTTP headers. Includes local
     /// errors and upstream responses even when delivery is dropped or delayed.
     /// None means no response body has been obtained (or the request was dropped).
@@ -322,6 +324,9 @@ fn serve_one(
         method,
         path,
         request_body_bytes: body.len() as u64,
+        has_backup_account_token: headers
+            .iter()
+            .any(|(name, _)| name == "x-engram-account-token"),
         response_body_bytes: None,
         upstream_status: None,
         upstream_sql: None,

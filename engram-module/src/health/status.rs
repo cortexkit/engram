@@ -1179,20 +1179,24 @@ impl EngramState {
         // A cloud status read can write a usage sample or resync the enrollment
         // while minting a token. Serve only local status during restore recovery.
         let recovery_refusal = self.recovery_request_refusal();
+        let worker_target_or_reason = enrollment
+            .as_ref()
+            .filter(|_| recovery_refusal.is_none() && self.backup_account_problem().is_none())
+            .map(|ks| self.cloud_worker_target_or_reason(params, ks, self.keystore.as_ref()));
         let disconnected = self.disconnected_backup_problem(None);
         let account_changed =
             disconnected.is_some_and(|(code, _)| code == crate::enrollment::account_change::CODE);
-        let worker_target_or_reason = enrollment
-            .as_ref()
-            .filter(|_| recovery_refusal.is_none() && !account_changed)
-            .map(|ks| self.cloud_worker_target_or_reason(params, ks, self.keystore.as_ref()));
         let worker_target = worker_target_or_reason
             .as_ref()
             .and_then(|result| result.as_ref().ok());
         // Set only when a cloud IS configured and the credential could not
         // be minted; "no cloud configured" stays a plain absence.
         let worker_token_failure: Option<String> = match worker_target_or_reason.as_ref() {
-            Some(Err(WorkerTargetUnavailable::MintFailed(error))) => Some(format!("{error:?}")),
+            Some(Err(WorkerTargetUnavailable::MintFailed(error)))
+                if !matches!(error, cloud::CloudError::SteppedAside) =>
+            {
+                Some(format!("{error:?}"))
+            }
             _ => None,
         };
         let config_error =

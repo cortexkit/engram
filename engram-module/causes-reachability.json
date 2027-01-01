@@ -1,13 +1,18 @@
 {
   "account_changed": {
-    "condition": "Connected Devices says that this computer left the account of its backups or is in another one now.",
+    "condition": "Connected Devices says that this computer left the account of its backups or is in another one now, or the backup service refuses it and Connected Devices hasn't said that it returned.",
     "sent_at": "backup.project_run Error detail.causes; degraded control HealthAnswer causes; backup.overview result.causes and backup.overview_watch causes; the cause of an upload that stopped for it",
-    "evidence": "engram-module/src/enrollment/account_gone.rs: disconnected_backup_problem; health/mod.rs: health_report_at; management/app_causes.rs: UploadStopReason::cause"
+    "evidence": "engram-module/src/enrollment/membership.rs: Observed::problem; enrollment/account_gone.rs: disconnected_backup_problem; health/mod.rs: health_report_at; management/app_causes.rs: UploadStopReason::cause"
   },
   "account_gone": {
     "condition": "The project backup account has been removed, the health snapshot records the account as gone, or the overview identifies a setup for a gone account.",
     "sent_at": "backup.project_run Error detail.causes; degraded control HealthAnswer causes; backup.overview result.causes and backup.overview_watch causes",
     "evidence": "engram-module/src/capture/project.rs: handle; health/mod.rs: health_report_at; backup_app/overview.rs: overview_unchecked via enrollment/account_gone.rs: disconnected_backup_problem"
+  },
+  "account_not_confirmed": {
+    "condition": "Connected Devices reports that this computer is in the backup account, but the backup service still refuses to issue a key for it.",
+    "sent_at": "degraded control HealthAnswer causes; backup.overview result.causes and backup.overview_watch causes",
+    "evidence": "engram-module/src/enrollment/membership.rs: Observed::problem; backup_app/overview.rs: overview; health/mod.rs: health_report_at"
   },
   "account_removal_unclear": {
     "condition": "More than one computer in the backup matches a computer that was removed from the account.",

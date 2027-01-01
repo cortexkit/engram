@@ -11,7 +11,7 @@ use std::time::Duration;
 
 type Refusal = (String, String);
 type Device = [u8; 16];
-pub(super) type Identity = ([u8; 16], [u8; 16], Device);
+pub(crate) type Identity = ([u8; 16], [u8; 16], Device);
 type Digest = [u8; 32];
 const INTERVAL: Duration = Duration::from_secs(5 * 60);
 const HOUR_MS: u64 = 60 * 60 * 1_000;

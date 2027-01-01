@@ -57,11 +57,11 @@ impl EngramState {
             return None;
         }
         if !state.cloud_purged {
-            if let Some(place) = self
+            if let Some(problem) = self
                 .membership
-                .account_changed(account_change::identity(&state))
+                .account_problem(account_change::identity(&state))
             {
-                return Some((account_change::CODE, place.sentence()));
+                return Some(problem.words());
             }
         }
         (state.cloud_purged
@@ -76,6 +76,9 @@ impl EngramState {
     /// account, a computer writes like one without a setup: nobody else can have
     /// the conversation open. It needs no keys for that, either.
     pub(crate) fn enrollment_for_writing(&self) -> Result<Option<Keystore>, Refusal> {
+        if self.backup_account_problem().is_some() {
+            return Ok(None);
+        }
         match self.enrollment_checked() {
             Ok(enrollment) => Ok(enrollment.filter(|ks| !ks.cloud_purged)),
             Err(_) if self.setup_of_a_gone_account().is_some() => Ok(None),
@@ -166,7 +169,25 @@ impl EngramState {
         } else {
             None
         };
-        let confirmed = if changed.is_some() && !old.state.cloud_purged {
+        let confirmed = if changed == Some(account_change::MovedTo::Unknown)
+            && !old.state.cloud_purged
+        {
+            if new_account.is_none_or(|id| id == old.state.account_id) {
+                return Err((
+                    SETUP_ACCOUNT_CHANGED.into(),
+                    "Set up backup in a different account.".into(),
+                ));
+            }
+            match self.ask_backup_admission(account_change::identity(&old.state), false) {
+                Ok(()) => false,
+                Err(error) if error.is_account_departure()
+                    && self.backup_account_changed() == Some(account_change::MovedTo::Unknown) => true,
+                Err(_) => return Err((
+                    ACCOUNT_MEMBERSHIP_UNAVAILABLE.into(),
+                    "The backup service could not confirm that this computer left the backup account.".into(),
+                )),
+            }
+        } else if changed.is_some() && !old.state.cloud_purged {
             match self.confirm_account_change(&old.state) {
                 Verdict::Left(place) if new_account.is_none_or(|id| place.is_account(id)) => true,
                 Verdict::Left(_) => return Err((

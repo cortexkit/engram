@@ -170,6 +170,11 @@ pub(super) fn waiting_backups(state: &EngramState) -> Option<Box<WaitingBackups>
 
 /// The setup of a computer that is enrolled for cloud backup.
 pub(super) fn enrolled_setup(state: &EngramState) -> Setup {
+    if state.backup_account_problem()
+        == Some(crate::enrollment::account_change::Problem::NotConfirmed)
+    {
+        return Setup::new(State::On);
+    }
     let enrolled = enrolled_state(state);
     let way_back = enrolled
         .as_ref()

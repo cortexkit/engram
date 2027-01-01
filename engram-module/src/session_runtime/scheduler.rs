@@ -843,6 +843,13 @@ impl EngramState {
         };
         let renewal_target = match built {
             Ok(renewal) => renewal,
+            Err(cloud::CloudError::SteppedAside)
+                if self
+                    .membership
+                    .left_backup_as(ks.account_id, ks.device_pseudonym) =>
+            {
+                return Outcome::Idle;
+            }
             Err(error) => {
                 // Without a connection, this is tried again every few seconds.
                 static LIMIT: LogLimit = LogLimit::new();
@@ -915,6 +922,13 @@ impl EngramState {
             };
             let (remaining, deadline, covered) = match renewal {
                 Ok(renewal) => renewal,
+                Err(cloud::CloudError::SteppedAside)
+                    if self
+                        .membership
+                        .left_backup_as(ks.account_id, ks.device_pseudonym) =>
+                {
+                    return Outcome::Idle;
+                }
                 Err(_) => {
                     // A failed renewal alone does not prove expiry or takeover.
                     // Read the native container authority before changing the

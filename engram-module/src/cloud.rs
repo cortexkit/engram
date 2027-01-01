@@ -232,6 +232,7 @@ pub struct CloudTarget {
     upload_stop: Option<std::sync::Arc<crate::upload_gate::UploadStop>>,
     sync_cleanup: Option<crate::generation_deletions::SyncCleanup>,
     membership: crate::enrollment::membership::Membership,
+    account_admission: Option<device_auth::Admission>,
     account_gone: bool,
     /// What the object reads of one run share.
     read_run: Option<std::sync::Arc<ReadRun>>,
@@ -256,6 +257,7 @@ impl CloudTarget {
             upload_stop: None,
             sync_cleanup: None,
             membership: Default::default(),
+            account_admission: None,
             account_gone: false,
             read_run: None,
             container_work_current: None,
@@ -282,6 +284,9 @@ impl CloudTarget {
         }
         let now = now_ms() / 1_000;
         let creds = self.mint_creds.lock().expect("mint creds mutex").clone();
+        if let Some(creds) = &creds {
+            self.check_backup_account(creds.account_id, creds.device_pseudonym)?;
+        }
         let credentials_match = |state: &TokenState| {
             creds
                 .as_ref()
@@ -334,6 +339,10 @@ impl CloudTarget {
                     .unwrap_or_default())
             }
         };
+        // A known departure overrides a bearer that would otherwise still work.
+        if let Some(creds) = &creds {
+            self.check_backup_account(creds.account_id, creds.device_pseudonym)?;
+        }
         // A cached token that is inside the refresh margin but not yet expired
         // still authenticates, so it beats failing. It is used only if it was
         // minted with the same control head and generation: a mismatched token
@@ -399,24 +408,6 @@ impl CloudTarget {
             return None;
         }
         self.fresh_token_replacing(refused)
-    }
-
-    /// The cached token, when it has at least 90 seconds left and was minted
-    /// with the current credentials, and those differ from `refused`.
-    fn fresh_token_replacing(&self, refused: &MintCreds) -> Option<String> {
-        let creds = self.mint_creds.lock().expect("mint creds mutex").clone()?;
-        if creds == *refused {
-            return None;
-        }
-        let now = now_ms() / 1_000;
-        self.worker_tokens
-            .token
-            .lock()
-            .expect("worker token mutex")
-            .as_ref()
-            .filter(|state| state.exp_unix >= now.saturating_add(TOKEN_REFRESH_MARGIN_SECS))
-            .filter(|state| state.credentials == creds)
-            .map(|state| state.token.clone())
     }
 
     /// Mint with the control head and account generation authenticated by the

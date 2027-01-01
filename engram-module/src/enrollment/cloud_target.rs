@@ -149,7 +149,10 @@ fn mint_worker_token_resyncing_with_fault(
     if let Err(failure) = sync_chain_settling_with_cause(target, &current, kf) {
         let outage = failure.is_outage();
         if let Some(error) = failure.cloud {
-            if error.is_device_not_enrolled_refusal() || error.is_account_gone_refusal() {
+            if matches!(*error, cloud::CloudError::SteppedAside)
+                || error.is_device_not_enrolled_refusal()
+                || error.is_account_gone_refusal()
+            {
                 return Err((*error).into());
             }
         }
@@ -240,9 +243,13 @@ impl EngramState {
     ) -> Result<Option<cloud::CloudTarget>, (String, String)> {
         // Even a sign-in that has not expired cannot make this computer a
         // member of the backup account again. Fresh setup uses its own target.
-        if self.backup_account_changed().is_some() {
+        if self.backup_account_problem().is_some() {
             return Ok(None);
         }
+        Ok(self.backup_worker(params))
+    }
+
+    pub(super) fn backup_worker(&self, params: &serde_json::Value) -> Option<cloud::CloudTarget> {
         let requested = params["workerUrl"]
             .as_str()
             .filter(|_| cloud_address::REQUEST_OVERRIDE_ALLOWED);
@@ -254,22 +261,22 @@ impl EngramState {
             None if self.enrollment_uses_cloud(true) => self.cloud_address(),
             None => None,
         };
-        let Some(base_url) = base_url else {
-            return Ok(None);
-        };
-        // Bootstrap uses the person's sign-in. Routine calls mint short-lived
-        // Worker tokens from the device key and need no account token.
-        Ok(Some(
-            cloud::CloudTarget::new(
-                base_url,
-                params["accountJwt"].as_str().unwrap_or_default().to_owned(),
-                params["enableAttestation"].as_str().map(str::to_string),
-            )
-            .with_usage_observer(self.usage_observer())
-            .with_sync_cleanup(self.sync_cleanup())
-            .with_membership(self.membership.clone())
-            .with_account_gone(self.setup_of_a_gone_account().is_some()),
-        ))
+        let base_url = base_url?;
+        let configured_worker =
+            requested.is_none() || self.cloud_address().as_ref() == Some(&base_url);
+        let mut target = cloud::CloudTarget::new(
+            base_url,
+            params["accountJwt"].as_str().unwrap_or_default().to_owned(),
+            params["enableAttestation"].as_str().map(str::to_string),
+        )
+        .with_usage_observer(self.usage_observer())
+        .with_sync_cleanup(self.sync_cleanup())
+        .with_membership(self.membership.clone())
+        .with_account_gone(self.setup_of_a_gone_account().is_some());
+        if let Some(identity) = configured_worker.then(|| self.account_to_check()).flatten() {
+            target = target.with_account_admission(identity, self.connection_file_path.clone());
+        }
+        Some(target)
     }
 
     pub(crate) fn cloud_worker_target_for_read(

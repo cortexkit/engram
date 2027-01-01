@@ -224,12 +224,21 @@ account first." `backup.status` and health report the same code and sentence in
 `backupProblem`. `cloudPurged` does not mean that this computer left.
 
 Setup uses the account the computer is in now, even if the setup in the old
-account was `removed`, `keys_lost` or `copied`. Before setting the old setup aside,
-Engram confirms the departure with Connected Devices instead of the backup cloud.
-It leaves the old backups alone and keeps their keys for archive files. If the
-computer returns to the old account, the old setup counts again without another
-question. A missing or unanswered Connected Devices report does not change the
-previous verdict. See the [account change samples](engram-module/contract-samples/engram-backup-enable-v1/account-changed.json).
+account was `removed`, `keys_lost` or `copied`. If only the backup service says
+the computer left, the sentence ends with "The backups made before stay in
+that account." Before setting the old setup aside, Engram rechecks the departure with
+whichever source reported it, preferring Connected Devices. It leaves the old
+backups alone and keeps their keys for archive files.
+
+A missing or unanswered Connected Devices report does not change its previous
+verdict. If Connected Devices says the computer is back but the backup service
+still refuses it, uploads remain stopped, `setup.state` stays `on`, and the top
+level is `failing` with `account_not_confirmed`. The sentence is: "This computer
+is back in its account, but the account doesn't let it back up yet. If it waits
+for approval, approve it on another computer or phone of the account." Health
+and `backup.status` report that same problem. When the service grants a key
+again, backup resumes without a setup question.
+See the [account change samples](engram-module/contract-samples/engram-backup-enable-v1/account-changed.json).
 
 | `setup.state` | Meaning |
 | --- | --- |

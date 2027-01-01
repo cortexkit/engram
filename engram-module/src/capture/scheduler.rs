@@ -708,6 +708,7 @@ pub(super) fn scheduled_upload(
     };
     match ensure_worker_token_resyncing(&target, &ks, state.keystore.as_ref()) {
         Ok(_) => (true, false),
+        Err(cloud::CloudError::SteppedAside) => (false, false),
         Err(error) => {
             tracing::warn!(
                 error = ?error,

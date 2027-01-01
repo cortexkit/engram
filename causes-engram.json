@@ -13,6 +13,11 @@
       "about": "The backup account and its cloud copies were deleted. This computer has stopped making backups. Keep your original files. Set up backup again to protect new changes."
     },
     {
+      "code": "account_not_confirmed",
+      "group": "permission",
+      "about": "This computer is back in its account, but the account doesn't let it back up yet. If it waits for approval, approve it on another computer or phone of the account."
+    },
+    {
       "code": "account_removal_unclear",
       "group": "permission",
       "about": "More than one computer in this backup matches a computer that was removed from your account. Check your computers and remove the right one from the backup."

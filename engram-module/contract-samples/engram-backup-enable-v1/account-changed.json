@@ -1,6 +1,34 @@
 {
   "contract": "engram-backup-enable-v1",
   "replies": {
+    "service_reports_departure": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "causes": [{"code": "account_changed", "group": "permission"}],
+          "code": "account_changed",
+          "sentence": "This computer isn't in the account of its backups any more, so it stopped backing up. The backups made before stay in that account.",
+          "setup": {"invitation": "unknown", "state": "off"},
+          "state": "failing"
+        }
+      },
+      "when": "Only the backup service says this computer left the backup account."
+    },
+    "service_has_not_confirmed_return": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "causes": [{"code": "account_not_confirmed", "group": "permission"}],
+          "code": "account_not_confirmed",
+          "sentence": "This computer is back in its account, but the account doesn't let it back up yet. If it waits for approval, approve it on another computer or phone of the account.",
+          "setup": {"state": "on"},
+          "state": "failing"
+        }
+      },
+      "when": "Connected Devices says the computer is back, but the backup service has not let it back up."
+    },
     "another_account_with_backup": {
       "frame": "response",
       "method": "backup.overview",

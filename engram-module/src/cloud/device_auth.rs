@@ -3,11 +3,20 @@ use super::{
     send_and_read_with_fault, typed_refusal_code, AttemptError, CloudError, CloudTarget, HttpReply,
     MintCreds, StaleHeadResync, TokenState, TOKEN_REFRESH_MARGIN_SECS,
 };
+use crate::enrollment::{account_admission, account_removal::Identity};
 use crate::https::LocalFault;
 use engram_core::cloud::gateway::{GatewayError, EXPIRY_TOO_FAR};
 use engram_core::signed_req::{req_to_bytes, sign_req, Operation};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Duration;
+
+#[derive(Clone)]
+pub(super) struct Admission {
+    identity: Identity,
+    vault: PathBuf,
+    address: String,
+}
 
 // Mirror the Worker's reader threshold and DeviceAuth resource ID. The
 // signed mint test checks the reported version and bytes against that contract.
@@ -134,6 +143,16 @@ impl WorkerTokenCache {
 }
 
 impl CloudTarget {
+    /// Reuse a token from a concurrent refresh only if it was minted with
+    /// different credentials from the refused ones and is still fresh.
+    pub(super) fn fresh_token_replacing(&self, refused: &MintCreds) -> Option<String> {
+        let creds = self.mint_creds.lock().expect("mint creds mutex").clone()?;
+        if creds == *refused {
+            return None;
+        }
+        self.worker_tokens.fresh_for(&creds)
+    }
+
     /// Share the bearer, not this operation's mint credentials or recovery policy.
     pub(crate) fn with_worker_tokens(mut self, worker_tokens: Arc<WorkerTokenCache>) -> Self {
         self.worker_tokens = worker_tokens;
@@ -258,6 +277,25 @@ impl CloudTarget {
         self
     }
 
+    pub(crate) fn with_account_admission(mut self, identity: Identity, vault: PathBuf) -> Self {
+        if account_admission::trusted_address(&self.base_url) {
+            self.account_admission = Some(Admission {
+                identity,
+                vault,
+                address: self.base_url.clone(),
+            });
+        }
+        self
+    }
+
+    fn admission_for(&self, creds: &MintCreds) -> Option<&Admission> {
+        self.account_admission.as_ref().filter(|admission| {
+            let (account, _, device) = admission.identity;
+            (account, device) == (creds.account_id, creds.device_pseudonym)
+                && admission.address == self.base_url
+        })
+    }
+
     pub(crate) fn cleanup_synced_deletions(
         &self,
         ks: &crate::keystore::Keystore,
@@ -300,6 +338,7 @@ impl CloudTarget {
             return Ok(cached);
         }
         let _mint = self.lock_worker_token_mint()?;
+        self.check_backup_account(keystore.account_id, keystore.device_pseudonym)?;
         let mut fault = None;
         self.worker_tokens
             .fresh_for(&creds)
@@ -329,6 +368,7 @@ impl CloudTarget {
         self.check_backup_account(creds.account_id, creds.device_pseudonym)?;
         // A request can reuse a token refreshed while it waited for the lock.
         let _mint = self.lock_worker_token_mint()?;
+        self.check_backup_account(creds.account_id, creds.device_pseudonym)?;
         if let Some(token) = self.worker_tokens.fresh_for(creds) {
             return Ok(token);
         }
@@ -358,26 +398,109 @@ impl CloudTarget {
             &mut dyn FnMut() -> Result<HttpReply, AttemptError>,
         ) -> Result<HttpReply, CloudError>,
     ) -> Result<String, CloudError> {
+        let admission = self.admission_for(creds);
+        let _admission_mint = admission
+            .map(|_| {
+                self.membership
+                    .lock_admission_mint(self.defer_contended_mint)
+            })
+            .transpose()?;
         self.check_backup_account(creds.account_id, creds.device_pseudonym)?;
         if let Some(refusal) = self.known_refusal() {
             return Err(refusal);
         }
-        let minted = self.mint_and_cache(creds, observed_fault, send);
+        let minted = self.mint_and_cache(creds, observed_fault, admission, false, send);
+        if let Some(admission) = admission {
+            if minted.as_ref().is_err_and(CloudError::is_account_departure) {
+                self.membership.note_admission(admission.identity, false);
+                return Err(CloudError::SteppedAside);
+            }
+        }
         self.membership
             .observe(creds.device_pseudonym, minted.as_ref().err());
         minted
+    }
+
+    /// Ask about a previous refusal, without reusing a bearer or retrying the
+    /// request. Only an issued key can lift the upload hold.
+    pub(crate) fn probe_backup_account(
+        &self,
+        ks: &crate::keystore::Keystore,
+        scheduled: bool,
+    ) -> Result<(), CloudError> {
+        let mut creds = Self::mint_credentials(ks);
+        let Some(admission) = self.admission_for(&creds) else {
+            return Err(CloudError::SteppedAside);
+        };
+        let _mint = self.membership.lock_admission_mint(false)?;
+        if !self
+            .membership
+            .begin_admission_probe(admission.identity, scheduled)
+        {
+            return Err(CloudError::SteppedAside);
+        }
+        if self
+            .membership
+            .admission_probe_needs_head(admission.identity)
+        {
+            // Read where the signed history ends so the next probe only needs
+            // one mint. Leave durable keys alone until ordinary sync verifies
+            // the rest of the history.
+            let synced = self.sync_state_for_device(ks.account_id, ks.device_seed)?;
+            creds.control_head = synced.current_head;
+            creds.account_generation = u32::try_from(synced.account_generation).map_err(|_| {
+                CloudError::Http("sealed sync account generation exceeds the client range".into())
+            })?;
+        }
+        let answer = self.mint_and_cache(&creds, &mut None, Some(admission), true, |attempt| {
+            attempt().map_err(AttemptError::into_cloud_error)
+        });
+        if answer.is_ok() || answer.as_ref().is_err_and(CloudError::is_account_departure) {
+            self.membership
+                .note_admission(admission.identity, answer.is_ok());
+        }
+        if answer
+            .as_ref()
+            .is_err_and(CloudError::is_stale_head_mint_refusal)
+        {
+            self.membership
+                .note_stale_admission_probe(admission.identity);
+        }
+        if answer.is_ok() {
+            self.membership.observe(creds.device_pseudonym, None);
+        }
+        answer.map(|_| ())
     }
 
     fn mint_and_cache(
         &self,
         creds: &MintCreds,
         observed_fault: &mut Option<LocalFault>,
+        admission: Option<&Admission>,
+        probe: bool,
         send: impl FnOnce(
             &mut dyn FnMut() -> Result<HttpReply, AttemptError>,
         ) -> Result<HttpReply, CloudError>,
     ) -> Result<String, CloudError> {
         let key = ed25519_dalek::SigningKey::from_bytes(creds.device_seed.bytes());
         let url = format!("{}/a/{}/auth", self.base_url, hex(&creds.account_id));
+        let mut account_token = admission.and_then(|admission| {
+            let round = self.membership.token_round(admission.identity);
+            if !probe && round.is_none() {
+                return None;
+            }
+            let read = account_admission::read(&admission.vault, creds.account_id);
+            if let Some(round) =
+                round.filter(|_| !matches!(read, account_admission::Read::TryLater))
+            {
+                self.membership
+                    .finished_token_read(admission.identity, round);
+            }
+            match read {
+                account_admission::Read::Token(token) => Some(token),
+                _ => None,
+            }
+        });
         // The mint body contains a length-prefixed audience suffix followed
         // by the requested lifetime (seconds, little-endian u32).
         let audience = b"engram-worker";
@@ -388,10 +511,14 @@ impl CloudTarget {
         // Sign every send afresh, including the fallback. The Worker records
         // each successful mint's nonce, so a resend after a lost reply must
         // use a new nonce to succeed.
-        let send_auth = |resource_id,
-                         expires_at,
-                         observed_fault: &mut Option<LocalFault>|
+        let mut send_auth = |resource_id,
+                             expires_at,
+                             observed_fault: &mut Option<LocalFault>|
          -> Result<HttpReply, AttemptError> {
+            if !probe {
+                // Connected Devices could have reported a departure during the vault read or a retry.
+                self.check_backup_account(creds.account_id, creds.device_pseudonym)?;
+            }
             let mut idempotency = [0u8; 16];
             getrandom::getrandom(&mut idempotency)
                 .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -410,10 +537,40 @@ impl CloudTarget {
             let mut wire = (signed.len() as u32).to_le_bytes().to_vec();
             wire.extend_from_slice(&signed);
             wire.extend_from_slice(&op_body);
-            refuse_edge_loss(send_and_read_with_fault(
-                self.client().post(&url).body(wire),
-                observed_fault,
-            )?)
+            let token = account_token.take();
+            let request = if token.is_some() || probe {
+                let timeout = if self.defer_contended_mint {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_millis(super::CLOUD_REQUEST_TIMEOUT_MS)
+                };
+                // A custom credential header must not follow even a same-origin redirect.
+                let request = client_builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(timeout)
+                    .connect_timeout(timeout.min(super::http::CONNECT_TIMEOUT))
+                    .build()
+                    .map_err(|error| CloudError::Http(error.to_string()))?
+                    .post(&url)
+                    .body(wire);
+                match &token {
+                    Some(token) => request.header(account_admission::HEADER, token.clone()),
+                    None => request,
+                }
+            } else {
+                self.client().post(&url).body(wire)
+            };
+            let mut reply = send_and_read_with_fault(request, observed_fault)?;
+            if let Some(token) = token {
+                if reply
+                    .body
+                    .windows(token.as_bytes().len())
+                    .any(|window| window == token.as_bytes())
+                {
+                    reply.body.clear();
+                }
+            }
+            refuse_edge_loss(reply)
         };
 
         let mut resource_id = control_reader_resource_id();
@@ -422,7 +579,8 @@ impl CloudTarget {
             *observed_fault = None;
             let mut expires_at = sign_in_clock_ms().saturating_add(SIGNED_LIFETIME_MS);
             let mut reply = send_auth(resource_id, expires_at, observed_fault)?;
-            if resource_id != LEGACY_RESOURCE_ID
+            if !probe
+                && resource_id != LEGACY_RESOURCE_ID
                 && reply.status == 409
                 && typed_refusal_code(&reply.error_text()).as_deref()
                     == Some("device_auth_operation_mismatch")
@@ -466,5 +624,11 @@ impl CloudTarget {
         };
         *self.worker_tokens.token.lock().expect("worker token mutex") = Some(state);
         Ok(token)
+    }
+}
+
+impl CloudError {
+    pub(crate) fn is_account_departure(&self) -> bool {
+        matches!(self, Self::Rejected(403, text) if typed_refusal_code(text).as_deref() == Some(account_admission::REFUSAL))
     }
 }

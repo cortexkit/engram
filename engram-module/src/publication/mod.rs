@@ -424,10 +424,8 @@ impl EngramState {
     ) -> Result<serde_json::Value, (String, String)> {
         let guard = RunGuard::acquire(self, RunKind::Publish)?;
         self.wait_for_initial_account_check();
-        if let Some((code, sentence)) = self
-            .disconnected_backup_problem(None)
-            .filter(|(code, _)| *code == crate::enrollment::account_change::CODE)
-        {
+        if let Some(problem) = self.backup_account_problem() {
+            let (code, sentence) = problem.words();
             return Err((code.into(), sentence.into()));
         }
         if caller == engram_store::CaptureCaller::Scheduler {

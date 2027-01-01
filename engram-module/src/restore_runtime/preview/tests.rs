@@ -197,7 +197,8 @@ fn restore_preview_default_manifest_keeps_legacy_grants_and_operations() {
         disabled["provider_declarations"]["claustrum"],
         json!({"v":1,"grants":[
             {"audience":"cortexkit-account:backup-read", "operation":"account_token"},
-            {"audience":"cortexkit-account:backup-enable", "operation":"account_token"}
+            {"audience":"cortexkit-account:backup-enable", "operation":"account_token"},
+            {"audience":"cortexkit-engram:backup", "operation":"account_token"}
         ]})
     );
     let declared = crate::test_support::manifest_operations();
@@ -216,7 +217,7 @@ fn restore_preview_default_manifest_keeps_legacy_grants_and_operations() {
     let enabled =
         serde_json::to_value(crate::manifest_with_restore_preview("engram", true)).unwrap();
     assert_eq!(
-        enabled["provider_declarations"]["claustrum"]["grants"][2],
+        enabled["provider_declarations"]["claustrum"]["grants"][3],
         json!({"audience":"cortexkit-engram:restore","operation":"account_token"})
     );
     let wire = enabled.to_string();

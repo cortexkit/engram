@@ -8,6 +8,16 @@ use std::sync::atomic::Ordering::Relaxed;
 impl EngramState {
     /// The reason of a failed step of an upload. Remembers whether it was an outage.
     pub(crate) fn upload_failed(&self, failure: CloudFailure) -> (String, String) {
+        if matches!(
+            failure.cloud.as_deref(),
+            Some(cloud::CloudError::SteppedAside)
+        ) {
+            if let Some(problem) = self.backup_account_problem() {
+                self.forget_upload_outage();
+                let (code, sentence) = problem.words();
+                return (code.into(), sentence.into());
+            }
+        }
         self.upload_outage.store(failure.is_outage(), Relaxed);
         failure.reason
     }

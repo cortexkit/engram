@@ -661,6 +661,22 @@ only after a positive answer. Roster removal, purge and account erasure delete
 the association; a backup wipe keeps it. Already issued worker tokens retain
 their normal lifetime; a replay does not run the membership check again.
 
+The daemon asks the vault for this account token on the first mint after
+startup, after a Connected Devices account change, and when retrying a service
+refusal. It sends the token only to the configured backup service, only on
+`/auth`, and only if its account matches the backup account. If the vault cannot
+answer promptly, the mint goes ahead without it; a temporary vault failure is
+retried at the next ordinary mint. The daemon keeps no copy of the account token.
+
+`computer_left_account` stops uploads and lease renewal without changing the
+backup roster or deleting anything. Connected Devices still decides where the
+computer belongs. If it reports the backup account while the service refuses a
+mint, the daemon reports `account_not_confirmed` and keeps setup on. While
+refused, ordinary mints stop; a separate check tries one fresh mint at most
+every five minutes. A successful mint lifts the service's hold, not a departure
+reported by Connected Devices. Setting aside the old setup checks the reporting
+source again, preferring Connected Devices when it reported a departure.
+
 ## Session plane
 
 **Writer.** A session container is identified by an opaque 16-byte

@@ -1347,6 +1347,13 @@ fn writable_using(
                 return Err(refusal("lease_acquiring"));
             }
             if let Err(error) = target.ensure_worker_token(&ks) {
+                if matches!(error, crate::cloud::CloudError::SteppedAside)
+                    && state
+                        .membership
+                        .left_backup_as(ks.account_id, ks.device_pseudonym)
+                {
+                    return Ok(Some(WriteAuthority::Local));
+                }
                 if error.is_stale_head_mint_refusal() {
                     // All sessions use the same signed account history. The
                     // scheduler must replay it before admits can mint a token.
@@ -1362,15 +1369,23 @@ fn writable_using(
             }
             target
         }
-        (None, None) => state
-            .cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
-            .ok_or_else(|| {
-                refusal(if lease == LeaseState::TakeoverVerify {
+        (None, None) => match state.cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+        {
+            Some(target) => target,
+            None if state
+                .membership
+                .left_backup_as(ks.account_id, ks.device_pseudonym) =>
+            {
+                return Ok(Some(WriteAuthority::Local));
+            }
+            None => {
+                return Err(refusal(if lease == LeaseState::TakeoverVerify {
                     "lease_acquiring"
                 } else {
                     "lease_unavailable"
-                })
-            })?,
+                }));
+            }
+        },
     };
     let lane = state.session_lane_for(session_ref);
     if lease == LeaseState::TakeoverVerify {
