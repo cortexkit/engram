@@ -15,14 +15,14 @@ const FIRST_KEY: [u8; 16] = [41; 16];
 const NEW_KEY: [u8; 16] = [42; 16];
 
 #[derive(Clone, Copy)]
-enum Answer {
+pub(crate) enum Answer {
     Token([u8; 16], [u8; 16]),
     Refusal(&'static str),
     Silent,
 }
 
 impl Answer {
-    fn wire(self) -> Option<Value> {
+    fn wire(self, audience: &str) -> Option<Value> {
         match self {
             Self::Token(account, key) => {
                 let iat = crate::backup_app::now_ms() / 1000;
@@ -54,7 +54,7 @@ impl Answer {
                     b64url_encode(&signer.sign(input.as_bytes()).to_bytes())
                 );
                 Some(
-                    json!({"result":{"jwt":token,"account":ulid::encode(account),"audience":AUDIENCE,"expires_at_ms":(iat + 900) * 1000}}),
+                    json!({"result":{"jwt":token,"account":ulid::encode(account),"audience":audience,"expires_at_ms":(iat + 900) * 1000}}),
                 )
             }
             Self::Refusal(code) => Some(json!({"result":{"error":{"code":code}}})),
@@ -63,13 +63,13 @@ impl Answer {
     }
 }
 
-struct Vault {
+pub(crate) struct Vault {
     task: JoinHandle<()>,
     state: Arc<Mutex<(Answer, usize)>>,
 }
 
 impl Vault {
-    async fn start(dir: &Path) -> (Self, std::path::PathBuf) {
+    pub(crate) async fn start(dir: &Path) -> (Self, std::path::PathBuf) {
         use subc_transport::{ConnectionInfo, Endpoint, SCHEMA_VERSION};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let info = Arc::new(ConnectionInfo {
@@ -133,13 +133,16 @@ impl Vault {
                     Some(json!({"op":"route.open","route_channel":1,"route_epoch":1}))
                 }
                 _ if frame.header.channel != 0 => {
+                    let audience = body["params"]["audience"].as_str().unwrap();
+                    assert!(["cortexkit-engram:backup", "cortexkit-account:backup-read"]
+                        .contains(&audience));
                     assert_eq!(
                         body,
-                        json!({"method":"credential.account_token","params":{"audience":"cortexkit-engram:backup"}})
+                        json!({"method":"credential.account_token","params":{"audience":audience}})
                     );
                     let mut state = state.lock().unwrap();
                     state.1 += 1;
-                    state.0.wire()
+                    state.0.wire(audience)
                 }
                 _ => continue,
             };
@@ -159,7 +162,7 @@ impl Vault {
         }
     }
 
-    fn answer(&self, answer: Answer) {
+    pub(crate) fn answer(&self, answer: Answer) {
         self.state.lock().unwrap().0 = answer;
     }
 

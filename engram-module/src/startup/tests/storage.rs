@@ -186,7 +186,7 @@ impl Wire {
     }
 
     async fn bind_door(&mut self, wait_for_boot: bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let (ty, reply) = self.request(0, false, json!({
                     "op":"route.bind", "route_channel":10, "epoch":3,

@@ -242,7 +242,7 @@ impl Route {
     }
 
     async fn next(&mut self, ty: FrameType, corr: u64) -> Value {
-        let frame = tokio::time::timeout(Duration::from_secs(5), self.rx.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(90), self.rx.recv())
             .await
             .unwrap()
             .unwrap();

@@ -801,3 +801,37 @@ async fn shutdown_can_drop_a_setup_waiting_to_retry_genesis() {
     assert_eq!(tokio::time::Instant::now(), now);
     assert_eq!(writes.recv().await, None);
 }
+
+#[tokio::test]
+async fn setup_after_leaving_an_account_only_looks_at_the_one_the_computer_is_in() {
+    use crate::enrollment::{
+        account_admission::tests::{Answer, Vault},
+        account_change::tests::{apply, install, recording, NEW, OLD},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, connection) = Vault::start(dir.path()).await;
+    let (_, mut state) = crate::test_support::ceremony_test_state_at(dir.path().join("engram"));
+    install(&state, OLD);
+    state.connection_file_path = connection;
+    let state = Arc::new(state);
+    // Nobody listens there, so the page that asks the account says so.
+    let client = account::Client::new("http://127.0.0.1:9".into()).unwrap();
+    let page = || async {
+        let cancel = CancellationToken::new();
+        let check = preflight(&state, &client, &cancel, None).await;
+        serde_json::to_value(check.setup).unwrap()["state"].clone()
+    };
+
+    apply(&state, recording("left_or_removed"));
+    vault.answer(Answer::Token(OLD, [1; 16]));
+    assert_eq!(page().await, "needs_account", "it is in no account");
+    apply(&state, recording("in_another_account"));
+    assert_eq!(
+        page().await,
+        "needs_account",
+        "the vault is still signed in to the account that the computer left"
+    );
+    vault.answer(Answer::Token(NEW, [2; 16]));
+    assert_ne!(page().await, "needs_account");
+}

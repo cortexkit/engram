@@ -74,7 +74,9 @@ impl Route {
     }
 
     async fn next_frame(&mut self) -> Frame {
-        let reply = tokio::time::timeout(Duration::from_secs(5), self.rx.recv())
+        // In tests, the page waits up to a minute for the cloud's answer. A refused
+        // connection alone takes seconds on Windows.
+        let reply = tokio::time::timeout(Duration::from_secs(90), self.rx.recv())
             .await
             .unwrap()
             .unwrap();

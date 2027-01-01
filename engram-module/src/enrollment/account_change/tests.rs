@@ -171,8 +171,8 @@ fn leaving_stops_uploads_and_keeps_writing_here_until_the_computer_comes_back() 
     let session = [7; 16];
     let stop = state.upload_stop(OLD);
     assert!(stop.since().is_none());
-    let _run = crate::RunGuard::acquire(&state, crate::RunKind::Publish).unwrap();
-    let _uploading = state.begin_upload();
+    let run = crate::RunGuard::acquire(&state, crate::RunKind::Publish).unwrap();
+    let uploading = state.begin_upload();
     assert!(state.upload_must_step_aside().is_none());
 
     apply(&state, recording("left_or_removed"));
@@ -204,6 +204,18 @@ fn leaving_stops_uploads_and_keeps_writing_here_until_the_computer_comes_back() 
     let (_, _, health) = state.health_report();
     assert_eq!(health["backupProblem"]["code"], "account_changed");
     assert_eq!(health["backupProblem"]["sentence"], IN_NO_ACCOUNT);
+
+    drop(uploading);
+    drop(run);
+    for refused in [
+        state
+            .backup_run(&json!({}), engram_store::CaptureCaller::Management, [0; 32])
+            .unwrap_err()
+            .0,
+        state.backup_publish(&json!({})).unwrap_err().0,
+    ] {
+        assert_eq!(refused, "account_changed");
+    }
 
     apply(&state, recording("account_deleted"));
     assert_eq!(

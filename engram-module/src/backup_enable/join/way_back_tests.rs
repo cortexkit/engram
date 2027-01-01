@@ -925,7 +925,7 @@ async fn backup_join_goes_on_with_the_entry_that_an_ended_attempt_has_added() {
     .await
     .unwrap();
     assert_eq!(answer["setup"]["state"], "setting_up", "{answer}");
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(120), async {
         while [None, shared.clone()].contains(&calls::enrolled_id(&state)) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

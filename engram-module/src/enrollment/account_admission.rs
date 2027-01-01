@@ -13,7 +13,7 @@ use subc_protocol::{BindIdentity, RouteTarget};
 use zeroize::Zeroizing;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) const AUDIENCE: &str = "cortexkit-engram:backup";
 pub(crate) const HEADER: &str = "x-engram-account-token";
