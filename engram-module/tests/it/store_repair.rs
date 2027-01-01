@@ -88,11 +88,14 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ck-engram"));
+        let mut command = Command::new(cortexkit_test_support::ckdev_binary(env!(
+            "CARGO_BIN_EXE_ck-engram"
+        )));
         command
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("CORTEXKIT_DOCTOR_CONFORMANCE", "1")
+            .env("CORTEXKIT_DOCTOR_READS", "fix-sentence/v1,fix-progress/v1")
             .env_remove(STOP_AT)
             .arg("doctor");
         command
@@ -159,6 +162,12 @@ impl Fixture {
             .join(&copies[0].name)
             .join("store.db")
     }
+}
+
+/// What the finished repair tells the person.
+fn told(output: &Output) -> String {
+    let result = FixOutput::decode(&output.stdout).unwrap();
+    result.sentence().expect("a sentence for the person").into()
 }
 
 /// The service chooses this name, and nothing in this crate would notice if the
@@ -232,12 +241,7 @@ fn a_quick_fix_clears_an_old_damage_note_without_changing_a_healthy_database() {
         FixResult::Fixed,
         "{fixed:?}"
     );
-    assert_eq!(
-        String::from_utf8_lossy(&fixed.stderr)
-            .matches("The database isn't damaged.")
-            .count(),
-        1
-    );
+    assert_eq!(told(&fixed), "The database isn't damaged.");
     assert_eq!(fs::read(&fixture.db).unwrap(), original);
     assert!(!fixture
         .check_mode(false)
@@ -268,7 +272,7 @@ async fn doctor_runs_a_confirmed_stopped_repair_and_keeps_the_damaged_bytes() {
         FixOutput::decode(&busy.stdout).unwrap().code(),
         Some("module_running")
     );
-    assert!(String::from_utf8_lossy(&busy.stderr).contains("Backup and Restore is running."));
+    assert!(told(&busy).starts_with("Backup and Restore is still running"));
     assert_eq!(fs::read(&fixture.db).unwrap(), damaged);
     drop(lease);
 
@@ -278,13 +282,15 @@ async fn doctor_runs_a_confirmed_stopped_repair_and_keeps_the_damaged_bytes() {
         FixResult::Fixed,
         "{output:?}"
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    for sentence in [
-        "Repaired. Nothing was lost.",
-        "Putting the new database in place.",
-    ] {
-        assert_eq!(stderr.matches(sentence).count(), 1, "{stderr}");
-    }
+    assert_eq!(told(&output), "Repaired. Nothing was lost.");
+    let steps = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        steps
+            .lines()
+            .last()
+            .is_some_and(|step| step.contains("Putting the new database in place.")),
+        "{steps}"
+    );
     assert_eq!(fs::read(fixture.copy()).unwrap(), damaged);
     let check = fixture.check();
     assert!(!check.findings().iter().any(|f| f.id().as_str() == CORRUPT));
@@ -360,7 +366,7 @@ fn doctor_refuses_unreadable_inputs_before_starting_the_repair() {
             Some(code)
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(stderr.matches(sentence).count(), 1, "{stderr}");
+        assert!(told(&output).starts_with(sentence), "{output:?}");
         assert!(
             !stderr.contains("Copying the damaged database."),
             "{stderr}"
@@ -384,11 +390,10 @@ fn doctor_explains_a_refused_repair_without_touching_the_damaged_file() {
         "{output:?}"
     );
     let sentence = "This can't be repaired without a loss that nobody can judge. Nothing was changed. Write to help@cortexkit.io.";
+    // The answer can't hold a mail address. The finding has it.
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr)
-            .matches(sentence)
-            .count(),
-        1
+        told(&output),
+        sentence.trim_end_matches(" Write to help@cortexkit.io.")
     );
     assert_eq!(fixture.repair_finding().summary(), sentence);
     assert_eq!(fs::read(&fixture.db).unwrap(), damaged);
@@ -441,7 +446,9 @@ async fn accept_chat_after_start(fixture: &Fixture) {
         daemon_ver: "engram-repair-stand-in".into(),
         wire_version: Some(PROTOCOL_VERSION),
     };
-    let connection = fixture.root.join("connection.json");
+    let run = fixture.root.join("run");
+    engram_core::private_fs::create_dir_all(&run).unwrap();
+    let connection = run.join("connection.json");
     write_atomic(&connection, &info).unwrap();
     let (_module, mut stream) = support::spawn_engram_on_registration(&connection).await;
     authenticate_server(

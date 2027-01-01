@@ -13,6 +13,7 @@ pub(crate) use store::compact_at_startup;
 
 use std::{
     ffi::OsStr,
+    io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -27,7 +28,10 @@ const MANIFEST: &str = include_str!("../../doctor-manifest.json");
 pub(super) fn run(args: &[impl AsRef<OsStr>]) -> ExitCode {
     if let [fix, help] = args {
         if fix.as_ref() == "fix" && (help.as_ref() == "--help" || help.as_ref() == "-h") {
-            repair::say("Stop Backup and Restore before repairing its database.");
+            let _ = writeln!(
+                std::io::stderr(),
+                "Stop Backup and Restore before repairing its database."
+            );
         }
     }
     let check = |mode| Homes::from_env()?.check(mode);

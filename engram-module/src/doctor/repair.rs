@@ -5,7 +5,7 @@ use std::{
 };
 
 use cortexkit_doctor::{
-    module::{CheckError, FixOutcome, FixRefusal},
+    module::{progress, CheckError, FixOutcome, FixRefusal},
     Evidence, EvidenceValue, Finding, PathCategory, Severity,
 };
 use cortexkit_store::{
@@ -31,6 +31,7 @@ const STEPS: &[&str] = &[
 ];
 const DAMAGE_NOTE: &str = "store-damage.json";
 const NOT_POSSIBLE: &str = "This can't be repaired without a loss that nobody can judge. Nothing was changed. Write to help@cortexkit.io.";
+const HELP: &str = " Write to help@cortexkit.io.";
 const NEWER: &str = "This database is from a newer version of Backup and Restore. Update CortexKit and try again. Nothing was changed.";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -90,11 +91,13 @@ impl End {
     }
 
     fn finish(self, data: &Path) -> FixOutcome {
-        say(&self.sentence());
-        if write_note(data, Some(self)).is_err() {
-            say("The repair result couldn't be saved for the next check.");
-        }
-        FixOutcome::failed(self.code(), self.evidence()).expect("fixed repair result code")
+        // Without the note, the next check only offers the same repair again.
+        let _ = write_note(data, Some(self));
+        let outcome =
+            FixOutcome::failed(self.code(), self.evidence()).expect("fixed repair result code");
+        // The contract allows no mail address in the answer to a fix. The finding
+        // that the next check makes from the note has the whole sentence.
+        telling(outcome, self.sentence().replace(HELP, ""))
     }
 }
 
@@ -191,10 +194,18 @@ pub(super) fn finding(
     )
 }
 
-pub(super) fn say(sentence: &str) {
-    // The doctor owns stdout for its single JSON result. Stderr is useful to
-    // a direct caller but can be closed or discarded by the caller of the fix.
-    let _ = writeln!(io::stderr().lock(), "{sentence}");
+/// The result of a repair together with what it tells the person.
+fn telling(outcome: FixOutcome, sentence: impl Into<String>) -> FixOutcome {
+    outcome
+        .with_sentence(sentence)
+        .expect("repair sentences are short, plain text")
+}
+
+pub(crate) fn running() -> FixOutcome {
+    telling(
+        FixOutcome::refused(FixRefusal::ModuleRunning),
+        "Backup and Restore is still running, so its database can't be repaired yet. Try it again.",
+    )
 }
 
 pub(super) fn apply(data: &Path) -> FixOutcome {
@@ -213,13 +224,15 @@ pub(super) fn apply(data: &Path) -> FixOutcome {
             enrolled,
             newest_backup,
         },
-        &mut progress(),
+        &mut show,
     );
     match result {
         Ok(StoreRepair::NotDamaged) => {
             clear_damage_note(data);
-            say("The database isn't damaged.");
-            FixOutcome::fixed(Vec::new()).expect("no evidence")
+            telling(
+                FixOutcome::fixed(Vec::new()).expect("no evidence"),
+                "The database isn't damaged.",
+            )
         }
         Ok(StoreRepair::Repaired {
             counts,
@@ -231,26 +244,26 @@ pub(super) fn apply(data: &Path) -> FixOutcome {
                 counts,
                 is_anything_missing,
             };
-            say(&repair_sentence(saved));
-            if notices::save_repair(data, &kept_copy, saved).is_err()
-                || acknowledge_repair(&descriptor, &kept_copy).is_err()
-            {
-                say(
-                    "The repair report will be read again the next time Backup and Restore starts.",
-                );
+            // Until both are done, the next start reads the library's report again.
+            if notices::save_repair(data, &kept_copy, saved).is_ok() {
+                let _ = acknowledge_repair(&descriptor, &kept_copy);
             }
-            FixOutcome::fixed(count_evidence(counts)).expect("the count evidence is validated")
+            telling(
+                FixOutcome::fixed(count_evidence(counts)).expect("the count evidence is validated"),
+                repair_sentence(saved),
+            )
         }
         Ok(StoreRepair::Ended(end)) if end.code == refusal::FILES_IN_USE => {
             // The repair library uses one refusal for both the module lease
             // and other SQLite connections. Ask the lease to distinguish them.
-            let running = FixOutcome::refused(FixRefusal::ModuleRunning);
-            if matches!(store::lease(data), Err(outcome) if outcome == running) {
-                say("Backup and Restore is running. Stop it before repairing its database.");
-                running
+            let held = FixOutcome::refused(FixRefusal::ModuleRunning);
+            if matches!(store::lease(data), Err(outcome) if outcome == held) {
+                running()
             } else {
-                say("The database files are in use. Close any program that has them open, then try again.");
-                FixOutcome::refused(FixRefusal::FilesInUse)
+                telling(
+                    FixOutcome::refused(FixRefusal::FilesInUse),
+                    "The database files are in use. Close any program that has them open, then try again.",
+                )
             }
         }
         Ok(StoreRepair::Ended(end)) if end.code == NEWER_DATABASE => End::Newer {
@@ -266,14 +279,11 @@ pub(super) fn apply(data: &Path) -> FixOutcome {
             free_bytes,
         }
         .finish(data),
-        Err(StoreError::Lease(cortexkit_lease::LeaseError::Held { .. })) => {
-            say("Backup and Restore is running. Stop it before repairing its database.");
-            FixOutcome::refused(FixRefusal::ModuleRunning)
-        }
-        Err(_) => {
-            say("The repair could not finish. Try it again, or write to help@cortexkit.io.");
-            failed("repair_failed")
-        }
+        Err(StoreError::Lease(cortexkit_lease::LeaseError::Held { .. })) => running(),
+        Err(_) => telling(
+            failed("repair_failed"),
+            "The repair could not finish. Try it again.",
+        ),
     }
 }
 
@@ -282,22 +292,20 @@ pub(crate) fn apply_for_test(data: &Path) -> FixOutcome {
     apply(data)
 }
 
-fn progress() -> impl FnMut(RepairStep) {
-    let mut last_phase = None;
-    move |step| {
-        if last_phase.replace(step.phase) != Some(step.phase) {
-            say(match step.phase {
-                RepairPhase::Copying => "Copying the damaged database.",
-                RepairPhase::Checking => "Checking which parts can still be read.",
-                RepairPhase::Reading => "Reading into the new database.",
-                RepairPhase::Indexing => "Building and comparing indexes.",
-                RepairPhase::Settling => "Checking what is missing.",
-                RepairPhase::Verifying => "Checking the new database.",
-                RepairPhase::Exchanging => "Putting the new database in place.",
-                _ => "Repairing the database.",
-            });
-        }
-    }
+fn show(step: RepairStep) {
+    let sentence = match step.phase {
+        RepairPhase::Copying => "Copying the damaged database.",
+        RepairPhase::Checking => "Checking which parts can still be read.",
+        RepairPhase::Reading => "Reading into the new database.",
+        RepairPhase::Indexing => "Building and comparing indexes.",
+        RepairPhase::Settling => "Checking what is missing.",
+        RepairPhase::Verifying => "Checking the new database.",
+        RepairPhase::Exchanging => "Putting the new database in place.",
+        _ => "Repairing the database.",
+    };
+    let bytes =
+        (step.total_bytes != 0).then(|| (step.done_bytes.min(step.total_bytes), step.total_bytes));
+    progress(sentence, bytes);
 }
 
 fn outcomes(counts: Counts) -> [(&'static str, u64); 4] {

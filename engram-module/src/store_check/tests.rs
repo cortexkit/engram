@@ -20,7 +20,7 @@ impl Fixture {
         let dir = crate::session::TestDirectory(crate::test_support::ceremony_test_dir());
         let descriptor = StorageDescriptor {
             module_id: "engram".into(),
-            storage_namespace: "engram".into(),
+            storage_namespace: "default".into(),
             isolation: Isolation::Module,
             backend: StorageBackend::Sqlite {
                 path: dir.0.join("store.db").to_str().unwrap().into(),
@@ -98,9 +98,7 @@ async fn unused_page_damage_is_latched_but_health_overview_and_other_calls_still
     assert!(repair.fix().needs_stop());
     assert_eq!(
         crate::doctor::repair::apply_for_test(&fixture.dir.0),
-        cortexkit_doctor::module::FixOutcome::refused(
-            cortexkit_doctor::module::FixRefusal::ModuleRunning
-        )
+        crate::doctor::repair::running()
     );
     assert_eq!(
         state.backup_overview(&json!({})).unwrap()["code"],
@@ -487,7 +485,7 @@ async fn measure_quick_check_on_350_mb_store() {
     assert!((330_000_000..370_000_000).contains(&bytes), "{bytes} bytes");
     #[cfg(target_os = "linux")]
     {
-        let advice = std::process::Command::new("python3").args([
+        let advice = std::process::Command::new("python3").env_clear().args([
             "-c", "import os, sys\nwith open(sys.argv[1], 'rb') as db:\n    os.posix_fadvise(db.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)",
         ]).arg(&path).status().unwrap();
         assert!(advice.success());

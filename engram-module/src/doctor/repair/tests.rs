@@ -68,17 +68,15 @@ fn a_repair_reports_no_space_with_both_sizes_and_leaves_the_store_untouched() {
     };
     assert!(needed_bytes > 0);
     assert_eq!(free_bytes, 0);
+    let end = End::NoSpace {
+        needed_bytes,
+        free_bytes,
+    };
     assert_eq!(
         result,
-        FixOutcome::failed(
-            "repair_no_space",
-            End::NoSpace {
-                needed_bytes,
-                free_bytes
-            }
-            .evidence()
-        )
-        .unwrap()
+        FixOutcome::failed("repair_no_space", end.evidence())
+            .and_then(|outcome| outcome.with_sentence(end.sentence()))
+            .unwrap()
     );
     assert_eq!(fs::read(path).unwrap(), original);
 }
@@ -120,7 +118,13 @@ fn expiry_leaves_a_fresh_copy_and_deletes_its_summary_with_it_after_thirty_days(
 
     let (_tmp, data) = damaged();
     let descriptor = store::descriptor(&data).unwrap();
-    assert_eq!(apply(&data), FixOutcome::fixed(Vec::new()).unwrap());
+    let repaired = FixOutcome::fixed(Vec::new()).unwrap();
+    assert_eq!(
+        apply(&data),
+        repaired
+            .with_sentence("Repaired. Nothing was lost.")
+            .unwrap()
+    );
     let copies = kept_damaged_copies(&descriptor).unwrap();
     assert_eq!(copies.len(), 1);
     let copy = &copies[0];
