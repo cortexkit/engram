@@ -201,11 +201,12 @@ pub(crate) fn disambiguated_for_approval(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let name = names.get(&device)?.clone();
-        let others: Vec<_> = enrollment
-            .roster_devices
+        // Not only the computers that the account still lists: a removed one can
+        // have backups left under the same name.
+        let others: Vec<_> = names
             .iter()
-            .filter(|(_, other)| *other != device)
-            .filter_map(|(_, other)| names.get(other).cloned())
+            .filter(|(other, _)| **other != device)
+            .map(|(_, name)| name.clone())
             .collect();
         (name, others)
     };

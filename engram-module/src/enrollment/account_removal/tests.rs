@@ -122,6 +122,51 @@ fn approval_suffix_uses_only_a_unique_registration_in_the_enrollments_cached_inv
     assert_eq!(suffix(&ks.persisted(), vec!["Studio".into()]), None);
 }
 
+/// A removed computer stays off the account's list, but its backups and its name
+/// can still be there.
+#[test]
+fn a_removed_computer_with_the_same_name_keeps_the_suffix_in_a_question() {
+    use crate::test_support::{ceremony_test_state, enroll_local_only, kdf};
+    let _slot = kdf();
+    let (path, state) = ceremony_test_state();
+    enroll_local_only(&state);
+    let ks = state.enrollment().unwrap();
+    let (listed, removed) = ([0xB7; 16], [0xB8; 16]);
+    let target = metadata(FINGERPRINT, REGISTRATION).registration.unwrap();
+    state.account_removal.observe(
+        &ks,
+        Some(account(
+            json!([]),
+            json!([{
+                "fingerprint": FINGERPRINT, "enrollment_id": REGISTRATION, "machine_id": MACHINE,
+                "name": "Attic desk", "same_account": true, "verified_by_person": true
+            }]),
+        )),
+        1,
+    );
+    let ask = || {
+        super::super::device_name::disambiguated_for_approval(
+            &state,
+            &ks.persisted(),
+            listed,
+            Some(&target),
+        )
+        .unwrap()
+        .quoted_to_fit(80)
+    };
+    super::super::device_name::remember(listed, "Attic desk");
+    assert_eq!(ask(), "\"Attic desk\"");
+    super::super::device_name::remember(removed, "Attic desk");
+    assert!(!ks
+        .persisted()
+        .roster_devices
+        .iter()
+        .any(|(_, device)| *device == removed));
+    assert_eq!(ask(), format!("\"Attic desk · {}\"", &FINGERPRINT[..8]));
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn a_same_account_registration_with_a_new_id_stops_an_older_removal() {
     let records = BTreeMap::from([(TRAVEL, metadata(FINGERPRINT, REGISTRATION))]);
