@@ -234,6 +234,7 @@ fn source_and_archive_seals_bind_the_generation_they_checked() {
         },
         label_json: "{}",
         created_at: 20,
+        owner: None,
     };
     let CutOutcome::Row(archive) = store
         .seal_archive_session_cut([27; 16], &items, [2; 16], &request)

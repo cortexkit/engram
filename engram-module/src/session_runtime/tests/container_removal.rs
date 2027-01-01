@@ -177,7 +177,7 @@ impl Rig {
     }
 
     /// The next process, after `change` had the data folder to itself.
-    fn restart_with(self, change: impl FnOnce(&std::path::Path)) -> Self {
+    pub(super) fn restart_with(self, change: impl FnOnce(&std::path::Path)) -> Self {
         let Self {
             worker,
             client,

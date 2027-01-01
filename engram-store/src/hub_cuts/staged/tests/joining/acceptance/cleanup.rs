@@ -222,6 +222,7 @@ fn seed_v92_receiver(descriptor: &StorageDescriptor) {
         handoff: BTreeMap::new(),
         takeover: BTreeMap::new(),
         handoff_started: false,
+        archive_kept_copy: false,
         hub_seq_heads: BTreeMap::from([(cut_hex(&SESSION), 1)]),
         hub_floors: BTreeMap::from([(hub_floor_key(&items[0]), 0)]),
         hub_stream_indexes: BTreeMap::new(),

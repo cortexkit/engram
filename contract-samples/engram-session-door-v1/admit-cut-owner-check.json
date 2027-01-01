@@ -1,0 +1,14 @@
+{
+  "reply": {
+    "code": "lease_acquiring",
+    "message": "lease_acquiring"
+  },
+  "request": {
+    "method": "session.admit",
+    "params": {
+      "bytes": "21",
+      "fromOffset": 7,
+      "sessionRef": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b"
+    }
+  }
+}

@@ -57,6 +57,7 @@ pub(crate) const KEPT_LOCAL_TABLES: &[&str] = &[
     "session_staged_takeover_streams",
     "session_staged_archive_restore_links",
     "session_in_place_takeovers",
+    "session_cut_owners",
 ];
 
 pub(crate) const INVENTORY_FOREIGN_KEY_PARENTS: &[&str] = &[
@@ -180,7 +181,7 @@ fn version_92_history_renames_in_place_and_old_sql_fails_closed() {
         let current = EngramStore::open(&descriptor).unwrap();
         assert_eq!(
             current.schema_head().unwrap(),
-            u64::from(crate::RELEASE_STORE_FORMAT)
+            u64::from(MIGRATIONS.last().unwrap().version)
         );
         current
             .with_conn_fenced(|conn| {

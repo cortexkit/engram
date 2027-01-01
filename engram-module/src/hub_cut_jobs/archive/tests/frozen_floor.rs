@@ -440,6 +440,8 @@ async fn restore_file_in_mode(
     call(state, "cut.status", &params).unwrap()["takeover"].clone()
 }
 
+mod keep_copy;
+
 fn read_restored(state: &EngramState, session: Id, cut: Id, stream: &str, from: usize) -> Value {
     session_door::execute(
         state,

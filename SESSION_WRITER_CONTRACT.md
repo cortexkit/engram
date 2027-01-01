@@ -1127,6 +1127,11 @@ with a request to `hubcuts.release.<own box ID>.<sender>.<receiver>.<id>`.
 Items are canonicalized by `(sessionRef, stream)`; submission order does not
 affect the seal identity. An identical seal returns saved progress;
 changing its items or receiver under the same ID refuses `id_reused`.
+When Engram advertises `engram-cut-owner/v1`, Agents and Projects may also send
+`agentId` and `claimEpoch` on a hub or archive seal. Send both or neither.
+`agentId` is the Agents and Projects ID, unchanged, from 1 to 128 bytes;
+`claimEpoch` is a nonnegative integer. A repeated seal does not change the
+saved owner or epoch.
 A terminal cut id cannot be used to start another seal; a matching replay
 reads the saved outcome rather than restarting upload. An agent with no
 sessions seals `items: []`; the source uploads only the manifest and the cut
@@ -1262,6 +1267,21 @@ The source cannot release it now; it expires in the cloud. An enrolled
 receiver does not bypass a live lease and `session.admit` can refuse
 `lease_acquiring` until unforced acquisition and verification complete.
 
+A restored store can still show the handoff after its owner has come back.
+When `session.admit` meets that mark on a cut with a saved owner, Engram asks
+Agents and Projects in the background where the owner is. It does not wait in
+the admit call: it answers `lease_acquiring` while the check is pending. One
+question at a time per cut is allowed, with up to five seconds to answer.
+Only a fresh `held_here` answer, with no move in progress and an epoch higher
+than the sealed epoch, lifts the mark. Engram rechecks the mark and the owner
+before lifting the marks that still belong to that cut. A chat with records
+of a cloud copy compares with the cloud before taking another write. Other
+chats can be written locally again. Without a saved owner, the mark stays and
+no question is sent. A negative answer keeps the mark and admits are refused
+with `container_handed_off` for ten minutes before the next check. If Agents
+and Projects cannot be reached, admits keep answering `lease_acquiring` and
+Engram waits at least a minute before asking again.
+
 After activation Agents and Projects calls `cut.release {cutId}` on both computers.
 For a hub cut it returns `{outcome, reservationDropped: true}` and records
 the result locally without writing a cloud receipt or forcing a writer fold
@@ -1347,6 +1367,18 @@ refuses `archive_not_written`. `cut.abort` before release unfreezes the cut
 and removes its file and record; after release the source stays handed off.
 `cut.handoff` is unavailable on archive and restore cuts.
 
+When `engram-cut-owner/v1` is available, `cut.release {cutId, keepCopy: true}`
+can end a written archive whose normal release refuses `cut_end_mismatch`,
+`cut_digest_mismatch` or `cut_pending_handoff`. It returns the same published
+reply and keeps the file, but lifts the cut's fences and drops its
+reservations without marking any chat as handed over or releasing its writer
+lease. The file can then be restored here. Repeating the release returns the
+saved reply.
+With no such refusal it acts like a normal archive release. `keepCopy: true`
+is `invalid_request` for a hub cut.
+An archive cannot replace a chat that went on beyond it on this computer;
+the file stays usable on another computer.
+
 To restore, call `cut.takeover {cutId, archive: {archiveId, ticket?}}` with a
 fresh restore `cutId`, not the original archive ID. Do not send hub takeover
 credentials. An identical replay returns current progress even after the
@@ -1403,11 +1435,11 @@ A hub takeover of an unknown cut without `sealedKey` likewise names
 | `cut_item_duplicate` | `cut.seal` | The items repeat a container and stream pair; list each pair once. | Stop |
 | `id_reused` | `cut.seal`, `cut.takeover` | This ID already identifies a different request. Reuse the original request or choose a new cut ID. | Stop |
 | `cut_item_unknown` | `cut.seal` | The item names an unknown stream. | Stop |
-| `cut_end_mismatch` | `cut.seal`, `cut.handoff`, `cut.release` | The requested end differs from the local durable end; refresh the item before sealing. For handoff or archive release, the live end changed or a live stream is missing from the cut; abort and seal again. | Stop |
-| `cut_digest_mismatch` | `cut.seal`, `cut.handoff`, `cut.release` | The digest does not match the live stream state at the requested end. Do not seal these items; for handoff or archive release, abort and seal again. | Stop |
+| `cut_end_mismatch` | `cut.seal`, `cut.handoff`, `cut.release` | The requested end differs from the local durable end, or a live stream is missing from the cut. Refresh the items before sealing. End a refused hub handoff with `cut.abort` and then `cut.release`; this computer keeps its copy. If Agents and Projects has already ended the move into the archive, use `keepCopy: true` instead of aborting it. | Stop |
+| `cut_digest_mismatch` | `cut.seal`, `cut.handoff`, `cut.release` | The digest does not match the live stream state at the requested end. Do not seal these items. End a refused hub handoff as above. If Agents and Projects has already ended the move into the archive, use `keepCopy: true` instead of aborting it. | Stop |
 | `cut_container_incomplete` | `cut.seal` | A container has a stream not listed in the hub cut's `items`; include every stream. | Stop |
 | `container_handed_off` | `cut.seal` | A container named in a hub seal is latched or handed off on this device; do not seal it here. | Stop |
-| `cut_pending_handoff` | `cut.seal`, `cut.handoff`, `cut.release` | An incoming cut fences a container. Accept or abort that cut before sealing, handing off or releasing the archive. | Stop |
+| `cut_pending_handoff` | `cut.seal`, `cut.handoff`, `cut.release` | An incoming cut fences a container. Accept or abort that cut before sealing or handing off. End a refused hub handoff as above. If Agents and Projects has already ended the move into the archive, use `keepCopy: true` instead of aborting it. | Stop |
 | `cut_range_not_local` | `cut.seal` | The source lacks the frozen range in both its WAL and eligible confirmed cloud history. | Stop |
 | `cut_history_lost` | `cut.seal` | The older part of a stream was only in the cloud backup, and that has ended on this computer. Nothing was sealed, and the session goes on here. `message` is the sentence to show the person. | Stop |
 | `cut_trim_in_flight` | `cut.seal` | A persisted compaction plan has frozen a new floor for a named container; retry after the plan clears. | Retry |
@@ -1415,7 +1447,7 @@ A hub takeover of an unknown cut without `sealedKey` likewise names
 | `not_found` | `cut.handoff`, `cut.abort`, `cut.accept`, `cut.release`, `cut.read`, `cut.status` | This computer has no hub cut with that ID. | Stop |
 | `cut_not_published` | `cut.handoff`, `cut.takeover`, `cut.accept`, `cut.read` | The cut is known locally but is not sealed, not yet verified, or no longer readable. Check status; retry only if the cut is still becoming ready. | Retry |
 | `hub_cut_step_unavailable` | `cut.handoff`, `cut.takeover`, `cut.abort`, `cut.accept`, `cut.release` | The call omitted the takeover credentials for a known cut or used a step that belongs on the other computer. | Stop |
-| `cut_handoff_started` | `cut.handoff`, `cut.abort` | The source handoff already started, so the source cannot abandon it. | Stop |
+| `cut_handoff_started` | `cut.handoff`, `cut.abort` | The source handoff already started, or the archive was released. The source cannot abandon it. | Stop |
 | `cut_handoff_required` | `cut.release` | The hub source is sealed and has neither started handoff nor aborted. Call `cut.handoff` for an activated move or `cut.abort` for an abandoned move before releasing. | Stop |
 | `cut_takeover_incomplete` | `cut.accept`, `cut.release` | The receiver has not reached the phase this call requires, including after `receiver_disk_full`. Wait for `taken` before accepting, and accept before releasing. | Retry |
 | `cut_import_conflict` | `cut.accept` | The receiver changed after the cut was staged. Stop and call `cut.abort`. | Stop |

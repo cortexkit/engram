@@ -966,12 +966,7 @@ impl EngramState {
     }
 
     pub(crate) fn session_lane_for(&self, session_ref: [u8; 16]) -> Arc<SessionLane> {
-        let mut lanes = self.session_lane.lock().unwrap_or_else(|error| {
-            log_recovered_lock("session_upload_registry");
-            self.session_lane.clear_poison();
-            error.into_inner()
-        });
-        Arc::clone(lanes.entry(session_ref).or_default())
+        super::lane::for_session(&self.session_lane, session_ref)
     }
 
     /// Whether a parked session should be checked again. A check can fail for a

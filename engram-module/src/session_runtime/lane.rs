@@ -1,5 +1,18 @@
-use std::cell::Cell;
-use std::sync::{Condvar, LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult};
+use std::sync::{
+    Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult,
+};
+use std::{cell::Cell, collections::HashMap};
+
+pub(crate) type SessionLanes = Mutex<HashMap<[u8; 16], Arc<SessionLane>>>;
+
+pub(crate) fn for_session(lanes: &SessionLanes, session: [u8; 16]) -> Arc<SessionLane> {
+    let mut registry = lanes.lock().unwrap_or_else(|error| {
+        crate::log_recovered_lock("session_upload_registry");
+        lanes.clear_poison();
+        error.into_inner()
+    });
+    Arc::clone(registry.entry(session).or_default())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DoorVerification {

@@ -226,6 +226,11 @@ pub(crate) fn execute_with_identity(
         return Err(refusal);
     }
     let id = id(params)?;
+    let owner = if method == "cut.seal" {
+        crate::session_door::cut_owner::parse(params)?
+    } else {
+        None
+    };
     if matches!(method, "cut.seal" | "cut.takeover")
         && params.get("archive").is_some()
         && hub_cut_jobs::archive::cleanup_pending(state)
@@ -244,6 +249,15 @@ pub(crate) fn execute_with_identity(
         .transpose()
         .map_err(storage)?
         .flatten();
+    let keep_copy = method == "cut.release"
+        && params
+            .get("keepCopy")
+            .map(|value| value.as_bool().ok_or_else(|| invalid_field("keepCopy")))
+            .transpose()?
+            .unwrap_or(false);
+    if keep_copy && kind.is_some_and(|kind| kind != SessionCutKind::Archive) {
+        return Err(invalid_field("keepCopy"));
+    }
     use hub_cut_jobs::archive;
     if method == "cut.seal" && params.get("archive").is_some() {
         if params.get("receiver").is_some() {
@@ -255,6 +269,7 @@ pub(crate) fn execute_with_identity(
             id,
             &parse_items(params)?,
             &params["archive"],
+            owner.as_ref(),
         );
     }
     if matches!(
@@ -269,7 +284,7 @@ pub(crate) fn execute_with_identity(
         Some(SessionCutKind::Archive) => {
             return match method {
                 "cut.status" => archive::status(store(state)?, id),
-                "cut.release" => archive::release(state, store(state)?, id),
+                "cut.release" => archive::release(state, store(state)?, id, keep_copy),
                 "cut.abort" => archive::abort(state, store(state)?, id),
                 "cut.read" => Err(refusal("cut_not_published")),
                 _ => Err(archive::unavailable_step(method)),
@@ -281,7 +296,7 @@ pub(crate) fn execute_with_identity(
         _ => {}
     }
     if method == "cut.seal" {
-        return seal(state, id, params, own_box_id);
+        return seal(state, id, params, owner.as_ref(), own_box_id);
     }
     let store = store(state)?;
     if method == "cut.takeover" && params.get("sealedKey").is_some() {
@@ -364,6 +379,7 @@ fn seal(
     state: &EngramState,
     id: [u8; 16],
     params: &Value,
+    owner: Option<&engram_store::hub_cuts::owner::CutOwner>,
     own_box_id: impl FnOnce() -> Result<[u8; 16]>,
 ) -> Result<Value> {
     let receiver = params["receiver"]
@@ -431,7 +447,14 @@ fn seal(
                 transfer_start::before_commit_test_hook(starts);
                 transfer_start::with_coverage(state, |coverage| {
                     hub_cut_jobs::source::seal_store(state, store)?
-                        .seal_hub_transfer(identity, &items, starts, &manifest.items, coverage)
+                        .seal_hub_transfer(
+                            identity,
+                            &items,
+                            starts,
+                            &manifest.items,
+                            coverage,
+                            owner,
+                        )
                         .map(Some)
                         .map_err(storage)
                 })
@@ -441,7 +464,7 @@ fn seal(
                     check_size(size)?;
                 }
                 hub_cut_jobs::source::seal_store(state, store)?
-                    .seal_hub_session_cut(id, &items, author, receiver)
+                    .seal_owned_hub_session_cut(id, &items, author, receiver, owner)
                     .map_err(storage)
             },
         )?;

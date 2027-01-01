@@ -50,6 +50,12 @@ and Retry follow the [stream method refusals in the session writer contract](../
 | `read-cut-range-not-local.json` | `cut_range_not_local`: the source history is missing from both the WAL and eligible cloud history. | Stop |
 | `read-cut-page.json` | A successful page with `digest`, `floor` and `midstate`. | — |
 
+## Writes after a handoff
+
+`admit-cut-owner-check.json` shows `lease_acquiring` on the first write to a
+chat whose handed-over mark has a saved owner. Engram asks where the owner is
+without waiting in the write call. Repeat the write on that reply.
+
 ## Regenerating the samples
 
 The contract test compares the full set of regenerated requests and replies

@@ -10,6 +10,10 @@ include a failed cut's second abort to record its repeat reply explicitly.
 attempt after it lost the hub, and `status-upload-not-in-backup.json` one that
 ended because its computer was removed from the backup.
 
+`seal-with-owner.json` includes the owner and claim epoch on a seal request.
+`release-archive-keep-copy.json` ends a cut after its live chat changed. In
+`status-archive-kept-copy.json` the archive is released without a handoff.
+
 These are not runnable requests. `<ticket>` never represents a live bearer
 secret. `<upload-id>`, `<id-XX>` and `0` stand in for upload IDs, cut or archive
 IDs and `createdAt` respectively. Non-empty ciphertext chunks and ciphertext

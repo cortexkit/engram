@@ -1,0 +1,13 @@
+{
+  "method": "cut.release",
+  "params": {
+    "cutId": "6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c",
+    "keepCopy": true
+  },
+  "reply": {
+    "result": {
+      "outcome": "published",
+      "reservationDropped": true
+    }
+  }
+}

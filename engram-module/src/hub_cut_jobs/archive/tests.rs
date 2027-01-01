@@ -1419,6 +1419,7 @@ async fn an_archive_whose_history_cannot_be_read_waits_longer_after_each_try() {
         protection: ArchiveSealProtection::Password { ticket_fingerprint },
         label_json: &label().to_string(),
         created_at: 1,
+        owner: None,
     };
     state
         .archive_tickets

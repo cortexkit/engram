@@ -109,6 +109,7 @@ fn a_seal_freezes_only_the_ranges_that_were_sized() {
                 &TransferStarts::new(),
                 sized,
                 TransferCoverage::BackupOff,
+                None,
             )
             .unwrap()
     };

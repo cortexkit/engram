@@ -541,6 +541,7 @@ mod tests {
                     },
                     label_json: "{}",
                     created_at: 1,
+                    owner: None,
                 },
             )
             .unwrap();

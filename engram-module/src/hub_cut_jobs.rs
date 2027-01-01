@@ -1108,3 +1108,5 @@ pub(crate) async fn run(state: Arc<EngramState>, data_dir: Option<std::path::Pat
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::cut_owner as cut_owner_test;

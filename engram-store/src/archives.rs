@@ -112,6 +112,7 @@ pub struct ArchiveSealRequest<'a> {
     pub protection: ArchiveSealProtection,
     pub label_json: &'a str,
     pub created_at: u64,
+    pub owner: Option<&'a crate::hub_cuts::owner::CutOwner>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,7 +359,7 @@ fn archive_source(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<Option<Ar
     let row = cut_load(conn, id)?
         .filter(|row| row.local)
         .ok_or_else(|| index_error("missing archive source cut"))?;
-    let handoff = if row.handoff_started {
+    let handoff = if row.handoff_started && !row.archive_kept_copy {
         source_handoff_progress(conn, id)?
     } else {
         BTreeMap::new()
@@ -454,9 +455,13 @@ fn archive_writing_cut(
 }
 
 fn archive_source_released(cut: &CutRow) -> bool {
-    // Release blocks future appends to the source streams and drops the
-    // reservation in the transaction that sets handoff_started.
-    cut.state == CutState::Published && cut.handoff_started
+    cut.state == CutState::Published && (cut.archive_kept_copy || cut.handoff_started)
+}
+
+fn may_keep_archive_copy(outcome: &CutOutcome) -> bool {
+    matches!(outcome, CutOutcome::Refused { code, .. } if matches!(
+        code.as_str(), "cut_end_mismatch" | "cut_digest_mismatch" | "cut_pending_handoff"
+    ))
 }
 
 fn restore_record_available(conn: &Connection, id: [u8; 16]) -> rusqlite::Result<bool> {
@@ -780,22 +785,41 @@ impl EngramStore {
     /// checks are queued even without enrollment so the handoff journal can
     /// settle sessions that have no lease.
     pub fn release_archive_source(&self, id: [u8; 16]) -> Result<CutOutcome, EngramStoreError> {
+        self.release_archive_source_with_copy(id, false)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Return the outcome and whether this call ended a previously open cut.
+    pub fn release_archive_source_with_copy(
+        &self,
+        id: [u8; 16],
+        keep_copy: bool,
+    ) -> Result<(CutOutcome, bool), EngramStoreError> {
         self.with_session_change(None, |conn| {
             let Some(mut source) = archive_source(conn, id)? else {
-                return Ok(CutOutcome::refused("not_found"));
+                return Ok((CutOutcome::refused("not_found"), false));
             };
             if source.job.state != ArchiveJobState::Written
                 || source.row.state != CutState::Published
             {
-                return Ok(CutOutcome::refused("archive_not_written"));
+                return Ok((CutOutcome::refused("archive_not_written"), false));
             }
-            if !source.row.handoff_started {
-                if let Some(refusal) = latch_source(conn, &mut source.row, true)? {
-                    return Ok(refusal);
+            if archive_source_released(&source.row) {
+                return Ok((CutOutcome::Row(source.row), false));
+            }
+            if let Some(refusal) = latch_source(conn, &mut source.row, true)? {
+                if !keep_copy || !may_keep_archive_copy(&refusal) {
+                    return Ok((refusal, false));
                 }
-                drop_source_reservation(conn, id)?;
+                source.row.archive_kept_copy = true;
+                // Older programs use this flag to allow restores and to
+                // refuse an abort that would remove the published file.
+                source.row.handoff_started = true;
+                source.row.fenced = false;
+                cut_save(conn, &source.row)?;
             }
-            Ok(CutOutcome::Row(source.row))
+            drop_source_reservation(conn, id)?;
+            Ok((CutOutcome::Row(source.row), true))
         })
     }
 
@@ -806,7 +830,7 @@ impl EngramStore {
             let Some(mut source) = archive_source(conn, id)? else {
                 return Ok(CutOutcome::refused("not_found"));
             };
-            if source.row.handoff_started {
+            if source.row.archive_kept_copy || source.row.handoff_started {
                 return Ok(CutOutcome::refused("cut_handoff_started"));
             }
             abort_source(conn, &mut source.row, false)?;

@@ -40,6 +40,7 @@ const RECEIVER_CLOSED: u8 = 0x15;
 const RECEIVER_RELEASED: u8 = 0x18;
 const RECEIVER_ABORTED: u8 = 0x19;
 const SOURCE_ABORTED: u8 = 0x1a;
+const SOURCE_OWNED_HANDOFF: u8 = 0x1b;
 
 fn cut_id(fixture: u8) -> [u8; 16] {
     [fixture; 16]
@@ -142,7 +143,13 @@ fn seed_cut_reads(data_home: &Path) {
     let receiver = [0x32; 16];
     let digest = Sha256::digest(CUT_PAYLOAD).into();
 
-    for fixture in [SOURCE_PAGE, SOURCE_MISMATCH, SOURCE_MISSING, SOURCE_ABORTED] {
+    for fixture in [
+        SOURCE_PAGE,
+        SOURCE_MISMATCH,
+        SOURCE_MISSING,
+        SOURCE_ABORTED,
+        SOURCE_OWNED_HANDOFF,
+    ] {
         let session = cut_session(fixture);
         let id = cut_id(fixture);
         let append = store
@@ -153,8 +160,13 @@ fn seed_cut_reads(data_home: &Path) {
         let SessionRecordAppend::Appended { seq, .. } = append else {
             panic!("could not seed source record: {append:?}");
         };
+        let owner =
+            (fixture == SOURCE_OWNED_HANDOFF).then(|| engram_store::hub_cuts::owner::CutOwner {
+                agent_id: "agent_0000000000000042".into(),
+                claim_epoch: 1,
+            });
         let seal = store
-            .seal_hub_session_cut(
+            .seal_owned_hub_session_cut(
                 id,
                 &[CutItem {
                     session_ref: session,
@@ -164,6 +176,7 @@ fn seed_cut_reads(data_home: &Path) {
                 }],
                 source,
                 receiver,
+                owner.as_ref(),
             )
             .unwrap();
         assert!(matches!(seal.outcome, CutOutcome::Row(_)), "{seal:?}");
@@ -185,6 +198,10 @@ fn seed_cut_reads(data_home: &Path) {
         assert!(store
             .finish_hub_source_upload(id, [0x33; 32], &[0; 80])
             .unwrap());
+        if fixture == SOURCE_OWNED_HANDOFF {
+            let handoff = store.start_hub_source_handoff(id, false).unwrap();
+            assert!(matches!(handoff, CutOutcome::Row(_)));
+        }
 
         // Keep the frozen item and index intact. Only damage the payload in
         // this offline store, so the daemon verifies it against the index.
@@ -683,6 +700,13 @@ async fn session_door_contract_samples_match_production_replies() {
         )
         .await;
     record_cut_reads(&mut route, &mut samples).await;
+    route.sample(
+        &mut samples,
+        "admit-cut-owner-check",
+        "session.admit",
+        json!({"sessionRef":hex(&cut_session(SOURCE_OWNED_HANDOFF)),"fromOffset":CUT_END,"bytes":"21"}),
+        Some("lease_acquiring"),
+    ).await;
     samples.check();
     drop(route);
     for module in ["engram", "basal"] {

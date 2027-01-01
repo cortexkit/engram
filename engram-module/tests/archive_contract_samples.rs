@@ -59,6 +59,11 @@ fn label() -> Value {
 struct Samples(BTreeMap<String, Value>);
 
 impl Samples {
+    fn save_request(&mut self, name: &str, method: &str, params: Value, reply: Value) {
+        self.save(name, method, reply);
+        self.0.get_mut(&format!("{name}.json")).unwrap()["params"] = params;
+    }
+
     fn save(&mut self, name: &str, method: &str, mut reply: Value) {
         if let Some(result) = reply.get_mut("result") {
             // Only archive.read bytes are ciphertext. In particular, keep the
@@ -1051,13 +1056,23 @@ async fn source_samples(
             Some("cut_history_lost"),
         )
         .await;
-    let request = seal(0x10, Some(ticket), items(SESSION));
+    let mut request = seal(0x10, Some(ticket), items(SESSION));
+    request["agentId"] = json!("casey");
+    request["claimEpoch"] = json!(1);
     device.door.call("cut.seal", request.clone(), None).await;
     let written = device
         .door
         .await_status(&id(0x10), "/result/archive/state", "written")
         .await;
     samples.save("status-written", "cut.status", written);
+    let mut example = request.clone();
+    example["archive"]["ticket"] = json!("<ticket>");
+    samples.save_request(
+        "seal-with-owner",
+        "cut.seal",
+        example,
+        device.door.call("cut.seal", request.clone(), None).await,
+    );
     let original_file = fs::read(device.file(0x10)).unwrap();
     let discard = json!({"sessionRef":SESSION});
     let start = cloud.load(Ordering::SeqCst);
@@ -1209,6 +1224,78 @@ async fn source_samples(
         )
         .await;
     (bytes, [cloud_before - start, cloud_after - after_start])
+}
+
+async fn kept_archive_samples(device: &mut Device, samples: &mut Samples) {
+    let session = id(0x6d);
+    let cut = id(0x6c);
+    device
+        .door
+        .call(
+            "session.admit",
+            json!({"sessionRef":session,"fromOffset":0,"bytes":hex(PAYLOAD)}),
+            None,
+        )
+        .await;
+    let ticket = device
+        .mgmt
+        .call(
+            "archive.ticket",
+            json!({"purpose":"archive","password":PASSWORD}),
+            None,
+        )
+        .await;
+    let items = json!([{"sessionRef":session,"stream":STREAM,"endOffset":PAYLOAD.len(),"digest":hex(&Sha256::digest(PAYLOAD))}]);
+    device
+        .door
+        .call(
+            "cut.seal",
+            seal(0x6c, Some(issued_ticket(&ticket)), items),
+            None,
+        )
+        .await;
+    device
+        .door
+        .await_status(&cut, "/result/archive/state", "written")
+        .await;
+    let file = fs::read(device.file(0x6c)).unwrap();
+    // The test changes the live end after writing the archive so the final
+    // check refuses an ordinary release.
+    assert_eq!(
+        device
+            .db()
+            .execute(
+                &format!(
+                    "UPDATE {} SET end_offset=end_offset+1 WHERE session_ref=?1",
+                    engram_store::test_history_tables().offsets
+                ),
+                [[0x6d_u8; 16]],
+            )
+            .unwrap(),
+        1
+    );
+    device
+        .door
+        .call(
+            "cut.release",
+            json!({"cutId":cut}),
+            Some("cut_end_mismatch"),
+        )
+        .await;
+    let keep = json!({"cutId":cut,"keepCopy":true});
+    let reply = device.door.call("cut.release", keep.clone(), None).await;
+    samples.save_request("release-archive-keep-copy", "cut.release", keep, reply);
+    device
+        .door
+        .sample(
+            samples,
+            "status-archive-kept-copy",
+            "cut.status",
+            json!({"cutId":cut}),
+            None,
+        )
+        .await;
+    assert_eq!(fs::read(device.file(0x6c)).unwrap(), file);
 }
 
 async fn import(route: &mut Route, key: &str, bytes: &[u8]) -> Value {
@@ -2438,6 +2525,7 @@ async fn archive_contract_samples_match_production_replies() {
     drop(unstamped);
     let receiver = restore_samples(Device::start(None).await, &mut samples, &bytes).await;
     trimmed_restore_sample(&mut source, &mut samples).await;
+    kept_archive_samples(&mut source, &mut samples).await;
     assert_eq!(
         cloud_requests.load(Ordering::SeqCst),
         0,

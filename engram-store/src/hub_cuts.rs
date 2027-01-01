@@ -17,6 +17,7 @@ pub(crate) mod held;
 mod import;
 pub(crate) use handoff::latch_source;
 pub mod old_container;
+pub mod owner;
 mod receiver_read;
 mod sealed_cloud;
 pub use receiver_read::{HubReceiverManifest, HubReceiverPage};
@@ -303,6 +304,7 @@ pub(crate) const KEPT_LOCAL_SESSION_TABLES: &[&str] = &[
     "session_staged_takeover_streams",
     "session_staged_archive_restore_links",
     "session_in_place_takeovers",
+    "session_cut_owners",
 ];
 
 /// These tables contain both cloud and hub rows, so deleting the whole table
@@ -1450,7 +1452,7 @@ fn stream_end(
 
 enum SealDestination<'a> {
     Cloud,
-    Hub([u8; 16]),
+    Hub([u8; 16], Option<&'a owner::CutOwner>),
     Archive(&'a ArchiveSealRequest<'a>),
 }
 
@@ -1488,6 +1490,24 @@ impl EngramStore {
         receiver: [u8; 16],
     ) -> Result<SealSessionCut, EngramStoreError> {
         self.seal_cut_on_route(id, items, author, Some(receiver))
+    }
+
+    pub fn seal_owned_hub_session_cut(
+        &self,
+        id: [u8; 16],
+        items: &[CutItem],
+        author: [u8; 16],
+        receiver: [u8; 16],
+        owner: Option<&owner::CutOwner>,
+    ) -> Result<SealSessionCut, EngramStoreError> {
+        self.seal_cut(
+            id,
+            items,
+            author,
+            SealDestination::Hub(receiver, owner),
+            None,
+        )
+        .map(|attempt| attempt.expect("an unhinted seal does not retry"))
     }
 
     /// Read each item's source range without loading indexed payloads, so the
@@ -1560,7 +1580,9 @@ impl EngramStore {
             id,
             items,
             author,
-            receiver.map_or(SealDestination::Cloud, SealDestination::Hub),
+            receiver.map_or(SealDestination::Cloud, |receiver| {
+                SealDestination::Hub(receiver, None)
+            }),
             None,
         )
         .map(|attempt| attempt.expect("an unhinted seal does not retry"))
@@ -1619,7 +1641,7 @@ impl EngramStore {
             let refused = |outcome| Ok(Ok(SealSessionCut { outcome, cancelled_floors: Vec::new() }));
             let replay = match destination {
                 SealDestination::Cloud => seal_replay(conn, id, digest, None)?,
-                SealDestination::Hub(receiver) => {
+                SealDestination::Hub(receiver, _) => {
                     if receiver == author {
                         return refused(CutOutcome::refused("invalid_request"));
                     }
@@ -1725,19 +1747,24 @@ impl EngramStore {
                     }
                 }
             }
-            let row = CutRow { cut_id: id, items: encoded, digest, author, local: true, state: CutState::Pending, publish_sent: false, fenced: true, abort_requested: false, failure: None, handoff: BTreeMap::new(), takeover: BTreeMap::new(), handoff_started: false, hub_seq_heads, hub_floors, hub_stream_indexes: BTreeMap::new() };
+            let row = CutRow { cut_id: id, items: encoded, digest, author, local: true, state: CutState::Pending, publish_sent: false, fenced: true, abort_requested: false, failure: None, handoff: BTreeMap::new(), takeover: BTreeMap::new(), handoff_started: false, archive_kept_copy: false, hub_seq_heads, hub_floors, hub_stream_indexes: BTreeMap::new() };
             cut_save(conn, &row)?;
-            match destination {
-                SealDestination::Cloud => (),
-                SealDestination::Hub(receiver) => {
+            let owner = match destination {
+                SealDestination::Cloud => None,
+                SealDestination::Hub(receiver, owner) => {
                     conn.execute("UPDATE session_cuts SET route='hub',receiver=?2 WHERE cut_id=?1", params![id, receiver])?;
                     conn.execute("INSERT INTO session_hub_upload_jobs(cut_id,state,object_count) VALUES(?1,'queued',?2)", params![id, sql_u64(items.len() + 1)?])?;
                     set_hub_upload_pending(conn, id, true)?;
+                    owner
                 }
                 SealDestination::Archive(request) => {
                     conn.execute("UPDATE session_cuts SET route='hub' WHERE cut_id=?1", params![id])?;
                     archives::insert_archive_job(conn, id, request)?;
+                    request.owner
                 }
+            };
+            if let Some(owner) = owner {
+                owner::save(conn, id, owner)?;
             }
             for session in sessions {
                 if hub_route {
@@ -3178,6 +3205,7 @@ pub(crate) fn insert_takeover(
         handoff: BTreeMap::new(),
         takeover: BTreeMap::new(),
         handoff_started: false,
+        archive_kept_copy: false,
         hub_seq_heads: BTreeMap::new(),
         hub_floors: BTreeMap::new(),
         hub_stream_indexes: BTreeMap::new(),
@@ -4239,6 +4267,7 @@ mod tests {
                         handoff: BTreeMap::new(),
                         takeover: BTreeMap::new(),
                         handoff_started: false,
+                        archive_kept_copy: false,
                         hub_seq_heads: BTreeMap::new(),
                         hub_floors: BTreeMap::new(),
                         hub_stream_indexes: BTreeMap::new(),

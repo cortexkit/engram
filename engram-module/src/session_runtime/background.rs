@@ -32,6 +32,7 @@ pub(crate) enum RecoveryAttempt {
 }
 
 pub(crate) struct SessionBackground {
+    pub(crate) cut_owners: crate::session_door::cut_owner::Checks,
     pub(crate) verification: Arc<SessionJobs>,
     pub(crate) uploads: Arc<SessionJobs>,
     pub(crate) first_copy_room: super::container_replacement::room::FirstCopyRoom,
@@ -46,6 +47,7 @@ pub(crate) struct SessionBackground {
 impl Default for SessionBackground {
     fn default() -> Self {
         Self {
+            cut_owners: Default::default(),
             verification: Arc::new(SessionJobs::new(JobKind::Verify)),
             uploads: Arc::new(SessionJobs::new(JobKind::Upload)),
             first_copy_room: Default::default(),

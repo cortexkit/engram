@@ -1,0 +1,4 @@
+[
+  {"request":{"method":"agent.where","params":{"agent_id":"agent_0000000000000105"}},"principal":{"kind":"reserved","moduleId":"phone"},"reply":{"result":{"cut_id":null,"epoch":0,"holder":null,"holder_name":null,"known":false,"read_at_ms":null,"stale":true,"status":"unclaimed"}}},
+  {"request":{"method":"agent.where","params":{"agent_id":"agent_ffffffffffffffff"}},"principal":{"kind":"reserved","moduleId":"phone"},"reply":{"code":"unknown_agent","detail":null,"message":"unknown_agent"}}
+]

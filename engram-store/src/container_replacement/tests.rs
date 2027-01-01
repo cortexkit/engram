@@ -1050,8 +1050,8 @@ fn the_store_step_takes_floors_that_a_module_asked_for_and_no_lost_ones() {
 /// the database when an upgrade is undone.
 #[test]
 fn undo_uses_the_pre_upgrade_store_not_the_open_replacement() {
-    let previous = &MIGRATIONS[..MIGRATIONS.len() - 1];
-    assert!(previous.last().unwrap().version < crate::RELEASE_STORE_FORMAT);
+    let previous = &MIGRATIONS
+        [..MIGRATIONS.partition_point(|migration| migration.version < crate::RELEASE_STORE_FORMAT)];
     let directory = store_dir();
     let descriptor = descriptor_at(&directory);
     let old = EngramStore::open_with_chain(&descriptor, previous).unwrap();

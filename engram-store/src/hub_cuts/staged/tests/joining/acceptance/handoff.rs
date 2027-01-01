@@ -22,6 +22,7 @@ fn seal(store: &EngramStore, id: [u8; 16], items: &[CutItem], archive: bool) {
                 },
                 label_json: "{}",
                 created_at: 20,
+                owner: None,
             },
         )
     } else {
@@ -121,6 +122,7 @@ fn staged_handoff_and_seal_reject_index_only_and_framed_only_unnamed_streams() {
                         ticket_fingerprint: [4; 32],
                     },
                     created_at: 20,
+                    owner: None,
                     label_json: "{}",
                 },
             )
@@ -277,6 +279,44 @@ fn staged_handoff_checks_ends_digests_and_unnamed_streams_before_latching() {
                 })
                 .unwrap();
         }
+    }
+}
+
+#[test]
+fn archive_keep_copy_closes_on_digest_mismatch_or_a_pending_incoming_cut() {
+    for (pending, code) in [
+        (false, "cut_digest_mismatch"),
+        (true, "cut_pending_handoff"),
+    ] {
+        let dir = TestStore::new("archive-keep-copy");
+        let store = EngramStore::open(&dir.descriptor()).unwrap();
+        held::append(&store, STREAM, 0, b"a");
+        let items = [source_item(SESSION, STREAM, b"a")];
+        seal(&store, CUT, &items, true);
+        finish(&store, CUT, true);
+        if pending {
+            queue(&store, NEXT);
+            install(&store, NEXT, &[item(0, STREAM, &[(1, 1)], b"a")]);
+        } else {
+            store
+                .with_conn_fenced(|conn| {
+                    let mut row = cut_load(conn, CUT)?.unwrap();
+                    row.items =
+                        engram_core::cut::encode_items(&[source_item(SESSION, STREAM, b"b")])
+                            .unwrap();
+                    cut_save(conn, &row)
+                })
+                .unwrap();
+        }
+        refused(&store, CUT, true, code);
+        let (outcome, ended) = store.release_archive_source_with_copy(CUT, true).unwrap();
+        assert!(ended && matches!(outcome, CutOutcome::Row(row) if row.archive_kept_copy));
+        assert!(store.archive_available_for_restore(CUT).unwrap());
+        assert_eq!(
+            store.session_cut_fence(SESSION).unwrap(),
+            pending.then_some((NEXT, false))
+        );
+        assert!(store.pending_hub_handoffs().unwrap().is_empty());
     }
 }
 

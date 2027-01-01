@@ -192,12 +192,13 @@ impl EngramStore {
         starts: &TransferStarts,
         sized: &[ManifestItem],
         coverage: TransferCoverage<'_>,
+        owner: Option<&super::owner::CutOwner>,
     ) -> Result<SealAttempt, EngramStoreError> {
         self.seal_cut(
             identity.cut_id,
             items,
             identity.author_box,
-            SealDestination::Hub(identity.receiver_box),
+            SealDestination::Hub(identity.receiver_box, owner),
             Some(TransferSelection {
                 starts,
                 coverage,

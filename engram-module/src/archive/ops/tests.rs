@@ -506,6 +506,7 @@ async fn source_record_is_invisible_until_written_and_undeletable_until_release(
                 },
                 label_json: &label().to_string(),
                 created_at: 1,
+                owner: None,
             },
         )
         .unwrap();

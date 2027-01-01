@@ -147,6 +147,7 @@ pub(crate) fn seal(
     id: Id,
     items: &[CutItem],
     params: &Value,
+    owner: Option<&engram_store::hub_cuts::owner::CutOwner>,
 ) -> DoorResult<Value> {
     let params = params
         .as_object()
@@ -207,6 +208,7 @@ pub(crate) fn seal(
                 protection,
                 label_json: &label_json,
                 created_at: crate::session_wall_now_ms(),
+                owner,
             };
             use session_door::transfer_start;
             let SealSessionCut {
@@ -274,7 +276,9 @@ pub(crate) fn status(store: &EngramStore, id: Id) -> DoorResult<Value> {
         .map_err(door_store)?
         .ok_or_else(|| json!({"error":"not_found"}))?;
     let state = match source.row.state {
-        CutState::Published if source.row.handoff_started => "released",
+        CutState::Published if source.row.archive_kept_copy || source.row.handoff_started => {
+            "released"
+        }
         CutState::Published => "sealed",
         CutState::Aborted => "aborted",
         _ => "pending",
@@ -293,11 +297,19 @@ pub(crate) fn status(store: &EngramStore, id: Id) -> DoorResult<Value> {
     if let Some(detail) = job.failure_detail {
         archive["detail"] = json!(detail);
     }
-    let handoff = handoff::status(source.row.handoff_started, &source.handoff);
+    let handoff = handoff::status(
+        source.row.handoff_started && !source.row.archive_kept_copy,
+        &source.handoff,
+    );
     Ok(json!({"state":state,"archive":archive,"handoff":handoff}))
 }
 
-pub(crate) fn release(state: &EngramState, store: &EngramStore, id: Id) -> DoorResult<Value> {
+pub(crate) fn release(
+    state: &EngramState,
+    store: &EngramStore,
+    id: Id,
+    keep_copy: bool,
+) -> DoorResult<Value> {
     let source = store
         .archive_source(id)
         .map_err(door_store)?
@@ -305,15 +317,22 @@ pub(crate) fn release(state: &EngramState, store: &EngramStore, id: Id) -> DoorR
     let items = engram_core::cut::decode_items(&source.row.items)
         .map_err(|error| json!({"error":"unavailable","message":error.to_string()}))?;
     cut_ops::with_cut_lanes(state, &items, || {
-        source_row(store.release_archive_source(id).map_err(door_store)?)?;
-        state.archive_tickets.drop_cut(id);
-        for item in &items {
-            state
-                .session_background
-                .verification
-                .cancel_waiting(item.session_ref);
+        let (outcome, ended) = store
+            .release_archive_source_with_copy(id, keep_copy)
+            .map_err(door_store)?;
+        let row = source_row(outcome)?;
+        if ended {
+            state.archive_tickets.drop_cut(id);
         }
-        state.hub_cuts.handoff_wake.notify_one();
+        if ended && !row.archive_kept_copy {
+            for item in &items {
+                state
+                    .session_background
+                    .verification
+                    .cancel_waiting(item.session_ref);
+            }
+            state.hub_cuts.handoff_wake.notify_one();
+        }
         Ok(json!({"outcome":"published","reservationDropped":true}))
     })
 }

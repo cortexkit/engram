@@ -60,6 +60,7 @@ fn manifest_declares_exact_capabilities() {
             "doctor/v1",
             BIND_NO_PROJECT_CAPABILITY,
             "engram-hub-cuts/v1",
+            "engram-cut-owner/v1",
             "session-fragments/v1",
             "operator-app/v1",
             subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY,

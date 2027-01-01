@@ -1,0 +1,164 @@
+[
+  {
+    "computer": "A",
+    "op": "agent.where",
+    "principal": {
+      "kind": "direct"
+    },
+    "reply": {
+      "result": {
+        "cut_id": null,
+        "epoch": 1,
+        "holder": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "holder_box": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "holder_name": "Computer A",
+        "known": true,
+        "read_at_ms": 700,
+        "stale": false,
+        "status": "held_here",
+        "waiting_modules": [
+          {
+            "module": "automations",
+            "reason": "not_installed",
+            "since_ms": 690
+          },
+          {
+            "module": "browser",
+            "reason": "not_installed",
+            "since_ms": 690
+          }
+        ]
+      }
+    },
+    "request": {
+      "agent_id": "agent_0000000000000042"
+    }
+  },
+  {
+    "computer": "A",
+    "op": "agent.where",
+    "principal": {
+      "kind": "direct"
+    },
+    "reply": {
+      "result": {
+        "cut_id": null,
+        "epoch": 1,
+        "holder": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "holder_box": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "holder_name": "Computer A",
+        "known": true,
+        "read_at_ms": 700,
+        "stale": false,
+        "status": "held_here",
+        "waiting_modules": [
+          {
+            "module": "automations",
+            "reason": "not_installed",
+            "since_ms": 690
+          },
+          {
+            "module": "browser",
+            "reason": "format_unreadable",
+            "since_ms": 690
+          }
+        ]
+      }
+    },
+    "request": {
+      "agent_id": "agent_0000000000000042"
+    }
+  },
+  {
+    "computer": "A",
+    "op": "agent.where",
+    "principal": {
+      "kind": "direct"
+    },
+    "reply": {
+      "result": {
+        "cut_id": null,
+        "epoch": 1,
+        "holder": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "holder_box": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "holder_name": "Computer A",
+        "known": true,
+        "read_at_ms": 700,
+        "stale": false,
+        "status": "held_here",
+        "waiting_modules": [
+          {
+            "module": "automations",
+            "reason": "not_installed",
+            "since_ms": 690
+          },
+          {
+            "detail": {
+              "code": "digest_unindexed",
+              "message": "Cannot verify the carried stream"
+            },
+            "module": "browser",
+            "reason": "import_failed",
+            "since_ms": 690
+          }
+        ]
+      }
+    },
+    "request": {
+      "agent_id": "agent_0000000000000042"
+    }
+  },
+  {
+    "computer": "A",
+    "op": "agent.where",
+    "principal": {
+      "kind": "direct"
+    },
+    "reply": {
+      "result": {
+        "cut_id": null,
+        "epoch": 1,
+        "holder": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "holder_box": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "holder_name": "Computer A",
+        "known": true,
+        "read_at_ms": 700,
+        "stale": false,
+        "status": "held_here",
+        "waiting_modules": [
+          {
+            "module": "automations",
+            "reason": "not_installed",
+            "since_ms": 690
+          }
+        ]
+      }
+    },
+    "request": {
+      "agent_id": "agent_0000000000000042"
+    }
+  },
+  {
+    "computer": "A",
+    "op": "agent.where",
+    "principal": {
+      "kind": "direct"
+    },
+    "reply": {
+      "result": {
+        "cut_id": null,
+        "epoch": 1,
+        "holder": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "holder_box": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "holder_name": "Computer A",
+        "known": true,
+        "read_at_ms": 700,
+        "stale": false,
+        "status": "held_here"
+      }
+    },
+    "request": {
+      "agent_id": "agent_0000000000000042"
+    }
+  }
+]

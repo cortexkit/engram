@@ -59,6 +59,7 @@ macro_rules! computers {
     }};
 }
 
+mod cut_owner;
 mod lapsed_deletion;
 mod lapsed_idle;
 mod prefix_proof;

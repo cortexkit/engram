@@ -14,6 +14,7 @@ use engram_store::{DoorAppend, LeaseState, SessionRecordAppend};
 use serde_json::{json, Value};
 use subc_protocol::Principal;
 
+pub(crate) mod cut_owner;
 mod fragments;
 #[cfg(test)]
 pub(crate) use fragments::fragment_tests as fragment_fixture;
@@ -1761,7 +1762,12 @@ fn admit_locally(
 }
 
 pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) -> Result<Value> {
-    execute_inner(state, stream, method, params).map_err(|error| {
+    execute_inner(state, stream, method, params).map_err(|mut error| {
+        if method == ADMIT && error["error"] == "container_handed_off" {
+            if let Ok(session) = EngramState::session_ref(params) {
+                error = cut_owner::on_refusal(state, session, error);
+            }
+        }
         if STREAM_METHODS.contains(&method) {
             stream_error(method, error)
         } else {

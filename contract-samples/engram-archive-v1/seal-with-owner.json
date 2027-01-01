@@ -1,0 +1,43 @@
+{
+  "method": "cut.seal",
+  "params": {
+    "agentId": "casey",
+    "archive": {
+      "label": {
+        "agentId": "casey",
+        "avatarFingerprint": "fixture-avatar",
+        "computerName": "Desk",
+        "name": "Casey",
+        "participants": [
+          {
+            "format": "agent/1",
+            "module": "entorhinal"
+          }
+        ]
+      },
+      "ticket": "<ticket>"
+    },
+    "claimEpoch": 1,
+    "cutId": "10101010101010101010101010101010",
+    "items": [
+      {
+        "digest": "43977bb75f2791966106797253f2350fdaac97792f7e0e5155dc1c768dca15bf",
+        "endOffset": 22,
+        "sessionRef": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+        "stream": "reserved:entorhinal"
+      }
+    ]
+  },
+  "reply": {
+    "result": {
+      "archive": {
+        "state": "written"
+      },
+      "cancelledFloors": [],
+      "handoff": {
+        "state": "not_started"
+      },
+      "state": "sealed"
+    }
+  }
+}

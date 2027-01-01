@@ -10,7 +10,10 @@ use rusqlite::{types::Value, Connection, ToSql};
 /// backups of a database with a table it doesn't know, or empties the table if it
 /// has a `session_ref` column. Leaving the account empties every table it doesn't
 /// know. A unique index can refuse the rows that it writes.
-const HARMLESS_NEW_OBJECTS: &[(&str, &str)] = &[];
+const HARMLESS_NEW_OBJECTS: &[(&str, &str)] = &[(
+    "session_cut_owners",
+    "Older programs ignore owners. Backup wipe can clear this table by its session_ref column; surviving handoff marks then stay closed.",
+)];
 
 /// SQL and its values.
 type Statement = (&'static str, &'static [&'static dyn ToSql]);
@@ -449,4 +452,34 @@ fn the_previous_release_reads_and_writes_the_newest_database_as_its_own() {
         answers
     });
     assert_eq!(answers[0], answers[1]);
+}
+
+#[test]
+fn tables_added_after_the_release_format_do_not_block_the_old_backup_wipe() {
+    use crate::{has_session_ref_column, module_tables};
+
+    let dir = crate::tests::store_dir();
+    let descriptor = crate::tests::descriptor_at(&dir);
+    let declared = &MIGRATIONS
+        [..MIGRATIONS.partition_point(|migration| migration.version <= RELEASE_STORE_FORMAT)];
+    let old = EngramStore::open_with_chain(&descriptor, declared).unwrap();
+    let known = old.inner.with_conn(module_tables).unwrap();
+    drop(old);
+    let current = EngramStore::open(&descriptor).unwrap();
+    current
+        .inner
+        .with_conn(|conn| {
+            for table in module_tables(conn)? {
+                if !known.contains(&table) {
+                    assert!(
+                        has_session_ref_column(conn, &table)?,
+                        "the old wipe refuses {table}"
+                    );
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(current);
+    std::fs::remove_dir_all(dir).unwrap();
 }

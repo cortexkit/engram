@@ -114,6 +114,7 @@ fn password_request() -> ArchiveSealRequest<'static> {
         },
         label_json: LABEL,
         created_at: 1700000000000,
+        owner: None,
     }
 }
 
