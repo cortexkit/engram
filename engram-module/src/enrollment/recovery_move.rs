@@ -257,7 +257,7 @@ fn enrolled<'a>(state: &'a EngramState, params: &Value) -> Result<Enrolled<'a>, 
     let ks = state.enrollment_checked()?.ok_or_else(|| {
         (
             "not_enrolled".to_string(),
-            "run engram.enroll first".to_string(),
+            crate::enrollment::NOT_ENROLLED_SENTENCE.to_string(),
         )
     })?;
     if ks.cloud_purged || !ks.is_cloud_enrollment() {

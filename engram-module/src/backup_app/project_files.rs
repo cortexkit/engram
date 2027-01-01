@@ -110,7 +110,10 @@ fn target_not_project_folder() -> Error {
 }
 
 fn not_enrolled() -> Error {
-    ("not_enrolled".into(), "run engram.enroll first".into())
+    (
+        "not_enrolled".into(),
+        crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+    )
 }
 
 pub(crate) fn retryable_busy(message: &str) -> Refusal {

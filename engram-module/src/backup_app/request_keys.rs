@@ -108,7 +108,7 @@ impl Scope {
             .ok_or_else(|| Refusal::new("no_storage", "no keystore home"))?
             .reporting_enrollment(false)
             .map_err(crate::enrollment_load_failure)?
-            .ok_or_else(|| Refusal::new("not_enrolled", "run engram.enroll first"))?
+            .ok_or_else(|| Refusal::new("not_enrolled", crate::enrollment::NOT_ENROLLED_SENTENCE))?
             .state
             .account_id;
         Ok(Self { store, account })

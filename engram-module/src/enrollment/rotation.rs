@@ -739,9 +739,10 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let ks = self
-            .enrollment_checked()?
-            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let ks = self.enrollment_checked()?.ok_or((
+            "not_enrolled".into(),
+            crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+        ))?;
         if let Some(mut journal) = store.revoke_journal().map_err(store_error)? {
             let copy = kf
                 .reporting_enrollment(false)

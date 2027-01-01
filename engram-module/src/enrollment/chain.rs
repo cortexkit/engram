@@ -526,9 +526,10 @@ pub(crate) fn sync_cloud(
     target: &cloud::CloudTarget,
     kf: &keystore::KeystoreFile,
 ) -> Result<keystore::Keystore, (String, String)> {
-    let ks = state
-        .enrollment_checked()?
-        .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+    let ks = state.enrollment_checked()?.ok_or((
+        "not_enrolled".into(),
+        crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+    ))?;
     sync_chain_settling(target, &ks, kf)?;
     state.enrollment_checked()?.ok_or((
         "keystore_failed".into(),

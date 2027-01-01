@@ -14,7 +14,7 @@
             }
           ]
         },
-        "message": "Run engram.enroll first."
+        "message": "This computer isn't in a cloud backup."
       }
     },
     "backup.history": {
@@ -30,7 +30,7 @@
             }
           ]
         },
-        "message": "Run engram.enroll first."
+        "message": "This computer isn't in a cloud backup."
       }
     },
     "backup.list": {
@@ -46,7 +46,7 @@
             }
           ]
         },
-        "message": "Run engram.enroll first."
+        "message": "This computer isn't in a cloud backup."
       }
     },
     "backup.overview": {
@@ -76,7 +76,7 @@
             }
           ]
         },
-        "message": "Run engram.enroll first."
+        "message": "This computer isn't in a cloud backup."
       }
     }
   }

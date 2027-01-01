@@ -51,7 +51,10 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 fn not_enrolled() -> Refusal {
-    ("not_enrolled".into(), "Run engram.enroll first.".into())
+    (
+        "not_enrolled".into(),
+        crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+    )
 }
 
 /// The account no longer lists this computer, so the cloud answers none of its

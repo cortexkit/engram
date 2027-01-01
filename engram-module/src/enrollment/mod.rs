@@ -30,6 +30,9 @@ use crate::keystore::ceremony::{lock as ceremony_lock, RequesterSecrets};
 use crate::keystore::ceremony_failure;
 use crate::*;
 
+/// What a person reads with `not_enrolled`, where nothing translates the code.
+pub(crate) const NOT_ENROLLED_SENTENCE: &str = "This computer isn't in a cloud backup.";
+
 pub(crate) const GENESIS_DERIVATION_CONTEXT: &str = "engram/v1/device-keyed-genesis-resume";
 
 pub(crate) const ROTATION_DERIVATION_CONTEXT: &str = "engram/v1/device-keyed-rotation-resume";

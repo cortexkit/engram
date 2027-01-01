@@ -300,9 +300,10 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let mut ks = self
-            .enrollment_checked()?
-            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let mut ks = self.enrollment_checked()?.ok_or((
+            "not_enrolled".into(),
+            crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+        ))?;
         let target = self.cloud_target(params).ok_or((
             "cloud_required".into(),
             "purge requires the cloud control plane".into(),
@@ -566,9 +567,10 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let ks = self
-            .enrollment_checked()?
-            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let ks = self.enrollment_checked()?.ok_or((
+            "not_enrolled".into(),
+            crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+        ))?;
         let target = self.cloud_target(params).ok_or((
             "cloud_required".into(),
             "quota_set requires the cloud control plane".into(),

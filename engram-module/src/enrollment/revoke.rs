@@ -444,7 +444,10 @@ impl EngramState {
         let ks = self
             .enrollment_checked()?
             .filter(|ks| ks.account_id == request.account_id)
-            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+            .ok_or((
+                "not_enrolled".into(),
+                crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+            ))?;
         if store.revoke_journal().map_err(store_error)?.is_some() {
             // A record of ours would take the place of the one being sent.
             return Err((

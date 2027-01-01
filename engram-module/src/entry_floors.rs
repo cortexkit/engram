@@ -132,9 +132,12 @@ fn connect(
     state: &EngramState,
     worker_url: Option<String>,
 ) -> Result<(cloud::CloudTarget, keystore::Keystore), Refusal> {
-    let ks = state
-        .enrollment_checked()?
-        .ok_or_else(|| ("not_enrolled".into(), "run engram.enroll first".into()))?;
+    let ks = state.enrollment_checked()?.ok_or_else(|| {
+        (
+            "not_enrolled".into(),
+            crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+        )
+    })?;
     let target = state
         .cloud_target_for_publish(&json!({"workerUrl": worker_url}))?
         .ok_or_else(|| {

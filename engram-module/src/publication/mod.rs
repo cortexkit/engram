@@ -276,9 +276,10 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let keystore = self
-            .enrollment_checked()?
-            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let keystore = self.enrollment_checked()?.ok_or((
+            "not_enrolled".into(),
+            crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+        ))?;
         if job.is_some_and(|job| job.account() != keystore.account_id) {
             return Err(("not_enrolled".into(), "The backup account changed.".into()));
         }
@@ -539,7 +540,10 @@ impl EngramState {
         observation: &mut Option<BackupObservation>,
     ) -> Result<serde_json::Value, (String, String)> {
         if self.enrollment_checked()?.is_none() {
-            return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+            return Err((
+                "not_enrolled".into(),
+                crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+            ));
         }
         let store = self
             .store
@@ -644,9 +648,10 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let mut ks = self
-            .enrollment_checked()?
-            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let mut ks = self.enrollment_checked()?.ok_or((
+            "not_enrolled".into(),
+            crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+        ))?;
         let staging_dir = kf
             .data_dir()
             .join("staging")

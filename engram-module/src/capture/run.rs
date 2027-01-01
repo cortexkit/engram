@@ -521,7 +521,12 @@ impl EngramState {
         let ks = self
             .enrollment_checked()?
             .filter(|ks| project.is_none() || (ks.is_cloud_enrollment() && !ks.cloud_purged))
-            .ok_or_else(|| ("not_enrolled".into(), "run engram.enroll first".into()))?;
+            .ok_or_else(|| {
+                (
+                    "not_enrolled".into(),
+                    crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+                )
+            })?;
         if project.is_some_and(|project| project.account != ks.account_id) {
             return Err((
                 "unavailable".into(),

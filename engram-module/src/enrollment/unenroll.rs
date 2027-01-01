@@ -97,7 +97,10 @@ impl EngramState {
         let enrollment = file
             .reporting_enrollment(false)
             .map_err(ceremony_failure)?
-            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?
+            .ok_or((
+                "not_enrolled".into(),
+                crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+            ))?
             .state;
         let still_live = || {
             ("account_still_live".into(), "This computer is still enrolled, or its removal has not been verified. If another computer removed it, retry with a fresh account sign-in.".into())

@@ -407,7 +407,7 @@ fn prepare(
 ) -> Result<Option<String>, Refusal> {
     let enrollment = state
         .enrollment_checked()?
-        .ok_or_else(|| Refusal::new("not_enrolled", "run engram.enroll first"))?;
+        .ok_or_else(|| Refusal::new("not_enrolled", crate::enrollment::NOT_ENROLLED_SENTENCE))?;
     let method = match kind {
         BackupJobKind::Restore => {
             if params["dryRun"].as_bool() == Some(true) {

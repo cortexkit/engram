@@ -65,9 +65,10 @@ pub(crate) fn handle(
         .keystore
         .as_ref()
         .ok_or(("no_storage".into(), "no keystore home".into()))?;
-    let ks = state
-        .enrollment_checked()?
-        .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+    let ks = state.enrollment_checked()?.ok_or((
+        "not_enrolled".into(),
+        crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+    ))?;
     let fresh = match params.get("fresh") {
         None | Some(serde_json::Value::Bool(false)) => false,
         Some(serde_json::Value::Bool(true)) => true,

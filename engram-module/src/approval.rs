@@ -500,7 +500,10 @@ fn prepare_revoke_prompt(
         .as_ref()
         .map_or(Ok(None), |kf| kf.reporting_enrollment(false))
         .map_err(crate::state::enrollment_load_failure)?
-        .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        .ok_or((
+            "not_enrolled".into(),
+            crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+        ))?;
     preflight(state, REVOKE_OP, params)?;
     let copy = CopySeal::cached(&enrollment.state);
     plan.note_key_change(state, copy);
@@ -1172,7 +1175,10 @@ fn preflight(state: &EngramState, method: &str, params: &Value) -> Result<(), Re
         && state.enrollment_checked()?.is_none()
         && needs_enrollment
     {
-        return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+        return Err((
+            "not_enrolled".into(),
+            crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+        ));
     }
     state
         .store

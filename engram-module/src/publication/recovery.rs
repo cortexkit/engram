@@ -111,9 +111,10 @@ impl EngramState {
                 | UnusableStaging::MissingPiece
         );
         if attempted || check_absence {
-            let mut ks = self
-                .enrollment_checked()?
-                .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+            let mut ks = self.enrollment_checked()?.ok_or((
+                "not_enrolled".into(),
+                crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+            ))?;
             ensure_cloud_plane_version(&target).map_err(|failure| self.upload_failed(failure))?;
             let local = store.newest_publication_head().map_err(store_error)?;
             let observed = match sync_chain_settling_with_cause(&target, &ks, kf) {

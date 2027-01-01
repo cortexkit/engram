@@ -522,7 +522,10 @@ impl EngramState {
             .transpose()?;
         let target_root = restore_target_root(params)?;
         let Some(ks) = ks else {
-            return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+            return Err((
+                "not_enrolled".into(),
+                crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+            ));
         };
         let ks = Arc::new(ks);
         if let Some(job) = job {

@@ -344,7 +344,11 @@ impl EngramState {
         damaged_pieces: Option<&mut Vec<[u8; 16]>>,
     ) -> Result<serde_json::Value, OperationRefusal> {
         let Some(ks) = self.enrollment_checked()? else {
-            return Err(("not_enrolled".into(), "run engram.enroll first".into()).into());
+            return Err((
+                "not_enrolled".into(),
+                crate::enrollment::NOT_ENROLLED_SENTENCE.into(),
+            )
+                .into());
         };
         let ks = Arc::new(ks);
         let Some(store) = self.store.as_ref() else {
