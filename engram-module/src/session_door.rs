@@ -494,13 +494,13 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_end_mismatch",
         methods: &[CUT_SEAL, CUT_HANDOFF, RELEASE],
-        meaning: "The requested end differs from the local durable end; refresh the item before sealing. For handoff or archive release, the live end changed or a live stream is missing from the cut; abort and seal again.",
+        meaning: "The requested end differs from the local durable end, or a live stream is missing from the cut. Refresh the items before sealing. End a refused hub handoff with `cut.abort` and then `cut.release`; this computer keeps its copy. If Agents and Projects has already ended the move into the archive, use `keepCopy: true` instead of aborting it.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
         code: "cut_digest_mismatch",
         methods: &[CUT_SEAL, CUT_HANDOFF, RELEASE],
-        meaning: "The digest does not match the live stream state at the requested end. Do not seal these items; for handoff or archive release, abort and seal again.",
+        meaning: "The digest does not match the live stream state at the requested end. Do not seal these items. End a refused hub handoff as above. If Agents and Projects has already ended the move into the archive, use `keepCopy: true` instead of aborting it.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -518,7 +518,7 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_pending_handoff",
         methods: &[CUT_SEAL, CUT_HANDOFF, RELEASE],
-        meaning: "An incoming cut fences a container. Accept or abort that cut before sealing, handing off or releasing the archive.",
+        meaning: "An incoming cut fences a container. Accept or abort that cut before sealing or handing off. End a refused hub handoff as above. If Agents and Projects has already ended the move into the archive, use `keepCopy: true` instead of aborting it.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
@@ -566,7 +566,7 @@ pub const CUT_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "cut_handoff_started",
         methods: &[CUT_HANDOFF, CUT_ABORT],
-        meaning: "The source handoff already started, so the source cannot abandon it.",
+        meaning: "The source handoff already started, or the archive was released. The source cannot abandon it.",
         next: RefusalNext::Stop,
     },
     RetentionRefusal {
