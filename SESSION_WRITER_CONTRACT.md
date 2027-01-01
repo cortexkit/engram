@@ -887,6 +887,26 @@ new container. A part that was lost there is readable again if the new container
 it, but not what a module on that computer had trimmed or discarded. A deliberate
 trim on another computer is not undone by a replacement.
 
+#### A durable end that goes back
+
+A durable end can be lower than one that Engram reported earlier. That happens
+when Engram's own database was damaged and had to be repaired, or when somebody
+put an older copy of it back. It concerns single conversations, and the lower
+end is always the end of a record. `session.digest` answers for what is left.
+
+- A module that still holds the bytes from there on sends them again at the same
+  offsets.
+- A module whose stream is a row of whole snapshots, and which can't send the
+  missing part of one, calls `session.discard` for its stream and starts a new
+  snapshot at that end. Offsets never go back after a discard, and a later cut
+  covers only what lies above it.
+- A module that can do neither keeps going as it is and says so.
+
+If the conversation has a copy in the cloud, `session.offsets` can say zero at
+first. The first `session.admit` then answers `lease_acquiring`, and
+`offset_mismatch` names the end of the cloud's copy afterwards, as for every
+conversation that lies only in the cloud.
+
 #### Where a conversation lives
 
 A session is written on one computer. Data that a module gets back from a backup

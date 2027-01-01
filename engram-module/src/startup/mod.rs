@@ -81,10 +81,11 @@ pub(crate) fn start_store_tasks(
     ]
 }
 
-pub(crate) fn start_schedulers(state: &Arc<EngramState>) -> [JoinHandle<()>; 8] {
+pub(crate) fn start_schedulers(state: &Arc<EngramState>) -> [JoinHandle<()>; 9] {
     // These timers only start with a usable store and after boot recovery.
     [
         background_task("backup schedule", Arc::clone(state), scheduler_loop),
+        background_task("local database check", Arc::clone(state), store_check::run),
         tokio::spawn(publication::uploaded_staging::free_disk_at_startup(
             Arc::clone(state),
         )),

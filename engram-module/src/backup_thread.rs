@@ -80,7 +80,7 @@ impl SamePriority {
     }
 }
 
-fn lower() {
+pub(crate) fn lower() {
     if let Err(error) = low_priority::lower_current_thread() {
         normal_priority(&error);
     }

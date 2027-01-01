@@ -216,9 +216,15 @@ impl EngramState {
 
     pub(crate) fn store_damage_sentence(&self) -> Option<&'static str> {
         self.absent_store_damage().or_else(|| {
-            self.store.as_ref().filter(|store| store.damage_seen())?;
-            Some(runtime_damage_sentence(self.local_only_for_store_health()))
+            self.open_store_is_damaged()
+                .then(|| runtime_damage_sentence(self.local_only_for_store_health()))
         })
+    }
+
+    fn open_store_is_damaged(&self) -> bool {
+        self.store_check_damage
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || self.store.as_ref().is_some_and(EngramStore::damage_seen)
     }
 
     pub(crate) fn absent_store_door_refusal(&self) -> Option<Value> {
@@ -235,7 +241,9 @@ impl EngramState {
                 format!("{}: {}", failure.path, failure.detail),
             ));
         }
-        self.store.as_ref().filter(|store| store.damage_seen())?;
+        if !self.open_store_is_damaged() {
+            return None;
+        }
         let path = self.store_path.as_deref().unwrap_or("store.db");
         Some((
             true,
@@ -403,6 +411,7 @@ impl Startup {
             store,
             store_failure,
             store_path: self.path().map(str::to_owned),
+            store_check_damage: Default::default(),
             store_open_started_at: None,
             keystore,
             catalog_write_error,

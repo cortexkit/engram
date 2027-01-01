@@ -2572,6 +2572,7 @@ pub(crate) fn ceremony_test_state_at(
             readiness_refusal: Default::default(),
             store_failure: None,
             store_path: None,
+            store_check_damage: Default::default(),
             store_open_started_at: None,
             catalog_write_error: None,
             retired_cache_warnings: Default::default(),

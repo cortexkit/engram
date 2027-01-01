@@ -535,6 +535,7 @@ impl EngramState {
         let marker = plan.marker();
         crate::restore_runtime::confirmed::reuse::forget(self, None)?;
         crate::publication::newest_backup::forget(kf)?;
+        crate::store_check::forget(&kf.data_dir())?;
         self.with_session_clear(store, || store.clear_for_unenroll())?;
         // Deleted after the store transaction commits: a crash in between
         // leaves at most orphaned ciphertext that no row refers to, never a

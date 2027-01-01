@@ -72,6 +72,7 @@ mod session_door;
 mod session_offsets_watch;
 mod settings;
 mod signals;
+mod store_check;
 mod thread_protection;
 mod upload_gate;
 use upload_gate::UploadHold;
