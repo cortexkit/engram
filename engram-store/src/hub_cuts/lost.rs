@@ -135,6 +135,23 @@ pub(crate) fn record_adopted_floor(
     Ok(())
 }
 
+/// Records up to `through` can't be read any more because the database was damaged.
+/// Nothing proves that the cloud ever had them.
+pub(crate) fn record_damage(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+    stream: &str,
+    through: u64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO session_lost_prefixes(session_ref,stream,lost_through,cause)
+         VALUES(?1,?2,?3,'unknown') ON CONFLICT(session_ref,stream) DO UPDATE SET
+             lost_through=MAX(lost_through,excluded.lost_through),cause='unknown'",
+        params![session, stream, sql_u64(through)?],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn proof_through(
     conn: &rusqlite::Connection,
     session: [u8; 16],

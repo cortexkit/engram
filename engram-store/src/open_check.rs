@@ -85,7 +85,10 @@ fn inspect_clean_file(path: &str, chain: &[Migration]) -> Result<(), EngramStore
     check_startup_schema(&conn, chain)
 }
 
-fn check_startup_schema(conn: &Connection, chain: &[Migration]) -> Result<(), EngramStoreError> {
+pub(crate) fn check_startup_schema(
+    conn: &Connection,
+    chain: &[Migration],
+) -> Result<(), EngramStoreError> {
     check_ledger(conn, chain).map_err(|error| {
         // Missing columns and invalid types in the ledger are not temporary
         // SQLite failures. The same read on the write path rejects them too.

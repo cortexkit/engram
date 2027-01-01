@@ -61,7 +61,10 @@ fn staged_owner(
     Ok(phase)
 }
 
-fn holder(conn: &rusqlite::Connection, key: CopyKey) -> rusqlite::Result<Option<Eligibility>> {
+pub(super) fn holder(
+    conn: &rusqlite::Connection,
+    key: CopyKey,
+) -> rusqlite::Result<Option<Eligibility>> {
     use Eligibility::*;
     let mut q = conn.prepare_cached(
         "WITH readers(cut_id) AS (

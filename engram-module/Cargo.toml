@@ -93,6 +93,7 @@ cortexkit-doctor-conformance = "=0.6.1"
 engram-core = { workspace = true, features = ["client", "capture-db", "test-support"] }
 engram-store = { path = "../engram-store", features = ["test-sql-trace"] }
 engram-worker-harness = { path = "../engram-worker-harness" }
+cortexkit-store = { workspace = true, features = ["test-support"] }
 cortexkit-test-support = "0.1.14"
 hpke = { workspace = true }
 nkeys = "0.4.5"

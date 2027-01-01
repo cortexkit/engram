@@ -10,10 +10,23 @@ use rusqlite::{types::Value, Connection, ToSql};
 /// backups of a database with a table it doesn't know, or empties the table if it
 /// has a `session_ref` column. Leaving the account empties every table it doesn't
 /// know. A unique index can refuse the rows that it writes.
-const HARMLESS_NEW_OBJECTS: &[(&str, &str)] = &[(
-    "session_cut_owners",
-    "Older programs ignore owners. Backup wipe can clear this table by its session_ref column; surviving handoff marks then stay closed.",
-)];
+const HARMLESS_NEW_OBJECTS: &[(&str, &str)] = &[
+    ("backup_pause_proof", PROOF),
+    ("deleted_restore_points_proof", PROOF),
+    ("project_file_machines_proof", PROOF),
+    ("recovery_code_record_proof", PROOF),
+    ("session_container_deletion_numbers_proof", PROOF),
+    ("session_fragment_checkpoints_proof", PROOF),
+    ("session_fragment_move_records_proof", PROOF),
+    (
+        "session_cut_owners",
+        "Older programs ignore owners. Backup wipe can clear this table by its session_ref column; \
+         surviving handoff marks then stay closed.",
+    ),
+];
+
+const PROOF: &str = "only a repair reads it, SQLite keeps it up to date for every program, and it \
+                     isn't unique, so it refuses no row";
 
 /// SQL and its values.
 type Statement = (&'static str, &'static [&'static dyn ToSql]);

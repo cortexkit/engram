@@ -816,7 +816,7 @@ fn trim_status_with_read_floor(
     ))
 }
 
-fn request_floor(
+pub(crate) fn request_floor(
     conn: &rusqlite::Connection,
     session: [u8; 16],
     stream: &str,

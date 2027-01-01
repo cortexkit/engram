@@ -10,6 +10,7 @@ mod lifecycle_clear;
 mod more_complete_copy;
 mod one_home;
 mod renewal;
+mod repaired_database;
 mod scheduler;
 mod session_status;
 mod wiped_elsewhere;

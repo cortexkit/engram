@@ -6,6 +6,7 @@ use engram_store::{EngramStore, LeaseState};
 use std::path::Path;
 
 mod old_container;
+mod repaired;
 mod transfer_start;
 
 const A: &str = "reserved:mc";
@@ -54,7 +55,7 @@ fn release(state: &EngramState, target: &cloud::CloudTarget, session: [u8; 16]) 
     .unwrap();
 }
 
-fn install_enrollment(state: &EngramState, keys: &keystore::Keystore) {
+pub(super) fn install_enrollment(state: &EngramState, keys: &keystore::Keystore) {
     release_store_device_leases(state);
     state.keystore.as_ref().unwrap().write_legacy_for_test(keys);
     assert_eq!(

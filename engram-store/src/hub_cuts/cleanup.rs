@@ -47,6 +47,25 @@ pub enum HistoryCleanupStep {
     Done,
 }
 
+/// Whether a cut, an import, an archive or a restore that isn't finished names this
+/// chat, whichever copy of it that is about. What can't be told counts as unfinished.
+pub(crate) fn is_needed(conn: &rusqlite::Connection, session: [u8; 16]) -> rusqlite::Result<bool> {
+    let copies: Vec<i64> = conn
+        .prepare("SELECT generation_id FROM session_history_generations WHERE session_ref=?1")?
+        .query_map([session], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for generation in std::iter::once(None).chain(copies.into_iter().map(Some)) {
+        let key = CopyKey {
+            session,
+            generation,
+        };
+        if eligibility::holder(conn, key)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl EngramStore {
     /// Do at most one page lookup or one deletion batch. Holders and the live
     /// pointer are checked inside the transaction that could delete the rows.

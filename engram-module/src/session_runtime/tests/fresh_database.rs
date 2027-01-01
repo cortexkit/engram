@@ -7,13 +7,13 @@ use serde_json::Value;
 use sha2::Digest;
 use std::time::Duration;
 
-const CHAT: [u8; 16] = *b"fresh-db-chat!!!";
-const PREFIX: &[u8] = b"first message\n";
-const SECOND: &[u8] = b"second message\n";
-const LATER: &[u8] = b"third message\n";
+pub(super) const CHAT: [u8; 16] = *b"fresh-db-chat!!!";
+pub(super) const PREFIX: &[u8] = b"first message\n";
+pub(super) const SECOND: &[u8] = b"second message\n";
+pub(super) const LATER: &[u8] = b"third message\n";
 
-struct Computer {
-    _worker: WorkerHarness,
+pub(super) struct Computer {
+    worker: WorkerHarness,
     proxy: RecordingProxy,
     home: PathBuf,
     running: Option<Arc<EngramState>>,
@@ -23,11 +23,11 @@ struct Computer {
 }
 
 impl Computer {
-    fn new(marker: u8) -> Option<Self> {
+    pub(super) fn new(marker: u8) -> Option<Self> {
         Self::with_bindings(marker, HarnessBindings::default())
     }
 
-    fn with_retention(marker: u8) -> Option<Self> {
+    pub(super) fn with_retention(marker: u8) -> Option<Self> {
         Self::with_bindings(
             marker,
             HarnessBindings {
@@ -65,7 +65,7 @@ impl Computer {
         assert_eq!(published.device_seq, 1);
         assert_eq!(published.entry_count, 4);
         Some(Self {
-            _worker: worker,
+            worker,
             proxy,
             home,
             running: Some(Arc::new(state)),
@@ -75,28 +75,28 @@ impl Computer {
         })
     }
 
-    fn state(&self) -> &EngramState {
+    pub(super) fn state(&self) -> &EngramState {
         self.running.as_deref().unwrap()
     }
 
-    fn store(&self) -> &engram_store::EngramStore {
+    pub(super) fn store(&self) -> &engram_store::EngramStore {
         self.state().store.as_ref().unwrap()
     }
 
-    fn target(&self) -> cloud::CloudTarget {
+    pub(super) fn target(&self) -> cloud::CloudTarget {
         worker_target(self.state())
     }
 
-    fn cloud_status(&self) -> Value {
+    pub(super) fn cloud_status(&self) -> Value {
         let account = self.state().enrollment().unwrap().account_id;
         self.target().session_status(account, CHAT).unwrap()
     }
 
-    fn data_dir(&self) -> PathBuf {
+    pub(super) fn data_dir(&self) -> PathBuf {
         self.home.join("engram")
     }
 
-    fn stop(&mut self, release_lease: bool) {
+    pub(super) fn stop(&mut self, release_lease: bool) {
         let state = self.running.take().unwrap();
         if release_lease {
             let ks = state.enrollment().unwrap();
@@ -134,18 +134,19 @@ impl Computer {
         }
         assert!(data.join("keystore.json").is_file());
         assert!(data.join("newest-backup.json").is_file());
+        self.start_again(|store| {
+            assert_eq!(store.newest_published_generation().unwrap(), None);
+        });
+        assert!(self.store().get_lease_state(CHAT).unwrap().is_none());
+    }
+
+    /// Start the program with the database that lies there now. `check` sees it before
+    /// the program's first steps.
+    pub(super) fn start_again(&mut self, check: impl FnOnce(&engram_store::EngramStore)) {
         session::device_lease::TEST_INSTANCE_ID.set(Some([2; 16]));
-        let (_, state) = ceremony_test_state_at(data);
+        let (_, state) = ceremony_test_state_at(self.data_dir());
         state.settings.test_cloud_url(&self.proxy.url());
-        assert_eq!(
-            state
-                .store
-                .as_ref()
-                .unwrap()
-                .newest_published_generation()
-                .unwrap(),
-            None
-        );
+        check(state.store.as_ref().unwrap());
         hub_cut_jobs::archive::clean_up_at_startup(
             &state,
             state.store.as_ref().unwrap(),
@@ -153,10 +154,9 @@ impl Computer {
         );
         boot_recovery(&state).unwrap();
         self.running = Some(Arc::new(state));
-        assert!(self.store().get_lease_state(CHAT).unwrap().is_none());
     }
 
-    fn door(&self, method: &str, mut params: Value) -> Result<Value, Value> {
+    pub(super) fn door(&self, method: &str, mut params: Value) -> Result<Value, Value> {
         params["sessionRef"] = json!(hex16(&CHAT));
         session_door::execute(self.state(), "reserved:mc", method, &params)
     }
@@ -165,13 +165,23 @@ impl Computer {
         self.door("session.offsets", json!({})).unwrap()
     }
 
-    fn admit(&self, from: u64, bytes: &[u8]) -> Result<Value, Value> {
+    pub(super) fn admit(&self, from: u64, bytes: &[u8]) -> Result<Value, Value> {
         door_admit(self.state(), CHAT, from, bytes)
     }
 
-    fn writer_tick(&self) {
+    pub(super) fn writer_tick(&self) {
         self.state()
             .session_writer_scheduler_tick(&self.target(), &mut SessionWriterScheduler::default());
+    }
+
+    /// The keys of another computer of the same account.
+    pub(super) fn second_device(&self) -> keystore::Keystore {
+        fold_scale_worker::second_device(&self.worker, self.state())
+    }
+
+    /// The records of the chat in the cloud.
+    pub(super) fn cloud_records(&self) -> Value {
+        self.state().session_read(&self.params).unwrap()["records"].clone()
     }
 
     fn detached_tick(&self, scheduler: &mut SessionWriterScheduler) {
@@ -210,7 +220,7 @@ impl Drop for Computer {
     }
 }
 
-fn serial() -> (impl Drop, std::sync::MutexGuard<'static, ()>) {
+pub(super) fn serial() -> (impl Drop, std::sync::MutexGuard<'static, ()>) {
     (
         kdf(),
         SESSION_FIX_TESTS
@@ -255,24 +265,24 @@ fn object_puts(proxy: &RecordingProxy) -> usize {
         .count()
 }
 
-fn uploaded_end() -> u64 {
+pub(super) fn uploaded_end() -> u64 {
     (PREFIX.len() + SECOND.len()) as u64
 }
 
-fn assert_offsets(computer: &Computer, durable: u64, cloud: u64) {
+pub(super) fn assert_offsets(computer: &Computer, durable: u64, cloud: u64) {
     assert_eq!(
         computer.offsets(),
         json!({"durableOffset":durable,"cloudOffset":cloud,"cloudBackup":true})
     );
 }
 
-fn assert_cloud_records(computer: &Computer, records: &[(u64, &[u8])]) {
+pub(super) fn assert_cloud_records(computer: &Computer, records: &[(u64, &[u8])]) {
     let expected: Vec<_> = records.iter().map(|(offset, bytes)| json!({"stream":"reserved:mc","offset":offset,"walBytes":hex_bytes(bytes)})).collect();
     let read = computer.state().session_read(&computer.params).unwrap();
     assert_eq!(read["records"], json!(expected));
 }
 
-fn recover_and_admit(computer: &Computer) {
+pub(super) fn recover_and_admit(computer: &Computer) {
     assert_offsets(computer, 0, 0);
     let digest = computer.door("session.digest", json!({"end":0})).unwrap();
     assert_eq!(digest["end"], 0);

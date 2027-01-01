@@ -44,6 +44,7 @@ mod log_limit;
 pub use log_limit::LogLimit;
 mod newest_backup;
 mod open_check;
+pub mod repair;
 pub use newest_backup::{EarlierWipes, COPIED_COMPUTER_CODE};
 mod retention;
 mod session_history;
@@ -1410,6 +1411,7 @@ const MIGRATIONS: &[Migration] = &[
     container_replacement::MIGRATION,
     container_replacement::PREFIX_MIGRATION,
     fragments::MIGRATION,
+    repair::INDEXES_MIGRATION,
     hub_cuts::owner::MIGRATION,
 ];
 /// The `release-manifest.json` store format is the oldest format whose program
