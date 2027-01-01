@@ -18,6 +18,7 @@ pub(crate) const DO_OBJECT_GATE: &str = "restore-preview/authorize-object";
 pub(crate) const ACCOUNT_MISMATCH: &str = "restore_account_mismatch";
 pub(crate) const INVALID_PROOF: &str = "restore_proof_invalid";
 pub(crate) const UNAVAILABLE: &str = "restore_unavailable";
+const SMALL_PAYLOAD_WIRE_LIMIT: u64 = 8_192 + engram_core::fmt::OBJECT_HEADER_LEN as u64;
 
 pub(crate) fn enabled(env: &Env) -> bool {
     enabled_setting(env, "ENGRAM_RESTORE_PREVIEW")
@@ -275,10 +276,17 @@ async fn get_object(env: &Env, account: &str, id: &str) -> Result<Response> {
                     prefix.extend(chunk?);
                 }
                 if let Some(header) = parse_header(&prefix).ok().filter(|header| {
-                    matches!(
-                        header.object_type,
-                        ObjectType::Manifest | ObjectType::IndexPiece
-                    ) && header.ct_len + engram_core::fmt::OBJECT_HEADER_LEN as u64 == object.size()
+                    let allowed = match header.object_type {
+                        ObjectType::Manifest | ObjectType::IndexPiece => true,
+                        // Small filetree data is stored in slabs; older filetrees used chunks.
+                        ObjectType::Slab | ObjectType::Chunk => {
+                            object.size() <= SMALL_PAYLOAD_WIRE_LIMIT
+                        }
+                        _ => false,
+                    };
+                    allowed
+                        && header.ct_len + engram_core::fmt::OBJECT_HEADER_LEN as u64
+                            == object.size()
                 }) {
                     egress = object.size();
                     response = Response::from_stream(stream::iter([Ok(prefix)]).chain(stream))?;

@@ -398,6 +398,10 @@ fn restore_preview_chain_reads_the_same_history_without_recovery_proof() {
 }
 
 fn object_fixture(id: [u8; 16], object_type: ObjectType) -> runtime::R2Fixture {
+    stored_object(id, object_type, b"encrypted sample")
+}
+
+fn stored_object(id: [u8; 16], object_type: ObjectType, contents: &[u8]) -> runtime::R2Fixture {
     let bytes = envelope::seal(
         &[7; 32],
         &ObjectContext {
@@ -409,7 +413,7 @@ fn object_fixture(id: [u8; 16], object_type: ObjectType) -> runtime::R2Fixture {
             encoding: Encoding::Raw,
         },
         &[8; 24],
-        b"encrypted sample",
+        contents,
     )
     .unwrap();
     runtime::R2Fixture {
@@ -431,7 +435,7 @@ fn object(h: &WorkerHarness, id: [u8; 16], head: [u8; 32], now: u64) -> RequestB
 }
 
 #[test]
-fn restore_preview_object_reads_only_manifest_and_index_piece_without_ranges_or_pins() {
+fn restore_preview_object_reads_metadata_and_small_payloads_without_ranges_or_pins() {
     let types = [
         ObjectType::Manifest,
         ObjectType::IndexPiece,
@@ -441,10 +445,19 @@ fn restore_preview_object_reads_only_manifest_and_index_piece_without_ranges_or_
         ObjectType::HeaderArchive,
     ];
     let ids = [ROOT, [1; 16], [2; 16], [3; 16], [4; 16], [5; 16]];
+    let header_len = engram_core::fmt::OBJECT_HEADER_LEN;
     let mut fixtures: Vec<_> = ids
         .into_iter()
         .zip(types)
-        .map(|(id, kind)| object_fixture(id, kind))
+        .map(|(id, kind)| {
+            if matches!(kind, ObjectType::Slab | ObjectType::Chunk) {
+                let fixture = stored_object(id, kind, &[0; 8_100]);
+                assert_eq!(fixture.bytes.len(), header_len + 8_192);
+                fixture
+            } else {
+                object_fixture(id, kind)
+            }
+        })
         .collect();
     // A header that names an allowed type, before more or fewer bytes than it says.
     let (longer, shorter) = ([6; 16], [7; 16]);
@@ -452,12 +465,23 @@ fn restore_preview_object_reads_only_manifest_and_index_piece_without_ranges_or_
     let last = fixtures.len() - 1;
     fixtures[last - 1].bytes.push(0);
     fixtures[last].bytes.pop();
+    let oversized = [[8; 16], [9; 16]];
+    for (id, kind) in oversized
+        .into_iter()
+        .zip([ObjectType::Slab, ObjectType::Chunk])
+    {
+        let mut fixture = stored_object(id, kind, &[0; 8_100]);
+        // The edge checks the clear header and stored length, not decryption.
+        fixture.bytes[header_len - 8..header_len].copy_from_slice(&8_193u64.to_le_bytes());
+        fixture.bytes.push(0);
+        fixtures.push(fixture);
+    }
     let Some(h) = start_with_objects(true, false, false, &fixtures) else {
         return;
     };
     let account = enroll(&h);
     let now = now_ms();
-    for (id, fixture) in ids.into_iter().zip(&fixtures).take(2) {
+    for (id, fixture) in ids.into_iter().zip(&fixtures).take(4) {
         let response = check(
             object(&h, id, account.head, now)
                 .header("range", "bytes=0-9")
@@ -485,12 +509,12 @@ fn restore_preview_object_reads_only_manifest_and_index_piece_without_ranges_or_
         .bytes()
         .unwrap();
     assert_eq!(missing.as_ref(), br#"{"code":"not_found"}"#);
-    for (id, kind) in ids.into_iter().zip(types).skip(2) {
+    for (id, kind) in ids.into_iter().zip(types).skip(4) {
         let response = check(object(&h, id, account.head, now).send().unwrap(), 404);
         private(&response);
         assert_eq!(response.bytes().unwrap(), missing, "{kind:?}");
     }
-    for id in [longer, shorter] {
+    for id in [longer, shorter].into_iter().chain(oversized) {
         let response = check(object(&h, id, account.head, now).send().unwrap(), 404);
         assert_eq!(response.bytes().unwrap(), missing);
     }
