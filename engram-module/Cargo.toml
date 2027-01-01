@@ -32,7 +32,7 @@ chrono = { workspace = true, features = ["clock"] }
 engram-core = { workspace = true, features = ["client", "capture-db"] }
 engram-store = { path = "../engram-store" }
 cortexkit-causes = "=0.1.3"
-cortexkit-doctor = "=0.7.10"
+cortexkit-doctor = "=0.7.11"
 cortexkit-lease = "=0.1.16"
 cortexkit-log = "=0.3.8"
 cortexkit-store = { workspace = true }
@@ -89,7 +89,7 @@ cortexkit-windows-program-info = "=0.1.2"
 cortexkit-lease = { version = "=0.1.16", features = ["test-support"] }
 
 [dev-dependencies]
-cortexkit-doctor-conformance = "=0.7.10"
+cortexkit-doctor-conformance = "=0.7.11"
 engram-core = { workspace = true, features = ["client", "capture-db", "test-support"] }
 engram-store = { path = "../engram-store", features = ["test-sql-trace"] }
 engram-worker-harness = { path = "../engram-worker-harness" }

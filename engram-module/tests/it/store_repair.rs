@@ -390,11 +390,7 @@ fn doctor_explains_a_refused_repair_without_touching_the_damaged_file() {
         "{output:?}"
     );
     let sentence = "This can't be repaired without a loss that nobody can judge. Nothing was changed. Write to help@cortexkit.io.";
-    // The answer can't hold a mail address. The finding has it.
-    assert_eq!(
-        told(&output),
-        sentence.trim_end_matches(" Write to help@cortexkit.io.")
-    );
+    assert_eq!(told(&output), sentence);
     assert_eq!(fixture.repair_finding().summary(), sentence);
     assert_eq!(fs::read(&fixture.db).unwrap(), damaged);
     assert!(kept_damaged_copies(&fixture.descriptor).unwrap().is_empty());

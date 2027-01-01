@@ -31,7 +31,6 @@ const STEPS: &[&str] = &[
 ];
 const DAMAGE_NOTE: &str = "store-damage.json";
 const NOT_POSSIBLE: &str = "This can't be repaired without a loss that nobody can judge. Nothing was changed. Write to help@cortexkit.io.";
-const HELP: &str = " Write to help@cortexkit.io.";
 const NEWER: &str = "This database is from a newer version of Backup and Restore. Update CortexKit and try again. Nothing was changed.";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -95,9 +94,7 @@ impl End {
         let _ = write_note(data, Some(self));
         let outcome =
             FixOutcome::failed(self.code(), self.evidence()).expect("fixed repair result code");
-        // The contract allows no mail address in the answer to a fix. The finding
-        // that the next check makes from the note has the whole sentence.
-        telling(outcome, self.sentence().replace(HELP, ""))
+        telling(outcome, self.sentence())
     }
 }
 
