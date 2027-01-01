@@ -75,11 +75,13 @@ fn a_folder_rule_cannot_back_up_the_kept_damaged_database() {
     std::fs::create_dir_all(&kept).unwrap();
     std::fs::write(kept.join("store.db"), b"chat that was deleted").unwrap();
     std::fs::write(data.join("note"), b"a file that should be in the backup").unwrap();
-    std::fs::write(f.data_home.join(".engram"), "engram/\n").unwrap();
-    register_test_roots(&f.state, vec![f.data_home.clone()]);
+    // On macOS, the program knows its own folder by a path through a link.
+    let root = repos::tests::unlinked_dir(&f.data_home);
+    std::fs::write(root.join(".engram"), "engram/\n").unwrap();
+    register_test_roots(&f.state, vec![root.clone()]);
 
     let journal = f.back_up();
-    let dir = repos::entry_id(&f.data_home, "engram");
+    let dir = repos::entry_id(&root, "engram");
     let files = contents(&journal, &dir);
     assert!(files.iter().any(|(path, _)| path == "note"), "{files:?}");
     assert!(
@@ -89,18 +91,14 @@ fn a_folder_rule_cannot_back_up_the_kept_damaged_database() {
         "{files:?}"
     );
     let path = "engram/damaged-store/20270101T120000Z/store.db";
-    std::fs::write(
-        f.data_home.join(".engram"),
-        format!("engram/note\n{path}\n"),
-    )
-    .unwrap();
+    std::fs::write(root.join(".engram"), format!("engram/note\n{path}\n")).unwrap();
     let journal = f.back_up();
     assert!(journal
         .entries
-        .contains_key(&repos::file_entry_id(&f.data_home, "engram/note")));
+        .contains_key(&repos::file_entry_id(&root, "engram/note")));
     assert!(!journal
         .entries
-        .contains_key(&repos::file_entry_id(&f.data_home, path)));
+        .contains_key(&repos::file_entry_id(&root, path)));
 }
 
 fn git(root: &Path, args: &[&str]) {
