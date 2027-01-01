@@ -274,6 +274,8 @@ A backup that falls outside this rule is set aside for two days and then retired
 
 A backup also keeps the last copy of anything that later stopped being backed up, such as data from a removed computer. Releasing old backups drops that hold. The data is deleted after normal retention and a grace period. Other backups that still use the same data keep it.
 
+**What you delete on your computer stays in the backups from before.** That includes chats and memories that you deleted for good. Those backups go away by themselves, about two weeks later if your computer backs up every day. If it stops backing up, its last 7 backups stay, and what you deleted stays in them. If you can't wait, let it make a new backup first and then delete the older ones, as described below.
+
 ### Delete backups
 
 You can delete single backups in the CortexKit desktop app. The person at the computer has to confirm it, because a deleted backup can't be brought back.
