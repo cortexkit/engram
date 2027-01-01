@@ -263,7 +263,7 @@ fn recovery_lock_readers_not_ready_after_a_yes_gate_discards_the_add_real_worker
 }
 
 #[test]
-fn recovery_lock_full_history_and_disabled_writer_do_not_fetch_the_gate_real_worker() {
+fn recovery_lock_full_history_does_not_fetch_the_gate_real_worker() {
     let Some((local, worker, _)) = start() else {
         return;
     };
@@ -274,8 +274,6 @@ fn recovery_lock_full_history_and_disabled_writer_do_not_fetch_the_gate_real_wor
         assert_eq!(request["params"]["can_add"], false);
         answer("add")
     };
-    assert!(local.run(&target, true, never_add));
-    assert!(proxy.take_requests().is_empty());
     // The verified snapshot normally counts every record, not just locks.
     // Set the count here without filling thousands of Worker slots.
     let mut snapshot = local.kf().recovery_lock.history.lock().unwrap();

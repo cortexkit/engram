@@ -386,7 +386,7 @@ fn recovery_lock_observation_is_scoped_survives_an_older_writer_and_drops_on_pur
             locator,
             ct_hash: None,
         });
-    assert_eq!(health(&new_copy), Some(RecoveryHealth::NoLocalKey));
+    assert_eq!(health(&new_copy), None);
     let mut other = original.clone();
     other.keyset_id = [5; 16];
     assert!(other.completed_recovery_lock().is_none());
@@ -416,6 +416,72 @@ fn recovery_lock_observation_is_scoped_survives_an_older_writer_and_drops_on_pur
     assert!(!local.ks().unknown.contains_key(OBSERVATION_FIELD));
     assert!(kf.recovery_lock.read().is_none());
     assert_eq!(health(&local.ks().persisted()), None);
+    local.close();
+}
+
+/// What the vault says opens its backup decides, not only whose key is here.
+#[test]
+fn recovery_lock_warnings_follow_the_keys_that_open_the_vaults_backup() {
+    let local = Local::format_two();
+    let kf = local.kf();
+    let ks = local.ks();
+    let observed = |at_ms, local_key_id| {
+        kf.record_completed_recovery_check(
+            ks.account_id,
+            ks.device_pseudonym,
+            ks.keyset_id,
+            crate::keystore::CompletedRecoveryCheck {
+                at_ms,
+                local_key_id,
+            },
+        )
+        .unwrap();
+    };
+    let with = |state, opens_with| {
+        record_for_test(kf, state, opens_with);
+        health(&local.ks().persisted())
+    };
+    let (account, earlier) = ([1; 16], [2; 16]);
+
+    observed(1, None);
+    use LockState::*;
+    for state in [Waiting, NeedsPerson] {
+        assert_eq!(
+            with(state, Vec::new()),
+            Some(RecoveryHealth::NoLocalKey),
+            "nothing opens it"
+        );
+        assert_eq!(with(state, vec![earlier]), None, "the earlier words do");
+    }
+
+    // This computer has a key of its own, and the account's is another one.
+    observed(2, Some(earlier));
+    let different = crate::keystore::RecoveryRenewalState {
+        different_key: true,
+        ..Default::default()
+    };
+    kf.update_recovery_renewal(&ks, ks.wrapper_locator, ks.recovery_renewal(), different)
+        .unwrap();
+    assert_eq!(
+        with(NeedsPerson, vec![earlier]),
+        Some(RecoveryHealth::DifferentKey)
+    );
+    assert_eq!(with(Covered, vec![account, earlier]), None);
+
+    // The key was changed here, and the copy isn't sealed for the new one yet.
+    let due = crate::keystore::RecoveryRenewalState {
+        journal: Some(crate::keystore::RecoveryRenewalJournal {
+            derivation_seed: [3; 32],
+            recovery_key_id: earlier,
+        }),
+        ..crate::keystore::RecoveryRenewalState::matched(account)
+    };
+    kf.update_recovery_renewal(&ks, ks.wrapper_locator, different, due)
+        .unwrap();
+    assert_eq!(
+        with(Covered, vec![account, earlier]),
+        Some(RecoveryHealth::Due)
+    );
     local.close();
 }
 

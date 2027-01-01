@@ -82,20 +82,25 @@ pub(crate) fn health(state: &PersistedState) -> Option<RecoveryHealth> {
         .is_some_and(|check| check.local_key_id.is_none())
         && state
             .current_recovery_frame()
-            .and_then(|frame| frame.recovery_key_id)
-            .is_some_and(|id| {
-                !lock
-                    .as_ref()
-                    .is_some_and(|call| call.opens_current_copy(state, id))
-            })
+            .is_some_and(|frame| frame.recovery_key_id.is_some())
+        // While the vault asks its person about a new key, the words of the one
+        // before still open its backup.
+        && !lock.as_ref().is_some_and(|call| call.has_opening_key())
     {
         return Some(RecoveryHealth::NoLocalKey);
     }
     let copy_id = parse_wrapper_frame(&state.wrapper_wire)
         .ok()?
         .recovery_key_id?;
+    // This computer's own key doesn't matter when the words that open the
+    // account's backups open this computer's vault, too.
+    let covered = lock
+        .as_ref()
+        .is_some_and(|call| call.opens_current_copy(state, copy_id));
     let recovery = state.unknown.recovery_renewal();
-    if recovery.different_key || recovery.last_matched_id.is_some_and(|id| id != copy_id) {
+    if !covered
+        && (recovery.different_key || recovery.last_matched_id.is_some_and(|id| id != copy_id))
+    {
         Some(RecoveryHealth::DifferentKey)
     } else if recovery
         .journal

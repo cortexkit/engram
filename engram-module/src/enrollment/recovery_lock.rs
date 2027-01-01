@@ -89,6 +89,11 @@ impl CompletedCall {
             && self.at.copy_id == Some(id)
             && self.opens_with.contains(&id)
     }
+
+    /// Whether the vault named any recovery key that opens its backup.
+    pub(crate) fn has_opening_key(&self) -> bool {
+        !self.opens_with.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

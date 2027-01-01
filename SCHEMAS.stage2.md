@@ -1352,8 +1352,10 @@ action result.
   `code` and `sentence` if there is no other reason, or adds to the other
   reason's `sentence`; paired apps also get it in `causes` on overview and its
   watch. It doesn't change the backup state or the next scheduled backup.
-  A vault that confirms it can open its backup with the current copy's key
-  suppresses `recovery_key_none`, even without the key on this computer.
+  A vault that names a recovery key that opens its own backup suppresses
+  `recovery_key_none`, even without a key on this computer. If it names the
+  key of the current copy, health doesn't mention either that this computer's
+  own key is a different one.
   `recovery_lock_wrong` takes precedence when the vault reports a lock that
   does not belong to the recovery key named in the history. It also makes
   health `degraded` and is a warning in `ck doctor`, but it doesn't change the
