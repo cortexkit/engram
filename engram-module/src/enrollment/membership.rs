@@ -141,18 +141,16 @@ impl Membership {
             .any(|id| (id.0, id.2) == (account, device) && noted.problem(id).is_some())
     }
 
+    /// The turn to bring the account token. `None` if somebody else has it and the
+    /// caller must not wait.
     pub(crate) fn lock_admission_mint(
         &self,
-        defer: bool,
-    ) -> Result<std::sync::MutexGuard<'_, ()>, CloudError> {
-        if defer {
-            return self
-                .0
-                .admission_mint
-                .try_lock()
-                .map_err(|_| CloudError::Http("worker token mint in progress".into()));
+        must_not_wait: bool,
+    ) -> Option<std::sync::MutexGuard<'_, ()>> {
+        if must_not_wait {
+            return self.0.admission_mint.try_lock().ok();
         }
-        Ok(self.0.admission_mint.lock().expect("admission mint mutex"))
+        Some(self.0.admission_mint.lock().expect("admission mint mutex"))
     }
 
     pub(crate) fn token_round(&self, identity: Identity) -> Option<u64> {

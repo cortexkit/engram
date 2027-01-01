@@ -399,17 +399,20 @@ impl CloudTarget {
         ) -> Result<HttpReply, CloudError>,
     ) -> Result<String, CloudError> {
         let admission = self.admission_for(creds);
-        let _admission_mint = admission
-            .map(|_| {
+        // One sign-in at a time brings the account token, while it is due. All others,
+        // and a renewal that would have to wait for that one, go without it.
+        let turn = admission
+            .filter(|admission| self.membership.token_round(admission.identity).is_some())
+            .and_then(|_| {
                 self.membership
                     .lock_admission_mint(self.defer_contended_mint)
-            })
-            .transpose()?;
+            });
+        let token_from = admission.filter(|_| turn.is_some());
         self.check_backup_account(creds.account_id, creds.device_pseudonym)?;
         if let Some(refusal) = self.known_refusal() {
             return Err(refusal);
         }
-        let minted = self.mint_and_cache(creds, observed_fault, admission, false, send);
+        let minted = self.mint_and_cache(creds, observed_fault, token_from, false, send);
         if let Some(admission) = admission {
             if minted.as_ref().is_err_and(CloudError::is_account_departure) {
                 self.membership.note_admission(admission.identity, false);
@@ -432,7 +435,7 @@ impl CloudTarget {
         let Some(admission) = self.admission_for(&creds) else {
             return Err(CloudError::SteppedAside);
         };
-        let _mint = self.membership.lock_admission_mint(false)?;
+        let _mint = self.membership.lock_admission_mint(false);
         if !self
             .membership
             .begin_admission_probe(admission.identity, scheduled)

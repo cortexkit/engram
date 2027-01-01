@@ -84,7 +84,9 @@ impl Vault {
             pid: std::process::id(),
             daemon_ver: "1.0.0".into(),
         });
-        let connection = dir.join("connection.json");
+        let run = dir.join("run");
+        engram_core::private_fs::create_dir_all(&run).unwrap();
+        let connection = run.join("connection.json");
         subc_transport::write_atomic(&connection, &info).unwrap();
         let state = Arc::new(Mutex::new((Answer::Token(OLD, FIRST_KEY), 0)));
         let shared = Arc::clone(&state);
@@ -337,6 +339,29 @@ async fn start_sends_one_account_token_and_later_mints_use_the_key_saved_by_the_
         backup.stub("received", json!({})).await["computerChecks"],
         json!([ulid::encode(FIRST_KEY), ulid::encode(FIRST_KEY)])
     );
+}
+
+#[tokio::test]
+async fn a_lease_renewal_goes_on_while_another_sign_in_has_the_turn_to_bring_the_token() {
+    let Some(backup) = Backup::start().await else {
+        return;
+    };
+    backup
+        .daemon(|state| {
+            let _turn = state.membership.lock_admission_mint(false);
+            let ks = state.keystore.as_ref().unwrap().load().unwrap().unwrap();
+            state
+                .backup_worker(&Value::Null)
+                .unwrap()
+                .session_renewal_target(&ks, Default::default())
+                .map(|_| ())
+        })
+        .await
+        .unwrap();
+    assert_eq!(backup.vault.calls(), 0);
+    backup.ordinary_mint().await.unwrap();
+    assert_eq!(backup.vault.calls(), 1);
+    assert_eq!(backup.mints(), [(false, Some(200)), (true, Some(200))]);
 }
 
 #[tokio::test]
