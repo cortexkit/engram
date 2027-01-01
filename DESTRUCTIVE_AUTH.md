@@ -218,8 +218,9 @@ client to such a build, is unsupported. Those builds cannot read the account's
 control chain after the act is appended.
 
 On the roster route, the signed `controlReader` report gates `RecoveryRenew`
-at reader 2 and `RecoveryLock` at reader 3. The reader-3 rollout reads the new
-kind without writing it; it does not raise the minimum for either older kind.
+at reader 2 and `RecoveryLock` at reader 3. Version 0.1.9 reads `RecoveryLock`
+without writing it, so that undoing the update to 0.1.10 leaves a program that
+can read the account's history.
 
 ## What a head move costs other devices
 

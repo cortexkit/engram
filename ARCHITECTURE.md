@@ -879,8 +879,8 @@ route and no implemented server reconstruction from R2 mirrors. See
 - **Recovery lock history.** A device-signed `RecoveryLock` (kind 9) holds
   a vault's public recovery key entry without changing the authority, copy,
   roster, or key epoch. The Worker admits it in ordinary slots only after
-  every active computer reports control reader 3. This version reads kind 9
-  and advertises reader 3 at sign-in but does not append it. A new history
+  every active computer reports control reader 3. A vault with the recovery
+  key of the newest copy offers the entry, and the daemon appends it. A new history
   starts without lock entries. The recovery-copy task gives the newest entries
   to a vault that advertises `recovery-lock/v1`. It uses the locally verified
   history, calls again on a new head or copy, and checks at least daily while

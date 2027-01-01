@@ -469,8 +469,7 @@ uses ordinary capacity, not the recovery or rotation reserve.
 (1–8,192). The active roster signer uses consecutive numbers starting at 1 in
 each history. The record leaves the roster, recovery authority, copy, and backup
 keys unchanged and uses ordinary capacity. Every active roster computer must
-report control reader 3 or later before it can be appended. This module version
-reports reader 3 and reads the record but does not write it.
+report control reader 3 or later before it can be appended.
 
 `GET /a/:id/state` lists the blocking computers separately in
 `recovery_renew_readers_pending` and `recovery_lock_readers_pending`. For the

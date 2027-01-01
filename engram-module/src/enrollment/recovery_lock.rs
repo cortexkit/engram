@@ -18,7 +18,6 @@ use tokio::sync::watch;
 type Head = [u8; 32];
 type Id = [u8; 16];
 
-const ADDS_ENTRIES: bool = false;
 const HOURLY_MS: u64 = 60 * 60 * 1_000;
 const DAILY_MS: u64 = 24 * HOURLY_MS;
 const ENTRY_COUNT_MAX: usize = 64;
@@ -147,25 +146,11 @@ impl Refusal {
     }
 }
 
-fn can_add(enabled: bool, count: usize, cloud_state: Option<&serde_json::Value>) -> bool {
-    enabled
-        && count < ORDINARY_CONTROL_LIMIT
+fn can_add(count: usize, cloud_state: Option<&serde_json::Value>) -> bool {
+    count < ORDINARY_CONTROL_LIMIT
         && cloud_state
             .and_then(|state| state["recovery_lock_readers_pending"].as_array())
             .is_some_and(Vec::is_empty)
-}
-
-fn adds_entries() -> bool {
-    #[cfg(test)]
-    if let Some(enabled) = TEST_ADDS_ENTRIES.get() {
-        return enabled;
-    }
-    ADDS_ENTRIES
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_ADDS_ENTRIES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -290,8 +275,8 @@ fn rounds(
         {
             break;
         }
-        let ks = if adds_entries() && history.count < ORDINARY_CONTROL_LIMIT {
-            // Only a due, write-enabled call with room for an append needs
+        let ks = if history.count < ORDINARY_CONTROL_LIMIT {
+            // Only a due call with room for an append needs
             // the list of computers that have not yet reported a new reader.
             kf.load().ok().flatten().filter(|ks| {
                 ks.control_head == at.head && Enrollment::of(&ks.persisted()) == enrollment
@@ -303,7 +288,7 @@ fn rounds(
             target.ensure_worker_token(ks).ok()?;
             target.get_state(&ks.account_id).ok()
         });
-        let allowed = can_add(adds_entries(), history.count, cloud_state.as_ref());
+        let allowed = can_add(history.count, cloud_state.as_ref());
         if history.invalid_entry && !attempted {
             tracing::debug!(
                 code = "invalid_history_entry",

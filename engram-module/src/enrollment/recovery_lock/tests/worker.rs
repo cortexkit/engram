@@ -96,7 +96,7 @@ fn recovery_lock_racing_devices_submit_once_and_both_see_the_winner_real_worker(
                    here: std::sync::mpsc::Sender<()>,
                    other: std::sync::mpsc::Receiver<()>| {
             let mut calls = 0;
-            assert!(with_adds(true, || device.run(target, true, |wire| {
+            assert!(device.run(target, true, |wire| {
                 let request: Value = serde_json::from_slice(&wire).unwrap();
                 calls += 1;
                 let entries = request["params"]["entries"].as_array().unwrap();
@@ -118,7 +118,7 @@ fn recovery_lock_racing_devices_submit_once_and_both_see_the_winner_real_worker(
                     );
                     answer("covered")
                 }
-            })));
+            }));
             assert_eq!(calls, 2);
             assert_eq!(
                 device
@@ -169,7 +169,7 @@ fn recovery_lock_lost_append_reply_is_settled_from_the_exact_record_real_worker(
     })));
     let target = CloudTarget::new(proxy.url(), String::new(), None);
     let mut calls = 0;
-    assert!(with_adds(true, || local.run(&target, true, |wire| {
+    assert!(local.run(&target, true, |wire| {
         let request: Value = serde_json::from_slice(&wire).unwrap();
         calls += 1;
         assert_eq!(request["params"]["can_add"], true);
@@ -182,7 +182,7 @@ fn recovery_lock_lost_append_reply_is_settled_from_the_exact_record_real_worker(
             );
             answer("covered")
         }
-    })));
+    }));
     assert_eq!(calls, 2);
     let sent: Vec<_> = proxy
         .take_requests()
@@ -231,13 +231,13 @@ fn recovery_lock_readers_not_ready_after_a_yes_gate_discards_the_add_real_worker
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
     let target = CloudTarget::new(proxy.url(), String::new(), None);
     let mut calls = 0;
-    assert!(with_adds(true, || local.run(&target, true, |wire| {
+    assert!(local.run(&target, true, |wire| {
         calls += 1;
         let request: Value = serde_json::from_slice(&wire).unwrap();
         assert_eq!(request["params"]["can_add"], true);
         report_older_reader(&worker, &peer.ks());
         answer("add")
-    })));
+    }));
     assert_eq!(calls, 1);
     let sent = proxy.take_requests();
     assert!(sent
@@ -251,12 +251,12 @@ fn recovery_lock_readers_not_ready_after_a_yes_gate_discards_the_add_real_worker
     assert!(!local.run(&target, false, |_| panic!(
         "a refusal is not an immediate retry"
     )));
-    assert!(with_adds(true, || local.run(&target, true, |wire| {
+    assert!(local.run(&target, true, |wire| {
         let request: Value = serde_json::from_slice(&wire).unwrap();
         assert_eq!(request["params"]["can_add"], false);
         assert_eq!(request["params"]["entries"], json!([]));
         answer("waiting")
-    })));
+    }));
     assert!(proxy.take_requests().iter().all(|r| !is_append(r)));
     local.close();
     peer.close();
@@ -281,7 +281,7 @@ fn recovery_lock_full_history_and_disabled_writer_do_not_fetch_the_gate_real_wor
     let mut snapshot = local.kf().recovery_lock.history.lock().unwrap();
     Arc::get_mut(snapshot.as_mut().unwrap()).unwrap().count = ORDINARY_CONTROL_LIMIT;
     drop(snapshot);
-    assert!(with_adds(true, || local.run(&target, true, never_add)));
+    assert!(local.run(&target, true, never_add));
     assert!(proxy.take_requests().is_empty());
     assert_eq!(local.ks().control_seq, 0);
     local.close();
@@ -293,7 +293,7 @@ fn recovery_lock_stops_after_three_rounds_even_if_the_vault_keeps_offering_entri
         return;
     };
     let mut calls = 0;
-    assert!(with_adds(true, || local.run(&target, true, |wire| {
+    assert!(local.run(&target, true, |wire| {
         let request: Value = serde_json::from_slice(&wire).unwrap();
         assert_eq!(
             request["params"]["entries"].as_array().unwrap().len(),
@@ -301,7 +301,7 @@ fn recovery_lock_stops_after_three_rounds_even_if_the_vault_keeps_offering_entri
         );
         calls += 1;
         answer("add")
-    })));
+    }));
     assert_eq!(calls, 3);
     assert_eq!(local.ks().control_seq, 3);
     local.close();

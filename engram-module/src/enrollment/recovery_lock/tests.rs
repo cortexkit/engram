@@ -27,17 +27,6 @@ fn answer(name: &str) -> Result<vault::Answer, Refusal> {
     vault::decode(&serde_json::to_vec(&fixture(name)).unwrap())
 }
 
-fn with_adds<T>(enabled: bool, test: impl FnOnce() -> T) -> T {
-    struct Reset(Option<bool>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_ADDS_ENTRIES.set(self.0);
-        }
-    }
-    let _reset = Reset(TEST_ADDS_ENTRIES.replace(Some(enabled)));
-    test()
-}
-
 struct Local {
     state: EngramState,
     path: PathBuf,
@@ -243,10 +232,9 @@ fn recovery_lock_refusals_control_the_next_look_without_erasing_the_answer() {
 }
 
 #[test]
-fn recovery_lock_records_all_states_and_ignores_add_when_off() {
+fn recovery_lock_records_all_states_and_ignores_an_add_it_did_not_allow() {
     let local = Local::format_two();
     let cloud = CloudTarget::new("http://127.0.0.1:1".into(), String::new(), None);
-    assert!(!adds_entries());
     for (name, state) in [
         ("wrong_entry", LockState::WrongEntry),
         ("needs_person", LockState::NeedsPerson),
@@ -254,15 +242,13 @@ fn recovery_lock_records_all_states_and_ignores_add_when_off() {
         ("covered", LockState::Covered),
         ("add", LockState::Waiting),
     ] {
-        assert!(with_adds(false, || {
-            local.run(&cloud, true, |wire| {
+        assert!(local.run(&cloud, true, |wire| {
             let request: Value = serde_json::from_slice(&wire).unwrap();
             assert_eq!(request, json!({"method": "recovery.lock_sync", "params": {
                 "purpose": "engram/recovery-lock/v1", "account_id": engram_core::ulid::encode(ENROLLED.account),
                 "copy_recovery_key_id": "01010101010101010101010101010101", "entries": [], "can_add": false,
             }}));
             answer(name)
-        })
         }));
         let ks = local.ks();
         let saved = ks.persisted().completed_recovery_lock().unwrap();
@@ -351,15 +337,14 @@ fn recovery_lock_look_skips_without_cloud_during_operations_and_after_purge() {
 #[test]
 fn recovery_lock_add_requires_readers_room_and_valid_compact_entry() {
     let open = json!({"recovery_lock_readers_pending": []});
-    assert!(can_add(true, 4_087, Some(&open)));
-    assert!(!can_add(true, 4_088, Some(&open)));
-    assert!(!can_add(false, 4_087, Some(&open)));
+    assert!(can_add(4_087, Some(&open)));
+    assert!(!can_add(4_088, Some(&open)));
     for closed in [
         json!({}),
         json!({"recovery_lock_readers_pending": null}),
         json!({"recovery_lock_readers_pending": ["old"]}),
     ] {
-        assert!(!can_add(true, 1, Some(&closed)));
+        assert!(!can_add(1, Some(&closed)));
     }
     let value = fixture("other_add")["result"]["add"].clone();
     let bytes = vault::Entry::compact_add(&value).ok().unwrap();
