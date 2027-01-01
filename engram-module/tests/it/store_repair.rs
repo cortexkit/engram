@@ -276,6 +276,8 @@ async fn doctor_runs_a_confirmed_stopped_repair_and_keeps_the_damaged_bytes() {
     assert_eq!(fs::read(&fixture.db).unwrap(), damaged);
     drop(lease);
 
+    let note = fixture.data.join("store-damage.json");
+    fs::write(note, br#"{"noticed_at_ms":1,"last_end":null}"#).unwrap();
     let output = fixture.fix(&finding, "approved", None);
     assert_eq!(
         FixOutput::decode(&output.stdout).unwrap().result(),
@@ -291,9 +293,20 @@ async fn doctor_runs_a_confirmed_stopped_repair_and_keeps_the_damaged_bytes() {
             .is_some_and(|step| step.contains("Putting the new database in place.")),
         "{steps}"
     );
+    // `ck` ends a repair that reports nothing new for ten minutes.
+    assert!(
+        steps
+            .lines()
+            .any(|step| step.contains("Checking what is missing.") && step.contains("\"of\":")),
+        "{steps}"
+    );
     assert_eq!(fs::read(fixture.copy()).unwrap(), damaged);
+    // A quick check goes by the note, a full one by the database.
+    for full in [false, true] {
+        let check = fixture.check_mode(full);
+        assert!(!check.findings().iter().any(|f| f.id().as_str() == CORRUPT));
+    }
     let check = fixture.check();
-    assert!(!check.findings().iter().any(|f| f.id().as_str() == CORRUPT));
     let copy = check
         .findings()
         .iter()
@@ -350,6 +363,17 @@ fn doctor_refuses_unreadable_inputs_before_starting_the_repair() {
             "repair_state_unreadable",
             "The setup file can't be read.",
         ),
+        // The account is being removed or replaced, and keystore.json may not say so.
+        (
+            "keystore.erasing.json",
+            "repair_state_unreadable",
+            "The setup file can't be read.",
+        ),
+        (
+            "keystore.replacing.json",
+            "repair_state_unreadable",
+            "The setup file can't be read.",
+        ),
         (
             "newest-backup.json",
             "repair_note_unreadable",
@@ -396,6 +420,20 @@ fn doctor_explains_a_refused_repair_without_touching_the_damaged_file() {
     assert!(kept_damaged_copies(&fixture.descriptor).unwrap().is_empty());
 }
 
+/// This program can't repair it, however often the person tries. A newer one may.
+#[test]
+fn a_repair_that_ended_at_a_newer_database_is_offered_again_only_after_an_update() {
+    for (head, offered) in [(1, FixClass::Risky), (1_000_000, FixClass::None)] {
+        let fixture = Fixture::new();
+        fixture.damage();
+        let note = json!({"noticed_at_ms":1,"last_end":{"Newer":{"schema_head":head}}});
+        let path = fixture.data.join("store-damage.json");
+        fs::write(path, note.to_string()).unwrap();
+        let finding = fixture.repair_finding();
+        assert_eq!(finding.fix().class(), offered, "{}", finding.summary());
+    }
+}
+
 #[test]
 fn doctor_offers_no_repair_for_foreign_newer_or_busy_stores() {
     for (sql, id) in [
@@ -417,6 +455,14 @@ fn doctor_offers_no_repair_for_foreign_newer_or_busy_stores() {
             .iter()
             .any(|f| f.id().as_str() == id && f.fix().class() == FixClass::None));
         assert!(!check.findings().iter().any(|f| f.id().as_str() == CORRUPT));
+        if id == "store.newer_than_program" {
+            // A newer version left the note, so a quick check finds both.
+            let note = fixture.data.join("store-damage.json");
+            fs::write(note, br#"{"noticed_at_ms":1,"last_end":null}"#).unwrap();
+            let check = fixture.check_mode(false);
+            assert!(check.findings().iter().any(|f| f.id().as_str() == id));
+            assert!(!check.findings().iter().any(|f| f.id().as_str() == CORRUPT));
+        }
     }
     let fixture = Fixture::new();
     let active = EngramStore::open(&fixture.descriptor).unwrap();

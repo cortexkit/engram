@@ -329,18 +329,32 @@ async fn lost_commits_stand_in_the_numbers_without_a_warning_that_nobody_can_act
     wire.stop().await;
     let copies = cortexkit_store::repair::kept_damaged_copies(&fixture.descriptor).unwrap();
     assert_eq!(copies.len(), 1);
-    assert!(fixture
+    let acknowledged = fixture
         .dir
         .0
         .join("damaged-store")
         .join(&copies[0].name)
-        .join("acknowledged.json")
-        .is_file());
+        .join("acknowledged.json");
+    assert!(acknowledged.is_file());
 
     let mut restarted = Wire::start(&fixture).await;
     restarted.ready().await;
     assert!(restarted.health().await["metrics"]["storeLostCommits"].is_null());
     restarted.stop().await;
+    crate::test_support::wait_for_lease(&fixture.descriptor);
+
+    // As if the program had ended between the open and its acknowledgement. The
+    // log is gone by now, so only the kept copy knows of the loss.
+    std::fs::rename(
+        &acknowledged,
+        acknowledged.with_file_name("lost-commits.json"),
+    )
+    .unwrap();
+    assert!(!std::fs::metadata(&wal).is_ok_and(|log| log.len() > 0));
+    let store = EngramStore::open(&fixture.descriptor).unwrap();
+    assert!(store.lost_commits_seen());
+    drop(store);
+    assert!(acknowledged.is_file());
 }
 
 #[tokio::test]
@@ -584,7 +598,12 @@ async fn no_write_permission_is_degraded_and_keeps_database_bytes() {
 async fn a_page_first_read_by_the_door_latches_damage_without_closing_the_store() {
     let fixture = Fixture::new();
     fixture.migrated();
+    assert!(!doctor::repair::has_damage_note(&fixture.dir.0));
     assert_late_damage(&fixture, RUNTIME_DAMAGE).await;
+    assert!(
+        doctor::repair::has_damage_note(&fixture.dir.0),
+        "a quick check of the doctor can't find this damage by itself"
+    );
 }
 
 #[tokio::test]

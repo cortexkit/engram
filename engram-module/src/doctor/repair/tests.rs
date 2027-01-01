@@ -112,6 +112,40 @@ fn repair_words_follow_only_the_counts_the_repair_reported() {
 }
 
 #[test]
+fn the_doctor_offers_each_kept_copy_by_itself_until_it_expires() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().canonicalize().unwrap();
+    let kept = data.join(notices::DAMAGED_COPIES);
+    let day = |ago: i64| {
+        let made = chrono::Utc::now() - chrono::Duration::days(ago);
+        made.format("%Y%m%dT%H%M%SZ").to_string()
+    };
+    let [expired, older, newer] = [31, 3, 2].map(|ago| {
+        let copy = kept.join(day(ago));
+        engram_core::private_fs::create_dir_all(&copy).unwrap();
+        fs::write(copy.join("store.db"), b"damaged").unwrap();
+        copy
+    });
+    for (chosen, offered) in [(&newer, 2), (&older, 1)] {
+        let mut findings = Vec::new();
+        copies::check(&data, &mut findings).unwrap();
+        assert_eq!(findings.len(), offered, "{findings:?}");
+        let name = chosen.file_name().unwrap().to_str().unwrap();
+        let finding = findings
+            .iter()
+            .find(|finding| finding.id().as_str().ends_with(&name.to_ascii_lowercase()))
+            .unwrap();
+        assert_eq!(
+            copies::delete(&data, finding),
+            FixOutcome::fixed(Vec::new()).unwrap()
+        );
+        assert!(!chosen.exists());
+        assert!(expired.exists(), "deleting it is the daemon's own work");
+    }
+    assert!(!older.exists());
+}
+
+#[test]
 fn expiry_leaves_a_fresh_copy_and_deletes_its_summary_with_it_after_thirty_days() {
     use cortexkit_store::repair::kept_damaged_copies;
     use std::time::Duration;

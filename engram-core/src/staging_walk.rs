@@ -786,3 +786,25 @@ fn walk_files_filtered(
     walked.pruned.sort();
     Ok(walked)
 }
+
+#[cfg(all(test, any(target_os = "macos", windows)))]
+mod tests {
+    use super::*;
+
+    /// A project's list can name a parent of this folder in another spelling.
+    #[test]
+    fn a_folder_that_stays_here_is_recognised_in_another_spelling() {
+        let tmp = std::env::temp_dir().join(format!("engram-spelling-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir(&tmp).unwrap();
+        let kept = tmp.join("damaged-store");
+        fs::create_dir(&kept).unwrap();
+        fs::write(kept.join("store.db"), b"damaged").unwrap();
+        let other = tmp.join("Damaged-Store");
+        let is_same = other.exists(); // Some disks tell the two names apart.
+        let dirs = BTreeSet::from([kept]);
+        assert_eq!(path_is_local_only(&other.join("store.db"), &dirs), is_same);
+        assert!(!path_is_local_only(&tmp.join("store.db"), &dirs));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+}
