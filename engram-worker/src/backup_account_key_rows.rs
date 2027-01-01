@@ -118,6 +118,13 @@ mod tests {
         rows.save_backup_account_key(device, signer, 0, None, other_key)
             .unwrap();
         assert_eq!(rows.backup_account_key(device).unwrap(), Some(key));
+        // This request still saw an older key than the one saved now.
+        rows.save_backup_account_key(device, signer, 0, Some([7; 16]), other_key)
+            .unwrap();
+        assert_eq!(rows.backup_account_key(device).unwrap(), Some(key));
+        rows.save_backup_account_key(device, signer, 0, Some(key), [8; 16])
+            .unwrap();
+        assert_eq!(rows.backup_account_key(device).unwrap(), Some([8; 16]));
         rows.apply(&[replace_roster(vec![other])]).unwrap();
         assert_eq!(rows.backup_account_key(device).unwrap(), None);
         assert_eq!(rows.backup_account_key(other).unwrap(), Some(other_key));
