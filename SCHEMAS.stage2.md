@@ -224,7 +224,7 @@ archive files of the old account still open here.
 | `waiting_for_person` | The vault is asking for confirmation. `confirmByMs` is when its question closes, in Unix milliseconds: two minutes after it was asked, or later if another question was open on this computer. |
 | `setting_up` | Checking the prerequisites, uploading, or resolving the outcome of an upload. |
 | `on` | Backup is enabled; a newly enabled computer starts its first backup immediately, except during a pause that a computer kept while it got back in. |
-| `needs_approval` | Another computer started the account's backup. Use approval or total-loss recovery rather than creating a new first record. `firstComputer` may contain `name` and `sinceMs` (Unix milliseconds); omit unknown values. |
+| `needs_approval` | Another computer started the account's backup. Use approval or total-loss recovery rather than creating a new first record. `firstComputer` may contain `name`, `sinceMs` (Unix milliseconds), and the computer's Connected Devices `fingerprint` (32 lowercase hex characters); omit unknown values. |
 | `removed` | This computer was in the backup and the account no longer lists it. Top level stays `failing` with `publish_device_not_enrolled`. `engram.backup_join` gets it back in. |
 | `keys_lost` | This computer is in the backup, and its Credential Vault answers that it has no backup keys. A vault that is locked, silent or just starting never leads here. Top level is `failing` with `keys_missing`. `engram.backup_join` gets it back in. `alone: true` means that the account lists no other computer, so only the recovery key helps (`engram.recover`). An earlier entry of this same computer doesn't count as another one. |
 | `copied` | Another computer backs up under this one's entry in the account, after a copied disk or a restored copy, so this one stopped. Top level is `failing` with `cloud_equivocation_detected` or `publish_cloud_equivocation_detected`. `engram.backup_join` gives this computer an entry of its own. |
@@ -292,9 +292,10 @@ eligible computer was found. `ready` means the computer answered that it is
 enrolled; `away` means it is not connected; `unavailable` means it is paired but
 could not answer about backup. Only `away` includes a known `lastSeenMs`. The
 list refreshes in the background; overview does not wait for it. An active join
-shows `setting_up`, then `waiting_for_person` with `waitingFor: {name}` and
+shows `setting_up`, then `waiting_for_person` with `waitingFor: {name, fingerprint?}` and
 `confirmByMs` from the card, then `setting_up` again after approval while keys
-are installed. As long as the card is open, this computer asks for the answer
+are installed. `waitingFor.fingerprint` is the approving computer's Connected Devices
+fingerprint (32 lowercase hex characters), omitted if unknown. As long as the card is open, this computer asks for the answer
 every five seconds. While it is `setting_up`, setup may carry the reason it is
 waiting: `computer_away` for the other computer, `vault_unavailable` for this
 computer's vault, for example because it is locked, `cloud_proxy_unreachable`,
@@ -405,8 +406,11 @@ operations.
 
 The approval card for an introduced computer has one more fact right after
 `Computer`: `Paired through`, with the introducer's name, or
-`Another of your computers` if it has none. The name is stored with the request,
-so a card that is filed again stays the same. The approver checks the pairing
+`Another of your computers` if it has none. If another paired computer on the same
+account or this computer has the same name after trimming and ignoring case, the
+card shows `Name · 28dd3344` using the named computer's own fingerprint, if known.
+The displayed names are stored with the request, so a card that is filed again
+stays the same. The approver checks the pairing
 again after the yes. Losing the introducer meanwhile changes nothing.
 `introduced-card.json` in `engram-module/contract-samples/engram-backup-join-v1`
 records how Engram files such a card.

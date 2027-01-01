@@ -260,6 +260,7 @@ async fn backup_join_way_back_samples_match_management_frames() {
         app.send(OVERVIEW, json!({})).await,
     );
     attempt.confirm_by_ms = Some(1_790_086_400_000);
+    attempt.fingerprint = Some("28dd3344abcdef000000000000000000".into());
     app.state.backup_setup.transition(attempt.progress(None));
     samples.add(
         "overview_removed_waiting",

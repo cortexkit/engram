@@ -1,6 +1,6 @@
 use super::super::list::{Blocker, Generation, GenerationPage, GenerationState};
 use super::{invalid, Cloud, Refusal};
-use crate::enrollment::device_name::{in_words, known_in_words};
+use crate::enrollment::device_name::{in_words, known_in_words, ApprovalName};
 use crate::{cloud, hex16, hex32};
 use engram_core::control::DELETE_GENERATIONS_MAX;
 use serde::{Deserialize, Serialize};
@@ -282,14 +282,21 @@ impl Plan {
         reply
     }
 
-    pub fn summary(&self, own: [u8; 16], own_name: Option<&str>) -> Result<String, Refusal> {
+    pub fn summary(
+        &self,
+        own: [u8; 16],
+        own_name: Option<&str>,
+        other_name: Option<&ApprovalName>,
+    ) -> Result<String, Refusal> {
         if self.removes_last {
             let points = match self.points.len() {
                 1 => "the last restore point".into(),
                 all => format!("all {all} restore points"),
             };
             // An unknown name gives the bare start of the computer's ID.
-            let name = in_words(&self.device, 80);
+            let name = other_name
+                .map(|name| name.quoted_to_fit(80))
+                .unwrap_or_else(|| in_words(&self.device, 80));
             let kind = if name.starts_with('"') {
                 ""
             } else {
@@ -307,7 +314,10 @@ impl Plan {
                 .filter(|name| name.chars().count() <= 38)
                 .map_or_else(|| device.clone(), |name| format!("{name} ({device})"))
         } else {
-            known_in_words(&self.device, 73).unwrap_or_else(|| device.clone())
+            other_name
+                .map(|name| name.quoted_to_fit(73))
+                .or_else(|| known_in_words(&self.device, 73))
+                .unwrap_or_else(|| device.clone())
         };
         let date = |ms| {
             i64::try_from(ms)
@@ -439,7 +449,7 @@ mod tests {
                 {"generation":260,"reason":"in_use"}, {"generation":261,"reason":"holds_last_copy"},
             ])
         );
-        let summary = plan.summary([0; 16], None).unwrap();
+        let summary = plan.summary([0; 16], None, None).unwrap();
         assert!(summary.len() <= 200 && summary.contains("Delete 256 restore points"));
         assert!(summary.contains(&"11".repeat(16)) && summary.contains("freeing up to"));
     }
@@ -474,12 +484,12 @@ mod tests {
         let plan = Plan::resolve(&query, 8, rows).unwrap();
         record("Hallway laptop");
         assert_eq!(
-            plan.summary([0; 16], None).unwrap(),
+            plan.summary([0; 16], None, None).unwrap(),
             "Delete 256 restore points of \"Hallway laptop\" from 1970-01-01 to 1970-01-01, \
              freeing up to 768.0 GB?"
         );
         record(&format!("Hallway {}", "x".repeat(56)));
-        let question = plan.summary([0; 16], None).unwrap();
+        let question = plan.summary([0; 16], None, None).unwrap();
         assert!(question.contains("of \"Hallway"), "{question}");
     }
 
@@ -586,21 +596,21 @@ mod tests {
             plan.removes_last = plan.covers(all);
             plan
         };
-        let one_of_two = picked(&[2], &all).summary([0; 16], None).unwrap();
+        let one_of_two = picked(&[2], &all).summary([0; 16], None, None).unwrap();
         assert!(
             one_of_two.starts_with("Delete 1 restore points of"),
             "{one_of_two}"
         );
         assert!(!one_of_two.contains("Nothing"), "{one_of_two}");
         assert_eq!(
-            picked(&[1, 2], &all).summary([0; 16], None).unwrap(),
+            picked(&[1, 2], &all).summary([0; 16], None, None).unwrap(),
             "Delete all 2 restore points of computer 11111111? \
              Nothing of that computer stays in the cloud."
         );
 
         all.get_mut(&1).unwrap().state = GenerationState::Removing;
         assert_eq!(
-            picked(&[2], &all).summary([0; 16], None).unwrap(),
+            picked(&[2], &all).summary([0; 16], None, None).unwrap(),
             "Delete the last restore point of computer 11111111? \
              Nothing of that computer stays in the cloud."
         );

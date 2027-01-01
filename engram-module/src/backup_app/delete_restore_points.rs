@@ -204,12 +204,22 @@ fn prepare(
             Some(approved) if approved.as_str() != Some(&digest) => Err(plan.changed()),
             _ if plan.is_empty() => Ok(plan.reply(Some(false))),
             Some(_) => {
-                learn_name(&cloud, plan.device);
+                let registration = learn_name(&cloud, plan.device);
                 let signer = cloud.ks.device_pseudonym;
                 let own_name = (plan.device == signer)
                     .then(|| device_name::own_name(state.keystore.as_ref(), &cloud.ks))
                     .flatten();
-                return confirm(plan, signer, own_name.as_deref());
+                let other_name = (plan.device != signer)
+                    .then(|| {
+                        device_name::disambiguated_for_approval(
+                            state,
+                            &cloud.ks.persisted(),
+                            plan.device,
+                            registration.as_ref(),
+                        )
+                    })
+                    .flatten();
+                return confirm(plan, signer, own_name.as_deref(), other_name.as_ref());
             }
             None => Err(invalid("viewDigest from the dry run is required")),
         }
@@ -221,17 +231,25 @@ fn prepare(
 
 /// The question says whose backups go. After a restart nothing may have read the
 /// names yet. A name that can't be read shows as the start of the computer's ID.
-fn learn_name(cloud: &Cloud, device: [u8; 16]) {
+fn learn_name(cloud: &Cloud, device: [u8; 16]) -> Option<engram_core::device_name::Registration> {
     if device == cloud.ks.device_pseudonym || device_name::known(&device).is_some() {
-        return;
+        return None;
     }
-    if let Ok(reply) = cloud.target.get_roster(&cloud.ks.account_id) {
-        device_name::roster_names(&cloud.ks, &reply);
-    }
+    let reply = cloud.target.get_roster(&cloud.ks.account_id).ok()?;
+    device_name::roster_metadata(&cloud.ks, &reply)
+        .remove(&device)?
+        .registration
 }
 
-fn confirm(plan: Plan, signer: [u8; 16], own_name: Option<&str>) -> Result<Prepared, Refusal> {
-    let summary = plan.summary(signer, own_name).map_err(Refusal::before)?;
+fn confirm(
+    plan: Plan,
+    signer: [u8; 16],
+    own_name: Option<&str>,
+    other_name: Option<&device_name::ApprovalName>,
+) -> Result<Prepared, Refusal> {
+    let summary = plan
+        .summary(signer, own_name, other_name)
+        .map_err(Refusal::before)?;
     Ok(Prepared::Confirm {
         plan,
         signer,

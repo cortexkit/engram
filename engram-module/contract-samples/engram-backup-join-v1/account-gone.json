@@ -113,6 +113,7 @@
           "requestKey": "request",
           "state": "waiting_for_person",
           "waitingFor": {
+            "fingerprint": "28dd3344abcdef000000000000000000",
             "name": "Home Desk"
           }
         },

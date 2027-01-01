@@ -2,7 +2,7 @@ use super::account_removal::{identity, Identity};
 use super::cloud_target::ensure_worker_token_resyncing;
 use crate::backup_join::ports::{account_computers_at, ComputerList};
 use crate::cloud::{CloudError, CloudTarget};
-use crate::keystore::{Keystore, KeystoreFile};
+use crate::keystore::{Keystore, KeystoreFile, PersistedState};
 use crate::operator_confirm::{quoted_to_fit, width, SUMMARY_LIMIT};
 use crate::EngramState;
 use engram_core::device_name::{
@@ -174,6 +174,49 @@ pub(crate) fn known_in_words(device: &[u8; 16], limit: usize) -> Option<String> 
     let taken = SUMMARY_LIMIT.saturating_sub(limit) + width(&id);
     let [name] = quoted_to_fit(taken, [name]);
     Some(name + &id)
+}
+
+pub(crate) struct ApprovalName {
+    name: String,
+    suffix: String,
+}
+
+impl ApprovalName {
+    pub(crate) fn quoted_to_fit(&self, limit: usize) -> String {
+        let reserved = SUMMARY_LIMIT.saturating_sub(limit) + width(&self.suffix);
+        let [mut name] = quoted_to_fit(reserved, [&self.name]);
+        name.insert_str(name.len() - 1, &self.suffix);
+        name
+    }
+}
+
+pub(crate) fn disambiguated_for_approval(
+    state: &EngramState,
+    enrollment: &PersistedState,
+    device: [u8; 16],
+    registration: Option<&Registration>,
+) -> Option<ApprovalName> {
+    let (name, other_backup_names) = {
+        let names = KNOWN_NAMES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let name = names.get(&device)?.clone();
+        let others: Vec<_> = enrollment
+            .roster_devices
+            .iter()
+            .filter(|(_, other)| *other != device)
+            .filter_map(|(_, other)| names.get(other).cloned())
+            .collect();
+        (name, others)
+    };
+    let suffix = state.account_removal.approval_name_suffix(
+        enrollment,
+        device,
+        &name,
+        registration,
+        other_backup_names,
+    )?;
+    Some(ApprovalName { name, suffix })
 }
 
 fn open_metadata(ks: &Keystore, record: &DeviceNameRecord) -> Option<ComputerMetadata> {

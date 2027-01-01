@@ -76,6 +76,12 @@ pub(super) struct FirstComputer {
         skip_serializing_if = "Option::is_none"
     )]
     pub(super) since_ms: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "crate::backup_join::ports::optional_fingerprint",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) fingerprint: Option<String>,
 }
 
 #[derive(Deserialize)]

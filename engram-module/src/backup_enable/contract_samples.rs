@@ -269,7 +269,21 @@ async fn backup_enable_samples_match_management_frames() {
                 first_computer: Some(Box::new(super::account::FirstComputer {
                     name: Some("Study computer".into()),
                     since_ms: Some(1_797_930_000_000),
+                    fingerprint: None,
                 })),
+                ..vault_refused("backup_exists", None)
+            },
+        ),
+        (
+            "needs_approval_with_fingerprint",
+            Setup {
+                first_computer: Some(Box::new(
+                    serde_json::from_value(json!({
+                        "name":"Studio", "at_ms":1_797_930_000_000_u64,
+                        "fingerprint":"28dd3344abcdef000000000000000000"
+                    }))
+                    .unwrap(),
+                )),
                 ..vault_refused("backup_exists", None)
             },
         ),

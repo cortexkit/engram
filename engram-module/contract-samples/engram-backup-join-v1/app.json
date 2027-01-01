@@ -22,6 +22,7 @@
           "requestKey": "request",
           "state": "waiting_for_person",
           "waitingFor": {
+            "fingerprint": "28dd3344abcdef000000000000000000",
             "name": "Home Desk"
           }
         }
@@ -102,6 +103,7 @@
           "requestKey": "request",
           "state": "waiting_for_person",
           "waitingFor": {
+            "fingerprint": "28dd3344abcdef000000000000000000",
             "name": "Home Desk"
           }
         }
@@ -215,6 +217,7 @@
           "requestKey": "request",
           "state": "waiting_for_person",
           "waitingFor": {
+            "fingerprint": "28dd3344abcdef000000000000000000",
             "name": "Home Desk"
           }
         }
@@ -511,7 +514,27 @@
           "requestKey": "request",
           "state": "waiting_for_person",
           "waitingFor": {
+            "fingerprint": "28dd3344abcdef000000000000000000",
             "name": "Home Desk"
+          }
+        },
+        "state": "off"
+      }
+    }
+  },
+  "overview_waiting_with_fingerprint": {
+    "frame": "response",
+    "method": "backup.overview",
+    "reply": {
+      "result": {
+        "sentence": "Backup is off on this computer.",
+        "setup": {
+          "confirmByMs": 1790086400000,
+          "requestKey": "request",
+          "state": "waiting_for_person",
+          "waitingFor": {
+            "fingerprint": "28dd3344abcdef000000000000000000",
+            "name": "Studio"
           }
         },
         "state": "off"

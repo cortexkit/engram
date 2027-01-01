@@ -46,7 +46,12 @@ fn tagged_tokens_and_exact_request_bindings_have_valid_fixture_signatures() {
         let claims: Value =
             serde_json::from_slice(&b64url_decode(signed.split_once('.').unwrap().1).unwrap())
                 .unwrap();
-        assert_eq!(claims["aud"], format!("cortexkit-account:backup-{name}"));
+        let audience = if name == "restore" {
+            "cortexkit-engram:restore".into()
+        } else {
+            format!("cortexkit-account:backup-{name}")
+        };
+        assert_eq!(claims["aud"], audience);
     }
     for name in ["email", "none", "repeat"] {
         let case = &vectors["cases"][name];
@@ -138,6 +143,9 @@ async fn replay_case(listener: tokio::net::TcpListener, case: Value) {
 #[tokio::test]
 async fn account_client_uses_the_tagged_requests_and_refusals() {
     let vectors: Value = serde_json::from_slice(VECTORS).unwrap();
+    assert!(vectors["cases"]
+        .get("get_backup_exists_fingerprint")
+        .is_some());
     for (name, case) in vectors["cases"].as_object().unwrap() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = Client::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -182,6 +190,18 @@ async fn account_client_uses_the_tagged_requests_and_refusals() {
                         .and_then(|v| v.name.as_deref()),
                     reply["first_computer"]["name"].as_str()
                 );
+                let expected_fingerprint = (name == "get_backup_exists_fingerprint")
+                    .then_some("02d449a31fbb267c8f352e9968a79e3e");
+                assert_eq!(
+                    reply["first_computer"]["fingerprint"].as_str(),
+                    expected_fingerprint,
+                    "{name}"
+                );
+                assert_eq!(
+                    value.first_computer.and_then(|v| v.fingerprint).as_deref(),
+                    expected_fingerprint,
+                    "{name}"
+                );
             }),
             ("POST", ENABLE_PATH) => {
                 let raw = data["body"].as_str().unwrap();
@@ -224,6 +244,15 @@ async fn account_client_uses_the_tagged_requests_and_refusals() {
                         send(request).await.map(|_| ())
                     }
                 }
+            }
+            ("POST", path @ "/v1/machine/token/challenge") => {
+                // This restore case shares the recording but has no typed backup-enable call.
+                let request = client
+                    .http
+                    .post(format!("{}{path}", client.base))
+                    .header("Content-Type", "application/json")
+                    .body(data["body"].as_str().unwrap().to_owned());
+                send(request).await.map(|_| ())
             }
             other => panic!("unknown tagged request: {other:?}"),
         };

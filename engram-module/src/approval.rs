@@ -179,6 +179,10 @@ impl RevokePlan {
     /// The other computers aren't mentioned: they get the changed keys from
     /// this one by themselves.
     fn question(&self) -> String {
+        self.question_with_name(None)
+    }
+
+    fn question_with_name(&self, name: Option<&enrollment::device_name::ApprovalName>) -> String {
         match self {
             Self::Remove {
                 target,
@@ -229,10 +233,12 @@ impl RevokePlan {
                 };
                 let words = |computer: &str| format!("{effect} {computer}{keys}{after}");
                 let room = SUMMARY_LIMIT.saturating_sub(width(&words("")));
-                let computer = hex_to_16(target).map_or_else(
-                    || target.clone(),
-                    |device| enrollment::device_name::in_words(&device, room),
-                );
+                let computer = name.map(|name| name.quoted_to_fit(room)).unwrap_or_else(|| {
+                    hex_to_16(target).map_or_else(
+                        || target.clone(),
+                        |device| enrollment::device_name::in_words(&device, room),
+                    )
+                });
                 words(&computer)
             }
             Self::FinishRotation(_, SealPlan::Code) => {
@@ -517,7 +523,18 @@ fn prepare_revoke_prompt(
             state.vault_key_for_question(params, &enrollment.state, vault)?;
         }
     }
-    let question = summary(plan.question())?;
+    let name = match &plan {
+        RevokePlan::Remove { target, .. } => hex_to_16(target).and_then(|device| {
+            enrollment::device_name::disambiguated_for_approval(
+                state,
+                &enrollment.state,
+                device,
+                None,
+            )
+        }),
+        _ => None,
+    };
+    let question = summary(plan.question_with_name(name.as_ref()))?;
     Ok((plan, question))
 }
 

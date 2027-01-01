@@ -50,6 +50,54 @@ struct Round {
 }
 
 impl AccountRemoval {
+    pub(super) fn approval_name_suffix(
+        &self,
+        enrollment: &crate::keystore::PersistedState,
+        device: Device,
+        name: &str,
+        registration: Option<&Registration>,
+        other_backup_names: impl IntoIterator<Item = String>,
+    ) -> Option<String> {
+        let current = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A stale inventory can only change the label. The operation still acts
+        // on the backup's device ID, never on a name or Connected Devices entry.
+        let list = current
+            .as_ref()
+            .filter(|view| {
+                view.identity
+                    == (
+                        enrollment.account_id,
+                        enrollment.keyset_id,
+                        enrollment.device_pseudonym,
+                    )
+            })?
+            .list
+            .as_ref()?;
+        let expected = registration
+            .map(fingerprint_of_registration)
+            .or_else(|| enrollment.first_account_registrations().remove(&device))?;
+        let mut matches = list.same_account().filter(|row| {
+            row.registration()
+                .is_some_and(|registration| fingerprint_of_registration(&registration) == expected)
+        });
+        let target = matches.next()?;
+        if matches.next().is_some()
+            || !crate::backup_join::ports::valid_fingerprint(&target.fingerprint)
+        {
+            return None;
+        }
+        let suffix = crate::backup_join::ports::name_suffix(
+            name,
+            Some(&target.fingerprint),
+            list.other_names(&target.fingerprint)
+                .chain(other_backup_names),
+        );
+        Some(suffix.unwrap_or_default())
+    }
+
     pub(crate) fn leaves_with_account(&self, ks: &Keystore, registration: &Registration) -> bool {
         self.0
             .lock()

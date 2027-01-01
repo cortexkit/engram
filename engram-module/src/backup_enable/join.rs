@@ -9,7 +9,7 @@ use crate::{
         request_keys::{Answer, Refusal, RequestKey, Scope},
     },
     backup_join::{
-        ports::{ListedComputer, LiveModules, Modules, RETRY_AFTER_MS},
+        ports::{valid_fingerprint, ListedComputer, LiveModules, Modules, RETRY_AFTER_MS},
         REQUEST, STATUS,
     },
     enrollment::{
@@ -66,6 +66,8 @@ enum ComputerState {
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub(super) struct WaitingFor {
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
 }
 
 // Saved in the request-key ledger, so an update can meet one written by an older
@@ -77,6 +79,8 @@ pub(super) struct Attempt {
     named: Option<String>,
     computer: String,
     name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
     started_ms: u64,
     account: Option<[u8; 16]>,
     request: Option<String>,
@@ -111,6 +115,7 @@ impl Attempt {
             named: None,
             computer: String::new(),
             name: None,
+            fingerprint: None,
             started_ms: now_ms(),
             account: calls::enrolled_account(state),
             request: None,
@@ -146,6 +151,7 @@ impl Attempt {
                 setup.confirm_by_ms = NonZeroU64::new(deadline);
                 setup.waiting_for = Some(Box::new(WaitingFor {
                     name: self.name.clone().unwrap_or_else(|| "Computer".into()),
+                    fingerprint: self.fingerprint.clone(),
                 }));
             }
         }
@@ -416,6 +422,7 @@ fn start_locked(
         named,
         computer,
         name: pick.map(|row| row.name.clone()),
+        fingerprint: None,
         started_ms: now_ms(),
         account: None,
         request: None,
@@ -867,8 +874,11 @@ async fn step(
                 keep_waiting(state, attempt, None)
             });
         }
-        if attempt.name.is_none() {
-            attempt.name = Some(computer.display_name());
+        let fingerprint =
+            valid_fingerprint(&computer.fingerprint).then(|| computer.fingerprint.clone());
+        if attempt.name.is_none() || attempt.fingerprint != fingerprint {
+            attempt.name.get_or_insert_with(|| computer.display_name());
+            attempt.fingerprint = fingerprint;
             advance(scope, pending, attempt)?;
         }
         if attempt.account.is_none() {

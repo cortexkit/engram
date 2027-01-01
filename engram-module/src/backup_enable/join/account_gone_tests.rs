@@ -76,6 +76,7 @@ fn started_elsewhere() -> Setup {
         first_computer: Some(Box::new(FirstComputer {
             name: Some("Study computer".into()),
             since_ms: Some(1_797_930_000_000),
+            fingerprint: None,
         })),
         ..Setup::new(State::NeedsApproval)
     }
@@ -230,6 +231,7 @@ async fn backup_join_account_gone_samples_match_management_frames() {
     let state = Arc::clone(&app.state);
     assert!(journal(&state).unwrap().is_some(), "the attempt goes on");
     attempt.confirm_by_ms = Some(1_790_086_400_000);
+    attempt.fingerprint = Some("28dd3344abcdef000000000000000000".into());
     app.state.backup_setup.transition(attempt.progress(None));
     samples.add(
         "overview_waiting",

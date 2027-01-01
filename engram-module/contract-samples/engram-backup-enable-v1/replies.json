@@ -408,6 +408,26 @@
         }
       }
     },
+    "needs_approval_with_fingerprint": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "sentence": "Backup is off on this computer.",
+          "setup": {
+            "firstComputer": {
+              "fingerprint": "28dd3344abcdef000000000000000000",
+              "name": "Studio",
+              "sinceMs": 1797930000000
+            },
+            "quotaBytes": 50000000000,
+            "requestKey": "example-setup",
+            "state": "needs_approval"
+          },
+          "state": "off"
+        }
+      }
+    },
     "needs_credit": {
       "frame": "response",
       "method": "backup.overview",

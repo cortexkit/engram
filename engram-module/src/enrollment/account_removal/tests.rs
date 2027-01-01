@@ -74,6 +74,55 @@ fn both_registration_members_must_match_without_a_machine_id_fallback() {
 }
 
 #[test]
+fn approval_suffix_uses_only_a_unique_registration_in_the_enrollments_cached_inventory() {
+    let ks = super::super::recovery_seal::vault_genesis(
+        [0x15; 16],
+        None,
+        super::super::recovery_seal::RecoverySealKey {
+            id: [0x16; 16],
+            key: zeroize::Zeroizing::new([0x17; 32]),
+        },
+    )
+    .unwrap();
+    let enrollment = ks.persisted();
+    let cached = AccountRemoval::default();
+    let target = metadata(FINGERPRINT, REGISTRATION).registration.unwrap();
+    let row = |id| {
+        json!({
+            "fingerprint": FINGERPRINT, "enrollment_id": id, "machine_id": MACHINE,
+            "name": "Studio", "same_account": true, "verified_by_person": true
+        })
+    };
+    let suffix = |enrollment: &crate::keystore::PersistedState, others| {
+        cached.approval_name_suffix(enrollment, TRAVEL, "Studio", Some(&target), others)
+    };
+    assert_eq!(suffix(&enrollment, vec!["Studio".into()]), None);
+
+    cached.observe(&ks, Some(account(json!([]), json!([row(NEW)]))), 1);
+    assert_eq!(suffix(&enrollment, vec!["Studio".into()]), None);
+
+    cached.observe(&ks, Some(account(json!([]), json!([row(REGISTRATION)]))), 2);
+    assert_eq!(suffix(&enrollment, Vec::new()).as_deref(), Some(""));
+    assert_eq!(
+        suffix(&enrollment, vec!["sTuDiO".into()]).as_deref(),
+        Some(" · 648aa5c5")
+    );
+    let mut other_enrollment = enrollment.clone();
+    other_enrollment.account_id = [0x18; 16];
+    assert_eq!(suffix(&other_enrollment, vec!["Studio".into()]), None);
+
+    cached.observe(
+        &ks,
+        Some(account(
+            json!([]),
+            json!([row(REGISTRATION), row(REGISTRATION)]),
+        )),
+        3,
+    );
+    assert_eq!(suffix(&ks.persisted(), vec!["Studio".into()]), None);
+}
+
+#[test]
 fn a_same_account_registration_with_a_new_id_stops_an_older_removal() {
     let records = BTreeMap::from([(TRAVEL, metadata(FINGERPRINT, REGISTRATION))]);
     let removed = json!([removal(FINGERPRINT, REGISTRATION)]);

@@ -7,8 +7,8 @@ use engram_store::{BackupJoinOffer, BackupJoinPhase as Phase, EngramStore};
 use serde_json::{json, Value};
 
 fn card(offer: &BackupJoinOffer, remaining: u64) -> Value {
-    // Dedup compares display content too. A rename must not replace the card
-    // when the first filing reply is lost.
+    // Dedup compares display content too. Reuse the labels saved before filing,
+    // even if a rename or a new pairing has made a name ambiguous since then.
     let here = &offer.approver_name;
     let peer = &offer.requester_name;
     let mut facts = vec![json!({"label": "Computer", "value": peer})];

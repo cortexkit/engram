@@ -95,6 +95,47 @@
           "body": "{\"jwt\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJkZXZpY2UiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxMSIsImlhdCI6MTc5NzkzMDAwMCwiZXhwIjoxNzk3OTMwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDpiYWNrdXAtcmVhZCIsImp0aSI6IjAxTUFFRk43TTBaOTE3TU5HWldaOVAyRktIIn0.tvPV1ezS5_FBETkMqB7DR3UqmTywUHu49nGI6oqQ3c3S82nKuXTjXNmNtjuODSkHvKiAQSxfB-bN-7Dgrxi2CQ\"}"
         }
       }
+    },
+    "restore": {
+      "challenge": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/machine/token/challenge",
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body": "{\"key_id\":\"00000000000000000000000011\",\"aud\":\"cortexkit-engram:restore\"}"
+        },
+        "reply": {
+          "status": 200,
+          "headers": {
+            "content-type": "application/json",
+            "cache-control": "no-store",
+            "referrer-policy": "no-referrer"
+          },
+          "body": "{\"challenge\":\"eyJhY2NvdW50IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJhY2NvdW50X3NlcSI6MSwiYXVkIjoiY29ydGV4a2l0LWVuZ3JhbTpyZXN0b3JlIiwiZXhwaXJlc19hdF9tcyI6MTc5NzkzMDMwMDAwMCwiaXNzdWVkX2F0X21zIjoxNzk3OTMwMDAwMDAwLCJrZXlfZmluZ2VycHJpbnQiOiIzOWY3MTNkMGE2NDQyNTNmMDQ1Mjk0MjFiOWY1MWI5YjA4OTc5ZDA4Mjk1OTU5YzRmMzk5MGVlNjE3ZjUxMzlmIiwia2V5X2lkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTEiLCJrZXlfc2VxIjoxLCJraWQiOiJ2MSIsIm5vbmNlIjoibkt3bGNlVEM0RHA1ZEFRWWNwUXBiaFVBbkE2SWdULU1sTDY3RmNURFR4WSIsInB1cnBvc2UiOiJ3b3JrZXJfdG9rZW4iLCJ2IjoxfQ.DqwfdReNwF1yr80jd2S4LUih2xFNEVU_AWZBx8Fv4qo\",\"expires_at_ms\":1797930300000}"
+        }
+      },
+      "transcript": "cortexkit-device-auth|v1|account.cortexkit.io|00000000000000000000000001|00000000000000000000000011|eyJhY2NvdW50IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJhY2NvdW50X3NlcSI6MSwiYXVkIjoiY29ydGV4a2l0LWVuZ3JhbTpyZXN0b3JlIiwiZXhwaXJlc19hdF9tcyI6MTc5NzkzMDMwMDAwMCwiaXNzdWVkX2F0X21zIjoxNzk3OTMwMDAwMDAwLCJrZXlfZmluZ2VycHJpbnQiOiIzOWY3MTNkMGE2NDQyNTNmMDQ1Mjk0MjFiOWY1MWI5YjA4OTc5ZDA4Mjk1OTU5YzRmMzk5MGVlNjE3ZjUxMzlmIiwia2V5X2lkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTEiLCJrZXlfc2VxIjoxLCJraWQiOiJ2MSIsIm5vbmNlIjoibkt3bGNlVEM0RHA1ZEFRWWNwUXBiaFVBbkE2SWdULU1sTDY3RmNURFR4WSIsInB1cnBvc2UiOiJ3b3JrZXJfdG9rZW4iLCJ2IjoxfQ.DqwfdReNwF1yr80jd2S4LUih2xFNEVU_AWZBx8Fv4qo|cortexkit-engram:restore",
+      "token": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/machine/token",
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body": "{\"key_id\":\"00000000000000000000000011\",\"aud\":\"cortexkit-engram:restore\",\"challenge\":\"eyJhY2NvdW50IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJhY2NvdW50X3NlcSI6MSwiYXVkIjoiY29ydGV4a2l0LWVuZ3JhbTpyZXN0b3JlIiwiZXhwaXJlc19hdF9tcyI6MTc5NzkzMDMwMDAwMCwiaXNzdWVkX2F0X21zIjoxNzk3OTMwMDAwMDAwLCJrZXlfZmluZ2VycHJpbnQiOiIzOWY3MTNkMGE2NDQyNTNmMDQ1Mjk0MjFiOWY1MWI5YjA4OTc5ZDA4Mjk1OTU5YzRmMzk5MGVlNjE3ZjUxMzlmIiwia2V5X2lkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTEiLCJrZXlfc2VxIjoxLCJraWQiOiJ2MSIsIm5vbmNlIjoibkt3bGNlVEM0RHA1ZEFRWWNwUXBiaFVBbkE2SWdULU1sTDY3RmNURFR4WSIsInB1cnBvc2UiOiJ3b3JrZXJfdG9rZW4iLCJ2IjoxfQ.DqwfdReNwF1yr80jd2S4LUih2xFNEVU_AWZBx8Fv4qo\",\"sig_hex\":\"caa310125c5b3e1e20742e8611d16e18e52a604e02eb0065dc9524358bf1a40c9f163a3511b745b8b0500acb06d51a3f5ba7f643fa9570106d19596b38bb4403\"}"
+        },
+        "reply": {
+          "status": 200,
+          "headers": {
+            "content-type": "application/json",
+            "cache-control": "no-store",
+            "referrer-policy": "no-referrer"
+          },
+          "body": "{\"jwt\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJkZXZpY2UiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxMSIsImlhdCI6MTc5NzkzMDAwMCwiZXhwIjoxNzk3OTMwOTAwLCJhdWQiOiJjb3J0ZXhraXQtZW5ncmFtOnJlc3RvcmUiLCJqdGkiOiIwMU1BRUZON00wUzhXVjExV0IzWTc1NVYxOCJ9.mq0-RNSAuBgR1eWHgdLxkSyITqdoUgT5MK-nP0_S6sphrQVUmBEvs9u5BRvXXaGowSuWUDakBY3iy9NRWw6QAQ\"}"
+        }
+      }
     }
   },
   "cases": {
@@ -510,6 +551,102 @@
         },
         "body": "{\"refusal\":\"backup_exists\",\"first_computer\":{\"name\":\"Study computer\",\"at_ms\":1797930000000}}"
       }
+    },
+    "get_backup_exists_fingerprint": {
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/backup-enable",
+        "headers": {
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJkZXZpY2UiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxMSIsImlhdCI6MTc5NzkzMDAwMCwiZXhwIjoxNzk3OTMwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDpiYWNrdXAtcmVhZCIsImp0aSI6IjAxTUFFRk43TTBaOTE3TU5HWldaOVAyRktIIn0.tvPV1ezS5_FBETkMqB7DR3UqmTywUHu49nGI6oqQ3c3S82nKuXTjXNmNtjuODSkHvKiAQSxfB-bN-7Dgrxi2CQ"
+        },
+        "body": ""
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer"
+        },
+        "body": "{\"refusal\":\"backup_exists\",\"first_computer\":{\"name\":\"Study computer\",\"at_ms\":1797930000000,\"fingerprint\":\"02d449a31fbb267c8f352e9968a79e3e\"}}"
+      }
+    },
+    "not_invited": {
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/backup-enable",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDIiLCJkZXZpY2UiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxMiIsImF1ZCI6ImNvcnRleGtpdC1hY2NvdW50OmJhY2t1cC1lbmFibGUiLCJqdGkiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEyMSIsImlhdCI6MTc5NzkzMDAwMCwiZXhwIjoxNzk3OTMwMzAwfQ.LA5V6Qo5oFGdPxX2iEybukOLT1WusplDgS7DtMQw1sojQjefxK4AAE55yd8_rRTfhb8zs3wTwqsHuRJ3N1lnCA"
+        },
+        "body": "{\"wrapper_locator\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"wrapper_ct_hash\":\"ISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISE\",\"genesis_hash\":\"QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE\"}"
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer"
+        },
+        "body": "{\"error\":\"not_invited\"}"
+      }
+    },
+    "get_not_invited": {
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/backup-enable",
+        "headers": {
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDIiLCJkZXZpY2UiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxMiIsImF1ZCI6ImNvcnRleGtpdC1hY2NvdW50OmJhY2t1cC1yZWFkIiwianRpIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxMjIiLCJpYXQiOjE3OTc5MzAwMDAsImV4cCI6MTc5NzkzMDkwMH0.Th_KgCCHsnfBQQJpbNLBJV_-bZQHKy9gBPS94uDLSS-cM9E_zkh3uEMMpDGh4xZYV5_sGFkpzqsG1CScCWfpAA"
+        },
+        "body": ""
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer"
+        },
+        "body": "{\"refusal\":\"not_invited\",\"first_computer\":null}"
+      }
+    },
+    "get_restore_auth_failed": {
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/backup-enable",
+        "headers": {
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJkZXZpY2UiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxMSIsImlhdCI6MTc5NzkzMDAwMCwiZXhwIjoxNzk3OTMwOTAwLCJhdWQiOiJjb3J0ZXhraXQtZW5ncmFtOnJlc3RvcmUiLCJqdGkiOiIwMU1BRUZON00wUzhXVjExV0IzWTc1NVYxOCJ9.mq0-RNSAuBgR1eWHgdLxkSyITqdoUgT5MK-nP0_S6sphrQVUmBEvs9u5BRvXXaGowSuWUDakBY3iy9NRWw6QAQ"
+        },
+        "body": ""
+      },
+      "reply": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer"
+        },
+        "body": "{\"error\":\"auth_failed\"}"
+      }
+    },
+    "restore_deletion_pending": {
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/token/challenge",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"key_id\":\"00000000000000000000000011\",\"aud\":\"cortexkit-engram:restore\"}"
+      },
+      "reply": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer"
+        },
+        "body": "{\"error\":\"account_deletion_pending\"}"
+      }
     }
   },
   "rpc": {
@@ -574,6 +711,85 @@
         "ok": false,
         "status": 409,
         "code": "account_not_active"
+      }
+    }
+  },
+  "computer_counts": {
+    "active": {
+      "args": [
+        "00000000000000000000000001",
+        "00000000000000000000000011"
+      ],
+      "reply": {
+        "ok": true,
+        "counts": true,
+        "deletion_asked": false
+      }
+    },
+    "removed": {
+      "args": [
+        "00000000000000000000000003",
+        "00000000000000000000000013"
+      ],
+      "reply": {
+        "ok": true,
+        "counts": false,
+        "deletion_asked": false
+      }
+    },
+    "of_another_account": {
+      "args": [
+        "00000000000000000000000002",
+        "00000000000000000000000011"
+      ],
+      "reply": {
+        "ok": true,
+        "counts": false,
+        "deletion_asked": false
+      }
+    },
+    "account_deleted": {
+      "args": [
+        "00000000000000000000000004",
+        "00000000000000000000000014"
+      ],
+      "reply": {
+        "ok": true,
+        "counts": false,
+        "deletion_asked": false
+      }
+    },
+    "account_not_active": {
+      "args": [
+        "00000000000000000000000005",
+        "00000000000000000000000015"
+      ],
+      "reply": {
+        "ok": true,
+        "counts": false,
+        "deletion_asked": false
+      }
+    },
+    "bad_request": {
+      "args": [
+        "00000000000000000000000001",
+        "not an id"
+      ],
+      "reply": {
+        "ok": false,
+        "status": 400,
+        "code": "bad_request"
+      }
+    },
+    "deletion_asked": {
+      "args": [
+        "00000000000000000000000001",
+        "00000000000000000000000011"
+      ],
+      "reply": {
+        "ok": true,
+        "counts": true,
+        "deletion_asked": true
       }
     }
   }

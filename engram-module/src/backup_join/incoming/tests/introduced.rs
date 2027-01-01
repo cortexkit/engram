@@ -221,22 +221,96 @@ async fn card_of_a_computer_that_a_person_verified_names_no_introducer() {
 }
 
 #[tokio::test]
+async fn join_card_disambiguates_only_the_introducer_when_only_its_name_is_shared() {
+    let f = fixture("engram_introduced");
+    {
+        let mut roster = f.double.roster.lock().unwrap();
+        roster["self"]["name"] = json!("Studio");
+        let computers = roster["computers"].as_array_mut().unwrap();
+        computers[0]["name"] = json!("Desk");
+        computers[1]["name"] = json!("Laptop");
+        computers[1]["introduced_by"]["name"] = json!("Desk");
+        computers.push(json!({
+            "machine_id":"44444444444444444444444444444444",
+            "fingerprint":"28dd3344abcdef000000000000000000",
+            "name":"  dEsK ","same_account":true,"verified_by_person":true
+        }));
+        computers.push(json!({
+            "machine_id":"55555555555555555555555555555555",
+            "fingerprint":"ffdd3344abcdef000000000000000000",
+            "name":"Laptop","same_account":false,"verified_by_person":true
+        }));
+    }
+    ask(&f).await.unwrap();
+    let card = filed(&f).remove(0);
+    assert_eq!(card["target"]["label"], "Laptop");
+    assert_eq!(card["facts"][1]["value"], "Desk · 75877bb4");
+    assert_eq!(
+        card["facts"][3]["value"],
+        "Studio keeps backing up as before"
+    );
+}
+
+#[tokio::test]
+async fn filed_join_card_survives_a_later_name_collision_and_accepts_its_answer() {
+    for lost_reply in [false, true] {
+        let f = fixture("engram_introduced");
+        f.double.roster.lock().unwrap()["self"]["name"] = json!("Studio");
+        f.double.cards.lock().unwrap().lose_filing_reply = lost_reply;
+        assert_eq!(ask(&f).await.is_err(), lost_reply);
+        let first = filed(&f).remove(0);
+        let id = f.double.cards.lock().unwrap().live.as_ref().unwrap()["elicitation_id"].clone();
+        f.double.roster.lock().unwrap()["computers"][0]["name"] = json!("Studio");
+
+        assert_eq!(ask(&f).await.unwrap()["state"], "waiting_for_person");
+        let attempts = filed(&f);
+        assert_eq!(attempts, vec![first; if lost_reply { 2 } else { 1 }]);
+        assert_eq!(
+            f.double.cards.lock().unwrap().live.as_ref().unwrap()["elicitation_id"],
+            id
+        );
+        say_yes(&f);
+        assert_eq!(join_after_yes(&f).await["approveBlob"], "sealed");
+    }
+}
+
+#[tokio::test]
 async fn introduced_card_samples_match_management_frames() {
     let mut filings = std::collections::BTreeMap::new();
-    for (sample, case) in [
-        ("introduced", "engram_introduced"),
-        ("introducer_without_name", "engram_introducer_without_name"),
+    for (sample, case, asking_name) in [
+        ("introduced", "engram_introduced", "Laptop"),
+        (
+            "introducer_without_name",
+            "engram_introducer_without_name",
+            "Laptop",
+        ),
+        ("same_name", "engram_introduced", "Studio"),
     ] {
         let f = fixture(case);
         f.double.roster.lock().unwrap()["self"]["name"] = json!("Studio");
         change(&f, |row| {
-            row["name"] = json!("Laptop");
+            row["name"] = json!(asking_name);
             if let Some(name) = row["introduced_by"].get_mut("name") {
                 *name = json!("Desk");
             }
         });
         ask(&f).await.unwrap();
         let params = filed(&f).remove(0);
+        if sample == "same_name" {
+            assert_eq!(params["prompt"], "Let Studio · 648aa5c5 use your backups?");
+            assert_eq!(params["target"]["label"], "Studio · 648aa5c5");
+            assert_eq!(params["facts"][0]["value"], "Studio · 648aa5c5");
+            assert_eq!(params["facts"][1]["value"], "Desk");
+            assert_eq!(
+                params["facts"][3]["value"],
+                "Studio · a0289810 keeps backing up as before"
+            );
+            assert_eq!(params["options"][0]["detail"], "Studio · 648aa5c5 starts backing up too, and your storage limit then counts for both");
+            assert_eq!(
+                params["no_answer"],
+                "Studio · 648aa5c5 can't use your backups. You can ask again."
+            );
+        }
         filings.insert(
             sample,
             json!({"method": "consent.request", "params": params}),

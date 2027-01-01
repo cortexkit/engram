@@ -37,6 +37,43 @@ fn storage_price_floors_after_markup_and_keeps_decimal_credit_exact() {
     assert_eq!(credit("prepaid", "2098-01-01T00:00:00Z", 25).offer(1), None);
 }
 
+#[test]
+fn first_computer_fingerprint_is_optional_and_ignores_invalid_values() {
+    let fingerprint = "28dd3344abcdef000000000000000000";
+    let original = json!({"name":"Study","sinceMs":42});
+    let check = |value: Value, expected: Value| {
+        let eligibility: Eligibility = serde_json::from_value(json!({
+            "refusal":"backup_exists",
+            "first_computer":{"name":"Study","at_ms":42,"fingerprint": value}
+        }))
+        .unwrap();
+        assert!(matches!(
+            eligibility.refusal,
+            Some(EarlyRefusal::BackupExists)
+        ));
+        assert_eq!(
+            serde_json::to_value(eligibility.first_computer).unwrap(),
+            expected
+        );
+    };
+    for invalid in [
+        Value::Null,
+        json!(123),
+        json!({}),
+        json!(""),
+        json!("28dd3344"),
+        json!(fingerprint.to_uppercase()),
+        json!(format!("{fingerprint}0")),
+        json!(fingerprint.replace('a', "g")),
+    ] {
+        check(invalid, original.clone());
+    }
+    check(
+        json!(fingerprint),
+        json!({"name":"Study","sinceMs":42,"fingerprint":fingerprint}),
+    );
+}
+
 #[tokio::test]
 async fn account_exchange_sends_exact_binding_and_keeps_refusal() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

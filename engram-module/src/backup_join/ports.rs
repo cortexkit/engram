@@ -75,6 +75,8 @@ impl RemovedComputer {
 #[derive(Deserialize)]
 struct Introducer {
     name: Option<String>,
+    #[serde(default, deserialize_with = "optional_fingerprint")]
+    fingerprint: Option<String>,
 }
 
 /// A name that is safe to show on one line, or `None` if nothing is left of it.
@@ -91,6 +93,35 @@ fn clean_name(name: Option<&str>) -> Option<String> {
         .collect();
     let name = name.trim();
     (!name.is_empty()).then(|| name.into())
+}
+
+pub(crate) fn valid_fingerprint(fingerprint: &str) -> bool {
+    fingerprint.len() == 32
+        && fingerprint
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn optional_fingerprint<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(value) if valid_fingerprint(&value) => Some(value),
+        _ => None,
+    })
+}
+
+pub(crate) fn name_suffix(
+    name: &str,
+    fingerprint: Option<&str>,
+    other_names: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Option<String> {
+    let fingerprint = fingerprint.filter(|value| valid_fingerprint(value))?;
+    let name = name.trim().to_lowercase();
+    other_names
+        .into_iter()
+        .any(|other| other.as_ref().trim().to_lowercase() == name)
+        .then(|| format!(" · {}", &fingerprint[..8]))
 }
 
 impl ListedComputer {
@@ -135,26 +166,67 @@ impl ListedComputer {
         clean_name(self.name.as_deref()).unwrap_or_else(|| "Computer".into())
     }
 
+    pub(crate) fn registration(&self) -> Option<Registration> {
+        Registration::from_parts(&self.fingerprint, self.enrollment_id.as_deref()?)
+    }
+
+    pub(super) fn approval_name(&self, list: &ComputerList) -> String {
+        list.approval_name(self.name.as_deref(), Some(&self.fingerprint), "Computer")
+    }
+
     /// The name of the computer that introduced this one, as the approval card
     /// shows it. `None` for a computer that a person compared codes with here.
-    pub(super) fn paired_through(&self) -> Option<String> {
+    pub(super) fn paired_through(&self, list: &ComputerList) -> Option<String> {
         if self.verified_by_person == Some(true) {
             return None;
         }
         self.introduced_by.as_ref().map(|introducer| {
-            clean_name(introducer.name.as_deref())
-                .unwrap_or_else(|| "Another of your computers".into())
+            list.approval_name(
+                introducer.name.as_deref(),
+                introducer.fingerprint.as_deref(),
+                "Another of your computers",
+            )
         })
     }
 }
 
 impl ComputerList {
+    pub(crate) fn same_account(&self) -> impl Iterator<Item = &ListedComputer> {
+        std::iter::once(&self.here).chain(self.computers.iter().filter(|row| row.eligible()))
+    }
+
+    pub(crate) fn other_names<'a>(
+        &'a self,
+        fingerprint: &'a str,
+    ) -> impl Iterator<Item = String> + 'a {
+        self.same_account()
+            .filter(move |row| row.fingerprint != fingerprint)
+            .filter_map(|row| clean_name(row.name.as_deref()))
+    }
+
+    fn approval_name(
+        &self,
+        name: Option<&str>,
+        fingerprint: Option<&str>,
+        fallback: &str,
+    ) -> String {
+        let Some(mut name) = clean_name(name) else {
+            return fallback.into();
+        };
+        if let Some(suffix) =
+            fingerprint.and_then(|fp| name_suffix(&name, Some(fp), self.other_names(fp)))
+        {
+            name.push_str(&suffix);
+        }
+        name
+    }
+
     pub(crate) fn self_name(&self) -> Option<String> {
         clean_name(self.here.name.as_deref())
     }
 
     pub(crate) fn self_registration(&self) -> Option<Registration> {
-        Registration::from_parts(&self.here.fingerprint, self.here.enrollment_id.as_deref()?)
+        self.here.registration()
     }
 
     pub(crate) fn rejoined(&self, registration: &Registration) -> bool {
@@ -346,3 +418,32 @@ fn read_computers(reply: Value) -> Result<ComputerList, Refusal> {
 #[cfg(test)]
 #[path = "computers_read_tests.rs"]
 mod computers_read_tests;
+
+#[cfg(test)]
+mod name_suffix_tests {
+    use super::name_suffix;
+
+    const FP: &str = "28dd3344abcdef000000000000000000";
+
+    #[test]
+    fn equal_names_get_the_fingerprint_characters_and_different_names_do_not() {
+        assert_eq!(
+            name_suffix("Studio", Some(FP), ["Studio"]).as_deref(),
+            Some(" · 28dd3344")
+        );
+        assert_eq!(name_suffix("Studio", Some(FP), ["Desk"]), None);
+    }
+
+    #[test]
+    fn case_and_surrounding_whitespace_do_not_distinguish_names() {
+        assert_eq!(
+            name_suffix(" Étude ", Some(FP), ["\tétUDE\n"]).as_deref(),
+            Some(" · 28dd3344")
+        );
+    }
+
+    #[test]
+    fn unknown_fingerprint_gives_no_suffix() {
+        assert_eq!(name_suffix("Studio", None, ["Studio"]), None);
+    }
+}

@@ -16,6 +16,7 @@ pub(super) fn attempt() -> Attempt {
         named: Some(COMPUTER.into()),
         computer: COMPUTER.into(),
         name: Some("Other desk".into()),
+        fingerprint: None,
         started_ms: now_ms(),
         account: None,
         request: None,
@@ -178,6 +179,27 @@ fn backup_join_only_reports_away_before_the_card_and_keeps_its_deadline() {
     assert_eq!(
         calls::reply(terminal(&json!({"state":"not_found"})).unwrap())["setup"]["reason"],
         "interrupted"
+    );
+}
+
+#[test]
+fn waiting_for_passes_on_a_saved_fingerprint_and_accepts_an_older_attempt() {
+    let mut attempt = attempt();
+    attempt.confirm_by_ms = Some(42);
+    let legacy = serde_json::to_value(&attempt).unwrap();
+    assert!(legacy.get("fingerprint").is_none());
+    let mut attempt: Attempt = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        calls::reply(attempt.progress(None))["setup"]["waitingFor"],
+        json!({"name":"Other desk"})
+    );
+
+    let fingerprint = "28dd3344abcdef000000000000000000";
+    attempt.fingerprint = Some(fingerprint.into());
+    let attempt: Attempt = serde_json::from_value(serde_json::to_value(&attempt).unwrap()).unwrap();
+    assert_eq!(
+        calls::reply(attempt.progress(None))["setup"]["waitingFor"],
+        json!({"name":"Other desk","fingerprint":fingerprint})
     );
 }
 

@@ -189,9 +189,6 @@ impl Incoming<'_> {
         }
         self.prune()?;
         let id = request_id(params)?;
-        let here = computers.here.display_name();
-        let paired_through = peer.paired_through();
-        let peer = peer.display_name();
         let offer = self.offer(id)?;
         let owns_offer = |offer: &Offer| {
             offer.computer == computer.id && offer.fingerprint == computer.fingerprint
@@ -270,9 +267,9 @@ impl Incoming<'_> {
             computer: computer.id,
             fingerprint: computer.fingerprint,
             request_blob: blob.into(),
-            approver_name: here,
-            requester_name: peer,
-            paired_through,
+            approver_name: computers.here.approval_name(&computers),
+            requester_name: peer.approval_name(&computers),
+            paired_through: peer.paired_through(&computers),
             created_at_ms: now,
             expires_at_ms: now.saturating_add(DAY_MS),
             card_id: None,

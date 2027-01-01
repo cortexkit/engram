@@ -117,6 +117,7 @@ async fn backup_join_app_samples_match_management_frames() {
         app.send(OVERVIEW, json!({})).await,
     );
     attempt.confirm_by_ms = Some(1_790_086_400_000);
+    attempt.fingerprint = Some("28dd3344abcdef000000000000000000".into());
     app.state.backup_setup.transition(attempt.progress(None));
     replies.insert("join_replay_waiting", app.send(JOIN, params.clone()).await);
     replies.insert(
@@ -128,6 +129,14 @@ async fn backup_join_app_samples_match_management_frames() {
         .await,
     );
     replies.insert("overview_waiting", app.send(OVERVIEW, json!({})).await);
+    let original_name = attempt.name.replace("Studio".into());
+    app.state.backup_setup.transition(attempt.progress(None));
+    replies.insert(
+        "overview_waiting_with_fingerprint",
+        app.send(OVERVIEW, json!({})).await,
+    );
+    attempt.name = original_name;
+    app.state.backup_setup.transition(attempt.progress(None));
     replies.insert(
         "join_different_attempt",
         app.send(JOIN, json!({"requestKey":"different","computer":A}))
