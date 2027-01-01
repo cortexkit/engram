@@ -594,6 +594,11 @@ async fn a_fresh_token_after_refusal_replaces_the_account_key_of_a_computer_that
     backup.counts(NEW_KEY, true).await;
     backup.vault.answer(Answer::Token(OLD, NEW_KEY));
     apply(&backup.state, recording("in_an_account"));
+    // Not even an earlier word that it was removed from the backup offers a way back
+    // while the account itself hasn't taken the computer in.
+    let removed = CloudError::Rejected(403, r#"{"code":"device_not_enrolled"}"#.into());
+    let (_, _, device) = backup.state.account_to_check().unwrap();
+    backup.state.membership.observe(device, Some(&removed));
     let page = backup
         .daemon(|state| state.backup_overview(&Value::Null).unwrap())
         .await;
@@ -704,6 +709,26 @@ async fn putting_a_service_only_departure_aside_requires_a_new_refusal_from_the_
         Err(CloudError::SteppedAside)
     ));
     backup
+        .proxy
+        .set_refusal(Some(Box::new(|request| request.path.ends_with("/auth"))));
+    backup
+        .daemon(|state| {
+            assert!(state.accepts_setup_account(NEW));
+            assert!(!state.accepts_setup_account(OLD));
+            assert_eq!(
+                state.set_old_setup_aside_for(Some(OLD)).unwrap_err().0,
+                "setup_account_changed"
+            );
+            assert_eq!(
+                state.set_old_setup_aside_for(Some(NEW)).unwrap_err().0,
+                "account_membership_unavailable",
+                "a service that can't answer hasn't confirmed anything"
+            );
+            assert!(state.enrollment_checked().unwrap().is_some());
+        })
+        .await;
+    backup.proxy.set_refusal(None);
+    backup
         .daemon(|state| {
             state.set_old_setup_aside_for(Some(NEW)).unwrap();
             assert!(state.enrollment_checked().unwrap().is_none());
@@ -724,6 +749,7 @@ async fn putting_a_service_only_departure_aside_requires_a_new_refusal_from_the_
             (false, Some(403)),
             (true, Some(200)),
             (false, Some(403)),
+            (true, None),
             (true, Some(403))
         ]
     );

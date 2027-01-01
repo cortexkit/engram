@@ -117,11 +117,16 @@ async fn handle(mut stream: TcpStream, info: ConnectionInfo, reports: mpsc::Send
         // finishes connecting. It never carried an agent.where question.
         return;
     }
-    let frame = read_frame(&mut stream).await.unwrap().unwrap();
+    let Ok(Some(frame)) = read_frame(&mut stream).await else {
+        // Somebody who didn't wait for the connection, such as the vault's reader.
+        return;
+    };
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["op"], "server.describe");
     respond(&mut stream, &frame, json!({"op":"server.describe","protocol_ver":PROTOCOL_VERSION,"subc_ops":["route.open"],"capabilities":[],"connected_clients":1})).await;
-    let frame = read_frame(&mut stream).await.unwrap().unwrap();
+    let Ok(Some(frame)) = read_frame(&mut stream).await else {
+        return;
+    };
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["op"], "route.open");
     if body["target"]["module_id"] == "claustrum" {
