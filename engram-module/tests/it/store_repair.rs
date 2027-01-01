@@ -293,7 +293,7 @@ async fn doctor_runs_a_confirmed_stopped_repair_and_keeps_the_damaged_bytes() {
             .is_some_and(|step| step.contains("Putting the new database in place.")),
         "{steps}"
     );
-    // `ck` ends a repair that reports nothing new for ten minutes.
+    // The command line ends a repair that reports nothing new for ten minutes.
     assert!(
         steps
             .lines()
@@ -456,7 +456,8 @@ fn doctor_offers_no_repair_for_foreign_newer_or_busy_stores() {
             .any(|f| f.id().as_str() == id && f.fix().class() == FixClass::None));
         assert!(!check.findings().iter().any(|f| f.id().as_str() == CORRUPT));
         if id == "store.newer_than_program" {
-            // A newer version left the note, so a quick check finds both.
+            // With the note of a newer version, a quick check finds the newer database
+            // and the damage. Only the first counts.
             let note = fixture.data.join("store-damage.json");
             fs::write(note, br#"{"noticed_at_ms":1,"last_end":null}"#).unwrap();
             let check = fixture.check_mode(false);
