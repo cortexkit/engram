@@ -297,6 +297,8 @@ async fn lost_commits_stand_in_the_numbers_without_a_warning_that_nobody_can_act
     let before = clean.health().await;
     assert!(before["metrics"]["storeLostCommits"].is_null());
     clean.stop().await;
+    // The stopped daemon's last threads can still hold the database.
+    crate::test_support::wait_for_lease(&fixture.descriptor);
 
     let store = EngramStore::open(&fixture.descriptor).unwrap();
     for phase in ["staging", "sealing", "writing"] {

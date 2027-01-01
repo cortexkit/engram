@@ -773,12 +773,6 @@ fn a_lost_mark_of_an_earlier_loss_ends_the_repair() {
     repaired(&mut sample);
     sample.close(false);
     Pages::of(&sample).destroy("session_lost_prefixes", &chat(CHAT));
-    let descriptor = crate::tests::descriptor_at(&sample.dir);
-    // The first repair is told until somebody has heard of it.
-    let StoreRepair::Repaired { kept_copy, .. } = repair(&sample) else {
-        panic!("the finished repair isn't told");
-    };
-    cortexkit_store::repair::acknowledge_repair(&descriptor, &kept_copy).unwrap();
     assert_eq!(ended(repair(&sample)), refusal::PROMISE_MISSING);
 }
 

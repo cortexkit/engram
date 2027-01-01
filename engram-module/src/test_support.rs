@@ -2461,10 +2461,14 @@ pub(crate) fn ceremony_test_storage_descriptor(
 /// the directory on Windows. Panics after 45s if the lease is still held, or on
 /// any lease error other than contention.
 pub(crate) fn wait_for_store_closed(store_dir: &std::path::Path) {
-    let descriptor = ceremony_test_storage_descriptor(store_dir);
+    wait_for_lease(&ceremony_test_storage_descriptor(store_dir));
+}
+
+/// [`wait_for_store_closed`] for a store under another descriptor.
+pub(crate) fn wait_for_lease(descriptor: &cortexkit_store_types::StorageDescriptor) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     loop {
-        match cortexkit_store::acquire_store_lease(&descriptor) {
+        match cortexkit_store::acquire_store_lease(descriptor) {
             Ok(lease) => {
                 drop(lease);
                 return;
@@ -2474,15 +2478,11 @@ pub(crate) fn wait_for_store_closed(store_dir: &std::path::Path) {
             })) => {
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "store writer lease at {} is still held",
-                    store_dir.display()
+                    "the writer lease of {descriptor:?} is still held"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(error) => panic!(
-                "store writer lease at {} failed: {error:?}",
-                store_dir.display()
-            ),
+            Err(error) => panic!("the writer lease of {descriptor:?} failed: {error:?}"),
         }
     }
 }

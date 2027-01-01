@@ -124,6 +124,11 @@ async fn handle(mut stream: TcpStream, info: ConnectionInfo, reports: mpsc::Send
     let frame = read_frame(&mut stream).await.unwrap().unwrap();
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["op"], "route.open");
+    if body["target"]["module_id"] == "claustrum" {
+        // The sign-in of a backup asks the vault for an account token first. It goes
+        // on without one when nobody answers.
+        return;
+    }
     assert!(body.to_string().contains("entorhinal"), "{body}");
     respond(
         &mut stream,
