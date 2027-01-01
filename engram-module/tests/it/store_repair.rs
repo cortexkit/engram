@@ -446,7 +446,10 @@ async fn accept_chat_after_start(fixture: &Fixture) {
         daemon_ver: "engram-repair-stand-in".into(),
         wire_version: Some(PROTOCOL_VERSION),
     };
-    let run = fixture.root.join("run");
+    // On Windows, the name of this folder is part of a pipe's name, which two starts
+    // in one test mustn't share.
+    let root = fixture.root.file_name().unwrap().to_str().unwrap();
+    let run = fixture.root.join(format!("run{root}"));
     engram_core::private_fs::create_dir_all(&run).unwrap();
     let connection = run.join("connection.json");
     write_atomic(&connection, &info).unwrap();
