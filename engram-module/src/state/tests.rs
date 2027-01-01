@@ -642,6 +642,56 @@ fn everything_but_an_upload_answers_busy_at_once() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// The daemon reads the account by itself for a moment, for example after another
+/// computer joined. Only a run of the schedule gives up at once then, because it
+/// comes back by itself.
+#[test]
+fn a_backup_that_somebody_asked_for_waits_for_short_account_work() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, _) = enrolled_local_state();
+    let state = Arc::new(state);
+    let missing = path.join("missing-catalog.json");
+    let run = move |state: &EngramState, caller| {
+        let params = json!({"captureOnly": true, "descriptorPath": missing, "sourceRoot": missing});
+        state
+            .backup_run(&params, caller, [0; 32])
+            .unwrap_or_else(|error| json!(error.0))
+    };
+    let work = RunGuard::acquire(&state, RunKind::Lifecycle).unwrap();
+    assert_eq!(
+        run(&state, engram_store::CaptureCaller::Scheduler),
+        "busy",
+        "the schedule doesn't wait"
+    );
+    let asked = {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || run(&state, engram_store::CaptureCaller::Management))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!asked.is_finished(), "the request waits");
+    drop(work);
+    assert_ne!(asked.join().unwrap(), "busy");
+
+    let claim = |limit| RunGuard::acquire_after_account_work(&state, RunKind::Backup, limit);
+    let work = RunGuard::acquire(&state, RunKind::Lifecycle).unwrap();
+    let refusal = claim(std::time::Duration::from_millis(100)).err().unwrap();
+    assert!(refusal.1.contains("lifecycle"), "{refusal:?}");
+    drop(work);
+    let restore = RunGuard::acquire(&state, RunKind::Restore).unwrap();
+    let asked = std::time::Instant::now();
+    assert_eq!(
+        claim(std::time::Duration::from_secs(60)).err().unwrap().0,
+        "busy"
+    );
+    assert!(
+        asked.elapsed() < std::time::Duration::from_secs(10),
+        "any other run refuses at once"
+    );
+    drop(restore);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 /// Pausing is an event: it stops the upload that runs now, also one that has
 /// not begun, and nothing that starts later.
 #[test]

@@ -72,6 +72,10 @@ pub(crate) struct RunGuard {
     active_run: Arc<std::sync::atomic::AtomicU8>,
 }
 
+/// How long a requested backup waits for this daemon's own account work, which is
+/// a few requests to the cloud and the vault.
+pub(crate) const ACCOUNT_WORK_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// How long a person's request waits for an upload to step aside. The uploads
 /// in flight may finish for half of that before they are cut off; the rest is
 /// for what the stopped run still has to save.
@@ -222,6 +226,30 @@ impl RunGuard {
 
     pub(crate) fn acquire(state: &EngramState, kind: RunKind) -> Result<Self, (String, String)> {
         Self::acquire_checked(state, kind, false, Self::check)
+    }
+
+    /// Take the slot for a backup that somebody asked for. After a change of the
+    /// account's computers, this daemon reads the account by itself and holds the
+    /// slot for a moment. A person who starts a backup just then shouldn't be told
+    /// that the computer is busy. Any other run refuses at once, and so does this
+    /// one when the account work takes longer than `limit`.
+    pub(crate) fn acquire_after_account_work(
+        state: &EngramState,
+        kind: RunKind,
+        limit: std::time::Duration,
+    ) -> Result<Self, (String, String)> {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            let mut account_work = false;
+            let claimed = Self::acquire_checked(state, kind, false, |slot| {
+                account_work = slot.is_some_and(|run| run.kind == RunKind::Lifecycle);
+                Self::check(slot)
+            });
+            if claimed.is_ok() || !account_work || std::time::Instant::now() >= deadline {
+                return claimed;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     /// Take the slot for something a person asked for. A running upload is asked

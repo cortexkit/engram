@@ -180,7 +180,16 @@ impl EngramState {
         // latch write and health refresh must happen before a successful claim is
         // released. A match arm would drop the guard at its own end and leave both
         // unguarded.
-        let guard = RunGuard::acquire(self, RunKind::Backup).map_err(OperationRefusal::before)?;
+        let guard = match caller {
+            // The schedule comes back by itself a few minutes later.
+            CaptureCaller::Scheduler => RunGuard::acquire(self, RunKind::Backup),
+            _ => RunGuard::acquire_after_account_work(
+                self,
+                RunKind::Backup,
+                crate::state::ACCOUNT_WORK_LIMIT,
+            ),
+        }
+        .map_err(OperationRefusal::before)?;
         let admission = admit_backup(self).map_err(OperationRefusal::before)?;
         admission
             .check_explicit(params)
