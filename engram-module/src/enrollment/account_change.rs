@@ -84,7 +84,11 @@ pub(crate) async fn check_at_startup(state: Arc<EngramState>) {
         read_and_note(&state, expected).await;
     }
     state.membership.finish_startup_check();
-    state.wake_after_account_check();
+    // Chats waited for this. The schedule has its first look minutes later and must
+    // not be brought forward: a start would then begin a due backup at once, and
+    // refuse what a person asks for meanwhile.
+    state.backup_activity.notify();
+    crate::session_runtime::SESSION_WRITER_WAKE.notify_one();
 }
 
 pub(super) async fn read_and_note(

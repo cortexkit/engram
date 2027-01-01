@@ -86,6 +86,14 @@ fn only_the_recorded_members_in_self_can_change_the_backup_account_verdict() {
     assert_eq!(verdict(OLD, Some(&malformed)), Verdict::Unknown);
 }
 
+/// Whether the schedule was told to look again before its next regular time.
+fn schedule_looks_now(state: &EngramState) -> bool {
+    use std::{future::Future, pin::pin, task};
+    pin!(state.backup_activity.pause_changed.notified())
+        .poll(&mut task::Context::from_waker(task::Waker::noop()))
+        .is_ready()
+}
+
 #[tokio::test]
 async fn restart_waits_for_connected_devices_and_relearns_each_account_state() {
     let (dir, installed) = fixture();
@@ -111,6 +119,12 @@ async fn restart_waits_for_connected_devices_and_relearns_each_account_state() {
         check_at_startup(Arc::clone(&state)).await;
         assert!(!state.membership.waiting_at_startup());
         assert_eq!(state.backup_account_changed(), destination, "{name}");
+        if destination.is_none() {
+            assert!(
+                !schedule_looks_now(&state),
+                "a start must not begin a due backup minutes early"
+            );
+        }
         assert_eq!(
             state.enrollment_checked().unwrap().unwrap().cloud_purged,
             destination.is_some()
@@ -205,7 +219,12 @@ fn leaving_stops_uploads_and_keeps_writing_here_until_the_computer_comes_back() 
         keys
     );
 
+    schedule_looks_now(&state);
     apply(&state, recording("in_an_account"));
+    assert!(
+        schedule_looks_now(&state),
+        "what waited is uploaded at once after the return"
+    );
     assert!(
         stop.since().is_some(),
         "the stopped pass must end even on return"
