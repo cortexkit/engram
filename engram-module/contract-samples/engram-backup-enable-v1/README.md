@@ -23,11 +23,16 @@ the account. A credit error alone from the vault or an upload proves nothing.
 Existing backups omit the field. The POST refusal example shows that a
 previous invitation does not authorize turning on backup.
 
+`before-the-first-backup.json` records what the backup page reads on a computer
+whose account may turn on backup and never did. `backup.list` is refused with
+`not_enrolled` there, which means that there are no backups yet: the page has to
+offer the first one. Any other refusal of `backup.list` says nothing about that.
+
 To regenerate and verify the replies:
 
 ```sh
 UPDATE_ENGRAM_BACKUP_ENABLE_SAMPLES=1 cargo test --locked -p engram-module --bin ck-engram samples_match_management_frames
 cargo test --locked -p engram-module --bin ck-engram samples_match_management_frames
-UPDATE_ENGRAM_BACKUP_ENABLE_SAMPLES=1 cargo test --locked -p engram-module --bin ck-engram invitation_evidence_matches_management_recording
-cargo test --locked -p engram-module --bin ck-engram invitation_evidence_matches_management_recording
+UPDATE_ENGRAM_BACKUP_ENABLE_SAMPLES=1 cargo test --locked -p engram-module --bin ck-engram matches_management_recording
+cargo test --locked -p engram-module --bin ck-engram matches_management_recording
 ```

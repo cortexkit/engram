@@ -196,7 +196,31 @@ async fn invitation_evidence_matches_management_recording() {
     replies.insert("post_not_invited", reply);
     desktop.state.backup_setup.stop();
 
-    record(replies);
+    record("invitation.json", replies);
+}
+
+/// What the app's backup page reads on a computer whose account may turn on
+/// backup and never did. The page has to offer the first backup although most
+/// of its questions are refused.
+#[tokio::test]
+async fn a_computer_before_its_first_backup_matches_management_recording() {
+    let mut desktop = Route::new(EngramState::default(), desktop_management_bind_frame()).await;
+    let read = desktop.state.backup_setup.start_read().unwrap();
+    answer_get(&desktop.state, read, "200 OK", INVITED).await;
+    let mut replies = BTreeMap::new();
+    for method in [
+        OVERVIEW,
+        "backup.list",
+        "backup.computers",
+        "backup.history",
+        "backup.usage",
+    ] {
+        replies.insert(method, desktop.send(method, json!({})).await);
+    }
+    assert_invitation(&replies[OVERVIEW], REPLY_INVITATION, Some("invited"));
+    assert_eq!(replies["backup.list"]["reply"]["code"], "not_enrolled");
+    desktop.state.backup_setup.stop();
+    record("before-the-first-backup.json", replies);
 }
 
 async fn post_denial(state: &Arc<EngramState>) -> Setup {
@@ -223,9 +247,10 @@ async fn post_denial(state: &Arc<EngramState>) -> Setup {
     refused
 }
 
-fn record(replies: BTreeMap<&str, Value>) {
+fn record(file: &str, replies: BTreeMap<&str, Value>) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("contract-samples/engram-backup-enable-v1/invitation.json");
+        .join("contract-samples/engram-backup-enable-v1")
+        .join(file);
     let actual = format!(
         "{}\n",
         serde_json::to_string_pretty(&json!({

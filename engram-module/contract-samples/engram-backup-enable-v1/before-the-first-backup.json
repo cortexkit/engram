@@ -1,0 +1,83 @@
+{
+  "contract": "engram-backup-enable-v1",
+  "replies": {
+    "backup.computers": {
+      "frame": "error",
+      "method": "backup.computers",
+      "reply": {
+        "code": "not_enrolled",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_enrolled",
+              "group": "settings"
+            }
+          ]
+        },
+        "message": "Run engram.enroll first."
+      }
+    },
+    "backup.history": {
+      "frame": "error",
+      "method": "backup.history",
+      "reply": {
+        "code": "not_enrolled",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_enrolled",
+              "group": "settings"
+            }
+          ]
+        },
+        "message": "Run engram.enroll first."
+      }
+    },
+    "backup.list": {
+      "frame": "error",
+      "method": "backup.list",
+      "reply": {
+        "code": "not_enrolled",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_enrolled",
+              "group": "settings"
+            }
+          ]
+        },
+        "message": "Run engram.enroll first."
+      }
+    },
+    "backup.overview": {
+      "frame": "response",
+      "method": "backup.overview",
+      "reply": {
+        "result": {
+          "sentence": "Backup is off on this computer.",
+          "setup": {
+            "invitation": "invited",
+            "state": "off"
+          },
+          "state": "off"
+        }
+      }
+    },
+    "backup.usage": {
+      "frame": "error",
+      "method": "backup.usage",
+      "reply": {
+        "code": "not_enrolled",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_enrolled",
+              "group": "settings"
+            }
+          ]
+        },
+        "message": "Run engram.enroll first."
+      }
+    }
+  }
+}
