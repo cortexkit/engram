@@ -163,7 +163,14 @@ fn doctor_warns_about_no_recovery_key_from_the_state_file() {
     assert!(finding.summary().contains("This computer has no recovery key. If it's lost, its sign-ins and saved keys can't come back from the backup."));
     assert!(finding
         .summary()
-        .contains("ck auth recovery-key import --from-other-computer"));
+        .ends_with(" Get your recovery key from another computer, or enter it here."));
+    assert_eq!(
+        finding.commands(),
+        [
+            "ck auth recovery-key import --from-other-computer",
+            "ck auth recovery-key import"
+        ]
+    );
     assert!(has(&env.check(Mode::Full), id));
     assert_eq!(fs::read_to_string(&file).unwrap(), bytes);
     // While the enrollment is being erased, this advice would lead nowhere.

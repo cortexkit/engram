@@ -23,7 +23,11 @@ const SETTINGS: &str = "engram.jsonc";
 const SETTINGS_LIMIT: u64 = disk::MIB;
 const CATALOG_LIMIT: u64 = 256 * 1024;
 const KEYSTORE_LIMIT: u64 = 4 * disk::MIB;
-const IMPORT_RECOVERY_KEY_COMMAND: &str = "ck auth recovery-key import --from-other-computer";
+/// The second one is for somebody who has lost every other computer.
+const IMPORT_RECOVERY_KEY_COMMANDS: [&str; 2] = [
+    "ck auth recovery-key import --from-other-computer",
+    "ck auth recovery-key import",
+];
 
 pub(super) fn check_data(data: &Path, findings: &mut Vec<Finding>) -> Result<(), CheckError> {
     let keystore = data.join(KEYSTORE);
@@ -56,11 +60,15 @@ pub(super) fn check_data(data: &Path, findings: &mut Vec<Finding>) -> Result<(),
                                 "keys.recovery_key_none",
                                 Severity::Warning,
                                 &format!(
-                                    "{} Run `{IMPORT_RECOVERY_KEY_COMMAND}` to import your key.",
+                                    "{} Get your recovery key from another computer, or enter it here.",
                                     RecoveryHealth::NoLocalKey.detail()
                                 ),
                                 Vec::new(),
-                            )?),
+                            )?
+                            .with_commands(
+                                IMPORT_RECOVERY_KEY_COMMANDS.map(str::to_owned).into(),
+                            )
+                            .map_err(|_| CheckError)?),
                             Some(RecoveryHealth::WrongLock) => findings.push(report(
                                 "keys.recovery_lock_wrong",
                                 Severity::Warning,
