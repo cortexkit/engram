@@ -300,9 +300,10 @@ fn show(step: RepairStep) {
         RepairPhase::Exchanging => "Putting the new database in place.",
         _ => "Repairing the database.",
     };
-    let bytes =
+    // Bytes in some phases and tables in others, so the numbers have no unit.
+    let counts =
         (step.total_bytes != 0).then(|| (step.done_bytes.min(step.total_bytes), step.total_bytes));
-    progress(sentence, bytes);
+    progress(sentence, counts);
 }
 
 fn outcomes(counts: Counts) -> [(&'static str, u64); 4] {

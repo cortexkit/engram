@@ -109,7 +109,7 @@ async fn unused_page_damage_is_latched_but_health_overview_and_other_calls_still
         state.session_status(&json!({})).unwrap()["sessions"],
         json!([])
     );
-    assert!(!state.store.as_ref().unwrap().damage_seen());
+    assert!(state.store.as_ref().unwrap().damage_seen());
     assert!(
         fixture.check_marker().is_none(),
         "damage is not a passed check"

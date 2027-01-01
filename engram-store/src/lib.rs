@@ -2692,6 +2692,11 @@ impl EngramStore {
         })
     }
 
+    /// A check of the whole database, over a connection of its own, found damage.
+    pub fn note_damage(&self) {
+        self.inner.mark_damaged();
+    }
+
     /// True once any connection has reported SQLite corruption in this store.
     pub fn damage_seen(&self) -> bool {
         self.inner.damage_seen()

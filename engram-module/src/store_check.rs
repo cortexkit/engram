@@ -145,6 +145,9 @@ impl DailyCheck {
                 Outcome::Damaged(error) => {
                     crate::doctor::repair::notice_damage(dir);
                     if let Some(live) = state.upgrade() {
+                        if let Some(store) = &live.store {
+                            store.note_damage();
+                        }
                         live.store_check_damage.store(true, Ordering::Release);
                     }
                     tracing::warn!(code = crate::startup::storage::DAMAGED,

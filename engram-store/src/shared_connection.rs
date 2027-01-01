@@ -68,10 +68,14 @@ impl SharedConnection {
         result
     }
 
-    fn mark_damaged(&self) {
+    pub(crate) fn mark_damaged(&self) {
         // Health must not forget a corrupt page just because the next query
         // reads from a different table, connection, or enrollment scope.
         self.damaged.store(true, Ordering::Relaxed);
+        // The library doesn't see damage in an error that a reader keeps for
+        // itself. Writing the log into the database can take from a repair what
+        // it needs.
+        self.store.keep_log_at_close();
     }
 
     /// Keep a typed error when a reader needs more than StoreError preserves.
@@ -318,5 +322,35 @@ mod tests {
         });
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A repair needs the log as it was when the damage was met. The library
+    /// can't know of damage that a reader or the daily check found.
+    #[test]
+    fn a_store_with_damage_leaves_its_log_when_it_closes() {
+        type Find = fn(&crate::EngramStore);
+        let checked: Find = |store| store.note_damage();
+        let read: Find = |store| {
+            let corrupt = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+            let read = |_: &rusqlite::Connection| {
+                Err::<(), _>(rusqlite::Error::SqliteFailure(corrupt, None))
+            };
+            assert!(store.inner.with_conn_snapshot_typed(read).is_err());
+        };
+        let healthy: Find = |_| ();
+        for (find, kept) in [(healthy, false), (checked, true), (read, true)] {
+            let (dir, store) = crate::tests::store();
+            store.record_capture_phase("staging").unwrap();
+            find(&store);
+            assert_eq!(store.damage_seen(), kept);
+            drop(store);
+            let has_log = std::fs::read_dir(&dir).unwrap().any(|file| {
+                let file = file.unwrap();
+                let name = file.file_name();
+                name.to_str().unwrap().ends_with("-wal") && file.metadata().unwrap().len() > 0
+            });
+            assert_eq!(has_log, kept);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }
