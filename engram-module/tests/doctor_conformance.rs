@@ -75,9 +75,9 @@ fn doctor_conforms() {
                 // cover advisory refusal and actual lease contention separately.
                 assert!(matches!(rule.outcome, Outcome::Skipped { .. }));
             }
-            // The kit only looks at refused fixes, so it can find a mistake in the
-            // last three but never confirm them. store_repair.rs reads the sentence
-            // and the progress of a finished repair.
+            // The kit only looks at refused fixes. For the sentence and the progress,
+            // it can find a mistake there but never confirm that they're right.
+            // store_repair.rs reads both after a finished repair.
             "fix.full_recheck"
             | "fix.unasked_sentence"
             | "fix.unasked_progress"

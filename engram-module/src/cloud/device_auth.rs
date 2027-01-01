@@ -425,7 +425,7 @@ impl CloudTarget {
     }
 
     /// Ask about a previous refusal, without reusing a bearer or retrying the
-    /// request. Only a new token from the backup service lifts the upload hold.
+    /// request. Only a new token from the backup service allows uploads again.
     pub(crate) fn probe_backup_account(
         &self,
         ks: &crate::keystore::Keystore,
