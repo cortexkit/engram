@@ -132,6 +132,10 @@ impl Vault {
                 Some("route.open") => {
                     Some(json!({"op":"route.open","route_channel":1,"route_epoch":1}))
                 }
+                // Setup asks for the recovery key, too. This vault has none.
+                _ if frame.header.channel != 0 && body["method"] != "credential.account_token" => {
+                    Some(json!({"result":{"error":{"code":"no_recovery_key"}}}))
+                }
                 _ if frame.header.channel != 0 => {
                     let audience = body["params"]["audience"].as_str().unwrap();
                     assert!(["cortexkit-engram:backup", "cortexkit-account:backup-read"]
