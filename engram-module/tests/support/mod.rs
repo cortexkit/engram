@@ -360,6 +360,14 @@ impl TestDaemon {
 impl Drop for TestDaemon {
     fn drop(&mut self) {
         self.task.abort();
+        // No test makes a background task of the module stop, so one that does is a fault.
+        if !std::thread::panicking() {
+            let stopped: Vec<_> = module_log::log_lines(&self.temp_dir)
+                .into_iter()
+                .filter(|line| line.contains("a background task stopped unexpectedly"))
+                .collect();
+            assert!(stopped.is_empty(), "{stopped:?}");
+        }
     }
 }
 

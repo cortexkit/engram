@@ -59,7 +59,7 @@ pub(crate) fn start_store_tasks(
     data_dir: Option<PathBuf>,
 ) -> Vec<JoinHandle<()>> {
     vec![
-        background_task(
+        background_step(
             "first backup account check",
             Arc::clone(state),
             enrollment::account_change::check_at_startup,

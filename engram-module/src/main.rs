@@ -343,10 +343,37 @@ pub(crate) async fn finish_egress(
 
 const BACKGROUND_RESTART_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// For work that goes on as long as the program runs. Whatever ends it, it starts again.
 fn background_task<T, F>(
     name: &'static str,
     input: T,
     run: impl Fn(T) -> F + Send + Sync + 'static,
+) -> tokio::task::JoinHandle<()>
+where
+    T: Clone + Send + Sync + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    supervised_task(name, input, run, false)
+}
+
+/// For work that is done once. Only a panic starts it again.
+fn background_step<T, F>(
+    name: &'static str,
+    input: T,
+    run: impl Fn(T) -> F + Send + Sync + 'static,
+) -> tokio::task::JoinHandle<()>
+where
+    T: Clone + Send + Sync + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    supervised_task(name, input, run, true)
+}
+
+fn supervised_task<T, F>(
+    name: &'static str,
+    input: T,
+    run: impl Fn(T) -> F + Send + Sync + 'static,
+    once: bool,
 ) -> tokio::task::JoinHandle<()>
 where
     T: Clone + Send + Sync + 'static,
@@ -360,6 +387,9 @@ where
             let result = std::panic::AssertUnwindSafe(async { run(input.clone()).await })
                 .catch_unwind()
                 .await;
+            if once && result.is_ok() {
+                return;
+            }
             tracing::error!(
                 task = name,
                 panicked = result.is_err(),
@@ -368,6 +398,21 @@ where
             tokio::time::sleep(BACKGROUND_RESTART_PAUSE).await;
         }
     })
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn background_step_ends_after_its_first_full_run() {
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let task = background_step("test", Arc::clone(&count), |count| async move {
+        let run = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(run, 0, "first run panics");
+    });
+    tokio::time::timeout(BACKGROUND_RESTART_PAUSE * 4, task)
+        .await
+        .expect("a step that is done does not start again")
+        .unwrap();
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 #[cfg(test)]
