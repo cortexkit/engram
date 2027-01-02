@@ -305,9 +305,14 @@ async fn backup_join_cancel_while_away_releases_setup_for_a_different_computer()
         .record_pending(&scope, serde_json::to_vec(&attempt).unwrap())
         .unwrap();
     assert!(state.backup_setup.begin_join(&attempt.key, false).is_ok());
-    let cancelled = calls::handle(&state, calls::CANCEL, json!({"requestKey":attempt.key}))
-        .await
-        .unwrap();
+    let cancelled = calls::handle(
+        &state,
+        calls::CANCEL,
+        json!({"requestKey":attempt.key}),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(cancelled["setup"]["reason"], "cancelled");
     let another = "44444444444444444444444444444444";
     let started =
@@ -335,7 +340,7 @@ async fn backup_join_cancel_that_waited_for_the_keys_to_arrive_erases_nothing() 
     // the other computer has added this one, and its keys must stay.
     let admission = state.backup_setup.admission.lock().await;
     let params = json!({"requestKey":attempt.key});
-    let cancel = calls::handle(&state, calls::CANCEL, params);
+    let cancel = calls::handle(&state, calls::CANCEL, params, None);
     let keys_arrive = async {
         tokio::task::yield_now().await;
         state.backup_setup.mark_uploading();
@@ -419,7 +424,12 @@ async fn backup_join_cancels_an_away_computer_during_a_poll_and_can_start_on_ano
     // the process-wide ceremony lock.
     let cancelled = tokio::time::timeout(
         Duration::from_secs(60),
-        calls::handle(&state, calls::CANCEL, json!({"requestKey":attempt.key})),
+        calls::handle(
+            &state,
+            calls::CANCEL,
+            json!({"requestKey":attempt.key}),
+            None,
+        ),
     )
     .await
     .expect("cancellation must not wait for a read from the other computer")
@@ -538,6 +548,7 @@ async fn backup_join_and_recovery_cannot_start_over_each_other() {
         &state,
         super::super::calls::ENABLE,
         json!({"requestKey":"first", "quotaBytes":1_000_000_000_u64}),
+        None,
     )
     .await
     .unwrap_err();
@@ -823,6 +834,7 @@ async fn setup_ends_before_anybody_is_asked_when_the_folder_can_never_take_the_k
         Arc::clone(&state),
         "enable".into(),
         1_000_000_000,
+        None,
         CancellationToken::new(),
     )
     .await;
@@ -851,6 +863,7 @@ async fn setup_ends_before_anybody_is_asked_when_the_vault_has_unreadable_old_ke
         Arc::clone(&state),
         "enable".into(),
         1_000_000_000,
+        None,
         CancellationToken::new(),
     )
     .await;

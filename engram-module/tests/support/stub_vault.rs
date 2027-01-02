@@ -82,6 +82,7 @@ pub(crate) struct VaultState {
     pub(crate) calls: Vec<VaultCall>,
     pub(crate) no_recovery_key: bool,
     pub(crate) backup_tokens: Option<BackupTokens>,
+    pub(crate) reads_asked_over: bool,
     pub(crate) rotate_on_backup_confirmation: Option<(String, Vec<u8>)>,
     pub(crate) recovery_reply: Option<Vec<u8>>,
 }
@@ -172,10 +173,12 @@ pub(crate) fn handle(state: &mut VaultState, request: &Value) -> StubReply {
         };
     }
     if method == ACCOUNT_TOKEN {
-        let Some(audience) = request["params"]["audience"]
-            .as_str()
-            .filter(|_| params.len() == 1)
-        else {
+        let Some(audience) = request["params"]["audience"].as_str().filter(|_| {
+            // A vault that doesn't declare the capability refuses the member.
+            let known =
+                1 + usize::from(state.reads_asked_over && params.contains_key("asked_over"));
+            params.len() == known
+        }) else {
             return refusal("invalid_params");
         };
         let Some(tokens) = &mut state.backup_tokens else {
@@ -350,6 +353,14 @@ impl StubVault {
 
     /// Register with the daemon behind `connection_file_path` and serve.
     pub(crate) async fn start(connection_file_path: &std::path::Path) -> Self {
+        Self::start_with(connection_file_path, &[]).await
+    }
+
+    /// The same with these capabilities in the vault's manifest.
+    pub(crate) async fn start_with(
+        connection_file_path: &std::path::Path,
+        capabilities: &[&str],
+    ) -> Self {
         let mut stream = super::connect_consumer(connection_file_path).await;
         let operation = |name: &str| ManagementOperation {
             name: name.to_string(),
@@ -359,7 +370,11 @@ impl StubVault {
         let manifest = ModuleManifest::builder(VAULT_MODULE_ID, "0.0.0")
             .protocol_ver(PROTOCOL_VERSION)
             .capabilities(Some(CapabilityDeclarations {
-                provides: vec![CALLER_ATTESTATION_CAPABILITY.into()],
+                provides: [CALLER_ATTESTATION_CAPABILITY]
+                    .iter()
+                    .chain(capabilities)
+                    .map(ToString::to_string)
+                    .collect(),
                 requires: Vec::new(),
                 must_never_reach: Vec::new(),
             }))
@@ -397,7 +412,10 @@ impl StubVault {
             "the stub vault's HELLO was refused: {}",
             String::from_utf8_lossy(&ack.body)
         );
-        let state = Arc::new(Mutex::new(VaultState::default()));
+        let state = Arc::new(Mutex::new(VaultState {
+            reads_asked_over: capabilities.contains(&"backup-enable-asked-over/v1"),
+            ..VaultState::default()
+        }));
         if let Some(daemon_dir) = connection_file_path.parent() {
             registry()
                 .lock()

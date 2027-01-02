@@ -236,14 +236,6 @@
       }
     }
   },
-  "join_untrusted": {
-    "frame": "error",
-    "method": "engram.backup_join",
-    "reply": {
-      "code": "operator_carrier_required",
-      "message": "This operation requires a trusted local or paired desktop app."
-    }
-  },
   "overview_cancelled": {
     "frame": "response",
     "method": "backup.overview",

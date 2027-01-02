@@ -56,14 +56,6 @@
         "message": "The first upload has already started"
       }
     },
-    "cancel_untrusted": {
-      "frame": "error",
-      "method": "engram.backup_enable_cancel",
-      "reply": {
-        "code": "operator_carrier_required",
-        "message": "This operation requires a trusted local or paired desktop app."
-      }
-    },
     "cancel_valid": {
       "frame": "response",
       "method": "engram.backup_enable_cancel",
@@ -190,14 +182,6 @@
             "state": "setting_up"
           }
         }
-      }
-    },
-    "enable_untrusted": {
-      "frame": "error",
-      "method": "engram.backup_enable",
-      "reply": {
-        "code": "operator_carrier_required",
-        "message": "This operation requires a trusted local or paired desktop app."
       }
     },
     "enable_waiting_for_person": {

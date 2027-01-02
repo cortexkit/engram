@@ -229,9 +229,10 @@ pub(super) async fn attempt(
     state: Arc<EngramState>,
     key: String,
     quota: u64,
+    asked_over: Option<vault::AskedOver>,
     cancel: CancellationToken,
 ) -> Outcome {
-    match run_attempt(&state, &key, quota, &cancel).await {
+    match run_attempt(&state, &key, quota, asked_over, &cancel).await {
         Ok((setup, pending)) => Outcome {
             setup: setup.request(&key, quota),
             pending,
@@ -247,6 +248,7 @@ async fn run_attempt(
     state: &Arc<EngramState>,
     request_key: &str,
     quota: u64,
+    asked_over: Option<vault::AskedOver>,
     cancel: &CancellationToken,
 ) -> Result<(Setup, Option<PendingSetup>), Setup> {
     let file = state
@@ -337,7 +339,7 @@ async fn run_attempt(
             }
             return Err(block(state));
         }
-        match confirmed_write(state, &file, &client, &target, pending, cancel).await {
+        match confirmed_write(state, &file, &client, &target, pending, asked_over, cancel).await {
             Confirmation::Finished(setup, pending) => return Ok((setup, Some(*pending))),
             Confirmation::Blocked => return Err(block(state)),
             Confirmation::KeyChanged(pending) => {
@@ -386,6 +388,7 @@ async fn confirmed_write(
     client: &account::Client,
     target: &CloudTarget,
     pending: PendingSetup,
+    asked_over: Option<vault::AskedOver>,
     cancel: &CancellationToken,
 ) -> Confirmation {
     // Keep ownership of the pending item even when a refusal arrives before upload.
@@ -397,6 +400,7 @@ async fn confirmed_write(
                 vault::account_token_with_open(
                     &state.connection_file_path,
                     vault::Audience::Enable,
+                    asked_over,
                     state.process_started_at,
                     cancel,
                     || {

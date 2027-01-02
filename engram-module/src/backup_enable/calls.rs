@@ -14,7 +14,9 @@ use crate::{
 
 use super::{
     coordinator::{Setup, State, WaitingBackups},
-    flow, SetupCoordinator,
+    flow,
+    vault::AskedOver,
+    SetupCoordinator,
 };
 
 pub(crate) const ENABLE: &str = "engram.backup_enable";
@@ -208,7 +210,12 @@ fn binding_error(error: Refusal) -> Refusal {
     }
 }
 
-pub(crate) async fn handle(state: &Arc<EngramState>, method: &str, params: Value) -> Answer {
+pub(crate) async fn handle(
+    state: &Arc<EngramState>,
+    method: &str,
+    params: Value,
+    asked_over: Option<AskedOver>,
+) -> Answer {
     if method == super::join::JOIN {
         return super::join::start(state, params).await;
     }
@@ -252,10 +259,15 @@ pub(crate) async fn handle(state: &Arc<EngramState>, method: &str, params: Value
     // Admission and binding are serialized separately from the overview, so
     // persisting a replay record never holds the lock used by a read or watch.
     let _admission = state.backup_setup.admission.lock().await;
-    jobs::blocking(state, move |state| start(state, key, quota)).await?
+    jobs::blocking(state, move |state| start(state, key, quota, asked_over)).await?
 }
 
-fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
+fn start(
+    state: &Arc<EngramState>,
+    key: String,
+    quota: u64,
+    asked_over: Option<AskedOver>,
+) -> Answer {
     match enrollment(state)? {
         Mode::Cloud => return Ok(reply(enrolled_setup(state))),
         Mode::Local => {
@@ -323,7 +335,7 @@ fn start(state: &Arc<EngramState>, key: String, quota: u64) -> Answer {
     let initial = state.backup_setup.snapshot();
     let task_state = Arc::clone(state);
     let task = tokio::spawn(async move {
-        let outcome = flow::attempt(Arc::clone(&task_state), key, quota, cancel).await;
+        let outcome = flow::attempt(Arc::clone(&task_state), key, quota, asked_over, cancel).await;
         finish(&task_state, outcome).await;
     });
     state.backup_setup.track(task.abort_handle());
@@ -538,7 +550,7 @@ mod tests {
         let state = Arc::new(state);
         for _ in 0..2 {
             assert_eq!(
-                start(&state, key.into(), MIN_QUOTA).unwrap(),
+                start(&state, key.into(), MIN_QUOTA, None).unwrap(),
                 json!({
                     "setup":{"state":"off","reason":"interrupted","requestKey":key,"quotaBytes":MIN_QUOTA},
                 })
@@ -546,7 +558,7 @@ mod tests {
             assert!(!state.backup_setup.busy());
         }
         assert_eq!(
-            start(&state, key.into(), MAX_QUOTA).unwrap_err().code,
+            start(&state, key.into(), MAX_QUOTA, None).unwrap_err().code,
             "invalid_request"
         );
         drop(scope);

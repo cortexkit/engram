@@ -66,6 +66,22 @@ pub(crate) async fn connect_claimed(path: &Path) -> Result<Arc<SubcConsumer>, Ke
         .map_err(|_| KeyFailure::UNAVAILABLE)
 }
 
+/// Whether the running `module_id` declares `capability` in its manifest.
+pub(crate) async fn advertises(
+    consumer: &SubcConsumer,
+    module_id: &str,
+    capability: &str,
+) -> Result<bool, CallError> {
+    let catalog = consumer.catalog_list().await?;
+    Ok(catalog.modules.iter().any(|entry| {
+        entry.module_id == module_id
+            && entry
+                .capabilities
+                .as_ref()
+                .is_some_and(|caps| caps.provides.iter().any(|cap| cap == capability))
+    }))
+}
+
 pub(crate) async fn call(
     consumer: &SubcConsumer,
     module_id: &str,

@@ -179,14 +179,6 @@ async fn overview_causes_record_setup_update_on_reply_and_watch() {
 #[tokio::test]
 async fn backup_enable_samples_match_management_frames() {
     let mut replies = BTreeMap::new();
-    let mut untrusted = Route::new(
-        EngramState::default(),
-        management_bind_frame(json!({"kind":"direct"}), Value::Null),
-    )
-    .await;
-    for (name, method) in [("enable_untrusted", ENABLE), ("cancel_untrusted", CANCEL)] {
-        replies.insert(name, untrusted.send(method, json!({})).await);
-    }
     let mut module = Route::new(
         EngramState::default(),
         management_bind_frame(
@@ -459,11 +451,9 @@ pub(super) fn record(file: &str, replies: &BTreeMap<&str, Value>) {
     let enriched: &[(&str, &str)] = match file {
         "replies.json" => &[
             ("cancel_invalid_request", "invalid_request"),
-            ("cancel_untrusted", "operator_carrier_required"),
             ("enable_busy", "busy"),
             ("enable_invalid_limit", "invalid_request"),
             ("enable_reused_key_different_limit", "invalid_request"),
-            ("enable_untrusted", "operator_carrier_required"),
         ],
         "way-back.json" => &[("enable_replacing", "busy")],
         _ => &[],

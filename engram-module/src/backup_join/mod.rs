@@ -73,17 +73,12 @@ pub(crate) fn record_samples(file: &str, mut replies: std::collections::BTreeMap
         .join(file);
     let legacy: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     if file == "app.json" {
-        for (sample, code) in [
-            ("join_invalid", "invalid_request"),
-            ("join_untrusted", "operator_carrier_required"),
-        ] {
-            crate::management::app_causes::undo_refusal_cause(
-                &mut replies.get_mut(sample).unwrap()["reply"],
-                &legacy[sample]["reply"],
-                code,
-                None,
-            );
-        }
+        crate::management::app_causes::undo_refusal_cause(
+            &mut replies.get_mut("join_invalid").unwrap()["reply"],
+            &legacy["join_invalid"]["reply"],
+            "invalid_request",
+            None,
+        );
     }
     for (sample, reply) in &mut replies {
         crate::backup_app::overview_tests::undo_setup_overview_causes(reply, &legacy[*sample]);

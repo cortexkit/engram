@@ -833,7 +833,9 @@ async fn handle_management_request_with_policy(
     if !project_watch && forbidden && !paired && !local_module {
         return caller_forbidden().await;
     }
-    if (protected && !project_desktop && !local_module) || (setup_op && !project_desktop) {
+    // Setting backup up is also open to a program that a person runs in a
+    // terminal. Every such call ends in a question to the person.
+    if protected && !project_desktop && !local_module {
         return app_causes::refuse(
             writer,
             &frame.header,
@@ -970,7 +972,11 @@ async fn handle_management_request_with_policy(
             })
             .await
         } else {
-            crate::backup_enable::handle(state, method, request.params).await
+            let asked_over = (!project_desktop).then_some(crate::backup_enable::AskedOver {
+                route_channel: channel,
+                route_epoch: epoch,
+            });
+            crate::backup_enable::handle(state, method, request.params, asked_over).await
         };
         log_operation(operation, started, refusal_code(&answer));
         return match answer {
@@ -1700,7 +1706,7 @@ mod project_desktop_tests {
     }
 
     #[tokio::test]
-    async fn backup_setup_admits_only_app_bindings() {
+    async fn backup_setup_admits_apps_and_direct_programs_but_no_module() {
         for (binding, expected) in [
             (desktop_management_bind_frame(), "invalid_request"),
             (
@@ -1709,7 +1715,7 @@ mod project_desktop_tests {
             ),
             (
                 management_bind_frame(json!({"kind":"direct"}), Value::Null),
-                "operator_carrier_required",
+                "invalid_request",
             ),
             (
                 management_bind_frame(
@@ -1736,10 +1742,14 @@ mod project_desktop_tests {
     /// The computer shares its entry with another one, so the person has to be
     /// at this computer. An app that is paired from elsewhere can't start it.
     #[tokio::test]
-    async fn only_an_app_on_a_copied_computer_can_give_it_an_entry_of_its_own() {
+    async fn a_copied_computer_gets_an_entry_of_its_own_only_from_a_program_on_it() {
         for (binding, expected) in [
             // This daemon can't ask, which is the next step after admission.
             (desktop_management_bind_frame(), "invalid_request"),
+            (
+                management_bind_frame(json!({"kind":"direct"}), Value::Null),
+                "invalid_request",
+            ),
             (
                 paired_bind(FederatedPeerClass::App, None),
                 "caller_forbidden",

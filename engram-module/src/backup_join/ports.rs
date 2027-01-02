@@ -405,19 +405,9 @@ impl Modules for LiveModules<'_> {
     }
 
     async fn can_file(&self) -> Result<bool, Refusal> {
-        let catalog = self
-            .consumer()
-            .await?
-            .catalog_list()
+        hub_keys::advertises(self.consumer().await?, "cingulate", CAPABILITY)
             .await
-            .map_err(|_| unavailable())?;
-        Ok(catalog.modules.iter().any(|entry| {
-            entry.module_id == "cingulate"
-                && entry
-                    .capabilities
-                    .as_ref()
-                    .is_some_and(|caps| caps.provides.iter().any(|cap| cap == CAPABILITY))
-        }))
+            .map_err(|_| unavailable())
     }
 
     async fn consent(&self, method: &str, params: Value) -> Result<Value, Refusal> {

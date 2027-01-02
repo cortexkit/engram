@@ -255,6 +255,7 @@ fn restore_refuses_while_first_backup_setup_is_running() {
                     &state,
                     ENABLE,
                     json!({"requestKey": "first-backup", "quotaBytes": 1_000_000_000_u64}),
+                    None,
                 )
                 .await;
                 match result {

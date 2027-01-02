@@ -10,9 +10,21 @@ fn cancellation_from_the_vault_route_is_not_retried() {
 #[test]
 fn vault_token_uses_exact_audience_and_reads_account_from_the_reply() {
     assert_eq!(
-        serde_json::from_slice::<Value>(&request_body(Audience::Enable)).unwrap(),
+        serde_json::from_slice::<Value>(&request_body(Audience::Enable, None)).unwrap(),
         json!({
             "method":"credential.account_token", "params":{"audience":"cortexkit-account:backup-enable"}
+        })
+    );
+    let terminal = AskedOver {
+        route_channel: 9,
+        route_epoch: 4,
+    };
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request_body(Audience::Enable, Some(terminal))).unwrap()
+            ["params"],
+        json!({
+            "audience":"cortexkit-account:backup-enable",
+            "asked_over":{"route_channel":9,"route_epoch":4},
         })
     );
     let body = br#"{"result":{"jwt":"fixture.read.jwt","expires_at_ms":420,"audience":"cortexkit-account:backup-read","account":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}}"#;

@@ -2,7 +2,7 @@
 
 use std::{path::Path, time::Duration};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -10,11 +10,15 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+const VAULT: &str = "claustrum";
+
 /// How long to wait for the vault's answer. Its question can first have to wait
 /// for another one that is open on this computer.
 const ANSWER_WITHIN: Duration = Duration::from_secs(290);
 /// How long the question stays open once the person sees it.
 pub(super) const QUESTION_OPEN_FOR: Duration = Duration::from_secs(120);
+/// A vault without this refuses a request that names the asking route.
+const ASKED_OVER_CAPABILITY: &str = "backup-enable-asked-over/v1";
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const REGISTRATION_GRACE: Duration = Duration::from_secs(60);
 
@@ -31,6 +35,15 @@ impl Audience {
             Self::Enable => "cortexkit-account:backup-enable",
         }
     }
+}
+
+/// The open route over which a program in a terminal asked for the setup. The
+/// daemon shows the vault's question in that terminal. It decides nothing else:
+/// who may ask and who may answer is judged without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct AskedOver {
+    pub(crate) route_channel: u16,
+    pub(crate) route_epoch: u32,
 }
 
 pub(crate) struct AccountToken {
@@ -60,12 +73,13 @@ pub(crate) async fn account_token(
     started_at: Instant,
     cancel: &CancellationToken,
 ) -> Result<AccountToken, Error> {
-    account_token_with_open(path, audience, started_at, cancel, || {}).await
+    account_token_with_open(path, audience, None, started_at, cancel, || {}).await
 }
 
 pub(super) async fn account_token_with_open(
     path: &Path,
     audience: Audience,
+    asked_over: Option<AskedOver>,
     started_at: Instant,
     cancel: &CancellationToken,
     on_open: impl FnOnce(),
@@ -76,7 +90,7 @@ pub(super) async fn account_token_with_open(
         connected = crate::hub_keys::connect_claimed(path) => connected.map_err(|_| Error::ConnectUnavailable)?,
     };
     on_open();
-    let result = read_token(&consumer, audience, started_at, cancel).await;
+    let result = read_token(&consumer, audience, asked_over, started_at, cancel).await;
     // This consumer owns only the token route. Closing it also withdraws the
     // question if no reply has arrived, without touching other vault calls.
     consumer.close().await;
@@ -86,19 +100,24 @@ pub(super) async fn account_token_with_open(
 async fn read_token(
     consumer: &SubcConsumer,
     audience: Audience,
+    asked_over: Option<AskedOver>,
     started_at: Instant,
     cancel: &CancellationToken,
 ) -> Result<AccountToken, Error> {
+    let asked_over = match asked_over {
+        Some(_) if !reads_asked_over(consumer, cancel).await => None,
+        route => route,
+    };
     let timeout = match audience {
         Audience::Read => READ_TIMEOUT,
         Audience::Enable => ANSWER_WITHIN,
     };
     let call = consumer.call(
         RouteTarget::ManagementSurface {
-            module_id: "claustrum".into(),
+            module_id: VAULT.into(),
         },
-        BindIdentity::new("engram-backup-enable", "claustrum"),
-        request_body(audience),
+        BindIdentity::new("engram-backup-enable", VAULT),
+        request_body(audience, asked_over),
         // The local timer owns the deadline so it can also close the route.
         CallOptions {
             timeout: timeout + Duration::from_secs(1),
@@ -120,8 +139,21 @@ async fn read_token(
     }
 }
 
-fn request_body(audience: Audience) -> Vec<u8> {
-    json!({"method": "credential.account_token", "params": {"audience": audience.as_str()}})
+async fn reads_asked_over(consumer: &SubcConsumer, cancel: &CancellationToken) -> bool {
+    let asked = crate::hub_keys::advertises(consumer, VAULT, ASKED_OVER_CAPABILITY);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        answer = tokio::time::timeout(READ_TIMEOUT, asked) => matches!(answer, Ok(Ok(true))),
+    }
+}
+
+fn request_body(audience: Audience, asked_over: Option<AskedOver>) -> Vec<u8> {
+    let mut params = json!({"audience": audience.as_str()});
+    if let Some(asked_over) = asked_over {
+        params["asked_over"] = json!(asked_over);
+    }
+    json!({"method": "credential.account_token", "params": params})
         .to_string()
         .into_bytes()
 }

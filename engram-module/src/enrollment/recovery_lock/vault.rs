@@ -125,17 +125,12 @@ pub(super) fn call(path: &Path, body: Vec<u8>) -> Result<Answer, Refusal> {
             .await
             .map_err(|_| Refusal::Unavailable)?;
         let result = async {
-            let catalog = tokio::time::timeout(TIMEOUT, consumer.catalog_list())
+            let asked = crate::hub_keys::advertises(&consumer, MODULE, CAPABILITY);
+            let supported = tokio::time::timeout(TIMEOUT, asked)
                 .await
                 .map_err(|_| Refusal::Unavailable)?
                 .map_err(|_| Refusal::Unavailable)?;
-            if !catalog.modules.iter().any(|entry| {
-                entry.module_id == MODULE
-                    && entry
-                        .capabilities
-                        .as_ref()
-                        .is_some_and(|caps| caps.provides.iter().any(|cap| cap == CAPABILITY))
-            }) {
+            if !supported {
                 return Err(Refusal::Unsupported);
             }
             match consumer

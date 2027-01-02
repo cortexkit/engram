@@ -23,3 +23,4 @@ pub(crate) use coordinator::SetupCoordinator;
 pub(crate) use join::JOIN;
 pub(crate) use key_refresh::{run as refresh_keys, KeyRefresh};
 pub(crate) use own_entry::{shares_its_entry, start as ask_for_own_entry};
+pub(crate) use vault::AskedOver;

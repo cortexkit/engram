@@ -22,7 +22,7 @@ fn recorded_vault_replies_match_the_daemons_token_and_setup_mapping() {
         } else {
             Audience::Enable
         };
-        assert_eq!(request_body(audience), request.as_bytes(), "{name}");
+        assert_eq!(request_body(audience, None), request.as_bytes(), "{name}");
         let reply = case["reply_utf8"].as_str().unwrap().as_bytes();
         let parsed = decode(reply, audience, Duration::from_secs(61));
         let (expected, reason, prompts) = match name {

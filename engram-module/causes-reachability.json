@@ -271,8 +271,8 @@
   },
   "operator_carrier_required": {
     "condition": "An unrestricted operator lacks the trusted app required by the method.",
-    "sent_at": "archive.read or engram.backup_enable, Error detail.causes",
-    "evidence": "engram-module/src/management/mod.rs: handle_management_request_with_policy; backup_enable/contract_samples.rs: enable_untrusted"
+    "sent_at": "archive.read or project.run, Error detail.causes",
+    "evidence": "engram-module/src/management/mod.rs: handle_management_request_with_policy; archive/tickets.rs: operator_carrier_required"
   },
   "operator_declined": {
     "condition": "The daemon reports the person declined the confirmation.",

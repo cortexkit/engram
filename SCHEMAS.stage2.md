@@ -170,10 +170,15 @@ invisible one inside them shows as its code, such as `\u{22}`.
 
 ## First-computer backup setup
 
-Capability: `engram-backup-enable/v1`. The two setup calls are only for the
-trusted CortexKit app on this computer or a paired CortexKit app. The Credential
-Vault opens and withdraws the confirmation; the module never requests an
-operator prompt or accepts credentials from the app.
+Capability: `engram-backup-enable/v1`. The two setup calls are for the trusted
+CortexKit app on this computer, a paired CortexKit app, and, from 0.1.13 on, a
+direct local program of the account, such as `ck` in a terminal. Modules may not
+make them. The Credential Vault opens and withdraws the confirmation; the module
+never requests an operator prompt or accepts credentials from the caller. If a
+program in a terminal asked, the token request names its route in `asked_over
+{route_channel, route_epoch}`, so that the question can appear in that terminal
+(only to a vault that declares `backup-enable-asked-over/v1`; others refuse it).
+The program has to keep the route open until the person has answered.
 
 - `engram.backup_enable {requestKey, quotaBytes}` starts setup asynchronously.
   `requestKey` is a string of 1–128 characters; `quotaBytes` is an integer from
@@ -192,8 +197,8 @@ limit. `already_running` and `too_late` include `detail.setup` with the current
 setup. `local_only_enrollment` refuses to replace an existing local-only
 enrollment. `busy` means a recovery or join is already pending on this computer;
 retry after it finishes. `no_storage` means no managed store is available, and
-`internal` can mean the target's machine identity is unavailable. Unauthorized callers receive `operator_carrier_required`
-or `caller_forbidden`.
+`internal` can mean the target's machine identity is unavailable. Unauthorized callers receive
+`caller_forbidden`.
 
 `backup.overview` and `backup.overview_watch` are also available to paired apps
 when backup is off; their top-level `state` is then `off`. Their `setup` is the
@@ -301,7 +306,7 @@ one billion bytes stored for 730 hours; usage charges are additional.
 ## Add a second computer from the app
 
 Capability: `engram-backup-join/v1`. `engram.backup_join {requestKey,
-computer?}` uses the same app admission, request-key replay and `{setup}` reply
+computer?}` uses the same admission, request-key replay and `{setup}` reply
 as `engram.backup_enable`. It starts in `needs_approval`, `removed` or
 `keys_lost`, or in `off` when the app names a paired computer by its machine id.
 Without an id, Engram picks the first `ready` computer. If the list has none,

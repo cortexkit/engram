@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     backup_enable::contract_samples::Route,
-    test_support::{ceremony_test_state_at, desktop_management_bind_frame, management_bind_frame},
+    test_support::{ceremony_test_state_at, desktop_management_bind_frame},
 };
 use std::collections::BTreeMap;
 
@@ -28,15 +28,6 @@ async fn start_sample(app: &mut Route, params: Value) -> Value {
 #[tokio::test]
 async fn backup_join_app_samples_match_management_frames() {
     let mut replies = BTreeMap::new();
-    let mut untrusted = Route::new(
-        EngramState::default(),
-        management_bind_frame(json!({"kind":"direct"}), Value::Null),
-    )
-    .await;
-    replies.insert(
-        "join_untrusted",
-        untrusted.send(JOIN, json!({"requestKey":"request"})).await,
-    );
     let directory = tempfile::tempdir().unwrap();
     let (_, mut state) = ceremony_test_state_at(directory.path().into());
     state.keystore.as_mut().unwrap().machine =

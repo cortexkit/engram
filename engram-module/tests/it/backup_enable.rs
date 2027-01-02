@@ -106,6 +106,10 @@ async fn start_daemon(worker_url: &str, account_url: &str) -> Daemon {
 }
 
 async fn desktop_route(connection: &Path) -> (TcpStream, (u16, u32)) {
+    app_route(connection, DESKTOP).await
+}
+
+async fn app_route(connection: &Path, app: &str) -> (TcpStream, (u16, u32)) {
     let mut stream = support::connect_consumer(connection).await;
     let deadline = Instant::now() + WAIT;
     for corr in 1.. {
@@ -114,7 +118,7 @@ async fn desktop_route(connection: &Path) -> (TcpStream, (u16, u32)) {
             corr,
             json!({
                 "op":"route.open","target":{"kind":"management_surface","module_id":"engram"},
-                "identity":BindIdentity::new(DESKTOP,"backup-enable-test"),
+                "identity":BindIdentity::new(app,"backup-enable-test"),
             }),
         )
         .await;
@@ -482,7 +486,12 @@ fn backup_enable_publishes_the_first_backup_on_the_real_local_worker() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    for (marker, expect_credit_refusal) in [(0x21, true), (0x22, false)] {
+    let asked_over_capability = ["backup-enable-asked-over/v1"];
+    for (marker, expect_credit_refusal, app, vault_capabilities) in [
+        (0x21, true, DESKTOP, asked_over_capability.as_slice()),
+        (0x22, false, "ck", &asked_over_capability),
+        (0x23, true, "ck", &[]),
+    ] {
         let id = [marker; 16];
         let account = engram_core::ulid::encode(id);
         let credit = if expect_credit_refusal {
@@ -501,7 +510,7 @@ fn backup_enable_publishes_the_first_backup_on_the_real_local_worker() {
         let account_service = backup_account::AccountService::start(account.clone(), read.clone(), vec![enable.clone(), next_token.clone()]).await;
         let daemon = start_daemon(&worker.base_url(), &account_service.url).await;
         let connection = daemon.base.join("subc.json");
-        let vault = StubVault::start(&connection).await;
+        let vault = StubVault::start_with(&connection, vault_capabilities).await;
         vault.state().backup_tokens = Some(BackupTokens {
             account, read, enable, expires_at_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 + 300_000,
         });
@@ -521,7 +530,7 @@ fn backup_enable_publishes_the_first_backup_on_the_real_local_worker() {
             }})).unwrap()));
         }
 
-        let (mut stream, route) = desktop_route(&connection).await;
+        let (mut stream, route) = app_route(&connection, app).await;
         let mut corr = 100;
         let (ty, off) = call(&mut stream, route, corr, "backup.overview", json!({})).await;
         assert_eq!(ty, FrameType::Response, "{off}");
@@ -568,6 +577,20 @@ fn backup_enable_publishes_the_first_backup_on_the_real_local_worker() {
         let confirmations = if expect_credit_refusal { 1 } else { 2 };
         assert_eq!(vault.calls.iter().filter(|call| call.method == "credential.account_token" && call.params["audience"] == "cortexkit-account:backup-enable" && call.own_claim).count(), confirmations);
         assert_eq!(account_service.exchanges(), confirmations);
+        // The vault hears of the route only if a program in a terminal asked,
+        // because there the question has to appear, and only if it reads it.
+        let asked_over: Vec<_> = vault.calls.iter()
+            .filter(|call| call.method == "credential.account_token")
+            .filter_map(|call| call.params.get("asked_over"))
+            .collect();
+        if expect_credit_refusal {
+            assert!(asked_over.is_empty(), "{asked_over:?}");
+        } else {
+            assert_eq!(asked_over.len(), 2);
+            assert_eq!(asked_over[0], asked_over[1]);
+            assert!(asked_over[0]["route_channel"].as_u64().is_some_and(|channel| channel > 0), "{asked_over:?}");
+            assert!(asked_over[0]["route_epoch"].is_u64(), "{asked_over:?}");
+        }
         // After a restart, only the noted end of the permission says how long the
         // first record may still land. So it is in the vault before anything is
         // sent, and the last step before sending is to read the recovery key again.
