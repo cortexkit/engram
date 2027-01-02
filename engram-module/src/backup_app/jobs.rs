@@ -433,6 +433,7 @@ fn prepare(
         state.cloud_worker_target_for_read(params, &enrollment)?;
     }
     let summary = approval::prepare(state, method, params)?;
+    RunGuard::wait_for_account_work(state);
     let active = state.backup_jobs.active.lock().unwrap();
     Jobs::check_idle(&active, scope, RunGuard::check_available_over_upload(state))?;
     Ok(summary)

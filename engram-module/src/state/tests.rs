@@ -692,6 +692,38 @@ fn a_backup_that_somebody_asked_for_waits_for_short_account_work() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[test]
+fn a_restore_and_the_look_before_its_question_wait_for_short_account_work() {
+    let _kdf_slot = crate::test_support::kdf();
+    let (path, state, _) = enrolled_local_state();
+    let state = Arc::new(state);
+    for look in [false, true] {
+        let work = RunGuard::acquire(&state, RunKind::Lifecycle).unwrap();
+        let asked = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || {
+                if look {
+                    RunGuard::wait_for_account_work(&state);
+                    RunGuard::check_available_over_upload(&state)
+                } else {
+                    RunGuard::acquire_over_upload(&state, RunKind::Restore).map(drop)
+                }
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!asked.is_finished(), "the request waits");
+        drop(work);
+        asked.join().unwrap().unwrap();
+    }
+    let restore = RunGuard::acquire(&state, RunKind::Restore).unwrap();
+    let asked = std::time::Instant::now();
+    RunGuard::wait_for_account_work(&state);
+    assert!(asked.elapsed() < std::time::Duration::from_secs(10));
+    drop(restore);
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 /// Pausing is an event: it stops the upload that runs now, also one that has
 /// not begun, and nothing that starts later.
 #[test]

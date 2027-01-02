@@ -265,6 +265,7 @@ pub(crate) async fn bring(
                 Refusal::new("invalid_request", "only preview accepts a list selector").before(),
             );
         }
+        RunGuard::wait_for_account_work(state);
         RunGuard::check_available_over_upload(state)
             .map_err(|error| bring_error(error).before())?;
         preflight(state, &request).map_err(|error| Refusal::from(error).before())?;

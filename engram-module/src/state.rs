@@ -72,8 +72,8 @@ pub(crate) struct RunGuard {
     active_run: Arc<std::sync::atomic::AtomicU8>,
 }
 
-/// How long a requested backup waits for this daemon's own account work, which is
-/// a few requests to the cloud and the vault.
+/// How long something that a person asked for waits for this daemon's own account
+/// work, which is a few requests to the cloud and the vault.
 pub(crate) const ACCOUNT_WORK_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How long a person's request waits for an upload to step aside. The uploads
@@ -132,12 +132,14 @@ pub(crate) enum UploadStopReason {
 /// A request's place in line for the slot.
 struct InLine<'a> {
     run_slot: &'a std::sync::Mutex<RunSlot>,
+    since: std::time::Instant,
     counted: bool,
 }
 
 impl InLine<'_> {
     /// Ask a running upload to step aside. `false` if there is nothing to wait
-    /// for, because the run in the slot isn't one that will.
+    /// for, because the run in the slot is neither one that will nor short
+    /// account work.
     fn ask(&mut self) -> bool {
         let Ok(mut slot) = self.run_slot.lock() else {
             return false;
@@ -154,6 +156,9 @@ impl InLine<'_> {
                     );
                 }
                 Upload::SteppingAside(..) => {}
+                Upload::No
+                    if run.kind == RunKind::Lifecycle
+                        && self.since.elapsed() < ACCOUNT_WORK_LIMIT => {}
                 Upload::No => return false,
             },
         }
@@ -225,6 +230,20 @@ impl RunGuard {
         }))
     }
 
+    /// For a look at the slot before a person is asked: let this daemon's own
+    /// account work end first, unless it takes long.
+    pub(crate) fn wait_for_account_work(state: &EngramState) {
+        let since = std::time::Instant::now();
+        while since.elapsed() < ACCOUNT_WORK_LIMIT
+            && state
+                .run_slot
+                .lock()
+                .is_ok_and(|slot| slot.run.is_some_and(|run| run.kind == RunKind::Lifecycle))
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     pub(crate) fn acquire(state: &EngramState, kind: RunKind) -> Result<Self, (String, String)> {
         Self::acquire_checked(state, kind, false, Self::check)
     }
@@ -254,8 +273,8 @@ impl RunGuard {
     }
 
     /// Take the slot for something a person asked for. A running upload is asked
-    /// to step aside, and this waits up to about a minute for it. Any other run
-    /// refuses with `busy` at once.
+    /// to step aside, and this waits up to about a minute for it. It waits for
+    /// short account work, too. Any other run refuses with `busy` at once.
     pub(crate) fn acquire_over_upload(
         state: &EngramState,
         kind: RunKind,
@@ -272,6 +291,7 @@ impl RunGuard {
         let deadline = std::time::Instant::now() + STEP_ASIDE_LIMIT;
         let mut line = InLine {
             run_slot: &state.run_slot,
+            since: std::time::Instant::now(),
             counted: false,
         };
         loop {
