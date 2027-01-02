@@ -322,20 +322,10 @@ fn plan() -> Value {
             {"module":"second","how":"copy","version":"1.0.0","entries":["second/store"]}]})
 }
 
-fn connect(state: EngramState, core: Arc<Mutex<Core>>) -> Arc<EngramState> {
-    connect_with_restore_calls(state, core, true)
-}
-
-fn connect_with_restore_calls(
-    mut state: EngramState,
-    core: Arc<Mutex<Core>>,
-    enabled: bool,
-) -> Arc<EngramState> {
+fn connect(mut state: EngramState, core: Arc<Mutex<Core>>) -> Arc<EngramState> {
     let (writer, mut reader) = mpsc::channel::<Frame>(16);
     state.confirmed_restore =
         Runtime::registered(writer, PROTOCOL_VERSION, &["restore.active".into()]);
-    assert!(!state.confirmed_restore.handles(READY));
-    state.confirmed_restore.enabled = enabled;
     bind_operator(&state, 7, 1);
     let state = Arc::new(state);
     let route = Arc::downgrade(&state);
@@ -388,10 +378,7 @@ pub(in crate::restore_runtime) struct PreviewService(Arc<Mutex<Core>>);
 impl PreviewService {
     pub fn connect(state: EngramState) -> (Arc<EngramState>, Self) {
         let core = Arc::new(Mutex::new(Core::new(plan())));
-        (
-            connect_with_restore_calls(state, Arc::clone(&core), false),
-            Self(core),
-        )
+        (connect(state, Arc::clone(&core)), Self(core))
     }
 
     pub fn reply_to_backup_seen(&self, ty: FrameType, reply: Value) {

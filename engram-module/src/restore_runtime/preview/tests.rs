@@ -212,45 +212,10 @@ async fn dispatch(
     )
 }
 
-#[test]
-fn restore_preview_default_manifest_keeps_legacy_grants_and_operations() {
-    let disabled = serde_json::to_value(crate::manifest("engram")).unwrap();
-    assert_eq!(
-        disabled["provider_declarations"]["claustrum"],
-        json!({"v":1,"grants":[
-            {"audience":"cortexkit-account:backup-read", "operation":"account_token"},
-            {"audience":"cortexkit-account:backup-enable", "operation":"account_token"},
-            {"audience":"cortexkit-engram:backup", "operation":"account_token"}
-        ]})
-    );
-    let declared = crate::test_support::manifest_operations();
-    assert_eq!(
-        declared,
-        crate::management::MANAGEMENT_OPS
-            .iter()
-            .map(|name| name.to_string())
-            .collect()
-    );
-    let confirmed = crate::restore_runtime::confirmed::OPS;
-    assert!(OPS
-        .iter()
-        .chain(&confirmed)
-        .all(|op| !declared.contains(*op)));
-    let enabled =
-        serde_json::to_value(crate::manifest_with_restore_preview("engram", true)).unwrap();
-    assert_eq!(
-        enabled["provider_declarations"]["claustrum"]["grants"][3],
-        json!({"audience":"cortexkit-engram:restore","operation":"account_token"})
-    );
-    let wire = enabled.to_string();
-    assert!(OPS.iter().chain(&confirmed).all(|op| wire.contains(op)));
-}
-
 #[tokio::test]
 async fn restore_preview_caller_classes_are_checked_before_vault_access() {
     let mut state = EngramState::default();
     let recorded = RecordedVault::new();
-    state.restore_preview.enabled = true;
     state.restore_preview.recorded_vault = Some(recorded.clone());
     let state = Arc::new(state);
     let mut scoped = binding(Principal::Direct);
@@ -660,7 +625,6 @@ impl JoinFixture {
         reply["result"]["backup"] = self.picked.clone();
         *vault.run_reply.lock().unwrap() = Some(reply);
         state.settings.test_cloud_url(url);
-        state.restore_preview.enabled = true;
         state.restore_preview.recorded_vault = Some(vault);
     }
 
@@ -1001,7 +965,6 @@ fn restore_preview_real_worker_dispatch_reads_without_enrollment_or_writes() {
     let mut worker = WorkerHarness::start(wrangler, &fixtures).unwrap();
     let (home, mut state) = crate::test_support::ceremony_test_state();
     state.settings.test_cloud_url(&worker.base_url());
-    state.restore_preview.enabled = true;
     state.restore_preview.recorded_vault = Some(recorded.clone());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1386,7 +1349,6 @@ fn restore_preview_unreadable_roots_do_not_hide_other_backups() {
 
     let mut state = EngramState::default();
     state.settings.test_cloud_url(&worker.base_url());
-    state.restore_preview.enabled = true;
     state.restore_preview.recorded_vault = Some(recorded);
     let state = Arc::new(state);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1522,7 +1484,6 @@ async fn restore_preview_rate_limit_prevents_cloud_retries_and_is_not_a_key_verd
     });
     let mut state = EngramState::default();
     let recorded = RecordedVault::new();
-    state.restore_preview.enabled = true;
     state.restore_preview.recorded_vault = Some(recorded.clone());
     state.settings.test_cloud_url(&format!("http://{address}"));
     let state = Arc::new(state);

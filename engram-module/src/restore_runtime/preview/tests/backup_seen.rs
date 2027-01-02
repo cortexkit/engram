@@ -114,7 +114,6 @@ fn restore_preview_backup_seen_reports_only_authenticated_inventory_pages() {
         json!({"self":{"machine_id":here,"fingerprint":crate::hex16(&[0x87; 16])},"computers":[]}),
     );
     state.settings.test_cloud_url(&worker.base_url());
-    state.restore_preview.enabled = true;
     state.restore_preview.recorded_vault = Some(recorded);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

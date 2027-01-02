@@ -1300,20 +1300,13 @@ const PAIRED_APP_OPERATIONS: [(&str, &str, &str); 10] = [
 /// state, the restore journal and the dedup map (owns_schema: true —
 /// engram defines those tables; see `ARCHITECTURE.md` "Crates").
 pub(crate) fn manifest(module_id: &str) -> ModuleManifest {
-    manifest_with_restore_preview(module_id, restore_runtime::confirmed::ENABLED)
-}
-
-fn manifest_with_restore_preview(module_id: &str, preview: bool) -> ModuleManifest {
-    let mut grants = vec![
+    // Older vaults skip an audience that they don't know.
+    let grants = [
         json!({"audience":"cortexkit-account:backup-read", "operation":"account_token"}),
         json!({"audience":"cortexkit-account:backup-enable", "operation":"account_token"}),
         json!({"audience":enrollment::account_admission::AUDIENCE, "operation":"account_token"}),
+        json!({"audience":engram_core::restore_preview::TOKEN_AUD, "operation":"account_token"}),
     ];
-    // Older vaults skip an audience they don't support. Restore only needs
-    // its grant when restore preview is enabled.
-    if preview {
-        grants.push(json!({"audience":engram_core::restore_preview::TOKEN_AUD, "operation":"account_token"}));
-    }
     // Built through the builder rather than a struct literal because
     // ModuleManifest is #[non_exhaustive]: builder setters are additive, so a
     // field landing upstream no longer breaks this construction site the way
@@ -1709,11 +1702,11 @@ fn manifest_with_restore_preview(module_id: &str, preview: bool) -> ModuleManife
                     kind: ManagementOperationKind::Query,
                     description: Some("Report the storage roots this module reads and writes.".to_string()),
                 },
-            ].into_iter().chain(preview.then_some(restore_runtime::preview::OPS).into_iter().flatten().map(|name| ManagementOperation {
+            ].into_iter().chain(restore_runtime::preview::OPS.map(|name| ManagementOperation {
                 name: name.into(),
                 kind: ManagementOperationKind::Query,
                 description: None,
-            })).chain(preview.then_some(restore_runtime::confirmed::OPS).into_iter().flatten().map(|name| ManagementOperation {
+            })).chain(restore_runtime::confirmed::OPS.map(|name| ManagementOperation {
                 name: name.into(),
                 kind: ManagementOperationKind::Mutate,
                 description: None,

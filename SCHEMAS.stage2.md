@@ -914,7 +914,10 @@ reported as damage: `object_corrupt` for index pieces and `restore_failed`
 from `restore.run` for data objects. `restore_failed` mentions the target parent only when writing the
 scratch tree beside the target failed.
 
-### Restore preview (not enabled)
+### Restore preview
+
+Only a direct local program of the account or the trusted local desktop app can
+use these calls. CortexKit decides when it offers a whole restore.
 
 `engram.restore_sources` lists computers or, with a `device` selector, that
 device's backup history. It does not choose a backup. A computer that no longer
@@ -962,12 +965,12 @@ CortexKit is unavailable or answers unexpectedly, inventory refuses with
 inventory refuses with that code. Neither refusal returns contents or clears
 the preview session. See the [recorded preview calls](engram-module/tests/vectors/engram-restore-preview-calls-v1/README.md).
 
-### Confirmed restore run (not enabled)
+### Confirmed restore run
 
-These calls are not advertised. Only a direct local program of the account or
-the trusted local desktop app can use them when enabled. The service owns the
-person's confirmation; Backup and Restore never asks again. Requests cannot
-supply an account, a backup selection, a path, a digest, or key material.
+Only a direct local program of the account or the trusted local desktop app can
+use these calls. CortexKit itself asks the person before a run; Backup and
+Restore never asks again. Requests cannot supply an account, a backup
+selection, a path, a digest, or key material.
 
 The [recorded restore run answers](engram-module/tests/vectors/engram-restore-run-v1/README.md)
 include management replies and the service exchanges from the local Worker

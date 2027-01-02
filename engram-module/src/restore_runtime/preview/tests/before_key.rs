@@ -9,7 +9,6 @@ fn configure(
     let vault = RecordedVault::new();
     vault.key_mode.store(4, Ordering::SeqCst);
     *vault.read_account.lock().unwrap() = Some((account_id(), delay));
-    state.restore_preview.enabled = true;
     state.restore_preview.account_url = Some(url);
     state.restore_preview.recorded_vault = Some(vault.clone());
     (Arc::new(state), vault)

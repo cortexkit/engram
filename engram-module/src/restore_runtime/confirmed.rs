@@ -28,10 +28,9 @@ use tracing::instrument::WithSubscriber;
 use crate::{EngramState, Frame, FrameType};
 use ledger::{Ledger, RunRecord};
 
-pub(crate) const ENABLED: bool = false;
-const READY: &str = "engram.restore_ready";
-const PREPARE: &str = "engram.restore_prepare";
-const FINISH: &str = "engram.restore_finish";
+pub(crate) const READY: &str = "engram.restore_ready";
+pub(crate) const PREPARE: &str = "engram.restore_prepare";
+pub(crate) const FINISH: &str = "engram.restore_finish";
 pub(crate) const OPS: [&str; 3] = [READY, PREPARE, FINISH];
 const POLL: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,7 +61,6 @@ type Answer<T> = Result<T, Refusal>;
 
 #[derive(Default)]
 pub(crate) struct Runtime {
-    enabled: bool,
     connection: Option<Registered>,
     active: AtomicBool,
     operations: tokio::sync::Mutex<()>,
@@ -89,7 +87,6 @@ impl Runtime {
         subc_ops: &[String],
     ) -> Self {
         Self {
-            enabled: ENABLED,
             connection: Some(Registered {
                 writer,
                 version,
@@ -101,7 +98,7 @@ impl Runtime {
     }
 
     pub(crate) fn handles(&self, method: &str) -> bool {
-        self.enabled && OPS.contains(&method)
+        OPS.contains(&method)
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -498,7 +495,7 @@ async fn read_activity(state: &EngramState) -> Result<(bool, BackupAdmission), S
         .connection
         .as_ref()
         .is_some_and(|registered| registered.activity_supported);
-    if supported || runtime.enabled {
+    if supported {
         match service(state, RestoreActiveRequest::new()).await {
             Ok(value) => {
                 // A service before 0.25.83 doesn't name them.
@@ -533,7 +530,7 @@ pub(crate) fn admit_backup(state: &EngramState) -> Result<BackupAdmission, (Stri
     let Some(registered) = &state.confirmed_restore.connection else {
         return Ok(BackupAdmission::default());
     };
-    if !registered.activity_supported && !state.confirmed_restore.enabled {
+    if !registered.activity_supported {
         return Ok(BackupAdmission::default());
     }
     let was_active = state.confirmed_restore.active();
@@ -572,9 +569,7 @@ pub(crate) async fn maintain(state: Arc<EngramState>) {
             let refresh = Arc::clone(&state);
             let _ = tokio::task::spawn_blocking(move || refresh.refresh_health_cache()).await;
         }
-        if state.confirmed_restore.enabled {
-            pin::maintain(&state).await;
-        }
+        pin::maintain(&state).await;
         tokio::time::sleep(POLL).await;
     }
 }

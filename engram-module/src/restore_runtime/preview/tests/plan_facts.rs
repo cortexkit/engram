@@ -123,7 +123,6 @@ fn inventory_plan_facts_are_verified_optional_and_first_page_only() {
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
     let (home, mut state) = crate::test_support::ceremony_test_state();
     let _cleanup = crate::ProvisionalDirectory::new(home);
-    state.restore_preview.enabled = true;
     state.restore_preview.recorded_vault = Some(recorded);
     state.restore_preview.read_deadline = Some(Duration::from_secs(5));
     state.settings.test_cloud_url(&proxy.url());

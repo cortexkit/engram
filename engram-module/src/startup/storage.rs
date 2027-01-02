@@ -476,7 +476,7 @@ impl Startup {
     ) -> EngramState {
         EngramState {
             operator: operator_confirm::Connection::new(&self.subc_ops),
-            restore_preview: restore_runtime::preview::Runtime::registered(),
+            restore_preview: restore_runtime::preview::Runtime::default(),
             confirmed_restore: restore_runtime::confirmed::Runtime::registered(
                 self.writer.clone(),
                 self.negotiated_ver,

@@ -429,7 +429,11 @@ fn manifest_lists_only_routine_confirmation_operations() {
 fn every_served_management_op_is_declared_in_the_manifest() {
     let _kdf_slot = crate::test_support::kdf();
     let declared = crate::test_support::manifest_operations();
-    let served: std::collections::BTreeSet<String> =
-        MANAGEMENT_OPS.iter().map(|op| op.to_string()).collect();
+    let served: std::collections::BTreeSet<String> = MANAGEMENT_OPS
+        .iter()
+        .chain(&crate::restore_runtime::preview::OPS)
+        .chain(&crate::restore_runtime::confirmed::OPS)
+        .map(|op| op.to_string())
+        .collect();
     assert_eq!(declared, served);
 }

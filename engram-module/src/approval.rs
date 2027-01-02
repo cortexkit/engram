@@ -47,6 +47,15 @@ const ASKS_NOTHING: &[&str] = &[
     archive::ops::LIST_OP,
     archive::ops::READ_OP,
     archive::import::STATUS_OP,
+    // These need the recovery key from the vault and only read with it.
+    restore_runtime::preview::TRY,
+    restore_runtime::preview::SOURCES,
+    restore_runtime::preview::INVENTORY,
+    // CortexKit itself asks the person before a whole restore, and these first
+    // ask CortexKit whether the person said yes to this one.
+    restore_runtime::confirmed::READY,
+    restore_runtime::confirmed::PREPARE,
+    restore_runtime::confirmed::FINISH,
     // These add a backup or an archive and take nothing away.
     BACKUP_RUN_OP,
     BACKUP_PUBLISH_OP,

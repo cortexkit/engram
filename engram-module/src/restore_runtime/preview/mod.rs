@@ -263,7 +263,6 @@ impl Slot {
 
 #[derive(Default)]
 pub(crate) struct Runtime {
-    pub(crate) enabled: bool,
     lane: tokio::sync::Mutex<()>,
     stopped: CancellationToken,
     slot: Arc<Mutex<Slot>>,
@@ -278,15 +277,8 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    pub(crate) fn registered() -> Self {
-        Self {
-            enabled: super::confirmed::ENABLED,
-            ..Self::default()
-        }
-    }
-
     pub(crate) fn handles(&self, method: &str) -> bool {
-        self.enabled && OPS.contains(&method)
+        OPS.contains(&method)
     }
 
     pub(crate) fn stop(&self) {

@@ -92,8 +92,7 @@ fn manual_backups_keep_the_complete_half_placed_module_twice_then_read_it_on_rel
     fs::write(settings.join("cingulate-two.jsonc"), b"old other settings").unwrap();
     let core = idle_service();
     runtime().block_on(async {
-        let state = connect_with_restore_calls(state, Arc::clone(&core), false);
-        assert!(!state.confirmed_restore.handles(PREPARE));
+        let state = connect(state, Arc::clone(&core));
         // An older service omits half_placed entirely.
         let first = manual(&state).unwrap();
         let generation = first["generation"].as_u64().unwrap();
@@ -264,7 +263,7 @@ fn stale_waiting_upload_admits_its_recapture_and_project_capture_never_measures_
     let core = idle_service();
     core.lock().unwrap().active = true;
     runtime().block_on(async {
-        let state = connect_with_restore_calls(state, Arc::clone(&core), false);
+        let state = connect(state, Arc::clone(&core));
         let attempt = state
             .store
             .as_ref()
@@ -364,7 +363,7 @@ fn an_in_run_retry_on_a_new_head_keeps_the_first_admission_even_after_release() 
     let core = idle_service();
     report(&core, json!([MODULE_NAME]));
     runtime().block_on(async {
-        let state = connect_with_restore_calls(state, Arc::clone(&core), false);
+        let state = connect(state, Arc::clone(&core));
         let reading = Arc::clone(&state);
         let service = Arc::clone(&core);
         let run = tokio::task::spawn_blocking(move || {
@@ -423,7 +422,7 @@ fn scheduled_capture_uses_the_second_admission_and_reports_a_module_never_backed
         .activity_replies
         .extend([response(json!([])), response(json!([MODULE_NAME]))]);
     runtime().block_on(async {
-        let state = connect_with_restore_calls(state, Arc::clone(&core), false);
+        let state = connect(state, Arc::clone(&core));
         let mut not_due = due_capture_inputs();
         not_due.last_full_capture_ms = not_due.now_ms;
         crate::capture_scheduler_tick(Arc::clone(&state), &not_due, |_| {
@@ -474,7 +473,7 @@ fn settings_that_are_only_earlier_copies_keep_their_time_and_one_module_alone_is
     fs::write(settings.join("cingulate.jsonc"), b"last good settings").unwrap();
     let core = idle_service();
     runtime().block_on(async {
-        let state = connect_with_restore_calls(state, Arc::clone(&core), false);
+        let state = connect(state, Arc::clone(&core));
         let first = manual(&state).unwrap()["generation"].as_u64();
         fs::write(settings.join("cingulate.jsonc"), b"half placed settings").unwrap();
         report(&core, json!([MODULE_NAME]));
@@ -507,7 +506,7 @@ fn malformed_activity_and_blocking_refusals_do_not_capture_or_add_a_failure() {
     write_fleet_module(&home, "plans", "plans/tree", 0x22);
     let core = idle_service();
     runtime().block_on(async {
-        let state = connect_with_restore_calls(state, Arc::clone(&core), false);
+        let state = connect(state, Arc::clone(&core));
         let store = state.store.as_ref().unwrap();
         let refusal = |blocks| {
             (
@@ -563,7 +562,7 @@ fn half_placed_keeps_the_failure_ceiling_but_release_rearms_it_and_manual_runs_b
     let core = idle_service();
     report(&core, json!([MODULE_NAME]));
     runtime().block_on(async {
-        let state = connect_with_restore_calls(state, Arc::clone(&core), false);
+        let state = connect(state, Arc::clone(&core));
         let store = state.store.as_ref().unwrap();
         let full = measure_capture_environment(&state, &json!({}), &BackupAdmission::default());
         let half_placed = measure_capture_environment(
@@ -640,7 +639,7 @@ fn the_poll_alone_starts_and_ends_the_health_sentence() {
     let _cleanup = crate::ProvisionalDirectory::new(home);
     let core = idle_service();
     runtime().block_on(async {
-        let state = connect_with_restore_calls(state, Arc::clone(&core), false);
+        let state = connect(state, Arc::clone(&core));
         report(&core, json!([MODULE_NAME]));
         query_activity(&state).await.unwrap();
         assert!(state.health_report().1.contains(HEALTH));
@@ -677,7 +676,7 @@ fn a_module_that_still_waits_for_its_restore_is_left_unread_as_well() {
         ));
     };
     runtime().block_on(async {
-        let state = connect_with_restore_calls(state, Arc::clone(&core), false);
+        let state = connect(state, Arc::clone(&core));
         answer(json!([MODULE_NAME]), json!(["occipital"]));
         let staged = run_journal(&state, &manual(&state).unwrap());
         assert!(staged.entries.contains_key("plans/tree"));
