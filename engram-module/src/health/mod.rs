@@ -1511,6 +1511,30 @@ pub(crate) struct HealthReport {
     pub(crate) last_saved_at: Option<u64>,
 }
 
+/// One sentence, also if a stopped restore has most modules still before it.
+fn unfinished_restore_sentence(modules: &std::collections::BTreeSet<String>) -> Option<String> {
+    let names: Vec<_> = modules
+        .iter()
+        .map(|module| match module_names::module_name(module) {
+            name if name == module => "a module",
+            name => name,
+        })
+        .collect();
+    let list = match names.as_slice() {
+        [] => return None,
+        [name] => {
+            return Some(format!(
+                "A restore of {name} isn't finished, so its last backup is kept until it is."
+            ))
+        }
+        [first, second] => format!("{first} and {second}"),
+        [first, second, rest @ ..] => format!("{first}, {second} and {} more", rest.len()),
+    };
+    Some(format!(
+        "A restore of {list} isn't finished, so their last backups are kept until it is."
+    ))
+}
+
 impl EngramState {
     pub(crate) fn refresh_hub_cut_delete_count(&self) {
         if let Some(count) = self
@@ -1950,12 +1974,7 @@ impl EngramState {
         let mut summary_reasons = raw_session_problems;
         summary_reasons.extend(session_problems);
         summary_reasons.extend(health_text.summary_reasons);
-        for module in &half_placed {
-            let name = module_names::module_name(module);
-            let name = if name == module { "a module" } else { name };
-            let sentence = format!(
-                "A restore of {name} isn't finished, so its last backup is kept until it is."
-            );
+        if let Some(sentence) = unfinished_restore_sentence(&half_placed) {
             detail = format!("{sentence} {detail}");
             summary_reasons.push(sentence);
         }

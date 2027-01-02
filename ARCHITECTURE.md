@@ -218,7 +218,8 @@ journal names every cause that the first released version doesn't know
 portable source that has never been captured and is still absent shows only in
 metrics (`absentPortableSources[].everCaptured: false`).
 Before walking the fleet, backup admission asks `restore.active` for modules whose
-data a restore or undo has begun to replace (`half_placed`). A backup leaves their
+data a restore or undo has begun to replace (`half_placed`), and for those that an
+unfinished restore still has to bring back (`waiting`). A backup leaves their
 catalogs, data and settings unread, carries their earlier copies when available, and
 records `restore_unfinished` for each one; every other module is backed up as usual.
 Retries on a new base in the same backup use the same set of modules.

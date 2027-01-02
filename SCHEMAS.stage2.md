@@ -286,6 +286,12 @@ prerequisite or failure. Pressing Turn on backup rechecks the prerequisites.
 An attempt's outcome remains on the page until another press, unless a
 background check finds a prerequisite that now needs attention.
 
+While backup is off, `invitation` says whether the account may turn it on:
+`invited`, `not_invited` or `unknown`, which means that the service hasn't been
+asked or didn't answer. Cloud backup is opened for accounts step by step, so offer
+to turn it on only for `invited`. The member is missing if it doesn't matter, for
+example beside `needs_approval` or `removed`.
+
 `offer`, when prices are available, is `{currency:"USD", storagePerGbMonthNanos,
 creditNanos?}`. Amounts are decimal strings in billionths of a dollar. The
 storage price uses the current account service price, including markup, for
@@ -919,8 +925,11 @@ has a backup, `needs_recovery_key` can include `detail.backup` with `startedBy`
 and `sinceMs` (Unix milliseconds). Unknown values are left out. `startedBy`
 is omitted if the computer's name is empty, longer than 64 characters, or
 contains a control character. A definite absence of a backup returns
-`no_backup` instead. If the account check does not answer, cannot tell,
-or is for a different account, the refusal is unchanged.
+`no_backup` instead. If the account service doesn't answer, or says only that
+the account can't turn on a new backup (not invited, no credit), Engram asks the
+backup service for up to five more seconds. That one knows whether there is a
+backup and since when, but not who started it. If neither answers, or the answer
+is for a different account, the refusal is unchanged.
 
 `engram.restore_inventory`
 reads the exact `device`, `manifest_id` and `commit_hash`, and takes an optional
@@ -1489,7 +1498,8 @@ action result.
   `{entryId, reason, everCaptured}`; `everCaptured:false` means there is no copy
   yet. Health is degraded and names the module, and the overview is `failing`
   with the same sentence. `restore_unfinished`: `entry` names a module whose data
-  and settings weren't read because its restore or undo did not finish. The full
+  and settings weren't read because its restore or undo did not finish, or has not
+  begun in a restore that is unfinished as a whole. The full
   backup keeps that module's earlier entries when available; the skip degrades
   health but is not a capture failure. `file_unreadable`: single files in a project
   folder or in the CortexKit settings folder, or in a folder that its module declares as

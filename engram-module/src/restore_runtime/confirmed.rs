@@ -418,6 +418,10 @@ fn remember_known(state: &EngramState, run: &str) -> Answer<()> {
 /// The service's answer at admission, kept for all capture passes in one backup.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct BackupAdmission {
+    /// The modules that an unfinished restore hasn't brought back: those whose data
+    /// it has begun to replace, and those that still wait with their data from
+    /// before. Together with restored modules, the latter would make a backup that
+    /// mixes two computers.
     pub(crate) half_placed: BTreeSet<String>,
 }
 
@@ -436,7 +440,10 @@ impl BackupAdmission {
     }
 }
 
-fn read_half_placed(reply: &RestoreActiveReply) -> Result<BTreeSet<String>, ServiceError> {
+fn read_half_placed(
+    reply: &RestoreActiveReply,
+    waiting: Option<Value>,
+) -> Result<BTreeSet<String>, ServiceError> {
     const MAX_MODULES: usize = 1024;
     // The names become parts of paths that a backup leaves out.
     let is_module_id = |id: &String| {
@@ -445,10 +452,16 @@ fn read_half_placed(reply: &RestoreActiveReply) -> Result<BTreeSet<String>, Serv
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     };
+    let waiting = waiting.map(serde_json::from_value::<BTreeSet<String>>);
     reply
         .half_placed()
         .ok()
-        .map(Option::unwrap_or_default)
+        .zip(waiting.transpose().ok())
+        .map(|(begun, waiting)| {
+            let mut modules = begun.unwrap_or_default();
+            modules.extend(waiting.unwrap_or_default());
+            modules
+        })
         .filter(|modules| modules.len() <= MAX_MODULES && modules.iter().all(is_module_id))
         .ok_or(ServiceError::RestoreUnavailable {
             blocks_update: true,
@@ -488,6 +501,8 @@ async fn read_activity(state: &EngramState) -> Result<(bool, BackupAdmission), S
     if supported || runtime.enabled {
         match service(state, RestoreActiveRequest::new()).await {
             Ok(value) => {
+                // A service before 0.25.83 doesn't name them.
+                let waiting = value.get("waiting").cloned();
                 let reply: RestoreActiveReply =
                     serde_json::from_value(value).map_err(|_| ServiceError::Unavailable)?;
                 if reply.op != RestoreActiveReply::OP
@@ -498,7 +513,7 @@ async fn read_activity(state: &EngramState) -> Result<(bool, BackupAdmission), S
                 return Ok((
                     reply.active_run().is_some(),
                     BackupAdmission {
-                        half_placed: read_half_placed(&reply)?,
+                        half_placed: read_half_placed(&reply, waiting)?,
                     },
                 ));
             }

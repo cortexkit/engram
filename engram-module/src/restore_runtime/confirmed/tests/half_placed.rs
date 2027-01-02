@@ -650,3 +650,58 @@ fn the_poll_alone_starts_and_ends_the_health_sentence() {
         assert!(!state.health_report().1.contains(HEALTH));
     });
 }
+
+/// A new computer whose restore stopped halfway holds data of two computers.
+#[test]
+fn a_module_that_still_waits_for_its_restore_is_left_unread_as_well() {
+    let _slot = kdf();
+    let (home, state) = fleet_backup_test_fixture();
+    let _cleanup = crate::ProvisionalDirectory::new(home.clone());
+    crate::startup::catalog::write_catalog(&home.join("engram")).unwrap();
+    for (module, entry, byte) in [
+        (MODULE_NAME, "cingulate/tree", 0x11),
+        ("occipital", "occipital/tree", 0x22),
+        ("plans", "plans/tree", 0x33),
+    ] {
+        write_fleet_module(&home, module, entry, byte);
+    }
+    let core = idle_service();
+    let answer = |half_placed: Value, waiting: Value| {
+        core.lock().unwrap().activity_reply = Some((
+            FrameType::Response,
+            json!({"op":"restore.active", "half_placed":half_placed, "waiting":waiting}),
+        ));
+    };
+    runtime().block_on(async {
+        let state = connect_with_restore_calls(state, Arc::clone(&core), false);
+        answer(json!([MODULE_NAME]), json!(["occipital"]));
+        let staged = run_journal(&state, &manual(&state).unwrap());
+        assert!(staged.entries.contains_key("plans/tree"));
+        assert!(!staged.entries.contains_key("cingulate/tree"));
+        assert!(!staged.entries.contains_key("occipital/tree"));
+        let skips: Vec<_> = newest(&state)
+            .capture_skips
+            .unwrap()
+            .into_iter()
+            .filter(|skip| skip.cause.as_str() == "restore_unfinished")
+            .map(|skip| skip.entry_id)
+            .collect();
+        assert_eq!(skips, [MODULE_NAME, "occipital"]);
+        let (_, detail, _) = state.health_report();
+        assert!(
+            detail.contains(
+                "A restore of Approvals and Chat Views isn't finished, so their last backups are \
+                 kept until it is."
+            ),
+            "{detail}"
+        );
+
+        for malformed in [json!("occipital"), json!([7]), json!(["../occipital"])] {
+            answer(json!([]), malformed.clone());
+            assert!(manual(&state).is_err(), "{malformed}");
+        }
+        answer(json!([]), json!([]));
+        let staged = run_journal(&state, &manual(&state).unwrap());
+        assert!(staged.entries.contains_key("occipital/tree"));
+    });
+}
