@@ -229,6 +229,34 @@ impl Sample {
             .unwrap();
     }
 
+    fn append_cloud_tail(&mut self, chat: Session, base: engram_core::cloud::v3::session::Head) {
+        let store = self.store.as_ref().unwrap();
+        let said = self.chats.get_mut(&chat).unwrap();
+        let object_id = [chat[15]; 16];
+        store
+            .stage_session_cloud_tail(
+                chat,
+                store.session_history_generation(chat).unwrap(),
+                1,
+                &crate::SessionCloudTail {
+                    object_id,
+                    copy_id: None,
+                    base_head: base,
+                    last_seq: store.session_wal_watermark(chat).unwrap(),
+                    stream_ends: said
+                        .streams
+                        .iter()
+                        .map(|(label, bytes)| (label.clone(), bytes.len() as u64))
+                        .collect(),
+                },
+            )
+            .unwrap();
+        assert!(store
+            .confirm_session_cloud_tail(chat, object_id, [1; 16])
+            .unwrap());
+        said.is_in_cloud = true;
+    }
+
     fn item(&self, chat: Session, stream: &str) -> CutItem {
         let whole = &self.chats[&chat].streams[stream];
         CutItem {
@@ -482,6 +510,34 @@ impl Sample {
         s.talk(chat(19), A, 4 * size);
         s.seal(chat(19), [0x19; 16]);
         s.receive(chat(20), [0x20; 16], 4 * size, false);
+
+        // A tail can be the only cloud copy, or extend a saved container.
+        use engram_core::cloud::v3::session::{Head, Hex};
+        s.lease(chat(21), LeaseState::Active);
+        s.talk(chat(21), A, 3 * size);
+        s.append_cloud_tail(
+            chat(21),
+            Head {
+                seq: 0,
+                token_object_id: None,
+                token_digest: None,
+                header_hash: None,
+            },
+        );
+        s.talk(chat(22), A, 3 * size);
+        s.lease(chat(22), LeaseState::Active);
+        s.upload(chat(22), 2 * size as u64, &[]);
+        let header = digest(&s.head.to_be_bytes()).finish();
+        s.talk(chat(22), A, 3 * size);
+        s.append_cloud_tail(
+            chat(22),
+            Head {
+                seq: s.head,
+                token_object_id: Some(Hex(header[..16].try_into().unwrap())),
+                token_digest: Some(Hex(header)),
+                header_hash: Some(Hex(header)),
+            },
+        );
 
         for _ in 0..4 {
             s.back_up(true);

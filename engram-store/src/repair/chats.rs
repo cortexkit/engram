@@ -27,6 +27,7 @@ pub const CLOUD_START_UNKNOWN: &str = "cloud_start_unknown";
 const UPLOADED: &str = "writer_upload_watermarks";
 const ROOTS: &str = "session_roots";
 const FOLDED: &str = "writer_fold_watermarks";
+const TAILS: &str = "session_cloud_tails";
 
 pub(super) fn settle(
     conn: &Connection,
@@ -50,12 +51,15 @@ pub(super) fn settle(
     let rows_are_exact =
         !losses.open.contains(rows_are_exact) && !losses.open.contains(generated_rows);
     let is_exact = !losses.history_is_open();
+    // Older stores are repaired in their original schema before migrations run.
+    let tail_table_exists = crate::has_session_ref_column(conn, TAILS).map_err(failed)?;
     for (session, loss) in std::mem::take(&mut losses.chats) {
         Chat {
             conn,
             session,
             loss,
             is_enrolled,
+            tail_table_exists,
         }
         .settle(rows_are_exact, is_exact, settling, counts)?;
     }
@@ -67,6 +71,7 @@ struct Chat<'a> {
     session: Session,
     loss: ChatLoss,
     is_enrolled: bool,
+    tail_table_exists: bool,
 }
 
 impl Chat<'_> {
@@ -97,6 +102,16 @@ impl Chat<'_> {
         let is_known = is_exact || self.shows_that_it_is_whole(&streams).map_err(failed)?;
         let misses_history = !is_known || self.misses_readable_history(&streams).map_err(failed)?;
         let misses_upload = !self.loss.upload.is_empty();
+        let has_cloud_copy =
+            (misses_history || misses_upload) && self.has_cloud_copy().map_err(failed)?;
+        if self.tail_table_exists
+            && (misses_history || self.loss.misses_history() || self.loss.upload.contains(TAILS))
+        {
+            // A note proves that the cloud accepted a tail, not that the
+            // repaired database still holds its records. Verify the journal
+            // again before activating the writer's lease.
+            self.forget_tail_note().map_err(failed)?;
+        }
         if !misses_history && !misses_upload {
             counts.restored += u64::from(came_back);
             return Ok(());
@@ -104,7 +119,6 @@ impl Chat<'_> {
         if self.is_being_moved().map_err(failed)? {
             return ended("something that isn't finished needs the chat");
         }
-        let has_cloud_copy = self.has_cloud_copy().map_err(failed)?;
         // The upload state can say that an import from the cloud was cut. Without it,
         // the end of a stream can count records that never arrived.
         let has_arrived = streams.values().all(|stream| stream.is_whole(|_| true));
@@ -167,6 +181,19 @@ impl Chat<'_> {
     }
 
     fn has_cloud_copy(&self) -> rusqlite::Result<bool> {
+        Ok(self.has_container_copy()?
+            || self.is_enrolled
+                && self.tail_table_exists
+                && !self.loss.upload.contains(TAILS)
+                && self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_cloud_tails WHERE session_ref=?1
+                         AND checked_instance IS NOT NULL)",
+                    [self.session],
+                    |row| row.get::<_, bool>(0),
+                )?)
+    }
+
+    fn has_container_copy(&self) -> rusqlite::Result<bool> {
         Ok(self.is_enrolled
             && (self.loss.upload.contains(UPLOADED)
                 || self.loss.upload.contains(ROOTS)
@@ -209,7 +236,7 @@ impl Chat<'_> {
     /// Which records the cloud's copy is known to have, and the clean-up of uploaded
     /// texts may already have deleted here.
     fn in_cloud(&self) -> rusqlite::Result<InCloud> {
-        if !self.has_cloud_copy()?
+        if !self.has_container_copy()?
             || self.loss.upload.contains(FOLDED)
             || self.loss.upload.contains(CONFIRMED_STATE)
         {
@@ -314,6 +341,14 @@ impl Chat<'_> {
     fn forget_verified_head(&self) -> rusqlite::Result<()> {
         self.conn.execute(
             "DELETE FROM session_verified_heads WHERE session_ref=?1",
+            [self.session],
+        )?;
+        Ok(())
+    }
+
+    fn forget_tail_note(&self) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM session_cloud_tails WHERE session_ref=?1",
             [self.session],
         )?;
         Ok(())

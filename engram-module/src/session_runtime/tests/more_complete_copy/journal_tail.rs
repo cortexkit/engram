@@ -645,7 +645,8 @@ fn journal_tail_owner_rebind_compares_local_history_before_import_real_worker() 
         let result = rig.state.complete_takeover_verify(&rig.target, &ks, rig.id);
         if round == 2 {
             assert!(
-                matches!(result, Err((_, message)) if message.contains("journal record disagrees with the local"))
+                matches!(result, Err((code, message)) if code == "takeover_verification_failed"
+                    && message.contains("journal record disagrees with the local"))
             );
             assert_ne!(rig.lease(), Some(engram_store::LeaseState::Active));
             assert!(rig

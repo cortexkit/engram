@@ -925,7 +925,14 @@ impl EngramState {
         if let Ok(checked) = &mut checked {
             if let Some(tail) =
                 super::session_tail::recover(target, ks, store, session_ref, checked, &cache)
-                    .map_err(|error| ("lease_acquiring".into(), error.to_string()))?
+                    .map_err(|error| {
+                        let code = if matches!(error, super::session_tail::TailReadError::Fork(_)) {
+                            "takeover_verification_failed"
+                        } else {
+                            "lease_acquiring"
+                        };
+                        (code.into(), error.to_string())
+                    })?
             {
                 own_tail = tail.from_own_note;
                 tail_ends = Some(tail.stream_ends);

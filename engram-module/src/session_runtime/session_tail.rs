@@ -85,17 +85,21 @@ pub(super) fn recover(
     if let Some(note) = store
         .own_session_cloud_tail(session, row)
         .map_err(store_error)?
-        .filter(|note| {
-            store
-                .session_wal_watermark(session)
-                .is_ok_and(|through| through >= note.last_seq)
-        })
     {
-        return Ok(Some(ReadTail {
-            records: Vec::new(),
-            stream_ends: note.stream_ends,
-            from_own_note: true,
-        }));
+        let saved = checked
+            .token
+            .as_ref()
+            .map_or(0, |(_, token)| token.body.last_seq);
+        if store
+            .holds_session_cloud_tail(session, saved, note.last_seq)
+            .map_err(store_error)?
+        {
+            return Ok(Some(ReadTail {
+                records: Vec::new(),
+                stream_ends: note.stream_ends,
+                from_own_note: true,
+            }));
+        }
     }
     store
         .forget_session_cloud_tails(session, None)
@@ -549,7 +553,8 @@ fn compare_records(
                     {
                         return Err(Fork("journal record disagrees with the local index"));
                     }
-                    already_local = true;
+                    // This matches the record's index, not its payload. The
+                    // ordinary writer still needs its text above the head.
                 }
             }
             if seq > head_seq && !already_local {

@@ -1,4 +1,5 @@
 use super::container_removal::Rig;
+use super::repaired_database::{destroy_pages, repair_damaged};
 use crate::{
     session, session_wall_now_ms,
     test_support::{
@@ -944,4 +945,200 @@ fn journal_writer_restart_skips_local_floor_after_mismatched_note_real_worker() 
         6
     );
     rig.close();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DamagedJournal {
+    TailOnly,
+    ContainerAndTail,
+    NoteOnly,
+    MiddleAndNote,
+    EndAndNote,
+    HigherWatermark,
+}
+
+fn repair_journal(case: DamagedJournal) {
+    use engram_store::repair::{Circumstances, EnrolledComputer};
+    use serde_json::json;
+
+    const SIZE: usize = 3000;
+    let _kdf = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _clock = RestartClock;
+    let Some(rig) = Rig::new([0xA0 + case as u8; 16]) else {
+        return;
+    };
+    let id = rig.id;
+    let ks = rig.ks();
+    let circumstances = Circumstances {
+        enrolled: Some(EnrolledComputer {
+            account_id: ks.account_id,
+            device: ks.device_pseudonym,
+        }),
+        newest_backup: None,
+    };
+    acquire(&rig, id);
+    let records = [
+        vec![0x31; SIZE],
+        vec![0x42; SIZE],
+        vec![0x53; SIZE],
+        vec![0x64; SIZE],
+    ];
+    for (n, record) in records.iter().enumerate() {
+        door_admit(&rig.state, id, (n * SIZE) as u64, record).unwrap();
+        if n == 0 && case == DamagedJournal::ContainerAndTail {
+            rig.state
+                .drive_session_writer(&rig.target, &ks, id, true)
+                .unwrap();
+        }
+    }
+    age_cycle(&rig, id);
+    let requests = tick(&rig, &mut SessionWriterScheduler::default());
+    let append = requests
+        .iter()
+        .find(|r| operation(r, "v3.tail_append"))
+        .unwrap();
+    let object = append.json_body.as_ref().unwrap()["object"]["object_id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        door_offsets(&rig.state, id).unwrap()["cloudOffset"],
+        4 * SIZE
+    );
+    let object_bytes = crate::hex_to_16(object).unwrap();
+    let has_note = |db: &rusqlite::Connection| {
+        db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_cloud_tails WHERE session_ref=?1 AND checked_instance IS NOT NULL)",
+        [id], |row| row.get::<_, bool>(0),
+    ).unwrap()
+    };
+    let snapshot = rig.snapshot();
+    expire_holder(&rig, id);
+    let rig = rig.restart_with(|path| {
+        let db_path = path.join("store.db");
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            assert!(has_note(&db));
+            if case == DamagedJournal::EndAndNote {
+                // A sequence floor can outlive a record when a damaged
+                // stream now starts after zero. The last record falls under it.
+                db.execute("INSERT INTO session_sequence_floors(session_ref,floor) VALUES(?1,4)
+                            ON CONFLICT(session_ref) DO UPDATE SET floor=4", [id]).unwrap();
+            }
+        }
+        let wal = engram_store::test_history_tables().records;
+        if matches!(case, DamagedJournal::MiddleAndNote | DamagedJournal::EndAndNote | DamagedJournal::HigherWatermark) {
+            destroy_pages(path, wal, &records[1][..128]);
+        }
+        if matches!(case, DamagedJournal::TailOnly | DamagedJournal::ContainerAndTail | DamagedJournal::EndAndNote) {
+            destroy_pages(path, wal, &records[3][..128]);
+        }
+        if matches!(case, DamagedJournal::NoteOnly | DamagedJournal::MiddleAndNote | DamagedJournal::EndAndNote) {
+            destroy_pages(path, "session_cloud_tails", &object_bytes);
+        }
+        let counts = repair_damaged(path, circumstances);
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        assert!(!has_note(&db), "{case:?}, {counts:?}");
+        if matches!(case, DamagedJournal::TailOnly | DamagedJournal::ContainerAndTail | DamagedJournal::HigherWatermark) {
+            assert_eq!(counts.only_in_cloud, 1, "{case:?}, {counts:?}");
+        }
+        if case == DamagedJournal::NoteOnly {
+            assert_eq!(counts.compared_with_cloud, 1, "{counts:?}");
+        }
+        if matches!(case, DamagedJournal::MiddleAndNote | DamagedJournal::EndAndNote) {
+            assert_eq!(counts.missing_earlier_part, 1, "{case:?}, {counts:?}");
+        }
+        if case == DamagedJournal::HigherWatermark {
+            // Restore a stale note and sequence floor. Lease verification
+            // must confirm that the actual records, not just numbers, are here.
+            db.execute("ATTACH DATABASE ?1 AS earlier", [snapshot.to_str().unwrap()]).unwrap();
+            db.execute("INSERT INTO session_cloud_tails SELECT * FROM earlier.session_cloud_tails WHERE session_ref=?1", [id]).unwrap();
+            db.execute("INSERT INTO session_sequence_floors VALUES(?1,4)
+                        ON CONFLICT(session_ref) DO UPDATE SET floor=4", [id]).unwrap();
+        }
+    });
+    session::device_lease::TEST_INSTANCE_ID.set(Some([0xBD; 16]));
+    assert_eq!(door_offsets(&rig.state, id).unwrap()["cloudOffset"], 0);
+    if matches!(
+        case,
+        DamagedJournal::EndAndNote | DamagedJournal::HigherWatermark
+    ) {
+        assert_eq!(rig.store().session_wal_watermark(id).unwrap(), 4);
+        assert!(rig.store().read_held_session_wal(id, 4).unwrap().is_none());
+    }
+    let requests = rig.requests(|| acquire(&rig, id));
+    assert!(requests
+        .iter()
+        .any(|r| r.method == "GET" && r.path == format!("/o/{object}")));
+    let first = if matches!(
+        case,
+        DamagedJournal::MiddleAndNote | DamagedJournal::EndAndNote
+    ) {
+        2
+    } else {
+        0
+    };
+    if first != 0 {
+        let below = crate::session_door::execute(
+            &rig.state,
+            "reserved:mc",
+            "session.read",
+            &json!({"sessionRef":crate::hex16(&id),"fromOffset":0,"limit":1}),
+        )
+        .unwrap_err();
+        assert_eq!(below["error"], "below_floor");
+    }
+    let read = rig.door(
+        "session.read",
+        json!({"fromOffset":first * SIZE,"limit":4 * SIZE}),
+    );
+    assert_eq!(
+        read["bytes"],
+        crate::hex_bytes(&records[first..].concat()),
+        "{case:?}"
+    );
+    assert_eq!(read["streamEnd"], 4 * SIZE);
+    assert!(
+        door_offsets(&rig.state, id).unwrap()["cloudOffset"]
+            .as_u64()
+            .unwrap()
+            < (4 * SIZE) as u64
+    );
+    assert_eq!(
+        door_admit(&rig.state, id, (4 * SIZE) as u64, b"next").unwrap()["durableOffset"],
+        4 * SIZE + 4
+    );
+    rig.close();
+}
+
+#[test]
+fn journal_repair_recovers_tail_only_chat_real_worker() {
+    repair_journal(DamagedJournal::TailOnly);
+}
+
+#[test]
+fn journal_repair_recovers_saved_head_and_tail_real_worker() {
+    repair_journal(DamagedJournal::ContainerAndTail);
+}
+
+#[test]
+fn journal_repair_compares_tail_when_only_note_is_lost_real_worker() {
+    repair_journal(DamagedJournal::NoteOnly);
+}
+
+#[test]
+fn journal_repair_resumes_above_middle_loss_without_note_real_worker() {
+    repair_journal(DamagedJournal::MiddleAndNote);
+}
+
+#[test]
+fn journal_repair_recovers_end_below_sequence_floor_without_note_real_worker() {
+    repair_journal(DamagedJournal::EndAndNote);
+}
+
+#[test]
+fn journal_repair_does_not_count_stale_note_with_higher_watermark_real_worker() {
+    repair_journal(DamagedJournal::HigherWatermark);
 }

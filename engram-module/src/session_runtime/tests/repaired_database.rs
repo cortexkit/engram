@@ -22,6 +22,11 @@ pub(super) fn destroy_and_repair(
     table: &str,
     bytes: &[u8],
 ) -> Counts {
+    destroy_pages(data, table, bytes);
+    repair_damaged(data, circumstances)
+}
+
+pub(super) fn destroy_pages(data: &Path, table: &str, bytes: &[u8]) {
     let mut damager = Damager::new(&data.join("store.db"), 1).unwrap();
     let mut pages = damager.pages_of(table, PageUse::Leaf);
     pages.extend(damager.pages_of(table, PageUse::Overflow));
@@ -33,6 +38,9 @@ pub(super) fn destroy_and_repair(
     for page in pages {
         damager.noise(page).unwrap();
     }
+}
+
+pub(super) fn repair_damaged(data: &Path, circumstances: Circumstances) -> Counts {
     let descriptor = ceremony_test_storage_descriptor(data);
     match repair_store(&descriptor, circumstances, &mut |_| {}).unwrap() {
         StoreRepair::Repaired {

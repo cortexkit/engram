@@ -161,6 +161,31 @@ impl EngramStore {
         })
     }
 
+    /// A WAL watermark can include pruned or repaired sequence numbers. Check
+    /// the bounded range the journal itself covers, without reading payloads.
+    pub fn holds_session_cloud_tail(
+        &self,
+        session: [u8; 16],
+        saved_through: u64,
+        last_seq: u64,
+    ) -> Result<bool, EngramStoreError> {
+        self.with_visible_hub_history(session, |conn| {
+            let history = session_history::resolve_history(
+                conn,
+                session_history::HistoryScope::Live(session),
+            )?;
+            let count: u64 = conn.query_row(
+                &format!(
+                    "SELECT count(*) FROM {} WHERE session_ref=?1 AND seq>?2 AND seq<=?3",
+                    history.records
+                ),
+                params![session, sql_u64(saved_through)?, sql_u64(last_seq)?],
+                |row| get_unsigned(row, 0),
+            )?;
+            Ok(count == last_seq.saturating_sub(saved_through))
+        })
+    }
+
     /// After an accepted append the request's exact object is enough. After
     /// startup, call only after comparing the note's object, copy and sequence
     /// to the current cloud row. Never insert here: deletion and a covering
