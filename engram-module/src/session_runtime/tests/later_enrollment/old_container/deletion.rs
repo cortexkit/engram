@@ -596,8 +596,16 @@ fn staged_old_container_deletion_lost_reply_then_restart_and_append_rebinds_empt
     let ks = state.enrollment().unwrap();
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
     let observed = cloud::CloudTarget::new(proxy.url(), direct.jwt.clone(), None);
-    proxy.set_fault(Some(Box::new(|r| {
-        (session_operation(r) == Some(REMOVE)).then_some(ProxyFault::DropResponse)
+    // The connection is gone after the deletion, so a look at the cloud can't tell
+    // what became of it either.
+    let deleted = std::sync::atomic::AtomicBool::new(false);
+    proxy.set_fault(Some(Box::new(move |r| {
+        if deleted.load(std::sync::atomic::Ordering::Relaxed) {
+            return Some(ProxyFault::DropRequest);
+        }
+        let is_removal = session_operation(r) == Some(REMOVE);
+        deleted.store(is_removal, std::sync::atomic::Ordering::Relaxed);
+        is_removal.then_some(ProxyFault::DropResponse)
     })));
     state.session_writer_scheduler_tick(&observed, &mut SessionWriterScheduler::default());
     assert!(ops(&proxy.take_requests()).contains(&REMOVE));

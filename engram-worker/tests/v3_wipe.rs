@@ -201,6 +201,9 @@ impl Account {
             .iter()
             .map(
                 |c| match c["type"].as_str().unwrap().to_ascii_uppercase().as_str() {
+                    // This table checks the lengths of its ids and its hash.
+                    "BLOB" if table == "v3_chat_tails" && c["name"] == "wire_b3" => "zeroblob(32)",
+                    "BLOB" if table == "v3_chat_tails" => "zeroblob(16)",
                     "BLOB" => "x'010203'",
                     "TEXT" => "'1'",
                     _ => "1",

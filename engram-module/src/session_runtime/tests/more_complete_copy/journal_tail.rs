@@ -334,6 +334,16 @@ fn journal_tail_takeover_keeps_two_streams_through_sweep_and_saves_them_real_wor
             ObjectReadCaller::LeaseVerify,
         )
     };
+    // Only the backup service itself can say that an object is gone.
+    rig.proxy.set_fault(Some(Box::new(|request| {
+        (request.method == "GET" && request.path.starts_with("/o/"))
+            .then_some(ProxyFault::Status(404))
+    })));
+    assert!(matches!(
+        read(rig.id, tail),
+        Err(session_tail::TailReadError::Unavailable(_))
+    ));
+    rig.proxy.set_fault(None);
     let original = tail.object.unwrap();
     let truncated = TailView {
         object: Some(JournalObject {
@@ -990,6 +1000,13 @@ fn journal_tail_only_discard_covers_no_payload_and_finishes_after_restart_real_w
                 .begin_container_removal(id, engram_store::LeaseState::Active, term)
                 .unwrap());
             assert!(rig.removal_pending());
+            // The cloud removes a copy only if the request names its tail.
+            rig.change_cloud(&format!(
+                "UPDATE v3_chat_tails SET object_id=X'{}',wire_len=99,wire_b3=X'{}',
+                     key_epoch=1,encoding=1,last_seq=9",
+                hex16(&[0x63; 16]),
+                crate::hex32(&[0x63; 32]),
+            ));
             session::device_lease::TEST_INSTANCE_ID.set(Some([0x72; 16]));
             cloud::SESSION_TEST_NOW_MS.set(Some(expiry + 1_000));
             rig = rig.restart();
@@ -1152,6 +1169,21 @@ fn a_tail_that_cannot_be_read_waits_a_day(reason: engram_store::JournalLossReaso
         );
         assert_eq!(losses[0].reason, reason);
     }
+
+    // A head that has moved on since covered the tail, so nothing was lost.
+    let covered = engram_store::JournalLoss {
+        object_id: [0x64; 16],
+        head_hash: Some([0x64; 32]),
+        ..rig
+            .store()
+            .session_journal_losses(rig.id)
+            .unwrap()
+            .remove(0)
+    };
+    rig.store().stage_journal_loss(rig.id, &covered).unwrap();
+    assert!(check(&rig).unwrap().is_none());
+    assert!(rig.store().pending_journal_loss(rig.id).unwrap().is_none());
+    assert_eq!(rig.store().session_journal_losses(rig.id).unwrap().len(), 1);
     before.close();
     after.close();
     rig.close();
