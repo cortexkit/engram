@@ -564,3 +564,51 @@ fn journal_orphan_tail_blocks_missing_confirmation_and_history_retry() {
     assert_eq!(scan.halt, Some(decide::ContributorKind::C8));
     assert!(scan.retried.is_empty());
 }
+
+/// A deletion that has begun can't be taken back, so a late append must not make
+/// its object part of a chat's backup.
+#[test]
+fn journal_append_never_names_an_object_that_is_being_deleted() {
+    let mut history = History::new();
+    for chat in CHATS {
+        history.bind(chat);
+    }
+    let index = history.plan(writer(DEVICES[0]), true).unwrap();
+    let plan = history.plans[index].clone();
+    let deletion = |state| {
+        Effect::Deletion(Deletion {
+            batch_id: [7; 16],
+            members: vec![Candidate {
+                object: Object {
+                    id: plan.object.object_id.0,
+                    wire_len: plan.object.wire_len,
+                    uploaded_at: 9,
+                },
+                first_seen: 0,
+                uncharged: true,
+                abandoned: true,
+            }],
+            state,
+            decremented: false,
+            deleted_at: None,
+        })
+    };
+    for state in [DeleteState::Claimed, DeleteState::IntentWritten] {
+        history.store.apply(&[deletion(state)]).unwrap();
+        let refused = append(
+            &history.store,
+            Append {
+                writer: plan.writer,
+                object: plan.object,
+                receipt: plan.receipt.clone(),
+                entries: &plan.entries,
+            },
+            Receipts {
+                account: [0; 16],
+                keys: history.keys.as_ref().unwrap(),
+            },
+            NOW,
+        );
+        assert_eq!(refused.err(), Some(Refusal::ObjectBeingDeleted));
+    }
+}
