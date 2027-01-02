@@ -76,16 +76,28 @@ pub(super) async fn admit<B: rows_sql::SqlBackend + 'static>(
     // The signed mint consumed its nonce before any account request. Hold the
     // bearer here so a replay cannot ask again and a refusal never releases it.
     let token = match header {
-        Some(header) => verify(header, &account_do.env, mint.now_unix_s).await,
+        Some(header) => {
+            let token = verify(header, &account_do.env, mint.now_unix_s).await;
+            if token.is_none() {
+                worker::console_warn!("computer account check: token not accepted");
+            }
+            token
+        }
         None => None,
     };
     match question(account, mint.saved_key, token) {
         Question::None => {}
-        Question::OtherAccount => return crate::typed_error(403, "computer_left_account"),
+        Question::OtherAccount => {
+            worker::console_log!("computer account check: refused, token of another account");
+            return crate::typed_error(403, "computer_left_account");
+        }
         Question::Check { key, changed } => {
             let standing = AccountService(&account_do.env)
                 .backup_standing(account, key)
                 .await;
+            // Counting these lines shows how often the account service is asked
+            // and doesn't answer. They name no account and no computer.
+            worker::console_log!("computer account check: {standing:?}");
             match verdict(standing, changed) {
                 Verdict::Allow => {}
                 Verdict::Refuse => return crate::typed_error(403, "computer_left_account"),
