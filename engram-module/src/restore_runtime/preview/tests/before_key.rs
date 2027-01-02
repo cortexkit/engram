@@ -104,6 +104,60 @@ async fn missing_key_preserves_the_refusal_on_inconclusive_eligibility() {
     }
 }
 
+/// An account that may not turn on backup can have one all the same.
+#[test]
+fn missing_key_asks_the_backup_service_when_the_account_service_names_another_refusal() {
+    let Some(fixture) = JoinFixture::start() else {
+        return;
+    };
+    let mut empty = WorkerHarness::start(worker::runtime_or_skip().unwrap(), &[]).unwrap();
+    std::fs::write(empty.persist_dir().join("restore-preview-enabled"), []).unwrap();
+    empty.restart().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        for (status, body) in [
+            (
+                "200 OK",
+                r#"{"refusal":"not_invited","first_computer":null}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"refusal":"out_of_credit","first_computer":null}"#,
+            ),
+            ("503 Service Unavailable", "{}"),
+        ] {
+            let account = AccountServer::start("GET", status, body).await;
+            let answer = |url: String| {
+                let state = EngramState::default();
+                state.settings.test_cloud_url(&url);
+                let (state, _) = configure(state, account.url.clone(), Duration::ZERO);
+                async move { sources(&state).await }
+            };
+            let mut expected = legacy_refusal();
+            expected["detail"] = json!({"backup":{"sinceMs":0}});
+            assert_eq!(answer(fixture.worker.base_url()).await, expected, "{body}");
+            assert_eq!(
+                answer(empty.base_url()).await["code"],
+                "no_backup",
+                "{body}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_backup_starts_with_the_first_entry_of_its_own_account() {
+    let (mut first, _, _) = genesis();
+    let control::RecordBody::Genesis { ts, .. } = &mut first.body else {
+        unreachable!()
+    };
+    *ts = 1_798_286_400_000_999;
+    let started = |account| missing_key::started_ms(std::slice::from_ref(&first), account);
+    assert_eq!(started(account_id()), Some(1_798_286_400_000));
+    assert_eq!(started([0x66; 16]), None);
+    assert_eq!(missing_key::started_ms(&[], account_id()), None);
+}
+
 #[tokio::test]
 async fn missing_key_never_replaces_a_refusal_using_another_account() {
     let (directory, state) = crate::test_support::ceremony_test_state();
