@@ -60,6 +60,7 @@ impl Fixture {
     fn session_rows(&self) -> u64 {
         [
             "v3_containers",
+            "v3_chat_tails",
             "v3_session_headers",
             "v3_index_sets",
             "v3_session_indexes",
@@ -114,8 +115,8 @@ fn container_remove_deletes_its_rows_at_once_and_the_sweep_frees_its_bytes() {
     let charged = f.used();
     assert!(charged > empty);
     let rows = f.session_rows();
-    // Container, header interval, index set, declaration and two set chunks.
-    assert_eq!(rows, 6);
+    // Container, tail, header interval, index set, declaration and two set chunks.
+    assert_eq!(rows, 7);
 
     let events = f.number("SELECT event_seq FROM v2_registers WHERE id=1");
     let removed = f.send(f.remove(f.head(), 1));
