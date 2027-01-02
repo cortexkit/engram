@@ -669,6 +669,11 @@ fn journal_set_aside_and_return_preserve_live_tail_and_copy_identity() {
     ));
     assert_eq!(visible["container"]["tail"], old["tail"]);
     let mut returning = take(&visible["container"], 1, SECOND_INSTANCE);
+    // An older program doesn't know of the tail, so it may not take the copy.
+    refused(
+        f.send_with(&f.second, f.now, returning.clone()),
+        "tail_changed",
+    );
     returning["tail"] = json!(hex(&[20; 16]));
     returning["with_tail"] = json!(true);
     assert_eq!(
