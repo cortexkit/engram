@@ -50,6 +50,25 @@ fn every_table_has_a_rule_and_every_promise_a_full_index() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The repair names the doubtful rows of a judged table by their row numbers.
+#[test]
+fn every_judged_table_has_row_numbers() {
+    let (dir, store) = crate::tests::store();
+    store
+        .inner
+        .with_conn(|conn| {
+            for (table, group) in TABLES {
+                if matches!(group, Group::History | Group::Upload) {
+                    conn.prepare(&format!("SELECT rowid FROM \"{table}\""))?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// 92 is the database of the first public versions that step 97 gave their proofs.
 #[test]
 fn the_rules_fit_the_databases_of_older_public_versions() {

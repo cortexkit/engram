@@ -14,7 +14,7 @@ pub(super) const MIGRATION: Migration = Migration {
             object_id BLOB NOT NULL CHECK(length(object_id)=16),
             loss BLOB NOT NULL,
             PRIMARY KEY(session_ref,object_id)
-        ) STRICT, WITHOUT ROWID;
+        ) STRICT;
     "#,
 };
 
