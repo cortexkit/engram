@@ -145,8 +145,6 @@ pub(super) const TABLES: &[(&str, Group)] = &[
     ("session_generation_wal_records", History),
     ("session_handed_off", Promise),
     ("session_held_ranges", Promise),
-    ("session_journal_losses", Promise),
-    ("session_journal_observations", Promise),
     ("session_history_generations", Promise),
     ("session_hub_handoff_progress", Promise),
     ("session_hub_latches", Promise),
@@ -161,6 +159,10 @@ pub(super) const TABLES: &[(&str, Group)] = &[
     ("session_hub_upload_jobs", Promise),
     ("session_idle_release_guard", Rebuilt),
     ("session_in_place_takeovers", Promise),
+    // The chat is compared with its cloud copy again, and a tail that can't be read
+    // gets its full wait again.
+    ("session_journal_losses", Upload),
+    ("session_journal_observations", Upload),
     ("session_live_generations", Promise),
     ("session_local_authority", Promise),
     ("session_local_only_floors", Guarded),
