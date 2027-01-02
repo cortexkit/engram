@@ -613,11 +613,30 @@ impl EngramStore {
         fence: &ReplacementFence,
         attempt: [u8; 16],
     ) -> Result<bool, EngramStoreError> {
+        self.begin_container_replacement_with_tail(session, term, cloud, fence, attempt, &[])
+    }
+
+    pub fn begin_container_replacement_with_tail(
+        &self,
+        session: [u8; 16],
+        term: u64,
+        cloud: &ComparedCloudCopy<'_>,
+        fence: &ReplacementFence,
+        attempt: [u8; 16],
+        tail_records: &[(u64, Vec<u8>)],
+    ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
             if !holds_verifying_lease(conn, session, Some(term))? {
                 return Ok(false);
             }
-            begin_compared_replacement(conn, session, cloud, fence, attempt, false)
+            Self::import_verified_tail_records(conn, session, cloud.last_seq, tail_records)?;
+            let started = begin_compared_replacement(conn, session, cloud, fence, attempt, false)?;
+            if !started && !tail_records.is_empty() {
+                return Err(store_conflict(
+                    "comparison changed before importing the cloud tail",
+                ));
+            }
+            Ok(started)
         })
     }
 

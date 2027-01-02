@@ -893,6 +893,8 @@ A durable end can be lower than one that Engram reported earlier. That happens
 when Engram's own database was damaged and had to be repaired, or when somebody
 put an older copy of it back. It concerns single conversations, and the lower
 end is always the end of a record. `session.digest` answers for what is left.
+Giving up an irrecoverable journal tail can also lower the durable end to the
+last checked record; it does not create a hole or advance a stream's offsets.
 
 - A module that still holds the bytes from there on sends them again at the same
   offsets.

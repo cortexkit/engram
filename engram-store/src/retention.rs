@@ -1381,6 +1381,28 @@ impl EngramStore {
         publication: LeasePubOk,
         history: Option<TakeoverHistory<'_>>,
     ) -> Result<bool, EngramStoreError> {
+        self.finish_verified_takeover_with_tail(
+            session,
+            term,
+            state,
+            last_seq,
+            publication,
+            history,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_verified_takeover_with_tail(
+        &self,
+        session: [u8; 16],
+        term: u64,
+        state: Option<&SessionConfirmedState>,
+        last_seq: Option<u64>,
+        publication: LeasePubOk,
+        history: Option<TakeoverHistory<'_>>,
+        tail_records: &[(u64, Vec<u8>)],
+    ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(session), |conn| {
             hub_cuts::check_hub_writer(conn, session)?;
             if let Some(TakeoverHistory::Exact(receipt)) = history {
@@ -1442,8 +1464,37 @@ impl EngramStore {
             if let Some(history) = replayed {
                 session_verified_head::install(conn, session, history)?;
             }
+            Self::import_verified_tail_records(conn, session, last_seq.unwrap_or(0), tail_records)?;
             Ok(true)
         })
+    }
+
+    pub(crate) fn import_verified_tail_records(
+        conn: &rusqlite::Connection,
+        session: [u8; 16],
+        mut previous: u64,
+        records: &[(u64, Vec<u8>)],
+    ) -> rusqlite::Result<()> {
+        let Some((tail_last, _)) = records.last() else {
+            return Ok(());
+        };
+        for (seq, bytes) in records {
+            if *seq <= previous {
+                return Err(store_conflict("tail record does not extend the saved head"));
+            }
+            let frame = engram_core::session_index::parse_record_frame(bytes)
+                .map_err(|error| index_error(&error.to_string()))?;
+            let history = resolve_history(conn, HistoryScope::Live(session))?;
+            if frame.offset < floor_state(conn, session, frame.stream)?.map_or(0, |row| row.0) {
+                return Err(store_conflict("tail overlaps a newly advanced local floor"));
+            }
+            if session_record_running_state(conn, &history, session, *seq, &frame)?.is_none() {
+                return Err(store_conflict("tail record does not extend the local log"));
+            }
+            Self::import_session_record_on(conn, session, *seq, bytes)?;
+            previous = *seq;
+        }
+        session_journal::advance_durable_watermark(conn, session, *tail_last)
     }
 
     /// A pruned payload may still be compared by original seq, frame boundaries,
@@ -1494,53 +1545,114 @@ impl EngramStore {
         seq: u64,
         bytes: &[u8],
     ) -> Result<(), EngramStoreError> {
-        let frame = engram_core::session_index::parse_record_frame(bytes)
-            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
         self.with_session_change(Some(session), |conn| {
-            let history = resolve_history(conn, HistoryScope::Live(session))?;
-            let HistoryTables { index, records, offsets, .. } = history;
-            hub_cuts::check_hub_writer(conn, session)?;
-            if seq==0 { return Err(store_conflict("invalid_import_sequence")); }
-            conn.execute("DELETE FROM session_verified_heads WHERE session_ref=?1", params![session])?;
-            let running = session_record_running_state(conn, &history, session, seq, &frame)?;
-            // The index and WAL are committed together. Matching the frame's
-            // boundaries and running SHA state proves equality without loading
-            // the held payload. Recompute from the signed floor or preceding
-            // imported row so a stale local prefix still gets repaired.
-            let indexed_matches = match &running {
-                Some(running) => conn.query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM {index} i
+            Self::import_session_record_on(conn, session, seq, bytes)
+        })
+    }
+
+    fn import_session_record_on(
+        conn: &rusqlite::Connection,
+        session: [u8; 16],
+        seq: u64,
+        bytes: &[u8],
+    ) -> rusqlite::Result<()> {
+        let frame = engram_core::session_index::parse_record_frame(bytes)
+            .map_err(|error| index_error(&error.to_string()))?;
+        let history = resolve_history(conn, HistoryScope::Live(session))?;
+        let HistoryTables {
+            index,
+            records,
+            offsets,
+            ..
+        } = history;
+        hub_cuts::check_hub_writer(conn, session)?;
+        if seq == 0 {
+            return Err(store_conflict("invalid_import_sequence"));
+        }
+        conn.execute(
+            "DELETE FROM session_verified_heads WHERE session_ref=?1",
+            params![session],
+        )?;
+        let running = session_record_running_state(conn, &history, session, seq, &frame)?;
+        // The index and write-ahead log are committed together. Matching the frame's
+        // boundaries and running SHA state proves equality without loading
+        // the held payload. Recompute from the authenticated stream floor or preceding
+        // imported row so a stale local prefix still gets repaired.
+        let indexed_matches = match &running {
+            Some(running) => conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM {index} i
                      WHERE i.session_ref=?1 AND i.seq=?2 AND i.stream=?3
                      AND i.start_offset=?4 AND i.end_offset=?5
-                     AND i.sha_chaining=?6 AND i.sha_tail=?7)"),
-                    params![session,sql_u64(seq)?,frame.stream,sql_u64(frame.offset)?,sql_u64(running.len())?,running.chaining_value(),running.tail()],
-                    |r| r.get::<_, bool>(0),
-                )?,
-                None => false,
-            };
-            let held_len: Option<i64> = conn.query_row(&format!("SELECT length(bytes) FROM {records} WHERE session_ref=?1 AND seq=?2"),params![session,sql_u64(seq)?],|r|r.get(0)).optional()?;
-            if held_len.is_some() && (!indexed_matches || held_len != Some(sql_u64(bytes.len())?)) {
-                let held: Option<Vec<u8>> = conn.query_row(&format!("SELECT bytes FROM {records} WHERE session_ref=?1 AND seq=?2"),params![session,sql_u64(seq)?],|r|r.get(0)).optional()?;
-                if held.as_deref().is_some_and(|v|v!=bytes) { return Err(store_conflict("import WAL bytes conflict")); }
+                     AND i.sha_chaining=?6 AND i.sha_tail=?7)"
+                ),
+                params![
+                    session,
+                    sql_u64(seq)?,
+                    frame.stream,
+                    sql_u64(frame.offset)?,
+                    sql_u64(running.len())?,
+                    running.chaining_value(),
+                    running.tail()
+                ],
+                |r| r.get::<_, bool>(0),
+            )?,
+            None => false,
+        };
+        let held_len: Option<i64> = conn
+            .query_row(
+                &format!("SELECT length(bytes) FROM {records} WHERE session_ref=?1 AND seq=?2"),
+                params![session, sql_u64(seq)?],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if held_len.is_some() && (!indexed_matches || held_len != Some(sql_u64(bytes.len())?)) {
+            let held: Option<Vec<u8>> = conn
+                .query_row(
+                    &format!("SELECT bytes FROM {records} WHERE session_ref=?1 AND seq=?2"),
+                    params![session, sql_u64(seq)?],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if held.as_deref().is_some_and(|v| v != bytes) {
+                return Err(store_conflict("import WAL bytes conflict"));
             }
-            if held_len.is_none() {
-                conn.execute(&format!("INSERT INTO {insertion}", insertion = records.write()?.insert("session_ref,seq,bytes", "?1,?2,?3")),params![session,sql_u64(seq)?,bytes])?;
+        }
+        if held_len.is_none() {
+            conn.execute(
+                &format!(
+                    "INSERT INTO {insertion}",
+                    insertion = records.write()?.insert("session_ref,seq,bytes", "?1,?2,?3")
+                ),
+                params![session, sql_u64(seq)?, bytes],
+            )?;
+        }
+        if !indexed_matches {
+            // The shortcut requires an index with the correct running digest.
+            // Rebuild a missing or stale index entry from the verified chain.
+            conn.execute(
+                &format!(
+                    "DELETE FROM {target} WHERE {generation}session_ref=?1 AND seq=?2",
+                    target = index.write()?.table,
+                    generation = index.write()?.filter(index.write()?.table)
+                ),
+                params![session, sql_u64(seq)?],
+            )?;
+            if let Some(running) = &running {
+                insert_session_record_index(conn, &history, session, seq, &frame, running)?;
             }
-            if !indexed_matches {
-                // Unindexed legacy bytes and stale SHA state cannot use the
-                // digest fast path. Restore their index from the verified chain.
-                conn.execute(&format!("DELETE FROM {target} WHERE {generation}session_ref=?1 AND seq=?2", target = index.write()?.table, generation = index.write()?.filter(index.write()?.table)),params![session,sql_u64(seq)?])?;
-                if let Some(running) = &running {
-                    insert_session_record_index(conn,&history,session,seq,&frame,running)?;
-                }
-            }
-            let end = frame.offset.checked_add(frame.payload.len() as u64).ok_or_else(||index_error("session stream offset overflow"))?;
-            if running.is_some() && end>floor_state(conn, session, frame.stream)?.map_or(0, |row| row.0) {
-                hub_cuts::held::retire_restored_record(conn, session, frame.stream, end, bytes)?;
-            }
-            conn.execute(&format!("INSERT INTO {insertion} ON CONFLICT({key}) DO UPDATE SET end_offset=excluded.end_offset WHERE end_offset<excluded.end_offset", insertion = offsets.write()?.insert("session_ref,stream,end_offset", "?1,?2,?3"), key = offsets.write()?.key("stream")),params![session,frame.stream,sql_u64(end)?])?;
-            Ok(())
-        })
+        }
+        let end = frame
+            .offset
+            .checked_add(frame.payload.len() as u64)
+            .ok_or_else(|| index_error("session stream offset overflow"))?;
+        if running.is_some()
+            && end > floor_state(conn, session, frame.stream)?.map_or(0, |row| row.0)
+        {
+            hub_cuts::held::retire_restored_record(conn, session, frame.stream, end, bytes)?;
+        }
+        conn.execute(&format!("INSERT INTO {insertion} ON CONFLICT({key}) DO UPDATE SET end_offset=excluded.end_offset WHERE end_offset<excluded.end_offset", insertion = offsets.write()?.insert("session_ref,stream,end_offset", "?1,?2,?3"), key = offsets.write()?.key("stream")),params![session,frame.stream,sql_u64(end)?])?;
+        Ok(())
     }
 
     pub fn session_reserving_cuts(

@@ -205,7 +205,18 @@ impl CloudTarget {
         pin: Option<&CloudRestorePin>,
         caller: ObjectReadCaller,
     ) -> Result<Option<Vec<u8>>, CloudError> {
-        self.read_object_reply(object_id, pin, caller)
+        self.read_object_reply(object_id, pin, caller, false)
+            .map(|reply| reply.map(|reply| reply.body))
+    }
+
+    /// Only the Worker's object-not-found answer can start the wait before
+    /// giving up a journal. An intermediary's error page cannot.
+    pub(crate) fn get_journal_object(
+        &self,
+        object_id: &[u8; 16],
+        caller: ObjectReadCaller,
+    ) -> Result<Option<Vec<u8>>, CloudError> {
+        self.read_object_reply(object_id, None, caller, true)
             .map(|reply| reply.map(|reply| reply.body))
     }
 
@@ -215,7 +226,7 @@ impl CloudTarget {
         object_id: &[u8; 16],
         pin: Option<&CloudRestorePin>,
     ) -> Result<Option<ManifestWithSourceHeader>, CloudError> {
-        let reply = self.read_object_reply(object_id, pin, ObjectReadCaller::Restore)?;
+        let reply = self.read_object_reply(object_id, pin, ObjectReadCaller::Restore, false)?;
         Ok(reply.map(|reply| {
             let source = reply
                 .headers
@@ -231,6 +242,7 @@ impl CloudTarget {
         object_id: &[u8; 16],
         pin: Option<&CloudRestorePin>,
         caller: ObjectReadCaller,
+        journal: bool,
     ) -> Result<Option<HttpReply>, CloudError> {
         let url = format!("{}/o/{}", self.base_url, hex(object_id));
         let read = || -> Result<Option<HttpReply>, AttemptError> {
@@ -247,11 +259,27 @@ impl CloudTarget {
             self.worker_tokens
                 .discard_if_unauthorized(reply.status, &bearer);
             match reply.status {
+                200 if journal
+                    && reply
+                        .headers
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|media_type| {
+                            media_type.split(';').next().is_some_and(|kind| {
+                                let kind = kind.trim().to_ascii_lowercase();
+                                kind == "text/html"
+                                    || kind.ends_with("/json")
+                                    || kind.ends_with("+json")
+                            })
+                        }) =>
+                {
+                    Err(CloudError::Http("journal GET did not return an object".into()).into())
+                }
                 200 => {
                     metrics.downloaded(caller, reply.body.len());
                     Ok(Some(reply))
                 }
-                404 => Ok(None),
+                404 if !journal || reply.body == b"not found" => Ok(None),
                 status => Err(CloudError::Rejected(status, reply.error_text()).into()),
             }
         };

@@ -17,11 +17,12 @@ const MAX_RETRY_MS: u64 = 60 * 60 * 1_000;
 const LEASE_EXPIRY_MARGIN_MS: u64 = 3_000;
 
 struct Agrees {
-    binding: ComparedContainerBinding,
+    binding: Option<ComparedContainerBinding>,
     state: Option<SessionConfirmedState>,
     ends: std::collections::BTreeMap<String, u64>,
     proofs: engram_core::session_prefix_note::PrefixProofs,
     note: Option<Vec<u8>>,
+    tail_records: Vec<(u64, Vec<u8>)>,
 }
 
 enum Verdict {
@@ -72,14 +73,61 @@ fn compare_head(
     ks: &keystore::Keystore,
     session_ref: [u8; 16],
     attempt: &ContainerComparison,
-    observed: &Container,
+    observed: &session::device_lease::tails::ObservedContainer,
 ) -> Verdict {
     let caller = ObjectReadCaller::LeaseVerify;
     let res = (|| -> Result<Verdict, String> {
         let head = read_verified_session_head(target, ks, session_ref, None, None, caller)
             .map_err(super::token::TokenReadError::into_message)?;
-        let Some((blob, token)) = head.token else {
+        let cloud_tail: Option<engram_core::cloud::v3::journal_wire::TailView> =
+            serde_json::from_value(head.status["tail"].clone())
+                .map_err(|error| error.to_string())?;
+        if cloud_tail.and_then(|tail| tail.object_id()) != observed.tail_id().map(|object| object.0)
+        {
             return Ok(Verdict::Unavailable);
+        }
+        let observed = &observed.container;
+        let Some((blob, token)) = head.token.as_ref() else {
+            let Some(row) = cloud_tail.filter(|row| row.object.is_some()) else {
+                return Ok(Verdict::Unavailable);
+            };
+            if observed.head.seq != 0
+                || super::container_replacement::head_in_status(&head.status).as_ref()
+                    != Some(&observed.head)
+            {
+                return Ok(Verdict::Unavailable);
+            }
+            return Ok(
+                match super::session_tail::read(
+                    target,
+                    ks,
+                    Some(store),
+                    session_ref,
+                    row,
+                    &head,
+                    None,
+                    caller,
+                ) {
+                    Ok(Some(tail)) => Verdict::Agrees(Agrees {
+                        binding: None,
+                        state: None,
+                        ends: tail.stream_ends,
+                        proofs: Default::default(),
+                        note: None,
+                        tail_records: tail
+                            .records
+                            .into_iter()
+                            .map(|(seq, record)| {
+                                session::records::encode(&record).map(|frame| (seq, frame))
+                            })
+                            .collect::<Result<_, _>>()?,
+                    }),
+                    Err(super::session_tail::TailReadError::Fork(_)) => {
+                        Verdict::Differs(row.last_seq)
+                    }
+                    _ => Verdict::Unavailable,
+                },
+            );
         };
         if observed.head.token_object_id.map(|id| id.0) != Some(blob.object_id)
             || observed.head.token_digest.map(|digest| digest.0) != Some(blob.object_b3())
@@ -203,13 +251,70 @@ fn compare_head(
         if differs {
             return Ok(Verdict::Differs(last));
         }
-        let ends = walked?;
+        let mut ends = walked?;
         if local.is_some()
             || floors
                 .iter()
                 .any(|(label, (floor, _))| *floor > 0 && !matched.contains(*label))
         {
             return Ok(Verdict::Differs(last));
+        }
+        let mut tail_records = Vec::new();
+        if let Some(row) = cloud_tail.filter(|row| row.object.is_some()) {
+            match super::session_tail::read(target, ks, None, session_ref, row, &head, None, caller)
+            {
+                Ok(Some(tail)) => {
+                    ends = tail.stream_ends;
+                    let mut local =
+                        next_live_record(store, attempt, last, row.last_seq, floor_for)?;
+                    for (seq, record) in tail.records {
+                        let running = running.entry(record.stream.clone()).or_default();
+                        running.update(&record.bytes);
+                        if record.offset < floor_for(&record.stream) {
+                            continue;
+                        }
+                        let frame = session::records::encode(&record)?;
+                        match &local {
+                            Some(existing) if existing.seq == seq => {
+                                let agrees = existing.bytes.as_ref().map_or_else(
+                                    || {
+                                        existing.index.as_ref().is_some_and(
+                                            |(stream, start, end, state)| {
+                                                *stream == record.stream
+                                                    && *start == record.offset
+                                                    && *end == running.len()
+                                                    && state.sha_chaining
+                                                        == running.chaining_value()
+                                                    && state.sha_tail == running.tail()
+                                            },
+                                        )
+                                    },
+                                    |bytes| *bytes == frame,
+                                );
+                                if !agrees {
+                                    return Ok(Verdict::Differs(row.last_seq));
+                                }
+                                local =
+                                    next_live_record(store, attempt, seq, row.last_seq, floor_for)?;
+                            }
+                            Some(_) => return Ok(Verdict::Differs(row.last_seq)),
+                            None => tail_records.push((seq, frame)),
+                        }
+                    }
+                    if local.is_some() {
+                        return Ok(Verdict::Differs(row.last_seq));
+                    }
+                }
+                Err(super::session_tail::TailReadError::Fork(_)) => {
+                    return Ok(Verdict::Differs(row.last_seq))
+                }
+                _ => return Ok(Verdict::Unavailable),
+            }
+        }
+        for (&label, &(floor, _)) in &floors {
+            if floor > 0 && !ends.contains_key(label) {
+                return Ok(Verdict::Differs(last));
+            }
         }
         let mut roots = engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
             &token.body,
@@ -229,22 +334,23 @@ fn compare_head(
             target,
             ks,
             session_ref,
-            &blob,
+            blob,
             &observed.head,
         ) else {
             return Ok(Verdict::Unavailable);
         };
         Ok(Verdict::Agrees(Agrees {
-            binding: ComparedContainerBinding {
+            binding: Some(ComparedContainerBinding {
                 token_id: blob.object_id,
                 token_seq: token.body.token_seq,
                 last_seq: last,
                 roots,
-            },
+            }),
             state: retention.map(|state| super::fold::confirmed_session_state(state, last)),
             ends,
             proofs,
             note,
+            tail_records,
         }))
     })();
     res.unwrap_or(Verdict::Unavailable)
@@ -508,14 +614,11 @@ impl EngramState {
         let target = target.clone().for_container_work(still_current.clone());
         let res = (|| -> Result<Option<Retry>, ()> {
             use session::device_lease;
-            let (now_do_ms, container) =
-                device_lease::read(&target, ks.account_id, session).map_err(|_| ())?;
-            let gone = container.as_ref().is_none_or(|container| {
-                container.head.seq == 0
-                    && container.head.token_object_id.is_none()
-                    && container.head.token_digest.is_none()
-                    && container.head.header_hash.is_none()
-            });
+            let (now_do_ms, observed) =
+                device_lease::tails::read_container(&target, ks.account_id, session)
+                    .map_err(|_| ())?;
+            let container = observed.as_ref().map(|view| view.container.clone());
+            let gone = observed.as_ref().is_none_or(|view| !view.has_history());
             if attempt.set_aside() && !gone {
                 return Ok(Some(Retry::SetAside));
             }
@@ -547,7 +650,7 @@ impl EngramState {
                 }
                 (after, None)
             } else {
-                let Some(container) = &container else {
+                let Some(container) = &observed else {
                     return Err(());
                 };
                 match compare_head(&store, &target, &ks, session, &attempt, container) {
@@ -577,7 +680,8 @@ impl EngramState {
             #[cfg(test)]
             AFTER_COMPARED_CONTAINER_WALK.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
             retry = Some(Retry::BindFailed);
-            let through = agreed.as_ref().map_or(0, |agreed| agreed.binding.last_seq);
+            let binding = agreed.as_ref().and_then(|agreed| agreed.binding.as_ref());
+            let through = binding.map_or(0, |binding| binding.last_seq);
             *proof.lock().map_err(|_| ())? = (attempt.clone(), Some(through));
             let quota = target.get_state(&ks.account_id).map_err(|_| ())?;
             let (used, limit) = (
@@ -589,8 +693,8 @@ impl EngramState {
                 .as_ref()
                 .and_then(|a| {
                     Some(engram_store::ComparedCloudCopy {
-                        token_object_id: a.binding.token_id,
-                        last_seq: a.binding.last_seq,
+                        token_object_id: binding?.token_id,
+                        last_seq: binding?.last_seq,
                         state: a.state.as_ref()?,
                         ends: &a.ends,
                         proofs: &a.proofs,
@@ -630,7 +734,7 @@ impl EngramState {
                     let term = runtime
                         .lock()
                         .map_err(|_| ())?
-                        .bind_compared(&target, ks.account_id, session, container.as_ref())
+                        .bind_compared(&target, ks.account_id, session, observed.as_ref())
                         .map_err(|_| ())?;
                     #[cfg(test)]
                     AFTER_COMPARED_CONTAINER_GRANT
@@ -638,7 +742,7 @@ impl EngramState {
                     let fence = self.session_handoff_fence_for(session);
                     let _fence = fence.lock().map_err(|_| ())?;
                     let _enrollment = kf.hold_enrollment();
-                    let lease = runtime.lock().map_err(|_| ())?;
+                    let mut lease = runtime.lock().map_err(|_| ())?;
                     if !still_current() || !lease.has_live_binding(session, term) {
                         return Err(());
                     }
@@ -660,10 +764,13 @@ impl EngramState {
                         ack_through_seq: through,
                         renewal_deadline_unix_ms: lease.renewal_deadline_unix_ms(),
                     };
-                    let binding = agreed.as_ref().map(|a| &a.binding);
                     let retention = agreed.as_ref().and_then(|a| a.state.as_ref());
                     let fence = container.as_ref().zip(lease.bind_generation(session)).map(
                         |(c, bind_gen)| engram_store::ReplacementFence {
+                            journal_tail: observed
+                                .as_ref()
+                                .and_then(device_lease::tails::ObservedContainer::tail_id)
+                                .map(|object| object.0),
                             head: c.head.clone(),
                             bind_gen,
                         },
@@ -674,12 +781,15 @@ impl EngramState {
                     let start_now =
                         replacement.filter(|_| self.upload_gate().hold(ks.account_id).is_none());
                     if !store
-                        .activate_compared_container_with_note(
+                        .activate_compared_container_with_tail(
                             &attempt,
                             &row,
                             binding,
                             retention,
                             note,
+                            agreed
+                                .as_ref()
+                                .map_or(&[], |agreed| agreed.tail_records.as_slice()),
                             compared
                                 .as_ref()
                                 .zip(fence.as_ref())
@@ -688,6 +798,14 @@ impl EngramState {
                         .map_err(|_| ())?
                     {
                         return Err(());
+                    }
+                    if let Some(fence) = fence {
+                        lease.set_verified_tail(
+                            session,
+                            term,
+                            fence.bind_gen,
+                            fence.journal_tail.map(engram_core::cloud::v3::session::Hex),
+                        );
                     }
                     Ok(())
                 })();

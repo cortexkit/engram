@@ -20,6 +20,7 @@ use engram_core::cloud::v3::{
 pub(crate) mod moved;
 pub(crate) mod removal;
 pub(crate) mod replacement;
+pub(crate) mod tails;
 pub(crate) mod worker_features;
 
 type Key = (String, [u8; 16], [u8; 16], [u8; 16]);
@@ -280,6 +281,7 @@ pub(crate) fn bind_fixture(
     lease.bindings.insert(
         session,
         Binding {
+            verified_tail: None,
             generation: 1,
             term: 1,
             acquire_id: [0; 16],
@@ -392,6 +394,7 @@ pub(crate) fn alias_fixture(target: &CloudTarget, account: [u8; 16], device: [u8
 
 #[derive(Clone)]
 struct Binding {
+    verified_tail: Option<Hex<16>>,
     generation: u64,
     term: u64,
     acquire_id: [u8; 16],
@@ -421,7 +424,7 @@ pub(crate) struct DeviceLease {
     pub(crate) signers: Arc<crate::session_runtime::signers::SignerCache>,
     pub(crate) upload_metadata: HashMap<[u8; 16], ([u8; 16], Vec<u8>)>,
     /// See `Approved`.
-    approved: HashMap<[u8; 16], Option<Container>>,
+    approved: HashMap<[u8; 16], Option<tails::ObservedContainer>>,
 }
 
 /// The container of a conversation that has no history here, as it was when the
@@ -437,7 +440,7 @@ impl Approved {
     pub(crate) fn new(
         lease: Arc<Mutex<DeviceLease>>,
         session: [u8; 16],
-        container: Option<Container>,
+        container: Option<tails::ObservedContainer>,
     ) -> Self {
         lease
             .lock()
@@ -524,6 +527,43 @@ pub(crate) fn busy(unuploaded: u64, written_at: Option<u64>, now: u64) -> bool {
 }
 
 impl DeviceLease {
+    pub(crate) fn verified_tail(&self, session: [u8; 16], term: u64) -> Option<(u64, Hex<16>)> {
+        let binding = self
+            .bindings
+            .get(&session)
+            .filter(|binding| binding.term == term)?;
+        Some((binding.generation, binding.verified_tail?))
+    }
+
+    pub(crate) fn set_verified_tail(
+        &mut self,
+        session: [u8; 16],
+        term: u64,
+        generation: u64,
+        tail: Option<Hex<16>>,
+    ) {
+        if let Some(binding) = self
+            .bindings
+            .get_mut(&session)
+            .filter(|binding| binding.term == term && binding.generation == generation)
+        {
+            binding.verified_tail = tail;
+        }
+    }
+
+    pub(crate) fn acknowledged_tail(
+        &mut self,
+        session: [u8; 16],
+        term: u64,
+        observed: Option<(u64, Hex<16>)>,
+    ) {
+        if let Some((generation, _)) =
+            observed.filter(|_| self.verified_tail(session, term) == observed)
+        {
+            self.set_verified_tail(session, term, generation, None);
+        }
+    }
+
     pub(crate) fn clear_upload_metadata(&mut self, session: [u8; 16]) {
         self.upload_metadata
             .retain(|_, (owner, _)| *owner != session);
@@ -814,15 +854,53 @@ impl DeviceLease {
         acquire_id: [u8; 16],
         mode: BindMode,
     ) -> Result<(u64, u64), CloudError> {
+        for round in 0..3 {
+            match self.bind_once(target, account, session, acquire_id, mode, round != 0) {
+                Err(error) if round < 2 && tails::changed(&error) => continue,
+                result => return result,
+            }
+        }
+        unreachable!("bounded bind loop returns on the last round")
+    }
+
+    fn bind_once(
+        &mut self,
+        target: &CloudTarget,
+        account: [u8; 16],
+        session: [u8; 16],
+        acquire_id: [u8; 16],
+        mode: BindMode,
+        refresh_tail: bool,
+    ) -> Result<(u64, u64), CloudError> {
         self.acquire(target, account)?;
         let approved = (mode == BindMode::Ordinary)
             .then(|| self.approved.get(&session).cloned())
             .flatten();
         let only_approved = approved.is_some();
-        let container = match approved {
+        let observed = match approved {
+            Some(container) if refresh_tail => {
+                let (_, current) = tails::read_container(target, account, session)?;
+                let fence = |view: Option<&tails::ObservedContainer>| {
+                    view.map(|view| {
+                        (
+                            view.container.head.clone(),
+                            view.container.bind_gen,
+                            view.container.holder_device,
+                        )
+                    })
+                };
+                if fence(container.as_ref()) != fence(current.as_ref()) {
+                    return Err(invalid("approved container changed before bind"));
+                }
+                current
+            }
             Some(container) => container,
-            None => read(target, account, session)?.1,
+            None => tails::read_container(target, account, session)?.1,
         };
+        let tail = observed
+            .as_ref()
+            .and_then(tails::ObservedContainer::tail_id);
+        let container = observed.as_ref().map(|view| &view.container);
         let force = mode == BindMode::Forced;
         let foreign = container.as_ref().is_some_and(|c| {
             self.key
@@ -875,7 +953,7 @@ impl DeviceLease {
             }
         };
         let started = GrantTime::now();
-        let response = send(target, account, request);
+        let response = tails::acquire(target, account, request, tail);
         let response = match response {
             Err(CloudError::Rejected(_, ref body))
                 if mode == BindMode::Ordinary && !only_approved && body.contains("taken_over") =>
@@ -885,11 +963,11 @@ impl DeviceLease {
                 // container, or said that it gave the conversation away, since
                 // the read above; both raise the generation. The caller still
                 // runs TakeoverVerify afterwards.
-                let current = read(target, account, session)?.1;
-                let (seq, generation) = current
-                    .as_ref()
-                    .map_or((head.seq, generation), |c| (c.head.seq, c.bind_gen));
-                send(
+                let current = tails::read_container(target, account, session)?.1;
+                let (seq, generation) = current.as_ref().map_or((head.seq, generation), |c| {
+                    (c.container.head.seq, c.container.bind_gen)
+                });
+                tails::acquire(
                     target,
                     account,
                     SessionRequest::ContainerTake {
@@ -900,6 +978,7 @@ impl DeviceLease {
                         expected_bind_gen: generation,
                         force: false,
                     },
+                    current.as_ref().and_then(tails::ObservedContainer::tail_id),
                 )?
             }
             other => other?,
@@ -920,20 +999,24 @@ impl DeviceLease {
         target: &CloudTarget,
         account: [u8; 16],
         session: [u8; 16],
-        container: Option<&Container>,
+        observed: Option<&tails::ObservedContainer>,
     ) -> Result<u64, CloudError> {
         self.acquire(target, account)?;
+        let container = observed.map(|view| &view.container);
+        let tail = observed.and_then(tails::ObservedContainer::tail_id);
         let expected = container.map(|c| c.head.clone()).unwrap_or_else(empty_head);
         let generation = container.map_or(0, |c| c.bind_gen);
         let own_replay = container.is_some_and(|c| self.holds_unreleased(c));
         let taking = container.is_some_and(|c| Some(c.holder_device.0) != self.device());
         let request = if taking {
-            let (_, current) = read(target, account, session)?;
+            let (_, current) = tails::read_container(target, account, session)?;
             if !current.is_some_and(|current| {
-                current.head == expected
-                    && current.bind_gen == generation
-                    && container
-                        .is_some_and(|compared| current.holder_device == compared.holder_device)
+                current.container.head == expected
+                    && current.container.bind_gen == generation
+                    && current.tail_id() == tail
+                    && container.is_some_and(|compared| {
+                        current.container.holder_device == compared.holder_device
+                    })
             }) {
                 return Err(invalid("compared container changed before take"));
             }
@@ -961,7 +1044,7 @@ impl DeviceLease {
             }
         };
         let started = GrantTime::now();
-        let (head, observed) = match send(target, account, request)? {
+        let (head, observed) = match tails::acquire(target, account, request, tail)? {
             SessionReply::ContainerBound { head, bind_gen }
             | SessionReply::ContainerTaken { head, bind_gen } => (head, bind_gen),
             _ => return Err(invalid("unexpected compared bind reply")),
@@ -991,9 +1074,14 @@ impl DeviceLease {
             // now bound to this live writer.
             let restored = taking
                 && bound_generation.is_some_and(|next| observed > next)
-                && read(target, account, session)?.1.is_some_and(|c| {
-                    c.head == expected && c.bind_gen == observed && self.holds_unreleased(&c)
-                });
+                && tails::read_container(target, account, session)?
+                    .1
+                    .is_some_and(|current| {
+                        current.container.head == expected
+                            && current.container.bind_gen == observed
+                            && current.tail_id() == tail
+                            && self.holds_unreleased(&current.container)
+                    });
             if !restored {
                 return Err(invalid("compared container changed before bind"));
             }
@@ -1012,6 +1100,7 @@ impl DeviceLease {
         self.bindings.insert(
             session,
             Binding {
+                verified_tail: None,
                 generation,
                 term: self.term,
                 acquire_id,
@@ -1129,7 +1218,7 @@ pub(crate) fn send(
     account: [u8; 16],
     request: SessionRequest,
 ) -> Result<SessionReply, CloudError> {
-    send_note(target, account, request, None)
+    send_note(target, account, request, None, None)
 }
 
 pub(crate) fn send_note(
@@ -1137,15 +1226,25 @@ pub(crate) fn send_note(
     account: [u8; 16],
     request: SessionRequest,
     note: Option<engram_core::cloud::v3::session_wire::HeadNote>,
+    tail_read: Option<Hex<16>>,
 ) -> Result<SessionReply, CloudError> {
-    let mut body = serde_json::to_value(request).map_err(|_| invalid("invalid session request"))?;
-    let op = body.as_object_mut().unwrap().remove("op").unwrap();
-    body["operation"] = format!("v3.{}", op.as_str().unwrap()).into();
+    let mut body = request_body(request)?;
     if let Some(note) = note {
         body["note"] = serde_json::to_value(note).map_err(|_| invalid("invalid session note"))?;
     }
+    if let Some(tail_read) = tail_read {
+        body["tail_read"] =
+            serde_json::to_value(tail_read).map_err(|_| invalid("invalid tail name"))?;
+    }
     serde_json::from_value(target.v3_session_request(account, &body)?)
         .map_err(|_| invalid("invalid session reply"))
+}
+
+fn request_body(request: SessionRequest) -> Result<serde_json::Value, CloudError> {
+    let mut body = serde_json::to_value(request).map_err(|_| invalid("invalid session request"))?;
+    let op = body.as_object_mut().unwrap().remove("op").unwrap();
+    body["operation"] = format!("v3.{}", op.as_str().unwrap()).into();
+    Ok(body)
 }
 
 pub(crate) fn read(
@@ -1191,14 +1290,15 @@ pub(crate) fn status(
 ) -> Result<serde_json::Value, CloudError> {
     #[cfg(test)]
     SESSION_STATUS_READS.set(SESSION_STATUS_READS.get() + 1);
-    let (now, container) = read(target, account, session)?;
-    let Some(c) = container else {
+    let (now, container) = tails::read_container(target, account, session)?;
+    let Some(observed) = container else {
         return Ok(
             serde_json::json!({"term":0,"holder":null,"released":false,"unexpired":false,"expiryDoMs":0,"nowDoMs":now,"tokenSeq":0,"currentBlobB3":null,"headerInterval":[],"cumulativeArchiveIndex":[]}),
         );
     };
+    let c = &observed.container;
     Ok(
-        serde_json::json!({"term":c.holder_term,"holder":c.holder_device,"released":c.released,"unexpired":!c.released && c.holder_lease_unexpired,"expiryDoMs":c.holder_lease_expires_at,"nowDoMs":now,"tokenSeq":c.head.seq,"currentBlobB3":c.head.token_digest,"currentObjectId":c.head.token_object_id,"currentHeaderHash":c.head.header_hash,"closureDigest":c.closure_digest,"headerInterval":c.header_interval,"cumulativeArchiveIndex":c.cumulative_archive_index,"lastCasWasFold":c.last_cas_was_fold,"plane":c.plane,"handoffTo":c.handoff_to,"cutId":c.cut_id,"parked":c.parked,"forked":c.forked,"bindGen":c.bind_gen}),
+        serde_json::json!({"term":c.holder_term,"holder":c.holder_device,"released":c.released,"unexpired":!c.released && c.holder_lease_unexpired,"expiryDoMs":c.holder_lease_expires_at,"nowDoMs":now,"tokenSeq":c.head.seq,"currentBlobB3":c.head.token_digest,"currentObjectId":c.head.token_object_id,"currentHeaderHash":c.head.header_hash,"closureDigest":c.closure_digest,"headerInterval":c.header_interval,"cumulativeArchiveIndex":c.cumulative_archive_index,"lastCasWasFold":c.last_cas_was_fold,"plane":c.plane,"handoffTo":c.handoff_to,"cutId":c.cut_id,"parked":c.parked,"forked":c.forked,"bindGen":c.bind_gen,"tail":observed.tail}),
     )
 }
 
@@ -1242,6 +1342,7 @@ mod tests {
         driver.bindings.insert(
             [0xb3; 16],
             Binding {
+                verified_tail: None,
                 generation: 1,
                 term: 1,
                 acquire_id: [1; 16],
@@ -1262,6 +1363,7 @@ mod tests {
         driver.bindings.insert(
             [0xb3; 16],
             Binding {
+                verified_tail: None,
                 generation: 3,
                 term: 2,
                 acquire_id: [2; 16],

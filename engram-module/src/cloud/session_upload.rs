@@ -101,18 +101,18 @@ impl CloudTarget {
         let mut claims = uploads.iter().map(binding).collect::<Result<Vec<_>, _>>()?;
         claims.sort_unstable_by_key(|claim| claim.object_id);
         let runtime = self.session_runtime(account)?;
-        let (term, instance, device) = {
+        let (term, instance, device, tail_read) = {
             let runtime = runtime.lock().expect("device lease");
             let (term, instance) = runtime.writer()?;
             let device = runtime
                 .device()
                 .ok_or_else(|| CloudError::Http("session requires device credentials".into()))?;
-            (term, instance, device)
+            (term, instance, device, runtime.verified_tail(session, term))
         };
         // The key leaves out the term and process so that a restarted daemon
         // replays its own open batch after an ambiguous claim response.
         let client_key = session_claim_client_key(session, device, &claims);
-        let body = serde_json::to_value(Envelope {
+        let mut body = serde_json::to_value(Envelope {
             session_ref: Hex(session),
             term,
             instance_id: Hex(instance),
@@ -122,6 +122,10 @@ impl CloudTarget {
             },
         })
         .map_err(|e| CloudError::Http(e.to_string()))?;
+        if let Some((_, tail_read)) = tail_read {
+            body["tail_read"] =
+                serde_json::to_value(tail_read).map_err(|e| CloudError::Http(e.to_string()))?;
+        }
         let started = crate::session::device_lease::GrantTime::now();
         let reply: Reply = serde_json::from_value(self.v3_session_request(account, &body)?)
             .map_err(|_| CloudError::Http("invalid session claim reply".into()))?;
@@ -137,6 +141,10 @@ impl CloudTarget {
         if macs.len() != claims.len() {
             return Err(CloudError::Http("invalid claim receipt count".into()));
         }
+        runtime
+            .lock()
+            .expect("device lease")
+            .acknowledged_tail(session, term, tail_read);
         Ok(SessionUploadBatch {
             batch_id,
             expires_at,

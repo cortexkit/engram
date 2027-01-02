@@ -5,6 +5,109 @@ const SESSION: [u8; 16] = [0x71; 16];
 const STREAM: &str = "reserved:mc";
 
 #[test]
+fn journal_tail_import_and_admission_commit_together_without_cloud_coverage() {
+    let f = Fixture::new();
+    let s = &f.store;
+    append(s, STREAM, b"head");
+    s.put_writer_uploaded_through(SESSION, 1).unwrap();
+    lease(s, LeaseState::TakeoverVerify);
+    let first = frame(STREAM, 4, b"tail");
+    let bad = frame(STREAM, 20, b"gap");
+    assert!(s
+        .finish_verified_takeover_with_tail(
+            SESSION,
+            1,
+            None,
+            Some(1),
+            LeasePubOk::Ok,
+            None,
+            &[(2, first.clone()), (3, bad)],
+        )
+        .is_err());
+    assert_eq!(
+        s.get_lease_state(SESSION).unwrap().unwrap().state,
+        LeaseState::TakeoverVerify
+    );
+    assert!(s.session_wal_page(SESSION, 2, 1).unwrap().is_empty());
+    assert!(s
+        .finish_verified_takeover_with_tail(
+            SESSION,
+            1,
+            None,
+            Some(1),
+            LeasePubOk::Ok,
+            None,
+            &[(2, first.clone())],
+        )
+        .unwrap());
+    assert_eq!(
+        s.get_lease_state(SESSION).unwrap().unwrap().state,
+        LeaseState::Active
+    );
+    assert_eq!(s.session_wal_page(SESSION, 2, 2).unwrap(), [(2, first)]);
+    assert_eq!(s.durable_watermark(SESSION).unwrap(), Some(2));
+    assert_eq!(s.writer_uploaded_through(SESSION).unwrap(), Some(1));
+}
+
+#[test]
+fn journal_loss_observation_and_pending_confirmation_survive_restart() {
+    let reopen = |mut fixture: Fixture| {
+        fixture.keep_dir = true;
+        let dir = fixture.dir.clone();
+        drop(fixture);
+        Fixture {
+            store: EngramStore::open(&descriptor(&dir)).unwrap(),
+            dir,
+            keep_dir: false,
+        }
+    };
+    let f = Fixture::new();
+    let object = [4; 16];
+    let elapsed = 86_400_000;
+    assert_eq!(
+        f.store
+            .first_missing_journal_observation(SESSION, object, 5)
+            .unwrap(),
+        5
+    );
+    let f = reopen(f);
+    let reopened = &f.store;
+    assert_eq!(
+        reopened
+            .first_missing_journal_observation(SESSION, object, 5 + elapsed)
+            .unwrap(),
+        5
+    );
+    let next = [5; 16];
+    assert_eq!(
+        reopened
+            .first_missing_journal_observation(SESSION, next, 10 + elapsed)
+            .unwrap(),
+        10 + elapsed
+    );
+    let loss = JournalLoss {
+        copy_id: Some([6; 16]),
+        object_id: next,
+        head_hash: None,
+        first_seq: 1,
+        last_seq: 2,
+        reason: JournalLossReason::Missing,
+        time_ms: 10 + 2 * elapsed,
+    };
+    reopened.stage_journal_loss(SESSION, &loss).unwrap();
+    assert!(reopened.session_journal_losses(SESSION).unwrap().is_empty());
+    let f = reopen(f);
+    let reopened = &f.store;
+    assert_eq!(
+        reopened.pending_journal_loss(SESSION).unwrap(),
+        Some(loss.clone())
+    );
+    assert!(reopened.confirm_journal_loss(SESSION, next).unwrap());
+    assert!(!reopened.confirm_journal_loss(SESSION, next).unwrap());
+    assert_eq!(reopened.session_journal_losses(SESSION).unwrap(), [loss]);
+}
+
+#[test]
 fn session_has_local_state_detects_each_table_independently() {
     let f = Fixture::new();
     let s = &f.store;

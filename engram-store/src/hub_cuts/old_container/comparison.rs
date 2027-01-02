@@ -391,13 +391,40 @@ impl EngramStore {
             Option<[u8; 16]>,
         )>,
     ) -> Result<bool, EngramStoreError> {
+        self.activate_compared_container_with_tail(
+            attempt,
+            lease,
+            binding,
+            state,
+            note,
+            &[],
+            replacement,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_compared_container_with_tail(
+        &self,
+        attempt: &ContainerComparison,
+        lease: &crate::LeaseRow,
+        binding: Option<&ComparedContainerBinding>,
+        state: Option<&crate::SessionConfirmedState>,
+        note: Option<&[u8]>,
+        tail_records: &[(u64, Vec<u8>)],
+        replacement: Option<(
+            &crate::ComparedCloudCopy<'_>,
+            &crate::ReplacementFence,
+            Option<[u8; 16]>,
+        )>,
+    ) -> Result<bool, EngramStoreError> {
         self.with_session_change(Some(attempt.session), |conn| {
             let through = binding.map_or(0, |binding| binding.last_seq);
             // A deletion note blocks activation even if the discard moved no
             // floor. Once an append cancels the note, the old proof is still
             // valid if the floors and the records through the compared head
             // are unchanged; the cloud grant must still match that exact head.
-            if attempt.set_aside || !matches(conn, attempt, Some(through))? { return Ok(false); }
+            let compared_through = tail_records.last().map_or(through, |(seq, _)| *seq);
+            if attempt.set_aside || !matches(conn, attempt, Some(compared_through))? { return Ok(false); }
             sealed_cloud::save_fold_floor(conn, attempt.session)?;
             forget_cloud_records_of(conn, attempt.session)?;
             if let Some(binding) = binding {
@@ -422,6 +449,7 @@ impl EngramStore {
                     binding.is_some(), sql_u64(through)?, lease.pub_ok.as_str(), lease.renewal_deadline_unix_ms.map(sql_u64).transpose()?])?;
             conn.execute("DELETE FROM session_container_records WHERE session_ref=?1 AND cut_id=?2", params![attempt.session, attempt.cut])?;
             conn.execute("DELETE FROM session_accepted_hub_imports WHERE session_ref=?1", [attempt.session])?;
+            Self::import_verified_tail_records(conn, attempt.session, through, tail_records)?;
             let mut deferred = false;
             if let Some((cloud, fence, start)) = replacement {
                 if let Some(id) = start {

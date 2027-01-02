@@ -161,6 +161,71 @@ impl<'a> Signers<'a> {
         }
     }
 
+    /// Unlike `check`, require the key to be on the roster at the named
+    /// state even if the signer is listed today. A journal can be checked
+    /// without any later session header to supply an ordering check.
+    pub(crate) fn check_continuation(
+        &self,
+        computer: [u8; 16],
+        control_head: [u8; 32],
+        base_control_head: Option<[u8; 32]>,
+        verifies: impl Fn(&VerifyingKey) -> bool,
+    ) -> Result<(), SignerError> {
+        let current = self.ks.control_head;
+        let historical = |head| head != current;
+        let history = if historical(control_head) || base_control_head.is_some_and(historical) {
+            Some(self.history(|history| {
+                (!historical(control_head) || history.states.contains_key(&control_head))
+                    && base_control_head
+                        .is_none_or(|head| !historical(head) || history.states.contains_key(&head))
+            })?)
+        } else {
+            None
+        };
+        let unread = || SignerError::Unread("journal control history is unavailable".into());
+        let state = |head| {
+            history
+                .as_ref()
+                .and_then(|history| history.states.get(&head))
+        };
+        let (position, signed) = if control_head == current {
+            (
+                self.ks.control_seq,
+                self.ks.roster_devices.iter().any(|(key, device)| {
+                    *device == computer
+                        && VerifyingKey::from_bytes(key).is_ok_and(|key| verifies(&key))
+                }),
+            )
+        } else {
+            let (position, roster) = state(control_head).ok_or_else(unread)?;
+            (
+                *position,
+                roster.iter().any(|(key, device)| {
+                    *device == computer
+                        && VerifyingKey::from_bytes(key).is_ok_and(|key| verifies(&key))
+                }),
+            )
+        };
+        if !signed {
+            return Err(SignerError::Refused(
+                "journal signer was not active at its control head",
+            ));
+        }
+        if let Some(base) = base_control_head {
+            let base_position = if base == current {
+                self.ks.control_seq
+            } else {
+                state(base).ok_or_else(unread)?.0
+            };
+            if position < base_position {
+                return Err(SignerError::Refused(
+                    "journal control head precedes its base token",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Check a signature on an object that names no account state itself. Its
     /// exact hash must come from a record that `check` accepted, so any
     /// computer that was ever in the account may have signed it.

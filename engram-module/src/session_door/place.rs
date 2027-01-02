@@ -5,7 +5,7 @@ use super::*;
 use crate::cloud::CloudTarget;
 use crate::enrollment::device_name;
 use crate::keystore::Keystore;
-use crate::session::device_lease::moved::read_with_moved;
+use crate::session::device_lease::{moved::read_with_moved_and_tail, tails::ObservedContainer};
 use crate::session_runtime::background::CloudHistoryRequest;
 use engram_core::cloud::session_lease::LEASE_TTL_MS;
 use engram_core::cloud::v3::session::Container;
@@ -53,10 +53,10 @@ pub(super) fn in_cloud(
     target: &CloudTarget,
     session: [u8; 16],
     module: Option<&str>,
-) -> Result<(Place, Option<Container>)> {
-    let container =
-        read_with_moved(target, ks.account_id, session).map_err(|e| storage(format!("{e:?}")))?;
-    let Some(found) = &container else {
+) -> Result<(Place, Option<ObservedContainer>)> {
+    let container = read_with_moved_and_tail(target, ks.account_id, session)
+        .map_err(|e| storage(format!("{e:?}")))?;
+    let Some(found) = container.as_ref().map(|view| &view.container) else {
         return Ok((Place::Nowhere, None));
     };
     let holder = found.holder_device.0;
@@ -104,7 +104,7 @@ pub(super) fn require_free(
     target: &CloudTarget,
     session: [u8; 16],
     module: Option<&str>,
-) -> Result<Option<Container>> {
+) -> Result<Option<ObservedContainer>> {
     match in_cloud(state, ks, store, target, session, module)? {
         (Place::MovedAway | Place::AnotherComputer(_), _) => Err(refusal("container_handed_off")),
         (_, container) => Ok(container),
@@ -126,9 +126,9 @@ fn recover(
     ks: &Keystore,
     session: [u8; 16],
     module: Option<&str>,
-    container: Option<Container>,
+    container: Option<ObservedContainer>,
 ) -> bool {
-    if !container.is_some_and(|found| found.head.token_object_id.is_some()) {
+    if !container.is_some_and(|found| found.has_history()) {
         return false;
     }
     state
@@ -246,8 +246,9 @@ pub(super) fn wrong_offset(
         match place {
             Place::MovedAway | Place::AnotherComputer(_) => Err(refusal("container_handed_off")),
             Place::Free
-                if container.as_ref().is_some_and(|found| {
-                    found.head.token_object_id.is_some()
+                if container.as_ref().is_some_and(|view| {
+                    let found = &view.container;
+                    view.has_history()
                         && found.holder_device.0 != ks.device_pseudonym
                         && found.handoff_to.is_none()
                         && !found.released
@@ -327,7 +328,9 @@ pub(super) fn status(state: &EngramState, session: [u8; 16], stream: &str) -> Re
         .session_door_cloud_target(&ks)
         .map_err(|_| refusal("unavailable"))?;
     let (place, container) = in_cloud(state, &ks, store, &target, session, module_of(stream))?;
-    let in_use = container.is_some_and(|c| !c.released && c.holder_lease_unexpired);
+    let in_use = container
+        .as_ref()
+        .is_some_and(|c| !c.container.released && c.container.holder_lease_unexpired);
     Ok(match place {
         Place::Nowhere => reply("none"),
         Place::MovedAway => reply("moved_away"),

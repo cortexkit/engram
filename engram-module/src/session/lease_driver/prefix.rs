@@ -157,10 +157,11 @@ pub(super) fn send_cas(
     session: [u8; 16],
     request: SessionRequest,
     proof: Option<HeadNote>,
+    tail_read: Option<Hex<16>>,
 ) -> Result<SessionReply, CloudError> {
     let proof = proof.filter(|_| known(target, Feature::PrefixNote) != Some(false));
     if let Some(proof) = proof {
-        match device_lease::send_note(target, account, request.clone(), Some(proof)) {
+        match device_lease::send_note(target, account, request.clone(), Some(proof), tail_read) {
             Err(error) if unknown_member(&error) => {
                 if read_note_reply(target, account, session)?.is_some() {
                     return Err(error);
@@ -169,7 +170,7 @@ pub(super) fn send_cas(
             reply => return reply,
         }
     }
-    device_lease::send(target, account, request)
+    device_lease::send_note(target, account, request, None, tail_read)
 }
 
 impl CloudTokenCasPublisher<'_> {

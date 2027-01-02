@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     account_do::EngramAccountDo,
-    rows_sql::{AccountRows, SqlBackend, SqlRows},
+    rows_sql::{control_reader::JOURNAL_TAIL_CONTROL_READER, AccountRows, SqlBackend, SqlRows},
 };
 use engram_core::cloud::v3::{
     claim::{self, ReceiptContext, ReceiptKeys},
@@ -122,6 +122,14 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             }
             respond(store.transaction(|| {
                 fence(writer, control_head.0, account_generation, now)?;
+                if store.batch(key)?.is_none()
+                    && !rows
+                        .devices_below_control_reader(JOURNAL_TAIL_CONTROL_READER)
+                        .map_err(storage_error)?
+                        .is_empty()
+                {
+                    return Err(Refusal::TailReadersPending);
+                }
                 let mut batch_id = [0; 16];
                 getrandom::getrandom(&mut batch_id).map_err(storage_error)?;
                 let effects = decide::claim_admission(

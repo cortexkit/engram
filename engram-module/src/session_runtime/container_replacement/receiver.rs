@@ -71,11 +71,34 @@ impl EngramState {
             if (!restored && proofs.is_empty()) || replacement::known_unsupported(target) {
                 None
             } else {
-                let ends =
+                let mut ends =
                     session::state::visit_records(target, ks, &token.body, None, caller, |_, _| {
                         Ok(())
                     })
                     .map_err(|error| ("unavailable".into(), error))?;
+                if !base.status["tail"]["object"].is_null() {
+                    let row = serde_json::from_value(base.status["tail"].clone())
+                        .map_err(|error| ("unavailable".into(), error.to_string()))?;
+                    if let Some(tail) = super::super::session_tail::read(
+                        target,
+                        ks,
+                        Some(store),
+                        session_ref,
+                        row,
+                        &base,
+                        None,
+                        caller,
+                    )
+                    .map_err(|error| ("unavailable".into(), error.to_string()))?
+                    {
+                        if !tail.records.is_empty() {
+                            return Err(compare_again(
+                                "the cloud has more session records than this receiver",
+                            ));
+                        }
+                        ends = tail.stream_ends;
+                    }
+                }
                 Some((state, token.body.last_seq, ends, proofs))
             }
         } else {
@@ -115,6 +138,9 @@ impl EngramState {
                         proofs,
                     },
                     ReplacementFence {
+                        journal_tail: base.status["tail"]["object"]["object_id"]
+                            .as_str()
+                            .and_then(hex_to_16),
                         head: expected_head,
                         bind_gen,
                     },

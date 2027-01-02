@@ -423,14 +423,16 @@ impl EngramState {
                 "cloud_target_required".into(),
                 "session read requires cloud credentials".into(),
             ))?;
-        let (records, offsets) = match read_current_session_token(
+        let checked = read_verified_session_head(
             &target,
             &ks,
             session_ref,
+            self.store.as_ref(),
+            None,
             ObjectReadCaller::SessionRead,
         )
-        .map_err(|error| ("session_read_failed".into(), error))?
-        {
+        .map_err(|error| ("session_read_failed".into(), error.into_message()))?;
+        let (mut records, mut offsets) = match checked.token.as_ref() {
             None => (Vec::new(), Default::default()),
             Some((_, token)) => session::state::read_records(
                 &target,
@@ -440,6 +442,25 @@ impl EngramState {
             )
             .map_err(|error| ("session_read_failed".into(), error))?,
         };
+        let tail = serde_json::from_value(checked.status["tail"].clone())
+            .map_err(|error| ("session_read_failed".into(), error.to_string()))?;
+        if let Some(tail) = tail {
+            if let Some(read) = super::session_tail::read(
+                &target,
+                &ks,
+                None,
+                session_ref,
+                tail,
+                &checked,
+                None,
+                ObjectReadCaller::SessionRead,
+            )
+            .map_err(|error| ("session_read_failed".into(), error.to_string()))?
+            {
+                records.extend(read.records.into_iter().map(|(_, record)| record));
+                offsets = read.stream_ends;
+            }
+        }
         let filter = params.get("stream").and_then(serde_json::Value::as_str);
         Ok(
             json!({"sessionRef": hex16(&session_ref), "durableOffsets": offsets,
@@ -506,6 +527,24 @@ impl EngramState {
                 "ackThroughSeq": row.ack_through_seq,
                 "acquireId": row.acquire_id.map(|value| hex16(&value)),
             }));
+            let losses = store
+                .session_journal_losses(row.session_ref)
+                .map_err(store_error)?;
+            if !losses.is_empty() {
+                sessions.last_mut().unwrap()["journalLosses"] = json!(losses
+                    .into_iter()
+                    .map(|loss| {
+                        json!({
+                            "objectId": hex16(&loss.object_id),
+                            "copyId": loss.copy_id.map(|id| hex16(&id)),
+                            "firstSeq": loss.first_seq,
+                            "lastSeq": loss.last_seq,
+                            "reason": loss.reason,
+                            "timeMs": loss.time_ms,
+                        })
+                    })
+                    .collect::<Vec<_>>());
+            }
             // Cloud archive inspection is opt-in: normal local status reads
             // must not walk a long session's index metadata or need a network.
             if params["includeCloudArchives"].as_bool() == Some(true) {
@@ -523,6 +562,34 @@ impl EngramState {
                     .map_err(cloud_route_error)?;
                 let direct = session_archive_ids(&status)
                     .map_err(|e| ("session_archive_failed".into(), e))?;
+                if !status["tail"]["object"].is_null() {
+                    let checked = read_verified_session_head(
+                        &target,
+                        &ks,
+                        row.session_ref,
+                        Some(store),
+                        None,
+                        ObjectReadCaller::SessionAdmin,
+                    )
+                    .map_err(|error| ("session_archive_failed".into(), error.into_message()))?;
+                    let tail_row = serde_json::from_value(checked.status["tail"].clone())
+                        .map_err(|error| ("session_archive_failed".into(), error.to_string()))?;
+                    if let Some(tail) = super::session_tail::read(
+                        &target,
+                        &ks,
+                        None,
+                        row.session_ref,
+                        tail_row,
+                        &checked,
+                        None,
+                        ObjectReadCaller::SessionAdmin,
+                    )
+                    .map_err(|error| ("session_archive_failed".into(), error.to_string()))?
+                    {
+                        sessions.last_mut().unwrap()["cloudStreamEnds"] = json!(tail.stream_ends);
+                        sessions.last_mut().unwrap()["cloudLastSeq"] = json!(tail_row.last_seq);
+                    }
+                }
                 let current = read_current_session_token(
                     &target,
                     &ks,

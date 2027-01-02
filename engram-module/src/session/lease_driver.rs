@@ -1540,6 +1540,7 @@ impl CloudTokenCasPublisher<'_> {
         set.retain(|id| *id != object);
         set.sort_unstable();
         set.dedup();
+        let tail_read = runtime.verified_tail(self.session_ref, term);
         drop(runtime);
         let indexes = super::state::v3_indexes(
             &self.target,
@@ -1582,18 +1583,22 @@ impl CloudTokenCasPublisher<'_> {
                 receipts,
             },
             note,
+            tail_read.map(|(_, object)| object),
         );
         match reply {
             Ok(SessionReply::SessionCasCommitted { .. }) => {
                 #[cfg(test)]
                 crate::writer_fold_crash_point("after_checkpoint_cas_reply")
                     .map_err(|(_, message)| UploadError::Rejected(message))?;
-                self.target
+                let runtime = self
+                    .target
                     .session_runtime(self.account_id)
-                    .map_err(upload_cloud_error)?
-                    .lock()
-                    .expect("device lease")
-                    .traffic(term, started);
+                    .map_err(upload_cloud_error)?;
+                {
+                    let mut runtime = runtime.lock().expect("device lease");
+                    runtime.traffic(term, started);
+                    runtime.acknowledged_tail(self.session_ref, term, tail_read);
+                }
                 let history =
                     self.writer_history_receipt(&request, previous.as_ref(), hash, closure_digest);
                 self.record_v3_cas(&request, history.as_ref())

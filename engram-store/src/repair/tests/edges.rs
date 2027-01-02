@@ -264,6 +264,7 @@ fn a_text_older_than_the_signed_cloud_start_is_not_recoverable_from_the_cloud() 
         .into(),
     };
     let fence = ReplacementFence {
+        journal_tail: None,
         head: Head {
             seq: 1,
             token_object_id: Some(Hex(token)),

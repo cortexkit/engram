@@ -910,14 +910,35 @@ impl EngramState {
         let mut history_receipt = None;
         let mut exact_receipt = None;
         let mut cloud_ends = std::collections::BTreeMap::new();
-        let verified = match read_verified_session_head(
+        let mut checked = read_verified_session_head(
             target,
             ks,
             session_ref,
             allow_exact.then_some(store),
             Some(&cache),
             ObjectReadCaller::LeaseVerify,
-        ) {
+        );
+        let mut tail_snapshot = serde_json::Value::Null;
+        let mut tail_records = Vec::new();
+        let mut tail_ends = None;
+        if let Ok(checked) = &mut checked {
+            if let Some(tail) =
+                super::session_tail::recover(target, ks, store, session_ref, checked, &cache)
+                    .map_err(|error| ("lease_acquiring".into(), error.to_string()))?
+            {
+                tail_ends = Some(tail.stream_ends);
+                tail_records = tail
+                    .records
+                    .into_iter()
+                    .map(|(seq, record)| {
+                        session::records::encode(&record).map(|bytes| (seq, bytes))
+                    })
+                    .collect::<Result<_, _>>()
+                    .map_err(|error| ("lease_acquiring".into(), error))?;
+            }
+            tail_snapshot.clone_from(&checked.status["tail"]);
+        }
+        let verified = match checked {
             Ok(VerifiedSessionHead {
                 status,
                 token: None,
@@ -948,6 +969,7 @@ impl EngramState {
                     ]
                     .into_iter()
                     .any(|field| status[field] != ancestry_status[field])
+                        || status["tail"] != ancestry_status["tail"]
                     {
                         return Err((
                             "takeover_verification_failed".into(),
@@ -996,6 +1018,17 @@ impl EngramState {
                         TakeoverImportFence::new(store, target, ks, session_ref, Some(identity));
                     let mut before_write = |force| {
                         fence.check(force)?;
+                        if force
+                            && fence
+                                .status
+                                .as_ref()
+                                .is_some_and(|status| status["tail"] != tail_snapshot)
+                        {
+                            return Err((
+                                "lease_acquiring".into(),
+                                "the cloud tail changed during verification".into(),
+                            ));
+                        }
                         #[cfg(test)]
                         TAKEOVER_VERIFY_WRITE_AUTHORITY.with(|hook| {
                             if let Some(hook) = hook.borrow_mut().as_mut() {
@@ -1058,7 +1091,7 @@ impl EngramState {
                                 .iter()
                                 .map(|stream| (stream.label.clone(), stream.end))
                                 .collect();
-                            if let Some(state) = &compared.cloud.state {
+                            if let Some(state) = compared.cloud.state.as_ref() {
                                 self.settle_copies(
                                     target,
                                     ks,
@@ -1068,10 +1101,11 @@ impl EngramState {
                                         token_object_id: blob.object_id,
                                         last_seq: compared.cloud.last_seq,
                                         state,
-                                        ends: &cloud_ends,
+                                        ends: tail_ends.as_ref().unwrap_or(&cloud_ends),
                                         proofs: &proofs,
                                     },
                                     compared.behind,
+                                    &tail_records,
                                     &mut before_write,
                                     |before_write| {
                                         import_above_local_history(
@@ -1199,6 +1233,16 @@ impl EngramState {
             }
         });
         fence.check(true)?;
+        if fence
+            .status
+            .as_ref()
+            .is_some_and(|status| status["tail"] != tail_snapshot)
+        {
+            return Err((
+                "lease_acquiring".into(),
+                "the cloud tail changed during verification".into(),
+            ));
+        }
         let _lease = session_door::VERIFY_LEASE_LANE
             .lock()
             .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
@@ -1253,13 +1297,14 @@ impl EngramState {
             }
         });
         let activated = store
-            .finish_verified_takeover_with_history(
+            .finish_verified_takeover_with_tail(
                 session_ref,
                 term,
                 extension.as_ref().and_then(|e| e.state.as_ref()),
                 extension.as_ref().map(|e| e.last_seq),
                 publication,
                 history,
+                &tail_records,
             )
             .map_err(store_error)?;
         if !activated {
@@ -1267,6 +1312,32 @@ impl EngramState {
                 "takeover_history_receipt_changed".into(),
                 "local history proof changed before activation".into(),
             ));
+        }
+        if let Some(object) = tail_snapshot["object"]["object_id"]
+            .as_str()
+            .and_then(hex_to_16)
+        {
+            let generation = fence
+                .status
+                .as_ref()
+                .and_then(|status| status["bindGen"].as_u64())
+                .ok_or_else(|| {
+                    (
+                        "lease_acquiring".into(),
+                        "the tail binding generation is unknown".into(),
+                    )
+                })?;
+            target
+                .session_runtime(ks.account_id)
+                .map_err(cloud_route_error)?
+                .lock()
+                .expect("device lease")
+                .set_verified_tail(
+                    session_ref,
+                    term,
+                    generation,
+                    Some(engram_core::cloud::v3::session::Hex(object)),
+                );
         }
         if exact_receipt.is_some() {
             log_history_verification(session_ref, HistoryCheck::Newest);

@@ -18,7 +18,7 @@ use engram_core::cloud::v3::{
     closure::{self, Index, IndexKind},
     decide::{self, Receipts, UploadProof},
     idset::{self, OwnerKey},
-    journal_wire::{ReadWithTail, TailOptions, WithTail},
+    journal_wire::{ReadContainerWithTail, ReadWithTail, TailOptions, WithTail},
     refusal::Refusal,
     session::{self, Head, Header, Hex, SessionReply, SessionRequest, SetUpdate, Uploaded},
     session_wire::{self as wire, Reply},
@@ -402,6 +402,7 @@ fn read_container<B: SqlBackend>(
     now: u64,
 ) -> Decision<ReadReply> {
     let mut tail = None;
+    let mut set_aside_tail = None;
     let container = if let Some((c, saved)) = store.visible_container(id, device)? {
         let lease = store.lease(c.holder_device)?;
         let aside_key = super::store::set_aside_key(id);
@@ -413,6 +414,19 @@ fn read_container<B: SqlBackend>(
         let h = headers(rows, key)?;
         if options.tail {
             tail = store.chat_tail_key(key)?.map(|t| t.view);
+        }
+        let replacement_attempt = if options.replacement {
+            store.replacement_attempt_for(id, device)?.map(Hex)
+        } else {
+            None
+        };
+        if options.tail && !saved && replacement_attempt.is_some() {
+            set_aside_tail = Some(
+                store
+                    .chat_tail_key(&aside_key)?
+                    .and_then(|tail| tail.view.object_id())
+                    .map(Hex),
+            );
         }
         let container = session::Container {
             holder_device: Hex(c.holder_device),
@@ -442,11 +456,7 @@ fn read_container<B: SqlBackend>(
         };
         Some(wire::ContainerWithNote {
             note: if options.note { h.note } else { None },
-            replacement_attempt: if options.replacement {
-                store.replacement_attempt_for(id, device)?.map(Hex)
-            } else {
-                None
-            },
+            replacement_attempt,
             container,
         })
     } else {
@@ -455,7 +465,10 @@ fn read_container<B: SqlBackend>(
     if options.tail {
         Ok(ReadReply::WithTail(ReadWithTail::ContainerRead {
             now_do_ms: now,
-            container: container.map(|reply| WithTail { reply, tail }),
+            container: container.map(|reply| ReadContainerWithTail {
+                container: WithTail { reply, tail },
+                set_aside_tail,
+            }),
         }))
     } else {
         Ok(ReadReply::Legacy(wire::SessionNoteReply::ContainerRead {

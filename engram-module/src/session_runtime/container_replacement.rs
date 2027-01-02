@@ -165,6 +165,7 @@ impl EngramState {
         session: [u8; 16],
         cloud: &ComparedCloudCopy<'_>,
         behind: bool,
+        tail_records: &[(u64, Vec<u8>)],
         before_write: &mut impl FnMut(bool) -> Result<Option<serde_json::Value>, VerifyError>,
         import: impl FnOnce(
             &mut dyn FnMut(bool) -> Result<Option<serde_json::Value>, VerifyError>,
@@ -175,7 +176,7 @@ impl EngramState {
                 .compare_session_copies(session, cloud, behind)
                 .map_err(store_error)
         };
-        let comparison = compare(behind)?;
+        let comparison = compare(behind || !tail_records.is_empty())?;
         if matches!(
             comparison,
             CopyComparison::Here | CopyComparison::CutPending
@@ -218,7 +219,7 @@ impl EngramState {
                  credit or room for a new copy yet",
             ));
         }
-        if behind {
+        if behind || !tail_records.is_empty() {
             before_write(true)?;
             if !store
                 .begin_import_below_cloud_floors(session, cloud)
@@ -226,7 +227,9 @@ impl EngramState {
             {
                 return Err(compare_again("the session changed; comparing it again"));
             }
-            import(before_write)?;
+            if behind {
+                import(before_write)?;
+            }
         }
         let status = before_write(true)?
             .ok_or_else(|| compare_again("the lease of the session is unknown"))?;
@@ -234,6 +237,9 @@ impl EngramState {
             .as_u64()
             .ok_or_else(|| compare_again("the lease of the session is unknown"))?;
         let replacement_fence = ReplacementFence {
+            journal_tail: status["tail"]["object"]["object_id"]
+                .as_str()
+                .and_then(hex_to_16),
             head: lifecycle::head_in_status(&status)
                 .ok_or_else(|| compare_again("the cloud head is unknown"))?,
             bind_gen: status["bindGen"]
@@ -255,7 +261,14 @@ impl EngramState {
             .lock()
             .map_err(|error| compare_again(&error.to_string()))?;
         if !store
-            .begin_container_replacement(session, term, cloud, &replacement_fence, attempt)
+            .begin_container_replacement_with_tail(
+                session,
+                term,
+                cloud,
+                &replacement_fence,
+                attempt,
+                tail_records,
+            )
             .map_err(store_error)?
         {
             return Err(compare_again("the session changed; comparing it again"));

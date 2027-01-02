@@ -130,10 +130,23 @@ pub struct WithTail<T> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadContainerWithTail {
+    #[serde(flatten)]
+    pub container: WithTail<super::session_wire::ContainerWithNote>,
+    /// The set-aside copy's tail object, only for naming it in a discard of both copies.
+    #[serde(
+        default,
+        deserialize_with = "present_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub set_aside_tail: Option<Option<Hex<16>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "ok", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadWithTail {
     ContainerRead {
         now_do_ms: u64,
-        container: Option<WithTail<super::session_wire::ContainerWithNote>>,
+        container: Option<ReadContainerWithTail>,
     },
 }

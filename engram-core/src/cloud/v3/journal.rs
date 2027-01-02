@@ -191,6 +191,62 @@ impl<'a> ParsedEntry<'a> {
         Ok(VerifiedEntry(self))
     }
 
+    /// Validate a remaining tail from a newer checked head. The caller must
+    /// establish ancestry and compare the still-readable overlapping frames.
+    /// Each running state is at that stream's end in the newer head.
+    pub fn verify_from_boundary(self, trusted: &TrustedBase<'_>) -> Result<VerifiedEntry<'a>> {
+        let BaseHead::Saved { seq: head_seq, .. } = trusted.base.head else {
+            return Err(InvalidJournal);
+        };
+        let base_seq = match self.base.head {
+            BaseHead::Empty => 0,
+            BaseHead::Saved { seq, .. } => seq,
+        };
+        if self.base.session_ref != trusted.base.session_ref
+            || self.base.copy_id != trusted.base.copy_id
+            || base_seq >= head_seq
+            || self.base.last_seq > trusted.base.last_seq
+            || trusted.base.last_seq >= self.last_seq
+        {
+            return Err(InvalidJournal);
+        }
+
+        let mut running = BTreeMap::new();
+        for (&label, span) in &self.streams {
+            let state = trusted.streams.get(label).cloned().unwrap_or_default();
+            if !(span.before.offset..=span.after.offset).contains(&state.len()) {
+                return Err(InvalidJournal);
+            }
+            running.insert(label, state);
+        }
+        let mut records = self.records;
+        let mut seq = self.first_seq;
+        while !records.is_empty() {
+            let (record, rest) = parse_record_frame_prefix(records).map_err(|_| InvalidJournal)?;
+            let state = running.get_mut(record.stream).ok_or(InvalidJournal)?;
+            let end = record.offset + record.payload.len() as u64;
+            if seq <= trusted.base.last_seq {
+                if end > state.len() {
+                    return Err(InvalidJournal);
+                }
+            } else {
+                if record.offset != state.len() {
+                    return Err(InvalidJournal);
+                }
+                state.update(record.payload);
+            }
+            records = rest;
+            seq = seq.saturating_add(1);
+        }
+        for (label, state) in running {
+            let after = self.streams[label].after;
+            if state.len() != after.offset || state.finish() != after.digest {
+                return Err(InvalidJournal);
+            }
+        }
+        Ok(VerifiedEntry(self))
+    }
+
     fn check_records(&self, trusted: Option<&BTreeMap<String, RunningSha256>>) -> Result<()> {
         match self.base.head {
             BaseHead::Empty if self.base.last_seq != 0 => return Err(InvalidJournal),

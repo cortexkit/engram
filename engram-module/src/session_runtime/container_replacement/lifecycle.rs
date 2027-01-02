@@ -1,11 +1,11 @@
 use super::*;
-use crate::session::device_lease::{self, replacement::Operation};
-use engram_core::cloud::v3::{
-    session::{Container, Head, Hex, SessionReply},
-    session_wire::ContainerWithNote,
+use crate::session::device_lease::{
+    replacement::Operation,
+    tails::{read_with_options, ObservedContainer},
 };
+use engram_core::cloud::v3::session::{Container, Head, Hex, SessionReply};
 use engram_store::{ReplacementIntent, ReplacementOutcome};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::pacing::{self, HOUR_MS};
 use super::readback::Readback;
@@ -36,16 +36,24 @@ pub(in crate::session_runtime) fn head_in_status(status: &Value) -> Option<Head>
 
 fn fence(container: &Container) -> ReplacementFence {
     ReplacementFence {
+        journal_tail: None,
         head: container.head.clone(),
         bind_gen: container.bind_gen,
     }
 }
 
-fn ours(view: &ContainerWithNote, ks: &keystore::Keystore) -> bool {
+fn start_fence(view: &ObservedContainer) -> ReplacementFence {
+    ReplacementFence {
+        journal_tail: view.tail_id().map(|object| object.0),
+        ..fence(&view.container)
+    }
+}
+
+fn ours(view: &ObservedContainer, ks: &keystore::Keystore) -> bool {
     view.container.holder_device.0 == ks.device_pseudonym && view.container.handoff_to.is_none()
 }
 
-fn attempt(view: &ContainerWithNote) -> Option<[u8; 16]> {
+fn attempt(view: &ObservedContainer) -> Option<[u8; 16]> {
     view.replacement_attempt.map(|id| id.0)
 }
 
@@ -62,23 +70,22 @@ struct Work<'a> {
 }
 
 impl Work<'_> {
-    fn read(&self) -> Result<Option<ContainerWithNote>, cloud::CloudError> {
+    fn read(&self) -> Result<Option<ObservedContainer>, cloud::CloudError> {
         replacement::read_with_replacement(self.target, self.ks.account_id, self.session)
     }
 
-    fn read_legacy(&self) -> Result<Option<ContainerWithNote>, cloud::CloudError> {
-        device_lease::read(self.target, self.ks.account_id, self.session).map(|(_, container)| {
-            container.map(|container| ContainerWithNote {
-                note: None,
-                replacement_attempt: None,
-                container,
-            })
-        })
+    fn read_legacy(&self) -> Result<Option<ObservedContainer>, cloud::CloudError> {
+        read_with_options(
+            self.target,
+            self.ks.account_id,
+            json!({"operation":"v3.container_read", "session_ref":Hex(self.session)}),
+        )
+        .map(|(_, view)| view)
     }
 
     fn send(
         &self,
-        view: &ContainerWithNote,
+        view: &ObservedContainer,
         head: &Head,
         attempt: [u8; 16],
         op: Operation,
@@ -105,7 +112,7 @@ impl Work<'_> {
             self.target,
             self.ks.account_id,
             self.session,
-            &view.container,
+            view,
             head,
             attempt,
             op,
@@ -178,9 +185,10 @@ impl Work<'_> {
             Ok(view) => view,
             Err(error @ cloud::CloudError::Rejected(400 | 404, _)) if may_read_legacy => {
                 let old = self.read_legacy().map_err(cloud_route_error)?;
-                if !old.as_ref().is_some_and(|view| {
-                    ours(view, self.ks) && fence(&view.container) == intent.start
-                }) {
+                if !old
+                    .as_ref()
+                    .is_some_and(|view| ours(view, self.ks) && start_fence(view) == intent.start)
+                {
                     // A legacy read cannot tell what became of our attempt.
                     return Err(cloud_route_error(error));
                 }
@@ -197,7 +205,7 @@ impl Work<'_> {
         if attempt(&view) != intent.previous_attempt {
             return self.close(intent, false);
         }
-        if fence(&view.container) != intent.start {
+        if start_fence(&view) != intent.start {
             return self.refresh_start_fence(intent, &view.container);
         }
         let result = self.send(
@@ -229,7 +237,7 @@ impl Work<'_> {
                     self.close(intent, false)?;
                     return Err(self.state.replacement_unsupported(self.session));
                 }
-                if fence(&current.container) != intent.start {
+                if start_fence(&current) != intent.start {
                     return self.refresh_start_fence(intent, &current.container);
                 }
                 return Err(compare_again("the cloud has not started the replacement"));
@@ -262,7 +270,7 @@ impl Work<'_> {
     fn finish(
         &self,
         intent: &ReplacementIntent,
-        view: &ContainerWithNote,
+        view: &ObservedContainer,
         proof: &ReplacementFence,
     ) -> Result<(), VerifyError> {
         let open = attempt(view) == Some(intent.attempt);
@@ -306,7 +314,7 @@ impl Work<'_> {
     fn discard(
         &self,
         intent: &ReplacementIntent,
-        view: &ContainerWithNote,
+        view: &ObservedContainer,
         discard: &ReplacementFence,
     ) -> Result<(), VerifyError> {
         if attempt(view) != Some(intent.attempt) {

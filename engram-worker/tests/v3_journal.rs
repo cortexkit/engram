@@ -209,7 +209,7 @@ fn sweep(f: &Fixture, day: u64) {
 #[test]
 fn journal_append_preconditions_subset_and_current_row_replay() {
     let f = Fixture::new();
-    f.setup();
+    setup(&f);
     ok(f.send(bind(&f, SECOND_CHAT, empty_head(), 0)));
     let a = initial(&f, SESSION);
     let b = initial(&f, SECOND_CHAT);
@@ -343,7 +343,7 @@ fn journal_append_preconditions_subset_and_current_row_replay() {
 #[test]
 fn journal_append_checks_release_holder_term_and_expiry_even_if_the_chat_preconditions_match() {
     let mut f = Fixture::new();
-    f.setup();
+    setup(&f);
     second_lease(&f);
     ok(f.send(bind(&f, SECOND_CHAT, empty_head(), 0)));
     let a = read(&f, SESSION);
@@ -401,10 +401,48 @@ fn sql(f: &Fixture, statement: impl AsRef<str>) {
     f.fixture(json!({"action":"sql","sql":statement.as_ref()}));
 }
 
+fn report_tail_readers(f: &Fixture) {
+    sql(
+        f,
+        "INSERT OR REPLACE INTO v2_control_readers SELECT pubkey,4 FROM v2_roster_keys",
+    );
+}
+
+fn setup(f: &Fixture) {
+    f.setup();
+    report_tail_readers(f);
+}
+
+#[test]
+fn journal_claim_waits_for_every_reader_but_an_admitted_claim_can_replay() {
+    let f = Fixture::new();
+    f.setup();
+    let first = claim(&f, 20, object(20).0.binding());
+    refused(f.send(first.clone()), "tail_readers_pending");
+    assert_eq!(f.number("SELECT COUNT(*) FROM v3_claim_batches"), 0);
+
+    report_tail_readers(&f);
+    let admitted = ok(f.send(first.clone()));
+    let second_key = ed25519_dalek::SigningKey::from_bytes(&[0xe4; 32]).verifying_key();
+    sql(
+        &f,
+        format!(
+            "UPDATE v2_control_readers SET control_reader=3 WHERE pubkey=x'{}'",
+            hex(second_key.as_bytes())
+        ),
+    );
+    refused(
+        f.send(claim(&f, 21, object(21).0.binding())),
+        "tail_readers_pending",
+    );
+    assert_eq!(ok(f.send(first)), admitted);
+    assert_eq!(f.number("SELECT COUNT(*) FROM v3_claim_batches"), 1);
+}
+
 #[test]
 fn journal_legacy_activation_null_copy_fences_recreation_and_switch_only_refuses_append() {
     let mut f = Fixture::new();
-    f.setup();
+    setup(&f);
     f.hook(json!({"operation":"manual_alarms","paused":true}));
     sql(&f, "DROP TABLE v3_chat_tails");
     f.harness
@@ -440,7 +478,7 @@ fn journal_legacy_activation_null_copy_fences_recreation_and_switch_only_refuses
 #[test]
 fn journal_claim_single_slab_size_account_fences_and_shared_sixty_four() {
     let f = Fixture::new();
-    f.setup();
+    setup(&f);
     let mut binding = object(20).0.binding();
     binding.object_type = ObjectType::Token as u8;
     refused(f.send(claim(&f, 20, binding)), "invalid_input");
@@ -497,7 +535,7 @@ fn journal_credit_pauses_new_claims_but_not_existing_permissions() {
         .unwrap();
     assert_eq!(r.status, 200, "{}", r.text());
     let f = Fixture::with_harness(harness);
-    f.setup();
+    setup(&f);
     let (obj, bytes) = object(20);
     let first = claim(&f, 20, obj.binding());
     let old = ok(f.send(first.clone()));
@@ -534,7 +572,7 @@ fn journal_credit_pauses_new_claims_but_not_existing_permissions() {
 #[test]
 fn journal_uploaded_without_append_is_abandoned_unuploaded_is_absent() {
     let f = Fixture::new();
-    f.setup();
+    setup(&f);
     f.hook(json!({"operation":"manual_alarms","paused":true}));
     let before = f.used();
     let (a, bytes) = object(20);
@@ -574,7 +612,7 @@ fn journal_uploaded_without_append_is_abandoned_unuploaded_is_absent() {
 #[test]
 fn journal_delete_claim_rechecks_tail_appended_after_mark_without_recent_event() {
     let f = Fixture::new();
-    f.setup();
+    setup(&f);
     f.hook(json!({"operation":"manual_alarms","paused":true}));
     assert_eq!(text(phase(&f, "Mark", f.now)), "sweep marked");
     let pending = append(&f, 20, vec![initial(&f, SESSION)]);
@@ -600,7 +638,7 @@ fn journal_delete_claim_rechecks_tail_appended_after_mark_without_recent_event()
 #[test]
 fn journal_set_aside_and_return_preserve_live_tail_and_copy_identity() {
     let f = Fixture::new();
-    f.setup();
+    setup(&f);
     f.hook(json!({"operation":"manual_alarms","paused":true}));
     second_lease(&f);
     let a = initial(&f, SESSION);
@@ -659,7 +697,7 @@ fn journal_set_aside_and_return_preserve_live_tail_and_copy_identity() {
 #[test]
 fn journal_confirmed_replacement_drops_old_tail_without_comparing_record_sequences() {
     let f = Fixture::new();
-    f.setup();
+    setup(&f);
     accepts(&f, append(&f, 20, vec![initial(&f, SESSION)]), &[SESSION]);
     let old = read(&f, SESSION);
     let mut replace = mutation(&f, "v3.container_replace", &old, 1);
@@ -678,6 +716,40 @@ fn journal_confirmed_replacement_drops_old_tail_without_comparing_record_sequenc
         0
     );
     assert_eq!(read(&f, SESSION)["tail"], new["tail"]);
+}
+
+#[test]
+fn journal_replacement_owner_can_name_set_aside_tail_without_local_intent() {
+    let f = Fixture::new();
+    setup(&f);
+    accepts(&f, append(&f, 20, vec![initial(&f, SESSION)]), &[SESSION]);
+    let old = read(&f, SESSION);
+    let mut replace = mutation(&f, "v3.container_replace", &old, 1);
+    replace["tail"] = json!(hex(&[20; 16]));
+    ok(f.send(replace));
+    assert!(read(&f, SESSION).get("set_aside_tail").is_none());
+
+    let response = ok(f.send(json!({
+        "operation":"v3.container_read", "session_ref":hex(&SESSION),
+        "with_tail":true, "with_replacement":true,
+    })));
+    let ReadWithTail::ContainerRead {
+        container: Some(view),
+        ..
+    } = serde_json::from_value(response.clone()).unwrap()
+    else {
+        panic!("expected unfinished replacement");
+    };
+    assert_eq!(view.set_aside_tail, Some(Some(Hex([20; 16]))));
+    assert_eq!(view.container.tail.unwrap().object, None);
+    let mut discard = mutation(&f, "v3.container_discard", &response["container"], 1);
+    discard["tail"] = json!(hex(&[21; 16]));
+    refused(f.send(discard.clone()), "tail_changed");
+    discard["tail"] = response["container"]["set_aside_tail"].clone();
+    assert_eq!(ok(f.send(discard)), json!({"ok":"container_discarded"}));
+    assert!(read(&f, SESSION).is_null());
+    assert_eq!(f.number("SELECT COUNT(*) FROM v3_containers"), 0);
+    assert_eq!(f.number("SELECT COUNT(*) FROM v3_chat_tails"), 0);
 }
 
 fn measure(f: &Fixture, name: &str, call: impl FnOnce() -> HttpResponse) -> (HttpResponse, u64) {
@@ -715,7 +787,7 @@ fn measure(f: &Fixture, name: &str, call: impl FnOnce() -> HttpResponse) -> (Htt
 #[test]
 fn journal_cost_eight_chats_claim_append_and_cleanup() {
     let f = Fixture::new();
-    f.setup();
+    setup(&f);
     f.hook(json!({"operation":"manual_alarms","paused":true}));
     let mut entries = vec![initial(&f, SESSION)];
     for n in 70..77 {
@@ -724,6 +796,8 @@ fn journal_cost_eight_chats_claim_append_and_cleanup() {
     }
     let (obj, bytes) = object(20);
     let (claimed, claim_rows) = measure(&f, "claim", || f.send(claim(&f, 20, obj.binding())));
+    let claim_reads = claimed.row_counters().unwrap().rows_read;
+    assert!(claim_reads <= 48, "journal claim read {claim_reads} rows");
     let expires = claimed.json().unwrap()["expires_at"]
         .as_str()
         .unwrap()
@@ -763,7 +837,7 @@ fn journal_cost_eight_chats_claim_append_and_cleanup() {
 #[test]
 fn journal_opt_in_bind_requires_read_bounded_save_keeps_tail_and_cover_clears() {
     let f = Fixture::new();
-    f.setup();
+    setup(&f);
     ok(f.send(bind(&f, SECOND_CHAT, empty_head(), 0)));
     let a = initial(&f, SESSION);
     accepts(&f, append(&f, 20, vec![a.clone()]), &[SESSION]);
@@ -824,7 +898,7 @@ fn journal_opt_in_bind_requires_read_bounded_save_keeps_tail_and_cover_clears() 
 #[test]
 fn journal_only_tail_discard_and_legacy_cover_then_discard() {
     let f = Fixture::new();
-    f.setup();
+    setup(&f);
     let a = initial(&f, SESSION);
     let delayed = append(&f, 22, vec![a.clone()]);
     accepts(&f, append(&f, 20, vec![a.clone()]), &[SESSION]);
@@ -853,7 +927,7 @@ fn journal_only_tail_discard_and_legacy_cover_then_discard() {
 #[test]
 fn journal_take_and_cut_compare_the_read_tail_and_given_up_drops_only_the_pointer() {
     let f = Fixture::new();
-    f.setup();
+    setup(&f);
     second_lease(&f);
     let a = initial(&f, SESSION);
     accepts(&f, append(&f, 20, vec![a.clone()]), &[SESSION]);

@@ -1413,6 +1413,7 @@ const MIGRATIONS: &[Migration] = &[
     fragments::MIGRATION,
     repair::INDEXES_MIGRATION,
     hub_cuts::owner::MIGRATION,
+    session_journal::MIGRATION,
 ];
 /// The `release-manifest.json` store format is the oldest format whose program
 /// can still use this database, not the newest migration.
@@ -1426,6 +1427,9 @@ const MIGRATIONS: &[Migration] = &[
 /// safely read and write the migrated database. Release-format tests check the
 /// migrations after this number.
 pub const RELEASE_STORE_FORMAT: u32 = fragments::MIGRATION.version;
+
+mod session_journal;
+pub use session_journal::{JournalLoss, JournalLossReason};
 
 #[cfg(test)]
 #[path = "release_format_tests.rs"]
@@ -4238,23 +4242,6 @@ impl EngramStore {
                 .optional()
             })
             .map_err(Into::into)
-    }
-
-    pub fn put_durable_watermark(
-        &self,
-        session_ref: [u8; 16],
-        watermark: u64,
-    ) -> Result<(), EngramStoreError> {
-        self.require_session_scope(session_ref)?;
-        self.with_conn_fenced(|conn| {
-            conn.execute(
-                "INSERT INTO session_watermarks(session_ref,durable_watermark,updated_at) VALUES(?1,?2,unixepoch())
-                 ON CONFLICT(session_ref) DO UPDATE SET durable_watermark=MAX(durable_watermark,excluded.durable_watermark),updated_at=excluded.updated_at",
-                params![session_ref, sql_u64(watermark)?],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
     }
 
     pub fn durable_watermark(

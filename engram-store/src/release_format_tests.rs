@@ -19,6 +19,14 @@ const HARMLESS_NEW_OBJECTS: &[(&str, &str)] = &[
     ("session_fragment_checkpoints_proof", PROOF),
     ("session_fragment_move_records_proof", PROOF),
     (
+        "session_journal_observations",
+        "Older readers never act on journal observations; clearing the table by session safely restarts the missing-object wait.",
+    ),
+    (
+        "session_journal_losses",
+        "Loss reports are separate from the log and stream offsets; an older program can keep writing and wipe its cloud records by session.",
+    ),
+    (
         "session_cut_owners",
         "Older programs ignore owners. Backup wipe can clear this table by its session_ref column; \
          surviving handoff marks then stay closed.",

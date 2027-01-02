@@ -1,8 +1,31 @@
 //! Telling the cloud that a conversation moved to another computer, and
 //! reading whether it did.
 
+use super::tails::{read_with_options, ObservedContainer};
 use super::worker_features::{known, note, unknown_member, Feature};
 use super::*;
+
+pub(crate) fn read_with_moved_and_tail(
+    target: &CloudTarget,
+    account: [u8; 16],
+    session: [u8; 16],
+) -> Result<Option<ObservedContainer>, CloudError> {
+    if known(target, Feature::Moved) != Some(false) {
+        let body = request_body(SessionRequest::ContainerRead {
+            session_ref: Hex(session),
+            with_moved: true,
+        })?;
+        match read_with_options(target, account, body) {
+            Ok((_, observed)) => {
+                note(target, Feature::Moved, true);
+                return Ok(observed);
+            }
+            Err(error) if unknown_member(&error) => note(target, Feature::Moved, false),
+            Err(error) => return Err(error),
+        }
+    }
+    tails::read_container(target, account, session).map(|(_, view)| view)
+}
 
 /// The container with `Container::moved`, which stays `None` if the Worker
 /// doesn't know it.

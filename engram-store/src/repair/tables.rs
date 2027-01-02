@@ -145,6 +145,8 @@ pub(super) const TABLES: &[(&str, Group)] = &[
     ("session_generation_wal_records", History),
     ("session_handed_off", Promise),
     ("session_held_ranges", Promise),
+    ("session_journal_losses", Promise),
+    ("session_journal_observations", Promise),
     ("session_history_generations", Promise),
     ("session_hub_handoff_progress", Promise),
     ("session_hub_latches", Promise),

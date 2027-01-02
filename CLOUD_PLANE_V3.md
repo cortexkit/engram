@@ -771,7 +771,10 @@ and account erasure delete both keys.
 `POST /session` `v3.journal_claim` needs a live device lease, current control
 head and account generation, a `client_key` and one Slab claim, at most 5 MiB
 on the wire. The batch owner is the device, not a chat; the reply is the
-ordinary `claimed` reply. Credit and quota apply, and its open batch takes one
+ordinary `claimed` reply. A new claim answers `tail_readers_pending` (409)
+unless every active device has reported control reader 4 or higher. The check
+runs inside the claim transaction and does not apply to a repeat of an admitted
+claim. Credit and quota apply, and its open batch takes one
 of the same 64 places as publication and session claims. Its PUT presents the
 claim receipt, binding the upload to the claimed object ID, type, length and
 hash. If the device leaves it unnamed, settlement releases the
@@ -817,8 +820,11 @@ start answer `tail_changed` if the expected object differs, including an
 omitted `tail` where there is an object to compare. For a remove that returns
 the saved copy, the comparison is with the unfinished copy that is being
 dropped. During discard of a replacement both copies go, and only the
-set-aside copy can have a tail. A chat with a tail and an empty head can be
-discarded by naming its tail.
+set-aside copy can have a tail. A read with both `with_tail` and
+`with_replacement` gives the owner of the unfinished replacement a separate
+`set_aside_tail` (object ID or null), solely for naming it in that discard.
+This member is omitted from other replies. A chat with a tail and an empty
+head can be discarded by naming its tail.
 
 A new replacement must name the tail it compared before setting the old copy
 aside. The old copy cannot acquire another tail while set aside. Finish drops

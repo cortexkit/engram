@@ -195,6 +195,119 @@ fn journal_verified_entry_requires_the_exact_base_and_stream_prefix() {
 }
 
 #[test]
+fn journal_remaining_tail_uses_checked_stream_ends_after_a_bounded_save() {
+    let records = [
+        encode_record_frame("x", 0, b"already saved").unwrap(),
+        encode_record_frame("y", 0, b"second stream").unwrap(),
+        encode_record_frame("x", 13, b"missing").unwrap(),
+    ]
+    .concat();
+    let base = EntryBase {
+        session_ref: [1; 16],
+        copy_id: Some([2; 16]),
+        head: BaseHead::Empty,
+        last_seq: 0,
+    };
+    let draft = EntryDraft {
+        base,
+        first_seq: 1,
+        last_seq: 3,
+        streams: [
+            (
+                "x".into(),
+                StreamSpan {
+                    before: endpoint(b""),
+                    after: endpoint(b"already savedmissing"),
+                },
+            ),
+            (
+                "y".into(),
+                StreamSpan {
+                    before: endpoint(b""),
+                    after: endpoint(b"second stream"),
+                },
+            ),
+        ]
+        .into(),
+        records: &records,
+    };
+    let bytes = encode_signed(
+        header(),
+        &[(
+            &draft,
+            &TrustedBase {
+                base,
+                streams: &BTreeMap::new(),
+            },
+        )],
+        &key(),
+    )
+    .unwrap();
+    let journal = SignedJournal::decode(&bytes, &key().verifying_key()).unwrap();
+    let selected = || journal.entry(base.session_ref).unwrap().unwrap();
+    let head = EntryBase {
+        head: BaseHead::Saved {
+            seq: 1,
+            token_object_id: [3; 16],
+            header_hash: [4; 32],
+        },
+        last_seq: 2,
+        ..base
+    };
+    let running = |prefix: &[u8]| {
+        let mut state = RunningSha256::new();
+        state.update(prefix);
+        state
+    };
+    let mut streams = [
+        ("x".into(), running(b"already saved")),
+        ("y".into(), running(b"second stream")),
+        ("head only".into(), running(b"a different stream")),
+    ]
+    .into();
+    assert_eq!(
+        selected()
+            .verify_from_boundary(&TrustedBase {
+                base: head,
+                streams: &streams
+            })
+            .unwrap()
+            .last_seq(),
+        3
+    );
+    for wrong_head in [
+        EntryBase {
+            copy_id: None,
+            ..head
+        },
+        EntryBase {
+            last_seq: 1,
+            ..head
+        },
+        EntryBase {
+            last_seq: 3,
+            ..head
+        },
+    ] {
+        assert!(selected()
+            .verify_from_boundary(&TrustedBase {
+                base: wrong_head,
+                streams: &streams
+            })
+            .is_err());
+    }
+    for wrong_prefix in [b"another bytes".as_slice(), b"already savedmissing plus"] {
+        streams.insert("x".into(), running(wrong_prefix));
+        assert!(selected()
+            .verify_from_boundary(&TrustedBase {
+                base: head,
+                streams: &streams
+            })
+            .is_err());
+    }
+}
+
+#[test]
 fn journal_bounds_both_each_entry_and_the_whole_object() {
     let oversized = vec![6; MAX_ENTRY_BYTES];
     let packed = encode_record_frame("x", 0, &oversized).unwrap();

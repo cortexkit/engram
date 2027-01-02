@@ -11,6 +11,7 @@ pub(in crate::session) enum Feature {
     ContainerDiscard,
     ContainerReplace,
     PrefixNote,
+    ChatTail,
     /// `moved` on a release, and `with_moved` on a read.
     Moved,
 }

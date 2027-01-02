@@ -1408,7 +1408,8 @@ fn writable_using(
         if recover_cloud {
             let Some(found) = container
                 .as_ref()
-                .filter(|found| found.head.token_object_id.is_some())
+                .filter(|found| found.has_history())
+                .map(|found| &found.container)
             else {
                 return Ok(None);
             };

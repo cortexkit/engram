@@ -1,6 +1,6 @@
+use super::tails::{read_with_options, send_naming_tail, ObservedContainer};
 use super::worker_features::{known_within, note, Feature};
 use super::*;
-use engram_core::cloud::v3::session_wire::{ContainerWithNote, SessionNoteReply};
 
 const UNSUPPORTED_RECHECK: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -16,14 +16,12 @@ pub(crate) fn read_with_replacement(
     target: &CloudTarget,
     account: [u8; 16],
     session: [u8; 16],
-) -> Result<Option<ContainerWithNote>, CloudError> {
-    let response = target.v3_session_request(
+) -> Result<Option<ObservedContainer>, CloudError> {
+    read_with_options(
+        target,
         account,
-        &serde_json::json!({"operation":"v3.container_read", "session_ref":Hex(session), "with_replacement":true}),
-    )?;
-    let SessionNoteReply::ContainerRead { container, .. } =
-        serde_json::from_value(response).map_err(|_| invalid("invalid replacement read reply"))?;
-    Ok(container)
+        serde_json::json!({"operation":"v3.container_read", "session_ref":Hex(session), "with_replacement":true}),
+    ).map(|(_, container)| container)
 }
 
 #[derive(Clone, Copy)]
@@ -42,11 +40,12 @@ impl DeviceLease {
         target: &CloudTarget,
         account: [u8; 16],
         session: [u8; 16],
-        container: &Container,
+        observed: &ObservedContainer,
         expected_head: &Head,
         attempt: [u8; 16],
         operation: Operation,
     ) -> Result<SessionReply, CloudError> {
+        let container = &observed.container;
         self.acquire(target, account)?;
         if self.device() != Some(container.holder_device.0) {
             return Err(invalid("replacement container is held by another device"));
@@ -102,7 +101,12 @@ impl DeviceLease {
                 attempt_id: Hex(attempt),
             },
         };
-        send(target, account, request)
+        let tail = match operation {
+            Operation::Discard => observed.discard_tail(),
+            Operation::Start { .. } => observed.tail_id(),
+            Operation::Finish => None,
+        };
+        send_naming_tail(target, account, request, tail)
     }
 
     pub(crate) fn forget_replacement_binding(&mut self, session: [u8; 16]) {

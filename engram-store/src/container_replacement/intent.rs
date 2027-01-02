@@ -25,6 +25,8 @@ pub(crate) const MIGRATION: Migration = Migration {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplacementFence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_tail: Option<[u8; 16]>,
     pub head: Head,
     pub bind_gen: u64,
 }

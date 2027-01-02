@@ -125,6 +125,7 @@ impl Cloud {
 fn fence() -> ReplacementFence {
     use engram_core::cloud::v3::session::{Head, Hex};
     ReplacementFence {
+        journal_tail: None,
         head: Head {
             seq: 4,
             token_object_id: Some(Hex(TOKEN)),
