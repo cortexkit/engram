@@ -11,6 +11,8 @@ use engram_core::staging::{SettingsExclusions, SourceFault, SourceFaults, StageE
 /// Why nothing stands in for a folder that people fill, although there is a copy.
 pub(crate) const COPY_WITHOUT_ROOM: &str = "its last copy does not fit into this backup either";
 pub(super) const SETTINGS_ENTRY: &str = "engram/settings";
+/// What an unfinished restore calls the whole CortexKit settings folder.
+pub(crate) const RESTORED_SETTINGS: &str = "settings";
 
 /// Keep just the unread settings alongside the freshly captured shared tree.
 pub(super) fn keep_half_placed_settings(

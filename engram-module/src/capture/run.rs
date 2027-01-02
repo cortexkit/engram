@@ -804,6 +804,12 @@ impl EngramState {
                 kf.data_dir().to_path_buf(),
             ));
         }
+        if half_placed.contains(super::set_aside::RESTORED_SETTINGS) {
+            for (_, plan, _) in &mut capture_set {
+                plan.include
+                    .retain(|entry| entry.entry_id != super::set_aside::SETTINGS_ENTRY);
+            }
+        }
         // The settings folder is backed up for all modules at once, so their lists
         // have to be together before anything measures or reads it.
         let settings_exclusions = engram_core::staging::SettingsExclusions::for_backup(

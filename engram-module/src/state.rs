@@ -306,6 +306,16 @@ impl RunGuard {
         }
     }
 
+    /// Hold the slot for this daemon's own account work, and give it back shortly.
+    #[cfg(test)]
+    pub(crate) fn short_account_work(state: &EngramState) {
+        let work = Self::acquire(state, RunKind::Lifecycle).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(work);
+        });
+    }
+
     /// Keep the slot for this run also while it uploads. Only a pause can stop
     /// the upload then.
     pub(crate) fn keep_slot(&self) {

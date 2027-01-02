@@ -1516,6 +1516,7 @@ fn unfinished_restore_sentence(modules: &std::collections::BTreeSet<String>) -> 
     let names: Vec<_> = modules
         .iter()
         .map(|module| match module_names::module_name(module) {
+            crate::capture::set_aside::RESTORED_SETTINGS => "the CortexKit settings",
             name if name == module => "a module",
             name => name,
         })

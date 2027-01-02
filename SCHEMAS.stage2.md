@@ -1499,7 +1499,8 @@ action result.
   yet. Health is degraded and names the module, and the overview is `failing`
   with the same sentence. `restore_unfinished`: `entry` names a module whose data
   and settings weren't read because its restore or undo did not finish, or has not
-  begun in a restore that is unfinished as a whole. The full
+  begun in a restore that is unfinished as a whole; `settings` stands for the
+  CortexKit settings folder. The full
   backup keeps that module's earlier entries when available; the skip degrades
   health but is not a capture failure. `file_unreadable`: single files in a project
   folder or in the CortexKit settings folder, or in a folder that its module declares as

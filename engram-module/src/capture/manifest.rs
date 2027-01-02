@@ -915,7 +915,15 @@ impl EngramState {
         }
         if !half_placed.is_empty() {
             if let Some(items) = base.journal.entries.get(super::set_aside::SETTINGS_ENTRY) {
-                carried.earlier_settings = carried_items(items, key_epoch);
+                let items = carried_items(items, key_epoch);
+                if half_placed.contains(super::set_aside::RESTORED_SETTINGS) {
+                    carried.entries.insert(
+                        super::set_aside::SETTINGS_ENTRY.into(),
+                        ("engram".into(), items),
+                    );
+                } else {
+                    carried.earlier_settings = items;
+                }
             }
         }
         Ok(carried)

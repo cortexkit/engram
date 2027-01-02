@@ -665,6 +665,10 @@ fn a_module_that_still_waits_for_its_restore_is_left_unread_as_well() {
     ] {
         write_fleet_module(&home, module, entry, byte);
     }
+    let settings = crate::config::config_home()
+        .unwrap()
+        .join("cortexkit/cingulate.jsonc");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
     let core = idle_service();
     let answer = |half_placed: Value, waiting: Value| {
         core.lock().unwrap().activity_reply = Some((
@@ -700,8 +704,31 @@ fn a_module_that_still_waits_for_its_restore_is_left_unread_as_well() {
             answer(json!([]), malformed.clone());
             assert!(manual(&state).is_err(), "{malformed}");
         }
-        answer(json!([]), json!([]));
+        fs::write(&settings, b"the lost computer's").unwrap();
+        answer(json!([]), json!(["settings"]));
         let staged = run_journal(&state, &manual(&state).unwrap());
+        assert!(staged
+            .entries
+            .get("engram/settings")
+            .is_none_or(|items| items.is_empty()));
         assert!(staged.entries.contains_key("occipital/tree"));
+        let (_, detail, _) = state.health_report();
+        assert!(
+            detail.contains("A restore of the CortexKit settings isn't finished"),
+            "{detail}"
+        );
+
+        answer(json!([]), json!([]));
+        let whole = manual(&state).unwrap();
+        fs::write(&settings, b"half restored").unwrap();
+        answer(json!([]), json!(["settings"]));
+        let kept = manual(&state).unwrap();
+        let contents = |backup| -> Vec<_> {
+            run_journal(&state, backup).entries["engram/settings"]
+                .iter()
+                .map(|item| (item.path.clone(), item.digest))
+                .collect()
+        };
+        assert_eq!(contents(&kept), contents(&whole));
     });
 }

@@ -520,6 +520,8 @@ async fn bring_refusals(desktop: &mut Route, samples: &mut Samples<'_>, query: &
     assert_eq!(busy["detail"]["retryable"], true);
     drop(guard);
     desktop.confirmation = Confirmation::Decline;
+    // The person is asked as usual when the daemon is only busy for a moment.
+    RunGuard::short_account_work(&desktop.state);
     let declined = desktop
         .sample(
             samples,

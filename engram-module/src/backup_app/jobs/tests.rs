@@ -209,6 +209,8 @@ async fn simultaneous_starts_share_one_prompt_and_cancel_before_install_keeps_ta
     let state = Arc::new(state);
     let (tx, mut rx) = mpsc::channel(10);
     let mut params = json!({"requestKey":"once", "generation": generation, "targetRoot": target, "overwrite": true});
+    // The person is asked as usual when the daemon is only busy for a moment.
+    crate::RunGuard::short_account_work(&state);
     request(&state, &tx, 1, RESTORE_START, params.clone()).await;
     request(&state, &tx, 2, RESTORE_START, params.clone()).await;
     let (corr, prompt) = next(&mut rx, FrameType::Request).await;
