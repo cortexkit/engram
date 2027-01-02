@@ -200,6 +200,11 @@
       "about": "The computer couldn’t reach the backup service."
     },
     {
+      "code": "control_chain_full",
+      "group": "limit",
+      "about": "The account's list of changes is full, so no computer can be added and no key changed. Its backups aren't affected."
+    },
+    {
       "code": "export_cloud_not_configured",
       "group": "settings",
       "about": "This computer isn’t set up to export from cloud backup."

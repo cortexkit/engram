@@ -159,6 +159,11 @@
     "sent_at": "backup.verify, Error detail.causes",
     "evidence": "engram-module/src/verification/mod.rs: verify_cloud; management::tests::refusal_causes::tls::verify_mint_routes_typed_proxy_failures"
   },
+  "control_chain_full": {
+    "condition": "The cloud refuses an entry because the account's signed history has no slot left for it.",
+    "sent_at": "engram.revoke, Error detail.causes; the same code is cannot_recover_reason in engram.restore_sources",
+    "evidence": "engram-module/src/enrollment/chain.rs: is_control_chain_full; enrollment/revoke.rs; restore_runtime/preview/sources.rs"
+  },
   "export_cloud_not_configured": {
     "condition": "Export was asked to use the cloud without a cloud target.",
     "sent_at": "engram.export_generation, Error detail.causes",
