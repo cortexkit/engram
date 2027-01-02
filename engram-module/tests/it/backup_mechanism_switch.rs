@@ -28,6 +28,10 @@ pub(super) fn entry_objects(
 }
 
 fn catalog(source: &Path, page_db: bool) {
+    catalog_for(source, page_db, "store.db");
+}
+
+fn catalog_for(source: &Path, page_db: bool, file: &str) {
     let (mechanism, writer) = if page_db {
         ("page-db", "read-transaction-live")
     } else {
@@ -38,7 +42,7 @@ fn catalog(source: &Path, page_db: bool) {
         json!({
             "schema_version": 1, "module_id": "switchdb", "entries": [
                 {"entry_id": ENTRY, "class": "portable", "mechanism": mechanism,
-                 "writer_interaction": writer, "path": "store.db"},
+                 "writer_interaction": writer, "path": file},
                 {"entry_id": "switchdb/marker", "class": "portable", "mechanism": "filetree",
                  "path": "marker"}
             ]
@@ -88,9 +92,11 @@ impl Image {
     }
 
     fn assert_restored(&self, path: &Path, generation: u64, whole_db: bool) {
-        for suffix in ["store.db-wal", "store.db-shm"] {
+        for suffix in ["-wal", "-shm"] {
+            let mut companion = path.as_os_str().to_owned();
+            companion.push(suffix);
             assert!(
-                !path.with_file_name(suffix).exists(),
+                !Path::new(&companion).exists(),
                 "generation {generation} left {suffix}"
             );
         }
@@ -350,6 +356,28 @@ fn database_mechanism_switches_restore_every_published_generation() {
             "a Base after a WholeDb predecessor must not use the older cached PageDb's objects"
         );
 
+        // A module may replace its database by another, smaller file with other pages
+        // and keep the entry's id. Nothing of the old file stays in the backup then.
+        let compact = Connection::open(source.join("compact.db")).unwrap();
+        compact
+            .execute_batch(
+                "PRAGMA page_size=4096; PRAGMA journal_mode=WAL;
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB NOT NULL);
+                 WITH RECURSIVE n(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM n WHERE id < 900)
+                 INSERT INTO t SELECT id, randomblob(400) FROM n;",
+            )
+            .unwrap();
+        let compact_image = Image::read(&compact);
+        catalog_for(&source, true, "compact.db");
+        let (replaced, replaced_journal) = cloud.publish().await;
+        let recovered_objects = entry_objects(&recovered_journal, ENTRY);
+        assert!(
+            entry_objects(&replaced_journal, ENTRY)
+                .keys()
+                .all(|id| !recovered_objects.contains_key(id)),
+            "{replaced}"
+        );
+
         // Restore only the database of each generation, after all switches are
         // done, without any local staged content or cached maps to fall back on.
         for dir in ["staging", "page-map-cache"] {
@@ -359,13 +387,14 @@ fn database_mechanism_switches_restore_every_published_generation() {
             )
             .unwrap();
         }
-        for (run, image, whole_db) in [
-            (&whole, &whole_image, true),
-            (&base, &whole_image, false),
-            (&patch, &patch_image, false),
-            (&rollback, &rollback_image, true),
-            (&miss, &rollback_image, true),
-            (&recovered, &recovered_image, false),
+        for (run, image, whole_db, file) in [
+            (&whole, &whole_image, true, "store.db"),
+            (&base, &whole_image, false, "store.db"),
+            (&patch, &patch_image, false, "store.db"),
+            (&rollback, &rollback_image, true, "store.db"),
+            (&miss, &rollback_image, true, "store.db"),
+            (&recovered, &recovered_image, false, "store.db"),
+            (&replaced, &compact_image, false, "compact.db"),
         ] {
             let generation = run["generation"].as_u64().unwrap();
             let target = daemon.temp_dir.join(format!("restore-{generation}"));
@@ -379,11 +408,11 @@ fn database_mechanism_switches_restore_every_published_generation() {
                 .await;
             assert_eq!(
                 result["restored"],
-                json!(["switchdb/store/store.db"]),
+                json!([format!("switchdb/store/{file}")]),
                 "generation {generation}: {result}"
             );
             image.assert_restored(
-                &target.join("switchdb_store/store.db"),
+                &target.join("switchdb_store").join(file),
                 generation,
                 whole_db,
             );
