@@ -22,8 +22,9 @@ const DAILY: Duration = Duration::from_secs(24 * 60 * 60);
 const HOURLY: Duration = Duration::from_secs(60 * 60);
 const FIRST_RETRY: Duration = Duration::from_secs(2 * 60);
 const MAX_RETRY: Duration = Duration::from_secs(30 * 60);
-/// How soon to look again while a recovery on this computer is unfinished.
-const AFTER_RECOVERY: Duration = Duration::from_secs(60);
+/// How soon to look again while a recovery on this computer is unfinished, or
+/// while a person is likely to be importing the key that the warning asks for.
+const SOON: Duration = Duration::from_secs(60);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Checked {
@@ -172,10 +173,10 @@ pub(crate) async fn run(state: Arc<EngramState>) {
         }
         startup = false;
         let delay = match result {
-            Ok(Checked::RecoveryUnfinished) => AFTER_RECOVERY,
+            Ok(Checked::RecoveryUnfinished) => SOON,
             Ok(Checked::Done | Checked::NotDue) => {
                 retry = FIRST_RETRY;
-                HOURLY
+                next_look(&state)
             }
             Err((code, detail)) => {
                 tracing::warn!(code = %code, detail = %detail, "the check of the recovery key did not finish");
@@ -185,6 +186,15 @@ pub(crate) async fn run(state: Arc<EngramState>) {
             }
         };
         timer.set(wait_for_check(delay));
+    }
+}
+
+/// As long as the vault's key is the same, a look asks only the vault.
+pub(super) fn next_look(state: &EngramState) -> Duration {
+    let warned = state.enrollment().and_then(|ks| health(&ks.persisted()));
+    match warned {
+        Some(RecoveryHealth::NoLocalKey | RecoveryHealth::DifferentKey) => SOON,
+        _ => HOURLY,
     }
 }
 

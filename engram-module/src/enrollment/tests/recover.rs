@@ -548,8 +548,11 @@ fn no_recovery_key_warns_in_health_and_overview_without_changing_the_backup_stat
     assert_eq!(before["state"], "behind");
     assert!(before["nextBackupAt"].is_u64());
 
+    let pause = || recovery_renewal::next_look(&fresh.state).as_secs();
+    assert_eq!(pause(), 60 * 60);
     assert_eq!(check(start).unwrap(), Checked::Done);
     assert_eq!(recovery_health(&fresh), Some(RecoveryHealth::NoLocalKey));
+    assert_eq!(pause(), 60, "the person may be importing the key now");
     let sentence = "This computer has no recovery key. If it's lost, its sign-ins and saved keys can't come back from the backup.";
     let health = fresh.state.current_health_report();
     assert!(health.detail.contains(sentence), "{}", health.detail);
@@ -570,6 +573,7 @@ fn no_recovery_key_warns_in_health_and_overview_without_changing_the_backup_stat
     );
     assert_eq!(recovery_health(&fresh), None);
     assert_ne!(overview()["code"], "recovery_key_none");
+    assert_eq!(pause(), 60 * 60);
 
     use crate::enrollment::recovery_lock::{record_for_test, LockState};
     record_for_test(
@@ -637,6 +641,7 @@ fn repeating_a_recovery_makes_up_for_a_version_that_did_not_note_the_match() {
         recovery_health(&fresh),
         Some(recovery_renewal::RecoveryHealth::DifferentKey)
     );
+    assert_eq!(recovery_renewal::next_look(&fresh.state).as_secs(), 60);
 
     assert_eq!(fresh.state.recover(&params).unwrap(), reply);
     let _device = serve_recovered(&fresh, &server);
