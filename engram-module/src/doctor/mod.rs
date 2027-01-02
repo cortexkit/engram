@@ -79,7 +79,11 @@ struct Homes {
 
 impl Homes {
     fn new(data: &Path, config: &Path) -> Self {
-        let fleet = data.join("cortexkit");
+        // SQLite refuses to open a database without following links if any folder
+        // above it is one, for example a data folder moved to another disk. Windows
+        // has no such rule, and its resolved paths have another form.
+        let resolved = cfg!(unix).then(|| data.canonicalize().ok()).flatten();
+        let fleet = resolved.as_deref().unwrap_or(data).join("cortexkit");
         Self {
             data: fleet.join(crate::DEFAULT_MODULE_ID),
             fleet,

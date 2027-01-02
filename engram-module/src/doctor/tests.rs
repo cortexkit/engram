@@ -50,6 +50,33 @@ fn has(findings: &[Finding], id: &str) -> bool {
     findings.iter().any(|f| f.id().as_str() == id)
 }
 
+#[cfg(unix)]
+#[test]
+fn a_data_folder_behind_a_link_is_checked_as_well() {
+    let env = Sandbox::new();
+    drop(EngramStore::open(&store::descriptor(&env.homes.data).unwrap()).unwrap());
+    let moved = env._tmp.path().join("linked");
+    std::os::unix::fs::symlink(env._tmp.path().join("data"), &moved).unwrap();
+    let homes = Homes::new(&moved, &env._tmp.path().join("config"));
+    let healthy = homes.check_with_space(Mode::Full, |_| Ok(room())).unwrap();
+    assert!(!has(&healthy, repair::CORRUPT));
+
+    let page = Connection::open(env.db())
+        .unwrap()
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'generations_created_at'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap() as usize;
+    let mut bytes = fs::read(env.db()).unwrap();
+    let size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+    bytes[(page - 1) * size..page * size].fill(0);
+    fs::write(env.db(), bytes).unwrap();
+    let damaged = homes.check_with_space(Mode::Full, |_| Ok(room())).unwrap();
+    assert!(has(&damaged, repair::CORRUPT), "{damaged:?}");
+}
+
 #[test]
 fn doctor_header_findings_and_wal_never_open_sqlite() {
     let env = Sandbox::new();
