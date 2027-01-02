@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 use cortexkit_store::{
     repair::{
         acknowledge_lost_commits, refusal, repair_sqlite, LostCommits, Missing, RepairEnd,
-        RepairRefusal, RepairRules, RepairStep, Repaired, Settled, TableRule,
+        RepairRefusal, RepairRules, RepairStep, Repaired, Settled, Steps, TableRule,
     },
     StoreError,
 };
@@ -44,6 +44,8 @@ pub(crate) use indexes::MIGRATION as INDEXES_MIGRATION;
 /// The repair ended because a newer version of this program has changed the database.
 /// Its tables may mean something that isn't known here.
 pub const NEWER_DATABASE: &str = "newer_database";
+/// The database is from a version whose chats this program can't judge.
+pub const OLDER_DATABASE: &str = "older_database";
 /// The repair ended because a rule couldn't be applied. That is a mistake of this
 /// program or a value that can't be read, and never a decision about the loss.
 pub const SETTLING_FAILED: &str = "settling_failed";
@@ -255,9 +257,24 @@ fn is_anything_missing(report: &Repaired) -> bool {
         })
 }
 
+/// The oldest database whose chats and backups `settle` can judge. An older one keeps
+/// chats in other tables, and has to be repaired without a loss or not at all.
+const OLDEST_JUDGED: u32 = 96;
+
+const STEPS: &[Steps<'static>] = &[Steps {
+    namespace: crate::NS,
+    migrations: crate::MIGRATIONS,
+}];
+
 struct Rules(Circumstances);
 
 impl RepairRules for Rules {
+    /// Somebody who meets damage often updates first, and the steps of the new version
+    /// can't run in the damaged database.
+    fn steps(&self) -> &[Steps<'_>] {
+        STEPS
+    }
+
     fn tables(&self) -> &[TableRule] {
         tables::rules()
     }
@@ -277,6 +294,14 @@ impl RepairRules for Rules {
     }
 
     fn settle(&self, tx: &Transaction<'_>, missing: &[Missing]) -> Result<Settled, RepairRefusal> {
+        let step = backups::schema_step(tx).map_err(failed)?;
+        if step < OLDEST_JUDGED {
+            return Err(RepairRefusal::new(
+                OLDER_DATABASE,
+                None,
+                format!("the database is at step {step}, and something in it is lost"),
+            ));
+        }
         guarded::check_whole(missing)?;
         let before = guarded::Snapshot::take(tx).map_err(failed)?;
         let mut settling = guarded::Settling::default();

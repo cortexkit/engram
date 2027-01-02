@@ -8,7 +8,9 @@ use super::{
     sample::{chat, ends, floor, is_free_to_write, read, words, Sample, A, B, OWN},
     *,
 };
-use crate::{session_history::ORIGINAL, LeaseLossCause, LeaseState};
+use crate::{
+    session_history::ORIGINAL, tests::descriptor_at, EngramStore, LeaseLossCause, LeaseState,
+};
 
 const CHAT: u8 = 1;
 
@@ -868,4 +870,62 @@ fn a_database_of_a_newer_program_is_refused() {
         .unwrap();
     Pages::of(&sample).destroy(ORIGINAL.records, &long(1));
     assert_eq!(ended(repair(&sample)), NEWER_DATABASE);
+}
+
+// Databases of earlier versions.
+
+/// Undo the newest steps in a closed store, so that it is as an earlier version left it.
+fn take_back_to(sample: &Sample, step: u32) {
+    let conn = rusqlite::Connection::open(sample.path()).unwrap();
+    for later in crate::MIGRATIONS.iter().filter(|one| one.version > step) {
+        for statement in later.statements.split(';') {
+            let words: Vec<_> = statement.split_whitespace().take(3).collect();
+            let [_, kind, name] = words[..] else { continue };
+            let name = name.split('(').next().unwrap();
+            conn.execute_batch(&format!("DROP {kind} {name}")).unwrap();
+        }
+        conn.execute(
+            "DELETE FROM cortexkit_schema_version WHERE version=?1",
+            [later.version],
+        )
+        .unwrap();
+    }
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+}
+
+#[test]
+fn a_damaged_store_of_an_earlier_version_is_repaired_before_its_new_steps() {
+    let mut sample = uploaded(6, 1);
+    sample.close(false);
+    take_back_to(&sample, 96);
+    Pages::of(&sample).destroy(ORIGINAL.records, &long(3));
+    let StoreRepair::Repaired { counts, .. } = repair(&sample) else {
+        panic!("not repaired");
+    };
+    assert_eq!(counts.only_in_cloud, 1);
+    let step = |path: &std::path::Path| {
+        super::super::backups::schema_step(&rusqlite::Connection::open(path).unwrap()).unwrap()
+    };
+    assert_eq!(step(&sample.path()), 96);
+    sample.store = Some(EngramStore::open(&descriptor_at(&sample.dir)).unwrap());
+    assert_eq!(
+        step(&sample.path()),
+        crate::MIGRATIONS.last().unwrap().version
+    );
+}
+
+/// What is missing there can't be judged, but the store stays as it was.
+#[test]
+fn a_loss_in_a_store_from_before_the_judged_steps_ends_the_repair() {
+    let mut sample = uploaded(6, 1);
+    sample.close(false);
+    take_back_to(&sample, 96);
+    let conn = rusqlite::Connection::open(sample.path()).unwrap();
+    conn.execute("DELETE FROM cortexkit_schema_version WHERE version=96", [])
+        .unwrap();
+    drop(conn);
+    Pages::of(&sample).destroy(ORIGINAL.records, &long(3));
+    let before = std::fs::read(sample.path()).unwrap();
+    assert_eq!(ended(repair(&sample)), OLDER_DATABASE);
+    assert!(std::fs::read(sample.path()).unwrap() == before);
 }

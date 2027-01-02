@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use cortexkit_store::repair::check_rules;
+use cortexkit_store::repair::{check_rules, check_rules_since};
 
 use super::{
     super::tables::{Group, TABLES},
@@ -48,6 +48,23 @@ fn every_table_has_a_rule_and_every_promise_a_full_index() {
         .unwrap();
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 92 is the database of the first public versions that step 97 gave their proofs.
+#[test]
+fn the_rules_fit_the_databases_of_older_public_versions() {
+    let rules = Rules(Circumstances::default());
+    let since = check_rules_since(&rules, crate::NS, 92).unwrap();
+    assert_eq!(
+        since.iter().map(|(step, _)| *step).collect::<Vec<_>>(),
+        [92, 93, 94, 95, 96, 97, 98]
+    );
+    for (step, gaps) in since {
+        assert!(!gaps.no_steps);
+        if step >= OLDEST_JUDGED {
+            assert!(gaps.is_empty(), "step {step}: {gaps:?}");
+        }
+    }
 }
 
 #[test]
