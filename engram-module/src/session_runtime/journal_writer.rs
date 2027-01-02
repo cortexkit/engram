@@ -170,8 +170,12 @@ pub(super) fn dispatch(
     let Ok(runtime) = target.session_runtime(ks.account_id) else {
         return Dispatch::Unchanged;
     };
-    let Ok(lease) = runtime.try_lock() else {
-        return Dispatch::Unchanged;
+    let lease = match runtime.try_lock() {
+        Ok(lease) => lease,
+        // Another chat is being taken into use. The next look decides; an ordinary
+        // save of every chat would be the expensive answer.
+        Err(std::sync::TryLockError::WouldBlock) => return Dispatch::Wait,
+        Err(std::sync::TryLockError::Poisoned(_)) => return Dispatch::Unchanged,
     };
     let Some((_, binding)) = lease.journal_binding(id, row.classification_term.unwrap_or(0)) else {
         return Dispatch::Unchanged;
@@ -230,11 +234,16 @@ pub(super) fn dispatch(
             let Ok(mut current) = fold::read_fold_journal(store, id) else {
                 return Dispatch::Unchanged;
             };
-            let since = *current.outside_container_since_unix_ms.get_or_insert(now);
-            if fold::write_fold_journal(store, id, &current).is_err() {
-                return Dispatch::Unchanged;
+            match current.outside_container_since_unix_ms {
+                Some(since) => since,
+                None => {
+                    current.start_container_clock(now, last_seq);
+                    if fold::write_fold_journal(store, id, &current).is_err() {
+                        return Dispatch::Unchanged;
+                    }
+                    now
+                }
             }
-            since
         }
     };
     if container_due(id, since, now) {

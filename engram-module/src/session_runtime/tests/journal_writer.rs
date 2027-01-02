@@ -247,6 +247,108 @@ fn journal_writer_repeats_a_lost_reply_and_covers_only_on_container_save_real_wo
     rig.close();
 }
 
+/// Agents write without a break, so a record arrives during nearly every save.
+#[test]
+fn journal_writer_saves_a_busy_chat_once_when_its_two_hours_are_over_real_worker() {
+    use std::{sync::mpsc::channel, time::Duration};
+    let _kdf = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(rig) = Rig::new(*b"journal-writer-b") else {
+        return;
+    };
+    acquire(&rig, rig.id);
+    door_admit(&rig.state, rig.id, 0, b"one").unwrap();
+    let mut scheduler = SessionWriterScheduler::default();
+    tick(&rig, &mut scheduler);
+    let mut journal = crate::read_fold_journal(rig.store(), rig.id).unwrap();
+    assert_eq!(journal.outside_container_through, Some(1));
+    *journal.outside_container_since_unix_ms.as_mut().unwrap() -= 3 * 60 * 60 * 1000;
+    crate::write_fold_journal(rig.store(), rig.id, &journal).unwrap();
+
+    let (reached, saving) = channel();
+    let (release, resume) = channel();
+    let mut pause = Some((reached, resume));
+    rig.proxy.hold_responses(Box::new(move |request| {
+        if !operation(request, "v3.session_cas") {
+            return None;
+        }
+        let (reached, resume) = pause.take()?;
+        Some(Box::new(move || {
+            let _ = reached.send(());
+            let _ = resume.recv_timeout(Duration::from_secs(30));
+        }))
+    }));
+    rig.proxy.take_requests();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for _ in 0..5 {
+                rig.tick();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+        saving.recv_timeout(Duration::from_secs(30)).unwrap();
+        door_admit(&rig.state, rig.id, 3, b"two").unwrap();
+        let _ = release.send(());
+        writer.join().unwrap();
+    });
+    let requests = rig.proxy.take_requests();
+    let saves = requests
+        .iter()
+        .filter(|request| operation(request, "v3.session_cas"));
+    assert_eq!(saves.count(), 1, "{requests:#?}");
+    let journal = crate::read_fold_journal(rig.store(), rig.id).unwrap();
+    assert_eq!(journal.confirmed_last_seq, 1);
+    assert_eq!(journal.outside_container_through, Some(2));
+    let age = session_wall_now_ms() - journal.outside_container_since_unix_ms.unwrap();
+    assert!(age < 60_000, "{age}");
+    rig.close();
+}
+
+/// The file with the day's uploads only limits costs, so nothing in it may end the
+/// journals for good.
+#[test]
+fn journal_writer_goes_on_with_a_damaged_or_future_day_count_real_worker() {
+    let _kdf = crate::test_support::kdf();
+    let _serial = SESSION_FIX_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(rig) = Rig::new(*b"journal-writer-c") else {
+        return;
+    };
+    let ks = rig.ks();
+    let file = rig
+        .state
+        .keystore
+        .as_ref()
+        .unwrap()
+        .data_dir()
+        .join(format!(
+            "journal-upload-{}.json",
+            crate::hex16(&ks.device_pseudonym)
+        ));
+    acquire(&rig, rig.id);
+    let mut scheduler = SessionWriterScheduler::default();
+    let contents = ["not json", r#"{"day":4000000,"bytes":200000000}"#];
+    for (offset, contents) in contents.into_iter().enumerate() {
+        std::fs::write(&file, contents).unwrap();
+        door_admit(&rig.state, rig.id, offset as u64, b"a").unwrap();
+        rig.state
+            .session_background
+            .journal_cadence
+            .age_for_test(&ks, FIVE_MIN);
+        let requests = tick(&rig, &mut scheduler);
+        assert!(
+            requests
+                .iter()
+                .any(|request| operation(request, "v3.tail_append")),
+            "{contents}: {requests:#?}"
+        );
+    }
+    rig.close();
+}
+
 #[test]
 fn journal_writer_legacy_reader_closes_one_hour_of_fifteen_chat_passes_real_worker() {
     let _kdf = crate::test_support::kdf();

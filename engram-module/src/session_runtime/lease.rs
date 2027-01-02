@@ -1371,7 +1371,12 @@ impl EngramState {
                     .map_err(|error| ("writer_fold_failed".into(), error.to_string()))?;
                 let mut journal = read_fold_journal(store, session_ref)
                     .map_err(|error| ("writer_fold_failed".into(), error))?;
-                journal.outside_container_since_unix_ms = Some(0);
+                journal.start_container_clock(
+                    0,
+                    store
+                        .session_wal_watermark(session_ref)
+                        .map_err(store_error)?,
+                );
                 write_fold_journal(store, session_ref, &journal)
                     .map_err(|error| ("writer_fold_failed".into(), error))?;
             }

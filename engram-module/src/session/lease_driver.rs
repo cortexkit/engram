@@ -1792,13 +1792,7 @@ impl CloudTokenCasPublisher<'_> {
         journal.confirmed_last_seq = journal
             .confirmed_last_seq
             .max(request.ancestry_header.body.last_seq);
-        if self
-            .store
-            .session_wal_watermark(self.session_ref)
-            .is_ok_and(|through| through <= journal.confirmed_last_seq)
-        {
-            journal.outside_container_since_unix_ms = None;
-        }
+        journal.restart_container_clock_if_saved();
         let encoded = request
             .encode()
             .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;

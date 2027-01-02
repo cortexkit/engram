@@ -41,6 +41,9 @@ pub(crate) struct FoldRecoveryJournal {
     pub(crate) cycle_started_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) outside_container_since_unix_ms: Option<u64>,
+    /// The last record there was when that time began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outside_container_through: Option<u64>,
     #[serde(default)]
     pub(crate) flush_requested: bool,
     #[serde(default)]
@@ -156,6 +159,26 @@ pub(crate) fn session_flush_due(journal: &FoldRecoveryJournal, pending: bool, no
                 .is_none_or(|elapsed| elapsed >= 5 * 60 * 1000))
 }
 
+impl FoldRecoveryJournal {
+    pub(crate) fn start_container_clock(&mut self, since: u64, through: u64) {
+        self.outside_container_since_unix_ms = Some(since);
+        self.outside_container_through = Some(through);
+    }
+
+    /// Records that arrived during a save are younger than it and get their own
+    /// two hours. If they kept the old time, a chat that is written to without a
+    /// break would save its container again and again.
+    pub(crate) fn restart_container_clock_if_saved(&mut self) {
+        if self
+            .outside_container_through
+            .is_none_or(|through| through <= self.confirmed_last_seq)
+        {
+            self.outside_container_since_unix_ms = None;
+            self.outside_container_through = None;
+        }
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct IdleSessionObservation {
     pub(crate) term: u64,
@@ -178,12 +201,7 @@ pub(crate) fn confirm_session_coverage(
     let _lane = FOLD_RECOVERY_LANE.lock().map_err(|e| e.to_string())?;
     let mut journal = read_fold_journal(store, session_ref)?;
     journal.confirmed_last_seq = journal.confirmed_last_seq.max(last_seq);
-    if store
-        .session_wal_watermark(session_ref)
-        .is_ok_and(|through| through <= journal.confirmed_last_seq)
-    {
-        journal.outside_container_since_unix_ms = None;
-    }
+    journal.restart_container_clock_if_saved();
     if journal
         .first_copy_through
         .is_some_and(|through| last_seq >= through)

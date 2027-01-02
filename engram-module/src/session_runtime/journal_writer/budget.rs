@@ -23,24 +23,26 @@ impl Budget {
     pub(super) fn load(directory: PathBuf, device: [u8; 16], now: u64) -> io::Result<Self> {
         let day = now / DAY_MS;
         let path = directory.join(format!("journal-upload-{}.json", crate::hex16(&device)));
+        let new = Usage {
+            day,
+            bytes: 0,
+            gate_closed_at: None,
+        };
+        // The file only limits costs. One that is damaged, or that a wrong clock has
+        // dated into the future, must not end the journals for good.
         let usage: Usage = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Usage {
-                day,
-                bytes: 0,
-                gate_closed_at: None,
-            },
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(new),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => new,
             Err(error) => return Err(error),
         };
-        // A clock that moves backward does not grant another day's budget.
-        let usage = if usage.day < day {
+        let usage = if usage.day == day {
+            usage
+        } else {
             Usage {
                 day,
                 bytes: 0,
                 ..usage
             }
-        } else {
-            usage
         };
         Ok(Self { path, usage })
     }
