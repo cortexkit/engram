@@ -519,7 +519,7 @@ fn move_too_large(size: u64, limit: u64) -> Value {
     };
     json!({
         "error": hub_cut_jobs::MOVE_TOO_LARGE,
-        "message": format!("This agent's history is too large to move through the hub ({size_gb:.precision$} GB, limit {limit_gb:.precision$} GB)."),
+        "message": format!("This Fonso's history is too large to move to another computer ({size_gb:.precision$} GB, limit {limit_gb:.precision$} GB)."),
         "sizeBytes": size,
         "limitBytes": limit,
     })

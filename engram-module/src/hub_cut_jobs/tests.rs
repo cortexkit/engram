@@ -633,7 +633,7 @@ fn oversized_move_is_refused_at_seal_without_reading_payloads() {
     assert_eq!(body["detail"]["limitBytes"], 5_000);
     assert!(body["detail"]["sizeBytes"].as_u64().unwrap() > 5_000);
     let message = body["message"].as_str().unwrap();
-    assert!(message.starts_with("This agent's history is too large to move through the hub ("));
+    assert!(message.starts_with("This Fonso's history is too large to move to another computer ("));
     assert!(message.ends_with(" GB, limit 0.000005000 GB)."));
     assert!(store.hub_source_cut(ID).unwrap().is_none());
     assert!(store.session_reserving_cuts(SESSION).unwrap().is_empty());
