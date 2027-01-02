@@ -492,6 +492,89 @@ mod session_v3_f2 {
         }
     }
 
+    /// After a trim, the clean-up of the history below it takes more passes, and
+    /// an unfinished move holds it up. The passes must not ask the cloud again
+    /// and again meanwhile.
+    #[test]
+    fn a_clean_up_that_waits_for_a_move_asks_with_growing_pauses_real_worker() {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = [0x95; 16];
+        let bindings = engram_worker_harness::HarnessBindings {
+            cloud_plane_version: 3,
+            ..Default::default()
+        };
+        let Some((worker, _path, state, _, params)) = session_worker_fixture(id, bindings) else {
+            return;
+        };
+        let (proxy, target) = observe(&worker, &params);
+        set_target(&state, &target);
+        let ks = state.enrollment().unwrap();
+        session_fix_acquire(&state, &target, id);
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        door_admit(&state, id, 0, b"aa").unwrap();
+        state.drive_session_writer(&target, &ks, id, true).unwrap();
+        door_admit(&state, id, 2, b"bb").unwrap();
+        let base = json!({"sessionRef":hex16(&id),"start":2,"end":4,"floor":2});
+        session_door::execute(&state, "reserved:mc", "session.checkpoint", &base).unwrap();
+        state.drive_session_writer(&target, &ks, id, true).unwrap();
+        session_door::execute(&state, "reserved:mc", "session.trim", &base).unwrap();
+        state.drive_session_writer(&target, &ks, id, false).unwrap();
+        let store = state.store.as_ref().unwrap();
+        let trimmed = store.session_trim_status(id, "reserved:mc").unwrap();
+        assert_eq!(trimmed.committed_floor, 2);
+        let cursor = store.compaction_cursor(id).unwrap();
+        store
+            .advance_compaction_cursor(id, cursor, Some(1))
+            .unwrap();
+        let cut = [0xca; 16];
+        let sealed = store
+            .seal_hub_session_cut(
+                cut,
+                &[crate::test_support::cut_item(id, b"aabb")],
+                [1; 16],
+                [2; 16],
+            )
+            .unwrap();
+        assert!(
+            matches!(&sealed.outcome, engram_store::CutOutcome::Row(row) if row.state == engram_store::CutState::Pending),
+            "{:?}",
+            sealed.outcome
+        );
+        while take_wake() {}
+        proxy.take_requests();
+
+        let mut scheduler = SessionWriterScheduler::default();
+        for (pass, wait) in [(1, 30_000), (2, 60_000), (3, 120_000)] {
+            let before = session_wall_now_ms();
+            state.session_writer_scheduler_tick(&target, &mut scheduler);
+            assert!(!proxy.take_requests().is_empty(), "pass {pass} looks");
+            assert!(!take_wake(), "pass {pass} changed nothing");
+            state.session_writer_scheduler_tick(&target, &mut scheduler);
+            assert!(proxy.take_requests().is_empty(), "the pause after {pass}");
+
+            let mut journal = read_fold_journal(store, id).unwrap();
+            let retry = journal.writer_retry.as_mut().unwrap();
+            assert_eq!(retry.consecutive_failures, pass);
+            assert!(retry.not_before_unix_ms >= before + wait);
+            assert!(retry.not_before_unix_ms <= session_wall_now_ms() + wait);
+            retry.not_before_unix_ms = 1;
+            write_fold_journal(store, id, &journal).unwrap();
+        }
+
+        cut_ops::execute(
+            &state,
+            "reserved:entorhinal",
+            "cut.abort",
+            &json!({"cutId":hex16(&cut)}),
+        )
+        .unwrap();
+        state.session_writer_scheduler_tick(&target, &mut scheduler);
+        assert_eq!(store.compaction_cursor(id).unwrap(), None);
+        assert!(read_fold_journal(store, id).unwrap().writer_retry.is_none());
+    }
+
     #[test]
     fn f2_backlog_runs_back_to_back_without_the_cadence_wait_real_worker() {
         let _serial = SESSION_FIX_TESTS

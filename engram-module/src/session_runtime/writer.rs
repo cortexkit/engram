@@ -434,6 +434,14 @@ impl EngramState {
                 journal.confirmed_last_seq,
             )
         };
+        // A step of the clean-up below a floor can move only its cursor.
+        let progress = || {
+            Ok::<_, (String, String)>((
+                store.session_root(session_ref).map_err(store_error)?,
+                store.compaction_cursor(session_ref).map_err(store_error)?,
+            ))
+        };
+        let before = progress()?;
         let result =
             self.attempt_session_writer_pass(target, ks, session_ref, force_fold, store, stale_cas);
         store
@@ -490,7 +498,8 @@ impl EngramState {
             }
         }
         let result = result.and_then(|outcome| {
-            self.finish_session_writer_pass(store, session_ref)?;
+            let moved = progress()? != before;
+            self.finish_session_writer_pass(store, session_ref, moved, previous_retry)?;
             if let Some(intent) = &replacement {
                 if previous_seq < intent.local_seq
                     && store
@@ -683,6 +692,8 @@ impl EngramState {
         &self,
         store: &engram_store::EngramStore,
         session_ref: [u8; 16],
+        moved: bool,
+        previous_retry: Option<WriterRetry>,
     ) -> Result<(), (String, String)> {
         #[cfg(test)]
         if let Some((session, hook)) = BEFORE_PASS_ENDS
@@ -708,10 +719,20 @@ impl EngramState {
         journal.flush_backlog = through > journal.confirmed_last_seq
             || session_trim_pending(store, session_ref)
                 .map_err(|e| ("writer_fold_failed".into(), e))?;
-        journal.writer_retry = None;
+        // Work can be left that no pass can do yet: the clean-up after a trim
+        // stops for as long as an unfinished move or archive needs the chat. Then
+        // the next pass waits, or passes would ask the cloud several times a second.
+        let stuck = journal.flush_backlog && !moved;
+        journal.writer_retry = stuck.then(|| {
+            WriterRetry::after_failure(
+                previous_retry,
+                false,
+                super::scheduler::session_recovery_now_ms(),
+            )
+        });
         write_fold_journal(store, session_ref, &journal)
             .map_err(|e| ("writer_fold_failed".into(), e))?;
-        if journal.flush_backlog {
+        if journal.flush_backlog && moved {
             SESSION_WRITER_WAKE.notify_one();
         }
         // Synchronous triggers and back-to-back backlog cycles must also
