@@ -802,6 +802,20 @@ one transaction. If none are accepted the claim is not named. A repeat answers
 `tail_appended` with the requested chats whose current tail is that object, in
 request order; it does not save an append receipt or install another pointer.
 
+The daemon's five-minute pass cuts each eligible chat at its locally durable
+end, using the local index for the stream boundaries. It releases all session
+lanes before any journal claim, object PUT or append. It sends at most one
+journal at a time; large, urgent or unaccepted chats use the ordinary writer
+instead. The limit is 200 MB of journal object uploads per device per day.
+The daemon records each exact tail candidate before sending its append and
+repeats the same request if the response is lost. After restart it can trust
+its own note when the cloud names the exact object, copy and last sequence,
+without downloading the journal or adding a history walk to normal head
+verification. Other tails go through verification and comparison as usual.
+Reader admission or an unrecognized journal operation puts the daemon back
+on ordinary five-minute container saves for an hour. Pause, metered network,
+credit and storage limits apply just as for other uploads.
+
 The signed header's `last_seq` (not the token sequence) tells `session_cas`
 whether a save covers its own copy's tail. A bounded save can leave the tail
 in place; a reader uses only the portion beyond the new head. This also applies

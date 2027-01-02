@@ -4,6 +4,7 @@ mod container_removal;
 pub(crate) mod container_replacement;
 pub(crate) mod door;
 pub(crate) mod fold;
+mod journal_writer;
 pub(crate) mod lane;
 pub(crate) mod lease;
 mod old_container;

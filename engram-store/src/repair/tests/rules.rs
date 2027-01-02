@@ -76,7 +76,7 @@ fn the_rules_fit_the_databases_of_older_public_versions() {
     let since = check_rules_since(&rules, crate::NS, 92).unwrap();
     assert_eq!(
         since.iter().map(|(step, _)| *step).collect::<Vec<_>>(),
-        [92, 93, 94, 95, 96, 97, 98, 99]
+        [92, 93, 94, 95, 96, 97, 98, 99, 100]
     );
     for (step, gaps) in since {
         assert!(!gaps.no_steps);

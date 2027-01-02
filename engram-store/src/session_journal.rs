@@ -1,5 +1,9 @@
 use super::*;
 
+pub(crate) mod cloud_tails;
+pub use cloud_tails::SessionCloudTail;
+pub(super) use cloud_tails::CLOUD_TAILS_MIGRATION;
+
 pub(super) const MIGRATION: Migration = Migration {
     version: 99,
     statements: r#"

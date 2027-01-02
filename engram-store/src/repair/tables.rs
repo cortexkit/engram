@@ -123,6 +123,8 @@ pub(super) const TABLES: &[(&str, Group)] = &[
     ("session_confirmed_state", Upload),
     ("session_container_deletion_numbers", Promise),
     ("session_container_records", Promise),
+    // Dropping the note only forces read-back and verification of the journal.
+    ("session_cloud_tails", Upload),
     ("session_container_removals", Promise),
     ("session_container_replacements", Promise),
     ("session_cut_cancelled_floors", Promise),

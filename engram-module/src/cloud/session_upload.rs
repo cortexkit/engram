@@ -4,6 +4,7 @@ use cut_off::CutOffClient;
 use engram_core::client_ops::PublishClaim;
 use engram_core::cloud::v3::{
     claim::{ClaimHeader, CLAIM_HEADER},
+    journal_wire::JournalRequest,
     session::{Hex, Uploaded},
     session_wire::{Envelope, Reply, Request},
 };
@@ -25,6 +26,29 @@ pub(crate) struct SessionUploadBatch {
 }
 
 impl SessionUploadBatch {
+    fn from_reply(reply: serde_json::Value, claims: Vec<PublishClaim>) -> Result<Self, CloudError> {
+        let reply: Reply = serde_json::from_value(reply)
+            .map_err(|_| CloudError::Http("invalid session claim reply".into()))?;
+        let Reply::Claimed {
+            batch_id,
+            expires_at,
+            receipts: macs,
+        } = reply
+        else {
+            return Err(CloudError::Http("unexpected claim reply".into()));
+        };
+        if macs.len() != claims.len() {
+            return Err(CloudError::Http("invalid claim receipt count".into()));
+        }
+        Ok(Self {
+            batch_id,
+            expires_at,
+            claims,
+            macs,
+            wire: Default::default(),
+        })
+    }
+
     fn wire(&self, stoppable: bool) -> Result<Option<&CutOffClient>, CloudError> {
         // A batch can reach the background-upload threshold even when each
         // of its objects is small.
@@ -50,17 +74,36 @@ impl SessionUploadBatch {
 mod tests;
 
 fn binding(upload: &TailUpload) -> Result<PublishClaim, CloudError> {
-    let metadata = engram_core::envelope::parse_header(&upload.bytes)
+    wire_binding(upload.object_id, &upload.bytes)
+}
+
+fn wire_binding(object_id: [u8; 16], wire: &[u8]) -> Result<PublishClaim, CloudError> {
+    let metadata = engram_core::envelope::parse_header(wire)
         .map_err(|_| CloudError::Http("invalid session object envelope".into()))?;
     Ok(PublishClaim {
-        object_id: upload.object_id,
+        object_id,
         object_type: metadata.object_type as u8,
-        wire_len: upload.bytes.len() as u64,
-        wire_b3: *blake3::hash(&upload.bytes).as_bytes(),
+        wire_len: wire.len() as u64,
+        wire_b3: *blake3::hash(wire).as_bytes(),
     })
 }
 
 impl CloudTarget {
+    pub(crate) fn claim_session_journal(
+        &self,
+        account: [u8; 16],
+        request: JournalRequest,
+    ) -> Result<SessionUploadBatch, CloudError> {
+        let JournalRequest::Claim { claim, .. } = &request else {
+            return Err(CloudError::Http("expected journal claim request".into()));
+        };
+        let body = serde_json::to_value(&request).map_err(|e| CloudError::Http(e.to_string()))?;
+        SessionUploadBatch::from_reply(
+            self.v3_session_request(account, &body)?,
+            vec![claim.clone()],
+        )
+    }
+
     pub fn put_session_tail(
         &self,
         account: [u8; 16],
@@ -127,31 +170,14 @@ impl CloudTarget {
                 serde_json::to_value(tail_read).map_err(|e| CloudError::Http(e.to_string()))?;
         }
         let started = crate::session::device_lease::GrantTime::now();
-        let reply: Reply = serde_json::from_value(self.v3_session_request(account, &body)?)
-            .map_err(|_| CloudError::Http("invalid session claim reply".into()))?;
+        let batch =
+            SessionUploadBatch::from_reply(self.v3_session_request(account, &body)?, claims)?;
         runtime.lock().expect("device lease").traffic(term, started);
-        let Reply::Claimed {
-            batch_id,
-            expires_at,
-            receipts: macs,
-        } = reply
-        else {
-            return Err(CloudError::Http("unexpected claim reply".into()));
-        };
-        if macs.len() != claims.len() {
-            return Err(CloudError::Http("invalid claim receipt count".into()));
-        }
         runtime
             .lock()
             .expect("device lease")
             .acknowledged_tail(session, term, tail_read);
-        Ok(SessionUploadBatch {
-            batch_id,
-            expires_at,
-            claims,
-            macs,
-            wire: Default::default(),
-        })
+        Ok(batch)
     }
 
     pub(crate) fn put_claimed_session_object(
@@ -159,12 +185,21 @@ impl CloudTarget {
         batch: &SessionUploadBatch,
         upload: &TailUpload,
     ) -> Result<Uploaded, CloudError> {
+        self.put_claimed_object(batch, upload.object_id, &upload.bytes)
+    }
+
+    pub(crate) fn put_claimed_object(
+        &self,
+        batch: &SessionUploadBatch,
+        object_id: [u8; 16],
+        object_wire: &[u8],
+    ) -> Result<Uploaded, CloudError> {
         let index = batch
             .claims
-            .binary_search_by_key(&upload.object_id, |claim| claim.object_id)
+            .binary_search_by_key(&object_id, |claim| claim.object_id)
             .map_err(|_| CloudError::Http("object missing from its session claim".into()))?;
         let claim = &batch.claims[index];
-        if *claim != binding(upload)? {
+        if *claim != wire_binding(object_id, object_wire)? {
             return Err(CloudError::Http("session claim binding changed".into()));
         }
         let mac = batch
@@ -181,12 +216,12 @@ impl CloudTarget {
         }
         .encode();
         let wire = batch.wire(self.upload_stop.is_some())?;
-        let bytes = Bytes::copy_from_slice(&upload.bytes);
+        let bytes = Bytes::copy_from_slice(object_wire);
         let (stored, _) = retry_on_upload(
             "v3 session upload",
             |_| Ok(()),
             || {
-                let url = format!("{}/o/{}", self.base_url, hex(&upload.object_id));
+                let url = format!("{}/o/{}", self.base_url, hex(&object_id));
                 // A partial request is sent again on the next pass.
                 self.refuse_stopped_upload()?;
                 let bearer = self.bearer()?;
@@ -226,7 +261,7 @@ impl CloudTarget {
             return Err(CloudError::Http("session object was not stored".into()));
         }
         Ok(Uploaded {
-            object_id: Hex(upload.object_id),
+            object_id: Hex(object_id),
             batch_id: batch.batch_id,
             receipt: stored.receipt,
         })

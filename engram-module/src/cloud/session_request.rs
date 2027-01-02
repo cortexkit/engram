@@ -56,7 +56,10 @@ impl CloudTarget {
         if body["operation"] == "v3.session_cas" {
             return self.v3_session_request_once(account, body);
         }
-        let claims = body["operation"] == "v3.session_claim_batch";
+        let claims = matches!(
+            body["operation"].as_str(),
+            Some("v3.session_claim_batch" | "v3.journal_claim")
+        );
         if claims {
             self.refuse_stopped_upload()?;
             self.admit_credit_upload(account)?;

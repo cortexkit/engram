@@ -182,6 +182,24 @@ fn committed_floor(
     Ok(committed_and_read_floor(conn, session, stream)?.0)
 }
 
+pub(crate) fn session_has_unconfirmed_trim(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare_cached(
+        "SELECT stream,requested_floor FROM session_trim_requests WHERE session_ref=?1",
+    )?;
+    let mut requests = statement.query([session])?;
+    while let Some(row) = requests.next()? {
+        let stream: String = row.get(0)?;
+        let requested = get_unsigned::<u64>(row, 1)?;
+        if requested > committed_floor(conn, session, &stream)?.unwrap_or(0) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn committed_and_read_floor(
     conn: &rusqlite::Connection,
     session: [u8; 16],

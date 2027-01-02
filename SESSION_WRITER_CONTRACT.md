@@ -484,8 +484,12 @@ drives stops, and answers the same way, when that rule begins to hold.
 Door `session.offsets {sessionRef}` returns the same fields without running the
 writer or taking the upload lane, so it answers at once while an upload of the
 session is in flight. `cloudOffset` is the coverage this device has confirmed so
-far; a local-only floor is not cloud coverage. Use `session.cover` only when
-the caller must wait for cloud coverage.
+far: the larger of the container's saved end and the end in an acknowledged
+chat journal. Neither a local-only floor nor an upload awaiting the journal
+append reply is cloud coverage. After a restart a persisted note counts again
+only once the cloud names that same tail. Use `session.cover` when the caller
+must wait for a container save; during an upload hold it returns what is
+already backed up, which can include a journal without a new container save.
 
 `cloudOffset` can go back to zero. When another device of the account wipes the
 cloud backups, this device reports zero for every session from the moment it
@@ -1013,8 +1017,9 @@ cut ID for a fresh choice, never `session.trim` or `session.discard`. The first
 successful seal commit freezes the floor; replay, upload, archive writing,
 restart and abort cannot recalculate it.
 
-With backup on, a start above the live floor needs a locally known
-`cloudOffset >= start` at registration and at seal. If coverage is missing,
+With backup on, a start above the live floor needs the confirmed container
+end to reach `start` at registration and at seal. A journal can make the
+reported `cloudOffset` higher without satisfying this check. If coverage is missing,
 the move can still use the whole retained range without waiting for backup.
 With backup off, the source cannot know whether the receiver's backup account
 already has a copy ending below `start`. If it does, takeover verification
@@ -1102,7 +1107,7 @@ both surfaces.
 | `checkpoint_unindexed` | `session.checkpoint` | No record index row (or signed floor) ends exactly at a nonzero `start`, so the SHA-256 state there is unknown; declare a later checkpoint. | Stop |
 | `trim_checkpoint_unknown` | `session.trim` | `floor` is not the `start` of a checkpoint declared on this device; declare it with session.checkpoint first (declarations do not move with the session). | Stop |
 | `trim_cut_reserved` | `session.trim`, `session.discard` | An unreleased cut names this container, whatever its end offset; clears once the device holding the cut releases it with `cut.release`. | Retry |
-| `trim_checkpoint_uncovered` | `session.trim` | The checkpoint's `end` is above `cloudOffset`; clears once session.cover reports a `cloudOffset` at or above it. | Retry |
+| `trim_checkpoint_uncovered` | `session.trim` | The checkpoint's `end` is above the confirmed container's end. An acknowledged journal does not qualify; an ordinary `session.cover` pass can save the container first. | Retry |
 | `cut_pending_handoff` | `session.trim` | A source cut awaiting handoff or a verified receiver cut awaiting acceptance fences this container; clears on source abort before handoff or on receiver accept or abort. An unreleased reservation may still block trim. | Retry |
 | `container_handed_off` | `session.trim` | This device handed the container to another device; trim on the new holder. | Stop |
 | `lease_acquiring` | `session.checkpoint`, `session.trim`, `session.discard` | History verification is pending; retry after the scheduler finishes. Discard also retries if it cannot check the cloud for a conversation with no local history. | Retry |
@@ -1583,11 +1588,13 @@ Ordinary uploaded-WAL pruning preserves index rows; retention-specific pruning
 below the committed floor waits for confirmed atomic CAS settlement and the
 matching local confirmation metadata.
 
-Two readers rely on the index instead of payload bytes. `cloudOffset` is the
-largest indexed `end_offset` of the caller's stream among rows whose sequence
-is at most the `last_seq` of the token this device has confirmed, and `0` when
-no such row or floor row exists; it never infers coverage from pruned payloads
-or another stream. Hub and archive `cut.seal` check the indexed digest when
+Two readers rely on the index instead of payload bytes. The container's
+contribution to `cloudOffset` is the largest indexed `end_offset` of the
+caller's stream among rows whose sequence is at most the `last_seq` of the
+token this device has confirmed, and `0` when no such row or floor row exists.
+An acknowledged journal can raise the reported offset for that same stream;
+neither source infers coverage from pruned payloads or another stream.
+Hub and archive `cut.seal` check the indexed digest when
 available and that every record of the retained range is indexed and either in
 the WAL or, on a computer with cloud backup, below its confirmed fold's
 retention floor. For conversations with local history, seal needs no lease or
@@ -1724,10 +1731,15 @@ The daemon retains 250 ms minimum spacing between CAS publications, including
 synchronous triggers and back-to-back backlog cycles. It persists retry
 deadlines across reconstruction and restart, and bounds a `batch_floor` wait to
 30 seconds before re-observation. This pacing is separate from the ordinary
-five-minute flush cycle while bytes are pending. Cover, session handoff,
-trim and checkpoint request an immediate cycle. A cycle ends at the last record
-admitted when it began: if one pass can't upload that far, the next starts
-without waiting five minutes. Records admitted meanwhile wait for the next cycle.
+five-minute flush cycle while bytes are pending. When journals are available,
+ordinary flushes share one journal across conversations. Containers are saved
+separately after about two hours of unsaved records, or earlier when an
+ordinary save is needed. Cover, session handoff, trim and checkpoint still
+request a container pass without waiting for the journal. Container coverage
+alone controls folds, pruning, retention, move ranges and idle release. A
+container cycle ends at the last record admitted when it began: if one pass
+can't upload that far, the next starts without waiting five minutes. Records
+admitted meanwhile wait for the next cycle.
 
 Device-lease renewal runs independently of the capture/publication guard and
 session upload lock. While any container is busy, the daemon renews the

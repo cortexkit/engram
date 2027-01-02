@@ -1050,6 +1050,7 @@ impl EngramState {
                 self.session_background.cloud_history().clear();
                 self.session_background.verification.clear_waiting();
                 self.session_background.uploads.clear_waiting();
+                self.session_background.journals.clear_waiting();
                 for guard in &guards {
                     guard.clear_queued_verification();
                 }
@@ -2587,6 +2588,10 @@ impl EngramState {
         // After a refusal for lack of credit, one conversation finds out whether
         // there is credit again. The others would only ask the cloud for nothing.
         let one_at_most = self.backup_usage_cache.credit.refused_last(ks.account_id);
+        let cadence = &self.session_background.journal_cadence;
+        let journal_mode = !one_at_most && cadence.open(&ks, self, now);
+        let mut journal_due = false;
+        let mut journal_candidates = Vec::new();
         for candidate in &rows {
             let mut row = candidate.clone();
             if history_errors.contains_key(&row.session_ref)
@@ -2667,10 +2672,24 @@ impl EngramState {
                 }
             };
             let reason = scheduler.record_deferral(&row);
-            if !idle
-                && (writer_deferral_blocks(store, row.session_ref, reason)
-                    || writer_ready(store, row.session_ref, now).is_none())
-            {
+            if !idle && writer_deferral_blocks(store, row.session_ref, reason) {
+                continue;
+            }
+            let mut force_due = false;
+            if journal_mode && !idle {
+                use super::journal_writer::Dispatch;
+                match super::journal_writer::dispatch(target, &ks, store, &row, now) {
+                    Dispatch::Unchanged => {}
+                    Dispatch::Container => force_due = true,
+                    Dispatch::Journal { due } => {
+                        journal_due |= due;
+                        journal_candidates.push(row.session_ref);
+                        continue;
+                    }
+                    Dispatch::Wait => continue,
+                }
+            }
+            if !idle && writer_ready_for(store, row.session_ref, now, force_due).is_none() {
                 continue;
             }
             // Giving back an idle lease is no upload, unless one has to come first.
@@ -2687,12 +2706,48 @@ impl EngramState {
             spawner.schedule_upload(
                 row.session_ref,
                 Box::new(move |state| {
-                    state.run_scheduled_session_upload(&target, &ks, &store, row.session_ref);
+                    state.run_scheduled_session_upload(
+                        &target,
+                        &ks,
+                        &store,
+                        row.session_ref,
+                        force_due,
+                    );
                 }),
             );
             if one_at_most {
                 break;
             }
+        }
+        if journal_due
+            && cadence.due(&ks, now)
+            && hold().is_none()
+            && !self.session_background.journals.is_scheduled(account)
+        {
+            let (target, ks, store) = (target.clone(), Arc::clone(&ks), upload_store.clone());
+            spawner.schedule_journal(
+                account,
+                Box::new(move |state, spawner| {
+                    let fallback =
+                        super::journal_writer::run(state, &target, &ks, &store, journal_candidates);
+                    let one_at_most = state.backup_usage_cache.credit.refused_last(ks.account_id);
+                    for session in
+                        fallback
+                            .into_iter()
+                            .take(if one_at_most { 1 } else { usize::MAX })
+                    {
+                        let (target, ks, store) = (target.clone(), Arc::clone(&ks), store.clone());
+                        spawner.schedule_upload(
+                            session,
+                            Box::new(move |state| {
+                                state.run_scheduled_session_upload(
+                                    &target, &ks, &store, session, true,
+                                );
+                            }),
+                        );
+                    }
+                }),
+            );
         }
         // Recovery can have replaced an overdue lease with a freshly verified
         // one. Don't put the pre-recovery deadline back into the health cache.
@@ -2905,6 +2960,7 @@ impl EngramState {
         ks: &keystore::Keystore,
         store: &engram_store::EngramStore,
         session_ref: [u8; 16],
+        force_due: bool,
     ) {
         let lane = self.session_lane_for(session_ref);
         let guard = match lane.try_lock() {
@@ -2940,7 +2996,9 @@ impl EngramState {
         if writer_deferral_blocks(store, session_ref, session::WriterDeferral::for_row(&row)) {
             return;
         }
-        let Some(force_fold) = writer_ready(store, session_ref, session_recovery_now_ms()) else {
+        let Some(force_fold) =
+            writer_ready_for(store, session_ref, session_recovery_now_ms(), force_due)
+        else {
             return;
         };
         // This job can have waited for others while a pause began.
@@ -3043,6 +3101,15 @@ pub(super) fn writer_ready(
     id: [u8; 16],
     now: u64,
 ) -> Option<bool> {
+    writer_ready_for(store, id, now, false)
+}
+
+fn writer_ready_for(
+    store: &engram_store::EngramStore,
+    id: [u8; 16],
+    now: u64,
+    force_due: bool,
+) -> Option<bool> {
     let journal = read_fold_journal(store, id).ok()?;
     if journal.writer_stop().is_some()
         || journal
@@ -3071,7 +3138,8 @@ pub(super) fn writer_ready(
             .is_some();
     // A takeover can set a compaction cursor to finish cleanup below a signed
     // floor. It needs a writer pass even with no new records or local discard.
-    if journal.writer_retry.is_none()
+    if !force_due
+        && journal.writer_retry.is_none()
         && !recovering
         && !journal.replan_pending
         && !store.session_discard_upload_pending(id).unwrap_or(false)

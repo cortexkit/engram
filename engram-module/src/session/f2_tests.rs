@@ -737,7 +737,7 @@ mod session_v3_f2 {
         door_admit(&state, id, 0, b"aa").unwrap();
         let mut scheduler = SessionWriterScheduler::default();
         state.session_writer_scheduler_tick(&target, &mut scheduler);
-        assert_eq!(read_session_token_fields(&target, &ks, id, crate::ObjectReadCaller::Other).unwrap().1, 1);
+        assert_eq!(door_offsets(&state, id).unwrap()["cloudOffset"], 2);
         door_admit(&state, id, 2, b"bb").unwrap();
         proxy.take_requests();
         for _ in 0..10 {
@@ -746,13 +746,11 @@ mod session_v3_f2 {
         assert!(!proxy
             .take_requests()
             .iter()
-            .any(|r| operation(r, "v3.session_claim_batch") || operation(r, "v3.session_cas")));
-        let store = state.store.as_ref().unwrap();
-        let mut journal = read_fold_journal(store, id).unwrap();
-        journal.cycle_started_unix_ms = Some(session_wall_now_ms() - 300_001);
-        write_fold_journal(store, id, &journal).unwrap();
+            .any(|r| ["v3.session_claim_batch", "v3.session_cas", "v3.journal_claim", "v3.tail_append"]
+                .into_iter().any(|name| operation(r, name))));
+        state.session_background.journal_cadence.age_for_test(&ks, 300_001);
         state.session_writer_scheduler_tick(&target, &mut scheduler);
-        assert_eq!(read_session_token_fields(&target, &ks, id, crate::ObjectReadCaller::Other).unwrap().1, 2);
+        assert_eq!(door_offsets(&state, id).unwrap()["cloudOffset"], 4);
     }
 
     #[test]
@@ -766,6 +764,8 @@ mod session_v3_f2 {
         };
         let (proxy, target) = observe(&worker, &params);
         let ks = state.enrollment().unwrap();
+        // The hook injects a record at the end of an ordinary container pass.
+        state.session_background.journal_cadence.close_for_test(&ks);
         session_fix_acquire(&state, &target, id);
         session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
         door_admit(&state, id, 0, b"aa").unwrap();
@@ -841,7 +841,8 @@ mod session_v3_f2 {
         state.session_writer_scheduler_tick(&target, &mut scheduler);
         let requests = proxy.take_requests();
         assert_eq!(requests.iter().filter(|r| mint(r)).count(), 1);
-        assert!(requests.iter().any(|r| operation(r, "v3.session_cas")));
+        assert!(requests.iter().any(|r| operation(r, "v3.tail_append")));
+        assert_eq!(door_offsets(&state, id).unwrap()["cloudOffset"], 7);
     }
 
     #[test]

@@ -39,6 +39,8 @@ pub(crate) struct FoldRecoveryJournal {
     pub(crate) replan_pending: bool,
     #[serde(default)]
     pub(crate) cycle_started_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outside_container_since_unix_ms: Option<u64>,
     #[serde(default)]
     pub(crate) flush_requested: bool,
     #[serde(default)]
@@ -176,13 +178,22 @@ pub(crate) fn confirm_session_coverage(
     let _lane = FOLD_RECOVERY_LANE.lock().map_err(|e| e.to_string())?;
     let mut journal = read_fold_journal(store, session_ref)?;
     journal.confirmed_last_seq = journal.confirmed_last_seq.max(last_seq);
+    if store
+        .session_wal_watermark(session_ref)
+        .is_ok_and(|through| through <= journal.confirmed_last_seq)
+    {
+        journal.outside_container_since_unix_ms = None;
+    }
     if journal
         .first_copy_through
         .is_some_and(|through| last_seq >= through)
     {
         journal.first_copy_through = None;
     }
-    write_fold_journal(store, session_ref, &journal)
+    write_fold_journal(store, session_ref, &journal)?;
+    store
+        .clear_session_cloud_tail_covered(session_ref, last_seq)
+        .map_err(|error| error.to_string())
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

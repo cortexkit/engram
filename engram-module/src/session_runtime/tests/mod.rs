@@ -4,6 +4,7 @@ pub(crate) mod fold;
 mod format;
 mod fresh_database;
 mod held_uploads;
+mod journal_writer;
 mod key_failures;
 mod later_enrollment;
 mod lifecycle_clear;

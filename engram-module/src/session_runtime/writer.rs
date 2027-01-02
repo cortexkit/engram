@@ -1038,7 +1038,12 @@ impl EngramState {
             if observed.contains(&session) {
                 continue;
             }
-            let pending = has_records_to_upload(store, session);
+            let container =
+                read_fold_journal(store, session).map_or(0, |journal| journal.confirmed_last_seq);
+            let tail = store
+                .confirmed_session_cloud_tail_seq(session, session::device_lease::instance_id())
+                .unwrap_or(0);
+            let pending = store.session_wal_watermark(session).unwrap_or(0) > container.max(tail);
             status.uploads_waiting |= pending;
             if matches!(
                 status.blocked.get(&session),

@@ -350,6 +350,7 @@ impl EngramStore {
                 params![session, stream],
             )?;
             record_module_trim(conn, session, stream)?;
+            conn.execute("DELETE FROM session_cloud_tails WHERE session_ref=?1", [session])?;
             conn.execute(
                 "INSERT INTO session_discard_requests(session_ref,stream,target,prune_cursor)
                  VALUES(?1,?2,?3,1) ON CONFLICT(session_ref,stream) DO UPDATE SET

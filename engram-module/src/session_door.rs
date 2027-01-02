@@ -351,8 +351,8 @@ pub const RETENTION_REFUSALS: &[RetentionRefusal] = &[
     RetentionRefusal {
         code: "trim_checkpoint_uncovered",
         methods: &[TRIM],
-        meaning: "The checkpoint's `end` is above `cloudOffset`; clears once session.cover \
-                  reports a `cloudOffset` at or above it.",
+        meaning: "The checkpoint's `end` is above the confirmed container's end. An acknowledged \
+                  journal does not qualify; an ordinary `session.cover` pass can save the container first.",
         next: RefusalNext::Retry,
     },
     RetentionRefusal {
@@ -848,11 +848,12 @@ fn stream_offsets(
         .as_ref()
         .is_some_and(|kf| kf.cloud_wipe_waiting());
     store
-        .session_stream_offset_view(
+        .session_stream_backup_view(
             session_ref,
             stream,
             cloud_backup && !wiped,
             confirmed_sequence,
+            crate::session::device_lease::instance_id(),
         )
         .map_err(storage)
 }

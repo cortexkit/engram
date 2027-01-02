@@ -1414,6 +1414,7 @@ const MIGRATIONS: &[Migration] = &[
     repair::INDEXES_MIGRATION,
     hub_cuts::owner::MIGRATION,
     session_journal::MIGRATION,
+    session_journal::CLOUD_TAILS_MIGRATION,
 ];
 /// The `release-manifest.json` store format is the oldest format whose program
 /// can still use this database, not the newest migration.
@@ -1429,7 +1430,7 @@ const MIGRATIONS: &[Migration] = &[
 pub const RELEASE_STORE_FORMAT: u32 = fragments::MIGRATION.version;
 
 mod session_journal;
-pub use session_journal::{JournalLoss, JournalLossReason};
+pub use session_journal::{JournalLoss, JournalLossReason, SessionCloudTail};
 
 #[cfg(test)]
 #[path = "release_format_tests.rs"]
@@ -4193,22 +4194,6 @@ impl EngramStore {
         })
     }
 
-    pub fn put_lease_loss_cause(
-        &self,
-        session_ref: [u8; 16],
-        cause: Option<LeaseLossCause>,
-    ) -> Result<(), EngramStoreError> {
-        self.require_session_scope(session_ref)?;
-        self.with_conn_fenced(|conn| {
-            conn.execute(
-                "UPDATE lease_state SET loss_cause = ?2 WHERE session_ref = ?1",
-                params![session_ref, cause.map(LeaseLossCause::as_str)],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
     pub fn lease_states(&self) -> Result<Vec<LeaseRow>, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
@@ -4409,22 +4394,6 @@ impl EngramStore {
         self.inner
             .with_conn(|conn| cut_fence(conn, session_ref))
             .map_err(Into::into)
-    }
-
-    /// Record lease loss established by a verified cloud read (expired or held
-    /// by another device), and downgrade the matching lease row to local-only
-    /// in one transaction. A newer renewal or acquisition must remain unchanged.
-    pub fn record_cut_lease_loss(
-        &self,
-        expected: &LeaseRow,
-        term: u64,
-        token_hash: [u8; 32],
-        foreign: bool,
-    ) -> Result<bool, EngramStoreError> {
-        self.require_session_scope(expected.session_ref)?;
-        self.with_conn_fenced(|conn| {
-            Ok(conn.execute("UPDATE lease_state SET state='local_only',classification_term=?2,classification_token_hash=?3,classification_cloud_durable=NULL,acquire_id=NULL,renewal_deadline_unix_ms=NULL,loss_cause=?4,forced=0 WHERE session_ref=?1 AND state=?5 AND classification_term IS ?6 AND acquire_id IS ?7 AND renewal_deadline_unix_ms IS ?8 AND last_token_hash IS ?9 AND pub_ok=?10",params![expected.session_ref,sql_u64(term)?,token_hash,if foreign {"foreign_holder"} else {"expired"},expected.state.as_str(),expected.classification_term.map(sql_u64).transpose()?,expected.acquire_id,expected.renewal_deadline_unix_ms.map(sql_u64).transpose()?,expected.last_token_hash,expected.pub_ok.as_str()])?==1)
-        })
     }
 
     pub fn session_cut(&self, id: [u8; 16]) -> Result<Option<CutRow>, EngramStoreError> {

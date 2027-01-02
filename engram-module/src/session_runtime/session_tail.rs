@@ -41,6 +41,7 @@ pub(super) enum TailReadError {
 pub(super) struct ReadTail {
     pub(super) records: Vec<(u64, session::records::Record)>,
     pub(super) stream_ends: BTreeMap<String, u64>,
+    pub(super) from_own_note: bool,
 }
 
 pub(super) fn recover(
@@ -61,6 +62,9 @@ pub(super) fn recover(
         .and_then(crate::hex_to_32);
     let Some((row, object)) = row.and_then(|row| row.object_id().map(|object| (row, object)))
     else {
+        store
+            .forget_session_cloud_tails(session, None)
+            .map_err(store_error)?;
         if let Some(loss) = store.pending_journal_loss(session).map_err(store_error)? {
             // A save that covers the tail advances the head; discard and
             // recreation change the copy ID. An unchanged copy and head with
@@ -78,6 +82,24 @@ pub(super) fn recover(
             .map_err(store_error)?;
         return Ok(None);
     };
+    if let Some(note) = store
+        .own_session_cloud_tail(session, row)
+        .map_err(store_error)?
+        .filter(|note| {
+            store
+                .session_wal_watermark(session)
+                .is_ok_and(|through| through >= note.last_seq)
+        })
+    {
+        return Ok(Some(ReadTail {
+            records: Vec::new(),
+            stream_ends: note.stream_ends,
+            from_own_note: true,
+        }));
+    }
+    store
+        .forget_session_cloud_tails(session, None)
+        .map_err(store_error)?;
     store
         .clear_journal_observation(session, Some(object))
         .map_err(store_error)?;
@@ -555,6 +577,7 @@ fn compare_records(
         return Err(Fork("journal is missing an overlapping record"));
     }
     Ok(ReadTail {
+        from_own_note: false,
         records: missing,
         stream_ends: checked
             .running

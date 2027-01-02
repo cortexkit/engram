@@ -35,6 +35,8 @@ pub(crate) struct SessionBackground {
     pub(crate) cut_owners: crate::session_door::cut_owner::Checks,
     pub(crate) verification: Arc<SessionJobs>,
     pub(crate) uploads: Arc<SessionJobs>,
+    pub(crate) journals: Arc<SessionJobs>,
+    pub(super) journal_cadence: super::journal_writer::Cadence,
     pub(crate) first_copy_room: super::container_replacement::room::FirstCopyRoom,
     worker_tokens: Mutex<Option<(String, Arc<cloud::WorkerTokenCache>)>>,
     cloud_history: Mutex<VecDeque<CloudHistoryRequest>>,
@@ -50,6 +52,8 @@ impl Default for SessionBackground {
             cut_owners: Default::default(),
             verification: Arc::new(SessionJobs::new(JobKind::Verify)),
             uploads: Arc::new(SessionJobs::new(JobKind::Upload)),
+            journals: Arc::new(SessionJobs::new(JobKind::Journal)),
+            journal_cadence: Default::default(),
             first_copy_room: Default::default(),
             worker_tokens: Mutex::new(None),
             cloud_history: Mutex::default(),
@@ -121,6 +125,7 @@ pub(crate) struct CloudHistoryRequest {
 enum JobKind {
     Verify,
     Upload,
+    Journal,
 }
 
 /// A bounded FIFO queue and the verification results the scheduler has yet to apply.
@@ -245,6 +250,7 @@ impl SessionJobs {
             let (thread, description) = match self.kind {
                 JobKind::Verify => ("engram-session-verify", "session verification"),
                 JobKind::Upload => ("engram-session-upload", "session upload"),
+                JobKind::Journal => ("engram-session-journal", "conversation journal"),
             };
             let spawned = std::thread::Builder::new()
                 .name(thread.into())
@@ -391,11 +397,13 @@ impl Drop for RunningJobScope {
 /// The verification a job runs once it has its thread.
 pub(crate) type VerificationJob = Box<dyn FnOnce(&EngramState) -> RecoveryAttempt + Send>;
 pub(crate) type UploadJob = Box<dyn FnOnce(&EngramState) + Send>;
+type JournalJob = Box<dyn FnOnce(&EngramState, &dyn JobSpawner) + Send>;
 
 /// Where the writer tick starts verification jobs.
 pub(crate) trait JobSpawner {
     fn schedule(&self, session: [u8; 16], job: VerificationJob);
     fn schedule_upload(&self, session: [u8; 16], job: UploadJob);
+    fn schedule_journal(&self, account: [u8; 16], job: JournalJob);
     /// Wait for the jobs this spawner started. The daemon's spawner does not
     /// wait: its jobs outlive the tick.
     fn settle(&self);
@@ -436,6 +444,23 @@ impl JobSpawner for DetachedSpawner {
         );
     }
 
+    fn schedule_journal(&self, account: [u8; 16], job: JournalJob) {
+        let state = Arc::downgrade(&self.state);
+        self.state.session_background.journals.enqueue_with_width(
+            account,
+            PendingJob {
+                state: state.clone(),
+                run: Box::new(move |current| {
+                    if let Some(state) = state.upgrade() {
+                        job(current, &DetachedSpawner { state });
+                    }
+                    RecoveryAttempt::Ready
+                }),
+            },
+            1,
+        );
+    }
+
     fn settle(&self) {}
 }
 
@@ -469,6 +494,10 @@ impl JobSpawner for InlineSpawner<'_> {
 
     fn schedule_upload(&self, _session: [u8; 16], job: UploadJob) {
         job(self.state);
+    }
+
+    fn schedule_journal(&self, _account: [u8; 16], job: JournalJob) {
+        job(self.state, self);
     }
 
     fn settle(&self) {

@@ -570,10 +570,11 @@ where
     for task in background_tasks {
         let _ = task.await;
     }
-    // Both queues hold the store lease through active jobs. Cancel jobs still
+    // The queues hold the store lease through active jobs. Cancel jobs still
     // waiting and give verifications and journaled upload passes the same exit budget.
     let verification = Arc::clone(&state.session_background.verification);
     let uploads = Arc::clone(&state.session_background.uploads);
+    let journals = Arc::clone(&state.session_background.journals);
     let budget = shutdown_budget_remaining();
     let release = async {
         // In-process protocol tests share their process and the device
@@ -582,12 +583,16 @@ where
             session::device_lease::release_on_shutdown(state.store.clone(), budget).await;
         }
     };
-    let (verifying, uploading, ()) = tokio::join!(
+    let (verifying, uploading, journaling, ()) = tokio::join!(
         tokio::task::spawn_blocking(move || verification.stop(budget)),
         tokio::task::spawn_blocking(move || uploads.stop(budget)),
+        tokio::task::spawn_blocking(move || journals.stop(budget)),
         release,
     );
-    let (verifying, uploading) = (verifying.unwrap_or(0), uploading.unwrap_or(0));
+    let (verifying, uploading) = (
+        verifying.unwrap_or(0),
+        uploading.unwrap_or(0) + journaling.unwrap_or(0),
+    );
     if verifying > 0 || uploading > 0 {
         tracing::warn!(
             n_checks = verifying,

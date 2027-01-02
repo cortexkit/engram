@@ -282,6 +282,7 @@ pub(crate) fn bind_fixture(
         session,
         Binding {
             verified_tail: None,
+            journal: None,
             generation: 1,
             term: 1,
             acquire_id: [0; 16],
@@ -395,10 +396,18 @@ pub(crate) fn alias_fixture(target: &CloudTarget, account: [u8; 16], device: [u8
 #[derive(Clone)]
 struct Binding {
     verified_tail: Option<Hex<16>>,
+    journal: Option<JournalBinding>,
     generation: u64,
     term: u64,
     acquire_id: [u8; 16],
     granted: GrantTime,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct JournalBinding {
+    pub(crate) head: Head,
+    pub(crate) tail: Option<engram_core::cloud::v3::journal_wire::TailView>,
+    pub(crate) header_interval: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -527,6 +536,62 @@ pub(crate) fn busy(unuploaded: u64, written_at: Option<u64>, now: u64) -> bool {
 }
 
 impl DeviceLease {
+    pub(crate) fn journal_binding(
+        &self,
+        session: [u8; 16],
+        term: u64,
+    ) -> Option<(u64, JournalBinding)> {
+        if !self.has_live_binding(session, term) {
+            return None;
+        }
+        let binding = self.bindings.get(&session)?;
+        Some((binding.generation, binding.journal.clone()?))
+    }
+
+    pub(crate) fn set_journal_binding(
+        &mut self,
+        session: [u8; 16],
+        term: u64,
+        generation: u64,
+        observed: JournalBinding,
+    ) {
+        if let Some(binding) = self
+            .bindings
+            .get_mut(&session)
+            .filter(|binding| binding.term == term && binding.generation == generation)
+        {
+            binding.journal = Some(observed);
+        }
+    }
+
+    pub(crate) fn journal_cover(
+        &mut self,
+        session: [u8; 16],
+        head: Head,
+        through: u64,
+        folded: bool,
+    ) {
+        if let Some(binding) = self.bindings.get_mut(&session) {
+            if let Some(view) = &mut binding.journal {
+                if head.seq <= view.head.seq {
+                    return;
+                }
+                view.header_interval = if folded {
+                    1
+                } else {
+                    view.header_interval.saturating_add(1)
+                };
+                view.head = head;
+                if let Some(tail) = &mut view.tail {
+                    if tail.last_seq <= through {
+                        tail.last_seq = 0;
+                        tail.object = None;
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn verified_tail(&self, session: [u8; 16], term: u64) -> Option<(u64, Hex<16>)> {
         let binding = self
             .bindings
@@ -983,12 +1048,23 @@ impl DeviceLease {
             }
             other => other?,
         };
-        let generation = match response {
-            SessionReply::ContainerBound { bind_gen, .. }
-            | SessionReply::ContainerTaken { bind_gen, .. } => bind_gen,
+        let (head, generation) = match response.reply {
+            SessionReply::ContainerBound { head, bind_gen }
+            | SessionReply::ContainerTaken { head, bind_gen } => (head, bind_gen),
             _ => return Err(invalid("unexpected bind reply")),
         };
-        self.remember_binding(session, acquire_id, generation, started)
+        let bound = self.remember_binding(session, acquire_id, generation, started)?;
+        self.set_journal_binding(
+            session,
+            bound.0,
+            generation,
+            JournalBinding {
+                header_interval: head.seq as usize,
+                head,
+                tail: response.tail,
+            },
+        );
+        Ok(bound)
     }
 
     /// Bind exactly the observed container; never substitute a newer head after
@@ -1044,7 +1120,8 @@ impl DeviceLease {
             }
         };
         let started = GrantTime::now();
-        let (head, observed) = match tails::acquire(target, account, request, tail)? {
+        let response = tails::acquire(target, account, request, tail)?;
+        let (head, observed) = match response.reply {
             SessionReply::ContainerBound { head, bind_gen }
             | SessionReply::ContainerTaken { head, bind_gen } => (head, bind_gen),
             _ => return Err(invalid("unexpected compared bind reply")),
@@ -1086,8 +1163,18 @@ impl DeviceLease {
                 return Err(invalid("compared container changed before bind"));
             }
         }
-        self.remember_binding(session, [0; 16], observed, started)
-            .map(|(term, _)| term)
+        let (term, _) = self.remember_binding(session, [0; 16], observed, started)?;
+        self.set_journal_binding(
+            session,
+            term,
+            observed,
+            JournalBinding {
+                header_interval: head.seq as usize,
+                head,
+                tail: response.tail,
+            },
+        );
+        Ok(term)
     }
 
     fn remember_binding(
@@ -1101,6 +1188,7 @@ impl DeviceLease {
             session,
             Binding {
                 verified_tail: None,
+                journal: None,
                 generation,
                 term: self.term,
                 acquire_id,
@@ -1343,6 +1431,7 @@ mod tests {
             [0xb3; 16],
             Binding {
                 verified_tail: None,
+                journal: None,
                 generation: 1,
                 term: 1,
                 acquire_id: [1; 16],
@@ -1364,6 +1453,7 @@ mod tests {
             [0xb3; 16],
             Binding {
                 verified_tail: None,
+                journal: None,
                 generation: 3,
                 term: 2,
                 acquire_id: [2; 16],

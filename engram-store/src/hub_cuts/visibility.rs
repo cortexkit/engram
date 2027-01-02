@@ -212,6 +212,30 @@ impl EngramStore {
         check_cloud: bool,
         confirmed_seq: impl FnOnce(Option<&[u8]>) -> Result<u64, String>,
     ) -> Result<(u64, u64, bool), EngramStoreError> {
+        self.stream_offset_view(session, stream, check_cloud, confirmed_seq, None)
+    }
+
+    /// External backup progress includes a journal acknowledged in this
+    /// process. Cut, trim and handoff decisions use the container-only view.
+    pub fn session_stream_backup_view(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        check_cloud: bool,
+        confirmed_seq: impl FnOnce(Option<&[u8]>) -> Result<u64, String>,
+        instance: [u8; 16],
+    ) -> Result<(u64, u64, bool), EngramStoreError> {
+        self.stream_offset_view(session, stream, check_cloud, confirmed_seq, Some(instance))
+    }
+
+    fn stream_offset_view(
+        &self,
+        session: [u8; 16],
+        stream: &str,
+        check_cloud: bool,
+        confirmed_seq: impl FnOnce(Option<&[u8]>) -> Result<u64, String>,
+        journal_instance: Option<[u8; 16]>,
+    ) -> Result<(u64, u64, bool), EngramStoreError> {
         self.with_visible_hub_history(session, |conn| {
             let HistoryTables { offsets, .. } = resolve_history(conn, HistoryScope::Live(session))?;
             let end = conn
@@ -224,7 +248,20 @@ impl EngramStore {
                 .unwrap_or(0) as u64;
             let isolated = old_container::exists(conn, session)?;
             let cloud = if check_cloud && !isolated {
-                known_cloud_offset(conn, session, stream, confirmed_seq)?
+                let container = known_cloud_offset(conn, session, stream, confirmed_seq)?;
+                let mut tail = 0;
+                if let Some(instance) = journal_instance {
+                    if crate::container_replacement::finished_cloud_copy(conn, session)? {
+                        if let Some((_, ends)) =
+                            crate::session_journal::cloud_tails::confirmed(conn, session, instance)?
+                        {
+                            let ends: BTreeMap<String, u64> = serde_json::from_slice(&ends)
+                                .map_err(|error| index_error(&error.to_string()))?;
+                            tail = ends.get(stream).copied().unwrap_or(0).min(end);
+                        }
+                    }
+                }
+                container.max(tail)
             } else {
                 0
             };

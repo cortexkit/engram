@@ -1996,6 +1996,9 @@ fn writer_loop_serves_a_newly_ready_session_while_a_sibling_upload_waits() {
         session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
     }
     door_admit(&state, slow, 0, b"slow").unwrap();
+    // This test holds an ordinary container's head read. Ask for explicit
+    // container saves without disabling journals for the scheduler.
+    request_session_flush(&state, slow).unwrap();
     let proxy = observe_idle_wake(&worker, &state, &target);
     let (slow_started, slow_request) = mpsc::channel();
     let (ready_started, ready_request) = mpsc::channel();
@@ -2024,6 +2027,7 @@ fn writer_loop_serves_a_newly_ready_session_while_a_sibling_upload_waits() {
     let scheduler = runtime.spawn(session_writer_scheduler_loop(Arc::clone(&state)));
     slow_request.recv_timeout(Duration::from_secs(10)).unwrap();
     door_admit(&state, ready, 0, b"ready").unwrap();
+    request_session_flush(&state, ready).unwrap();
     SESSION_WRITER_WAKE.notify_one();
     // The second session is due at this wake. Check it can send its
     // `session_cas` request

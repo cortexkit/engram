@@ -4033,6 +4033,8 @@ pub(crate) fn admit_during_scheduler_upload() {
     session_fix_acquire(&state, &target, marker);
     session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
     door_admit(&state, marker, 0, b"aa").unwrap();
+    // Exercise the bounded container writer, not the routine journal path.
+    request_session_flush(&state, marker).unwrap();
     // Stall the first object PUT, which is the writer's tail upload, until
     // the test lets it continue. The proxy holds every other request
     // behind it too, so the whole pass waits inside its cloud I/O.

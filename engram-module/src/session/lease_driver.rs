@@ -1043,6 +1043,8 @@ impl LeaseDriver<CloudLeaseTransport> {
         }
         if read.holder != self.transport.holder() && read.holder != [0; 16] {
             self.store.invalidate_session_history(self.session_ref)?;
+            self.store
+                .forget_session_cloud_tails(self.session_ref, None)?;
             if self.state.lease == LeaseState::Parked
                 || (self.state.lease == LeaseState::TakeoverVerify
                     && !self.store.session_takeover_is_requested(self.session_ref)?)
@@ -1083,6 +1085,8 @@ impl LeaseDriver<CloudLeaseTransport> {
                     TransportError::ForeignHolder | TransportError::HandedOff
                 ) {
                     self.store.invalidate_session_history(self.session_ref)?;
+                    self.store
+                        .forget_session_cloud_tails(self.session_ref, None)?;
                 }
                 Err(if error == TransportError::ForeignHolder {
                     DriverError::ForeignHolder
@@ -1771,6 +1775,7 @@ impl CloudTokenCasPublisher<'_> {
         request: &engram_core::cloud::session_gateway::TokenCasRequest,
         history: Option<&engram_store::SessionHistoryReceipt>,
     ) -> Result<(), UploadError> {
+        use engram_core::cloud::v3::session::{Head, Hex};
         // Check the saved request before either the ordinary completion or
         // the repair of a speculative local binding.
         self.store
@@ -1787,6 +1792,13 @@ impl CloudTokenCasPublisher<'_> {
         journal.confirmed_last_seq = journal
             .confirmed_last_seq
             .max(request.ancestry_header.body.last_seq);
+        if self
+            .store
+            .session_wal_watermark(self.session_ref)
+            .is_ok_and(|through| through <= journal.confirmed_last_seq)
+        {
+            journal.outside_container_since_unix_ms = None;
+        }
         let encoded = request
             .encode()
             .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
@@ -1857,6 +1869,25 @@ impl CloudTokenCasPublisher<'_> {
                 history,
             )
             .map_err(|e| UploadError::Rejected(format!("{e:?}")))?;
+        self.store
+            .clear_session_cloud_tail_covered(
+                self.session_ref,
+                request.ancestry_header.body.last_seq,
+            )
+            .map_err(|e| UploadError::Rejected(e.to_string()))?;
+        if let Ok(runtime) = self.target.session_runtime(self.account_id) {
+            runtime.lock().expect("device lease").journal_cover(
+                self.session_ref,
+                Head {
+                    seq: request.ancestry_header.body.token_seq,
+                    token_object_id: Some(Hex(request.new_blob.object_id)),
+                    token_digest: Some(Hex(request.new_blob.object_b3())),
+                    header_hash: request.ancestry_header.hash().ok().map(Hex),
+                },
+                request.ancestry_header.body.last_seq,
+                request.fold_marker.is_some(),
+            );
+        }
         if self
             .store
             .pending_writer_fold_plan(self.session_ref)

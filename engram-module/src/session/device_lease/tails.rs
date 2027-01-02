@@ -32,9 +32,9 @@ pub(super) fn acquire(
     account: [u8; 16],
     request: SessionRequest,
     expected: Option<Hex<16>>,
-) -> Result<SessionReply, CloudError> {
+) -> Result<WithTail<SessionReply>, CloudError> {
     if known(target, Feature::ChatTail) != Some(true) {
-        return send(target, account, request);
+        return send(target, account, request).map(|reply| WithTail { reply, tail: None });
     }
     let comparing = matches!(request, SessionRequest::ContainerTake { .. });
     let mut body = request_body(request)?;
@@ -52,7 +52,7 @@ pub(super) fn acquire(
             "{\"code\":\"tail_changed\"}".into(),
         ));
     }
-    Ok(response.reply)
+    Ok(response)
 }
 
 /// Retry an exact own binding to give up only the object that the reader

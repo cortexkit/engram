@@ -19,6 +19,10 @@ const HARMLESS_NEW_OBJECTS: &[(&str, &str)] = &[
     ("session_fragment_checkpoints_proof", PROOF),
     ("session_fragment_move_records_proof", PROOF),
     (
+        "session_cloud_tails",
+        "Older writers ignore these notes and back up the log in the ordinary container. Backup wipe can clear the notes by session.",
+    ),
+    (
         "session_journal_observations",
         "Older readers never act on journal observations; clearing the table by session safely restarts the missing-object wait.",
     ),

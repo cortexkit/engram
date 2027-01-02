@@ -8,7 +8,7 @@ use serde_json::json;
 
 mod redirects;
 
-const WORKER_READER_ID: [u8; 32] = *b"controlReader\x03\x00\x00\x00\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+const WORKER_READER_ID: [u8; 32] = *b"controlReader\x04\x00\x00\x00\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 const LEGACY_WORKER_REFUSAL: &str = "device_auth_operation_mismatch";
 
 fn worker_reader_threshold() -> u32 {
@@ -20,7 +20,7 @@ fn worker_reader_threshold() -> u32 {
     ))
     .lines()
     .find_map(|line| {
-        line.strip_prefix("pub const RECOVERY_LOCK_CONTROL_READER: u32 = ")?
+        line.strip_prefix("pub const JOURNAL_TAIL_CONTROL_READER: u32 = ")?
             .strip_suffix(';')
     })
     .expect("Worker reader threshold declaration")

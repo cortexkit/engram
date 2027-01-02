@@ -921,11 +921,13 @@ impl EngramState {
         let mut tail_snapshot = serde_json::Value::Null;
         let mut tail_records = Vec::new();
         let mut tail_ends = None;
+        let mut own_tail = false;
         if let Ok(checked) = &mut checked {
             if let Some(tail) =
                 super::session_tail::recover(target, ks, store, session_ref, checked, &cache)
                     .map_err(|error| ("lease_acquiring".into(), error.to_string()))?
             {
+                own_tail = tail.from_own_note;
                 tail_ends = Some(tail.stream_ends);
                 tail_records = tail
                     .records
@@ -1091,6 +1093,16 @@ impl EngramState {
                                 .iter()
                                 .map(|stream| (stream.label.clone(), stream.end))
                                 .collect();
+                            if own_tail {
+                                // The note only needs offsets for changed
+                                // streams; copy comparison needs them all.
+                                if let Some(ends) = &mut tail_ends {
+                                    for (stream, &end) in &cloud_ends {
+                                        let current = ends.entry(stream.clone()).or_default();
+                                        *current = (*current).max(end);
+                                    }
+                                }
+                            }
                             if let Some(state) = compared.cloud.state.as_ref() {
                                 self.settle_copies(
                                     target,
@@ -1313,10 +1325,56 @@ impl EngramState {
                 "local history proof changed before activation".into(),
             ));
         }
+        if let Some(status) = fence.status.as_ref() {
+            if let (Some(head), Some(generation), Ok(tail)) = (
+                super::container_replacement::head_in_status(status),
+                status["bindGen"].as_u64(),
+                serde_json::from_value(tail_snapshot.clone()),
+            ) {
+                target
+                    .session_runtime(ks.account_id)
+                    .map_err(cloud_route_error)?
+                    .lock()
+                    .expect("device lease")
+                    .set_journal_binding(
+                        session_ref,
+                        term,
+                        generation,
+                        session::device_lease::JournalBinding {
+                            head,
+                            tail,
+                            header_interval: status["headerInterval"]
+                                .as_array()
+                                .map_or(0, Vec::len),
+                        },
+                    );
+            }
+        }
         if let Some(object) = tail_snapshot["object"]["object_id"]
             .as_str()
             .and_then(hex_to_16)
         {
+            if own_tail {
+                store
+                    .confirm_session_cloud_tail(
+                        session_ref,
+                        object,
+                        session::device_lease::instance_id(),
+                    )
+                    .map_err(store_error)?;
+            } else {
+                // A verified import has no local admission clock for these
+                // records. Publish them as an ordinary save rather than
+                // guessing how long the old writer left them outside a head.
+                let _lock = FOLD_RECOVERY_LANE
+                    .lock()
+                    .map_err(|error| ("writer_fold_failed".into(), error.to_string()))?;
+                let mut journal = read_fold_journal(store, session_ref)
+                    .map_err(|error| ("writer_fold_failed".into(), error))?;
+                journal.outside_container_since_unix_ms = Some(0);
+                write_fold_journal(store, session_ref, &journal)
+                    .map_err(|error| ("writer_fold_failed".into(), error))?;
+            }
             let generation = fence
                 .status
                 .as_ref()
