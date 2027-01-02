@@ -387,14 +387,14 @@ fn database_mechanism_switches_restore_every_published_generation() {
             )
             .unwrap();
         }
-        for (run, image, whole_db, file) in [
-            (&whole, &whole_image, true, "store.db"),
-            (&base, &whole_image, false, "store.db"),
-            (&patch, &patch_image, false, "store.db"),
-            (&rollback, &rollback_image, true, "store.db"),
-            (&miss, &rollback_image, true, "store.db"),
-            (&recovered, &recovered_image, false, "store.db"),
-            (&replaced, &compact_image, false, "compact.db"),
+        for (run, image, whole_db) in [
+            (&whole, &whole_image, true),
+            (&base, &whole_image, false),
+            (&patch, &patch_image, false),
+            (&rollback, &rollback_image, true),
+            (&miss, &rollback_image, true),
+            (&recovered, &recovered_image, false),
+            (&replaced, &compact_image, false),
         ] {
             let generation = run["generation"].as_u64().unwrap();
             let target = daemon.temp_dir.join(format!("restore-{generation}"));
@@ -408,11 +408,13 @@ fn database_mechanism_switches_restore_every_published_generation() {
                 .await;
             assert_eq!(
                 result["restored"],
-                json!([format!("switchdb/store/{file}")]),
+                // Today's catalog names the file, also for an older backup. The
+                // module has to tell its two files apart by their contents.
+                json!(["switchdb/store/compact.db"]),
                 "generation {generation}: {result}"
             );
             image.assert_restored(
-                &target.join("switchdb_store").join(file),
+                &target.join("switchdb_store/compact.db"),
                 generation,
                 whole_db,
             );
