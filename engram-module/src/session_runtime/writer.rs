@@ -716,13 +716,15 @@ impl EngramState {
                 .session_wal_watermark(session_ref)
                 .map_err(store_error)?,
         };
-        journal.flush_backlog = through > journal.confirmed_last_seq
+        let records_left = through > journal.confirmed_last_seq;
+        journal.flush_backlog = records_left
             || session_trim_pending(store, session_ref)
                 .map_err(|e| ("writer_fold_failed".into(), e))?;
-        // Work can be left that no pass can do yet: the clean-up after a trim
-        // stops for as long as an unfinished move or archive needs the chat. Then
-        // the next pass waits, or passes would ask the cloud several times a second.
-        let stuck = journal.flush_backlog && !moved;
+        // The clean-up after a trim stops for as long as an unfinished move or
+        // archive needs the chat. Then the next pass waits, or passes would ask
+        // the cloud several times a second. Unsaved records don't wait: a pass can
+        // have prepared their upload without moving the head.
+        let stuck = journal.flush_backlog && !records_left && !moved;
         journal.writer_retry = stuck.then(|| {
             WriterRetry::after_failure(
                 previous_retry,
@@ -732,7 +734,7 @@ impl EngramState {
         });
         write_fold_journal(store, session_ref, &journal)
             .map_err(|e| ("writer_fold_failed".into(), e))?;
-        if journal.flush_backlog && moved {
+        if journal.flush_backlog && !stuck {
             SESSION_WRITER_WAKE.notify_one();
         }
         // Synchronous triggers and back-to-back backlog cycles must also
