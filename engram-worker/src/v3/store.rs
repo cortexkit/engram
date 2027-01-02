@@ -43,6 +43,7 @@ pub(super) use replacement::{ReplacementOp, ReplacementReceipt};
 mod stream;
 #[cfg(test)]
 mod stream_tests;
+mod tails;
 mod uncharged;
 
 const ENTRY_FLOOR_SCHEMA: &[&str] = &[
@@ -95,6 +96,7 @@ pub const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS v3_uncharged (chunk INTEGER PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_device_leases (device BLOB PRIMARY KEY, term INTEGER NOT NULL, instance_id BLOB NOT NULL, expires_at INTEGER NOT NULL, renewed_at INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS v3_containers (session_ref BLOB PRIMARY KEY, holder_device BLOB NOT NULL, holder_term INTEGER NOT NULL, released INTEGER NOT NULL, bind_gen INTEGER NOT NULL, token_seq INTEGER NOT NULL, token_object_id BLOB, token_digest BLOB, header_hash BLOB, set_version INTEGER NOT NULL, closure_digest BLOB NOT NULL, plane INTEGER NOT NULL DEFAULT 3, handoff_to BLOB, cut_id BLOB, parked INTEGER NOT NULL DEFAULT 0, forked INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL, moved INTEGER, replacement_deadline INTEGER, replacement_attempt BLOB) WITHOUT ROWID",
+    super::journals::TAIL_SCHEMA,
     "CREATE TABLE IF NOT EXISTS v3_index_sets (index_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, kind INTEGER NOT NULL, finalized INTEGER NOT NULL, declared_at INTEGER NOT NULL DEFAULT 0, expected_digest BLOB, expected_count INTEGER NOT NULL, last_named_at INTEGER, payload BLOB NOT NULL) WITHOUT ROWID",
     crate::rows_sql::DEVICE_NAMES_SCHEMA,
 ];
@@ -121,6 +123,7 @@ fn changes_audited_rows(effect: &Effect) -> bool {
         | Effect::RemoveGenerationFloors { .. }
         | Effect::Head(_, _)
         | Effect::Container(_)
+        | Effect::ChatTail(..)
         | Effect::RemoveContainer { .. }
         | Effect::Index(_, _)
         | Effect::Pin(_)
@@ -190,7 +193,7 @@ impl<'a, B: SqlBackend> SqlStore<'a, B> {
             for statement in SCHEMA {
                 self.exec(statement, &[])?;
             }
-            Ok(())
+            self.check_chat_tail_schema()
         })?;
         // A savepoint may succeed even if its enclosing transaction rolls
         // back. Only publish readiness for committed schema changes.
@@ -506,6 +509,7 @@ fn domain(d: Domain) -> SqlParam {
     SqlParam::Integer(match d {
         Domain::Publish => 0,
         Domain::Session => 1,
+        Domain::Journal => 2,
     })
 }
 fn seq_key(key: SeqKey) -> Vec<u8> {
@@ -702,7 +706,7 @@ macro_rules! variants {
         fn read(input:&mut &[u8])->Result<Self>{match u8::read(input)?{$($tag=>Ok(Self::$variant),)*_=>Err(Refusal::SetCorrupt)}}
     }};
 }
-variants!(Domain{0=>Publish,1=>Session});
+variants!(Domain{0=>Publish,1=>Session,2=>Journal});
 variants!(Settlement{0=>Pending,1=>Named,2=>Refunded,3=>Kept});
 variants!(BatchState{0=>Open,1=>Committed,2=>Resolving,3=>Resolved});
 variants!(ReservationState{0=>Open,1=>Committed,2=>Expired});
@@ -998,12 +1002,28 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
         )?;
         container.map(|c| self.container_set(c)).transpose()
     }
+    fn journal_container(&self, id: Id) -> Result<Option<Container>> {
+        Ok(self
+            .one::<ContainerRecord>(
+                "SELECT payload FROM v3_containers WHERE session_ref=?",
+                &[blob(id)],
+            )?
+            .map(|row| row.metadata))
+    }
     fn set_aside(&self, session: Id) -> Result<Option<Container>> {
         let record = self.one::<ContainerRecord>(
             "SELECT payload FROM v3_containers WHERE session_ref=?",
             &[blob(set_aside_key(session))],
         )?;
         record.map(|c| self.container_set(c)).transpose()
+    }
+    fn has_set_aside(&self, session: Id) -> Result<bool> {
+        Ok(!self
+            .query::<serde::de::IgnoredAny>(
+                "SELECT session_ref FROM v3_containers WHERE session_ref=?",
+                &[blob(set_aside_key(session))],
+            )?
+            .is_empty())
     }
     fn containers(&self) -> Result<Vec<Container>> {
         self.pages::<ContainerRecord>(
@@ -1015,6 +1035,17 @@ impl<B: SqlBackend> Store for SqlStore<'_, B> {
         .into_iter()
         .map(|c| self.container_set(c))
         .collect()
+    }
+    fn chat_tail(&self, session: Id) -> Result<Option<ChatTail>> {
+        self.chat_tail_key(&session)
+    }
+    fn tail_objects(&self) -> Result<Vec<Id>> {
+        let mut ids = BTreeSet::new();
+        self.visit_tails(&mut |id| {
+            ids.insert(id);
+            Ok(())
+        })?;
+        Ok(ids.into_iter().collect())
     }
     fn index(&self, id: Id) -> Result<Option<Index>> {
         let mut prefetched = false;
@@ -1555,7 +1586,9 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             }
             Effect::Head(device,id)=>self.exec("INSERT INTO v3_floors(device,head) VALUES(?,?) ON CONFLICT(device) DO UPDATE SET head=excluded.head",&[blob(device),blob(id)]),
             Effect::Container(c)=>self.put_container(c),
+            Effect::ChatTail(session, tail) => self.put_chat_tail(session, *tail),
             Effect::RemoveContainer{session_ref,set_version,indexes}=>{
+                self.delete_chat_tail(session_ref)?;
                 let sets=SetStore::prepared(self.rows);
                 sets.delete_set(OwnerKey::container(*session_ref,*set_version))?;
                 self.exec("DELETE FROM v3_containers WHERE session_ref=?",&[blob(session_ref)])?;

@@ -69,9 +69,12 @@ const V3_WIPE_ORDER: &[&str] = &[
     "v3_uncharged",
     "v3_entry_floors",
     "v3_floor_migration",
+    "v3_chat_tails",
 ];
 #[cfg(any(test, feature = "test-hooks", target_arch = "wasm32"))]
 const ACCOUNT_TABLES: &[&str] = &["v3_device_names", "v3_credit"];
+#[cfg(any(test, feature = "test-hooks", target_arch = "wasm32"))]
+const PURGE_APPENDED_TABLES: &[&str] = &["v3_chat_tails"];
 
 pub(crate) async fn arm(account: &EngramAccountDo) -> Result<()> {
     let delay = 1i64;
@@ -96,13 +99,14 @@ pub(crate) fn v3_tables() -> Vec<&'static str> {
         .chain(super::sessions::SCHEMA)
         .filter_map(|sql| sql.strip_prefix("CREATE TABLE IF NOT EXISTS "))
         .filter_map(|sql| sql.split_whitespace().next())
-        .filter(|table| !ACCOUNT_TABLES.contains(table))
+        .filter(|table| !ACCOUNT_TABLES.contains(table) && !PURGE_APPENDED_TABLES.contains(table))
         .collect::<Vec<_>>();
     tables.sort_unstable();
     tables.dedup();
     // Purge resumes by table index. Append account metadata without moving
     // the existing tables; a backup-only wipe retains account metadata.
     tables.extend_from_slice(ACCOUNT_TABLES);
+    tables.extend_from_slice(PURGE_APPENDED_TABLES);
     tables
 }
 
@@ -1002,8 +1006,11 @@ mod tests {
             V3_WIPE_ORDER.iter().map(|s| s.to_string()).collect()
         );
         assert_eq!(actual.len(), V3_WIPE_ORDER.len() + ACCOUNT_TABLES.len());
+        assert_eq!(V3_WIPE_ORDER.last(), Some(&"v3_chat_tails"));
+        assert_eq!(v3_tables().last(), Some(&"v3_chat_tails"));
         for table in [
             "v3_session_headers",
+            "v3_chat_tails",
             "v3_session_indexes",
             "v3_session_index_chunks",
         ] {

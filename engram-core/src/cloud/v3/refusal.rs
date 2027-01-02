@@ -46,6 +46,8 @@ refusals! {
     ClaimExpired => ("claim_expired", 409),
     ContainerHandedOff => ("container_handed_off", 409),
     HeadConflict => ("head_conflict", 409),
+    TailChanged => ("tail_changed", 409),
+    TailUnread => ("tail_unread", 409),
     StaleControlHead => ("stale_control_head", 409),
     StaleAccountGeneration => ("stale_account_generation", 409),
     IndexExpired => ("index_expired", 409),

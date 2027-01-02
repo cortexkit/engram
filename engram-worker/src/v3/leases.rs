@@ -1,3 +1,4 @@
+use super::session_tails;
 use super::{
     routes::Route,
     set_store::storage_error,
@@ -15,6 +16,7 @@ use engram_core::cloud::v3::{
     session::{Hex, SessionReply, SessionRequest},
     store::{Container, Effect, Lease, MemStore, Store, Writer},
 };
+use engram_core::cloud::v3::{decide::tails, journal_wire::TailOptions};
 use std::sync::atomic::Ordering;
 use worker::{Request, Response, Result};
 type Decision<T> = std::result::Result<T, Refusal>;
@@ -61,34 +63,48 @@ pub(crate) fn fence_and_renew<B: SqlBackend>(
     now: u64,
     explicit: bool,
 ) -> Decision<DeviceLeaseReply> {
-    store.transaction(|| {
-        let row = store.rows().counting().query_typed::<LeaseRow>(
+    store.transaction(|| renew_in_transaction(store, writer, now, explicit))
+}
+
+pub(super) fn renew_in_transaction<B: SqlBackend>(
+    store: &SqlStore<'_, B>,
+    writer: Writer,
+    now: u64,
+    explicit: bool,
+) -> Decision<DeviceLeaseReply> {
+    let row = store
+        .rows()
+        .counting()
+        .query_typed::<LeaseRow>(
             "SELECT term,instance_id,expires_at,renewed_at FROM v3_device_leases WHERE device=?",
             &[SqlParam::Blob(writer.device.to_vec())],
-        ).map_err(storage_error)?.into_iter().next().ok_or(Refusal::DeviceLeaseNotActive)?;
-        let mut lease = Lease {
-            term: row.term,
-            instance: row
-                .instance_id
-                .as_slice()
-                .try_into()
-                .map_err(storage_error)?,
-            expires_at: row.expires_at,
-        };
-        // Fence the same single-row snapshot used for renewal, through the core
-        // decision, without reading the lease a second time.
-        let mut snapshot = MemStore::default();
-        snapshot.leases.insert(writer.device, lease.clone());
-        decide::device_fence(&snapshot, writer, now)?;
-        let mut renewed_at = row.renewed_at;
-        let cadence = device_renewal_interval_ms(lease.expires_at.saturating_sub(renewed_at));
-        if explicit || now.saturating_sub(renewed_at) > cadence {
-            lease.expires_at = now.checked_add(LEASE_TTL_MS).ok_or(Refusal::InvalidInput)?;
-            renewed_at = now;
-            store.put_lease(writer.device, &lease, renewed_at)?;
-        }
-        Ok(lease_reply(lease, None, renewed_at))
-    })
+        )
+        .map_err(storage_error)?
+        .into_iter()
+        .next()
+        .ok_or(Refusal::DeviceLeaseNotActive)?;
+    let mut lease = Lease {
+        term: row.term,
+        instance: row
+            .instance_id
+            .as_slice()
+            .try_into()
+            .map_err(storage_error)?,
+        expires_at: row.expires_at,
+    };
+    // Fence the same single-row snapshot used for renewal, through the core
+    // decision, without reading the lease a second time.
+    let mut snapshot = MemStore::default();
+    snapshot.leases.insert(writer.device, lease.clone());
+    decide::device_fence(&snapshot, writer, now)?;
+    let mut renewed_at = row.renewed_at;
+    let cadence = device_renewal_interval_ms(lease.expires_at.saturating_sub(renewed_at));
+    if explicit || now.saturating_sub(renewed_at) > cadence {
+        lease.expires_at = now.checked_add(LEASE_TTL_MS).ok_or(Refusal::InvalidInput)?;
+        renewed_at = now;
+        store.put_lease(writer.device, &lease, renewed_at)?;
+    }
+    Ok(lease_reply(lease, None, renewed_at))
 }
 
 fn release_device<B: SqlBackend>(
@@ -157,7 +173,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     else {
         return crate::typed_error(403, "device_token_required");
     };
-    let Some(body) = super::session_request_body(req, body).await else {
+    let Some(mut body) = super::session_request_body(req, body).await else {
         return refusal(Refusal::InvalidInput);
     };
     account.test_v3_body_pause().await?;
@@ -280,6 +296,10 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             _ => refusal(Refusal::InvalidInput),
         };
     }
+    let options = match session_tails::take_options(route, &mut body) {
+        Ok(options) => options,
+        Err(code) => return refusal(code),
+    };
     let request = match session_body(body, route) {
         Ok(request) => request,
         Err(code) => return refusal(code),
@@ -317,8 +337,27 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         route,
         Route::ContainerReplace | Route::ContainerReplaced | Route::ContainerDiscard
     ) {
-        return match store.transaction(|| replace(&store, request, writer, now)) {
-            Ok(reply) => Response::from_json(&reply),
+        return match store.transaction(|| {
+            let selected = match &request {
+                SessionRequest::ContainerReplace {
+                    session_ref,
+                    attempt_id,
+                    ..
+                } if options.with_tail => Some((session_ref.0, attempt_id.0)),
+                _ => None,
+            };
+            let reply = replace(&store, request, writer, now, options)?;
+            let tail = match selected {
+                Some((session, attempt))
+                    if store.replacement_attempt(session)? == Some(attempt) =>
+                {
+                    store.chat_tail(session)?.map(|t| t.view)
+                }
+                _ => None,
+            };
+            Ok((reply, tail))
+        }) {
+            Ok((reply, tail)) => session_tails::binding_reply(reply, tail, options),
             Err(code) => refusal(code),
         };
     }
@@ -332,6 +371,8 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             expected_bind_gen,
             ..
         } => {
+            let creating =
+                expected_bind_gen == 0 && store.journal_container(session_ref.0)?.is_none();
             let effects = decide::container_bind(
                 &store,
                 session_ref.0,
@@ -341,13 +382,30 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                 now,
             )?;
             store.apply(&effects)?;
+            if creating {
+                store.create_chat_tail(session_ref.0)?;
+            }
             let c = store
                 .container(session_ref.0)?
                 .ok_or(Refusal::ContainerNotBound)?;
-            Ok(SessionReply::ContainerBound {
-                head: c.head,
-                bind_gen: c.bind_gen,
-            })
+            let tail = if options.with_tail || options.tail_given_up.is_some() {
+                session_tails::acquire(
+                    &store,
+                    &session_ref.0,
+                    c.bind_gen,
+                    options,
+                    store.chat_tail(session_ref.0)?,
+                )?
+            } else {
+                None
+            };
+            Ok((
+                SessionReply::ContainerBound {
+                    head: c.head,
+                    bind_gen: c.bind_gen,
+                },
+                tail,
+            ))
         }
         SessionRequest::ContainerRelease {
             session_ref,
@@ -375,10 +433,13 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                     super::sessions::mark_moved(rows, session_ref.0)?;
                 }
             }
-            Ok(SessionReply::ContainerReleased {
-                head: c.head,
-                bind_gen: c.bind_gen,
-            })
+            Ok((
+                SessionReply::ContainerReleased {
+                    head: c.head,
+                    bind_gen: c.bind_gen,
+                },
+                None,
+            ))
         }
         SessionRequest::ContainerRemove {
             session_ref,
@@ -395,10 +456,11 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                 };
                 let current = fence.check(&store, now)?;
                 fence.check_no_open_batch(&store)?;
+                tails::compare(store.chat_tail(session_ref.0)?, options.tail)?;
                 let (restored, drop) =
                     decide::restore_set_aside(&store, old, Some(&current), None)?;
                 store.return_copy(restored, drop.as_ref())?;
-                return Ok(SessionReply::ContainerRemoved {});
+                return Ok((SessionReply::ContainerRemoved {}, None));
             }
             let effects = decide::container_remove(
                 &store,
@@ -408,9 +470,12 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                 expected_bind_gen,
                 now,
             )?;
+            if !effects.is_empty() {
+                tails::compare(store.chat_tail(session_ref.0)?, options.tail)?;
+            }
             store.apply(&effects)?;
             super::sessions::forget_removed(rows, &effects)?;
-            Ok(SessionReply::ContainerRemoved {})
+            Ok((SessionReply::ContainerRemoved {}, None))
         }
         SessionRequest::ContainerTake {
             session_ref,
@@ -433,14 +498,19 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                     }
                 }
                 expected(&old, expected_seq, expected_bind_gen)?;
+                let key = super::store::set_aside_key(session_ref.0);
+                let old_tail = store.chat_tail_key(&key)?;
+                session_tails::compare_take(old_tail, options)?;
                 let (restored, drop) =
                     decide::restore_set_aside(&store, old, current.as_ref(), Some(writer))?;
+                let tail =
+                    session_tails::acquire(&store, &key, restored.bind_gen, options, old_tail)?;
                 let reply = SessionReply::ContainerTaken {
                     head: restored.head.clone(),
                     bind_gen: restored.bind_gen,
                 };
                 store.return_copy(restored, drop.as_ref())?;
-                return Ok(reply);
+                return Ok((reply, tail));
             }
             let c = current.ok_or(Refusal::ContainerNotBound)?;
             let holder_live = store
@@ -454,17 +524,24 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                 expected_bind_gen,
                 force,
             )?;
+            let old_tail = store.chat_tail(session_ref.0)?;
+            session_tails::compare_take(old_tail, options)?;
             store.apply(&[Effect::Container(c.clone())])?;
             super::sessions::clear_taken_handoff(rows, session_ref.0)?;
-            Ok(SessionReply::ContainerTaken {
-                head: c.head,
-                bind_gen: c.bind_gen,
-            })
+            let tail =
+                session_tails::acquire(&store, &session_ref.0, c.bind_gen, options, old_tail)?;
+            Ok((
+                SessionReply::ContainerTaken {
+                    head: c.head,
+                    bind_gen: c.bind_gen,
+                },
+                tail,
+            ))
         }
         _ => Err(Refusal::InvalidInput),
     });
     match result {
-        Ok(reply) => Response::from_json(&reply),
+        Ok((reply, tail)) => session_tails::binding_reply(reply, tail, options),
         Err(code) => refusal(code),
     }
 }
@@ -474,6 +551,7 @@ fn replace<B: SqlBackend>(
     request: SessionRequest,
     writer: Writer,
     now: u64,
+    options: TailOptions,
 ) -> Decision<SessionReply> {
     if let SessionRequest::ContainerDiscard {
         session_ref,
@@ -491,10 +569,23 @@ fn replace<B: SqlBackend>(
             bind_gen: *expected_bind_gen,
         };
         decide::device_fence(store, writer, now)?;
+        let current = store.journal_container(session)?;
+        let mut tail_only = false;
+        if current.is_some() {
+            // Only the saved copy can have a tail while replacement is open.
+            let saved = store.has_set_aside(session)?;
+            let tail = if saved {
+                store.chat_tail_key(&super::store::set_aside_key(session))?
+            } else {
+                store.chat_tail(session)?
+            };
+            tails::compare(tail, options.tail)?;
+            tail_only = !saved && tail.is_some_and(|t| t.view.object.is_some());
+        }
         let open_attempt_matches = expected_head.token_object_id.is_none()
             && store.replacement_attempt(session)? == Some(attempt_id.0);
         if let Some((active, saved)) =
-            decide::container_discard(store, fence, open_attempt_matches, now)?
+            decide::container_discard_with_tail(store, fence, open_attempt_matches, tail_only, now)?
         {
             fence_and_renew(store, writer, now, false)?;
             store.drop_copy(session, false, &active)?;
@@ -574,12 +665,14 @@ fn replace<B: SqlBackend>(
                     return Err(Refusal::TakenOver);
                 }
                 let (new, drop) = decide::container_replace_again(store, fence, now)?;
+                tails::compare(store.chat_tail(session)?, options.tail)?;
                 let reply = replacing(&new);
                 store.drop_copy(session, false, &drop)?;
                 store.restart_replacement(new, attempt, now)?;
                 reply
             } else {
                 let new = decide::container_replace(store, fence, now)?;
+                tails::compare(store.chat_tail(session)?, options.tail)?;
                 let reply = replacing(&new);
                 store.begin_replacement(new, attempt, now)?;
                 reply

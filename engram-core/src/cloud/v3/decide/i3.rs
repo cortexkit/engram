@@ -705,7 +705,7 @@ fn reference_fixture(kind: ContributorKind) -> Model {
                 }
             }
         }
-        C7 => (),
+        C7 | C8 => (),
     }
     m.observe();
     m
@@ -717,7 +717,7 @@ fn t_i3_exhaustive_three_ids_two_devices_two_containers_eight_steps() {
     // Each contributor gets a deletion attempt through the real mark, scan and
     // claim path. A missing production source must fail the temporal oracle,
     // not merely a duplicated list of expected contributor names.
-    for kind in [C1, C2, C3, C4, C5, C6, C7, E1, E2] {
+    for kind in [C1, C2, C3, C4, C5, C6, C7, C8, E1, E2] {
         let mut m = reference_fixture(kind);
         for action in [
             Action::Mark,

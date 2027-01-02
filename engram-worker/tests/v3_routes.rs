@@ -14,6 +14,8 @@ const FIXTURE: &[(&str, &str, ReferenceKind)] = &[
     ("publish", "v3.commit_page", ReferenceKind::None),
     ("publish", "v3.commit", ReferenceKind::Event),
     ("publish", "v3.journal_append", ReferenceKind::None),
+    ("session", "v3.journal_claim", ReferenceKind::None),
+    ("session", "v3.tail_append", ReferenceKind::Event),
     ("restore", "pin_set", ReferenceKind::Event),
     ("restore", "pin_renew", ReferenceKind::Event),
     ("restore", "pin_release", ReferenceKind::None),

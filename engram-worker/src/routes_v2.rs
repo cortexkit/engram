@@ -605,6 +605,9 @@ async fn dispatch_v3<B: rows_sql::SqlBackend + 'static>(
         | Route::CommitPage
         | Route::Commit
         | Route::JournalAppend => v3::publish::handle(route, req, rows, account_do).await,
+        Route::JournalClaim | Route::TailAppend => {
+            v3::journals::handle(route, session_body, req, rows, account_do).await
+        }
         Route::PinSet | Route::PinRenew | Route::PinRelease | Route::Generations => {
             v3::retention::handle(route, req, rows, account_do).await
         }

@@ -26,6 +26,8 @@ pub enum Route {
     CommitPage,
     Commit,
     JournalAppend,
+    JournalClaim,
+    TailAppend,
     PinSet,
     PinRenew,
     PinRelease,
@@ -66,6 +68,8 @@ pub(crate) const fn readiness_refusal(route: Route, ready: bool) -> Option<&'sta
         | Route::CommitPage
         | Route::Commit
         | Route::JournalAppend
+        | Route::JournalClaim
+        | Route::TailAppend
         | Route::PinSet
         | Route::PinRenew
         | Route::PinRelease
@@ -123,6 +127,8 @@ impl Route {
         Self::CommitPage,
         Self::Commit,
         Self::JournalAppend,
+        Self::JournalClaim,
+        Self::TailAppend,
         Self::PinSet,
         Self::PinRenew,
         Self::PinRelease,
@@ -162,6 +168,8 @@ impl Route {
             Self::CommitPage => ("publish", "v3.commit_page"),
             Self::Commit => ("publish", "v3.commit"),
             Self::JournalAppend => ("publish", "v3.journal_append"),
+            Self::JournalClaim => ("session", "v3.journal_claim"),
+            Self::TailAppend => ("session", "v3.tail_append"),
             Self::PinSet => ("restore", "pin_set"),
             Self::PinRenew => ("restore", "pin_renew"),
             Self::PinRelease => ("restore", "pin_release"),
@@ -219,6 +227,8 @@ impl Route {
             | Self::CommitPage
             | Self::Commit
             | Self::JournalAppend
+            | Self::JournalClaim
+            | Self::TailAppend
             | Self::PinSet
             | Self::PinRenew
             | Self::PinRelease
@@ -254,6 +264,8 @@ impl Route {
             | Self::CommitPage
             | Self::Commit
             | Self::JournalAppend
+            | Self::JournalClaim
+            | Self::TailAppend
             | Self::PinSet
             | Self::PinRenew
             | Self::PinRelease
@@ -318,7 +330,7 @@ pub const fn reference_kind(route: Route) -> ReferenceKind {
         // The upload binds a receipt to fresh bytes; only commit or CAS can
         // name those bytes in a live reference.
         Route::ObjectPut => ReferenceKind::BindingOnly,
-        Route::Commit | Route::SessionCas | Route::PinSet | Route::PinRenew => ReferenceKind::Event,
+        Route::Commit | Route::SessionCas | Route::TailAppend | Route::PinSet | Route::PinRenew => ReferenceKind::Event,
         Route::DeviceLease
         | Route::DeviceLeaseRenew
         | Route::DeviceLeaseRelease
@@ -333,6 +345,7 @@ pub const fn reference_kind(route: Route) -> ReferenceKind {
         | Route::CommitBegin
         | Route::CommitPage
         | Route::JournalAppend
+        | Route::JournalClaim
         | Route::PinRelease
         | Route::Generations
         // Removal only drops references; the objects stay until a sweep.

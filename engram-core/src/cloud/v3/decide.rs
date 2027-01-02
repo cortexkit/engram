@@ -345,6 +345,16 @@ pub fn container_discard(
     open_attempt_matches: bool,
     now: u64,
 ) -> Result<Option<(DropCopy, Option<DropCopy>)>> {
+    container_discard_with_tail(store, fence, open_attempt_matches, false, now)
+}
+
+pub fn container_discard_with_tail(
+    store: &impl Store,
+    fence: ReplacementFence<'_>,
+    open_attempt_matches: bool,
+    active_tail_named: bool,
+    now: u64,
+) -> Result<Option<(DropCopy, Option<DropCopy>)>> {
     device_fence(store, fence.writer, now)?;
     if store.container(fence.session)?.is_none() {
         if store.set_aside(fence.session)?.is_some() {
@@ -355,12 +365,13 @@ pub fn container_discard(
     let current = fence.check(store, now)?;
     let old = store.set_aside(fence.session)?;
     // An ordinary empty bind can repeat its head and generation after deletion.
-    // Only the open attempt can identify an empty replacement unambiguously.
+    // The named tail identifies an empty head; an unfinished replacement
+    // instead needs its attempt id, since its tail is in the set-aside copy.
     if current.head.token_object_id.is_none() {
-        if old.is_none() {
+        if old.is_none() && !active_tail_named {
             return Err(Refusal::HeadConflict);
         }
-        if !open_attempt_matches {
+        if old.is_some() && !open_attempt_matches {
             return Err(Refusal::TakenOver);
         }
     }
@@ -494,6 +505,8 @@ pub struct ClaimRequest {
     pub claims: Vec<PublishClaim>,
     pub writer: Option<Writer>,
 }
+pub mod tails;
+
 pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Result<Vec<Effect>> {
     let ClaimRequest {
         key,
@@ -528,6 +541,17 @@ pub fn claim_admission(s: &impl Store, request: ClaimRequest, now: u64) -> Resul
                 return Err(Refusal::DeviceLeaseNotActive);
             }
             bound(s, key.owner, w, now)?;
+            add(now, SESSION_CLAIM_TTL_MS)?
+        }
+        (Domain::Journal, SeqKey::ClientKey(_)) => {
+            let w = writer.ok_or(Refusal::DeviceLeaseNotActive)?;
+            if w.device != device || key.owner != device {
+                return Err(Refusal::DeviceLeaseNotActive);
+            }
+            device_fence(s, w, now)?;
+            if !tails::valid_claims(&claims) {
+                return invalid();
+            }
             add(now, SESSION_CLAIM_TTL_MS)?
         }
         _ => return invalid(),
@@ -865,8 +889,20 @@ pub fn expire_reservation(s: &impl Store, pub_id: Id) -> Result<Vec<Effect>> {
     ])
 }
 pub fn expire_session_batch(s: &impl Store, key: BatchKey, now: u64) -> Result<Vec<Effect>> {
+    if key.domain != Domain::Session {
+        return invalid();
+    }
+    expire_direct_batch(s, key, now)
+}
+pub fn expire_journal_batch(s: &impl Store, key: BatchKey, now: u64) -> Result<Vec<Effect>> {
+    if key.domain != Domain::Journal {
+        return invalid();
+    }
+    expire_direct_batch(s, key, now)
+}
+fn expire_direct_batch(s: &impl Store, key: BatchKey, now: u64) -> Result<Vec<Effect>> {
     let mut b = s.batch(key)?.ok_or(Refusal::ClaimExpired)?;
-    if key.domain != Domain::Session || now < b.expires_at {
+    if now < b.expires_at {
         return invalid();
     }
     if b.state != BatchState::Open {
@@ -890,6 +926,12 @@ pub fn settle(
     now: u64,
 ) -> Result<Vec<Effect>> {
     let mut b = s.batch(key)?.ok_or(Refusal::ClaimExpired)?;
+    match (key.domain, key.seq_key) {
+        (Domain::Publish, SeqKey::BatchSeq(_)) | (Domain::Session, SeqKey::ClientKey(_)) => (),
+        (Domain::Journal, SeqKey::ClientKey(_))
+            if key.owner == b.device && tails::valid_claims(&b.claims) => {}
+        _ => return Err(Refusal::SetCorrupt),
+    }
     if b.state == BatchState::Resolved || b.state == BatchState::Committed {
         return Ok(vec![]);
     }
@@ -1250,6 +1292,7 @@ pub enum ContributorKind {
     C5,
     C6,
     C7,
+    C8,
     E1,
     E2,
 }
@@ -1266,7 +1309,7 @@ pub struct Contributor {
 /// reconstruction, which is not enabled in v3 and is therefore empty.
 pub fn live_contributors(s: &impl Store, now: u64) -> Result<Vec<Contributor>> {
     use ContributorKind::*;
-    let mut out: BTreeMap<ContributorKind, BTreeSet<Id>> = [C1, C2, C3, C4, C5, C6, C7, E1, E2]
+    let mut out: BTreeMap<ContributorKind, BTreeSet<Id>> = [C1, C2, C3, C4, C5, C6, C7, C8, E1, E2]
         .into_iter()
         .map(|k| (k, BTreeSet::new()))
         .collect();
@@ -1320,6 +1363,7 @@ pub fn live_contributors(s: &impl Store, now: u64) -> Result<Vec<Contributor>> {
         )?;
         append(C5, direct)?;
     }
+    append(C8, s.tail_objects()?)?;
     let watermark = s.registers()?.watermark;
     for b in s.event_batches()? {
         if b.named_seq > watermark {
@@ -1746,7 +1790,7 @@ pub fn deletion_claim_check(contributors: &[Contributor], id: Id) -> ClaimCheck 
         .filter(|c| c.ids.binary_search(&id).is_ok())
         .map(|c| c.kind)
         .collect();
-    for kind in [E1, C1, C2, C5, C6, C7] {
+    for kind in [E1, C1, C2, C5, C6, C7, C8] {
         if hits.contains(&kind) {
             return ClaimCheck::Halt(kind);
         }

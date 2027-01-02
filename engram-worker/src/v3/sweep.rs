@@ -338,6 +338,7 @@ fn halt_word(stored: Option<&str>) -> &'static str {
         Some("C5") => "candidate_in_session",
         Some("C6") => "candidate_in_session_index",
         Some("C7") => "candidate_in_reconstruction",
+        Some("C8") => "candidate_in_chat_tail",
         Some("E1") => "candidate_in_recent_claim",
         _ => "other",
     }

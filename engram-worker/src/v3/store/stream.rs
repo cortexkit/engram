@@ -183,6 +183,7 @@ impl<'a, B: SqlBackend> Reader<'a, B> {
         let domain = match self.byte()? {
             0 => Domain::Publish,
             1 => Domain::Session,
+            2 => Domain::Journal,
             _ => return Err(Refusal::SetCorrupt),
         };
         let owner = self.bytes()?;
@@ -400,11 +401,18 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         use ContributorKind::*;
         let mut r = Reader::new(self.rows, payload)?;
         r.version()?;
-        r.batch_key()?;
+        let key = r.batch_key()?;
         r.bytes::<16>()?;
-        r.bytes::<16>()?;
+        let device = r.bytes::<16>()?;
         r.number()?;
         let count = r.count(57)?;
+        let journal = match (key.domain, key.seq_key) {
+            (Domain::Publish, SeqKey::BatchSeq(_)) | (Domain::Session, SeqKey::ClientKey(_)) => {
+                false
+            }
+            (Domain::Journal, SeqKey::ClientKey(_)) if key.owner == device && count == 1 => true,
+            _ => return Err(Refusal::SetCorrupt),
+        };
         let mut states = Reader::new(self.rows, payload)?;
         states.seek(
             r.position
@@ -431,9 +439,19 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         let mut previous = None;
         for _ in 0..count {
             let id = r.bytes()?;
-            r.byte()?;
-            r.number()?;
-            r.bytes::<32>()?;
+            let object_type = r.byte()?;
+            let wire_len = r.number()?;
+            let wire_b3 = r.bytes::<32>()?;
+            if journal
+                && !decide::tails::valid_claims(&[engram_core::client_ops::PublishClaim {
+                    object_id: id,
+                    object_type,
+                    wire_len,
+                    wire_b3,
+                }])
+            {
+                return Err(Refusal::SetCorrupt);
+            }
             let fate = states.byte()?;
             if fate > 3 {
                 return Err(Refusal::SetCorrupt);
@@ -673,6 +691,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             &[],
             |payload| self.visit_container(payload, emit),
         )?;
+        self.visit_tails(&mut |id| emit(ContributorKind::C8, id))?;
         let watermark = self.registers()?.watermark;
         self.visit_records(
             "(SELECT domain,owner,seq_key,claims AS payload FROM v3_claim_batches)",

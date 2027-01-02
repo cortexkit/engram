@@ -196,6 +196,15 @@ pub fn encode_record_frame(
 /// Parse exactly one record frame; trailing bytes after it are refused, because
 /// the index keeps one row per WAL record.
 pub fn parse_record_frame(bytes: &[u8]) -> Result<RecordFrame<'_>, FrameError> {
+    let (frame, remaining) = parse_record_frame_prefix(bytes)?;
+    if !remaining.is_empty() {
+        return Err(FrameError::Malformed);
+    }
+    Ok(frame)
+}
+
+/// Parse the next complete frame of a packed write-ahead log, leaving the following records.
+pub fn parse_record_frame_prefix(bytes: &[u8]) -> Result<(RecordFrame<'_>, &[u8]), FrameError> {
     let rest = bytes
         .strip_prefix(RECORD_MAGIC.as_slice())
         .ok_or(FrameError::Malformed)?;
@@ -211,15 +220,17 @@ pub fn parse_record_frame(bytes: &[u8]) -> Result<RecordFrame<'_>, FrameError> {
     let stream = std::str::from_utf8(label).map_err(|_| FrameError::InvalidLabel)?;
     let offset = u64::from_le_bytes(rest[..8].try_into().expect("eight bytes"));
     let len = u32::from_le_bytes(rest[8..12].try_into().expect("four bytes")) as usize;
-    let payload = &rest[12..];
-    if payload.len() != len {
-        return Err(FrameError::Malformed);
-    }
-    Ok(RecordFrame {
-        stream,
-        offset,
-        payload,
-    })
+    let (payload, remaining) = rest[12..]
+        .split_at_checked(len)
+        .ok_or(FrameError::Malformed)?;
+    Ok((
+        RecordFrame {
+            stream,
+            offset,
+            payload,
+        },
+        remaining,
+    ))
 }
 
 #[cfg(test)]

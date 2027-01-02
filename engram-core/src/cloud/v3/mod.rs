@@ -10,6 +10,8 @@ mod codec;
 pub mod decide;
 pub mod genset;
 pub mod idset;
+pub mod journal;
+pub mod journal_wire;
 pub mod lease_wire;
 pub mod mirror;
 pub mod publication;

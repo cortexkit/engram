@@ -32,6 +32,7 @@ const EXPIRED_RESERVATION: i64 = 2;
 const RESOLVING_BATCH: i64 = 2;
 const PUBLISH: i64 = 0;
 const SESSION: i64 = 1;
+const JOURNAL: i64 = 2;
 
 fn storage(error: impl std::fmt::Debug) -> rows_sql::RowsError {
     rows_sql::RowsError::Storage(format!("{error:?}"))
@@ -162,6 +163,7 @@ fn resolving_expiry<B: SqlBackend>(rows: &SqlRows<B>) -> rows_sql::R<Option<(u64
         .map(|at| (at, PUBLISH))
         .into_iter()
         .chain(batch_expiry(rows, RESOLVING_BATCH, SESSION)?.map(|at| (at, SESSION)))
+        .chain(batch_expiry(rows, RESOLVING_BATCH, JOURNAL)?.map(|at| (at, JOURNAL)))
         .min())
 }
 
@@ -173,6 +175,7 @@ pub(super) fn deadline<B: SqlBackend>(rows: &SqlRows<B>, kind: i64) -> rows_sql:
             .chain(reservation_expiry(rows, OPEN)?)
             .chain(batch_expiry(rows, OPEN, PUBLISH)?)
             .chain(batch_expiry(rows, OPEN, SESSION)?)
+            .chain(batch_expiry(rows, OPEN, JOURNAL)?)
             .min())
     } else {
         Ok(resolving_expiry(rows)?
@@ -271,10 +274,15 @@ fn prune_reservations<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> rows_sql::R
 fn expiry_page<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> rows_sql::R<()> {
     let open = reservation_expiry(rows, OPEN)?.filter(|at| *at <= now);
     let prune = reservation_prune_deadline(rows)?.filter(|at| *at <= now);
-    if batch_expiry(rows, OPEN, SESSION)?
-        .is_some_and(|at| at <= now && open.into_iter().chain(prune).all(|other| at < other))
+    let direct = batch_expiry(rows, OPEN, SESSION)?
+        .map(|at| (at, SESSION))
+        .into_iter()
+        .chain(batch_expiry(rows, OPEN, JOURNAL)?.map(|at| (at, JOURNAL)))
+        .min();
+    if let Some((_, domain)) = direct
+        .filter(|(at, _)| *at <= now && open.into_iter().chain(prune).all(|other| *at < other))
     {
-        return expire_session_page(rows, now);
+        return expire_direct_page(rows, domain, now);
     }
     if prune.is_some_and(|at| open.is_none_or(|open| at < open)) {
         return prune_reservations(rows, now);
@@ -298,7 +306,7 @@ fn expiry_page<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> rows_sql::R<()> {
     })
 }
 
-fn expire_session_page<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> rows_sql::R<()> {
+fn expire_direct_page<B: SqlBackend>(rows: &SqlRows<B>, domain: i64, now: u64) -> rows_sql::R<()> {
     let store = SqlStore::existing(rows);
     rows.atomic(|| {
         // The first two columns are fixed. Ordering by only the third lets
@@ -308,14 +316,17 @@ fn expire_session_page<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> rows_sql::
             "SELECT owner,seq_key FROM v3_claim_batches INDEXED BY v3_claim_batches_state_domain_expires_at
              WHERE state=? AND domain=? AND expires_at<=? ORDER BY expires_at LIMIT ?",
             OPEN,
-            SESSION,
+            domain,
             now,
             SESSION_EXPIRY_PAGE,
         )?;
         for key in keys {
-            store
-                .apply(&decide::expire_session_batch(&store, key, now).map_err(storage)?)
-                .map_err(storage)?;
+            let effects = match key.domain {
+                Domain::Session => decide::expire_session_batch(&store, key, now),
+                Domain::Journal => decide::expire_journal_batch(&store, key, now),
+                Domain::Publish => return Err(storage("publication in direct claim expiry")),
+            }.map_err(storage)?;
+            store.apply(&effects).map_err(storage)?;
         }
         // Commit the handoff with the state transitions. After a crash the
         // expiry retry sees no Open rows for these claims, but resolution
@@ -522,6 +533,10 @@ fn batch_keys<B: SqlBackend>(
                 ),
                 (SESSION, Some((1, bytes))) => (
                     Domain::Session,
+                    SeqKey::ClientKey(bytes.try_into().map_err(storage)?),
+                ),
+                (JOURNAL, Some((1, bytes))) => (
+                    Domain::Journal,
                     SeqKey::ClientKey(bytes.try_into().map_err(storage)?),
                 ),
                 _ => return Err(storage("invalid claim batch key")),

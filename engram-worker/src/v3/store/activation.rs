@@ -103,6 +103,7 @@ pub(crate) fn prepare_genesis_claim_schema<B: SqlBackend>(rows: &SqlRows<B>) -> 
     for statement in SCHEMA {
         store.exec(statement, &[]).map_err(schema_error)?;
     }
+    store.check_chat_tail_schema().map_err(schema_error)?;
     // Purge empties tables but keeps their schemas. Resolve the column names
     // without scanning the catalog, installing only those still missing.
     for (table, column, alter) in [

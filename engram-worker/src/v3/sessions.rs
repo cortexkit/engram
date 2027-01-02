@@ -5,6 +5,7 @@
 use super::{
     leases,
     routes::Route,
+    session_tails,
     set_store::{storage_error, SetStore},
     store::SqlStore,
 };
@@ -17,6 +18,7 @@ use engram_core::cloud::v3::{
     closure::{self, Index, IndexKind},
     decide::{self, Receipts, UploadProof},
     idset::{self, OwnerKey},
+    journal_wire::{ReadWithTail, TailOptions, WithTail},
     refusal::Refusal,
     session::{self, Head, Header, Hex, SessionReply, SessionRequest, SetUpdate, Uploaded},
     session_wire::{self as wire, Reply},
@@ -381,6 +383,14 @@ struct ReadOptions {
     moved: bool,
     note: bool,
     replacement: bool,
+    tail: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ReadReply {
+    Legacy(wire::SessionNoteReply),
+    WithTail(ReadWithTail),
 }
 
 fn read_container<B: SqlBackend>(
@@ -390,7 +400,8 @@ fn read_container<B: SqlBackend>(
     device: Id,
     options: ReadOptions,
     now: u64,
-) -> Decision<wire::SessionNoteReply> {
+) -> Decision<ReadReply> {
+    let mut tail = None;
     let container = if let Some((c, saved)) = store.visible_container(id, device)? {
         let lease = store.lease(c.holder_device)?;
         let aside_key = super::store::set_aside_key(id);
@@ -400,6 +411,9 @@ fn read_container<B: SqlBackend>(
             id.as_slice()
         };
         let h = headers(rows, key)?;
+        if options.tail {
+            tail = store.chat_tail_key(key)?.map(|t| t.view);
+        }
         let container = session::Container {
             holder_device: Hex(c.holder_device),
             holder_term: c.holder_term,
@@ -438,21 +452,29 @@ fn read_container<B: SqlBackend>(
     } else {
         None
     };
-    Ok(wire::SessionNoteReply::ContainerRead {
-        now_do_ms: now,
-        container,
-    })
+    if options.tail {
+        Ok(ReadReply::WithTail(ReadWithTail::ContainerRead {
+            now_do_ms: now,
+            container: container.map(|reply| WithTail { reply, tail }),
+        }))
+    } else {
+        Ok(ReadReply::Legacy(wire::SessionNoteReply::ContainerRead {
+            now_do_ms: now,
+            container,
+        }))
+    }
 }
 
 fn cas<B: SqlBackend>(
     rows: &SqlRows<B>,
     store: &SqlStore<'_, B>,
-    request: wire::SessionNoteRequest,
+    request: (wire::SessionNoteRequest, Option<Hex<16>>),
     writer: Writer,
     receipts: Receipts<'_>,
     generation: u32,
     now: u64,
 ) -> Decision<SessionReply> {
+    let (request, tail_read) = request;
     let SessionRequest::SessionCas {
         session_ref,
         expected_seq,
@@ -506,6 +528,12 @@ fn cas<B: SqlBackend>(
     if authentic && rows.control_head().map_err(storage_error)? != body.control_head {
         return Err(Refusal::StaleControlHead);
     }
+    let tail_update = decide::tails::after_save(
+        store.chat_tail(session_ref.0)?,
+        old.bind_gen,
+        tail_read,
+        body.last_seq,
+    )?;
     let set: Vec<Id> = match set {
         SetUpdate::Full(ids) => ids.into_iter().map(|id| id.0).collect(),
         SetUpdate::Delta { added, removed } => {
@@ -591,6 +619,9 @@ fn cas<B: SqlBackend>(
     h.clear_handoff();
     h.note = request.note;
     store.apply(&effects)?;
+    if let Some(tail) = tail_update {
+        store.put_chat_tail(&session_ref.0, tail)?;
+    }
     save_headers(rows, session_ref.0, &h)?;
     store.touch_replacement(session_ref.0, now)?;
     Ok(SessionReply::SessionCasCommitted {
@@ -602,15 +633,25 @@ fn cas<B: SqlBackend>(
 fn mutate<B: SqlBackend>(
     rows: &SqlRows<B>,
     store: &SqlStore<'_, B>,
-    e: wire::Envelope,
+    envelope: (wire::Envelope, TailOptions),
     writer: Writer,
     receipts: Receipts<'_>,
     context: ReceiptContext,
     now: u64,
 ) -> Decision<Reply> {
+    let (e, options) = envelope;
     let owner = e.session_ref.0;
     match e.request {
         wire::Request::ClaimBatch { client_key, claims } => {
+            let tail = store.chat_tail(owner)?;
+            let tail_update = if options.tail_read.is_some()
+                || tail.is_some_and(|t| t.unread_bind_gen.is_some())
+            {
+                let c = bound(store, owner, writer)?;
+                decide::tails::acknowledge(tail, c.bind_gen, options.tail_read)?
+            } else {
+                None
+            };
             let key = BatchKey {
                 domain: Domain::Session,
                 owner,
@@ -630,6 +671,9 @@ fn mutate<B: SqlBackend>(
                 now,
             )?;
             store.apply(&effects)?;
+            if let Some(tail) = tail_update {
+                store.put_chat_tail(&owner, tail)?;
+            }
             let b = store.batch(key)?.ok_or(Refusal::SetCorrupt)?;
             if b.state != BatchState::Open || b.expires_at <= now {
                 return Err(Refusal::ClaimExpired);
@@ -850,7 +894,11 @@ fn mutate<B: SqlBackend>(
             if c.bind_gen != expected_bind_gen || receiver.0 == writer.device {
                 return Err(Refusal::TakenOver);
             }
-            if store.replacement_attempt(owner)?.is_some() {
+            if store.replacement_attempt(owner)?.is_some()
+                || store
+                    .chat_tail(owner)?
+                    .is_some_and(|tail| tail.view.object.is_some())
+            {
                 return Err(Refusal::HeadConflict);
             }
             c.handoff_to = Some(receiver.0);
@@ -877,6 +925,8 @@ fn mutate<B: SqlBackend>(
             if c.head.seq != expected_seq {
                 return Err(Refusal::HeadConflict);
             }
+            let tail = store.chat_tail(owner)?;
+            session_tails::compare_take(tail, options)?;
             c.holder_device = writer.device;
             c.holder_term = writer.term;
             c.released = false;
@@ -884,6 +934,7 @@ fn mutate<B: SqlBackend>(
             c.bind_gen = c.bind_gen.checked_add(1).ok_or(Refusal::InvalidInput)?;
             let bind_gen = c.bind_gen;
             store.apply(&[Effect::Container(c)])?;
+            session_tails::acquire(store, &owner, bind_gen, options, tail)?;
             h.clear_handoff();
             save_headers(rows, owner, &h)?;
             Ok(Reply::TakenOver { bind_gen })
@@ -898,7 +949,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     rows: &SqlRows<B>,
     account: &EngramAccountDo,
 ) -> Result<Response> {
-    let Some(body) = super::session_request_body(req, body).await else {
+    let Some(mut body) = super::session_request_body(req, body).await else {
         return response::<Reply>(Err(Refusal::InvalidInput));
     };
     account.test_v3_body_pause().await?;
@@ -919,6 +970,10 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
         Err(e) => return response::<Reply>(Err(e)),
     };
     let now = rows.request_time();
+    let options = match session_tails::take_options(route, &mut body) {
+        Ok(options) => options,
+        Err(e) => return response::<Reply>(Err(e)),
+    };
     if matches!(route, Route::ContainerRead | Route::SessionCas) {
         let mut body = body;
         let Some(object) = body.as_object_mut() else {
@@ -956,6 +1011,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
                         moved: *with_moved,
                         note: request.with_note,
                         replacement: request.with_replacement,
+                        tail: options.with_tail,
                     },
                     now,
                 )
@@ -986,7 +1042,7 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             cas(
                 rows,
                 &store,
-                request,
+                (request, options.tail_read),
                 writer,
                 Receipts {
                     account: account_id,
@@ -1041,11 +1097,12 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
     if let Err(e) = leases::fence_and_renew(&store, writer, now, false) {
         return response::<Reply>(Err(e));
     }
-    response(store.transaction(|| {
-        mutate(
+    let owner = envelope.session_ref.0;
+    let result = store.transaction(|| {
+        let reply = mutate(
             rows,
             &store,
-            envelope,
+            (envelope, options),
             writer,
             Receipts {
                 account: account_id,
@@ -1053,10 +1110,20 @@ pub(crate) async fn handle<B: SqlBackend + 'static>(
             },
             ReceiptContext::from_verified_account(account_id, generation),
             now,
-        )
-    }))
+        )?;
+        let tail = if options.with_tail {
+            store.chat_tail(owner)?.map(|t| t.view)
+        } else {
+            None
+        };
+        Ok((reply, tail))
+    });
+    match result {
+        Ok((reply, tail)) => session_tails::binding_reply(reply, tail, options),
+        Err(e) => response::<Reply>(Err(e)),
+    }
 }
-fn trusted_context(req: &Request) -> Result<Option<(Id, u32)>> {
+pub(super) fn trusted_context(req: &Request) -> Result<Option<(Id, u32)>> {
     let path = req.path();
     let owner = path.split('/').nth(2).unwrap_or_default();
     Ok(req
@@ -1401,7 +1468,7 @@ mod tests {
                 mutate(
                     &rows,
                     &store,
-                    request.clone(),
+                    (request.clone(), TailOptions::default()),
                     writer,
                     Receipts {
                         account,

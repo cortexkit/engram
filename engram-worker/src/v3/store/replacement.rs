@@ -108,6 +108,8 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             "UPDATE v3_session_headers SET session_ref=? WHERE session_ref=?",
             &[blob(saved), blob(session)],
         )?;
+        self.move_chat_tail(&session, &saved)?;
+        self.create_chat_tail(session)?;
         self.apply(&[Effect::Container(new)])
     }
 
@@ -121,6 +123,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             "UPDATE v3_containers SET replacement_deadline=?,replacement_attempt=? WHERE session_ref=?",
             &[deadline(now)?, blob(attempt), blob(set_aside_key(new.session_ref))],
         )?;
+        self.create_chat_tail(new.session_ref)?;
         self.apply(&[Effect::Container(new)])
     }
 
@@ -139,6 +142,11 @@ impl<B: SqlBackend> SqlStore<'_, B> {
         } else {
             blob(session)
         };
+        if saved {
+            self.delete_chat_tail(&set_aside_key(session))?;
+        } else {
+            self.delete_chat_tail(&session)?;
+        }
         self.exec(
             "DELETE FROM v3_containers WHERE session_ref=?",
             std::slice::from_ref(&key),
@@ -168,6 +176,7 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             "UPDATE v3_session_headers SET session_ref=? WHERE session_ref=?",
             &[blob(session), blob(saved)],
         )?;
+        self.move_chat_tail(&saved, &session)?;
         self.apply(&[Effect::Container(restored)])
     }
 

@@ -26,7 +26,11 @@ impl<B: SqlBackend> SqlStore<'_, B> {
             .into_iter()
             .map(|key| {
                 (
-                    i64::from(key.domain == Domain::Session),
+                    match key.domain {
+                        Domain::Publish => 0,
+                        Domain::Session => 1,
+                        Domain::Journal => 2,
+                    },
                     key.owner.to_vec(),
                     seq_key(key.seq_key),
                 )

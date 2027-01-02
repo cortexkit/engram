@@ -3,12 +3,14 @@
 pub(crate) mod alarms;
 #[cfg(feature = "test-hooks")]
 pub mod hooks;
+pub(crate) mod journals;
 pub(crate) mod leases;
 pub(crate) mod publish;
 pub(crate) mod retention;
 pub(crate) mod retired_agent_sync;
 pub(crate) mod retired_streams;
 pub mod routes;
+mod session_tails;
 pub(crate) mod sessions;
 pub mod set_store;
 pub(crate) mod settlement;
@@ -141,17 +143,26 @@ pub(crate) async fn session_request_body(
 pub(crate) fn admission_fence<B: crate::rows_sql::SqlBackend>(
     rows: &crate::rows_sql::SqlRows<B>,
 ) -> Result<(), engram_core::cloud::v3::refusal::Refusal> {
+    admission_generation(rows).map(|_| ())
+}
+
+/// Also return the current generation for operations that carry a generation
+/// fence. A verified token can outlive an account generation change.
+fn admission_generation<B: crate::rows_sql::SqlBackend>(
+    rows: &crate::rows_sql::SqlRows<B>,
+) -> Result<u32, engram_core::cloud::v3::refusal::Refusal> {
     use engram_core::cloud::v3::refusal::Refusal;
     #[derive(serde::Deserialize)]
     struct Flags {
         v3_ready: i64,
         backup_wiping: i64,
         purging: i64,
+        account_generation: u32,
     }
     let flags = rows
         .counting()
         .query_typed::<Flags>(
-            "SELECT v3_ready,backup_wiping,purging FROM v2_registers WHERE id=1",
+            "SELECT v3_ready,backup_wiping,purging,account_generation FROM v2_registers WHERE id=1",
             &[],
         )
         .map_err(|_| Refusal::SetCorrupt)?;
@@ -159,7 +170,7 @@ pub(crate) fn admission_fence<B: crate::rows_sql::SqlBackend>(
         None => Err(Refusal::AccountPurging),
         Some(f) if f.purging != 0 => Err(Refusal::AccountPurging),
         Some(f) if f.v3_ready == 0 || f.backup_wiping != 0 => Err(Refusal::BackupWipeRequired),
-        Some(_) => Ok(()),
+        Some(f) => Ok(f.account_generation),
     }
 }
 
@@ -220,6 +231,8 @@ pub(crate) const fn readiness_deferred(route: routes::Route) -> bool {
             | Route::ContainerTake
             | Route::ContainerRead
             | Route::SessionClaimBatch
+            | Route::JournalClaim
+            | Route::TailAppend
             | Route::SessionCas
             | Route::IndexDeclare
             | Route::IndexChunk

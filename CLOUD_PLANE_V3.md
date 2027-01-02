@@ -190,11 +190,11 @@ longer than that grace; its objects are protected by the open claim batches,
 which every mark and every deletion claim reads. This invariant does not apply to
 the separate quarantine grace ([constants](engram-core/src/cloud/v3/decide.rs#L17-L20)).
 
-Settlement also finds due open session claims through the indexed state,
-domain and expiry columns. It moves a bounded page into resolution, then
-rearms for the next expiry if there is one. New session claims arm only the
-shared expiry task, and a save does not modify it. A legacy per-claim task can
-still run, but does not settle a batch again if the indexed page got there
+Settlement also finds due open session and journal claims through the indexed
+state, domain and expiry columns. It moves a bounded page into resolution, then
+rearms for the next expiry if there is one. New session and journal claims arm
+only the shared expiry task, and naming their uploads does not modify it. A
+legacy per-claim task can still run, but does not settle a batch again if the indexed page got there
 first. Session index declarations keep their own expiry tasks.
 
 Once the Worker admits claims without per-claim tasks, do not roll back past
@@ -303,6 +303,7 @@ mark and every deletion-claim check read that stream.
 | C5 | Container protected set and current token object |
 | C6 | Finalized index descendants reached by containers |
 | C7 | Reconstruction protection; always empty in this build |
+| C8 | Journal objects named by chat tails, including tails of set-aside copies and tails with no matching container |
 | E1 | Named claims in batches whose `named_seq` is after the event watermark |
 | E2 | Pin-event scopes after that watermark |
 
@@ -362,7 +363,7 @@ the Worker clock.
    listing can ever be retried against it.
 5. **Claim deletion:** for each candidate range, atomically re-enumerate the
    current contributors of that range and claim at most 1,000 candidates. A
-   hit on E1/C1/C2/C5/C6/C7 halts the sweep with no partial batch. A hit on
+   hit on E1/C1/C2/C5/C6/C7/C8 halts the sweep with no partial batch. A hit on
    C3/E2 drops the candidate. A C4 hit drops it and logs an anomaly. A second
    pass over every later range halts on any halt-class hit before the batch is
    stored. See [`deletion_claim_check` and `claim_deletion_range`](engram-core/src/cloud/v3/decide.rs#L1371-L1502)
@@ -445,6 +446,7 @@ neither a new deploy nor the next day does. The reasons, with the code that
 | `C5` | `candidate_in_session` | … to a session |
 | `C6` | `candidate_in_session_index` | … to a session's index |
 | `C7` | `candidate_in_reconstruction` | … to a reconstruction (never in this build) |
+| `C8` | `candidate_in_chat_tail` | … to the unsaved end of a conversation |
 | `E1` | `candidate_in_recent_claim` | … to an upload named since the last completed scan |
 
 Any other code has the word `other`. The hourly account snapshot carries the
@@ -746,6 +748,105 @@ handoff information. It does not acquire writer authority. See
 [`lease_driver.rs`](engram-module/src/session/lease_driver.rs#L1152-L1319)
 persists CAS intent and reads the current head back after a lost response
 instead of assuming failure or inventing a new head.
+
+### Journals and chat tails
+
+A conversation's backup is its container head plus its tail. A journal is
+one sealed, zstd-encoded Slab with the unsaved ends of up to 64 chats. Its
+signed `ESJ1` plaintext is at most 4 MiB, with up to 256 KiB for each chat.
+Each entry identifies the copy and the exact head it extends, and has
+contiguous packed records from that head to the entry's last sequence. The
+signature covers the whole journal. A reader verifies the signer at the
+journal's control head, then checks the chosen chat's entry against its
+authenticated base and stream prefix hashes before reading any records.
+
+`v3_chat_tails` keeps a copy ID for every new container and every new empty
+replacement. The IDs are random; deleting a chat and starting again under the
+same reference does not reuse an ID. A container made by an older Worker has
+no row until its first append and keeps a null copy ID. A row can have an
+object and its last record sequence or no object at all. The row follows the
+container under the 17-byte set-aside key and comes back with it. Wipe, purge
+and account erasure delete both keys.
+
+`POST /session` `v3.journal_claim` needs a live device lease, current control
+head and account generation, a `client_key` and one Slab claim, at most 5 MiB
+on the wire. The batch owner is the device, not a chat; the reply is the
+ordinary `claimed` reply. Credit and quota apply, and its open batch takes one
+of the same 64 places as publication and session claims. Its PUT presents the
+claim receipt, binding the upload to the claimed object ID, type, length and
+hash. If the device leaves it unnamed, settlement releases the
+charge when it proves absence, or keeps the charge for an abandoned upload
+until sweep deletes it.
+
+`POST /session` `v3.tail_append` is unrelated to the publication route
+registered as `v3.journal_append`. It checks the device lease, control head,
+generation and the journal claim's upload receipt. The object ID, type, wire
+length and wire hash are bound to that receipt. The Worker requires zstd in the
+request but records the supplied encoding and key epoch without checking them
+against the sealed object; the reader checks them when opening it.
+
+The ordered entries name the session, copy ID, bind generation, exact head,
+`base_last_seq`, previous tail object or null, and proposed `last_seq`. A chat
+is accepted only while bound to this writer and term, neither released nor
+handed off, and not in a replacement. The copy, binding, head and previous
+tail must still match. The new sequence must be higher than both the base
+sequence and the current tail's. For a nonempty head, append does not load
+the signed header to compare `base_last_seq`; the reader checks it against the
+authenticated base. A chat that has not read its tail is also left out. A
+refusal of one entry does not stop the rest. The Worker writes the accepted
+rows, names the claim with its event sequence and updates quota registers in
+one transaction. If none are accepted the claim is not named. A repeat answers
+`tail_appended` with the requested chats whose current tail is that object, in
+request order; it does not save an append receipt or install another pointer.
+
+The signed header's `last_seq` (not the token sequence) tells `session_cas`
+whether a save covers its own copy's tail. A bounded save can leave the tail
+in place; a reader uses only the portion beyond the new head. This also applies
+to saves from an older writer. A cut handoff with a tail answers `head_conflict`
+until a save covers it.
+
+`with_tail: true` includes `tail` inside the selected container in a read,
+and alongside the ordinary reply members on bind, take, cut takeover and
+replacement start. An older copy with no row returns `tail: null`. Without
+the opt-in the reply omits the member. A replacement replay can return the
+tail view only if that attempt is still open; read the container again for
+the current binding. Take and cut takeover compare `tail` (object ID or null)
+with the copy being taken. An opted-in take must name the comparison even
+when the tail is empty. Take, cut takeover, discard, remove and replacement
+start answer `tail_changed` if the expected object differs, including an
+omitted `tail` where there is an object to compare. For a remove that returns
+the saved copy, the comparison is with the unfinished copy that is being
+dropped. During discard of a replacement both copies go, and only the
+set-aside copy can have a tail. A chat with a tail and an empty head can be
+discarded by naming its tail.
+
+A new replacement must name the tail it compared before setting the old copy
+aside. The old copy cannot acquire another tail while set aside. Finish drops
+its tail with its head after the client reads back the new copy. Record
+sequences are not compared across copies: a copy that lost its beginning can
+start numbering again. Releases, and returns of a copy without a new reader,
+do not clear the pointer.
+
+An opted-in bind, take or cut takeover returning an object marks it unread
+for that binding. Only `tail_read` naming that object acknowledges it: the
+session claim or CAS otherwise answers `tail_unread`, and the journal append
+leaves the entry out. A bind or take can instead explicitly name a lost object
+with `tail_given_up`. The name must match. This drops the pointer in the same
+transaction without changing the copy ID, and logs that a tail was given up.
+It does not delete the object. The client must establish the loss before
+sending this request; a failed fetch is not evidence that a tail is missing.
+
+Tails contribute their own live roots to mark, the fresh deletion check,
+history retries and missing-candidate confirmation. `ENGRAM_REFUSE_JOURNAL=1`
+makes `v3.tail_append` answer like an unknown route (`404 not found`). It does
+not disable claims, reads, saves or tail protection. Once a row names an
+object, this Worker is the oldest safe rollback. Before going further back,
+stop journal writers, refuse appends and wait for every tail object to be
+covered or removed. Let the new Worker settle and prune all Journal claim
+rows as well: older Workers cannot decode that claim domain. Clear the empty
+tail rows before rolling back further. An older Worker would not remove them
+when a container is deleted, so otherwise an old copy ID could survive the
+creation of a different copy under the same reference.
 
 ### Cadence and session formats
 

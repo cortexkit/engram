@@ -280,6 +280,18 @@ impl Fixture {
         receipts: Vec<Uploaded>,
         previous: engram_core::cloud::v3::session::Head,
     ) -> Value {
+        self.cas_after_through(token, token_hash, set, receipts, previous, 0)
+    }
+
+    pub(crate) fn cas_after_through(
+        &self,
+        token: &Uploaded,
+        token_hash: [u8; 32],
+        set: Vec<[u8; 16]>,
+        receipts: Vec<Uploaded>,
+        previous: engram_core::cloud::v3::session::Head,
+        last_seq: u64,
+    ) -> Value {
         let header = AncestryHeader::sign(
             TokenHeaderBody {
                 fmt: 1,
@@ -293,7 +305,7 @@ impl Fixture {
                 predecessor_header_hash: previous.header_hash.map_or([0; 32], |hash| hash.0),
                 control_head: self.head,
                 lineage_id: [0; 16],
-                last_seq: 0,
+                last_seq,
                 fence_epoch: 0,
                 folded_commit: None,
             },

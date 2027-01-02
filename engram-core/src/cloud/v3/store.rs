@@ -1,6 +1,7 @@
 //! Read snapshots and atomic effects for the v3 decision layer. Implementations
 //! must load and apply a decision in one transaction, without an intervening await.
 
+use super::journal_wire::TailView;
 use super::{closure::Index, refusal::Refusal, session::Head, Digest, Id};
 use crate::client_ops::PublishClaim;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +12,7 @@ pub type Result<T> = std::result::Result<T, Refusal>;
 pub enum Domain {
     Publish,
     Session,
+    Journal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -130,6 +132,13 @@ pub struct Container {
     pub set_version: u32,
     pub closure_digest: Digest,
     pub handoff_to: Option<Id>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatTail {
+    pub view: TailView,
+    /// Only this binding must acknowledge that it read the named object.
+    pub unread_bind_gen: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,7 +265,7 @@ pub type DeletionFacts = BTreeMap<Id, DeletionFact>;
 /// full batches to upload every object of the largest generation.
 pub const OPEN_CLAIM_RESERVATION_CAP: usize =
     crate::client_ops::PUBLICATION_OBJECT_CAP.div_ceil(crate::client_ops::CLAIM_BATCH_OBJECT_CAP);
-/// Open or resolving claim batches of all publications and sessions together.
+/// Open or resolving claim batches of all publications, sessions and journals.
 pub const OPEN_CLAIM_ACCOUNT_CAP: usize = 64;
 
 pub(super) fn check_open_claim_capacity(key: BatchKey, active: &BTreeSet<BatchKey>) -> Result<()> {
@@ -316,10 +325,20 @@ pub trait Store {
     fn head(&self, device: Id) -> Result<Option<Id>>;
     fn lease(&self, device: Id) -> Result<Option<Lease>>;
     fn container(&self, id: Id) -> Result<Option<Container>>;
+    /// Append needs binding metadata and the head, not the protected set.
+    fn journal_container(&self, id: Id) -> Result<Option<Container>> {
+        self.container(id)
+    }
     fn set_aside(&self, _session: Id) -> Result<Option<Container>> {
         Ok(None)
     }
+    fn has_set_aside(&self, session: Id) -> Result<bool> {
+        Ok(self.set_aside(session)?.is_some())
+    }
     fn containers(&self) -> Result<Vec<Container>>;
+    fn chat_tail(&self, session: Id) -> Result<Option<ChatTail>>;
+    /// Sorted unique ids including set-aside copies and tails without a matching container.
+    fn tail_objects(&self) -> Result<Vec<Id>>;
     fn index(&self, id: Id) -> Result<Option<Index>>;
     /// Announces ids that this decision is about to pass to `index`, so a
     /// store that pays for every lookup can answer them together. It changes
@@ -444,6 +463,7 @@ pub enum Effect {
     },
     Head(Id, Id),
     Container(Container),
+    ChatTail(Id, ChatTail),
     /// Delete a container with its protected set and the index sets that only
     /// its head reached. The objects they named stay in R2 and stay charged
     /// until a sweep finds them unreferenced.
@@ -493,6 +513,8 @@ pub struct MemStore {
     pub leases: BTreeMap<Id, Lease>,
     pub containers: BTreeMap<Id, Container>,
     pub set_asides: BTreeMap<Id, Container>,
+    pub chat_tails: BTreeMap<Id, ChatTail>,
+    pub set_aside_tails: BTreeMap<Id, ChatTail>,
     pub indexes: BTreeMap<Id, Index>,
     pub pins: BTreeMap<Id, Pin>,
     pub pin_events: Vec<PinEvent>,
@@ -539,12 +561,16 @@ impl MemStore {
                 Effect::Container(c) => {
                     next.containers.insert(c.session_ref, c);
                 }
+                Effect::ChatTail(session, tail) => {
+                    next.chat_tails.insert(session, tail);
+                }
                 Effect::RemoveContainer {
                     session_ref,
                     indexes,
                     ..
                 } => {
                     next.containers.remove(&session_ref);
+                    next.chat_tails.remove(&session_ref);
                     for id in indexes {
                         next.indexes.remove(&id);
                     }
@@ -713,6 +739,19 @@ impl Store for MemStore {
             .values()
             .chain(self.set_asides.values())
             .cloned()
+            .collect())
+    }
+    fn chat_tail(&self, session: Id) -> Result<Option<ChatTail>> {
+        Ok(self.chat_tails.get(&session).copied())
+    }
+    fn tail_objects(&self) -> Result<Vec<Id>> {
+        Ok(self
+            .chat_tails
+            .values()
+            .chain(self.set_aside_tails.values())
+            .filter_map(|tail| tail.view.object_id())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect())
     }
     fn index(&self, id: Id) -> Result<Option<Index>> {

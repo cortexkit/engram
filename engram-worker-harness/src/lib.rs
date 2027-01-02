@@ -1165,6 +1165,7 @@ pub struct WorkerHarness {
     bindings: HarnessBindings,
     account_limits: Option<String>,
     refuse_container_remove: Option<String>,
+    refuse_journal: Option<String>,
     /// Script Wrangler runs as `workerd` so its own output is kept (see
     /// `evidence`); `None` when it could not be written, with the reason in
     /// the log.
@@ -1311,6 +1312,7 @@ impl WorkerHarness {
             bindings,
             account_limits: None,
             refuse_container_remove: None,
+            refuse_journal: None,
             workerd_wrapper,
         };
         for fixture in fixtures {
@@ -1382,6 +1384,11 @@ impl WorkerHarness {
     pub fn restart_with_remove_refusal(&mut self, value: Option<String>) -> Result<(), String> {
         self.refuse_container_remove = value;
         self.with_worker_stopped(|_| Ok(()))
+    }
+
+    pub fn restart_with_journal_refusal(&mut self, value: Option<String>) -> Result<(), String> {
+        self.refuse_journal = value;
+        self.restart()
     }
 
     #[allow(dead_code)]
@@ -1607,6 +1614,9 @@ impl WorkerHarness {
         }
         if let Some(value) = &self.refuse_container_remove {
             bindings["ENGRAM_REFUSE_CONTAINER_REMOVE"] = value.clone().into();
+        }
+        if let Some(value) = &self.refuse_journal {
+            bindings["ENGRAM_REFUSE_JOURNAL"] = value.clone().into();
         }
         command
             .current_dir(&build.dir)
@@ -3415,6 +3425,7 @@ mod runtime_gate_tests {
             bindings: HarnessBindings::default(),
             account_limits: None,
             refuse_container_remove: None,
+            refuse_journal: None,
             workerd_wrapper: None,
         };
         let gate = harness.runtime_gate();
