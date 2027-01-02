@@ -28,6 +28,10 @@ pub(super) enum TailReadError {
     Unavailable(String),
     #[error("the journal object is absent")]
     Missing,
+    /// The stored object had the named hash when it was uploaded, so something
+    /// on the way here may have changed it.
+    #[error("the journal's bytes aren't those that the cloud names")]
+    Altered,
     #[error("{0}")]
     Unauthenticated(&'static str),
     #[error("{0}")]
@@ -48,7 +52,7 @@ pub(super) fn recover(
     cache: &session::read_cache::ReadCache,
 ) -> Result<Option<ReadTail>, TailReadError> {
     use engram_store::{JournalLoss, JournalLossReason};
-    use TailReadError::{Missing, Unauthenticated, Unavailable};
+    use TailReadError::{Altered, Missing, Unauthenticated, Unavailable};
     let store_error = |error: engram_store::EngramStoreError| Unavailable(error.to_string());
     let row: Option<TailView> = serde_json::from_value(checked.status["tail"].clone())
         .map_err(|error| Unavailable(format!("invalid cloud tail row: {error}")))?;
@@ -87,22 +91,24 @@ pub(super) fn recover(
         Some(cache),
         ObjectReadCaller::LeaseVerify,
     );
-    let reason = match outcome {
+    // What can pass has to be seen again a day later.
+    let (reason, can_pass) = match outcome {
         Ok(read) => {
             store
                 .clear_journal_observation(session, None)
                 .map_err(store_error)?;
             return Ok(read);
         }
-        Err(Missing) => JournalLossReason::Missing,
-        Err(Unauthenticated(_)) => JournalLossReason::Unauthenticated,
+        Err(Missing) => (JournalLossReason::Missing, true),
+        Err(Altered) => (JournalLossReason::Unauthenticated, true),
+        Err(Unauthenticated(_)) => (JournalLossReason::Unauthenticated, false),
         Err(error) => return Err(error),
     };
     let now = checked.status["nowDoMs"]
         .as_u64()
         .ok_or_else(|| Unavailable("the cloud did not report its time".into()))?;
-    if reason == JournalLossReason::Missing {
-        // Use the cloud time *after* the first missing reply, and the time
+    if can_pass {
+        // Use the cloud time *after* the first such reply, and the time
         // *before* a later request. Even a slow GET cannot shorten the wait.
         let after = target
             .session_status(keystore.account_id, session)
@@ -116,7 +122,7 @@ pub(super) fn recover(
             .any(|field| after[field] != checked.status[field])
         {
             return Err(Unavailable(
-                "the binding changed while the journal was missing".into(),
+                "the binding changed while the journal couldn't be read".into(),
             ));
         }
         let observed_at = after["nowDoMs"]
@@ -126,7 +132,11 @@ pub(super) fn recover(
             .first_missing_journal_observation(session, object, observed_at)
             .map_err(store_error)?;
         if now.saturating_sub(first) < MISSING_JOURNAL_WAIT_MS {
-            return Err(Missing);
+            return Err(if reason == JournalLossReason::Missing {
+                Missing
+            } else {
+                Altered
+            });
         }
     }
     let loss = JournalLoss {
@@ -201,7 +211,7 @@ pub(super) fn read(
     cache: Option<&session::read_cache::ReadCache>,
     caller: ObjectReadCaller,
 ) -> Result<Option<ReadTail>, TailReadError> {
-    use TailReadError::{Fork, Missing, Unauthenticated, Unavailable};
+    use TailReadError::{Altered, Fork, Missing, Unauthenticated, Unavailable};
     let Some(object) = row.object else {
         return Ok(None);
     };
@@ -215,9 +225,7 @@ pub(super) fn read(
         ));
     }
     if blake3::hash(&wire).as_bytes() != &object.wire_b3.0 {
-        return Err(Unauthenticated(
-            "journal wire hash differs from the cloud row",
-        ));
+        return Err(Altered);
     }
     let key = keystore
         .bmk_for_epoch(object.key_epoch)

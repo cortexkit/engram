@@ -1032,6 +1032,18 @@ fn journal_tail_only_discard_covers_no_payload_and_finishes_after_restart_real_w
 
 #[test]
 fn journal_tail_missing_waits_and_a_lost_give_up_reply_is_recorded_once_real_worker() {
+    a_tail_that_cannot_be_read_waits_a_day(engram_store::JournalLossReason::Missing);
+}
+
+/// A proxy can change bytes on the way, so one bad reply proves nothing either.
+#[test]
+fn journal_tail_with_altered_bytes_waits_a_day_before_it_is_given_up_real_worker() {
+    a_tail_that_cannot_be_read_waits_a_day(engram_store::JournalLossReason::Unauthenticated);
+}
+
+fn a_tail_that_cannot_be_read_waits_a_day(reason: engram_store::JournalLossReason) {
+    use crate::session_runtime::session_tail::TailReadError;
+    let missing = reason == engram_store::JournalLossReason::Missing;
     let _kdf = kdf();
     let _serial = serial();
     let _clock = RecoveryClock;
@@ -1041,12 +1053,19 @@ fn journal_tail_missing_waits_and_a_lost_give_up_reply_is_recorded_once_real_wor
     session_fix_acquire(&rig.state, &rig.target, rig.id);
     session_fix_pub(&rig.state, rig.id, engram_store::LeasePubOk::Ok);
     rig.goes_on(0, 1);
-    append_fixture_journal(&rig);
-    let object = [0x62; 16];
-    rig.change_cloud(&format!(
-        "UPDATE v3_chat_tails SET object_id=X'{}'",
-        hex16(&object)
-    ));
+    let mut object = append_fixture_journal(&rig);
+    if missing {
+        object = [0x62; 16];
+        rig.change_cloud(&format!(
+            "UPDATE v3_chat_tails SET object_id=X'{}'",
+            hex16(&object)
+        ));
+    } else {
+        rig.change_cloud(&format!(
+            "UPDATE v3_chat_tails SET wire_b3=X'{}'",
+            crate::hex32(&[0x62; 32])
+        ));
+    }
 
     fn check(
         rig: &Rig,
@@ -1075,8 +1094,8 @@ fn journal_tail_missing_waits_and_a_lost_give_up_reply_is_recorded_once_real_wor
         .unwrap();
     cloud::SESSION_TEST_NOW_MS.set(Some(observed_ms));
     assert!(matches!(
-        check(&rig),
-        Err(crate::session_runtime::session_tail::TailReadError::Missing)
+        (check(&rig), missing),
+        (Err(TailReadError::Missing), true) | (Err(TailReadError::Altered), false)
     ));
     assert!(rig
         .store()
@@ -1110,10 +1129,7 @@ fn journal_tail_missing_waits_and_a_lost_give_up_reply_is_recorded_once_real_wor
             .is_some_and(|body| body.get("tail_given_up").is_some())
             .then_some(ProxyFault::DropResponse)
     })));
-    assert!(matches!(
-        check(&rig),
-        Err(crate::session_runtime::session_tail::TailReadError::Unavailable(_))
-    ));
+    assert!(matches!(check(&rig), Err(TailReadError::Unavailable(_))));
     rig.proxy.set_fault(None);
     assert!(rig.store().pending_journal_loss(rig.id).unwrap().is_some());
     assert!(rig
@@ -1134,7 +1150,7 @@ fn journal_tail_missing_waits_and_a_lost_give_up_reply_is_recorded_once_real_wor
             (losses[0].object_id, losses[0].first_seq, losses[0].last_seq),
             (object, 2, 3)
         );
-        assert_eq!(losses[0].reason, engram_store::JournalLossReason::Missing);
+        assert_eq!(losses[0].reason, reason);
     }
     before.close();
     after.close();
